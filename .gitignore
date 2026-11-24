@@ -1,0 +1,8 @@
+# libghostty-vt: downloaded and built by bin/fetch-ghostty-vt
+/third_party/
+# Build output
+build/
+Makefile
+.qmake.stash
+*.o
+moc_*

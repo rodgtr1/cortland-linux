@@ -1,0 +1,229 @@
+# Cortland for Linux: Plan
+
+Cortland is a native macOS terminal built for AI agents (Claude Code, Codex,
+Pi). This project brings it to Linux. Omarchy (Arch + Hyprland) is the main
+target, but nothing in the core depends on it: the app is Qt on Wayland, and
+every Omarchy integration falls back to something sensible when Omarchy isn't
+there. Hence `cortland-linux`, not `cortland-omarchy`.
+
+The Mac app lives in `~/Repos/cortland` (Swift/AppKit, about 58k lines). It is
+the reference for behavior; none of its UI code ports directly.
+
+## Goals
+
+- **Full Cortland, not a cut-down version.** Every feature listed below is in
+  scope. The phases set the order things are built in, not what gets dropped.
+- **Modern and minimal look.** Clean, crisp, very little chrome, in the spirit
+  of Ghostty's look (the look only, not its code or design).
+- **Fast and light.** GPU-rendered text, few dependencies, no Electron, no web
+  views.
+- **Compatible with the Mac app.** The same control socket protocol, agent
+  hooks, `config.toml` schema, and `cortland-ctl`/`cortland-mcp` commands, so
+  the `cortland-panes` skill, the hook scripts, and dotfiles work on both.
+- **An Omarchy app.** Follows Omarchy's app conventions (see the `omarchy-app`
+  skill): C++ and Qt Quick, qmake6, one binary, live theme following, keyboard
+  first, an Arch package in the launcher.
+
+## Architecture
+
+| Layer | Choice | Why |
+|---|---|---|
+| Terminal emulation | **libghostty-vt** (Ghostty's VT core, C API, MIT, stable ABI from 1.0) | Covers nearly everything Cortland's terminal layer needs (see the table below). Its only dependency is libc. Builds as one static library. |
+| Rendering | Our own Qt Quick item: Qt's scene graph (GPU), glyph atlas, HarfBuzz shaping through Qt, ligatures | The modern look comes from here, not from the engine. libghostty-vt doesn't draw. |
+| App and UI | C++ and Qt Quick (QML), `QGuiApplication`, Material style themed from Omarchy | Omarchy convention; Qt is already on the system. |
+| Pseudo-terminal | `forkpty`, read on a worker thread, bytes copied to both the engine and Cortland's own stream parsers | Cortland already parses some of the raw stream itself (shell integration, output matchers, server banner detection). |
+| Control socket | Unix socket, newline-framed JSON, same messages as the Mac app | The protocol is defined in `Sources/CortlandIPCCore` in the Mac repo. |
+| Helpers | C++ ports of `cortland-ctl`, `cortland-agent-status`, `cortland-mcp`, `cortland-telemetry` | One language, one package. The Swift versions are about 1.4k lines plus the MCP tool catalog and telemetry parsers. |
+| Git | `git` command line through `QProcess` | Same approach as the Mac app. |
+| Syntax highlighting | tree-sitter (already on the system) | Same grammars as the Mac app. |
+| Build and packaging | qmake6 + make; libghostty-vt as a vendored static library; PKGBUILD | Omarchy convention. |
+
+### The terminal engine sits behind our own interface
+
+The rest of the app talks to a small `TerminalCore` interface (feed bytes,
+read cells, cursor, scrollback, resize, modes, events), never to
+libghostty-vt directly. The renderer, `pane read`, agent detection, and find
+all sit on top of it. If libghostty-vt ever falls short, libvterm can be
+swapped in behind the same interface.
+
+### What Cortland needs from the engine
+
+Checked against the libghostty-vt C headers (`include/ghostty/vt/*.h`):
+
+| Cortland needs | Used by | libghostty-vt |
+|---|---|---|
+| Screen model: cells, styles, cursor, alternate screen | `pane read`, agent detection, ghost-text detection | `ghostty_terminal_grid_ref`, `ghostty_cell_get`, `ghostty_terminal_get` (cursor, `ACTIVE_SCREEN`) |
+| Scrollback with absolute positions | `pane read --source recent --since`, find | `TOTAL_ROWS`, `SCROLLBACK_ROWS`, `SCROLL_VIEWPORT_ROW`, tracked grid refs |
+| Rewrap on resize | Splits resizing | `ghostty_terminal_resize` reflows the primary screen |
+| OSC 133 prompt marks and prompt jumps | Command records, prompt navigation | Per-row semantic prompt data, `SCROLL_VIEWPORT_DELTA_PROMPT` |
+| Custom OSC 666 (agent status) | Agents panel | Unknown-sequence callback |
+| OSC 52 clipboard, OSC 7 cwd | Clipboard, tab titles, cwd tracking | Clipboard read/write and pwd-changed callbacks |
+| OSC 8 hyperlinks per cell | Clickable links | `HAS_HYPERLINK`, `ghostty_grid_ref_hyperlink_uri` |
+| Kitty keyboard protocol, mouse encoding | Agent CLIs, mouse | Key and mouse encoders synced from terminal state |
+| Synchronized output (2026), bracketed paste | Flicker-free agent redraws, paste | Mode queries, render-hold callback |
+| Grapheme clusters, wide characters | Emoji, CJK | `ghostty_grid_ref_graphemes`, wide-cell flags |
+| Notifications, progress, title | Notifications, tab titles | OSC 9/777, OSC 9;4, title callbacks |
+
+The three items that were open before the prototype (Zig version and build
+artifacts, stable scrollback positions, release status) are resolved in
+`docs/engine-checklist.md`.
+
+## Keyboard mapping
+
+Hyprland owns Super, so the Mac's `⌘` shortcuts move to `Ctrl+Shift`, as in
+other Linux terminals. Plain `Ctrl` combinations stay with the program in the
+pane. The full list comes from the Mac app's `KeyboardCommandRouter.swift`
+and is checked against Omarchy's default Hyprland bindings for conflicts.
+
+| Mac | Linux | Action |
+|---|---|---|
+| `⌘T` / `⌘W` | `Ctrl+Shift+T` / `Ctrl+Shift+W` | New tab / close tab |
+| `⌘1`–`⌘9` | `Alt+1`–`Alt+9` | Switch tab |
+| `⌘D` / `⇧⌘D` | `Ctrl+Shift+D` / `Ctrl+Shift+Alt+D` | Split right / down |
+| `⌘P` / `⇧⌘P` | `Ctrl+Shift+O` / `Ctrl+Shift+P` | Quick open / command palette |
+| `⇧⌘J` | `Ctrl+Shift+J` | Next agent needing attention |
+| `⌃⇧S` | `Ctrl+Shift+S` | Session Recall |
+| `⌘B` | `Ctrl+Shift+B` | Toggle sidebar |
+| `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
+| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font zoom |
+
+All of these are configurable in `config.toml`.
+
+## Phases
+
+### Phase 0: Prototype the engine (done 2026-11-24)
+
+libghostty-vt 1.0.2 is confirmed as the engine. The prototype in
+`prototype/` runs a shell in a Qt Quick window and passed every engine
+check: Claude Code (including Shift+Enter), Codex, Pi, nvim, btop, rewrap,
+wide characters, OSC 7/52/133/666, and bracketed paste. The engine alone
+parses 234 MB/s. Full results and the renderer issues it found are in
+`docs/engine-checklist.md`; `prototype/terminalcore.h` is the seed of the
+`TerminalCore` interface.
+
+Still to do by hand on a real display: input latency, the look of
+synchronized-output redraws, and a side-by-side with foot.
+
+### Phase 1: A terminal that knows about agents
+
+The first version good enough to use every day.
+
+1. Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
+   PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.
+2. Terminal pane, complete:
+   - Scene-graph renderer with a glyph atlas, ligatures, crisp text at
+     fractional scaling, frames synced to the display.
+   - Scrollback, mouse selection, copy and paste, bracketed paste.
+   - OSC 7, 8, 52, 133, 666; find in scrollback; font zoom.
+   - Colors from Omarchy's `colors.toml`, following theme switches live.
+3. Tabs and up to 4 splits per tab; drag to reorder tabs; session restore of
+   tabs, panes, and working directories.
+4. `config.toml` with the Mac schema (Linux-relevant keys), reloaded live,
+   ignored while it fails to parse.
+5. Shell integration for zsh and bash (prompt marks, cwd, agent-exit cleanup).
+6. Control socket server and the C++ `cortland-agent-status` and
+   `cortland-ctl` (pane list/current/split/focus/close/run/send/read, `wait`,
+   `events --follow`).
+7. Preferences → Agents installer for Claude Code, Codex, and Pi, using the
+   same hook contract and scripts as the Mac app, and refreshing installed
+   helpers on launch the same way.
+8. Agents panel: live state per pane, context-usage bar, cost (port of
+   `CortlandTelemetryCore`), jump to the next agent needing attention.
+9. Notifications through the freedesktop notification service (mako on
+   Omarchy) with an action that focuses the pane; the window is marked urgent
+   when an agent needs input.
+
+### Phase 2: Agent features
+
+1. Approval desk: Claude and Pi edits routed to inline diff cards; accept,
+   reject, or remember for file, folder, or session. The four approval modes
+   and `auto_allow`/`always_ask`/`worktree_auto_approve`.
+2. Worktrees panel and `pane split --worktree`.
+3. `cortland-mcp`, the MCP server, with the same tool catalog.
+4. Session Recall: search, deep search inside transcripts, read-only
+   preview, resume in the right directory. Local titles for Codex sessions via
+   Ollama when installed.
+5. Continue in Fresh Session (handoff files in `.cortland/handoffs/`).
+6. Git panel: status, stage, unstage, discard, commit, push, pull.
+7. Changes pane:
+   - Uncommitted, This turn, and This session scopes from turn snapshots
+     under `refs/worktree/cortland/turns/`, and Rewind with Undo.
+   - Gutter line numbers, collapsible files, Viewed checkboxes, file list.
+   - Keyboard review (`j`/`k`/`J`/`K`/`v`/`x`/`s`/`o`).
+   - Comments on diff lines sent to the agent as one prompt.
+   - Opens when an agent finishes a turn that changed files; "N files
+     changed" in the Agents panel.
+
+### Phase 3: Files, editor, and the rest
+
+1. Sidebar: Files (git status, hidden-file toggle, refresh), Search, Hosts
+   (from `~/.ssh/config`).
+2. Quick open and the command palette (including skill commands).
+3. Editor:
+   - `$EDITOR`/nvim mode first, since it is nearly free.
+   - Built-in editor with tree-sitter highlighting, live reload with
+     Reload/Keep Mine, Format Document, send selection to an agent,
+     Markdown read mode with wikilinks.
+4. Extensions: the same `extension.toml` manifest and JSON protocol, so
+   extensions work on both platforms; install, enable, update, remove.
+5. Paste an image as a temp-file path; drag files onto a pane.
+6. Keyboard shortcuts overlay (`?` and the palette).
+
+### Phase 4: Extras and release
+
+1. Arcade panel and games, ported one at a time.
+2. Translations (Omarchy's 50 languages).
+3. README with screenshots, a GitHub release, and a package in
+   `omarchy-pkgs`.
+
+## Linux and Omarchy additions
+
+Things the Mac app can't do, all optional and off without Omarchy:
+
+- **Waybar module:** a count of agents working and needing you, fed by
+  `cortland-ctl events --follow`, visible from any workspace.
+- **Hyprland focus:** jump to the Cortland window and pane that needs you,
+  from a notification or a global keybinding.
+- **Default terminal:** register with `xdg-terminal-exec` so Cortland can
+  replace foot as the Omarchy terminal.
+- **Live theme:** `omarchy-theme-set` recolors every open pane immediately.
+
+## Dropped from the Mac app
+
+- Sparkle updates (pacman updates the package).
+- Code signing and notarization scripts.
+- Dock bounce (replaced by window urgency and notifications).
+- macOS paths. Logs go to `~/.local/state/cortland/`; config stays in
+  `~/.config/cortland/`.
+
+## Testing
+
+- `bin/test`: Qt Test, run offscreen, for the backend: protocol encoding,
+  hook installer, telemetry parsers, session log scanning, approval policy,
+  git parsing.
+- Reuse the Mac repo's fixtures (`Tests/Fixtures/SessionRecall`) and port the
+  tests that check contracts (IPC messages, hook entries, transcript parsing).
+- A protocol compatibility test: the Mac app's `cortland-ctl` and the Linux
+  one send identical messages.
+- An offscreen QML harness for interaction and screenshots.
+- The engine checklist from phase 0, rerun before each release.
+
+## Risks
+
+1. **Terminal quality.** Throughput, Unicode width, input methods, and
+   full-screen programs need the checklist and benchmarks from the start.
+2. **Renderer polish.** Crisp text at fractional scaling and smooth scrolling
+   in Qt Quick are real work. Budget for it in phase 1.
+3. **Protocol drift from the Mac app.** A shared protocol document and the
+   compatibility test keep them in step.
+4. **Keybinding conflicts with Hyprland.** Check the mapping against the
+   user's bindings, and keep everything configurable.
+5. **libghostty-vt maturity.** 1.0 is recent. The `TerminalCore` interface
+   keeps the fallback open.
+
+## Open decisions
+
+- Socket path: keep `~/.config/cortland/cortland.sock` (shared with the Mac
+  app's hooks and skill), or move to `$XDG_RUNTIME_DIR`. Leaning: keep it.
+- Binary and package name: `cortland` (matching the Mac app's helpers) is
+  the leaning.

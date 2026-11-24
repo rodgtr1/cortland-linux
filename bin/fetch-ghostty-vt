@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Downloads, verifies, and builds libghostty-vt into third_party/ghostty-vt.
+# Uses the official release tarballs (signed with minisign), as Ghostty's
+# PACKAGING-LIBGHOSTTY.md recommends, and builds offline from the deps tarball.
+set -euo pipefail
+
+VERSION="${GHOSTTY_VT_VERSION:-1.0.2}"
+PUBKEY="RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgvlsnYcV"
+BASE="https://release.files.ghostty.org/libghostty-vt/$VERSION"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TP="$ROOT/third_party"
+DL="$TP/download"
+
+# Zig 0.17 is pinned in mise.toml; minisign runs through mise as well so
+# nothing needs installing system-wide.
+ZIG="$(mise -C "$ROOT" which zig)"
+minisign() { mise x minisign@latest -- minisign "$@"; }
+
+mkdir -p "$DL"
+cd "$DL"
+for f in "libghostty-vt-$VERSION.tar.gz" "libghostty-vt-$VERSION-deps.tar.gz" SHA256SUMS; do
+  [ -f "$f" ] || curl -fsSLO "$BASE/$f"
+  [ -f "$f.minisig" ] || curl -fsSLO "$BASE/$f.minisig"
+  minisign -Vq -P "$PUBKEY" -m "$f"
+done
+grep 'tar.gz$' SHA256SUMS | sha256sum -c --ignore-missing --quiet
+
+cd "$TP"
+rm -rf "libghostty-vt-$VERSION" "libghostty-vt-$VERSION-deps" ghostty-vt
+tar -xzf "$DL/libghostty-vt-$VERSION.tar.gz"
+tar -xzf "$DL/libghostty-vt-$VERSION-deps.tar.gz"
+
+# The build cache must start empty (see PACKAGING-LIBGHOSTTY.md).
+CACHE="$(mktemp -d)"
+trap 'rm -rf "$CACHE"' EXIT
+cd "libghostty-vt-$VERSION"
+ZIG_GLOBAL_CACHE_DIR="$CACHE" "$ZIG" build \
+  --prefix "$TP/ghostty-vt" \
+  --system "../libghostty-vt-$VERSION-deps" \
+  -Doptimize=ReleaseFast \
+  -Dcpu=baseline
+echo "libghostty-vt $VERSION installed to $TP/ghostty-vt"

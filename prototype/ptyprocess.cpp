@@ -1,0 +1,96 @@
+#include "ptyprocess.h"
+
+#include <QSocketNotifier>
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <fcntl.h>
+#include <pty.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+Pty::Pty(QObject* parent) : QObject(parent) {}
+
+Pty::~Pty() {
+    if (m_pid > 0) kill(m_pid, SIGHUP);
+    if (m_fd >= 0) close(m_fd);
+}
+
+bool Pty::start(const QString& program, const QStringList& args, int cols, int rows,
+                int pixelWidth, int pixelHeight) {
+    struct winsize ws = {};
+    ws.ws_col = static_cast<unsigned short>(cols);
+    ws.ws_row = static_cast<unsigned short>(rows);
+    ws.ws_xpixel = static_cast<unsigned short>(pixelWidth);
+    ws.ws_ypixel = static_cast<unsigned short>(pixelHeight);
+
+    // Build argv before forking: only async-signal-safe calls are allowed in
+    // the child of a multithreaded process.
+    QByteArray shell = program.isEmpty() ? QByteArray(qgetenv("SHELL")) : program.toLocal8Bit();
+    if (shell.isEmpty()) shell = "/bin/sh";
+    QList<QByteArray> argStorage;
+    argStorage << shell;
+    for (const QString& a : args) argStorage << a.toLocal8Bit();
+    std::vector<char*> argv;
+    for (QByteArray& a : argStorage) argv.push_back(a.data());
+    argv.push_back(nullptr);
+
+    pid_t pid = forkpty(&m_fd, nullptr, nullptr, &ws);
+    if (pid < 0) return false;
+    if (pid == 0) {
+        setenv("TERM", "xterm-256color", 1);
+        setenv("COLORTERM", "truecolor", 1);
+        setenv("TERM_PROGRAM", "cortland", 1);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    m_pid = pid;
+    fcntl(m_fd, F_SETFL, fcntl(m_fd, F_GETFL) | O_NONBLOCK);
+    m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
+    connect(m_notifier, &QSocketNotifier::activated, this, &Pty::onReadable);
+    return true;
+}
+
+void Pty::onReadable() {
+    // Drain up to 1 MiB per wakeup so a flood of output can't starve input
+    // and painting; the notifier fires again for whatever is left.
+    QByteArray chunk;
+    char buf[65536];
+    while (chunk.size() < (1 << 20)) {
+        ssize_t n = ::read(m_fd, buf, sizeof buf);
+        if (n > 0) { chunk.append(buf, n); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        // EOF or EIO: the child closed its side.
+        m_notifier->setEnabled(false);
+        int status = 0;
+        waitpid(m_pid, &status, 0);
+        if (!chunk.isEmpty()) emit output(chunk);
+        emit finished(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return;
+    }
+    if (!chunk.isEmpty()) emit output(chunk);
+}
+
+void Pty::write(const QByteArray& data) { write(data.constData(), size_t(data.size())); }
+
+void Pty::write(const char* data, size_t len) {
+    // The master fd is non-blocking; for the prototype a short spin on EAGAIN
+    // is fine (real input is tiny; large pastes are the only case).
+    while (len > 0 && m_fd >= 0) {
+        ssize_t n = ::write(m_fd, data, len);
+        if (n > 0) { data += n; len -= size_t(n); continue; }
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) { usleep(1000); continue; }
+        break;
+    }
+}
+
+void Pty::resize(int cols, int rows, int pixelWidth, int pixelHeight) {
+    if (m_fd < 0) return;
+    struct winsize ws = {};
+    ws.ws_col = static_cast<unsigned short>(cols);
+    ws.ws_row = static_cast<unsigned short>(rows);
+    ws.ws_xpixel = static_cast<unsigned short>(pixelWidth);
+    ws.ws_ypixel = static_cast<unsigned short>(pixelHeight);
+    ioctl(m_fd, TIOCSWINSZ, &ws);
+}
