@@ -66,6 +66,8 @@ public:
     void resize(int cols, int rows, int cellWidth, int cellHeight, int padding);
     void setPalette(const TerminalPalette& palette);
     void setScrollbackLines(qint64 lines);
+    // The cursor programs reset to: "block", "ibeam" (a bar), or "underline".
+    void setDefaultCursor(const QString& shape, bool blink);
 
     // Input. Each returns the bytes to send to the pty (empty when nothing
     // should be sent in the current mode).

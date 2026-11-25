@@ -1,0 +1,107 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+
+// A thin, quiet tab strip: equal-width tabs, the current one marked with the
+// accent, a close button on hover, middle-click to close, and + at the end.
+Rectangle {
+    id: strip
+
+    property var titles: []
+    property int currentIndex: 0
+
+    signal activated(int index)
+    signal closeRequested(int index)
+    signal newTabRequested()
+
+    implicitHeight: 32
+    color: appTheme.surface
+
+    Row {
+        id: tabs
+        anchors.left: parent.left
+        anchors.right: plus.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+
+        Repeater {
+            model: strip.titles.length
+            delegate: Item {
+                id: tab
+                required property int index
+                readonly property bool selected: index === strip.currentIndex
+                width: tabs.width / Math.max(1, strip.titles.length)
+                height: tabs.height
+
+                Rectangle {
+                    anchors.fill: parent
+                    color: tab.selected ? appTheme.background : hover.hovered ? Qt.lighter(appTheme.surface, 1.15) : "transparent"
+                }
+                Rectangle {
+                    visible: tab.selected
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: 2
+                    color: appTheme.accent
+                }
+                Rectangle {
+                    visible: tab.index > 0 && !tab.selected && tab.index - 1 !== strip.currentIndex
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 1
+                    height: parent.height * 0.45
+                    color: appTheme.muted
+                }
+                Text {
+                    anchors.fill: parent
+                    anchors.leftMargin: 28
+                    anchors.rightMargin: 28
+                    text: strip.titles[tab.index] || qsTr("Shell")
+                    color: appTheme.foreground
+                    opacity: tab.selected ? 1.0 : 0.6
+                    font.pixelSize: 12
+                    elide: Text.ElideMiddle
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                HoverHandler { id: hover }
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    onTapped: strip.activated(tab.index)
+                }
+                TapHandler {
+                    acceptedButtons: Qt.MiddleButton
+                    onTapped: strip.closeRequested(tab.index)
+                }
+                Text {
+                    visible: hover.hovered
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "×"
+                    color: closeHover.hovered ? appTheme.accent : appTheme.foreground
+                    font.pixelSize: 15
+                    HoverHandler { id: closeHover }
+                    TapHandler { onTapped: strip.closeRequested(tab.index) }
+                }
+            }
+        }
+    }
+
+    Text {
+        id: plus
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: 36
+        text: "+"
+        color: plusHover.hovered ? appTheme.accent : appTheme.foreground
+        opacity: plusHover.hovered ? 1 : 0.6
+        font.pixelSize: 17
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        HoverHandler { id: plusHover }
+        TapHandler { onTapped: strip.newTabRequested() }
+    }
+}

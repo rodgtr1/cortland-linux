@@ -14,6 +14,7 @@
 #include <QQmlExpression>
 #include <QQuickWindow>
 #include <QTimer>
+#include <qpa/qwindowsysteminterface.h>
 
 ScriptRunner::ScriptRunner(QQuickWindow* window, QStringList lines)
     : QObject(window), m_window(window), m_lines(std::move(lines)) {
@@ -103,10 +104,10 @@ void ScriptRunner::sendKey(const QString& spec) {
         text = QChar(k);
         if (!(kc.keyboardModifiers() & Qt::ShiftModifier)) text = text.toLower();
     }
-    // Sent to the window so application shortcuts see it first, as with a
-    // real key press.
-    QKeyEvent press(QEvent::KeyPress, k, kc.keyboardModifiers(), text);
-    QKeyEvent release(QEvent::KeyRelease, k, kc.keyboardModifiers(), text);
-    QCoreApplication::sendEvent(m_window, &press);
-    QCoreApplication::sendEvent(m_window, &release);
+    // Delivered through the window-system input path, exactly like a real
+    // key press, so application shortcuts get first refusal.
+    QWindowSystemInterface::handleKeyEvent<QWindowSystemInterface::SynchronousDelivery>(
+        m_window, QEvent::KeyPress, k, kc.keyboardModifiers(), text);
+    QWindowSystemInterface::handleKeyEvent<QWindowSystemInterface::SynchronousDelivery>(
+        m_window, QEvent::KeyRelease, k, kc.keyboardModifiers(), text);
 }

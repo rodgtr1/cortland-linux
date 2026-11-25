@@ -9,6 +9,9 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
     ../src/boxdrawing.h \
+    ../src/config.h \
+    ../src/panelayout.h \
+    ../src/sessionstore.h \
     ../src/keymap.h \
     ../src/terminalcore.h \
     ../src/theme.h \
@@ -17,6 +20,9 @@ HEADERS += \
 SOURCES += \
     cortland_tests.cpp \
     ../src/boxdrawing.cpp \
+    ../src/config.cpp \
+    ../src/panelayout.cpp \
+    ../src/sessionstore.cpp \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \
     ../src/theme.cpp \

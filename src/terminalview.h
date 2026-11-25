@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QQuickItem>
 #include <QStringList>
+#include <QSet>
 #include <QTimer>
 
 #include "terminalcore.h"
@@ -42,6 +43,13 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
     Q_PROPERTY(qint64 scrollbackLines READ scrollbackLines WRITE setScrollbackLines)
     Q_PROPERTY(bool cursorBlink READ cursorBlink WRITE setCursorBlink)
+    Q_PROPERTY(QString cursorShape READ cursorShape WRITE setCursorShape)
+    Q_PROPERTY(qreal backgroundOpacity READ backgroundOpacity WRITE setBackgroundOpacity)
+    Q_PROPERTY(bool clipboardWrite MEMBER m_clipboardWrite)
+    Q_PROPERTY(bool allowHyperlinks MEMBER m_allowHyperlinks)
+    Q_PROPERTY(QString shellProgram MEMBER m_shellProgram)
+    Q_PROPERTY(QStringList shellArgs MEMBER m_shellArgs)
+    Q_PROPERTY(bool dimmed READ dimmed WRITE setDimmed)
 
 public:
     explicit TerminalView(QQuickItem* parent = nullptr);
@@ -74,7 +82,13 @@ public:
     qint64 scrollbackLines() const { return m_scrollbackLines; }
     void setScrollbackLines(qint64 lines);
     bool cursorBlink() const { return m_cursorBlinkEnabled; }
-    void setCursorBlink(bool on) { m_cursorBlinkEnabled = on; }
+    void setCursorBlink(bool on);
+    QString cursorShape() const { return m_cursorShape; }
+    void setCursorShape(const QString& shape);
+    qreal backgroundOpacity() const { return m_opacity; }
+    void setBackgroundOpacity(qreal o);
+    bool dimmed() const { return m_dimmed; }
+    void setDimmed(bool d);
 
     TerminalCore* core() const { return m_core; }
     Pty* pty() const { return m_pty; }
@@ -89,6 +103,10 @@ public:
     Q_INVOKABLE QString visibleText() const;
     Q_INVOKABLE void zoom(qreal delta);
     Q_INVOKABLE void resetZoom();
+    // True when something other than the shell is in the foreground, so
+    // closing the pane would interrupt it.
+    Q_INVOKABLE bool hasRunningProcess() const;
+    Q_INVOKABLE QString foregroundProcess() const;
 
 signals:
     void titleChanged();
@@ -173,5 +191,15 @@ private:
     QTimer m_blinkTimer;
     QString m_preedit;
     QHash<char32_t, bool> m_safeCache;
+    // Keys whose press reached the program; a release is sent only for these,
+    // so a key that triggered an app shortcut never reports a stray release.
+    QSet<int> m_pressedKeys;
     quint64 m_cursorBlinkGeneration = 0;
+    QString m_cursorShape = "block";
+    qreal m_opacity = 1.0;
+    bool m_dimmed = false;
+    bool m_clipboardWrite = true;
+    bool m_allowHyperlinks = true;
+    QString m_shellProgram;
+    QStringList m_shellArgs;
 };

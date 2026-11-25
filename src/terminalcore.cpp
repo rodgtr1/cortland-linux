@@ -129,6 +129,14 @@ void TerminalCore::setScrollbackLines(qint64 lines) {
     ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &n);
 }
 
+void TerminalCore::setDefaultCursor(const QString& shape, bool blink) {
+    GhosttyCursorStyle style = shape == "ibeam" || shape == "bar" ? GHOSTTY_CURSOR_STYLE_BAR
+                             : shape == "underline"              ? GHOSTTY_CURSOR_STYLE_UNDERLINE
+                                                                 : GHOSTTY_CURSOR_STYLE_BLOCK;
+    ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &style);
+    ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink);
+}
+
 QByteArray TerminalCore::encodeKey(GhosttyKey key, GhosttyMods mods, GhosttyKeyAction action,
                                    const QString& text, uint32_t unshiftedCodepoint, bool composing) {
     // The encoder copies the terminal's keyboard modes (kitty flags, cursor

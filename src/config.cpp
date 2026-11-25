@@ -1,0 +1,203 @@
+#include "config.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
+
+#define TOML_EXCEPTIONS 0
+#include <toml++/toml.hpp>
+
+namespace {
+
+QVariant toVariant(const toml::node& node) {
+    if (auto t = node.as_table()) {
+        QVariantMap map;
+        for (auto&& [k, v] : *t) map.insert(QString::fromUtf8(k.str().data(), qsizetype(k.str().size())), toVariant(v));
+        return map;
+    }
+    if (auto a = node.as_array()) {
+        QVariantList list;
+        for (auto&& v : *a) list << toVariant(v);
+        return list;
+    }
+    if (auto s = node.as_string()) return QString::fromStdString(s->get());
+    if (auto i = node.as_integer()) return qint64(i->get());
+    if (auto f = node.as_floating_point()) return f->get();
+    if (auto b = node.as_boolean()) return b->get();
+    return {};
+}
+
+} // namespace
+
+Config::Config(const QString& path, QObject* parent)
+    : QObject(parent),
+      m_path(path.isEmpty() ? QDir::homePath() + "/.config/cortland/config.toml" : path) {
+    if (!QFileInfo::exists(m_path)) {
+        QDir().mkpath(QFileInfo(m_path).absolutePath());
+        QSaveFile f(m_path);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(defaultText().toUtf8());
+            f.commit();
+        }
+    }
+    m_debounce.setSingleShot(true);
+    m_debounce.setInterval(100);
+    connect(&m_debounce, &QTimer::timeout, this, &Config::reload);
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, [this] { m_debounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
+    reload();
+}
+
+bool Config::parse(const QByteArray& text, QVariantMap& out, QString& error) {
+    toml::parse_result result = toml::parse(std::string_view(text.constData(), size_t(text.size())));
+    if (!result) {
+        const auto& e = result.error();
+        error = QStringLiteral("line %1: %2")
+                    .arg(e.source().begin.line)
+                    .arg(QString::fromUtf8(e.description().data(), qsizetype(e.description().size())));
+        return false;
+    }
+    out = toVariant(result.table()).toMap();
+    error.clear();
+    return true;
+}
+
+void Config::watch() {
+    // Editors save by replacing the file, which drops it from the watch;
+    // watching the directory too re-arms it.
+    const auto paths = m_watcher.files() + m_watcher.directories();
+    if (!paths.isEmpty()) m_watcher.removePaths(paths);
+    const QString dir = QFileInfo(m_path).absolutePath();
+    if (QFileInfo::exists(dir)) m_watcher.addPath(dir);
+    if (QFileInfo::exists(m_path)) m_watcher.addPath(m_path);
+}
+
+void Config::reload() {
+    watch();
+    QFile f(m_path);
+    QVariantMap values;
+    QString error;
+    if (f.open(QIODevice::ReadOnly)) {
+        if (!parse(f.readAll(), values, error)) {
+            // Keep the last good values; say what is wrong.
+            if (error != m_error) {
+                m_error = error;
+                emit errorChanged();
+            }
+            return;
+        }
+    }
+    if (!m_error.isEmpty()) {
+        m_error.clear();
+        emit errorChanged();
+    }
+    if (values == m_values) return;
+    m_values = values;
+    emit changed();
+}
+
+QVariant Config::value(const QString& section, const QString& key, const QVariant& fallback) const {
+    const QVariantMap s = m_values.value(section).toMap();
+    return s.contains(key) ? s.value(key) : fallback;
+}
+
+QString Config::str(const char* section, const char* key, const QString& fallback) const {
+    const QVariant v = value(section, key);
+    return v.typeId() == QMetaType::QString ? v.toString() : fallback;
+}
+
+qreal Config::num(const char* section, const char* key, qreal fallback) const {
+    const QVariant v = value(section, key);
+    bool ok = false;
+    const qreal n = v.toDouble(&ok);
+    return ok && v.typeId() != QMetaType::QString && v.typeId() != QMetaType::Bool ? n : fallback;
+}
+
+bool Config::flag(const char* section, const char* key, bool fallback) const {
+    const QVariant v = value(section, key);
+    return v.typeId() == QMetaType::Bool ? v.toBool() : fallback;
+}
+
+QStringList Config::shellArgs() const {
+    QStringList out;
+    for (const QVariant& v : value("shell", "args").toList()) out << v.toString();
+    return out;
+}
+
+QString Config::defaultText() {
+    return QStringLiteral(R"(# Cortland configuration: ~/.config/cortland/config.toml
+#
+# Every key is listed with its default value. Changes apply live, without a
+# restart. A file that fails to parse is ignored until it parses again, so a
+# half-saved edit never resets your settings. The schema matches Cortland on
+# macOS, so the same file works on both; keys that only apply to one
+# platform are ignored on the other.
+
+[theme]
+# name: "omarchy" follows the current Omarchy theme live (colors.toml).
+#   Without Omarchy, Cortland uses Tokyo Night.
+name = "omarchy"
+
+[font]
+# family: any monospace font; "" uses the system monospace font (Omarchy
+#   points it at the font picked with omarchy-font-set).
+family = ""
+# size: points.
+size = 13
+# bold_is_bright: true | false. Bold text uses bright palette colors.
+bold_is_bright = false
+
+[cursor]
+# shape: "block" | "ibeam" | "underline". Programs can still change it.
+shape = "block"
+# blink: true | false
+blink = true
+
+[window]
+# padding: pixels of inset around the terminal content.
+padding = 14
+# opacity: 0.1 to 1.0. Omarchy's Hyprland rules already make windows
+#   translucent, so 1.0 avoids applying it twice.
+opacity = 1.0
+
+[behavior]
+# scrollback_lines: integer; -1 for unlimited.
+scrollback_lines = 10000
+# allow_hyperlinks: true | false. Ctrl+click opens links.
+allow_hyperlinks = true
+# clipboard_write: true | false. Lets programs copy to the clipboard (OSC 52).
+clipboard_write = true
+# restore_session: true | false. Restores tabs, splits, and directories.
+restore_session = true
+# confirm_close: true | false. Asks before closing a tab or pane that is
+#   running something other than the shell.
+confirm_close = true
+
+[shell]
+# program: shell path; "" uses $SHELL.
+program = ""
+# args: array of strings passed to the shell, e.g. ["-l"].
+args = []
+# default_cwd: starting directory for new tabs; "~" is home.
+default_cwd = "~"
+
+[approval]
+# mode: "ask" | "auto" | "review" | "bypass". See the Mac README; applies to
+#   the next agent started in a pane.
+mode = "ask"
+auto_allow = []
+always_ask = []
+worktree_auto_approve = false
+
+[notifications]
+# Desktop notifications when an agent needs you or finishes. Off by default.
+enabled = false
+needs_input = false
+finished = false
+command_failed = false
+long_running_command = false
+long_running_threshold_seconds = 30
+background_grace_seconds = 0
+)");
+}

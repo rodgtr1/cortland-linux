@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Layouts
 import Cortland
 
 ApplicationWindow {
@@ -10,28 +11,242 @@ ApplicationWindow {
     minimumWidth: 400
     minimumHeight: 240
     visible: true
-    title: pane.title.length > 0 ? pane.title : "Cortland"
-    color: theme.background
+    title: currentGrid && currentGrid.title.length > 0 ? currentGrid.title : "Cortland"
+    // Transparent only when the config asks for translucency, so Hyprland's
+    // own opacity rules aren't doubled by default.
+    color: config.opacity < 1 ? "transparent" : appTheme.background
 
-    Material.theme: theme.dark ? Material.Dark : Material.Light
-    Material.accent: theme.accent
-    Material.roundedScale: theme.radius
+    Material.theme: appTheme.dark ? Material.Dark : Material.Light
+    Material.accent: appTheme.accent
+    Material.roundedScale: appTheme.radius
 
-    Item {
+    property int nextPane: 1
+    property int nextTab: 1
+    // Tab state handed to a PaneGrid when its delegate is created.
+    property var pendingTabs: ({})
+    property bool closingConfirmed: false
+    readonly property var currentGrid: grids.count > 0 ? grids.itemAt(stack.currentIndex) : null
+    readonly property var tabTitles: {
+        const out = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            out.push(g ? g.title : "")
+        }
+        return out
+    }
+
+    ListModel { id: tabs }
+
+    function newPaneId() { return "pane-" + nextPane++ }
+
+    // "~" is expanded by the pane when it starts the shell.
+    function expandHome(path) { return path }
+
+    // Opens a tab. `state` is a saved tab ({tree, panes, activePane, title})
+    // or empty for a fresh one running `command` in `cwd`.
+    function openTab(state, cwd, command, select) {
+        const tabId = "tab-" + nextTab++
+        if (!state || !state.tree) {
+            const paneId = newPaneId()
+            const panes = {}
+            panes[paneId] = { cwd: cwd || "", command: command || "" }
+            state = { tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }
+        }
+        pendingTabs[tabId] = state
+        tabs.append({ tabId: tabId })
+        if (select !== false) stack.currentIndex = tabs.count - 1
+    }
+
+    function newTab() {
+        const from = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
+        openTab(null, from || expandHome(config.defaultCwd), "")
+    }
+
+    function selectTab(i) {
+        if (i >= 0 && i < tabs.count) stack.currentIndex = i
+    }
+
+    function removeTab(i) {
+        if (i < 0 || i >= tabs.count) return
+        tabs.remove(i)
+        if (tabs.count === 0) {
+            saveSession()
+            Qt.quit()
+            return
+        }
+        stack.currentIndex = Math.min(i, tabs.count - 1)
+    }
+
+    // Asks first when closing would interrupt something running.
+    function confirmThen(processes, message, action) {
+        if (!config.confirmClose || processes.length === 0) {
+            action()
+            return
+        }
+        confirm.message = message.arg(processes.join(", "))
+        confirm.action = action
+        confirm.open()
+    }
+
+    function closeTab(i) {
+        const g = grids.itemAt(i)
+        if (!g) return
+        confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."), () => removeTab(i))
+    }
+
+    function closePane() {
+        const g = currentGrid
+        if (!g || !g.activeView) return
+        const v = g.activeView
+        const id = g.activePane
+        confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
+                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id))
+    }
+
+    function sessionState() {
+        const out = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (g && paneLayout.count(g.tree) > 0) out.push(g.sessionState())
+        }
+        return { tabs: out, activeTab: stack.currentIndex }
+    }
+
+    function saveSession() {
+        if (config.restoreSession && (!launch.scripted || launch.sessionTest)) session.save(sessionState())
+    }
+
+    function restoreSession() {
+        const saved = session.load()
+        if (!saved.tabs || saved.tabs.length === 0) return false
+        // Pane ids from the file are kept, so the counter starts above them.
+        for (const tab of saved.tabs)
+            for (const id of paneLayout.panes(tab.tree)) {
+                const n = parseInt(id.replace("pane-", ""))
+                if (n >= nextPane) nextPane = n + 1
+            }
+        for (const tab of saved.tabs) openTab(tab, "", "", false)
+        selectTab(Math.min(saved.activeTab || 0, tabs.count - 1))
+        return true
+    }
+
+    Component.onCompleted: {
+        const fresh = launch.command.length > 0 || launch.directory.length > 0 || (launch.scripted && !launch.sessionTest)
+        if (fresh || !config.restoreSession || !restoreSession())
+            openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
+    }
+
+    onClosing: (close) => {
+        if (closingConfirmed) {
+            saveSession()
+            return
+        }
+        let running = []
+        for (let i = 0; i < grids.count; ++i) running = running.concat(grids.itemAt(i).runningProcesses())
+        if (config.confirmClose && running.length > 0) {
+            close.accepted = false
+            confirm.message = qsTr("Quit Cortland? It is still running %1.").arg(running.join(", "))
+            confirm.action = () => { win.closingConfirmed = true; win.close() }
+            confirm.open()
+            return
+        }
+        saveSession()
+    }
+
+    // --- shortcuts ---------------------------------------------------------------
+    Shortcut { sequence: "Ctrl+Shift+T"; context: Qt.ApplicationShortcut; onActivated: win.newTab() }
+    Shortcut { sequence: "Ctrl+Shift+W"; context: Qt.ApplicationShortcut; onActivated: win.closeTab(stack.currentIndex) }
+    Shortcut { sequence: "Ctrl+Shift+Alt+W"; context: Qt.ApplicationShortcut; onActivated: win.closePane() }
+    Shortcut { sequence: "Ctrl+Shift+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) }
+    Shortcut { sequence: "Ctrl+Shift+Alt+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) }
+    Shortcut { sequences: ["Ctrl+Tab", "Ctrl+PgDown"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex + 1) % tabs.count) }
+    Shortcut { sequences: ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex - 1 + tabs.count) % tabs.count) }
+    Shortcut { sequences: ["Ctrl+Shift+]", "Ctrl+}"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(1) }
+    Shortcut { sequences: ["Ctrl+Shift+[", "Ctrl+{"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(-1) }
+    Shortcut { sequence: "Ctrl+Alt+Left"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("left") }
+    Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("right") }
+    Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("up") }
+    Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("down") }
+    Instantiator {
+        model: 9
+        delegate: Shortcut {
+            required property int index
+            sequence: "Alt+" + (index + 1)
+            context: Qt.ApplicationShortcut
+            // Alt+9 is the last tab, as in browsers.
+            onActivated: win.selectTab(index === 8 ? tabs.count - 1 : index)
+        }
+    }
+
+    // --- layout ------------------------------------------------------------------
+    ColumnLayout {
         anchors.fill: parent
+        spacing: 0
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
-        TerminalView {
-            id: pane
-            objectName: "pane"
-            anchors.fill: parent
-            focus: true
-            theme: theme
-            command: launch.command
-            workingDirectory: launch.directory
-            onFinished: if (!launch.scripted) Qt.quit()
-            onLinkActivated: (url) => Qt.openUrlExternally(url)
+        TabStrip {
+            Layout.fillWidth: true
+            visible: tabs.count > 1
+            titles: win.tabTitles
+            currentIndex: stack.currentIndex
+            onActivated: (i) => win.selectTab(i)
+            onCloseRequested: (i) => win.closeTab(i)
+            onNewTabRequested: win.newTab()
         }
+
+        StackLayout {
+            id: stack
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            Repeater {
+                id: grids
+                model: tabs
+                delegate: PaneGrid {
+                    id: grid
+                    required property string tabId
+                    required property int index
+                    current: StackLayout.isCurrentItem
+
+                    Component.onCompleted: {
+                        const state = win.pendingTabs[tabId]
+                        delete win.pendingTabs[tabId]
+                        const ids = paneLayout.panes(state.tree)
+                        for (const id of ids) {
+                            const p = (state.panes || {})[id] || {}
+                            addPane(id, p.cwd || "", p.command || "")
+                        }
+                        customTitle = state.title || ""
+                        activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
+                        tree = state.tree
+                    }
+                    onEmptied: win.removeTab(index)
+                    onPaneFinished: (paneId) => removePane(paneId)
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: confirm
+        property string message: ""
+        property var action: null
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Still running")
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        Label {
+            text: confirm.message
+            wrapMode: Text.WordWrap
+            width: Math.min(420, win.width - 80)
+        }
+        onAccepted: if (action) action()
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+    }
+
+    Connections {
+        target: Qt.application
+        function onAboutToQuit() { win.saveSession() }
     }
 }

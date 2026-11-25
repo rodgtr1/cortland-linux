@@ -20,6 +20,7 @@
 #include <QTextLayout>
 #include <QUrl>
 #include <cmath>
+#include <unistd.h>
 
 namespace {
 
@@ -148,8 +149,9 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
         m_oscDirectory = path;
         emit workingDirectoryChanged();
     });
-    connect(m_core, &TerminalCore::clipboardWrite, this,
-            [](const QString& t) { QGuiApplication::clipboard()->setText(t); });
+    connect(m_core, &TerminalCore::clipboardWrite, this, [this](const QString& t) {
+        if (m_clipboardWrite) QGuiApplication::clipboard()->setText(t);
+    });
     connect(m_core, &TerminalCore::bell, this, &TerminalView::bell);
     connect(m_core, &TerminalCore::unknownOsc, this,
             [this](const QByteArray& c) { emit unknownOsc(QString::fromUtf8(c)); });
@@ -217,6 +219,37 @@ void TerminalView::applyTheme() {
     requestFrame();
 }
 
+void TerminalView::setCursorBlink(bool on) {
+    m_cursorBlinkEnabled = on;
+    m_core->setDefaultCursor(m_cursorShape, on);
+    resetBlink();
+}
+
+void TerminalView::setCursorShape(const QString& shape) {
+    m_cursorShape = shape;
+    m_core->setDefaultCursor(shape, m_cursorBlinkEnabled);
+    requestFrame();
+}
+
+void TerminalView::setBackgroundOpacity(qreal o) {
+    m_opacity = std::clamp(o, 0.0, 1.0);
+    update();
+}
+
+void TerminalView::setDimmed(bool d) {
+    if (d == m_dimmed) return;
+    m_dimmed = d;
+    update();
+}
+
+bool TerminalView::hasRunningProcess() const {
+    if (!m_running) return false;
+    const pid_t pgid = tcgetpgrp(m_pty->fd());
+    return pgid > 0 && pgid != m_pty->pid();
+}
+
+QString TerminalView::foregroundProcess() const { return m_running ? m_pty->foregroundProcessName() : QString(); }
+
 void TerminalView::setScrollbackLines(qint64 lines) {
     m_scrollbackLines = lines;
     m_core->setScrollbackLines(lines);
@@ -278,12 +311,13 @@ void TerminalView::relayout() {
 void TerminalView::start() {
     if (m_started) return;
     m_started = true;
-    QStringList args;
-    QString program;
+    QStringList args = m_shellArgs;
+    QString program = m_shellProgram;
     if (!m_command.isEmpty()) {
+        args.clear();
         // A command runs through the login shell, so PATH and aliases match
         // what the person gets when they type it.
-        program = QString::fromLocal8Bit(qgetenv("SHELL"));
+        if (program.isEmpty()) program = QString::fromLocal8Bit(qgetenv("SHELL"));
         if (program.isEmpty()) program = QStringLiteral("/bin/sh");
         args << QStringLiteral("-lc") << m_command;
     }
@@ -385,7 +419,7 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     std::vector<Quad> back;
     std::vector<Quad> front;
     back.reserve(512);
-    back.push_back({QRectF(0, 0, width(), height()), f.background});
+    back.push_back({QRectF(0, 0, width(), height()), f.background, m_opacity});
 
     QVector<boxdrawing::Piece> pieces;
     for (int y = 0; y < f.rows_.size(); ++y) {
@@ -400,7 +434,8 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
             while (x < cells.size() && (cells[x].hasBg || cells[x].selected) &&
                    (cells[x].selected ? f.selection : cells[x].bg) == color)
                 ++x;
-            back.push_back({QRectF(ox + start * m_cellW, top, (x - start) * m_cellW, m_cellH), color});
+            back.push_back({QRectF(ox + start * m_cellW, top, (x - start) * m_cellW, m_cellH), color,
+                            color == f.background ? m_opacity : 1.0});
         }
         // Procedural glyphs and decorations.
         for (int x = 0; x < cells.size(); ++x) {
@@ -445,6 +480,8 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
             }
         }
     }
+    // Inactive panes recede slightly, so the focused one is easy to find.
+    if (m_dimmed) front.push_back({QRectF(0, 0, width(), height()), f.background, 0.35});
     fillGeometry(root->background, back);
     fillGeometry(root->foreground, front);
 
@@ -594,6 +631,8 @@ bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
     if (key == GHOSTTY_KEY_UNIDENTIFIED && text.isEmpty()) return false;
     const QByteArray bytes =
         m_core->encodeKey(key, keymap::mods(e->modifiers()), action, text, keymap::unshiftedCodepoint(e));
+    if (qEnvironmentVariableIsSet("CORTLAND_DEBUG_KEYS"))
+        qInfo() << "key" << e->key() << e->modifiers() << "action" << int(action) << "->" << bytes;
     if (bytes.isEmpty()) return action == GHOSTTY_KEY_ACTION_RELEASE || key != GHOSTTY_KEY_UNIDENTIFIED;
     if (action != GHOSTTY_KEY_ACTION_RELEASE) {
         if (!m_scroll.atBottom()) m_core->scrollToBottom();
@@ -631,12 +670,15 @@ void TerminalView::keyPressEvent(QKeyEvent* e) {
         default: break;
         }
     }
-    if (!sendKey(e, e->isAutoRepeat() ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS))
+    if (sendKey(e, e->isAutoRepeat() ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS))
+        m_pressedKeys.insert(int(keymap::physicalKey(e)));
+    else
         QQuickItem::keyPressEvent(e);
 }
 
 void TerminalView::keyReleaseEvent(QKeyEvent* e) {
     if (e->isAutoRepeat()) return;
+    if (!m_pressedKeys.remove(int(keymap::physicalKey(e)))) return;
     sendKey(e, GHOSTTY_KEY_ACTION_RELEASE);
 }
 
@@ -730,7 +772,7 @@ void TerminalView::mousePressEvent(QMouseEvent* e) {
     if (reportMouse(GHOSTTY_MOUSE_ACTION_PRESS, e->button(), e->modifiers(), e->position(), e->buttons()))
         return;
     const QPoint cell = cellAt(e->position());
-    if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier)) {
+    if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier) && m_allowHyperlinks) {
         const QString url = linkAt(cell);
         if (!url.isEmpty()) {
             emit linkActivated(url);
@@ -829,6 +871,7 @@ void TerminalView::focusOutEvent(QFocusEvent* e) {
     const QByteArray b = m_core->encodeFocus(false);
     if (!b.isEmpty()) m_pty->write(b);
     m_blinkTimer.stop();
+    m_pressedKeys.clear();
     m_blinkOn = true;
     update();
 }

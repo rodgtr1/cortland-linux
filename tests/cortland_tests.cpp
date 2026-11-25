@@ -5,6 +5,9 @@
 #include <QtTest>
 
 #include "boxdrawing.h"
+#include "config.h"
+#include "panelayout.h"
+#include "sessionstore.h"
 #include "keymap.h"
 #include "terminalcore.h"
 #include "theme.h"
@@ -201,6 +204,116 @@ private slots:
         core.feed("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ plain");
         QCOMPARE(core.hyperlinkAt(QPoint(1, 0)), QString("https://example.com"));
         QVERIFY(core.hyperlinkAt(QPoint(6, 0)).isEmpty());
+    }
+
+
+    // --- pane layout -------------------------------------------------------------------
+
+    void layoutSplitsAndNests() {
+        QVariantMap t = PaneLayout::leaf("a");
+        t = PaneLayout::split(t, "a", "row", "b");
+        QCOMPARE(PaneLayout::panes(t), QStringList({"a", "b"}));
+        // Same direction adds a sibling and evens the sizes.
+        t = PaneLayout::split(t, "b", "row", "c");
+        QCOMPARE(t["children"].toList().size(), 3);
+        QCOMPARE(t["sizes"].toList()[0].toDouble(), 1.0 / 3);
+        // Across the direction nests.
+        t = PaneLayout::split(t, "c", "column", "d");
+        QCOMPARE(PaneLayout::panes(t), QStringList({"a", "b", "c", "d"}));
+        QCOMPARE(t["children"].toList()[2].toMap()["split"].toString(), QString("column"));
+        // Four is the limit.
+        QCOMPARE(PaneLayout::split(t, "a", "row", "e"), t);
+        QVERIFY(PaneLayout::valid(t));
+    }
+
+    void layoutRemovesAndCollapses() {
+        QVariantMap t = PaneLayout::split(PaneLayout::leaf("a"), "a", "row", "b");
+        t = PaneLayout::split(t, "b", "column", "c");
+        t = PaneLayout::remove(t, "c");
+        QCOMPARE(PaneLayout::panes(t), QStringList({"a", "b"}));
+        QCOMPARE(t["children"].toList()[1].toMap()["pane"].toString(), QString("b"));  // collapsed
+        t = PaneLayout::remove(t, "a");
+        QCOMPARE(t, PaneLayout::leaf("b"));
+        QVERIFY(PaneLayout::remove(t, "b").isEmpty());
+    }
+
+    void layoutPlacesPanesAndDividers() {
+        QVariantMap t = PaneLayout::split(PaneLayout::leaf("a"), "a", "row", "b");
+        const QVariantMap r = PaneLayout::rects(t, 101, 50, 1);
+        QCOMPARE(r["a"].toMap()["x"].toDouble(), 0.0);
+        QCOMPARE(r["a"].toMap()["width"].toDouble(), 50.0);
+        QCOMPARE(r["b"].toMap()["x"].toDouble(), 51.0);
+        QCOMPARE(r["b"].toMap()["width"].toDouble(), 50.0);
+        const QVariantList d = PaneLayout::dividers(t, 101, 50, 1);
+        QCOMPARE(d.size(), 1);
+        QVERIFY(d[0].toMap()["vertical"].toBool());
+        t = PaneLayout::resize(t, {}, 0, 0.25);
+        QCOMPARE(t["sizes"].toList()[0].toDouble(), 0.25);
+        QCOMPARE(PaneLayout::neighbor(t, "a", "right"), QString("b"));
+        QCOMPARE(PaneLayout::neighbor(t, "a", "left"), QString());
+        QCOMPARE(PaneLayout::cycle(t, "b", 1), QString("a"));
+    }
+
+    void layoutRejectsBadTrees() {
+        QVERIFY(!PaneLayout::valid({}));
+        QVERIFY(!PaneLayout::valid(QVariantMap{{"split", "row"}, {"children", QVariantList{PaneLayout::leaf("a")}}}));
+        QVERIFY(!PaneLayout::valid(QVariantMap{{"split", "row"},
+                                               {"children", QVariantList{PaneLayout::leaf("a"), PaneLayout::leaf("a")}}}));
+    }
+
+    // --- config ---------------------------------------------------------------------------
+
+    void configWritesDefaultsAndReads() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/sub/config.toml";
+        Config config(path);
+        QVERIFY(QFile::exists(path));
+        QVERIFY(config.error().isEmpty());
+        QCOMPARE(config.padding(), 14);
+        QCOMPARE(config.cursorShape(), QString("block"));
+        QVERIFY(config.restoreSession());
+        QCOMPARE(config.value("approval", "mode").toString(), QString("ask"));
+    }
+
+    void configKeepsLastGoodValuesOnError() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        write(path, "[font]\nsize = 15\n");
+        Config config(path);
+        QCOMPARE(config.fontSize(), 15.0);
+        write(path, "[font]\nsize = = broken\n");
+        QTRY_VERIFY(!config.error().isEmpty());
+        QCOMPARE(config.fontSize(), 15.0);
+        write(path, "[font]\nsize = 16\n");
+        QTRY_COMPARE(config.fontSize(), 16.0);
+        QVERIFY(config.error().isEmpty());
+    }
+
+    // --- session --------------------------------------------------------------------------
+
+    void sessionRoundTrips() {
+        QTemporaryDir dir;
+        SessionStore store(dir.path() + "/state/session.json");
+        const QVariantMap tree = PaneLayout::split(PaneLayout::leaf("pane-1"), "pane-1", "row", "pane-2");
+        QVariantMap tab{{"tree", tree}, {"activePane", "pane-2"},
+                        {"panes", QVariantMap{{"pane-1", QVariantMap{{"cwd", "/tmp"}}}}}};
+        QVERIFY(store.save({{"tabs", QVariantList{tab}}, {"activeTab", 0}}));
+        const QVariantMap loaded = store.load();
+        QCOMPARE(loaded["tabs"].toList().size(), 1);
+        QCOMPARE(loaded["tabs"].toList()[0].toMap()["tree"].toMap(), tree);
+    }
+
+    void sessionSetsAsideUnreadableFiles() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/session.json";
+        write(path, "{not json");
+        SessionStore store(path);
+        QVERIFY(store.load().isEmpty());
+        QVERIFY(QFile::exists(path + ".bak"));
+        // An empty session is valid and left in place.
+        QVERIFY(store.save({{"tabs", QVariantList{}}}));
+        QVERIFY(store.load().isEmpty());
+        QVERIFY(QFile::exists(path));
     }
 
 private:

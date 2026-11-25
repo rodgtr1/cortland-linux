@@ -1,0 +1,78 @@
+#pragma once
+
+#include <QFileSystemWatcher>
+#include <QObject>
+#include <QStringList>
+#include <QTimer>
+#include <QVariantMap>
+
+// ~/.config/cortland/config.toml, the same schema as the Mac app, reloaded
+// live. A file that fails to parse is ignored (the last good values stay)
+// until it parses again, so a half-saved edit never resets anything.
+class Config : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString fontFamily READ fontFamily NOTIFY changed)
+    Q_PROPERTY(qreal fontSize READ fontSize NOTIFY changed)
+    Q_PROPERTY(QString cursorShape READ cursorShape NOTIFY changed)
+    Q_PROPERTY(bool cursorBlink READ cursorBlink NOTIFY changed)
+    Q_PROPERTY(int padding READ padding NOTIFY changed)
+    Q_PROPERTY(qreal opacity READ opacity NOTIFY changed)
+    Q_PROPERTY(qint64 scrollbackLines READ scrollbackLines NOTIFY changed)
+    Q_PROPERTY(bool allowHyperlinks READ allowHyperlinks NOTIFY changed)
+    Q_PROPERTY(bool clipboardWrite READ clipboardWrite NOTIFY changed)
+    Q_PROPERTY(bool restoreSession READ restoreSession NOTIFY changed)
+    Q_PROPERTY(bool confirmClose READ confirmClose NOTIFY changed)
+    Q_PROPERTY(QString shellProgram READ shellProgram NOTIFY changed)
+    Q_PROPERTY(QStringList shellArgs READ shellArgs NOTIFY changed)
+    Q_PROPERTY(QString defaultCwd READ defaultCwd NOTIFY changed)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
+    Q_PROPERTY(QString path READ path CONSTANT)
+
+public:
+    // `path` defaults to ~/.config/cortland/config.toml; a missing file is
+    // created with every key and its default, commented.
+    explicit Config(const QString& path = {}, QObject* parent = nullptr);
+
+    QString fontFamily() const { return str("font", "family", ""); }
+    qreal fontSize() const { return num("font", "size", 13); }
+    QString cursorShape() const { return str("cursor", "shape", "block"); }
+    bool cursorBlink() const { return flag("cursor", "blink", true); }
+    int padding() const { return int(num("window", "padding", 14)); }
+    qreal opacity() const { return std::clamp(num("window", "opacity", 1.0), 0.1, 1.0); }
+    qint64 scrollbackLines() const { return qint64(num("behavior", "scrollback_lines", 10000)); }
+    bool allowHyperlinks() const { return flag("behavior", "allow_hyperlinks", true); }
+    bool clipboardWrite() const { return flag("behavior", "clipboard_write", true); }
+    bool restoreSession() const { return flag("behavior", "restore_session", true); }
+    bool confirmClose() const { return flag("behavior", "confirm_close", true); }
+    QString shellProgram() const { return str("shell", "program", ""); }
+    QStringList shellArgs() const;
+    QString defaultCwd() const { return str("shell", "default_cwd", "~"); }
+    QString error() const { return m_error; }
+    QString path() const { return m_path; }
+
+    // Any value by section and key, for settings read elsewhere.
+    Q_INVOKABLE QVariant value(const QString& section, const QString& key, const QVariant& fallback = {}) const;
+    QVariantMap section(const QString& name) const { return m_values.value(name).toMap(); }
+
+    static QString defaultText();
+    // Parses TOML into nested maps; returns false (and sets `error`) on a
+    // syntax error.
+    static bool parse(const QByteArray& text, QVariantMap& out, QString& error);
+
+signals:
+    void changed();
+    void errorChanged();
+
+private:
+    void reload();
+    void watch();
+    QString str(const char* section, const char* key, const QString& fallback) const;
+    qreal num(const char* section, const char* key, qreal fallback) const;
+    bool flag(const char* section, const char* key, bool fallback) const;
+
+    QString m_path;
+    QVariantMap m_values;
+    QString m_error;
+    QFileSystemWatcher m_watcher;
+    QTimer m_debounce;
+};

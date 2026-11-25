@@ -11,7 +11,10 @@
 #include <QUrl>
 #include <QtQml>
 
+#include "config.h"
+#include "panelayout.h"
 #include "scriptrunner.h"
+#include "sessionstore.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
@@ -65,6 +68,10 @@ int main(int argc, char* argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
+    // Tests point these at temporary files so they never touch the real ones.
+    Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+    PaneLayout paneLayout;
+    SessionStore session(qEnvironmentVariable("CORTLAND_SESSION_FILE"));
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
@@ -72,11 +79,16 @@ int main(int argc, char* argv[]) {
     launch["command"] = command;
     launch["directory"] = parser.value(dirOpt);
     launch["scripted"] = parser.isSet(scriptOpt);
+    // A scripted run saves and restores sessions only when given its own file.
+    launch["sessionTest"] = qEnvironmentVariableIsSet("CORTLAND_SESSION_FILE");
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
-    engine.rootContext()->setContextProperty("theme", &theme);
+    engine.rootContext()->setContextProperty("appTheme", &theme);
+    engine.rootContext()->setContextProperty("config", &config);
+    engine.rootContext()->setContextProperty("paneLayout", &paneLayout);
+    engine.rootContext()->setContextProperty("session", &session);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
