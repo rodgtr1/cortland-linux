@@ -18,10 +18,12 @@ Rectangle {
     implicitHeight: 32
     color: appTheme.surface
 
+    // Tabs share the full width, so with two tabs the boundary sits right
+    // above a pane split at the middle; the + floats over the right end.
     Row {
         id: tabs
         anchors.left: parent.left
-        anchors.right: plus.left
+        anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
 
@@ -98,7 +100,8 @@ Rectangle {
                 Text {
                     visible: hover.hovered
                     anchors.right: parent.right
-                    anchors.rightMargin: 10
+                    // The last tab's close button sits left of the +.
+                    anchors.rightMargin: tab.index === strip.titles.length - 1 ? plus.width + 4 : 10
                     anchors.verticalCenter: parent.verticalCenter
                     text: "×"
                     color: closeHover.hovered ? appTheme.accent : appTheme.foreground
@@ -112,6 +115,7 @@ Rectangle {
 
     Text {
         id: plus
+        z: 1
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom

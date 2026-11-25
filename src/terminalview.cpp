@@ -647,8 +647,14 @@ bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
     const GhosttyKey key = keymap::physicalKey(e);
     const QString text = e->text();
     if (key == GHOSTTY_KEY_UNIDENTIFIED && text.isEmpty()) return false;
-    const QByteArray bytes =
-        m_core->encodeKey(key, keymap::mods(e->modifiers()), action, text, keymap::unshiftedCodepoint(e));
+    // Shift that went into producing the text (":" from Shift+;) is consumed:
+    // under the kitty protocol an unconsumed Shift would send the key as
+    // Shift+; instead of the ":" it typed, and nvim or Claude Code would never
+    // see a colon or a capital letter.
+    GhosttyMods consumed = 0;
+    if ((e->modifiers() & Qt::ShiftModifier) && !text.isEmpty() && text[0].isPrint()) consumed |= GHOSTTY_MODS_SHIFT;
+    const QByteArray bytes = m_core->encodeKey(key, keymap::mods(e->modifiers()), action, text,
+                                               keymap::unshiftedCodepoint(e), false, consumed);
     if (qEnvironmentVariableIsSet("CORTLAND_DEBUG_KEYS"))
         qInfo() << "key" << e->key() << e->modifiers() << "action" << int(action) << "->" << bytes;
     if (bytes.isEmpty()) return action == GHOSTTY_KEY_ACTION_RELEASE || key != GHOSTTY_KEY_UNIDENTIFIED;

@@ -72,7 +72,8 @@ public:
     // Input. Each returns the bytes to send to the pty (empty when nothing
     // should be sent in the current mode).
     QByteArray encodeKey(GhosttyKey key, GhosttyMods mods, GhosttyKeyAction action,
-                         const QString& text, uint32_t unshiftedCodepoint, bool composing = false);
+                         const QString& text, uint32_t unshiftedCodepoint, bool composing = false,
+                         GhosttyMods consumedMods = 0);
     QByteArray encodePaste(const QString& text);
     // Mouse reporting to the program, when it asked for it. Positions are in
     // pixels relative to the view.

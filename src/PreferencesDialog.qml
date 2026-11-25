@@ -11,10 +11,14 @@ Dialog {
     title: qsTr("Preferences")
     modal: true
     standardButtons: Dialog.Close
-    width: Math.min(560, parent ? parent.width - 80 : 560)
+    // Corners match the windows (Hyprland's rounding), as in every Omarchy app.
+    Material.roundedScale: appTheme.radius
+    // A fixed width: Material's Dialog derives its natural width from its
+    // button bar, which takes its width from the dialog, a binding loop.
+    implicitWidth: Math.min(560, parent ? parent.width - 80 : 560)
 
     ColumnLayout {
-        anchors.fill: parent
+        width: dialog.availableWidth
         spacing: 14
 
         Label {

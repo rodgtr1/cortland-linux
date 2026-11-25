@@ -18,6 +18,9 @@ ApplicationWindow {
 
     Material.theme: appTheme.dark ? Material.Dark : Material.Light
     Material.accent: appTheme.accent
+    // Dialogs and menus in the theme's own colors, not Material's grey.
+    Material.background: appTheme.surface
+    Material.foreground: appTheme.foreground
     Material.roundedScale: appTheme.radius
 
     // Tab state handed to a PaneGrid when its delegate is created.
@@ -200,17 +203,6 @@ ApplicationWindow {
         LayoutMirroring.enabled: Qt.application.layoutDirection === Qt.RightToLeft
         LayoutMirroring.childrenInherit: true
 
-        TabStrip {
-            Layout.fillWidth: true
-            visible: tabs.count > 1
-            titles: win.tabTitles
-            states: win.tabStates
-            currentIndex: stack.currentIndex
-            onActivated: (i) => win.selectTab(i)
-            onCloseRequested: (i) => win.closeTab(i)
-            onNewTabRequested: win.newTab()
-        }
-
         RowLayout {
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -227,6 +219,22 @@ ApplicationWindow {
             Layout.preferredWidth: 1
             Layout.fillHeight: true
             color: appTheme.muted
+        }
+
+        ColumnLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        spacing: 0
+
+        TabStrip {
+            Layout.fillWidth: true
+            visible: tabs.count > 1
+            titles: win.tabTitles
+            states: win.tabStates
+            currentIndex: stack.currentIndex
+            onActivated: (i) => win.selectTab(i)
+            onCloseRequested: (i) => win.closeTab(i)
+            onNewTabRequested: win.newTab()
         }
 
         StackLayout {
@@ -262,6 +270,7 @@ ApplicationWindow {
             }
         }
         }
+        }
     }
 
     PreferencesDialog {
@@ -277,11 +286,13 @@ ApplicationWindow {
         anchors.centerIn: parent
         modal: true
         title: qsTr("Still running")
+        Material.roundedScale: appTheme.radius
         standardButtons: Dialog.Ok | Dialog.Cancel
+        implicitWidth: Math.min(460, win.width - 80)
         Label {
             text: confirm.message
             wrapMode: Text.WordWrap
-            width: Math.min(420, win.width - 80)
+            width: confirm.availableWidth
         }
         onAccepted: if (action) action()
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)

@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QLoggingCategory>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -25,7 +26,16 @@
 #include "translator.h"
 
 int main(int argc, char* argv[]) {
+    // GTK's accessibility bridge, loaded with the desktop's platform theme,
+    // warns on every launch when no accessibility bus is running. Off while Qt
+    // starts, then removed again so pane shells inherit a normal environment.
+    const bool hadNoAtBridge = qEnvironmentVariableIsSet("NO_AT_BRIDGE");
+    if (!hadNoAtBridge) qputenv("NO_AT_BRIDGE", "1");
     QGuiApplication app(argc, argv);
+    if (!hadNoAtBridge) qunsetenv("NO_AT_BRIDGE");
+    // The portal refuses a second app-ID registration for this connection;
+    // nothing depends on it, so the warning is just noise.
+    QLoggingCategory::setFilterRules(QStringLiteral("qt.qpa.services.warning=false"));
     app.setApplicationName("cortland");
     app.setApplicationVersion("0.1.0");
 

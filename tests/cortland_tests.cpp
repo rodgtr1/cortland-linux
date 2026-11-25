@@ -175,6 +175,14 @@ private slots:
         const QByteArray shiftEnter =
             core.encodeKey(GHOSTTY_KEY_ENTER, GHOSTTY_MODS_SHIFT, GHOSTTY_KEY_ACTION_PRESS, "\r", 0);
         QCOMPARE(shiftEnter, QByteArray("\x1b[13;2u"));
+        // A shifted character with Shift consumed is just the character, so
+        // nvim sees ":" and Claude Code sees capitals.
+        QCOMPARE(core.encodeKey(GHOSTTY_KEY_SEMICOLON, GHOSTTY_MODS_SHIFT, GHOSTTY_KEY_ACTION_PRESS, ":", ';', false,
+                                GHOSTTY_MODS_SHIFT),
+                 QByteArray(":"));
+        QCOMPARE(core.encodeKey(GHOSTTY_KEY_A, GHOSTTY_MODS_SHIFT, GHOSTTY_KEY_ACTION_PRESS, "A", 'a', false,
+                                GHOSTTY_MODS_SHIFT),
+                 QByteArray("A"));
     }
 
     void coreBracketsPastes() {

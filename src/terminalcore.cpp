@@ -139,7 +139,8 @@ void TerminalCore::setDefaultCursor(const QString& shape, bool blink) {
 }
 
 QByteArray TerminalCore::encodeKey(GhosttyKey key, GhosttyMods mods, GhosttyKeyAction action,
-                                   const QString& text, uint32_t unshiftedCodepoint, bool composing) {
+                                   const QString& text, uint32_t unshiftedCodepoint, bool composing,
+                                   GhosttyMods consumedMods) {
     // The encoder copies the terminal's keyboard modes (kitty flags, cursor
     // key mode, and so on) so the same key encodes correctly for every program.
     ghostty_key_encoder_set_from_terminal(m_keys, m_term);
@@ -150,6 +151,7 @@ QByteArray TerminalCore::encodeKey(GhosttyKey key, GhosttyMods mods, GhosttyKeyA
     ghostty_key_event_set_action(m_keyEvent, action);
     ghostty_key_event_set_key(m_keyEvent, key);
     ghostty_key_event_set_mods(m_keyEvent, mods);
+    ghostty_key_event_set_consumed_mods(m_keyEvent, consumedMods);
     ghostty_key_event_set_composing(m_keyEvent, composing);
     ghostty_key_event_set_unshifted_codepoint(m_keyEvent, unshiftedCodepoint);
     GhosttyString s{reinterpret_cast<const uint8_t*>(utf8.constData()), size_t(utf8.size())};
