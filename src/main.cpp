@@ -31,6 +31,7 @@
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
+#include "palette.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
@@ -259,6 +260,8 @@ int main(int argc, char* argv[]) {
     FileTreeModel fileTree;
     SearchModel searchModel;
     Desktop desktop;
+    Palette paletteHelper;
+    QuickOpenModel quickOpenModel;
     // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
     auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
     QObject::connect(&config, &Config::changed, &fileTree, applyEditor);
@@ -284,6 +287,8 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("fileTree", &fileTree);
     engine.rootContext()->setContextProperty("searchModel", &searchModel);
     engine.rootContext()->setContextProperty("desktop", &desktop);
+    engine.rootContext()->setContextProperty("paletteHelper", &paletteHelper);
+    engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));

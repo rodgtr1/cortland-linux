@@ -30,6 +30,7 @@
 #include "gitservice.h"
 #include "gitwatch.h"
 #include "mergeconflicts.h"
+#include "palette.h"
 #include "reviewcomments.h"
 #include "searchmodel.h"
 #include "turnsnapshots.h"
@@ -3286,6 +3287,113 @@ private slots:
         // A new query drops the old rows at once.
         m.setQuery("");
         QCOMPARE(m.rowCount(), 0);
+    }
+
+    // --- quick open and the command palette ------------------------------------------------
+
+    void fuzzyScoresLikeTheMac() {
+        QCOMPARE(fuzzy::score("Split Pane", "split pane"), std::optional<int>(1000));
+        QCOMPARE(fuzzy::score("Split Pane Right", "split"), std::optional<int>(800));
+        QCOMPARE(fuzzy::score("Show Files Panel", "files"), std::optional<int>(600));
+        QCOMPARE(fuzzy::score("Show Git Panel", "sgp"), std::optional<int>(30));
+        QVERIFY(!fuzzy::score("New Tab", "xyz"));
+        QVERIFY(!fuzzy::score("abc", "cba"));
+        QCOMPARE(fuzzy::score("anything", ""), std::optional<int>(800));
+        Palette p;
+        QCOMPARE(p.score("New Tab", "zz"), -1);
+        QCOMPARE(p.score("New Tab", "nt"), 20);
+    }
+
+    void paletteSkillsParseTheirFrontmatter() {
+        using paletteskills::parse;
+        const auto d = parse("---\nname: delegate\ndescription: x\ncortland-palette: true\ncortland-palette-label: Delegate to Worker\n---\n# body\n", "dir");
+        QVERIFY(d);
+        QCOMPARE(d->name, QString("delegate"));
+        QCOMPARE(d->title, QString("Delegate to Worker"));
+        QVERIFY(!d->submit);
+        const auto s = parse("---\ncortland-palette: true\ncortland-palette-submit: true\n---\n", "stage-and-commit");
+        QVERIFY(s);
+        QCOMPARE(s->name, QString("stage-and-commit"));
+        QCOMPARE(s->title, QString("Stage And Commit"));
+        QVERIFY(s->submit);
+        QVERIFY(parse("---\nsidekick-palette: true\nname: old\n---\n", "x"));
+        QVERIFY(!parse("---\nname: plain\n---\n", "x"));
+        QVERIFY(!parse("no frontmatter\n---\ncortland-palette: true\n---\n", "x"));
+        QVERIFY(!parse("---\n  cortland-palette: true\n---\n", "x"));  // nested, not top level
+        QVERIFY(!parse("---\nname: evil;rm -rf\ncortland-palette: true\n---\n", "x"));
+        QVERIFY(paletteskills::isValidName("plugin:skill.v2_x-y"));
+        QVERIFY(!paletteskills::isValidName("a$(b)"));
+        QVERIFY(!paletteskills::isValidName(""));
+    }
+
+    void paletteSkillsScanUserThenWorkspace() {
+        QTemporaryDir home;
+        const QString h = QFileInfo(home.path()).canonicalFilePath();
+        const auto write = [](const QString& path, const QByteArray& text) {
+            QDir().mkpath(QFileInfo(path).path());
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        write(h + "/.claude/skills/b-skill/SKILL.md", "---\ncortland-palette: true\ncortland-palette-label: Zed\n---\n");
+        write(h + "/.claude/skills/shared/SKILL.md", "---\ncortland-palette: true\ncortland-palette-label: User copy\n---\n");
+        write(h + "/.claude/skills/untagged/SKILL.md", "---\nname: untagged\n---\n");
+        write(h + "/work/repo/.claude/skills/shared/SKILL.md", "---\ncortland-palette: true\ncortland-palette-label: Repo copy\n---\n");
+        QDir().mkpath(h + "/work/repo/src/deep");
+        const QStringList roots = paletteskills::roots(h + "/work/repo/src/deep", h);
+        QCOMPARE(roots, (QStringList{h + "/.claude/skills", h + "/work/repo/.claude/skills"}));
+        const auto skills = paletteskills::scan(roots);
+        QCOMPARE(skills.size(), 2);
+        QCOMPARE(skills[0].title, QString("Repo copy"));  // the workspace wins, sorted by title
+        QCOMPARE(skills[1].title, QString("Zed"));
+        QCOMPARE(paletteskills::roots(h, h), QStringList{h + "/.claude/skills"});
+    }
+
+    void quickOpenRanksPaths() {
+        QCOMPARE(quickopen::fuzzyRegex("a.b"), QString("a.*\\..*b"));
+        const QStringList args = quickopen::findArguments("/r");
+        QCOMPARE(args.mid(0, 3), (QStringList{"/r", "-mindepth", "1"}));
+        QVERIFY(args.contains("node_modules"));
+        QCOMPARE(args.mid(args.size() - 5), (QStringList{"-prune", "-o", "-type", "f", "-print"}));
+
+        const QStringList paths{"/r/src/config.cpp", "/r/docs/config/notes.md", "/r/src/app.cpp", "/r/Config.h", ""};
+        const auto r = quickopen::scored(paths, "config", "/r");
+        QCOMPARE(r.size(), 3);
+        QCOMPARE(r[0].relativePath, QString("Config.h"));       // prefix, shorter path
+        QCOMPARE(r[1].relativePath, QString("src/config.cpp")); // prefix
+        QCOMPARE(r[2].relativePath, QString("docs/config/notes.md"));  // only the folder matches
+        QCOMPARE(r[1].fileName, QString("config.cpp"));
+        QStringList many;
+        for (int i = 0; i < 80; ++i) many << QString("/r/f%1.txt").arg(i);
+        QCOMPARE(quickopen::scored(many, "f", "/r").size(), quickopen::kMaxResults);
+    }
+
+    void quickOpenModelFindsFilesWithFdOrFind() {
+        Repo r;
+        r.write("src/config.cpp", "\n");
+        r.write("src/app.cpp", "\n");
+        r.write("node_modules/pkg/config.js", "\n");
+        r.write(".hidden/config.txt", "\n");
+        for (const bool fd : {true, false}) {
+            if (fd && QStandardPaths::findExecutable("fd").isEmpty()) continue;
+            QuickOpenModel m;
+            m.setUseFd(fd);
+            m.setRoot(r.path);
+            QSignalSpy done(&m, &QuickOpenModel::finished);
+            m.setQuery("cfg");
+            QVERIFY(done.wait(5000));
+            QCOMPARE(m.rowCount(), 1);
+            QCOMPARE(m.index(0).data(QuickOpenModel::RelativePathRole).toString(), QString("src/config.cpp"));
+            QCOMPARE(m.pathAt(0), r.file("src/config.cpp"));
+            m.setQuery("");
+            QCOMPARE(m.rowCount(), 0);
+            m.setQuery("app");
+            QVERIFY(done.wait(5000));
+            QCOMPARE(m.rowCount(), 1);
+            m.reset();
+            QCOMPARE(m.rowCount(), 0);
+            QCOMPARE(m.query(), QString());
+        }
     }
 };
 

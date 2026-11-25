@@ -24,6 +24,7 @@ HEADERS += \
     src/filetreemodel.h \
     src/searchmodel.h \
     src/desktop.h \
+    src/palette.h \
     src/gitservice.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
@@ -68,6 +69,7 @@ SOURCES += \
     src/filetreemodel.cpp \
     src/searchmodel.cpp \
     src/desktop.cpp \
+    src/palette.cpp \
     src/gitservice.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \

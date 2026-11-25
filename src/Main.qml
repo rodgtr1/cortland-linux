@@ -249,14 +249,9 @@ ApplicationWindow {
     // The oldest waiting edit: accept or reject from the keyboard.
     Shortcut { sequence: "Ctrl+Shift+Return"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(true) }
     Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
-    Shortcut {
-        sequence: "Ctrl+Shift+S"
-        context: Qt.ApplicationShortcut
-        onActivated: {
-            sessions.fallbackCwd = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
-            sessions.open()
-        }
-    }
+    Shortcut { sequence: "Ctrl+Shift+S"; context: Qt.ApplicationShortcut; onActivated: win.showSessions() }
+    Shortcut { sequence: "Ctrl+Shift+O"; context: Qt.ApplicationShortcut; onActivated: win.showQuickOpen() }
+    Shortcut { sequence: "Ctrl+Shift+P"; context: Qt.ApplicationShortcut; onActivated: commandPalette.show(win.paletteCommands()) }
     Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
@@ -278,10 +273,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Shift+J"
         context: Qt.ApplicationShortcut
-        onActivated: {
-            const next = automation.nextAttentionPane(automation.currentPaneId)
-            if (next.length > 0) win.focusPaneAnywhere(next)
-        }
+        onActivated: win.nextAttention()
     }
     Instantiator {
         model: 9
@@ -436,6 +428,122 @@ ApplicationWindow {
         }
     }
 
+    function showSessions() {
+        sessions.fallbackCwd = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
+        sessions.open()
+    }
+    function nextAttention() {
+        const next = automation.nextAttentionPane(automation.currentPaneId)
+        if (next.length > 0) win.focusPaneAnywhere(next)
+    }
+    function showPanel(id) {
+        win.sidebarPanel = id
+        win.sidebarVisible = true
+        sidebar.focusPanel()
+    }
+    // The focused pane's project: the Files panel's root (the repository),
+    // or the pane's folder before that is known.
+    function projectRoot() {
+        if (fileTree.root.length > 0) return fileTree.root
+        return currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
+    }
+    function showQuickOpen() {
+        quickOpenModel.reset()
+        quickOpenModel.root = win.projectRoot()
+        quickOpen.query = ""
+        quickOpen.open()
+    }
+    // Types a skill's slash command into the focused pane: with Enter for a
+    // skill without arguments, else leaving the cursor after it.
+    function runSkill(skill) {
+        const g = win.currentGrid
+        const v = g ? g.activeView : null
+        if (!v || v.isChangesPane) return
+        if (skill.submit) automation.sendToAgent(g.activePane, "/" + skill.name)
+        else v.sendText("/" + skill.name + " ")
+        g.focusPane(g.activePane)
+    }
+
+    // The command palette's entries, in the Mac app's order, each with the
+    // shortcut that does the same thing.
+    function paletteCommands() {
+        const g = win.currentGrid
+        const v = g ? g.activeView : null
+        const term = v && !v.isChangesPane ? v : null
+        const icon = {
+            plus: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 9v6M9 12h6"/>',
+            close: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/>',
+            splitRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+            splitDown: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
+            find: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
+            up: '<path d="M12 19V7M6 11l6-6 6 6M5 3h14"/>',
+            down: '<path d="M12 5v12M6 13l6 6 6-6M5 21h14"/>',
+            file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+            clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
+            bell: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>',
+            sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
+            eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+            folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+            git: '<circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="9" r="2.2"/><path d="M6 8.2v7.6M18 11.2c0 3.5-3 4.3-9.8 5.6"/>',
+            sparkle: '<path d="M10 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z"/>',
+            tree: '<circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/><path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/>',
+            refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
+            diff: '<path d="M12 4v8M8 8h8M8 18h8"/>',
+            zoomIn: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2M11 8v6M8 11h6"/>',
+            zoomOut: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2M8 11h6"/>',
+            zoomReset: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2M10 9l1.5-1v6"/>',
+            handoff: '<path d="M4 12h12M12 6l6 6-6 6"/><path d="M20 5v14"/>',
+            gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+            config: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>'
+        }
+        const list = [
+            { title: qsTr("New Tab"), shortcut: "Ctrl+Shift+T", icon: icon.plus, run: () => win.newTab() },
+            { title: qsTr("Close Tab"), shortcut: "Ctrl+Shift+W", icon: icon.close, run: () => win.closeTab(stack.currentIndex) },
+            { title: qsTr("Split Pane Right"), shortcut: "Ctrl+Shift+D", icon: icon.splitRight,
+              run: () => { if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) } },
+            { title: qsTr("Split Pane Down"), shortcut: "Ctrl+Shift+Alt+D", icon: icon.splitDown,
+              run: () => { if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) } },
+            { title: qsTr("Close Pane"), shortcut: "Ctrl+Shift+Alt+W", icon: icon.close, run: () => win.closePane() },
+            { title: qsTr("Find in Terminal"), shortcut: "Ctrl+Shift+F", icon: icon.find,
+              run: () => { if (win.currentGrid) win.currentGrid.openFind() } },
+            { title: qsTr("Jump to Previous Prompt"), shortcut: "Ctrl+Shift+Up", icon: icon.up,
+              run: () => { if (term) term.jumpToPrompt(-1) } },
+            { title: qsTr("Jump to Next Prompt"), shortcut: "Ctrl+Shift+Down", icon: icon.down,
+              run: () => { if (term) term.jumpToPrompt(1) } },
+            { title: qsTr("Quick Open File"), shortcut: "Ctrl+Shift+O", icon: icon.file, run: () => win.showQuickOpen() },
+            { title: qsTr("Recall Session"), shortcut: "Ctrl+Shift+S", icon: icon.clock, run: () => win.showSessions() },
+            { title: qsTr("Go to Agent Needing You"), shortcut: "Ctrl+Shift+J", icon: icon.bell, run: () => win.nextAttention() },
+            { title: qsTr("Toggle Sidebar"), shortcut: "Ctrl+Shift+B", icon: icon.sidebar,
+              run: () => { win.sidebarVisible = !win.sidebarVisible } },
+            { title: qsTr("Toggle Hidden Files"), shortcut: "Ctrl+Shift+.", icon: icon.eye,
+              run: () => config.setBool("editor", "show_hidden_files", !fileTree.showHidden) },
+            { title: qsTr("Zoom In"), shortcut: "Ctrl+=", icon: icon.zoomIn, run: () => { if (term) term.zoom(1) } },
+            { title: qsTr("Zoom Out"), shortcut: "Ctrl+-", icon: icon.zoomOut, run: () => { if (term) term.zoom(-1) } },
+            { title: qsTr("Reset Zoom"), shortcut: "Ctrl+0", icon: icon.zoomReset, run: () => { if (term) term.resetZoom() } },
+            { title: qsTr("Preferences"), shortcut: "Ctrl+,", icon: icon.gear, run: () => preferences.open() },
+            { title: qsTr("Show Files Panel"), shortcut: "Ctrl+Shift+E", icon: icon.folder, run: () => win.showPanel("files") },
+            { title: qsTr("Show Git Panel"), shortcut: "Ctrl+Shift+G", icon: icon.git, run: () => win.showPanel("git") },
+            { title: qsTr("Show Search Panel"), shortcut: "Ctrl+Shift+Alt+F", icon: icon.find, run: () => win.showPanel("search") },
+            { title: qsTr("Show Agents Panel"), shortcut: "Ctrl+Shift+A", icon: icon.sparkle, run: () => win.showPanel("agents") },
+            { title: qsTr("Show Worktrees Panel"), shortcut: "", icon: icon.tree, run: () => win.showPanel("worktrees") },
+            { title: qsTr("Refresh File Tree"), shortcut: "", icon: icon.refresh, run: () => fileTree.refresh() },
+            { title: qsTr("Show Uncommitted Changes"), shortcut: "", icon: icon.diff,
+              run: () => { if (gitModel.repositoryRoot.length > 0) win.openChanges(gitModel.repositoryRoot, {}) } },
+            { title: qsTr("Edit Config File"), shortcut: "", icon: icon.config, run: () => win.openInEditor(config.path) },
+            { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
+              run: () => win.continueInFreshSession(stack.currentIndex) }
+        ]
+        // Skills tagged for the palette, for the focused pane's project.
+        if (term) {
+            for (const skill of paletteHelper.skills(term.workingDirectory)) {
+                const sk = skill
+                list.push({ title: qsTr("Skill: %1").arg(sk.title), shortcut: "/" + sk.name, icon: icon.sparkle,
+                            run: () => win.runSkill(sk) })
+            }
+        }
+        return list
+    }
+
     // A file in the person's $EDITOR (nvim when unset), in a new tab beside
     // it; at `line` when given, with the `+N` that vi, nano, emacs and
     // helix all take.
@@ -555,6 +663,25 @@ ApplicationWindow {
             wrapMode: Text.WordWrap
             width: alertDialog.availableWidth
         }
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+    }
+
+    FilterList {
+        id: quickOpen
+        placeholder: qsTr("Type to search files…")
+        model: quickOpenModel
+        titleRole: "fileName"
+        subtitleRole: "relativePath"
+        subtitleBelow: true
+        emptyText: query.trim().length === 0 ? qsTr("Type part of a file's name or path")
+                   : quickOpenModel.searching ? "" : qsTr("No matching files")
+        onQueryChanged: quickOpenModel.query = query
+        onActivated: (i) => win.openInEditor(quickOpenModel.pathAt(i))
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+    }
+
+    CommandPalette {
+        id: commandPalette
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 

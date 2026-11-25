@@ -13,13 +13,14 @@ the reference for behavior; none of its UI code ports directly.
 
 Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
 panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
-has started: the Files and Search panels and the full Preferences window
-are in. Next is quick open and the command palette. Build with `bin/build`,
-run `build/cortland`, test with `bin/test` (four suites, 331 tests), install
+has started: the Files and Search panels, the full Preferences window,
+quick open, and the command palette are in. Next is item 4, clicking a file
+path in a pane to open it. Build with `bin/build`,
+run `build/cortland`, test with `bin/test` (four suites, 336 tests), install
 to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
 still the 2026-11-24 build, so the launcher has none of the Git panel,
-changes pane, Files and Search, or Preferences work until `bin/install`
-runs again.
+changes pane, Files and Search, Preferences, or palette work until
+`bin/install` runs again.
 
 Notes from testing on the real machine:
 
@@ -258,9 +259,19 @@ is several here: Open Terminal Here, Show in File Manager (through
 `org.freedesktop.FileManager1`), and Copy Path / Copy Relative Path.
 
 1. ~~Sidebar: Files (git status, hidden-file toggle, refresh) and Search.~~
-2. Quick open and the command palette (including skill commands).
-3. Editor, terminal mode: files open in `$EDITOR`/nvim in a pane. Nearly
-   free, and the Mac app's default.
+2. ~~Quick open and the command palette (including skill commands).~~
+   `src/palette` (fuzzy scorer, skill scanner, `QuickOpenModel`),
+   `FilterList.qml`, `CommandPalette.qml`. Quick open (`Ctrl+Shift+O`) runs
+   `fd` (or `find`) over the focused pane's project and opens the pick in
+   `$EDITOR`. The palette (`Ctrl+Shift+P`) lists the window's commands with
+   their shortcuts, plus skills tagged `cortland-palette: true` in
+   `~/.claude/skills` or the project's `.claude/skills`, which type their
+   slash command into the focused pane. Editor-only entries (Format
+   Document, Markdown read mode, Send Selection to Agent) come with item 9;
+   "Show Uncommitted Changes" is a Linux addition.
+3. ~~Editor, terminal mode: files open in `$EDITOR`/nvim in a pane.~~ A new
+   tab beside the current one, at a line with `+N` (Files, Search, Git,
+   quick open, Edit Config File).
 4. Clicking a file path in a pane opens it in the editor (`:line:column`,
    `~`, relative paths, and paths wrapped across rows resolved).
 5. Paste an image as a temp-file path; drop files and images on a pane.
