@@ -1,5 +1,7 @@
 #include "automation.h"
 
+#include <QQuickWindow>
+
 #include "approvals.h"
 #include "ipcserver.h"
 #include "telemetrycore.h"
@@ -127,11 +129,21 @@ void Automation::registerPane(TerminalView* view) {
                 if (recorded || !command.isEmpty()) e["command"] = command;
                 if (duration >= 0) e["duration"] = duration;
                 broadcast(e);
+                m_lastExit[view->paneId()] = exitCode;
+                // A failure in the pane the person is looking at needs no
+                // reminder; anywhere else it waits for a visit.
+                const bool watched = view->hasActiveFocus() && view->window() && view->window()->isActive();
+                if (exitCode == 0) m_failedAt.remove(view->paneId());
+                else if (!watched && !m_failedAt.contains(view->paneId()))
+                    m_failedAt.insert(view->paneId(), QDateTime::currentDateTimeUtc());
+                emit agentRowsChanged();
             });
     connect(view, &QObject::destroyed, this, [this, id] {
         m_panes.remove(id);
         m_order.removeAll(id);
         m_lastAgentEvent.remove(id);
+        m_failedAt.remove(id);
+        m_lastExit.remove(id);
         emit agentRowsChanged();
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
@@ -211,14 +223,167 @@ QVariantList Automation::agentRows() const {
 
 QString Automation::nextAttentionPane(const QString& fromPaneId) const {
     const QList<TerminalView*> all = panes();
+    if (all.isEmpty()) return {};
     const int start = int(m_order.indexOf(fromPaneId));
-    for (const QString wanted : {QStringLiteral("ready"), QStringLiteral("done")}) {
+    auto wants = [this](TerminalView* v, int bucket) {
+        switch (bucket) {
+        case 0: return v->agentState() == "ready";
+        case 1: return m_failedAt.contains(v->paneId());
+        case 2: return v->agentState() == "done";
+        default: return v->agentState() == "working";
+        }
+    };
+    for (int bucket = 0; bucket < 4; ++bucket) {
         for (int i = 1; i <= all.size(); ++i) {
             TerminalView* v = all[(std::max(start, 0) + i) % all.size()];
-            if (v->agentState() == wanted && v->paneId() != fromPaneId) return v->paneId();
+            if (v->paneId() != fromPaneId && wants(v, bucket)) return v->paneId();
         }
     }
     return {};
+}
+
+void Automation::setTabOrder(const QStringList& order) {
+    if (order == m_tabOrder) return;
+    m_tabOrder = order;
+    emit agentRowsChanged();
+}
+
+void Automation::acknowledgeFailure(const QString& paneId) {
+    if (m_failedAt.remove(paneId)) emit agentRowsChanged();
+}
+
+namespace {
+
+// "21s", "6m 3s", "1h 12m".
+QString elapsed(qint64 s) {
+    if (s < 60) return QStringLiteral("%1s").arg(s);
+    if (s < 3600) return QStringLiteral("%1m %2s").arg(s / 60).arg(s % 60);
+    return QStringLiteral("%1h %2m").arg(s / 3600).arg((s % 3600) / 60);
+}
+
+// "opus-4.8 · $0.36 · 17t", with the cost left out for a model the rate
+// card doesn't know, and its tooltip.
+QVariantMap telemetryLine(const telemetry::TranscriptUsage& u, const telemetry::RateCard& rates) {
+    QStringList parts;
+    if (u.model) parts << telemetry::shortModel(*u.model);
+    if (const auto cost = telemetry::estimatedCostUSD(u, rates)) parts << telemetry::formatCost(*cost);
+    parts << QStringLiteral("%1t").arg(u.userPrompts);
+    QStringList tip{QStringLiteral("in %1 \u00b7 out %2")
+                        .arg(telemetry::compactTokens(u.totalInputTokens()), telemetry::compactTokens(u.outputTokens))};
+    if (u.cacheReadTokens > 0) tip << QStringLiteral("cache read %1").arg(telemetry::compactTokens(u.cacheReadTokens));
+    tip << QStringLiteral("%1 responses \u00b7 %2 prompts").arg(u.assistantResponses).arg(u.userPrompts);
+    return {{"text", parts.join(QStringLiteral(" \u00b7 "))}, {"tooltip", tip.join('\n')}};
+}
+
+} // namespace
+
+QVariantList Automation::agentTabs() const {
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    // Panes by tab, in pane order.
+    QStringList tabs;
+    QHash<QString, QList<TerminalView*>> byTab;
+    for (TerminalView* v : panes()) {
+        if (v->tabId().isEmpty()) continue;
+        if (!byTab.contains(v->tabId())) tabs << v->tabId();
+        byTab[v->tabId()] << v;
+    }
+    struct Row {
+        int bucket;
+        int order;
+        QVariantMap map;
+    };
+    QList<Row> rows;
+    for (const QString& tabId : tabs) {
+        const QList<TerminalView*>& views = byTab[tabId];
+        const QString state = tabState(tabId);
+        QDateTime failedSince;
+        for (TerminalView* v : views)
+            if (m_failedAt.contains(v->paneId()) && (!failedSince.isValid() || m_failedAt[v->paneId()] < failedSince))
+                failedSince = m_failedAt[v->paneId()];
+        if (state == "idle" && !failedSince.isValid()) continue;
+
+        // The headline: the agent's state wins over a failed command. Its
+        // clock runs from when the longest-waiting pane entered that state.
+        QString headline = state;
+        qint64 since = 0;
+        if (state != "idle") {
+            for (TerminalView* v : views)
+                if (v->agentState() == state) since = std::max(since, v->agent()->changedAt().secsTo(now));
+        } else {
+            headline = "failed";
+            since = failedSince.secsTo(now);
+        }
+        static const QHash<QString, QString> labels{{"ready", tr("Needs input")}, {"working", tr("Working")},
+                                                    {"done", tr("Done")}, {"failed", tr("Command failed")}};
+        QVariantMap row{{"tabId", tabId},
+                        {"paneId", views.first()->paneId()},
+                        {"title", m_tabTitles.value(tabId)},
+                        {"state", headline},
+                        {"detail", labels.value(headline) + QStringLiteral(" \u00b7 ") + elapsed(std::max<qint64>(0, since))}};
+        for (TerminalView* v : views)
+            if (v->agentState() == state && state != "idle") row["paneId"] = v->paneId();
+
+        // Telemetry: one line per billed pane when there are several, else
+        // the tab's own. The context bar follows the primary (focused if
+        // billed, else first billed) pane only.
+        QList<std::pair<TerminalView*, telemetry::TranscriptUsage>> billed;
+        for (TerminalView* v : views)
+            if (const auto u = usageFrom(m_telemetry.value(v->paneId())); u && u->assistantResponses > 0)
+                billed.append({v, *u});
+        QVariantList lines;
+        for (const auto& [v, u] : billed) lines << telemetryLine(u, m_rates);
+        if (lines.size() > 1 || billed.size() == 1) row["telemetry"] = lines;
+        if (!billed.isEmpty()) {
+            telemetry::TranscriptUsage primary = billed.first().second;
+            for (const auto& [v, u] : billed)
+                if (v->paneId() == m_currentPaneId) primary = u;
+            if (primary.contextTokens > 0) {
+                const qint64 window = primary.contextWindow();
+                const double fraction = std::clamp(double(primary.contextTokens) / double(std::max<qint64>(1, window)), 0.0, 1.0);
+                row["contextFraction"] = fraction;
+                row["contextTooltip"] = QStringLiteral("context %1 / %2 (%3%)")
+                                            .arg(telemetry::compactTokens(primary.contextTokens),
+                                                 telemetry::compactTokens(window))
+                                            .arg(qRound(fraction * 100));
+            }
+        }
+        static const QHash<QString, int> buckets{{"ready", 0}, {"failed", 1}, {"working", 2}, {"done", 3}};
+        const int order = m_tabOrder.indexOf(tabId);
+        rows.append({buckets.value(headline, 4), order < 0 ? 1 << 20 : order, row});
+    }
+    std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+        return a.bucket != b.bucket ? a.bucket < b.bucket : a.order < b.order;
+    });
+    QVariantList out;
+    for (const Row& r : rows) out << r.map;
+    return out;
+}
+
+QVariantMap Automation::sessionTotals() const {
+    double cost = 0;
+    qint64 tokens = 0;
+    QHash<QString, std::pair<double, qint64>> byModel;
+    bool any = false;
+    for (TerminalView* v : panes()) {
+        const auto u = usageFrom(m_telemetry.value(v->paneId()));
+        if (!u || u->assistantResponses == 0) continue;
+        any = true;
+        const double c = telemetry::estimatedCostUSD(*u, m_rates).value_or(0);
+        const qint64 t = u->totalInputTokens() + u->outputTokens;
+        cost += c;
+        tokens += t;
+        auto& m = byModel[u->model ? telemetry::shortModel(*u->model) : QStringLiteral("unknown")];
+        m.first += c;
+        m.second += t;
+    }
+    if (!any) return {};
+    QList<std::pair<QString, std::pair<double, qint64>>> models(byModel.keyValueBegin(), byModel.keyValueEnd());
+    std::sort(models.begin(), models.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+    QStringList tip;
+    for (const auto& [name, m] : models)
+        tip << QStringLiteral("%1 \u00b7 %2 \u00b7 %3 tokens").arg(name, telemetry::formatCost(m.first), telemetry::compactTokens(m.second));
+    return {{"text", tr("Session \u00b7 %1 \u00b7 %2 tokens").arg(telemetry::formatCost(cost), telemetry::compactTokens(tokens))},
+            {"tooltip", tip.join('\n')}};
 }
 
 QString Automation::tabState(const QString& tabId) const {

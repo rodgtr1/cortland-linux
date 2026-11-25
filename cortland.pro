@@ -18,6 +18,14 @@ HEADERS += \
     src/approvals.h \
     src/automation.h \
     src/boxdrawing.h \
+    src/gitbranch.h \
+    src/gitwatch.h \
+    src/gitservice.h \
+    src/gitdiff.h \
+    src/turnsnapshots.h \
+    src/reviewcomments.h \
+    src/mergeconflicts.h \
+    src/changes.h \
     src/handoff.h \
     src/sessionrecall.h \
     src/sessionrecall_p.h \
@@ -48,6 +56,14 @@ SOURCES += \
     src/approvals.cpp \
     src/automation.cpp \
     src/boxdrawing.cpp \
+    src/gitbranch.cpp \
+    src/gitwatch.cpp \
+    src/gitservice.cpp \
+    src/gitdiff.cpp \
+    src/turnsnapshots.cpp \
+    src/reviewcomments.cpp \
+    src/mergeconflicts.cpp \
+    src/changes.cpp \
     src/handoff.cpp \
     src/sessionrecall.cpp \
     src/sessionrecall_scan.cpp \

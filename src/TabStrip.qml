@@ -2,18 +2,22 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 
-// A thin, quiet tab strip: equal-width tabs, the current one marked with the
-// accent, a close button on hover, middle-click to close, and + at the end.
+// The tab strip, as in the Mac app: a 36px band with equal-width tabs
+// (120-200px) from the left, 1px apart. The active tab is lighter with an
+// accent bar along its bottom; every tab shows its close button. A dot shows
+// the tab's agent state (yellow blinking while working, green when it needs
+// you, blue when done), ✗ a failed last command, and a branch glyph a linked
+// worktree. Drag to reorder; right-click for Rename, Continue in Fresh
+// Session, and Close.
 Rectangle {
     id: strip
 
-    property var titles: []
-    property var states: []
+    // One entry per tab: { title, state, failed, worktree }.
+    property var tabsInfo: []
     property int currentIndex: 0
 
     signal activated(int index)
     signal closeRequested(int index)
-    signal newTabRequested()
     signal menuRequested(int index, real x, real y)
     signal moveRequested(int from, int to)
 
@@ -21,31 +25,43 @@ Rectangle {
     // keeps its own index while the tab moves away from it, so the drag
     // tracks the slot here instead.
     property int dragSlot: -1
+    readonly property real tabWidth: Math.max(120, Math.min(200, (width - (tabsInfo.length - 1)) / Math.max(1, tabsInfo.length)))
 
-    implicitHeight: 32
-    color: appTheme.surface
+    implicitHeight: 36
+    color: appTheme.mantle
 
-    // Tabs share the full width, so with two tabs the boundary sits right
-    // above a pane split at the middle; the + floats over the right end.
+    // The working dot steps between yellow and a darker yellow every half
+    // second, as the Mac one does.
+    property bool pulse: false
+    Timer {
+        interval: 500
+        repeat: true
+        running: strip.tabsInfo.some(t => t.state === "working")
+        onTriggered: strip.pulse = !strip.pulse
+        onRunningChanged: if (!running) strip.pulse = false
+    }
+
     Row {
-        id: tabs
+        id: row
         anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
         anchors.bottom: parent.bottom
+        spacing: 1
 
         Repeater {
-            model: strip.titles.length
+            model: strip.tabsInfo.length
             delegate: Item {
                 id: tab
                 required property int index
+                readonly property var info: strip.tabsInfo[index] || ({})
                 readonly property bool selected: index === strip.currentIndex
-                width: tabs.width / Math.max(1, strip.titles.length)
-                height: tabs.height
+                width: strip.tabWidth
+                height: 32
 
                 Rectangle {
                     anchors.fill: parent
-                    color: tab.selected ? appTheme.background : hover.hovered ? Qt.lighter(appTheme.surface, 1.15) : "transparent"
+                    topLeftRadius: 5
+                    topRightRadius: 5
+                    color: tab.selected ? appTheme.surface0 : appTheme.crust
                 }
                 Rectangle {
                     visible: tab.selected
@@ -53,55 +69,72 @@ Rectangle {
                     anchors.right: parent.right
                     anchors.bottom: parent.bottom
                     height: 2
+                    radius: 1
                     color: appTheme.accent
                 }
-                Rectangle {
-                    visible: tab.index > 0 && !tab.selected && tab.index - 1 !== strip.currentIndex
-                    anchors.left: parent.left
+
+                Row {
+                    id: label
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 1
-                    height: parent.height * 0.45
-                    color: appTheme.muted
-                }
-                // The tab's agent state: pulsing while working, solid when it
-                // needs you or finished.
-                Rectangle {
-                    readonly property string agentState: strip.states[tab.index] || "idle"
-                    visible: agentState !== "idle"
-                    anchors.left: parent.left
-                    anchors.leftMargin: 12
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 7
-                    height: 7
-                    radius: 3.5
-                    color: agentState === "ready" ? appTheme.palette(3) : agentState === "done" ? appTheme.palette(2) : appTheme.accent
-                    SequentialAnimation on opacity {
-                        running: parent.agentState === "working"
-                        loops: Animation.Infinite
-                        alwaysRunToEnd: true
-                        NumberAnimation { from: 1; to: 0.35; duration: 700; easing.type: Easing.InOutSine }
-                        NumberAnimation { from: 0.35; to: 1; duration: 700; easing.type: Easing.InOutSine }
+                    // Centered in the space left of the close button.
+                    x: 12 + Math.max(0, (tab.width - 12 - 34 - implicitWidth) / 2)
+                    spacing: 5
+                    readonly property real prefixWidth: (tab.info.state === "working" || tab.info.state === "ready" || tab.info.state === "done" ? 12 : 0)
+                                                        + (tab.info.failed === true ? 13 : 0) + (tab.info.worktree === true ? 14 : 0)
+
+                    Rectangle {
+                        visible: tab.info.state === "working" || tab.info.state === "ready" || tab.info.state === "done"
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 7
+                        height: 7
+                        radius: 3.5
+                        color: tab.info.state === "ready" ? appTheme.success
+                             : tab.info.state === "done" ? appTheme.accent
+                             : strip.pulse ? Qt.darker(appTheme.warning, 1.43) : appTheme.warning
+                    }
+                    Text {
+                        visible: tab.info.failed === true
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "✗"
+                        color: appTheme.error
+                        font.pixelSize: 10
+                        font.bold: true
+                    }
+                    Image {
+                        visible: tab.info.worktree === true
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 9
+                        height: 9
+                        sourceSize: Qt.size(18, 18)
+                        source: "data:image/svg+xml;utf8," + encodeURIComponent(
+                            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="'
+                            + appTheme.overlay0 + '" stroke-width="2.4" stroke-linecap="round"><circle cx="6" cy="5" r="2.2"/>'
+                            + '<circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/>'
+                            + '<path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/></svg>')
+                    }
+                    Text {
+                        id: title
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, tab.width - 12 - 34 - label.prefixWidth)
+                        text: tab.info.title || qsTr("Terminal")
+                        color: tab.selected ? appTheme.foreground : appTheme.overlay0
+                        font.pixelSize: 12
+                        elide: Text.ElideMiddle
                     }
                 }
-                Text {
-                    anchors.fill: parent
-                    anchors.leftMargin: 28
-                    anchors.rightMargin: 28
-                    text: strip.titles[tab.index] || qsTr("Shell")
-                    color: appTheme.foreground
-                    opacity: tab.selected ? 1.0 : 0.6
-                    font.pixelSize: 12
-                    elide: Text.ElideMiddle
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-                HoverHandler { id: hover }
+
+                ToolTip.visible: tabHover.hovered && title.truncated
+                ToolTip.delay: 800
+                ToolTip.text: title.text
+                HoverHandler { id: tabHover }
+
                 // Drag a tab along the strip to reorder; it swaps places as
                 // the pointer crosses into a neighbour's slot.
                 DragHandler {
                     target: null
                     xAxis.enabled: true
                     yAxis.enabled: false
+                    dragThreshold: 6
                     onActiveChanged: {
                         if (active) {
                             strip.dragSlot = tab.index
@@ -112,8 +145,8 @@ Rectangle {
                     }
                     onCentroidChanged: {
                         if (!active || strip.dragSlot < 0) return
-                        const x = tab.mapToItem(tabs, centroid.position.x, 0).x
-                        const slot = Math.max(0, Math.min(strip.titles.length - 1, Math.floor(x / tab.width)))
+                        const x = tab.mapToItem(row, centroid.position.x, 0).x
+                        const slot = Math.max(0, Math.min(strip.tabsInfo.length - 1, Math.round((x - strip.tabWidth / 2) / (strip.tabWidth + 1))))
                         if (slot !== strip.dragSlot) {
                             strip.moveRequested(strip.dragSlot, slot)
                             strip.dragSlot = slot
@@ -135,36 +168,23 @@ Rectangle {
                         strip.menuRequested(tab.index, p.x, p.y)
                     }
                 }
+
                 Text {
-                    visible: hover.hovered
                     anchors.right: parent.right
-                    // The last tab's close button sits left of the +.
-                    anchors.rightMargin: tab.index === strip.titles.length - 1 ? plus.width + 4 : 10
+                    anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
+                    width: 16
+                    height: 16
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
                     text: "×"
-                    color: closeHover.hovered ? appTheme.accent : appTheme.foreground
-                    font.pixelSize: 15
+                    color: closeHover.hovered ? appTheme.foreground : appTheme.overlay0
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
                     HoverHandler { id: closeHover }
                     TapHandler { onTapped: strip.closeRequested(tab.index) }
                 }
             }
         }
-    }
-
-    Text {
-        id: plus
-        z: 1
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        width: 36
-        text: "+"
-        color: plusHover.hovered ? appTheme.accent : appTheme.foreground
-        opacity: plusHover.hovered ? 1 : 0.6
-        font.pixelSize: 17
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
-        HoverHandler { id: plusHover }
-        TapHandler { onTapped: strip.newTabRequested() }
     }
 }

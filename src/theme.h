@@ -35,6 +35,20 @@ class Theme : public QObject {
     Q_PROPERTY(QColor muted READ muted NOTIFY changed)
     Q_PROPERTY(QColor surface READ surface NOTIFY changed)
     Q_PROPERTY(bool dark READ dark NOTIFY changed)
+    // The Mac app's Catppuccin roles, derived from the Omarchy theme: the
+    // window background steps darker (mantle, crust) and lighter toward the
+    // text (surface0..2, overlay0, subtext0); the status colors are the
+    // theme's own red, green, and yellow.
+    Q_PROPERTY(QColor mantle READ mantle NOTIFY changed)
+    Q_PROPERTY(QColor crust READ crust NOTIFY changed)
+    Q_PROPERTY(QColor surface0 READ surface0 NOTIFY changed)
+    Q_PROPERTY(QColor surface1 READ surface1 NOTIFY changed)
+    Q_PROPERTY(QColor surface2 READ surface2 NOTIFY changed)
+    Q_PROPERTY(QColor overlay0 READ overlay0 NOTIFY changed)
+    Q_PROPERTY(QColor subtext0 READ subtext0 NOTIFY changed)
+    Q_PROPERTY(QColor success READ success NOTIFY changed)
+    Q_PROPERTY(QColor warning READ warning NOTIFY changed)
+    Q_PROPERTY(QColor error READ error NOTIFY changed)
 
 public:
     explicit Theme(const QString& currentDirectory = {}, QObject* parent = nullptr,
@@ -49,12 +63,29 @@ public:
     QColor muted() const { return m_muted; }
     QColor surface() const { return m_surface; }
     bool dark() const { return m_dark; }
+    QColor mantle() const { return toward(QColor(Qt::black), m_dark ? 0.18 : 0.04); }
+    QColor crust() const { return toward(QColor(Qt::black), m_dark ? 0.32 : 0.08); }
+    QColor surface0() const { return toward(m_palette.foreground, 0.12); }
+    QColor surface1() const { return toward(m_palette.foreground, 0.20); }
+    QColor surface2() const { return toward(m_palette.foreground, 0.28); }
+    QColor overlay0() const { return toward(m_palette.foreground, 0.45); }
+    QColor subtext0() const { return toward(m_palette.foreground, 0.75); }
+    QColor success() const { return palette(2); }
+    QColor warning() const { return palette(3); }
+    QColor error() const { return palette(1); }
     const TerminalPalette& palette() const { return m_palette; }
     // ANSI color `index` (0-15) of the terminal palette, for UI accents that
     // should match the theme's red, green, yellow, and so on.
     Q_INVOKABLE QColor palette(int index) const { return m_palette.ansi.value(index, m_palette.foreground); }
 
     static QString readAccent(const QString& path);
+    // The window background moved `amount` (0..1) of the way to `target`.
+    QColor toward(const QColor& target, double amount) const {
+        const QColor b = m_palette.background;
+        return QColor::fromRgbF(b.redF() + (target.redF() - b.redF()) * amount,
+                                b.greenF() + (target.greenF() - b.greenF()) * amount,
+                                b.blueF() + (target.blueF() - b.blueF()) * amount);
+    }
     // Reads colors.toml into a palette, keeping `fallback` for missing keys.
     static TerminalPalette readPalette(const QString& path, const TerminalPalette& fallback = {});
 

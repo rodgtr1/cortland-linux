@@ -22,9 +22,12 @@ Item {
         if (customTitle.length > 0) return customTitle
         const v = activeView
         if (!v) return ""
-        if (v.title.length > 0) return v.title
+        // "dotfiles (main)": the directory's name, and the branch when it is
+        // in a git repository, as on the Mac. The root shows as "~".
         const dir = v.workingDirectory
-        return dir.length > 0 ? dir.split("/").filter(s => s.length > 0).pop() || "/" : ""
+        if (dir.length === 0) return ""
+        const name = dir.split("/").filter(s => s.length > 0).pop() || "~"
+        return v.branch.length > 0 ? name + " (" + v.branch + ")" : name
     }
 
     signal emptied()
@@ -156,7 +159,11 @@ Item {
                 if (grid.activePane.length === 0) grid.activePane = entryId
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
-            onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
+            onActiveFocusChanged: if (activeFocus) {
+                grid.activePane = entryId
+                // Visiting the pane is what acknowledges its failed command.
+                automation.acknowledgeFailure(entryId)
+            }
             // A shell pane closes when its shell exits. A worker pane (started
             // with a command) stays, so its output can still be read and
             // its final "done" state observed; any key then closes it.

@@ -4,6 +4,7 @@
 
 #include "automation.h"
 #include "boxdrawing.h"
+#include "gitbranch.h"
 #include "keymap.h"
 #include "sessionrecall.h"
 #include "ptyprocess.h"
@@ -166,6 +167,8 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     connect(m_core, &TerminalCore::unknownOsc, this,
             [this](const QByteArray& c) { emit unknownOsc(QString::fromUtf8(c)); });
     connect(m_core, &TerminalCore::semanticPrompt, this, &TerminalView::semanticPrompt);
+    connect(this, &TerminalView::workingDirectoryChanged, this, &TerminalView::refreshBranch);
+    connect(m_core, &TerminalCore::semanticPrompt, this, &TerminalView::refreshBranch);
     connect(m_core, &TerminalCore::desktopNotification, this, &TerminalView::desktopNotification);
     connect(m_core, &TerminalCore::renderHoldChanged, this, [this](bool held) {
         if (!held) requestFrame();
@@ -937,6 +940,15 @@ void TerminalView::scrollToFraction(qreal fraction) {
 void TerminalView::scrollPage(int direction) {
     m_core->scrollRows(direction * std::max(1, m_rows - 1));
     requestFrame();
+}
+
+void TerminalView::refreshBranch() {
+    const git::HeadInfo head = git::headAt(workingDirectory());
+    if (head.root == m_repoRoot && head.branch == m_branch && head.linkedWorktree == m_inWorktree) return;
+    m_repoRoot = head.root;
+    m_branch = head.branch;
+    m_inWorktree = head.linkedWorktree;
+    emit branchChanged();
 }
 
 QVariantMap TerminalView::find(const QString& needle, int direction) {

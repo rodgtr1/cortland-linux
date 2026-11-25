@@ -67,6 +67,12 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString tabId READ tabId WRITE setTabId NOTIFY tabIdChanged)
     Q_PROPERTY(QStringList argv MEMBER m_argv)
     Q_PROPERTY(QString agentState READ agentState NOTIFY agentStateChanged)
+    // The git repository the pane's directory is in, and its branch; empty
+    // outside a repository. Refreshed when the directory changes and at
+    // every prompt, so a checkout shows up as soon as it finishes.
+    Q_PROPERTY(QString repoRoot READ repoRoot NOTIFY branchChanged)
+    Q_PROPERTY(QString branch READ branch NOTIFY branchChanged)
+    Q_PROPERTY(bool inWorktree READ inWorktree NOTIFY branchChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
 
 public:
@@ -149,6 +155,10 @@ public:
     Q_INVOKABLE void scrollToFraction(qreal fraction);
     Q_INVOKABLE void scrollPage(int direction);
     Q_INVOKABLE void jumpToPrompt(int direction);
+    QString repoRoot() const { return m_repoRoot; }
+    QString branch() const { return m_branch; }
+    bool inWorktree() const { return m_inWorktree; }
+    Q_INVOKABLE void refreshBranch();
     // Find in this pane's scrollback; returns {index, total} for the find bar.
     Q_INVOKABLE QVariantMap find(const QString& needle, int direction);
     Q_INVOKABLE void endFind();
@@ -178,6 +188,7 @@ signals:
     void paneIdChanged();
     void tabIdChanged();
     void agentStateChanged();
+    void branchChanged();
     void noticeChanged();
     // A shell command finished (OSC 133 D). `recorded` is false when no C
     // mark preceded it, so `command` is the previous record's or empty.
@@ -215,6 +226,9 @@ private:
     void updateMetrics();
     void relayout();
     void requestFrame();
+    QString m_repoRoot;
+    QString m_branch;
+    bool m_inWorktree = false;
     void applyTheme();
     void resetBlink();
     void refreshScroll();

@@ -1,79 +1,49 @@
 import QtQuick
 import QtQuick.Controls
 
-// The Agents panel: every pane an agent has run in, with its state, model,
-// how full its context window is, and what it has cost so far. Clicking a row
-// jumps to the pane.
+// The Agents panel, as in the Mac app: edits waiting for review on top, then
+// one row per tab that has an agent (or a failed command you haven't seen),
+// needing input first. Each row shows the tab, its state and how long it has
+// been in it, model, cost and turns, and how full the context window is.
+// Clicking a row switches to the tab. A session total sits at the bottom.
 Rectangle {
     id: panel
-    color: appTheme.surface
+    color: appTheme.mantle
 
     signal activated(string paneId)
-    property bool showHeading: true
-
-    function stateLabel(state) {
-        if (state === "working") return qsTr("Working")
-        if (state === "ready") return qsTr("Needs input")
-        if (state === "done") return qsTr("Done")
-        return qsTr("Idle")
-    }
 
     function stateColor(state) {
-        if (state === "working") return appTheme.accent
-        if (state === "ready") return appTheme.palette(3)
-        if (state === "done") return appTheme.palette(2)
-        return appTheme.muted
+        if (state === "ready") return appTheme.success
+        if (state === "working") return appTheme.warning
+        if (state === "done") return appTheme.accent
+        if (state === "failed") return appTheme.error
+        return appTheme.overlay0
     }
 
-    // Green while there is plenty of room, then yellow, then red as the
-    // session nears its context limit.
+    // Green while there is room, then yellow, then red near the limit.
     function contextColor(fraction) {
-        if (fraction >= 0.85) return appTheme.palette(1)
-        if (fraction >= 0.6) return appTheme.palette(3)
-        return appTheme.palette(2)
-    }
-
-    function elapsed(seconds) {
-        if (seconds < 60) return qsTr("%1s").arg(seconds)
-        if (seconds < 3600) return qsTr("%1m").arg(Math.floor(seconds / 60))
-        return qsTr("%1h").arg(Math.floor(seconds / 3600))
-    }
-
-    function tokens(n) {
-        if (n >= 1000000) return (n / 1000000).toLocaleString(Qt.locale(), 'f', 1) + "M"
-        if (n >= 1000) return Math.round(n / 1000) + "k"
-        return String(n)
-    }
-
-    Text {
-        id: heading
-        visible: panel.showHeading
-        height: visible ? implicitHeight : 0
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.margins: panel.showHeading ? 14 : 0
-        text: qsTr("Agents")
-        color: appTheme.foreground
-        font.pixelSize: 13
-        font.weight: Font.DemiBold
+        if (fraction < 0.6) return appTheme.success
+        if (fraction < 0.85) return appTheme.warning
+        return appTheme.error
     }
 
     // Edits waiting for review, oldest first.
     Column {
         id: review
-        anchors.top: heading.bottom
-        anchors.topMargin: approvals.count > 0 ? 10 : 0
+        anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.leftMargin: 10
-        anchors.rightMargin: 10
-        spacing: 8
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        topPadding: approvals.count > 0 ? 10 : 0
+        bottomPadding: approvals.count > 0 ? 6 : 0
+        spacing: 6
         Text {
             visible: approvals.count > 0
-            text: qsTr("%n edit(s) to review", "", approvals.count)
-            color: appTheme.palette(3)
-            font.pixelSize: 11
-            font.weight: Font.Medium
+            text: qsTr("Pending approvals").toLocaleUpperCase(Qt.locale())
+            color: appTheme.overlay0
+            font.pixelSize: 10
+            font.weight: Font.DemiBold
         }
         Repeater {
             model: approvals.pending
@@ -88,134 +58,157 @@ Rectangle {
     ListView {
         id: list
         anchors.top: review.bottom
-        anchors.topMargin: 10
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: parent.bottom
+        anchors.bottom: footer.visible ? footer.top : parent.bottom
         clip: true
         spacing: 2
-        model: automation.agentRows
+        model: automation.agentTabs
         boundsBehavior: Flickable.StopAtBounds
 
-        delegate: Rectangle {
+        delegate: Item {
             id: row
             required property var modelData
-            readonly property bool current: modelData.paneId === automation.currentPaneId
+            readonly property bool active: win.currentGrid !== null && win.currentGrid.tabId === modelData.tabId
+            readonly property color stateColor: panel.stateColor(modelData.state)
+            readonly property var lines: modelData.telemetry || []
             width: list.width
-            height: column.implicitHeight + 16
-            color: current ? appTheme.background : hover.hovered ? Qt.lighter(appTheme.surface, 1.12) : "transparent"
-
-            HoverHandler { id: hover }
-            TapHandler { onTapped: panel.activated(row.modelData.paneId) }
+            height: column.y + column.implicitHeight + 8
 
             Rectangle {
+                anchors.fill: parent
+                visible: row.active
+                color: Qt.rgba(1, 1, 1, 0.04)
+            }
+            Rectangle {
+                visible: row.active
+                x: 2
+                y: 6
+                width: 2
+                height: parent.height - 12
+                radius: 1
+                color: Qt.rgba(row.stateColor.r, row.stateColor.g, row.stateColor.b, 0.7)
+            }
+
+            TapHandler { onTapped: panel.activated(row.modelData.paneId) }
+
+            Text {
                 id: dot
-                x: 14
-                y: 14
-                width: 8
-                height: 8
-                radius: 4
-                color: panel.stateColor(row.modelData.state)
-                SequentialAnimation on opacity {
-                    running: row.modelData.state === "working"
-                    loops: Animation.Infinite
-                    alwaysRunToEnd: true
-                    NumberAnimation { from: 1; to: 0.35; duration: 700; easing.type: Easing.InOutSine }
-                    NumberAnimation { from: 0.35; to: 1; duration: 700; easing.type: Easing.InOutSine }
-                }
+                x: 10
+                y: 7
+                text: "●"
+                color: row.stateColor
+                font.pixelSize: 10
             }
 
             Column {
                 id: column
                 anchors.left: dot.right
-                anchors.leftMargin: 10
+                anchors.leftMargin: 7
                 anchors.right: parent.right
-                anchors.rightMargin: 14
-                y: 8
-                spacing: 4
-
-                Row {
-                    width: parent.width
-                    spacing: 6
-                    Text {
-                        width: parent.width - stateText.width - 6
-                        text: row.modelData.tab || row.modelData.directory || qsTr("Shell")
-                        color: appTheme.foreground
-                        font.pixelSize: 12
-                        elide: Text.ElideRight
-                    }
-                    Text {
-                        id: stateText
-                        text: panel.stateLabel(row.modelData.state) + " · " + panel.elapsed(row.modelData.sinceSeconds)
-                        color: panel.stateColor(row.modelData.state)
-                        font.pixelSize: 11
-                    }
-                }
+                anchors.rightMargin: 8
+                y: 5
+                spacing: 2
 
                 Text {
-                    visible: text.length > 0
                     width: parent.width
-                    text: {
-                        const parts = []
-                        if (row.modelData.model) parts.push(row.modelData.model)
-                        if (row.modelData.costUsd !== undefined)
-                            parts.push("$" + row.modelData.costUsd.toLocaleString(Qt.locale(), 'f', 2))
-                        if (row.modelData.turns) parts.push(qsTr("%n turn(s)", "", row.modelData.turns))
-                        return parts.join(" · ")
-                    }
+                    text: row.modelData.title || qsTr("Terminal")
                     color: appTheme.foreground
-                    opacity: 0.6
+                    font.pixelSize: 13
+                    font.weight: Font.Medium
+                    elide: Text.ElideRight
+                }
+                Text {
+                    width: parent.width
+                    text: row.modelData.detail
+                    color: row.stateColor
                     font.pixelSize: 11
                     elide: Text.ElideRight
                 }
-
+                Repeater {
+                    model: row.lines
+                    delegate: Text {
+                        id: line
+                        required property var modelData
+                        width: column.width
+                        text: modelData.text
+                        color: appTheme.overlay0
+                        font.pointSize: 8
+                        font.features: { "tnum": 1 }
+                        elide: Text.ElideRight
+                        HoverHandler { id: lineHover }
+                        ToolTip.visible: lineHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: modelData.tooltip
+                    }
+                }
                 // How full the context window is.
                 Item {
                     visible: row.modelData.contextFraction !== undefined
-                    width: parent.width
-                    height: 14
+                    width: parent.width - 2
+                    height: 9
                     Rectangle {
-                        anchors.left: parent.left
-                        anchors.right: percent.left
-                        anchors.rightMargin: 8
-                        anchors.verticalCenter: parent.verticalCenter
+                        y: 5
+                        width: parent.width
                         height: 4
                         radius: 2
-                        color: appTheme.muted
+                        color: Qt.rgba(appTheme.surface1.r, appTheme.surface1.g, appTheme.surface1.b, 0.6)
                         Rectangle {
-                            width: parent.width * (row.modelData.contextFraction || 0)
+                            width: parent.width * Math.max(0.02, row.modelData.contextFraction || 0)
                             height: parent.height
                             radius: 2
                             color: panel.contextColor(row.modelData.contextFraction || 0)
-                            Behavior on width { NumberAnimation { duration: 250 } }
                         }
                     }
-                    Text {
-                        id: percent
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: row.modelData.contextFraction !== undefined
-                              ? qsTr("%1% of %2").arg(Math.round(row.modelData.contextFraction * 100))
-                                                 .arg(panel.tokens(row.modelData.contextWindow))
-                              : ""
-                        color: appTheme.foreground
-                        opacity: 0.6
-                        font.pixelSize: 10
-                    }
+                    HoverHandler { id: barHover }
+                    ToolTip.visible: barHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: row.modelData.contextTooltip || ""
                 }
             }
         }
 
         Text {
-            visible: list.count === 0
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.margins: 14
-            text: qsTr("No agents yet. Start claude, codex, or pi in a pane and it shows up here.")
-            color: appTheme.foreground
-            opacity: 0.55
+            visible: list.count === 0 && approvals.count === 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: 40
+            width: parent.width - 24
+            horizontalAlignment: Text.AlignHCenter
+            text: qsTr("No agent activity.\nAgent states from Claude/Codex\nsessions appear here.")
+            color: appTheme.overlay0
             font.pixelSize: 12
             wrapMode: Text.WordWrap
+        }
+    }
+
+    // What the whole session has cost so far.
+    Item {
+        id: footer
+        visible: automation.sessionTotals.text !== undefined
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: visible ? 1 + 7 + totals.implicitHeight + 8 : 0
+        Rectangle {
+            width: parent.width
+            height: 1
+            color: appTheme.surface1
+        }
+        Text {
+            id: totals
+            x: 12
+            y: 8
+            width: parent.width - 24
+            text: automation.sessionTotals.text || ""
+            color: appTheme.foreground
+            font.pixelSize: 11
+            font.weight: Font.Medium
+            font.features: { "tnum": 1 }
+            elide: Text.ElideRight
+            HoverHandler { id: totalsHover }
+            ToolTip.visible: totalsHover.hovered && (automation.sessionTotals.tooltip || "").length > 0
+            ToolTip.delay: 600
+            ToolTip.text: automation.sessionTotals.tooltip || ""
         }
     }
 }

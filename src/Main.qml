@@ -11,7 +11,7 @@ ApplicationWindow {
     minimumWidth: 400
     minimumHeight: 240
     visible: true
-    title: currentGrid && currentGrid.title.length > 0 ? currentGrid.title : "Cortland"
+    title: currentGrid && currentGrid.title.length > 0 ? currentGrid.title + " - Cortland" : "Cortland"
     // Transparent only when the config asks for translucency, so Hyprland's
     // own opacity rules aren't doubled by default.
     color: config.opacity < 1 ? "transparent" : appTheme.background
@@ -28,6 +28,52 @@ ApplicationWindow {
     property bool closingConfirmed: false
     property bool sidebarVisible: false
     property string sidebarPanel: "agents"
+    property real sidebarWidth: 240
+    readonly property real sidebarMaxWidth: Math.max(180, Math.min(600, width - 48 - 240))
+
+    // The rail and Ctrl+Shift+<panel>: a new panel opens; the panel already
+    // showing toggles the sidebar.
+    function railClicked(id) {
+        if (sidebarPanel === id) sidebarVisible = !sidebarVisible
+        else { sidebarPanel = id; sidebarVisible = true }
+    }
+    function togglePanel(id) {
+        if (sidebarVisible && sidebarPanel === id) sidebarVisible = false
+        else { sidebarPanel = id; sidebarVisible = true }
+    }
+
+    // Per-tab facts for the strip: title, agent state, a failed last command
+    // in the active pane, and whether that pane is in a linked worktree.
+    readonly property var tabsInfo: {
+        automation.agentRows
+        win.tabOrder
+        const out = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            const v = g ? g.activeView : null
+            out.push({
+                title: g ? g.title : "",
+                state: g ? automation.tabState(g.tabId) : "idle",
+                failed: v ? automation.lastCommandFailed(g.activePane) : false,
+                worktree: v ? v.inWorktree : false
+            })
+        }
+        return out
+    }
+    // The strip's order, for the Agents panel's tie-breaks.
+    Binding {
+        target: automation
+        property: "tabOrder"
+        value: {
+            win.tabOrder
+            const ids = []
+            for (let i = 0; i < grids.count; ++i) {
+                const g = grids.itemAt(i)
+                if (g) ids.push(g.tabId)
+            }
+            return ids
+        }
+    }
     readonly property var currentGrid: (win.tabOrder, grids.count > 0 ? grids.itemAt(stack.currentIndex) : null)
     // Re-read whenever agent states change (agentRows notifies on that).
     readonly property var tabStates: {
@@ -68,8 +114,15 @@ ApplicationWindow {
             state = { tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }
         }
         pendingTabs[tabId] = state
-        tabs.append({ entryTabId: tabId })
-        if (select !== false) stack.currentIndex = tabs.count - 1
+        if (select === false) {
+            tabs.append({ entryTabId: tabId })
+        } else {
+            // Next to the current tab, as on the Mac, and selected.
+            const at = tabs.count === 0 ? 0 : stack.currentIndex + 1
+            tabs.insert(at, { entryTabId: tabId })
+            tabOrder++
+            stack.currentIndex = at
+        }
     }
 
     function newTab() {
@@ -204,7 +257,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
-    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.sidebarPanel = "agents"; win.sidebarVisible = true } }
+    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("agents") }
     // Jump to the next agent that needs you: waiting for input first, then done.
     Shortcut {
         sequence: "Ctrl+Shift+J"
@@ -226,6 +279,9 @@ ApplicationWindow {
     }
 
     // --- layout ------------------------------------------------------------------
+    // As on the Mac: the tab strip runs along the top from the content's left
+    // edge, with the band above the rail and sidebar in the window color; the
+    // icon rail and the sidebar fill the left below it.
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
@@ -233,91 +289,165 @@ ApplicationWindow {
         LayoutMirroring.childrenInherit: true
 
         RowLayout {
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        spacing: 0
-
-        Sidebar {
-            visible: win.sidebarVisible
-            Layout.preferredWidth: 320
-            Layout.fillHeight: true
-            panel: win.sidebarPanel
-            onPanelChanged: win.sidebarPanel = panel
-            directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
-            onActivated: (paneId) => win.focusPaneAnywhere(paneId)
-        }
-        Rectangle {
-            visible: win.sidebarVisible
-            Layout.preferredWidth: 1
-            Layout.fillHeight: true
-            color: appTheme.muted
-        }
-
-        ColumnLayout {
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        spacing: 0
-
-        TabStrip {
             Layout.fillWidth: true
-            visible: tabs.count > 1
-            titles: win.tabTitles
-            states: win.tabStates
-            currentIndex: stack.currentIndex
-            onActivated: (i) => win.selectTab(i)
-            onCloseRequested: (i) => win.closeTab(i)
-            onNewTabRequested: win.newTab()
-            onMoveRequested: (from, to) => win.moveTab(from, to)
-            onMenuRequested: (i, x, y) => { tabMenu.tabIndex = i; tabMenu.popup(x, y) }
-
-            Menu {
-                id: tabMenu
-                property int tabIndex: 0
-                Material.roundedScale: appTheme.radius
-                MenuItem {
-                    text: qsTr("Continue in Fresh Session")
-                    onTriggered: win.continueInFreshSession(tabMenu.tabIndex)
-                }
-                MenuItem {
-                    text: qsTr("Close Tab")
-                    onTriggered: win.closeTab(tabMenu.tabIndex)
-                }
+            // A child that fills the height would otherwise make this row
+            // claim the window's spare height too.
+            Layout.fillHeight: false
+            Layout.preferredHeight: 36
+            Layout.maximumHeight: 36
+            spacing: 0
+            Rectangle {
+                Layout.preferredWidth: 48 + (win.sidebarVisible ? win.sidebarWidth : 0)
+                Layout.fillHeight: true
+                color: appTheme.mantle
             }
-        }
+            TabStrip {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                tabsInfo: win.tabsInfo
+                currentIndex: stack.currentIndex
+                onActivated: (i) => win.selectTab(i)
+                onCloseRequested: (i) => win.closeTab(i)
+                onMoveRequested: (from, to) => win.moveTab(from, to)
+                onMenuRequested: (i, x, y) => { tabMenu.tabIndex = i; tabMenu.popup(x, y) }
 
-        StackLayout {
-            id: stack
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-
-            Repeater {
-                id: grids
-                model: tabs
-                delegate: PaneGrid {
-                    id: grid
-                    required property string entryTabId
-                    required property int index
-                    tabId: entryTabId
-                    current: StackLayout.isCurrentItem
-
-                    Component.onCompleted: {
-                        const state = win.pendingTabs[entryTabId]
-                        delete win.pendingTabs[entryTabId]
-                        const ids = paneLayout.panes(state.tree)
-                        for (const id of ids) {
-                            const p = (state.panes || {})[id] || {}
-                            addPane(id, p.cwd || "", p.command || "", p.argv || [])
-                        }
-                        customTitle = state.title || ""
-                        activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
-                        tree = state.tree
+                Menu {
+                    id: tabMenu
+                    property int tabIndex: 0
+                    Material.roundedScale: appTheme.radius
+                    MenuItem {
+                        text: qsTr("Rename Tab\u2026")
+                        onTriggered: win.renameTab(tabMenu.tabIndex)
                     }
-                    onEmptied: win.removeTab(index)
-                    onPaneFinished: (paneId) => removePane(paneId)
+                    MenuItem {
+                        text: qsTr("Continue in Fresh Session\u2026")
+                        onTriggered: win.continueInFreshSession(tabMenu.tabIndex)
+                    }
+                    MenuItem {
+                        text: qsTr("Close Tab")
+                        onTriggered: win.closeTab(tabMenu.tabIndex)
+                    }
                 }
             }
         }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            ActivityRail {
+                Layout.preferredWidth: 48
+                Layout.fillHeight: true
+                panel: win.sidebarPanel
+                sidebarVisible: win.sidebarVisible
+                badge: {
+                    let n = approvals.count
+                    for (const s of win.tabStates) if (s === "ready") n++
+                    return n
+                }
+                onPanelClicked: (id) => win.railClicked(id)
+            }
+
+            Sidebar {
+                visible: win.sidebarVisible
+                Layout.preferredWidth: win.sidebarWidth
+                Layout.fillHeight: true
+                panel: win.sidebarPanel
+                directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
+                onActivated: (paneId) => win.focusPaneAnywhere(paneId)
+
+                // Drag the sidebar's right edge to resize it.
+                Item {
+                    anchors.right: parent.right
+                    anchors.rightMargin: -4
+                    width: 8
+                    height: parent.height
+                    z: 10
+                    HoverHandler { cursorShape: Qt.SizeHorCursor }
+                    DragHandler {
+                        id: resize
+                        target: null
+                        yAxis.enabled: false
+                        property real startWidth: 0
+                        onActiveChanged: if (active) startWidth = win.sidebarWidth
+                        onTranslationChanged: if (active)
+                            win.sidebarWidth = Math.max(180, Math.min(win.sidebarMaxWidth, startWidth + translation.x))
+                    }
+                }
+            }
+
+            StackLayout {
+                id: stack
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                Repeater {
+                    id: grids
+                    model: tabs
+                    delegate: PaneGrid {
+                        id: grid
+                        required property string entryTabId
+                        required property int index
+                        tabId: entryTabId
+                        current: StackLayout.isCurrentItem
+
+                        Component.onCompleted: {
+                            const state = win.pendingTabs[entryTabId]
+                            delete win.pendingTabs[entryTabId]
+                            const ids = paneLayout.panes(state.tree)
+                            for (const id of ids) {
+                                const p = (state.panes || {})[id] || {}
+                                addPane(id, p.cwd || "", p.command || "", p.argv || [])
+                            }
+                            customTitle = state.title || ""
+                            activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
+                            tree = state.tree
+                        }
+                        onEmptied: win.removeTab(index)
+                        onPaneFinished: (paneId) => removePane(paneId)
+                    }
+                }
+            }
         }
+    }
+
+    // Rename Tab: an empty name goes back to the automatic title.
+    function renameTab(i) {
+        const g = grids.itemAt(i)
+        if (!g) return
+        renameDialog.grid = g
+        renameField.text = g.customTitle
+        renameField.placeholderText = g.title
+        renameDialog.open()
+    }
+
+    Dialog {
+        id: renameDialog
+        property var grid: null
+        title: qsTr("Rename Tab")
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        implicitWidth: Math.min(380, win.width - 80)
+        Material.roundedScale: appTheme.radius
+        onOpened: { renameField.forceActiveFocus(); renameField.selectAll() }
+        onAccepted: if (grid) grid.customTitle = renameField.text.trim()
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+        Column {
+            width: renameDialog.availableWidth
+            spacing: 8
+            Label {
+                width: parent.width
+                text: qsTr("Leave empty to restore the automatic title.")
+                wrapMode: Text.WordWrap
+                opacity: 0.7
+            }
+            TextField {
+                id: renameField
+                width: parent.width
+                onAccepted: renameDialog.accept()
+            }
         }
     }
 

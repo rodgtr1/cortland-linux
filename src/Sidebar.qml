@@ -1,60 +1,41 @@
 import QtQuick
 import QtQuick.Layouts
 
-// The sidebar: a row of panel names at the top and the chosen panel below.
+// The sidebar beside the icon rail: a 32px header with the panel's name in
+// capitals, and the panel below it.
 Rectangle {
     id: sidebar
-    color: appTheme.surface
+    color: appTheme.mantle
     property string panel: "agents"
     property string directory: ""
     signal activated(string paneId)
 
-    readonly property var panels: [
-        { id: "agents", label: qsTr("Agents") },
-        { id: "worktrees", label: qsTr("Worktrees") }
-    ]
+    readonly property var titles: ({ agents: qsTr("Agents"), worktrees: qsTr("Worktrees") })
 
-    Row {
-        id: switcher
-        x: 14
-        y: 12
-        spacing: 16
-        Repeater {
-            model: sidebar.panels
-            delegate: Text {
-                required property var modelData
-                text: modelData.label
-                color: appTheme.foreground
-                opacity: sidebar.panel === modelData.id ? 1 : 0.5
-                font.pixelSize: 13
-                font.weight: sidebar.panel === modelData.id ? Font.DemiBold : Font.Normal
-                // The count of edits waiting, on the Agents label.
-                Rectangle {
-                    visible: modelData.id === "agents" && approvals.count > 0
-                    anchors.left: parent.right
-                    anchors.leftMargin: 4
-                    anchors.top: parent.top
-                    width: 7
-                    height: 7
-                    radius: 3.5
-                    color: appTheme.palette(3)
-                }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: sidebar.panel = modelData.id }
-            }
+    Rectangle {
+        id: header
+        width: parent.width
+        height: 32
+        color: appTheme.crust
+        Text {
+            anchors.left: parent.left
+            anchors.leftMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            text: (sidebar.titles[sidebar.panel] || "").toLocaleUpperCase(Qt.locale())
+            color: appTheme.foreground
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
         }
     }
 
     StackLayout {
-        anchors.top: switcher.bottom
-        anchors.topMargin: 10
+        anchors.top: header.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         currentIndex: sidebar.panel === "worktrees" ? 1 : 0
 
         AgentsPanel {
-            showHeading: false
             onActivated: (paneId) => sidebar.activated(paneId)
         }
         WorktreesPanel {

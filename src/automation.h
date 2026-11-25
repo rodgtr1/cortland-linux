@@ -25,6 +25,14 @@ class Automation : public QObject {
     Q_PROPERTY(QString currentPaneId MEMBER m_currentPaneId NOTIFY currentPaneIdChanged)
     // One row per pane with an agent, for the Agents panel.
     Q_PROPERTY(QVariantList agentRows READ agentRows NOTIFY agentRowsChanged)
+    // One row per tab with an agent or an unacknowledged failed command, in
+    // the Mac app's order, for the Agents panel.
+    Q_PROPERTY(QVariantList agentTabs READ agentTabs NOTIFY agentRowsChanged)
+    // "Session · $1.23 · 456k tokens" across every pane, empty until
+    // something has billed; `tooltip` breaks it down by model.
+    Q_PROPERTY(QVariantMap sessionTotals READ sessionTotals NOTIFY agentRowsChanged)
+    // Tab ids in strip order, kept current by QML; ties in agentTabs follow it.
+    Q_PROPERTY(QStringList tabOrder READ tabOrder WRITE setTabOrder NOTIFY agentRowsChanged)
 
 public:
     explicit Automation(QObject* parent = nullptr);
@@ -48,8 +56,18 @@ public:
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
 
     QVariantList agentRows() const;
-    // The next pane needing attention after `fromPaneId`: one waiting for
-    // input first, then one that finished. Empty when there is none.
+    QVariantList agentTabs() const;
+    QVariantMap sessionTotals() const;
+    QStringList tabOrder() const { return m_tabOrder; }
+    void setTabOrder(const QStringList& order);
+    // A failed command marks its pane until the person visits it or the
+    // pane's next command succeeds.
+    Q_INVOKABLE void acknowledgeFailure(const QString& paneId);
+    // Whether the pane's most recent command exited non-zero, for the tab's ✗.
+    Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastExit.value(paneId, 0) != 0; }
+    // The next pane needing attention after `fromPaneId`: waiting for input
+    // first, then a failed command, then finished, then working. Empty when
+    // there is none.
     Q_INVOKABLE QString nextAttentionPane(const QString& fromPaneId) const;
     // A tab's aggregate state for its badge: ready > working > done > idle.
     Q_INVOKABLE QString tabState(const QString& tabId) const;
@@ -94,6 +112,9 @@ private:
     QHash<QString, QPointer<TerminalView>> m_panes;
     QStringList m_order;  // registration order, for stable listings
     QHash<QString, QJsonObject> m_lastAgentEvent;
+    QHash<QString, QDateTime> m_failedAt;
+    QHash<QString, int> m_lastExit;
+    QStringList m_tabOrder;
     QHash<QString, QVariantMap> m_telemetry;
     telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;
