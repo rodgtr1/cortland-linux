@@ -4,6 +4,7 @@
 
 #include "automation.h"
 #include "boxdrawing.h"
+#include "droppaths.h"
 #include "gitbranch.h"
 #include "keymap.h"
 #include "sessionrecall.h"
@@ -11,7 +12,10 @@
 #include "shellintegration.h"
 #include "theme.h"
 
+#include <QBuffer>
 #include <QClipboard>
+#include <QImage>
+#include <QMimeData>
 #include <QCursor>
 #include <QDir>
 #include <QFontMetricsF>
@@ -100,6 +104,31 @@ bool isEmoji(const QString& text) {
     return false;
 }
 
+// Local files on a clipboard or drag, in order. Only files: a drag out of
+// a browser also carries its page's http address, which isn't a path.
+QStringList localFiles(const QMimeData* md) {
+    QStringList out;
+    if (!md || !md->hasUrls()) return out;
+    for (const QUrl& u : md->urls())
+        if (u.isLocalFile()) out << u.toLocalFile();
+    return out;
+}
+
+// The image on a clipboard or drag as PNG bytes: the PNG itself when one
+// is offered, else whatever image Qt can decode, re-encoded.
+QByteArray pngFrom(const QMimeData* md) {
+    if (!md) return {};
+    if (md->hasFormat("image/png")) return md->data("image/png");
+    if (!md->hasImage()) return {};
+    const QImage image = qvariant_cast<QImage>(md->imageData());
+    if (image.isNull()) return {};
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    image.save(&buffer, "PNG");
+    return png;
+}
+
 } // namespace
 
 TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
@@ -108,6 +137,7 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemIsFocusScope, true);
     setAcceptedMouseButtons(Qt::AllButtons);
     setAcceptHoverEvents(true);
+    setFlag(ItemAcceptsDrops, true);
     setActiveFocusOnTab(false);
     setCursor(Qt::IBeamCursor);
 
@@ -958,7 +988,58 @@ void TerminalView::paste(const QString& text) {
     m_pty->write(bytes);
 }
 
-void TerminalView::pasteClipboard() { paste(QGuiApplication::clipboard()->text()); }
+// Text pastes as text. With no text, copied files paste as their quoted
+// paths, and an image (a screenshot) depends on who's listening, as on the
+// Mac: at a shell prompt it's saved as a PNG and its path pasted; a running
+// program gets Ctrl+V, which is how Claude Code and Codex read a clipboard
+// image themselves on Linux.
+void TerminalView::pasteClipboard() {
+    const QMimeData* md = QGuiApplication::clipboard()->mimeData();
+    if (!md) return;
+    const QString text = md->text();
+    if (!text.isEmpty()) {
+        paste(text);
+        return;
+    }
+    const QStringList files = localFiles(md);
+    if (!files.isEmpty()) {
+        paste(droppaths::typedText(files));
+        return;
+    }
+    const QByteArray png = pngFrom(md);
+    if (png.isEmpty()) return;
+    if (hasRunningProcess()) {
+        const QByteArray ctrlV("\x16");
+        userInput(ctrlV);
+        m_pty->write(ctrlV);
+        return;
+    }
+    const QString path = droppaths::storePng(png);
+    if (!path.isEmpty()) paste(droppaths::typedText({path}));
+}
+
+void TerminalView::dragEnterEvent(QDragEnterEvent* e) {
+    if (!localFiles(e->mimeData()).isEmpty() || e->mimeData()->hasImage() || e->mimeData()->hasFormat("image/png"))
+        e->acceptProposedAction();
+    else
+        e->ignore();
+}
+
+void TerminalView::dragMoveEvent(QDragMoveEvent* e) { e->acceptProposedAction(); }
+
+void TerminalView::dropEvent(QDropEvent* e) {
+    QStringList paths = localFiles(e->mimeData());
+    if (paths.isEmpty()) {
+        const QString saved = droppaths::storePng(pngFrom(e->mimeData()));
+        if (saved.isEmpty()) {
+            e->ignore();
+            return;
+        }
+        paths << saved;
+    }
+    paste(droppaths::typedText(paths));
+    e->acceptProposedAction();
+}
 
 void TerminalView::copySelection() {
     const QString text = m_core->selectionText();

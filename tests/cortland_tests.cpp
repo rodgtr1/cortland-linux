@@ -15,6 +15,7 @@
 #include "approvals.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
+#include "droppaths.h"
 #include "streamscanner.h"
 #include "config.h"
 #include "handoff.h"
@@ -365,6 +366,38 @@ private slots:
         QCOMPARE(config.diffFontSize(), 11.0);
         QVERIFY(config.setNumber("window", "ui_scale", 0.1));
         QCOMPARE(config.uiScale(), 0.75);
+    }
+
+    // --- dropped files and pasted images ---------------------------------------------------
+
+    void dropPathsAreQuotedForTheShell() {
+        QCOMPARE(droppaths::quoted("/tmp/a b.png"), QString("'/tmp/a b.png'"));
+        QCOMPARE(droppaths::quoted("/tmp/it's"), QString("'/tmp/it'\\''s'"));
+        QCOMPARE(droppaths::typedText({"/a", "/b c"}), QString("'/a' '/b c' "));
+        QCOMPARE(droppaths::typedText({}), QString());
+    }
+
+    void pastedImagesAreStoredAndPruned() {
+        QTemporaryDir dir;
+        const QString folder = dir.path() + "/cortland-pastes";
+        QVERIFY(droppaths::storePng({}, folder).isEmpty());
+        const QString a = droppaths::storePng("\x89PNG fake", folder);
+        const QString b = droppaths::storePng("\x89PNG other", folder);
+        QVERIFY(a.startsWith(folder + "/paste-") && a.endsWith(".png"));
+        QVERIFY(a != b);
+        QFile f(a);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("\x89PNG fake"));
+        f.close();
+        // A day old goes; a fresh one stays.
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(-25 * 3600), QFileDevice::FileModificationTime));
+        f.close();
+        QCOMPARE(droppaths::pruneOld(folder), 1);
+        QVERIFY(!QFile::exists(a));
+        QVERIFY(QFile::exists(b));
+        QCOMPARE(droppaths::pruneOld(dir.path() + "/missing"), 0);
+        QVERIFY(droppaths::pasteDirectory().endsWith("/cortland-pastes"));
     }
 
     // --- session --------------------------------------------------------------------------

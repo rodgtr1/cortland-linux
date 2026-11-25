@@ -26,6 +26,7 @@ HEADERS += \
     src/desktop.h \
     src/palette.h \
     src/links.h \
+    src/droppaths.h \
     src/gitservice.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
@@ -72,6 +73,7 @@ SOURCES += \
     src/desktop.cpp \
     src/palette.cpp \
     src/links.cpp \
+    src/droppaths.cpp \
     src/gitservice.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \

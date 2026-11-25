@@ -14,6 +14,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QUrl>
+#include <QtConcurrent>
 #include <QtQml>
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QResizeEvent>
@@ -24,6 +25,7 @@
 #include "changesmodel.h"
 #include "config.h"
 #include "desktop.h"
+#include "droppaths.h"
 #include "filetreemodel.h"
 #include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
@@ -139,6 +141,8 @@ int main(int argc, char* argv[]) {
     shellintegration::install();
     // Tests point these at temporary files so they never touch the real ones.
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+    // Pasted and dropped images older than a day go, so they never pile up.
+    (void)QtConcurrent::run([] { droppaths::pruneOld(); });
     // `[window] ui_scale` scales the whole window through Qt's own high-DPI
     // factor, on top of Hyprland's; the terminal divides it back out of its
     // font size and padding (PaneGrid.qml). Live: windows re-layout at the

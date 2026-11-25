@@ -14,12 +14,13 @@ the reference for behavior; none of its UI code ports directly.
 Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
 panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
 has started: the Files and Search panels, the full Preferences window,
-quick open, the command palette, and Ctrl+click on file paths are in. Next
-is item 5, pasting and dropping images and files. Build with `bin/build`,
-run `build/cortland`, test with `bin/test` (four suites, 339 tests), install
+quick open, the command palette, Ctrl+click on file paths, and image paste
+and file drops are in. Next is item 7, the keyboard shortcuts overlay. Build
+with `bin/build`, run `build/cortland`, test with `bin/test` (four suites,
+341 tests), install
 to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
 still the 2026-11-24 build, so the launcher has none of the Git panel,
-changes pane, Files and Search, Preferences, palette, or path-click work until
+changes pane, Files and Search, Preferences, palette, path-click, or drop work until
 `bin/install` runs again.
 
 Notes from testing on the real machine:
@@ -283,7 +284,17 @@ is several here: Open Terminal Here, Show in File Manager (through
    that aren't web or mail (ssh://, custom schemes) ask first, as on the
    Mac. The editor gets the line (`+N`); the column has nowhere to go
    until the built-in editor (item 9).
-5. Paste an image as a temp-file path; drop files and images on a pane.
+5. ~~Paste an image as a temp-file path; drop files and images on a pane.~~
+   `src/droppaths` is the Mac's TerminalDropPaths and ImagePasteStore.
+   Ctrl+Shift+V with an image and no text: at a shell prompt the image is
+   saved to `<tmp>/cortland-pastes/paste-<id>.png` and its quoted path
+   pasted; with a program running (Claude Code, Codex) the program gets
+   Ctrl+V, which is how those CLIs read a clipboard image on Linux (the
+   Mac's ⌘V passing through). Files dropped on a pane, or copied in a file
+   manager and pasted, become quoted paths; an image dragged from a browser
+   is saved first. Linux additions: a space after typed paths (iTerm2 and
+   Ghostty do the same, so two drops are two arguments), and pasting
+   copied files. Pastes older than a day are deleted at launch.
 6. ~~A full Preferences window like the Mac app's.~~ Pages for General,
    Terminal, Editor, Agents, Approvals, and Notifications, each control
    writing its one line of `config.toml`. Appearance (themes) waits for

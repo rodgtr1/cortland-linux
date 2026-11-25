@@ -2,7 +2,11 @@
 
 #include "terminalview.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
+#include <QDropEvent>
+#include <QImage>
+#include <QMimeData>
 #include <QFile>
 #include <QGuiApplication>
 #include <QJSValue>
@@ -59,6 +63,25 @@ void ScriptRunner::next() {
             const QPointF p = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
             mouse(QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
             mouse(QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
+        } else if (cmd == "clipimage") {
+            // The clipboard holds only this image file's picture.
+            auto* md = new QMimeData;
+            md->setImageData(QImage(arg));
+            QGuiApplication::clipboard()->setMimeData(md);
+        } else if (cmd == "drop" && view && nums.size() >= 3) {
+            // A drag of one file (or, with "image:", of a picture with no
+            // file behind it) dropped at x, y.
+            const QPointF p = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
+            QMimeData md;
+            const QString what = arg.section(' ', 2);
+            if (what.startsWith("image:")) md.setImageData(QImage(what.mid(6)));
+            else md.setUrls({QUrl::fromLocalFile(what)});
+            QDragEnterEvent enter(p.toPoint(), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &enter);
+            QDragMoveEvent move(p.toPoint(), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &move);
+            QDropEvent drop(p, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(m_window, &drop);
         } else if (cmd == "drag" && view && nums.size() >= 4) {
             const QPointF a = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
             const QPointF b = view->mapToScene(QPointF(nums[2].toDouble(), nums[3].toDouble()));
