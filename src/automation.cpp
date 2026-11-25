@@ -133,9 +133,12 @@ void Automation::registerPane(TerminalView* view) {
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.
                 const bool watched = view->hasActiveFocus() && view->window() && view->window()->isActive();
-                if (exitCode == 0) m_failedAt.remove(view->paneId());
-                else if (!watched && !m_failedAt.contains(view->paneId()))
+                if (exitCode == 0) {
+                    if (m_failedAt.remove(view->paneId())) emit failureMarkChanged(view->paneId(), false);
+                } else if (!watched && !m_failedAt.contains(view->paneId())) {
                     m_failedAt.insert(view->paneId(), QDateTime::currentDateTimeUtc());
+                    emit failureMarkChanged(view->paneId(), true);
+                }
                 emit agentRowsChanged();
             });
     connect(view, &QObject::destroyed, this, [this, id] {
@@ -250,7 +253,10 @@ void Automation::setTabOrder(const QStringList& order) {
 }
 
 void Automation::acknowledgeFailure(const QString& paneId) {
-    if (m_failedAt.remove(paneId)) emit agentRowsChanged();
+    if (m_failedAt.remove(paneId)) {
+        emit failureMarkChanged(paneId, false);
+        emit agentRowsChanged();
+    }
 }
 
 namespace {

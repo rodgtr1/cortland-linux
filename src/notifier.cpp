@@ -19,8 +19,13 @@ const char* kPath = "/org/freedesktop/Notifications";
 Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
     : QObject(parent), m_automation(automation), m_config(config) {
     connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState s) {
-        if (s == Qt::ApplicationActive) m_inactiveSince = {};
-        else if (!m_inactiveSince.isValid()) m_inactiveSince = QDateTime::currentDateTimeUtc();
+        if (s == Qt::ApplicationActive) {
+            m_inactiveSince = {};
+            // The person is back, so everything showing is answered.
+            withdrawAll();
+        } else if (!m_inactiveSince.isValid()) {
+            m_inactiveSince = QDateTime::currentDateTimeUtc();
+        }
     });
     // Watch panes as they register. Automation announces rows changing when
     // a pane appears, so pick up any pane not seen yet.
@@ -29,6 +34,10 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
             if (!v->property("cortlandNotifierWatched").toBool()) watch(v);
     });
 
+    // A tick later, so the command that failed has been recorded first.
+    connect(automation, &Automation::failureMarkChanged, this,
+            [this](const QString& paneId, bool marked) { onFailureMark(paneId, marked); }, Qt::QueuedConnection);
+
     auto bus = QDBusConnection::sessionBus();
     bus.connect(kService, kPath, kService, "ActionInvoked", this, SLOT(onActionInvoked(uint, QString)));
     bus.connect(kService, kPath, kService, "ActivationToken", this, SLOT(onActivationToken(uint, QString)));
@@ -36,6 +45,12 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
 
 void Notifier::watch(TerminalView* view) {
     view->setProperty("cortlandNotifierWatched", true);
+    const QString id = view->paneId();
+    connect(view, &QObject::destroyed, this, [this, id] {
+        m_lastAgentState.remove(id);
+        m_lastCommand.remove(id);
+        withdraw(id);
+    });
     connect(view, &TerminalView::agentStateChanged, this, [this, view] { onAgentState(view); });
     connect(view, &TerminalView::commandCompleted, this,
             [this, view](const QString& command, int exitCode, double duration, bool) {
@@ -68,37 +83,95 @@ static QString paneLabel(TerminalView* v) {
 }
 
 void Notifier::onAgentState(TerminalView* view) {
+    const QString id = view->paneId();
     const QString state = view->agentState();
+    const QString old = m_lastAgentState.value(id, QStringLiteral("idle"));
+    m_lastAgentState.insert(id, state);
+    if (state == old) return;
     if (state == "ready") {
         // The person is needed: flag the window whether or not a notification
         // goes out, and notify right away, ignoring the grace period.
         if (!inForeground()) emit wantAttention();
-        if (allowed("needs_input", false)) send(view->paneId(), tr("Agent needs input"), paneLabel(view));
+        if (allowed("needs_input", false)) send(id, Kind::NeedsInput, tr("Agent needs input"), paneLabel(view));
     } else if (state == "done") {
-        if (allowed("finished", true)) send(view->paneId(), tr("Agent finished"), paneLabel(view));
+        if (allowed("finished", true)) send(id, Kind::Finished, tr("Agent finished"), paneLabel(view));
+    } else if (m_delivered.contains(id)) {
+        // Working or idle again: a waiting or finished notice is stale.
+        const Kind k = m_delivered[id].kind;
+        if (k == Kind::NeedsInput || k == Kind::Finished) withdraw(id);
     }
 }
 
 void Notifier::onCommand(TerminalView* view, const QString& command, int exitCode, double duration) {
-    const QString what = command.isEmpty() ? paneLabel(view) : command;
-    if (exitCode != 0 && allowed("command_failed", true)) {
-        send(view->paneId(), tr("Command failed (exit %1)").arg(exitCode), what);
-        return;
-    }
+    m_lastCommand.insert(view->paneId(), {command.isEmpty() ? paneLabel(view) : command, exitCode});
+    // A failure is announced when it marks the pane (onFailureMark), which
+    // happens only when the person wasn't looking at it.
     const int threshold = m_config->value("notifications", "long_running_threshold_seconds", 30).toInt();
     if (duration >= threshold && allowed("long_running_command", true))
-        send(view->paneId(), tr("Command finished after %1 s").arg(qRound(duration)), what);
+        send(view->paneId(), Kind::LongRunning, tr("Command finished after %1 s").arg(qRound(duration)),
+             m_lastCommand.value(view->paneId()).first);
 }
 
-void Notifier::send(const QString& paneId, const QString& title, const QString& body) {
+void Notifier::onFailureMark(const QString& paneId, bool marked) {
+    if (marked) {
+        if (!allowed("command_failed", true)) return;
+        const auto last = m_lastCommand.value(paneId, {tr("A command"), 1});
+        send(paneId, Kind::CommandFailed, tr("Command failed (exit %1)").arg(last.second), last.first);
+    } else if (m_delivered.contains(paneId) && m_delivered[paneId].kind == Kind::CommandFailed) {
+        withdraw(paneId);
+    }
+}
+
+std::optional<Notifier::Kind> Notifier::showing(const QString& paneId) const {
+    if (!m_delivered.contains(paneId)) return std::nullopt;
+    return m_delivered[paneId].kind;
+}
+
+QString Notifier::showingName(const QString& paneId) const {
+    const auto k = showing(paneId);
+    if (!k) return {};
+    switch (*k) {
+    case Kind::NeedsInput: return QStringLiteral("needs_input");
+    case Kind::Finished: return QStringLiteral("finished");
+    case Kind::CommandFailed: return QStringLiteral("command_failed");
+    case Kind::LongRunning: return QStringLiteral("long_running");
+    }
+    return {};
+}
+
+void Notifier::send(const QString& paneId, Kind kind, const QString& title, const QString& body) {
+    // Recorded even when no notification service answers, so the rules can
+    // be followed (and tested) without one.
+    const uint previous = m_delivered.value(paneId).id;
+    m_delivered.insert(paneId, {previous, kind});
     QDBusInterface iface(kService, kPath, kService, QDBusConnection::sessionBus());
     if (!iface.isValid()) return;
+    // One notification per pane: a new one replaces the pane's last in place.
     // "default" is the action a click on the notification itself invokes.
-    const QDBusReply<uint> reply = iface.call("Notify", QStringLiteral("Cortland"), uint(0),
+    const QDBusReply<uint> reply = iface.call("Notify", QStringLiteral("Cortland"), previous,
                                               QStringLiteral("cortland"), title, body,
                                               QStringList{"default", tr("Show")},
                                               QVariantMap{{"desktop-entry", "cortland"}}, int(-1));
-    if (reply.isValid()) m_paneForNotification.insert(reply.value(), paneId);
+    if (!reply.isValid()) return;
+    m_paneForNotification.remove(previous);
+    m_paneForNotification.insert(reply.value(), paneId);
+    m_delivered[paneId].id = reply.value();
+}
+
+void Notifier::withdraw(const QString& paneId) {
+    const auto it = m_delivered.constFind(paneId);
+    if (it == m_delivered.constEnd()) return;
+    const uint id = it->id;
+    m_delivered.remove(paneId);
+    if (id == 0) return;
+    m_paneForNotification.remove(id);
+    m_tokens.remove(id);
+    QDBusInterface iface(kService, kPath, kService, QDBusConnection::sessionBus());
+    if (iface.isValid()) iface.asyncCall("CloseNotification", id);
+}
+
+void Notifier::withdrawAll() {
+    for (const QString& paneId : m_delivered.keys()) withdraw(paneId);
 }
 
 void Notifier::onActivationToken(uint id, const QString& token) {
@@ -111,5 +184,7 @@ void Notifier::onActionInvoked(uint id, const QString& action) {
     // request; the token is what lets a background window raise itself.
     const QString token = m_tokens.take(id);
     if (!token.isEmpty()) qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
-    emit activatePane(m_paneForNotification.take(id), token);
+    const QString paneId = m_paneForNotification.take(id);
+    m_delivered.remove(paneId);
+    emit activatePane(paneId, token);
 }

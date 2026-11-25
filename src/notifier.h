@@ -5,6 +5,8 @@
 #include <QObject>
 #include <QPointer>
 
+#include <optional>
+
 class Automation;
 class Config;
 class TerminalView;
@@ -17,13 +19,26 @@ class TerminalView;
 // Nothing is sent while Cortland is the active window. Clicking a
 // notification focuses the pane it was about; that is the only time Cortland
 // takes focus.
+//
+// As on the Mac (NotificationCoordinator), each pane has at most one
+// notification: a new one replaces it in place, and it is withdrawn once
+// it's stale: the agent went back to working or idle, the failed-command
+// mark cleared, the pane closed, or Cortland became the active window.
 class Notifier : public QObject {
     Q_OBJECT
     // For tests: behave as if Cortland were in the background. (The offscreen
     // test platform always reports the app as active.)
     Q_PROPERTY(bool forceBackground MEMBER m_forceBackground)
 public:
+    enum class Kind { NeedsInput, Finished, CommandFailed, LongRunning };
+
     Notifier(Automation* automation, Config* config, QObject* parent = nullptr);
+
+    // The notification showing for a pane, for tests: its kind, or nothing.
+    std::optional<Kind> showing(const QString& paneId) const;
+    // The same as a name (needs_input, finished, command_failed,
+    // long_running), or empty, for scripted checks.
+    Q_INVOKABLE QString showingName(const QString& paneId) const;
 
 signals:
     // A notification was clicked; `activationToken` (may be empty) lets the
@@ -40,10 +55,21 @@ private:
     void watch(TerminalView* view);
     void onAgentState(TerminalView* view);
     void onCommand(TerminalView* view, const QString& command, int exitCode, double duration);
+    void onFailureMark(const QString& paneId, bool marked);
     bool allowed(const char* key, bool needsGrace) const;
     bool inForeground() const;
-    void send(const QString& paneId, const QString& title, const QString& body);
+    void send(const QString& paneId, Kind kind, const QString& title, const QString& body);
+    void withdraw(const QString& paneId);
+    void withdrawAll();
 
+    struct Delivered {
+        uint id = 0;
+        Kind kind = Kind::NeedsInput;
+    };
+    QHash<QString, Delivered> m_delivered;
+    QHash<QString, QString> m_lastAgentState;
+    // The last command each pane ran and how it ended, for a failure's text.
+    QHash<QString, QPair<QString, int>> m_lastCommand;
     Automation* m_automation;
     Config* m_config;
     QDateTime m_inactiveSince;

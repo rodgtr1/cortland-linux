@@ -105,6 +105,10 @@ signals:
     void telemetryChanged(const QString& paneId);
     void agentStatesChanged();
     void agentRowsChanged();
+    // A pane's failed-command mark was set (a command failed while the
+    // person wasn't looking at it) or cleared (visited, or the next command
+    // succeeded).
+    void failureMarkChanged(const QString& paneId, bool marked);
 
 private:
     QJsonObject paneInfo(TerminalView* view) const;
