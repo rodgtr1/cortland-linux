@@ -383,13 +383,16 @@ QVariantList Automation::agentTabs() const {
         for (TerminalView* v : views)
             if (m_failedAt.contains(v->paneId()) && (!failedSince.isValid() || m_failedAt[v->paneId()] < failedSince))
                 failedSince = m_failedAt[v->paneId()];
-        if (state == "idle" && !failedSince.isValid()) continue;
+        const taskboard::Task* task = taskOfTab(tabId);
+        if (state == "idle" && !failedSince.isValid() && !task) continue;
 
         // The headline: the agent's state wins over a failed command. Its
         // clock runs from when the longest-waiting pane entered that state.
         QString headline = state;
         qint64 since = 0;
-        if (state != "idle") {
+        if (state == "idle" && !failedSince.isValid()) {
+            headline = "task";  // only the open task keeps this row
+        } else if (state != "idle") {
             for (TerminalView* v : views)
                 if (v->agentState() == state) since = std::max(since, v->agent()->changedAt().secsTo(now));
         } else {
@@ -398,11 +401,25 @@ QVariantList Automation::agentTabs() const {
         }
         static const QHash<QString, QString> labels{{"ready", tr("Needs input")}, {"working", tr("Working")},
                                                     {"done", tr("Done")}, {"failed", tr("Command failed")}};
+        const QString detail = headline == "task" ? tr("Lead idle")
+                                                  : labels.value(headline) + QStringLiteral(" \u00b7 ") + elapsed(std::max<qint64>(0, since));
         QVariantMap row{{"tabId", tabId},
                         {"paneId", views.first()->paneId()},
                         {"title", m_tabTitles.value(tabId)},
                         {"state", headline},
-                        {"detail", labels.value(headline) + QStringLiteral(" \u00b7 ") + elapsed(std::max<qint64>(0, since))}};
+                        {"detail", detail}};
+        if (task) {
+            row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" \u00b7 ") + task->title;
+            QVariantList workers;
+            for (const taskboard::Worker& w : task->workers) {
+                if (w.status.endsWith("closed")) continue;
+                QVariantMap item = workerBadge(w);
+                item["paneId"] = w.paneId;
+                item["label"] = taskboard::label(w);
+                workers << item;
+            }
+            row["workers"] = workers;
+        }
         for (TerminalView* v : views)
             if (v->agentState() == state && state != "idle") row["paneId"] = v->paneId();
         QStringList paneIds;
@@ -819,6 +836,58 @@ QString Automation::senderLabel(const QString& paneId) const {
 void Automation::saveTask(const taskboard::Task& task) {
     QString error;
     if (!taskboard::save(task.file, taskboard::render(task), &error)) qWarning().noquote() << error;
+    emit agentRowsChanged();  // headers and the Agents panel show task state
+}
+
+QVariantMap Automation::workerBadge(const taskboard::Worker& w) const {
+    TerminalView* v = pane(w.paneId);
+    if (v && v->running() && v->agentState() == "ready") return {{"status", tr("needs you")}, {"tone", "attention"}};
+    QString tone = "quiet";
+    if (w.status == "working" || w.status == "starting") tone = "active";
+    else if (w.status == "waiting on lead" || w.status == "reported") tone = "waiting";
+    else if (w.status.startsWith("accepted") || w.status == "exited 0") tone = "good";
+    else if (w.status.startsWith("exited") || w.status == "ended") tone = "bad";
+    return {{"status", w.status}, {"tone", tone}};
+}
+
+const taskboard::Task* Automation::taskOfTab(const QString& tabId) const {
+    for (const taskboard::Task& t : m_tasks) {
+        if (t.done) continue;
+        if (TerminalView* lead = pane(t.leadPane); lead && lead->tabId() == tabId) return &t;
+    }
+    return nullptr;
+}
+
+QVariantMap Automation::paneTags() const {
+    QHash<QString, int> perTab;
+    for (TerminalView* v : panes()) ++perTab[v->tabId()];
+    QVariantMap out;
+    for (TerminalView* v : panes()) {
+        const QString id = v->paneId();
+        QVariantMap tag;
+        for (const taskboard::Task& t : m_tasks) {
+            if (const taskboard::Worker* w = t.workerForPane(id)) {
+                tag = workerBadge(*w);
+                tag["title"] = w->id;
+                tag["role"] = w->role;
+            } else if (t.leadPane == id && !t.done) {
+                int waiting = 0, open = 0;
+                for (const taskboard::Worker& w : t.workers) {
+                    if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
+                    if (pane(w.paneId)) ++open;
+                }
+                tag = {{"title", t.id},
+                       {"role", t.title.isEmpty() ? tr("lead") : tr("lead · %1").arg(t.title)},
+                       {"status", waiting ? tr("%1 waiting on lead").arg(waiting)
+                                  : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open)},
+                       {"tone", waiting ? "waiting" : "quiet"}};
+            }
+        }
+        if (tag.isEmpty() && !v->paneName().isEmpty() && perTab.value(v->tabId()) > 1)
+            tag = {{"title", v->paneName()}, {"role", ""}, {"status", ""}, {"tone", "quiet"}};
+        if (!tag.isEmpty()) out.insert(id, tag);
+    }
+    return out;
 }
 
 void Automation::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,

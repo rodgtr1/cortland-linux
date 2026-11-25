@@ -37,6 +37,10 @@ class Automation : public QObject {
     Q_PROPERTY(QVariantMap sessionTotals READ sessionTotals NOTIFY agentRowsChanged)
     // Tab ids in strip order, kept current by QML; ties in agentTabs follow it.
     Q_PROPERTY(QStringList tabOrder READ tabOrder WRITE setTabOrder NOTIFY agentRowsChanged)
+    // A header for panes that take part in a task, and for named panes in a
+    // split tab: {paneId: {title, role, status, tone}}. tone is one of
+    // attention (needs the person), active, waiting, good, bad, quiet.
+    Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
 
 public:
     explicit Automation(QObject* parent = nullptr);
@@ -83,6 +87,7 @@ public:
     QVariantList agentRows() const;
     QVariantList agentTabs() const;
     QVariantMap sessionTotals() const;
+    QVariantMap paneTags() const;
     QStringList tabOrder() const { return m_tabOrder; }
     void setTabOrder(const QStringList& order);
     // A failed command marks its pane until the person visits it or the
@@ -155,6 +160,11 @@ private:
                    const QString& text);
     void saveTask(const taskboard::Task& task);
     QJsonObject taskJson(const taskboard::Task& task) const;
+    // A worker's status as its header and the Agents panel show it:
+    // {status, tone}. "needs you" when its agent stopped for the person.
+    QVariantMap workerBadge(const taskboard::Worker& worker) const;
+    // The open task a tab's lead runs, or null.
+    const taskboard::Task* taskOfTab(const QString& tabId) const;
     // Why a worker's pane can't be closed yet (still working, or a worktree
     // with uncommitted changes), or empty.
     QString closeBlocker(const taskboard::Worker& worker) const;
