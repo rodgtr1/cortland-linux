@@ -181,8 +181,11 @@ int main(int argc, char* argv[]) {
     Automation automation;
     QString socketPath = qEnvironmentVariable("CORTLAND_SOCKET_PATH");
     QTemporaryDir scriptSocketDir(QDir::tempPath() + "/cortland-script-XXXXXX");
+    // (Paths compared as text: QFileInfo's == counts any two missing files
+    // as equal, which sent every scripted run to the private socket.)
+    const auto absolute = [](const QString& p) { return QDir::cleanPath(QFileInfo(p).absoluteFilePath()); };
     if (parser.isSet(scriptOpt)
-        && (socketPath.isEmpty() || QFileInfo(socketPath) == QFileInfo(QDir::homePath() + "/.config/cortland/cortland.sock")))
+        && (socketPath.isEmpty() || absolute(socketPath) == absolute(QDir::homePath() + "/.config/cortland/cortland.sock")))
         socketPath = scriptSocketDir.filePath("cortland.sock");
     IpcServer server(socketPath);
     Automation::setSocketPath(server.path());
