@@ -83,6 +83,9 @@ public:
 
 signals:
     void currentPaneIdChanged();
+    // A pane joined (or rejoined under a new id), for listeners that follow
+    // every pane's agent.
+    void paneRegistered(TerminalView* view);
     void splitRequested(int requestId, const QString& paneId, const QString& direction, const QString& cwd,
                         const QStringList& argv, bool focus);
     void focusRequested(const QString& paneId);

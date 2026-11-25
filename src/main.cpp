@@ -31,6 +31,7 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "turncoordinator.h"
 #include "worktrees.h"
 
 // One word, owner-only, replaced atomically; never through a symlink.
@@ -143,6 +144,21 @@ int main(int argc, char* argv[]) {
     auto applyRates = [&] { automation.setRateOverrides(config.value("telemetry", "rates").toMap()); };
     QObject::connect(&config, &Config::changed, &automation, applyRates);
     applyRates();
+
+    // Turn snapshots: each pane's working tree as its agent starts a turn,
+    // for the changes pane's This turn / This session scopes and Rewind.
+    TurnCoordinator turnCoordinator;
+    QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator](TerminalView* view) {
+        const QString id = view->paneId();
+        QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &turnCoordinator,
+                         [&turnCoordinator, view, id](AgentStateDetector::State state) {
+                             turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
+                                                               view->agent()->hookAuthoritative(),
+                                                               view->workingDirectory());
+                         });
+        QObject::connect(view, &QObject::destroyed, &turnCoordinator,
+                         [&turnCoordinator, id] { turnCoordinator.paneClosed(id); });
+    });
 
     ApprovalDesk desk;
     automation.setApprovalDesk(&desk);

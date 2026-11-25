@@ -25,6 +25,7 @@
 #include "mergeconflicts.h"
 #include "reviewcomments.h"
 #include "turnsnapshots.h"
+#include "turncoordinator.h"
 
 using git::FileStatus;
 using turns::AgentState;
@@ -972,6 +973,80 @@ private slots:
         m.setPanelVisible(true);
         QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 1, 5000);
         QVERIFY(!m.isStale());
+    }
+
+    // MARK: - Turn coordinator
+
+    void coordinatorSnapshotsHookedTurnStarts() {
+        Repo r;
+        seedTracked(r);
+        const QString pane = newPane();
+        TurnCoordinator c;
+        QSignalSpy finished(&c, &TurnCoordinator::snapshotFinished);
+
+        // A session's first prompt: a snapshot marked as the session start.
+        c.agentStateChanged(pane, AgentState::Working, true, r.path);
+        QVERIFY(c.turnStartedAt(pane).isValid());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY(!finished.at(0).at(1).toString().isEmpty());
+        auto listed = c.service().list(r.path, pane);
+        QVERIFY(listed.ok());
+        QCOMPARE(listed->size(), 1);
+        QVERIFY(listed->at(0).isSessionStart);
+
+        // Ready and back is the same turn resuming after an approval.
+        c.agentStateChanged(pane, AgentState::Ready, true, r.path);
+        c.agentStateChanged(pane, AgentState::Working, true, r.path);
+        c.waitForSnapshots();
+        QCoreApplication::processEvents();
+        QCOMPARE(finished.size(), 1);
+
+        // Done, then a new prompt: a second turn, not a session start.
+        const QDateTime firstTurn = c.turnStartedAt(pane);
+        c.agentStateChanged(pane, AgentState::Done, true, r.path);
+        r.write("tracked.txt", "changed\n");
+        QTest::qWait(5);
+        c.agentStateChanged(pane, AgentState::Working, true, r.path);
+        QVERIFY(c.turnStartedAt(pane) > firstTurn);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 10000);
+        listed = c.service().list(r.path, pane);
+        QCOMPARE(listed->size(), 2);
+        QVERIFY(!listed->at(1).isSessionStart);
+        QCOMPARE(listed->at(1).sequence, listed->at(0).sequence + 1);
+        // The tree itself is untouched: the edit is still unstaged.
+        QCOMPARE(r.status(), QString(" M tracked.txt\n"));
+    }
+
+    void coordinatorSkipsHeuristicTurnsAndPlainDirectories() {
+        Repo r;
+        seedTracked(r);
+        const QString pane = newPane();
+        TurnCoordinator c;
+        QSignalSpy finished(&c, &TurnCoordinator::snapshotFinished);
+
+        // Text heuristics flip working and done after every quiet period.
+        c.agentStateChanged(pane, AgentState::Working, false, r.path);
+        QVERIFY(!c.turnStartedAt(pane).isValid());
+        c.waitForSnapshots();
+        QCoreApplication::processEvents();
+        QCOMPARE(finished.size(), 0);
+        QVERIFY(r.snapshotRefs().isEmpty());
+
+        // Outside a repository a turn starts but there is nothing to save.
+        QTemporaryDir plain;
+        const QString other = newPane();
+        c.agentStateChanged(other, AgentState::Working, true, plain.path());
+        QVERIFY(c.turnStartedAt(other).isValid());
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(finished.at(0).at(1).toString(), QString());
+        QCOMPARE(finished.at(0).at(2).toString(), QString());
+
+        // A later heuristic turn start clears the old turn's time.
+        c.agentStateChanged(other, AgentState::Done, false, plain.path());
+        c.agentStateChanged(other, AgentState::Working, false, plain.path());
+        QVERIFY(!c.turnStartedAt(other).isValid());
+        c.paneClosed(other);
+        QCOMPARE(c.state(other), AgentState::Idle);
     }
 
     // MARK: - Diff parsing

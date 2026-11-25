@@ -148,6 +148,7 @@ void Automation::registerPane(TerminalView* view) {
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
     connect(view, &TerminalView::workingDirectoryChanged, this, &Automation::agentRowsChanged);
+    emit paneRegistered(view);
     emit agentRowsChanged();
 }
 

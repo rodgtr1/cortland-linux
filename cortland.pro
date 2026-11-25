@@ -24,6 +24,7 @@ HEADERS += \
     src/gitservice.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
+    src/turncoordinator.h \
     src/reviewcomments.h \
     src/mergeconflicts.h \
     src/changes.h \
@@ -63,6 +64,7 @@ SOURCES += \
     src/gitservice.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \
+    src/turncoordinator.cpp \
     src/reviewcomments.cpp \
     src/mergeconflicts.cpp \
     src/changes.cpp \

@@ -12,10 +12,10 @@ the reference for behavior; none of its UI code ports directly.
 ## Where we left off (2026-11-25)
 
 Phase 1 and Phase 2 items 1–6 are done and the UI matches the Mac app's
-layout. The Git panel landed on 2026-11-25; the next session starts with
-turn snapshots and the changes pane (Phase 2, "Next" list). Build with
-`bin/build`, run `build/cortland`, test with `bin/test` (four suites, 311
-tests), install to the launcher with `bin/install`.
+layout. The Git panel and turn snapshots landed on 2026-11-25; next is the
+changes pane (Phase 2, "Next" list). Build with `bin/build`, run
+`build/cortland`, test with `bin/test` (four suites, 313 tests), install to
+the launcher with `bin/install`.
 
 Notes from testing on the real machine:
 
@@ -109,7 +109,6 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⇧⌘M` | `Ctrl+Shift+M` | Markdown: reader / editor |
 | `⇧⌥F` | `Ctrl+Shift+Alt+I` | Format Document |
 | `⌘,` | `Ctrl+,` | Preferences |
-| `` ⌃` `` | `` Ctrl+` `` | Arcade panel |
 
 All of these are configurable in `config.toml`.
 
@@ -194,8 +193,9 @@ and follows the focused pane's repository. The git engine behind item 7 is
 ported with its tests (`src/gitdiff`, `turnsnapshots`, `reviewcomments`,
 `mergeconflicts`, `changes`), but no UI uses it yet. Next:
 
-1. Take turn snapshots when an agent starts a turn (`turns::startsTurn` on
-   each pane's agent-state change, `snapshotTurn` on a worker thread).
+1. ~~Take turn snapshots when an agent starts a turn~~ (`TurnCoordinator`:
+   hooked turn starts only, written in order on one worker thread, with
+   each pane's turn start time for `turns::currentTurnSnapshot`).
 2. Changes pane (item 7) on `changes::load` and `gitdiff::rows`, then Rewind,
    keyboard review, comments, auto-open, and "N files changed" in the
    Agents rows. Clicking a row in the Git panel (uncommitted or "Changes
@@ -249,8 +249,7 @@ ported with its tests (`src/gitdiff`, `turnsnapshots`, `reviewcomments`,
    flavors and custom JSON palettes in `~/.config/cortland/themes/`. On
    Omarchy the default stays "follow the Omarchy theme".
 2. Translations (Omarchy's 50 languages).
-3. Arcade panel and games, ported one at a time.
-4. README with screenshots, a GitHub release, and a package in
+3. README with screenshots, a GitHub release, and a package in
    `omarchy-pkgs`.
 
 ## Linux and Omarchy additions
@@ -273,6 +272,7 @@ Things the Mac app can't do, all optional and off without Omarchy:
 - macOS paths. Logs go to `~/.local/state/cortland/`; config stays in
   `~/.config/cortland/`.
 - `[window] enable_blur`: Hyprland owns blur.
+- The Arcade panel and its games (left out by choice).
 - The Commands timeline panel, which the Mac app has since removed; its data
   stays available as `pane read --json`.
 

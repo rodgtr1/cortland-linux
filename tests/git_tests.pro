@@ -13,7 +13,8 @@ HEADERS += \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
     ../src/reviewcomments.h \
-    ../src/turnsnapshots.h
+    ../src/turnsnapshots.h \
+    ../src/turncoordinator.h
 
 SOURCES += \
     git_tests.cpp \
@@ -24,4 +25,5 @@ SOURCES += \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \
     ../src/reviewcomments.cpp \
-    ../src/turnsnapshots.cpp
+    ../src/turnsnapshots.cpp \
+    ../src/turncoordinator.cpp
