@@ -29,6 +29,8 @@ FocusScope {
     function openFind() {}
 
     signal openFile(string path)
+    // The bar's close button: the grid removes this pane.
+    signal closeRequested()
 
     // The display row keyboard review acts from: the last row a key moved to.
     property int cursor: -1
@@ -275,6 +277,11 @@ FocusScope {
                        : changes.allCollapsed ? qsTr("Expand All") : qsTr("Collapse All")
                 tip: bar.tight ? (changes.allCollapsed ? qsTr("Expand All") : qsTr("Collapse All")) : ""
                 onClicked: changes.toggleAllCollapsed()
+            }
+            BarButton {
+                label: "\u2715"
+                tip: qsTr("Close Pane (Ctrl+Shift+Alt+W)")
+                onClicked: pane.closeRequested()
             }
         }
     }

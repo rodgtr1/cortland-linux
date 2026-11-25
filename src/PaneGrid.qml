@@ -368,6 +368,7 @@ Item {
             }
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onOpenFile: (path) => grid.openFile(path, 0)
+            onCloseRequested: Qt.callLater(grid.removePane, entryId)
             Connections {
                 target: grid
                 function onTreeChanged() { changesView.model.tabPanes = paneLayout.panes(grid.tree) }
