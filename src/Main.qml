@@ -27,6 +27,7 @@ ApplicationWindow {
     property var pendingTabs: ({})
     property bool closingConfirmed: false
     property bool sidebarVisible: false
+    property string sidebarPanel: "agents"
     readonly property var currentGrid: grids.count > 0 ? grids.itemAt(stack.currentIndex) : null
     // Re-read whenever agent states change (agentRows notifies on that).
     readonly property var tabStates: {
@@ -178,7 +179,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
-    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = true }
+    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.sidebarPanel = "agents"; win.sidebarVisible = true } }
     // Jump to the next agent that needs you: waiting for input first, then done.
     Shortcut {
         sequence: "Ctrl+Shift+J"
@@ -211,10 +212,13 @@ ApplicationWindow {
         Layout.fillHeight: true
         spacing: 0
 
-        AgentsPanel {
+        Sidebar {
             visible: win.sidebarVisible
-            Layout.preferredWidth: 300
+            Layout.preferredWidth: 320
             Layout.fillHeight: true
+            panel: win.sidebarPanel
+            onPanelChanged: win.sidebarPanel = panel
+            directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
             onActivated: (paneId) => win.focusPaneAnywhere(paneId)
         }
         Rectangle {
@@ -320,6 +324,27 @@ ApplicationWindow {
         grids.itemAt(i).focusPane(paneId)
     }
 
+    // A worktree in a tab: the pane already in it if there is one, else a new
+    // tab there, running `command` (an agent) when given.
+    function openWorktree(path, command) {
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            for (const id of paneLayout.panes(g.tree)) {
+                const v = g.views[id]
+                if (v && v.workingDirectory === path && command.length === 0) {
+                    win.focusPaneAnywhere(id)
+                    return
+                }
+            }
+        }
+        win.openTab(null, path, command)
+    }
+
+    Connections {
+        target: worktreeModel
+        function onOpenRequested(path, command) { win.openWorktree(path, command) }
+    }
+
     function gridIndexFor(paneId) {
         for (let i = 0; i < grids.count; ++i)
             if (grids.itemAt(i) && grids.itemAt(i).hasPane(paneId)) return i
@@ -329,7 +354,11 @@ ApplicationWindow {
     // An edit waiting for review opens the panel that shows it.
     Connections {
         target: approvals
-        function onPendingChanged() { if (approvals.count > 0) win.sidebarVisible = true }
+        function onPendingChanged() {
+            if (approvals.count === 0) return
+            win.sidebarPanel = "agents"
+            win.sidebarVisible = true
+        }
     }
 
     Connections {

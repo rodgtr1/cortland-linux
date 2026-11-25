@@ -3,6 +3,10 @@
 #include "approvals.h"
 #include "ipcserver.h"
 #include "telemetrycore.h"
+#include "worktrees.h"
+
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include "terminalview.h"
 
 #include <QDateTime>
@@ -71,6 +75,18 @@ QString validatedDirectory(const QString& path) {
 std::optional<telemetry::TranscriptUsage> usageFrom(const QVariantMap& u) {
     if (u.isEmpty()) return std::nullopt;
     return telemetry::TranscriptUsage::fromJson(QJsonObject::fromVariantMap(u));
+}
+
+// Runs blocking git work off the main thread and hands the result back on it.
+template <typename Work, typename Done>
+void inBackground(QObject* owner, Work work, Done done) {
+    using R = decltype(work());
+    auto* watcher = new QFutureWatcher<R>(owner);
+    QObject::connect(watcher, &QFutureWatcher<R>::finished, owner, [watcher, done] {
+        done(watcher->result());
+        watcher->deleteLater();
+    });
+    watcher->setFuture(QtConcurrent::run(work));
 }
 
 } // namespace
@@ -444,20 +460,36 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                 argv << v.toString();
             }
         }
-        if (r.contains("worktree"))
-            return c->reply(fail("Worktree operation failed: worktrees are not available in this build yet"));
+        const QString branch = r.value("worktree").toString();
+        if (r.contains("worktree") && !worktree::isValidBranchName(branch)) return invalid();
         TerminalView* source = pane(paneId);
         if (!source) return c->reply(fail("Pane not found"));
         if (tabPaneCount(source->tabId()) >= 4)
             return c->reply(fail("Unable to split pane (the tab may be at its pane limit)"));
-        if (cwd.isEmpty()) {
-            const QString from = source->workingDirectory();
-            if (!from.isEmpty() && from != "~") cwd = from;
+        const QString from = source->workingDirectory();
+        const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
+        const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
+        const bool focus = r.value("focus").toBool(true);
+        if (r.contains("worktree")) {
+            // The repository is the source pane's, else the request's cwd, else
+            // ours; the worktree path overrides cwd.
+            const QString repoDir = !sourceDir.isEmpty() ? sourceDir : !cwd.isEmpty() ? cwd : QDir::currentPath();
+            QPointer<IpcConnection> conn(c);
+            inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
+                         [this, conn, paneId, direction, argv, focus](const worktree::Result<QString>& res) {
+                             if (!conn) return;
+                             if (!res.value) return conn->reply(fail(res.error));
+                             if (!pane(paneId)) return conn->reply(fail("Pane not found"));
+                             const int id = m_nextRequest++;
+                             m_pendingSplits.insert(id, conn);
+                             emit splitRequested(id, paneId, direction, *res.value, argv, focus);
+                         });
+            return;
         }
+        if (cwd.isEmpty()) cwd = sourceDir;
         const int id = m_nextRequest++;
         m_pendingSplits.insert(id, c);
-        emit splitRequested(id, paneId, dir == "right" || dir == "horizontal" ? "row" : "column", cwd, argv,
-                            r.value("focus").toBool(true));
+        emit splitRequested(id, paneId, direction, cwd, argv, focus);
         return;
     }
 
@@ -611,8 +643,46 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return;
     }
 
-    if (action == "worktree_list" || action == "worktree_remove" || action == "worktree_prune")
-        return c->reply(fail("Worktree operation failed: worktrees are not available in this build yet"));
+    if (action == "worktree_list" || action == "worktree_remove" || action == "worktree_prune") {
+        QString dir;
+        if (r.contains("cwd")) {
+            dir = validatedDirectory(r.value("cwd").toString());
+            if (dir.isEmpty()) return invalid();
+        } else if (TerminalView* v = pane(m_currentPaneId)) {
+            dir = v->workingDirectory();
+        }
+        if (dir.isEmpty()) dir = QDir::currentPath();
+        QPointer<IpcConnection> conn(c);
+        if (action == "worktree_list") {
+            inBackground(this, [dir] { return worktree::list(dir); }, [conn](const worktree::Result<QList<worktree::Info>>& res) {
+                if (!conn) return;
+                if (!res.value) return conn->reply(fail(res.error));
+                QJsonArray list;
+                for (const worktree::Info& i : *res.value) {
+                    QJsonObject o{{"path", i.path}, {"detached", i.detached}, {"locked", i.locked}, {"bare", i.bare}};
+                    if (!i.branch.isEmpty()) o["branch"] = i.branch;
+                    if (!i.head.isEmpty()) o["head"] = i.head;
+                    list << o;
+                }
+                conn->reply(ok({{"worktrees", list}}));
+            });
+            return;
+        }
+        if (action == "worktree_remove") {
+            const QString branch = r.value("worktree").toString();
+            if (!worktree::isValidBranchName(branch)) return invalid();
+            const bool force = r.value("force").toBool(false);
+            inBackground(this, [branch, dir, force] { return worktree::remove(branch, dir, force); },
+                         [conn](const worktree::Result<QString>& res) {
+                             if (conn) conn->reply(res.value ? ok() : fail(res.error));
+                         });
+            return;
+        }
+        inBackground(this, [dir] { return worktree::prune(dir); }, [conn](const worktree::Result<QString>& res) {
+            if (conn) conn->reply(res.value ? ok({{"text", *res.value}}) : fail(res.error));
+        });
+        return;
+    }
 
     if (action == "extension_validate" || action == "extension_install" || action == "extension_update")
         return c->reply(fail("Extensions are not available in this build yet"));

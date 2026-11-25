@@ -28,6 +28,7 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+#include "worktrees.h"
 
 // One word, owner-only, replaced atomically; never through a symlink.
 static void writeApprovalModeFile(const QString& mode) {
@@ -172,6 +173,8 @@ int main(int argc, char* argv[]) {
     // A scripted run saves and restores sessions only when given its own file.
     launch["sessionTest"] = qEnvironmentVariableIsSet("CORTLAND_SESSION_FILE");
 
+    // Declared before the engine so it outlives every binding that reads it.
+    WorktreeModel worktreeModel;
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
@@ -183,6 +186,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("notifier", &notifier);
     engine.rootContext()->setContextProperty("agentInstaller", &agentInstaller);
     engine.rootContext()->setContextProperty("approvals", &desk);
+    engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

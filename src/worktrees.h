@@ -1,0 +1,98 @@
+#pragma once
+
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+#include <optional>
+
+// Git worktrees for parallel agents (docs/protocol.md §3.12, §3.21–3.23).
+// The functions in `worktree` block on git and are meant to run off the main
+// thread; WorktreeModel runs them in the background for the Worktrees panel.
+namespace worktree {
+
+struct Info {
+    QString path;
+    QString branch;  // without refs/heads/; empty when detached
+    QString head;
+    bool detached = false;
+    bool locked = false;
+    bool bare = false;
+};
+
+// Either a value or the protocol's error message.
+template <typename T>
+struct Result {
+    std::optional<T> value;
+    QString error;
+    static Result ok(T v) { return {std::move(v), {}}; }
+    static Result fail(QString e) { return {std::nullopt, std::move(e)}; }
+};
+
+inline const QString kNotARepository =
+    QStringLiteral("Not a git repository — worktree commands need a directory inside one");
+
+QString repositoryRoot(const QString& directory);
+bool isValidBranchName(const QString& branch);
+QList<Info> parsePorcelain(const QString& output);
+// <parent of repo>/<repo name>.worktrees/<branch with / as ->
+QString pathForBranch(const QString& branch, const QString& repoRoot);
+
+Result<QList<Info>> list(const QString& directory);
+// The worktree for `branch`, created (with the branch, if it doesn't exist)
+// when there isn't one yet.
+Result<QString> ensure(const QString& branch, const QString& directory);
+Result<QString> remove(const QString& branch, const QString& directory, bool force);
+Result<QString> prune(const QString& directory);
+// Merges `branch` into the primary checkout, which must be clean; a failed
+// merge is aborted so the primary checkout is left as it was.
+Result<QString> merge(const QString& branch, const QString& directory);
+// True when the checkout at `path` has uncommitted changes.
+bool isDirty(const QString& path);
+
+} // namespace worktree
+
+// The Worktrees panel's model.
+class WorktreeModel : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString repositoryRoot READ repositoryRoot NOTIFY changed)
+    // [{path, branch, head, detached, locked, primary, dirty, name}]
+    Q_PROPERTY(QVariantList worktrees READ worktrees NOTIFY changed)
+    Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
+    Q_PROPERTY(QString message READ message NOTIFY messageChanged)
+
+public:
+    using QObject::QObject;
+
+    QString repositoryRoot() const { return m_root; }
+    QVariantList worktrees() const { return m_items; }
+    bool busy() const { return m_busy > 0; }
+    QString message() const { return m_message; }
+
+    // Lists the worktrees of the repository containing `directory`.
+    Q_INVOKABLE void refresh(const QString& directory);
+    // `agent` is "", "claude", or "codex": the command the new tab runs.
+    Q_INVOKABLE void create(const QString& branch, const QString& agent);
+    Q_INVOKABLE void remove(const QString& branch, bool force);
+    Q_INVOKABLE void merge(const QString& branch);
+    Q_INVOKABLE void prune();
+    Q_INVOKABLE void clearMessage();
+
+signals:
+    void changed();
+    void busyChanged();
+    void messageChanged();
+    // A worktree to open in a tab, running `command` when it isn't empty.
+    void openRequested(const QString& path, const QString& command);
+
+private:
+    template <typename Work, typename Done>
+    void runInBackground(Work work, Done done);
+    void setMessage(const QString& m);
+
+    QString m_directory;
+    QString m_root;
+    QVariantList m_items;
+    int m_busy = 0;
+    QString m_message;
+};

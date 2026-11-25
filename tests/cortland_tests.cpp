@@ -5,6 +5,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QtTest>
 
 #include "agentinstaller.h"
@@ -20,6 +22,7 @@
 #include "terminalcore.h"
 #include "theme.h"
 #include "translator.h"
+#include "worktrees.h"
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -624,6 +627,72 @@ private slots:
         QCOMPARE(kinds.join(""), QString("@ -+ @ +"));
         QCOMPARE(r.lines[2].text, QString("b"));
         QCOMPARE(r.lines[3].newLine, 2);
+    }
+
+
+    // --- worktrees -----------------------------------------------------------------------------
+
+    void worktreeNamesAndPaths() {
+        QVERIFY(worktree::isValidBranchName("feature/login"));
+        for (const char* bad : {"", "-x", "/a", "a/", "a//b", "a..b", "a b", "a:b", "a*b", "a~b"})
+            QVERIFY2(!worktree::isValidBranchName(bad), bad);
+        QCOMPARE(worktree::pathForBranch("feature/login", "/src/proj"), QString("/src/proj.worktrees/feature-login"));
+        const auto list = worktree::parsePorcelain(
+            "worktree /src/proj\nHEAD abc\nbranch refs/heads/main\n\n"
+            "worktree /src/proj.worktrees/x\nHEAD def\ndetached\nlocked reason\n");
+        QCOMPARE(list.size(), 2);
+        QCOMPARE(list[0].branch, QString("main"));
+        QVERIFY(list[1].detached && list[1].locked);
+    }
+
+    void worktreeLifecycle() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString repo = dir.path() + "/proj";
+        QDir().mkpath(repo);
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", args);
+            p.waitForFinished();
+            return p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        git({"config", "user.email", "t@example.com"});
+        git({"config", "user.name", "Test"});
+        write(repo + "/a.txt", "one\n");
+        write(repo + "/.gitignore", ".env\n");
+        write(repo + "/.env", "SECRET=1\n");
+        write(repo + "/.worktreeinclude", ".env\n");
+        QVERIFY(git({"add", "a.txt", ".gitignore", ".worktreeinclude"}));
+        QVERIFY(git({"commit", "-qm", "init"}));
+
+        const auto made = worktree::ensure("feat/x", repo);
+        QVERIFY2(made.value.has_value(), qPrintable(made.error));
+        QCOMPARE(*made.value, dir.path() + "/proj.worktrees/feat-x");
+        QVERIFY(QFileInfo::exists(*made.value + "/a.txt"));
+        QVERIFY(QFileInfo::exists(*made.value + "/.env"));  // copied by .worktreeinclude
+        QCOMPARE(*worktree::ensure("feat/x", repo).value, *made.value);  // reused, not recreated
+        QCOMPARE(worktree::list(repo).value->size(), 2);
+
+        // A commit on the branch merges into the clean main checkout.
+        write(*made.value + "/a.txt", "two\n");
+        QProcess commit;
+        commit.setWorkingDirectory(*made.value);
+        commit.start("git", {"commit", "-qam", "change"});
+        commit.waitForFinished();
+        QVERIFY(worktree::merge("feat/x", repo).value.has_value());
+        QFile merged(repo + "/a.txt");
+        QVERIFY(merged.open(QIODevice::ReadOnly));
+        QCOMPARE(merged.readAll(), QByteArray("two\n"));
+
+        // Uncommitted work blocks removal until forced.
+        write(*made.value + "/wip.txt", "x");
+        QVERIFY(worktree::isDirty(*made.value));
+        QVERIFY(!worktree::remove("feat/x", repo, false).value);
+        QVERIFY(worktree::remove("feat/x", repo, true).value);
+        QVERIFY(!worktree::remove("feat/x", repo, false).error.isEmpty());
+        QCOMPARE(worktree::list(dir.path()).error, worktree::kNotARepository);
     }
 
 private:

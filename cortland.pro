@@ -1,5 +1,5 @@
 # Cortland: a terminal built for AI agents.
-QT += core gui qml quick quickcontrols2 dbus
+QT += core gui qml quick quickcontrols2 dbus concurrent
 # The test driver delivers keys through the window-system path (QPA).
 QT += gui-private
 CONFIG += c++20 release
@@ -33,6 +33,7 @@ HEADERS += \
     src/textdiff.h \
     src/theme.h \
     src/translator.h \
+    src/worktrees.h \
     tools/telemetrycore.h
 
 SOURCES += \
@@ -57,6 +58,7 @@ SOURCES += \
     src/textdiff.cpp \
     src/theme.cpp \
     src/translator.cpp \
+    src/worktrees.cpp \
     tools/telemetrycore.cpp
 
 RESOURCES += src/resources.qrc

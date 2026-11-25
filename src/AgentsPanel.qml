@@ -9,6 +9,7 @@ Rectangle {
     color: appTheme.surface
 
     signal activated(string paneId)
+    property bool showHeading: true
 
     function stateLabel(state) {
         if (state === "working") return qsTr("Working")
@@ -46,9 +47,11 @@ Rectangle {
 
     Text {
         id: heading
+        visible: panel.showHeading
+        height: visible ? implicitHeight : 0
         anchors.left: parent.left
         anchors.top: parent.top
-        anchors.margins: 14
+        anchors.margins: panel.showHeading ? 14 : 0
         text: qsTr("Agents")
         color: appTheme.foreground
         font.pixelSize: 13

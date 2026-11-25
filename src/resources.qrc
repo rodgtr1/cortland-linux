@@ -4,6 +4,8 @@
         <file alias="AgentsPanel.qml">AgentsPanel.qml</file>
         <file alias="ApprovalCard.qml">ApprovalCard.qml</file>
         <file alias="PaneGrid.qml">PaneGrid.qml</file>
+        <file alias="Sidebar.qml">Sidebar.qml</file>
+        <file alias="WorktreesPanel.qml">WorktreesPanel.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="TabStrip.qml">TabStrip.qml</file>

@@ -1,4 +1,4 @@
-QT += core gui quick quickcontrols2 testlib dbus
+QT += core gui quick quickcontrols2 testlib dbus concurrent
 CONFIG += c++20 testcase
 TARGET = cortland_tests
 TEMPLATE = app
@@ -20,7 +20,8 @@ HEADERS += \
     ../src/keymap.h \
     ../src/terminalcore.h \
     ../src/theme.h \
-    ../src/translator.h
+    ../src/translator.h \
+    ../src/worktrees.h
 
 SOURCES += \
     cortland_tests.cpp \
@@ -36,4 +37,5 @@ SOURCES += \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \
     ../src/theme.cpp \
-    ../src/translator.cpp
+    ../src/translator.cpp \
+    ../src/worktrees.cpp
