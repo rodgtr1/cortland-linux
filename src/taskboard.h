@@ -1,0 +1,81 @@
+#pragma once
+
+#include <QDateTime>
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <functional>
+
+// Tasks: a lead agent's job, split among workers in panes. Each task has an
+// id (`tk3f9`), each worker an id under it (`tk3f9.2`), and the task keeps a
+// file, <repo>/.cortland/tasks/<id>.md, holding the person's request word for
+// word, every worker's part, the decisions made, and every message between
+// the lead and its workers. Cortland writes the file; agents read it.
+namespace taskboard {
+
+struct Worker {
+    QString id;      // "tk3f9.2"
+    QString paneId;
+    QString role;    // "reviewer"
+    QString part;    // what it's responsible for
+    QString doneWhen;
+    QString command; // what it runs, for the record
+    QString status;  // working, waiting on lead, reported, accepted, exited N, closed
+};
+
+struct Entry {
+    QDateTime at;
+    QString from;  // "lead", "tk3f9.2 reviewer", "Cortland"
+    QString to;
+    QString kind;  // message, question, report, note, exit
+    QString text;
+};
+
+struct Task {
+    QString id;
+    QString title;
+    QString request;  // verbatim
+    QString leadPane;
+    QString file;
+    QDateTime created;
+    QList<Worker> workers;
+    QList<Entry> log;
+    QString summary;
+    bool done = false;
+    int nextWorker = 1;
+
+    Worker* worker(const QString& id);
+    const Worker* workerForPane(const QString& paneId) const;
+};
+
+// A new task id: "t" and four characters from an alphabet without look-alikes
+// (no 0/o, 1/l/i), retried until `taken` says it's free. `random` returns
+// indexes into the alphabet (tests pass a fixed sequence).
+QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+
+// Whether `s` looks like a task id ("tk3f9") or a worker id ("tk3f9.2").
+bool isTaskId(const QString& s);
+bool isWorkerId(const QString& s);
+
+// The folder task files go in: the repository holding `dir`, else `dir`.
+QString tasksDir(const QString& repoRoot, const QString& dir);
+
+// Creates `path` with `contents` only if no file is there yet (O_EXCL), so a
+// task file is never overwritten by a new task. Creates the folder, and a
+// .gitignore in it so task files stay out of commits. False on failure.
+bool createNew(const QString& path, const QString& contents, QString* error);
+
+// Replaces the file's contents atomically.
+bool save(const QString& path, const QString& contents, QString* error);
+
+// The task file as Markdown.
+QString render(const Task& task);
+
+// The prompt a worker starts with: who it is, the request verbatim, its part,
+// when it's done, where the task file is, and how to ask and report.
+QString brief(const Task& task, const Worker& worker);
+
+// How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
+QString label(const Worker& worker);
+
+}  // namespace taskboard

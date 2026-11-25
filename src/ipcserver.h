@@ -31,6 +31,9 @@ public:
     // their request and then shut their write side) doesn't count, only
     // POLLHUP, which needs both directions closed.
     void watchForHangup();
+    // The connecting process, from SO_PEERCRED; 0 when unknown.
+    qint64 peerPid() const { return m_peerPid; }
+    void setPeerPid(qint64 pid) { m_peerPid = pid; }
 
 signals:
     void requestReady(IpcConnection* connection, const QByteArray& line);
@@ -43,6 +46,7 @@ private:
     bool writeAll(const QByteArray& data, int timeoutMs);
 
     int m_fd = -1;
+    qint64 m_peerPid = 0;
     QSocketNotifier* m_notifier = nullptr;
     QByteArray m_buffer;
     bool m_gotRequest = false;

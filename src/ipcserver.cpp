@@ -220,6 +220,7 @@ void IpcServer::onAcceptable() {
             continue;
         }
         auto* c = new IpcConnection(fd, this);
+        c->setPeerPid(cred.pid);
         connect(c, &IpcConnection::requestReady, this, &IpcServer::request);
     }
 }

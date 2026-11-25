@@ -46,6 +46,8 @@ HEADERS += \
     src/config.h \
     src/panelayout.h \
     src/panenames.h \
+    src/agentmail.h \
+    src/taskboard.h \
     src/sessionstore.h \
     src/shellintegration.h \
     src/keymap.h \
@@ -96,6 +98,8 @@ SOURCES += \
     src/config.cpp \
     src/panelayout.cpp \
     src/panenames.cpp \
+    src/agentmail.cpp \
+    src/taskboard.cpp \
     src/sessionstore.cpp \
     src/shellintegration.cpp \
     src/keymap.cpp \

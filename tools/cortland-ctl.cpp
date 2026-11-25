@@ -5,6 +5,7 @@
 #include "ipcclient.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -139,7 +140,143 @@ QJsonObject paneRequest(const QStringList& args) {
     throw CliError{"Unknown pane subcommand: " + sub};
 }
 
+// run [--bg] [--name n] [--direction right|down] [--cwd dir] [--worktree b] [--focus] [--] command args...
+// A worker beside the calling pane that reports back to it.
+QJsonObject runRequest(const QStringList& args) {
+    if (!qEnvironmentVariableIsSet("CORTLAND_PANE_ID"))
+        throw CliError{"run starts a worker beside the pane it's called from; run it inside a Cortland pane"};
+    QJsonObject r{{"action", "pane_split"}, {"pane_id", qEnvironmentVariable("CORTLAND_PANE_ID")},
+                  {"direction", "right"}, {"focus", false}, {"report", true}};
+    int i = 0;
+    for (; i < args.size(); ++i) {
+        const QString a = args[i];
+        if (a == "--") {
+            ++i;
+            break;
+        }
+        if (!a.startsWith("--")) break;
+        if (a == "--bg") continue;  // always in the background; accepted for familiarity
+        if (a == "--focus") {
+            r["focus"] = true;
+            continue;
+        }
+        if (++i >= args.size()) throw CliError{a + " requires a value"};
+        if (a == "--name") r["name"] = args[i];
+        else if (a == "--direction") r["direction"] = args[i];
+        else if (a == "--cwd") r["cwd"] = expandTilde(args[i]);
+        else if (a == "--worktree") r["worktree"] = args[i];
+        else throw CliError{"Unknown run option: " + a};
+    }
+    const QStringList command = args.mid(i);
+    if (command.isEmpty()) throw CliError{"run requires a command, e.g. run --name tests -- bun test"};
+    r["command"] = QJsonArray::fromStringList(command);
+    return r;
+}
+
+// Message text from the arguments, or from stdin when it's a single "-"
+// (for long or multi-line text that's awkward to quote).
+QString textArg(const QStringList& words) {
+    if (words.size() == 1 && words.first() == "-") {
+        QFile in;
+        if (!in.open(stdin, QIODevice::ReadOnly)) throw CliError{"Couldn't read stdin"};
+        return QString::fromUtf8(in.readAll());
+    }
+    return words.join(' ');
+}
+
+QJsonObject taskRequest(const QStringList& args) {
+    const QString sub = args.value(0);
+    if (sub == "new") {
+        QJsonObject r{{"action", "task_new"}};
+        QStringList words;
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--title" && i + 1 < args.size()) r["name"] = args[++i];
+            else words << args[i];
+        }
+        if (words.isEmpty()) throw CliError{"task new requires the person's request, word for word (or - to read it from stdin)"};
+        r["text"] = textArg(words);
+        return r;
+    }
+    if (sub == "spawn") {
+        if (args.size() < 2) throw CliError{"task spawn requires a task id"};
+        QJsonObject r{{"action", "task_spawn"}, {"task", args[1]}};
+        int i = 2;
+        for (; i < args.size(); ++i) {
+            const QString a = args[i];
+            if (a == "--") {
+                ++i;
+                break;
+            }
+            if (!a.startsWith("--")) break;
+            if (a == "--brief") {
+                r["brief"] = true;
+                continue;
+            }
+            if (a == "--no-brief") {
+                r["brief"] = false;
+                continue;
+            }
+            if (++i >= args.size()) throw CliError{a + " requires a value"};
+            if (a == "--role") r["role"] = args[i];
+            else if (a == "--part") r["text"] = args[i];
+            else if (a == "--done-when") r["done_when"] = args[i];
+            else if (a == "--name") r["name"] = args[i];
+            else if (a == "--direction") r["direction"] = args[i];
+            else if (a == "--cwd") r["cwd"] = expandTilde(args[i]);
+            else if (a == "--worktree") r["worktree"] = args[i];
+            else throw CliError{"Unknown task spawn option: " + a};
+        }
+        const QStringList command = args.mid(i);
+        if (command.isEmpty()) throw CliError{"task spawn requires a command, e.g. -- codex"};
+        r["command"] = QJsonArray::fromStringList(command);
+        return r;
+    }
+    if (sub == "status") {
+        QJsonObject r{{"action", "task_status"}};
+        if (args.size() > 1) r["task"] = args[1];
+        return r;
+    }
+    if (sub == "note") {
+        if (args.size() < 3) throw CliError{"task note requires a task id and the note"};
+        return {{"action", "task_note"}, {"task", args[1]}, {"text", textArg(args.mid(2))}};
+    }
+    if (sub == "accept") {
+        if (args.size() < 2) throw CliError{"task accept requires a worker id"};
+        return {{"action", "task_accept"}, {"pane_id", args[1]}, {"text", args.mid(2).join(' ')}};
+    }
+    if (sub == "close") {
+        if (args.size() < 2) throw CliError{"task close requires a worker id"};
+        return {{"action", "task_close"}, {"pane_id", args[1]}, {"force", args.mid(2).contains("--force")}};
+    }
+    if (sub == "done") {
+        if (args.size() < 2) throw CliError{"task done requires a task id"};
+        QJsonObject r{{"action", "task_done"}, {"task", args[1]}, {"force", false}};
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--force") r["force"] = true;
+            else if (args[i] == "--summary" && i + 1 < args.size()) r["text"] = args[++i];
+            else throw CliError{"task done supports only --summary <text> and --force"};
+        }
+        return r;
+    }
+    throw CliError{"task requires a subcommand: new | spawn | status | note | accept | close | done"};
+}
+
 QJsonObject waitRequest(const QStringList& args) {
+    if (args.value(0) == "children") {
+        QJsonObject r{{"action", "wait_children"}, {"timeout_ms", 30000}};
+        for (int i = 1; i < args.size(); ++i) {
+            int t = 0;
+            if (args[i] == "--timeout" && i + 1 < args.size() && toInt(args[i + 1], t)) {
+                r["timeout_ms"] = t;
+                ++i;
+            } else if (args[i] == "--pane" && i + 1 < args.size()) {
+                r["pane_id"] = args[++i];
+            } else if (args[i] != "any") {  // "any" reads naturally: wait children any
+                throw CliError{"wait children supports only --timeout <milliseconds> and --pane <pane>"};
+            }
+        }
+        return r;
+    }
     if (args.size() < 3) throw CliError{"wait requires agent-status/output, a pane ID, and a value"};
     QJsonObject r{{"pane_id", args[1]}, {"timeout_ms", 30000}};
     if (args[0] == "agent-status") {
@@ -222,6 +359,16 @@ QJsonObject makeRequest(const QStringList& args) {
     if (cmd == "agent-done") return {{"action", "agent_done"}};
     if (cmd == "agent-idle") return {{"action", "agent_idle"}};
     if (cmd == "pane") return paneRequest(args.mid(1));
+    if (cmd == "run") return runRequest(args.mid(1));
+    if (cmd == "task") return taskRequest(args.mid(1));
+    if (cmd == "ask" || cmd == "report") {
+        if (args.size() < 2) throw CliError{cmd + " requires the text (or - to read it from stdin)"};
+        return {{"action", "task_" + cmd}, {"text", textArg(args.mid(1))}};
+    }
+    if (cmd == "send") {
+        if (args.size() < 3) throw CliError{"send requires a pane and a message"};
+        return {{"action", "pane_message"}, {"pane_id", args[1]}, {"text", args.mid(2).join(' ')}};
+    }
     if (cmd == "wait") return waitRequest(args.mid(1));
     if (cmd == "worktree") return worktreeRequest(args.mid(1));
     if (cmd == "extension") return extensionRequest(args.mid(1));
@@ -234,6 +381,21 @@ QJsonObject makeRequest(const QStringList& args) {
   agent-ready | agent-busy | agent-done | agent-idle
   agent-list                                       fleet status for every agent pane as JSON
   <pane> is a pane id, a pane's name, or the title of a tab with one pane
+  run [--name name] [--direction right|down] [--cwd dir] [--worktree branch] [--focus] -- command args...
+                      start a worker beside this pane that reports back to it:
+                      its exit is typed into this pane as <cortland from="name">…</cortland>
+  send <pane> <message>                            type a message into an agent's pane, labeled
+                                                   <cortland from="this pane">…</cortland>, then Enter
+  wait children [--timeout ms] [--pane pane]       block until a worker started with run exits,
+                                                   messages this pane, finishes a turn, or needs input
+  task new <request, verbatim | -> [--title t]     start a task led by this pane; writes .cortland/tasks/<id>.md
+  task spawn <task> [--role r] [--part text] [--done-when text] [--name n] [--direction d]
+             [--cwd dir] [--worktree branch] [--brief | --no-brief] -- command args...
+                      start worker <task>.<n>; an agent (claude, codex, pi, …) gets Cortland's brief
+                      as its prompt: the request verbatim, its part, and how to ask and report
+  task status [task] | task note <task> <text> | task accept <worker> [message]
+  task close <worker> [--force] | task done <task> [--summary text] [--force]
+  ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
   pane list | current
   pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus] [--exec command args...]
   pane rename <pane> [name]                        name a pane; no name clears it
@@ -352,6 +514,21 @@ int main(int argc, char** argv) {
         }
     } else if (a0 == "pane" && QStringList{"list", "current", "split", "focus", "rename"}.contains(a1)) {
         printJson(*response);
+    } else if (a0 == "run") {
+        const QJsonObject p = result.value("pane").toObject();
+        QJsonObject out{{"pane_id", p.value("pane_id")}, {"state", "running"}};
+        if (p.contains("name")) out["name"] = p.value("name");
+        printLine(QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact)));
+    } else if (a0 == "task" && a1 == "spawn") {
+        const QJsonObject p = result.value("pane").toObject();
+        QJsonObject out{{"worker", p.value("worker")}, {"pane_id", p.value("pane_id")}};
+        if (p.contains("name")) out["name"] = p.value("name");
+        printLine(QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact)));
+    } else if (a0 == "task" && (a1 == "new" || a1 == "status" || a1 == "accept" || a1 == "done")) {
+        printJson(result);
+    } else if (a0 == "wait" && a1 == "children") {
+        printJson(result.value("events").isArray() ? result.value("events") : QJsonValue(QJsonArray()));
+        if (!result.value("matched").toBool()) return 1;
     } else if (a0 == "wait" && (a1 == "agent-status" || a1 == "output")) {
         if (!result.value("matched").toBool()) return 1;
     } else if (a0 == "agent-list") {

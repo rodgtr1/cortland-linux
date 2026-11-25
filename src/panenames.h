@@ -13,6 +13,7 @@ struct Pane {
     QString name;      // empty when unnamed
     QString tabId;
     QString tabTitle;  // the title the tab strip shows
+    QString alias;     // a task worker's id ("tk3f9.2"), checked before names
 };
 
 // A name as it will be stored: trimmed, at most 64 characters, no control
@@ -22,6 +23,7 @@ QString normalized(const QString& raw, QString* error);
 
 // The pane `target` refers to, in this order:
 //   1. a pane id (any case);
+//   2. a task worker's id ("tk3f9.2"), ignoring case;
 //   2. a pane's name, ignoring case;
 //   3. a tab's title, ignoring case, when that tab has exactly one pane.
 // Returns the pane id, or an empty string with `error` saying why: nothing

@@ -4,7 +4,9 @@
 
 #include "approvals.h"
 #include "ipcserver.h"
+#include "agentmail.h"
 #include "panenames.h"
+#include "taskboard.h"
 #include "telemetrycore.h"
 #include "worktrees.h"
 
@@ -20,6 +22,7 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QSet>
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -47,8 +50,9 @@ bool isUuid(const QString& s) {
 bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
-                                        "type", "telemetry", "url", "id", "name"};
-    static const QStringList bools = {"focus", "force", "backlog"};
+                                        "type", "telemetry", "url", "id", "name", "task", "role", "part",
+                                        "done_when"};
+    static const QStringList bools = {"focus", "force", "backlog", "report", "brief"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     for (auto it = r.begin(); it != r.end(); ++it) {
         const QJsonValue v = it.value();
@@ -143,6 +147,24 @@ void Automation::registerPane(TerminalView* view) {
                 emit agentRowsChanged();
             });
     connect(view, &QObject::destroyed, this, [this, id] {
+        m_parentOf.remove(id);
+        for (auto it = m_parentOf.begin(); it != m_parentOf.end();)
+            it = it.value() == id ? m_parentOf.erase(it) : std::next(it);
+        m_outbox.remove(id);
+        m_childEvents.remove(id);
+        for (taskboard::Task& t : m_tasks) {
+            for (taskboard::Worker& w : t.workers) {
+                if (w.paneId != id || w.status == "closed") continue;
+                w.status = w.status == "accepted" ? "accepted, closed" : "closed";
+                saveTask(t);
+            }
+        }
+        for (int i = m_childWaiters.size() - 1; i >= 0; --i) {
+            if (m_childWaiters[i].lead != id) continue;
+            const ChildWaiter w = m_childWaiters.takeAt(i);
+            if (w.timer) w.timer->stop();
+            if (w.connection) w.connection->reply(fail("Pane closed while waiting"));
+        }
         m_panes.remove(id);
         m_order.removeAll(id);
         m_lastAgentEvent.remove(id);
@@ -152,6 +174,7 @@ void Automation::registerPane(TerminalView* view) {
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
     connect(view, &TerminalView::paneNameChanged, this, &Automation::agentRowsChanged);
+    connect(view, &TerminalView::finished, this, [this, view](int code) { onPaneFinished(view, code); });
     connect(view, &TerminalView::workingDirectoryChanged, this, &Automation::agentRowsChanged);
     emit paneRegistered(view);
     emit agentRowsChanged();
@@ -183,7 +206,12 @@ QString Automation::paneLabel(const QString& paneId) const {
 
 QList<panenames::Pane> Automation::paneDirectory() const {
     QList<panenames::Pane> out;
-    for (TerminalView* v : panes()) out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId())};
+    for (TerminalView* v : panes()) {
+        QString alias;
+        for (const taskboard::Task& t : m_tasks)
+            if (const taskboard::Worker* w = t.workerForPane(v->paneId())) alias = w->id;
+        out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId()), alias};
+    }
     return out;
 }
 
@@ -213,6 +241,17 @@ QJsonObject Automation::paneInfo(TerminalView* v) const {
     if (!cwd.isEmpty() && cwd != "~") o["cwd"] = cwd;
     if (v->processId() > 0) o["process_id"] = qint64(v->processId());
     if (!v->paneName().isEmpty()) o["name"] = v->paneName();
+    if (const QString parent = m_parentOf.value(v->paneId()); !parent.isEmpty()) o["parent"] = parent;
+    for (const taskboard::Task& t : m_tasks) {
+        if (const taskboard::Worker* w = t.workerForPane(v->paneId())) {
+            o["task"] = t.id;
+            o["worker"] = w->id;
+            if (!w->role.isEmpty()) o["role"] = w->role;
+            o["task_status"] = w->status;
+        } else if (t.leadPane == v->paneId() && !t.done) {
+            o["leads"] = t.id;
+        }
+    }
     if (const QString tab = m_tabTitles.value(v->tabId()); !tab.isEmpty()) o["tab"] = tab;
     return o;
 }
@@ -449,6 +488,129 @@ void Automation::onAgentState(TerminalView* view) {
     m_lastAgentEvent.insert(view->paneId(), e);
     emit agentStatesChanged();
     broadcast(e);
+    // A worker that finished its turn or stopped for input wakes its lead's
+    // wait. (A worker whose program ended reports that as its exit instead.)
+    if (m_parentOf.contains(view->paneId()) && view->running() &&
+        (view->agentState() == "done" || view->agentState() == "ready"))
+        childEvent(view->paneId(), {{"type", "agent_state"}, {"state", view->agentState()}});
+}
+
+// --- messages between panes ----------------------------------------------------------
+
+QString Automation::callerPane(IpcConnection* c) const {
+    if (!c || c->peerPid() <= 0) return {};
+    QHash<qint64, QString> pids;
+    for (TerminalView* v : panes())
+        if (v->processId() > 0) pids.insert(v->processId(), v->paneId());
+    return agentmail::paneForPid(c->peerPid(), pids, agentmail::procParent);
+}
+
+bool Automation::acceptsMessages(TerminalView* v) const {
+    return v && v->running() && (v->isWorker() || v->hasRunningProcess());
+}
+
+void Automation::deliver(const QString& paneId, const QString& envelope) {
+    m_outbox[paneId] << envelope;
+    flushOutbox(paneId);
+}
+
+void Automation::flushOutbox(const QString& paneId) {
+    if (m_flushing.contains(paneId)) return;
+    TerminalView* v = pane(paneId);
+    if (!v || !acceptsMessages(v)) {
+        m_outbox.remove(paneId);  // nobody left to read it
+        return;
+    }
+    QStringList& queue = m_outbox[paneId];
+    if (queue.isEmpty()) {
+        m_outbox.remove(paneId);
+        return;
+    }
+    // Someone typing here: wait until they pause, so a message never lands
+    // in the middle of their sentence.
+    // Unsent text of theirs waits too: a message typed in after it would be
+    // glued on and sent with it. The pane says why its messages are waiting.
+    static const QString held = tr("Messages from other agents are waiting: send or clear what you've typed "
+                                   "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
+    const qint64 sinceKey = v->msSinceKey();
+    const bool typing = (sinceKey >= 0 && sinceKey < 1500) || v->hasUnsentInput();
+    if (v->hasUnsentInput() && v->notice().isEmpty()) v->setNotice(held);
+    if (!v->hasUnsentInput() && v->notice() == held) v->setNotice({});
+    if (!typing) sendToAgent(paneId, queue.takeFirst());
+    if (queue.isEmpty() && !typing) {
+        m_outbox.remove(paneId);
+        return;
+    }
+    // The next one (or this one, retried) after the Enter has landed.
+    m_flushing.insert(paneId);
+    QTimer::singleShot(typing ? 500 : 800, this, [this, paneId] {
+        m_flushing.remove(paneId);
+        flushOutbox(paneId);
+    });
+}
+
+void Automation::childEvent(const QString& childId, QJsonObject event) {
+    const QString lead = m_parentOf.value(childId);
+    if (lead.isEmpty()) return;
+    event["pane_id"] = childId;
+    event["name"] = senderLabel(childId);
+    taskboard::Worker* worker = nullptr;
+    if (taskboard::Task* task = taskOfWorker(childId, &worker)) {
+        event["task"] = task->id;
+        event["worker"] = worker->id;
+    }
+    event["at"] = isoNow();
+    QList<ChildWaiter> waiting;
+    for (int i = m_childWaiters.size() - 1; i >= 0; --i)
+        if (m_childWaiters[i].lead == lead) waiting << m_childWaiters.takeAt(i);
+    if (waiting.isEmpty()) {
+        QList<QJsonObject>& pending = m_childEvents[lead];
+        pending << event;
+        while (pending.size() > 100) pending.removeFirst();
+        return;
+    }
+    for (const ChildWaiter& w : waiting) {
+        if (w.timer) w.timer->stop();
+        if (w.connection) w.connection->reply(ok({{"matched", true}, {"events", QJsonArray{event}}}));
+    }
+}
+
+void Automation::onPaneFinished(TerminalView* view, int exitCode) {
+    const QString id = view->paneId();
+    const QString lead = m_parentOf.value(id);
+    if (lead.isEmpty()) return;
+    const QString name = view->paneName();
+    taskboard::Worker* worker = nullptr;
+    taskboard::Task* task = taskOfWorker(id, &worker);
+    const QString target = worker ? worker->id : name.isEmpty() ? id : name;
+    const QString report = agentmail::exitReport(exitCode, view->readVisible(), target);
+    if (acceptsMessages(pane(lead)))
+        deliver(lead, agentmail::wrap(senderLabel(id), report, {{"task", task ? task->id : QString()}, {"kind", "exit"}}));
+    if (task && worker) {
+        if (!worker->status.startsWith("accepted"))
+            worker->status = exitCode < 0 ? QStringLiteral("ended") : QStringLiteral("exited %1").arg(exitCode);
+        logToTask(*task, taskboard::label(*worker), "lead", "exit", report);
+    }
+    childEvent(id, {{"type", "exit"}, {"exit_code", exitCode}});
+}
+
+void Automation::waitChildren(IpcConnection* c, const QString& lead, int timeoutMs) {
+    if (QList<QJsonObject> pending = m_childEvents.take(lead); !pending.isEmpty()) {
+        QJsonArray events;
+        for (const QJsonObject& e : pending) events << e;
+        c->reply(ok({{"matched", true}, {"events", events}}));
+        return;
+    }
+    auto* timer = new QTimer(c);
+    timer->setSingleShot(true);
+    QPointer<IpcConnection> conn(c);
+    connect(timer, &QTimer::timeout, this, [this, conn] {
+        for (int i = m_childWaiters.size() - 1; i >= 0; --i)
+            if (m_childWaiters[i].connection == conn) m_childWaiters.removeAt(i);
+        if (conn) conn->reply(ok({{"matched", false}, {"events", QJsonArray()}}));
+    });
+    m_childWaiters << ChildWaiter{conn, lead, timer};
+    timer->start(timeoutMs);
 }
 
 QVariantList Automation::reviewAgentPanes() const {
@@ -594,10 +756,18 @@ void Automation::splitDone(int requestId, const QString& newPaneId, const QStrin
     QPointer<IpcConnection> c = m_pendingSplits.take(requestId);
     if (!c) {
         m_pendingNames.remove(requestId);
+        m_pendingParents.remove(requestId);
+        m_pendingWorkers.remove(requestId);
         return;
     }
     if (!error.isEmpty()) {
         m_pendingNames.remove(requestId);
+        m_pendingParents.remove(requestId);
+        if (const QString key = m_pendingWorkers.take(requestId); !key.isEmpty() && m_tasks.contains(key.section(' ', 0, 0))) {
+            taskboard::Task& t = m_tasks[key.section(' ', 0, 0)];
+            t.workers.removeIf([&](const taskboard::Worker& x) { return x.id == key.section(' ', 1, 1); });
+            saveTask(t);
+        }
         c->reply(fail(error));
         return;
     }
@@ -607,8 +777,314 @@ void Automation::splitDone(int requestId, const QString& newPaneId, const QStrin
         TerminalView* v = pane(newPaneId);
         const QString name = m_pendingNames.take(requestId);
         if (v && !name.isEmpty()) renamePane(v->paneId(), name);  // checked when the split was asked for
+        if (const QString parent = m_pendingParents.take(requestId); v && pane(parent))
+            m_parentOf.insert(v->paneId(), parent);
+        if (const QString key = m_pendingWorkers.take(requestId); !key.isEmpty()) {
+            taskboard::Task* t = m_tasks.contains(key.section(' ', 0, 0)) ? &m_tasks[key.section(' ', 0, 0)] : nullptr;
+            taskboard::Worker* w = t ? t->worker(key.section(' ', 1, 1)) : nullptr;
+            if (t && w && v) {
+                w->paneId = v->paneId();
+                w->status = "working";
+                saveTask(*t);
+            } else if (t && w) {
+                t->workers.removeIf([&](const taskboard::Worker& x) { return x.id == w->id; });
+                saveTask(*t);
+            }
+        }
         c->reply(v ? ok({{"pane", paneInfo(v)}}) : fail("Unable to split pane (the tab may be at its pane limit)"));
     });
+}
+
+// --- tasks ----------------------------------------------------------------------------
+
+taskboard::Task* Automation::taskOfWorker(const QString& paneId, taskboard::Worker** worker) {
+    if (paneId.isEmpty()) return nullptr;
+    for (auto it = m_tasks.begin(); it != m_tasks.end(); ++it) {
+        for (taskboard::Worker& w : it->workers) {
+            if (w.paneId != paneId) continue;
+            if (worker) *worker = &w;
+            return &it.value();
+        }
+    }
+    return nullptr;
+}
+
+QString Automation::senderLabel(const QString& paneId) const {
+    for (const taskboard::Task& t : m_tasks)
+        if (const taskboard::Worker* w = t.workerForPane(paneId)) return taskboard::label(*w);
+    TerminalView* v = pane(paneId);
+    return agentmail::label(v ? v->paneName() : QString(), paneId);
+}
+
+void Automation::saveTask(const taskboard::Task& task) {
+    QString error;
+    if (!taskboard::save(task.file, taskboard::render(task), &error)) qWarning().noquote() << error;
+}
+
+void Automation::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
+                           const QString& text) {
+    task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), from, to, kind, agentmail::clean(text)};
+    saveTask(task);
+}
+
+QJsonObject Automation::taskJson(const taskboard::Task& t) const {
+    QJsonArray workers;
+    for (const taskboard::Worker& w : t.workers) {
+        QJsonObject o{{"id", w.id}, {"role", w.role}, {"part", w.part}, {"status", w.status}, {"pane_id", w.paneId}};
+        if (!w.doneWhen.isEmpty()) o["done_when"] = w.doneWhen;
+        if (TerminalView* v = pane(w.paneId)) {
+            o["agent_status"] = v->agentState();
+            o["running"] = v->running();
+        }
+        workers << o;
+    }
+    return {{"task", t.id}, {"title", t.title}, {"file", t.file}, {"done", t.done}, {"lead", t.leadPane},
+            {"workers", workers}};
+}
+
+QString Automation::closeBlocker(const taskboard::Worker& w) const {
+    TerminalView* v = pane(w.paneId);
+    if (!v || !v->running()) return {};
+    if (v->agentState() == "working") return QStringLiteral("still working");
+    if (w.status == "waiting on lead") return QStringLiteral("waiting for an answer to its question");
+    return {};
+}
+
+void Automation::handleTask(IpcConnection* c, const QString& action, const QJsonObject& r, const QString& paneId) {
+    auto invalid = [&] { c->reply(fail("Invalid arguments for command: " + action)); };
+    const QString caller = callerPane(c);
+    const QString text = r.value("text").toString();
+    if (text.size() > 100000) return invalid();
+    const QString taskId = r.value("task").toString().trimmed().toLower();
+    taskboard::Task* task = m_tasks.contains(taskId) ? &m_tasks[taskId] : nullptr;
+    // Other workers can't steer a task's workers; its lead and the person can.
+    auto mayManage = [&](const taskboard::Task& t) { return caller == t.leadPane || !taskOfWorker(caller); };
+
+    if (action == "task_new") {
+        if (text.trimmed().isEmpty()) return invalid();
+        TerminalView* lead = pane(caller);
+        if (!lead) return c->reply(fail("task new must run inside a Cortland pane; that pane becomes the task's lead"));
+        if (taskOfWorker(caller)) return c->reply(fail("A worker can't start a task of its own"));
+        QString cwd = lead->workingDirectory();
+        if (cwd.isEmpty() || cwd == "~") cwd = QDir::homePath();
+        const QString dir = taskboard::tasksDir(lead->repoRoot(), cwd);
+        taskboard::Task t;
+        t.request = text;
+        t.title = r.value("name").toString().simplified().left(80);
+        t.leadPane = caller;
+        t.created = QDateTime::currentDateTimeUtc();
+        QString error;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            t.id = taskboard::newId([&](const QString& id) {
+                return m_tasks.contains(id) || QFileInfo::exists(QDir(dir).filePath(id + ".md"));
+            });
+            if (t.id.isEmpty()) break;
+            t.file = QDir(dir).filePath(t.id + ".md");
+            if (taskboard::createNew(t.file, taskboard::render(t), &error)) {
+                m_tasks.insert(t.id, t);
+                return c->reply(ok({{"task", t.id}, {"file", t.file}}));
+            }
+        }
+        return c->reply(fail(error.isEmpty() ? QStringLiteral("Couldn't choose a task id") : error));
+    }
+
+    if (action == "task_spawn") {
+        if (!task) return c->reply(fail("No task " + taskId));
+        if (task->done) return c->reply(fail(QStringLiteral("Task %1 is done").arg(task->id)));
+        if (caller != task->leadPane) return c->reply(fail("Only the task's lead can start its workers"));
+        QStringList argv;
+        for (const QJsonValue& v : r.value("command").toArray()) argv << v.toString();
+        if (argv.isEmpty() || argv.first().isEmpty()) return invalid();
+        taskboard::Worker w;
+        w.id = QStringLiteral("%1.%2").arg(task->id).arg(task->nextWorker++);
+        w.role = r.value("role").toString().simplified().left(40);
+        w.part = text.trimmed();
+        w.doneWhen = r.value("done_when").toString().trimmed();
+        if (w.part.size() > 8000 || w.doneWhen.size() > 4000)
+            return c->reply(fail("Keep the part under 8000 characters and done-when under 4000; put longer detail "
+                                 "in the task file with task note"));
+        w.command = argv.join(' ');
+        w.status = "starting";
+        // An agent starts with Cortland's brief as its prompt: who it is, the
+        // request verbatim, its part, and how to ask and report.
+        static const QStringList agents = {"claude", "codex", "pi", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"};
+        const bool isAgent = agents.contains(QFileInfo(argv.first()).fileName());
+        const bool brief = r.contains("brief") ? r.value("brief").toBool() : isAgent;
+        if (brief) {
+            if (w.part.isEmpty())
+                return c->reply(fail("An agent worker needs its part (--part); Cortland writes its prompt from it"));
+            argv << taskboard::brief(*task, w);
+        }
+        if (w.part.isEmpty()) w.part = w.command;
+        QJsonObject split{{"direction", r.value("direction").toString("right")}, {"focus", false}, {"report", true},
+                          {"command", QJsonArray::fromStringList(argv)}};
+        if (r.contains("name")) split["name"] = r.value("name");
+        else if (QString e; !w.role.isEmpty() && !panenames::normalized(w.role, &e).isNull() &&
+                            panenames::holderOf(w.role, paneDirectory()).isEmpty())
+            split["name"] = w.role;
+        if (r.contains("cwd")) split["cwd"] = r.value("cwd");
+        if (r.contains("worktree")) split["worktree"] = r.value("worktree");
+        task->workers << w;
+        saveTask(*task);
+        return splitRequest(c, split, task->leadPane, task->id + ' ' + w.id);
+    }
+
+    if (action == "task_ask" || action == "task_report") {
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = taskOfWorker(caller, &w);
+        if (!t) return c->reply(fail("ask and report work only from a task's worker pane"));
+        if (text.trimmed().isEmpty()) return invalid();
+        const bool ask = action == "task_ask";
+        const QString kind = ask ? QStringLiteral("question") : QStringLiteral("report");
+        w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
+        const bool delivered = acceptsMessages(pane(t->leadPane));
+        if (delivered)
+            deliver(t->leadPane, agentmail::wrap(taskboard::label(*w), text, {{"task", t->id}, {"kind", kind}}));
+        logToTask(*t, taskboard::label(*w), "lead", kind, text);
+        childEvent(caller, {{"type", kind}});
+        return c->reply(ok({{"task", t->id}, {"delivered", delivered}}));
+    }
+
+    if (action == "task_note") {
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = task ? task : taskOfWorker(caller, &w);
+        if (!t) return c->reply(fail(taskId.isEmpty() ? QStringLiteral("Name the task") : "No task " + taskId));
+        if (text.trimmed().isEmpty()) return invalid();
+        if (!w) taskOfWorker(caller, &w);
+        const QString who = w ? taskboard::label(*w) : caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you");
+        logToTask(*t, who, QString(), "note", text);
+        return c->reply(ok({{"task", t->id}}));
+    }
+
+    if (action == "task_status") {
+        taskboard::Task* t = task ? task : taskOfWorker(caller);
+        if (!t && taskId.isEmpty()) {
+            // The lead's only open task.
+            for (taskboard::Task& x : m_tasks) {
+                if (x.leadPane != caller || x.done) continue;
+                if (t) return c->reply(fail("This pane leads several tasks; name one"));
+                t = &x;
+            }
+        }
+        if (!t) return c->reply(fail(taskId.isEmpty() ? QStringLiteral("Name the task") : "No task " + taskId));
+        return c->reply(ok(taskJson(*t)));
+    }
+
+    if (action == "task_accept" || action == "task_close") {
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = isUuid(paneId) ? taskOfWorker(paneId, &w) : nullptr;
+        if (!t) return c->reply(fail("That pane isn't a task's worker"));
+        if (!mayManage(*t)) return c->reply(fail("Only the task's lead, or you, can do that"));
+        if (action == "task_accept") {
+            w->status = "accepted";
+            logToTask(*t, caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), taskboard::label(*w),
+                      "accepted", text.isEmpty() ? QStringLiteral("Accepted.") : text);
+            return c->reply(ok(taskJson(*t)));
+        }
+        if (!r.value("force").toBool())
+            if (const QString why = closeBlocker(*w); !why.isEmpty())
+                return c->reply(fail(QStringLiteral("%1 is %2; pass --force to close it anyway").arg(w->id, why)));
+        if (TerminalView* v = pane(w->paneId); v && tabPaneCount(v->tabId()) > 1) emit closeRequested(w->paneId);
+        return c->reply(ok());
+    }
+
+    if (action == "task_done") {
+        if (!task) return c->reply(fail("No task " + taskId));
+        if (!mayManage(*task)) return c->reply(fail("Only the task's lead, or you, can finish it"));
+        if (!r.value("force").toBool()) {
+            QStringList blockers;
+            for (const taskboard::Worker& w : task->workers)
+                if (const QString why = closeBlocker(w); !why.isEmpty()) blockers << w.id + QStringLiteral(" is ") + why;
+            if (!blockers.isEmpty())
+                return c->reply(fail(QStringLiteral("Not done: %1. Pass --force to finish anyway.").arg(blockers.join("; "))));
+        }
+        const QString id = task->id;
+        task->summary = text.trimmed();
+        task->done = true;
+        logToTask(*task, caller == task->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), QString(), "done",
+                  QStringLiteral("Task finished; its workers' panes are closed."));
+        QStringList closing;
+        for (const taskboard::Worker& w : task->workers)
+            if (TerminalView* v = pane(w.paneId); v && tabPaneCount(v->tabId()) > 1) closing << w.paneId;
+        for (const QString& p : closing) emit closeRequested(p);
+        return c->reply(ok({{"task", id}, {"file", m_tasks.value(id).file}}));
+    }
+
+    return invalid();
+}
+
+// --- splits ---------------------------------------------------------------------------
+
+void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker) {
+    const QString dir = r.value("direction").toString();
+    if (!isUuid(paneId) || (dir != "right" && dir != "horizontal" && dir != "down" && dir != "vertical"))
+        return c->reply(fail("Invalid arguments for command: pane_split"));
+    QString cwd;
+    if (r.contains("cwd")) {
+        cwd = validatedDirectory(r.value("cwd").toString());
+        if (cwd.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
+    }
+    QStringList argv;
+    if (r.contains("command")) {
+        const QJsonArray a = r.value("command").toArray();
+        if (a.isEmpty() || a.size() > 256) return c->reply(fail("Invalid arguments for command: pane_split"));
+        for (const QJsonValue& v : a) {
+            if (v.toString().size() > 32768) return c->reply(fail("Invalid arguments for command: pane_split"));
+            argv << v.toString();
+        }
+    }
+    const QString branch = r.value("worktree").toString();
+    if (r.contains("worktree") && !worktree::isValidBranchName(branch)) return c->reply(fail("Invalid arguments for command: pane_split"));
+    TerminalView* source = pane(paneId);
+    if (!source) return c->reply(fail("Pane not found"));
+    QString name;
+    if (r.contains("name")) {
+        QString error;
+        name = panenames::normalized(r.value("name").toString(), &error);
+        if (name.isNull()) return c->reply(fail(error));
+        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
+            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+    }
+    // `report`: the new pane reports to the pane this request came from
+    // (its exit, and its messages, wake that pane's wait_children).
+    QString parent;
+    if (r.value("report").toBool()) {
+        parent = callerPane(c);
+        if (parent.isEmpty())
+            return c->reply(fail("report needs the request to come from inside a Cortland pane"));
+    }
+    if (tabPaneCount(source->tabId()) >= 4)
+        return c->reply(fail("Unable to split pane (the tab may be at its pane limit)"));
+    const QString from = source->workingDirectory();
+    const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
+    const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
+    const bool focus = r.value("focus").toBool(true);
+    if (r.contains("worktree")) {
+        // The repository is the source pane's, else the request's cwd, else
+        // ours; the worktree path overrides cwd.
+        const QString repoDir = !sourceDir.isEmpty() ? sourceDir : !cwd.isEmpty() ? cwd : QDir::currentPath();
+        QPointer<IpcConnection> conn(c);
+        inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
+                     [this, conn, paneId, direction, argv, focus, name, parent, worker](const worktree::Result<QString>& res) {
+                         if (!conn) return;
+                         if (!res.value) return conn->reply(fail(res.error));
+                         if (!pane(paneId)) return conn->reply(fail("Pane not found"));
+                         const int id = m_nextRequest++;
+                         m_pendingSplits.insert(id, conn);
+                         if (!name.isEmpty()) m_pendingNames.insert(id, name);
+                         if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
+                         if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
+                         emit splitRequested(id, paneId, direction, *res.value, argv, focus);
+                     });
+        return;
+    }
+    if (cwd.isEmpty()) cwd = sourceDir;
+    const int id = m_nextRequest++;
+    m_pendingSplits.insert(id, c);
+    if (!name.isEmpty()) m_pendingNames.insert(id, name);
+    if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
+    if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
+    emit splitRequested(id, paneId, direction, cwd, argv, focus);
 }
 
 // --- dispatch ---------------------------------------------------------------------------
@@ -631,7 +1107,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
     // a tab with one pane (Linux addition). Hook reports keep ids only.
     static const QStringList targeted = {"pane_current", "pane_split",  "pane_focus",        "pane_close",
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
-                                         "pane_rename",  "events",      "wait_agent_status", "wait_output"};
+                                         "pane_rename",  "events",      "wait_agent_status", "wait_output",
+                                         "pane_message", "wait_children", "task_accept", "task_close"};
     if (targeted.contains(action) && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
@@ -708,65 +1185,58 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return c->reply(v ? ok({{"pane", paneInfo(v)}}) : fail("Pane not found"));
     }
 
-    if (action == "pane_split") {
-        const QString dir = r.value("direction").toString();
-        if (!isUuid(paneId) || (dir != "right" && dir != "horizontal" && dir != "down" && dir != "vertical"))
-            return invalid();
-        QString cwd;
-        if (r.contains("cwd")) {
-            cwd = validatedDirectory(r.value("cwd").toString());
-            if (cwd.isEmpty()) return invalid();
+    if (action == "pane_split") return splitRequest(c, r, paneId, QString());
+
+    if (action.startsWith("task_")) return handleTask(c, action, r, paneId);
+
+    if (action == "pane_message") {
+        const QString text = r.value("text").toString();
+        if (!isUuid(paneId) || text.trimmed().isEmpty() || text.size() > 100000) return invalid();
+        TerminalView* v = pane(paneId);
+        if (!v) return c->reply(fail("Pane not found"));
+        const QString sender = callerPane(c);
+        if (sender == paneId) return c->reply(fail("A pane can't send a message to itself"));
+        if (!acceptsMessages(v))
+            return c->reply(fail("That pane is at a shell prompt; messages go only to a running program, such as an agent"));
+        taskboard::Worker* fromWorker = nullptr;
+        taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
+        taskboard::Worker* toWorker = nullptr;
+        taskboard::Task* toTask = taskOfWorker(paneId, &toWorker);
+        // A worker talks to its own lead and the other workers on its task,
+        // and nobody else.
+        if (fromTask && paneId != fromTask->leadPane && toTask != fromTask)
+            return c->reply(fail(QStringLiteral("A worker can message only its lead and the other workers on task %1")
+                                     .arg(fromTask->id)));
+        taskboard::Task* task = fromTask ? fromTask : toTask;
+        QString label = pane(sender) ? senderLabel(sender) : QStringLiteral("outside Cortland");
+        if (task && !sender.isEmpty() && sender == task->leadPane) label = task->id + QStringLiteral(" lead");
+        deliver(paneId, agentmail::wrap(label, text, {{"task", task ? task->id : QString()}}));
+        if (task) {
+            const QString to = toWorker && toTask == task ? taskboard::label(*toWorker)
+                               : paneId == task->leadPane ? QStringLiteral("lead")
+                                                          : senderLabel(paneId);
+            const QString who = fromWorker ? taskboard::label(*fromWorker) : sender == task->leadPane ? QStringLiteral("lead") : label;
+            // The lead answering a worker's question lets it go on.
+            if (toWorker && toTask == task && sender == task->leadPane && toWorker->status == "waiting on lead")
+                toWorker->status = "working";
+            logToTask(*task, who, to, "message", text);
         }
-        QStringList argv;
-        if (r.contains("command")) {
-            const QJsonArray a = r.value("command").toArray();
-            if (a.isEmpty() || a.size() > 256) return invalid();
-            for (const QJsonValue& v : a) {
-                if (v.toString().size() > 32768) return invalid();
-                argv << v.toString();
-            }
-        }
-        const QString branch = r.value("worktree").toString();
-        if (r.contains("worktree") && !worktree::isValidBranchName(branch)) return invalid();
-        TerminalView* source = pane(paneId);
-        if (!source) return c->reply(fail("Pane not found"));
-        QString name;
-        if (r.contains("name")) {
-            QString error;
-            name = panenames::normalized(r.value("name").toString(), &error);
-            if (name.isNull()) return c->reply(fail(error));
-            if (!panenames::holderOf(name, paneDirectory()).isEmpty())
-                return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
-        }
-        if (tabPaneCount(source->tabId()) >= 4)
-            return c->reply(fail("Unable to split pane (the tab may be at its pane limit)"));
-        const QString from = source->workingDirectory();
-        const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
-        const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
-        const bool focus = r.value("focus").toBool(true);
-        if (r.contains("worktree")) {
-            // The repository is the source pane's, else the request's cwd, else
-            // ours; the worktree path overrides cwd.
-            const QString repoDir = !sourceDir.isEmpty() ? sourceDir : !cwd.isEmpty() ? cwd : QDir::currentPath();
-            QPointer<IpcConnection> conn(c);
-            inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
-                         [this, conn, paneId, direction, argv, focus, name](const worktree::Result<QString>& res) {
-                             if (!conn) return;
-                             if (!res.value) return conn->reply(fail(res.error));
-                             if (!pane(paneId)) return conn->reply(fail("Pane not found"));
-                             const int id = m_nextRequest++;
-                             m_pendingSplits.insert(id, conn);
-                             if (!name.isEmpty()) m_pendingNames.insert(id, name);
-                             emit splitRequested(id, paneId, direction, *res.value, argv, focus);
-                         });
-            return;
-        }
-        if (cwd.isEmpty()) cwd = sourceDir;
-        const int id = m_nextRequest++;
-        m_pendingSplits.insert(id, c);
-        if (!name.isEmpty()) m_pendingNames.insert(id, name);
-        emit splitRequested(id, paneId, direction, cwd, argv, focus);
-        return;
+        // A worker writing to its lead wakes the lead's wait.
+        if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) childEvent(sender, {{"type", "message"}});
+        return c->reply(ok({{"from", label}}));
+    }
+
+    if (action == "wait_children") {
+        int t = 0;
+        if (!timeout(t)) return invalid();
+        const QString lead = r.contains("pane_id") ? paneId : callerPane(c);
+        if (!isUuid(lead) || !pane(lead))
+            return c->reply(fail("wait_children needs a pane: run it inside one, or name one"));
+        const bool hasWorkers = std::any_of(m_parentOf.cbegin(), m_parentOf.cend(),
+                                            [&](const QString& p) { return p == lead; });
+        if (!hasWorkers && !m_childEvents.contains(lead))
+            return c->reply(fail("No workers report to that pane; start them with report (cortland-ctl run)"));
+        return waitChildren(c, lead, t);
     }
 
     if (action == "pane_rename") {
