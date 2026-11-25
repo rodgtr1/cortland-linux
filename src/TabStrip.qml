@@ -15,6 +15,12 @@ Rectangle {
     signal closeRequested(int index)
     signal newTabRequested()
     signal menuRequested(int index, real x, real y)
+    signal moveRequested(int from, int to)
+
+    // The slot the dragged tab is in now. The delegate that started the drag
+    // keeps its own index while the tab moves away from it, so the drag
+    // tracks the slot here instead.
+    property int dragSlot: -1
 
     implicitHeight: 32
     color: appTheme.surface
@@ -90,6 +96,30 @@ Rectangle {
                     verticalAlignment: Text.AlignVCenter
                 }
                 HoverHandler { id: hover }
+                // Drag a tab along the strip to reorder; it swaps places as
+                // the pointer crosses into a neighbour's slot.
+                DragHandler {
+                    target: null
+                    xAxis.enabled: true
+                    yAxis.enabled: false
+                    onActiveChanged: {
+                        if (active) {
+                            strip.dragSlot = tab.index
+                            strip.activated(tab.index)
+                        } else {
+                            strip.dragSlot = -1
+                        }
+                    }
+                    onCentroidChanged: {
+                        if (!active || strip.dragSlot < 0) return
+                        const x = tab.mapToItem(tabs, centroid.position.x, 0).x
+                        const slot = Math.max(0, Math.min(strip.titles.length - 1, Math.floor(x / tab.width)))
+                        if (slot !== strip.dragSlot) {
+                            strip.moveRequested(strip.dragSlot, slot)
+                            strip.dragSlot = slot
+                        }
+                    }
+                }
                 TapHandler {
                     acceptedButtons: Qt.LeftButton
                     onTapped: strip.activated(tab.index)

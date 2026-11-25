@@ -28,10 +28,11 @@ ApplicationWindow {
     property bool closingConfirmed: false
     property bool sidebarVisible: false
     property string sidebarPanel: "agents"
-    readonly property var currentGrid: grids.count > 0 ? grids.itemAt(stack.currentIndex) : null
+    readonly property var currentGrid: (win.tabOrder, grids.count > 0 ? grids.itemAt(stack.currentIndex) : null)
     // Re-read whenever agent states change (agentRows notifies on that).
     readonly property var tabStates: {
         automation.agentRows
+        win.tabOrder
         const out = []
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
@@ -40,6 +41,7 @@ ApplicationWindow {
         return out
     }
     readonly property var tabTitles: {
+        win.tabOrder
         const out = []
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
@@ -73,6 +75,20 @@ ApplicationWindow {
     function newTab() {
         const from = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
         openTab(null, from || expandHome(config.defaultCwd), "")
+    }
+
+    // Bumped when tabs are reordered, so bindings that walk the tabs by
+    // index (titles, states) re-read them: a move doesn't change the count.
+    property int tabOrder: 0
+
+    // Moves a tab, keeping its terminals, and keeps the same tab selected.
+    function moveTab(from, to) {
+        if (from === to || from < 0 || to < 0 || from >= tabs.count || to >= tabs.count) return
+        const selected = tabs.get(stack.currentIndex).entryTabId
+        tabs.move(from, to, 1)
+        tabOrder++
+        for (let i = 0; i < tabs.count; ++i)
+            if (tabs.get(i).entryTabId === selected) stack.currentIndex = i
     }
 
     function selectTab(i) {
@@ -243,6 +259,7 @@ ApplicationWindow {
             onActivated: (i) => win.selectTab(i)
             onCloseRequested: (i) => win.closeTab(i)
             onNewTabRequested: win.newTab()
+            onMoveRequested: (from, to) => win.moveTab(from, to)
             onMenuRequested: (i, x, y) => { tabMenu.tabIndex = i; tabMenu.popup(x, y) }
 
             Menu {
