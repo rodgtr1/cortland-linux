@@ -12,6 +12,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QBuffer>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -1060,6 +1062,34 @@ private slots:
         QCOMPARE(c.state(other), AgentState::Idle);
     }
 
+    void coordinatorReportsAgentsSharingACheckout() {
+        Repo r;
+        seedTracked(r);
+        const QString first = newPane(), second = newPane(), closed = newPane();
+        TurnCoordinator c;
+        QSignalSpy finished(&c, &TurnCoordinator::turnFinishedWithChanges);
+
+        // A pane that took a turn here and was closed doesn't count.
+        c.agentStateChanged(closed, AgentState::Working, true, r.path);
+        c.waitForSnapshots();
+        c.agentStateChanged(closed, AgentState::Done, true, r.path);
+        c.paneClosed(closed);
+
+        c.agentStateChanged(first, AgentState::Working, true, r.path);
+        c.agentStateChanged(second, AgentState::Working, true, r.path);
+        c.waitForSnapshots();
+        r.write("tracked.txt", "edited by one of them\n");
+        c.agentStateChanged(second, AgentState::Done, true, r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(finished.at(0).at(0).toString(), second);
+        QStringList agents = finished.at(0).at(2).toStringList();
+        QCOMPARE(agents.first(), second);
+        agents.sort();
+        QStringList both{first, second};
+        both.sort();
+        QCOMPARE(agents, both);
+    }
+
     void coordinatorCountsTurnFilesAndReportsFinishedTurns() {
         Repo r;
         seedTracked(r);
@@ -1086,6 +1116,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
         QCOMPARE(finished.at(0).at(0).toString(), pane);
         QCOMPARE(finished.at(0).at(1).toString(), r.path);
+        QCOMPARE(finished.at(0).at(2).toStringList(), QStringList{pane});
         QTRY_COMPARE_WITH_TIMEOUT(c.rowFiles({pane}).value("count").toInt(), 2, 5000);
         const QVariantMap row = c.rowFiles({newPane(), pane});
         QCOMPARE(row.value("paneId").toString(), pane);
@@ -1120,6 +1151,68 @@ private slots:
         return out;
     }
     static QVariant role(const ChangesModel& m, int row, int r) { return m.data(m.index(row), r); }
+
+    static QByteArray png(int width, int height, QRgb color) {
+        QImage image(width, height, QImage::Format_RGB32);
+        image.fill(color);
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::WriteOnly);
+        image.save(&buffer, "PNG");
+        return bytes;
+    }
+
+    void imagePreviewReadsTheWorkingTreeFile() {
+        Repo r;
+        r.write("logo.png", png(40, 20, qRgb(255, 0, 0)));
+        r.write("notes.txt", "text\n");
+        r.write("broken.png", "not a png at all");
+        auto section = [](const QString& path) {
+            changes::Section s;
+            s.path = path;
+            return s;
+        };
+        changes::Section image = section("logo.png");
+        const auto preview = changes::imagePreview(image, r.path);
+        QVERIFY(preview);
+        QCOMPARE(preview->width, 40);
+        QCOMPARE(preview->height, 20);
+        QCOMPARE(preview->format, QString("PNG"));
+        QVERIFY(changes::imageCaption(*preview).startsWith(QString::fromUtf8("PNG · 40×20 · ")));
+        QVERIFY(!changes::imagePreview(section("notes.txt"), r.path));
+        QVERIFY(!changes::imagePreview(section("broken.png"), r.path));
+        QVERIFY(!changes::imagePreview(section("gone.png"), r.path));
+        image.isConflicted = true;
+        QVERIFY(!changes::imagePreview(image, r.path));
+    }
+
+    void changesModelShowsChangedImagesAsPictures() {
+        Repo r;
+        identify(r);
+        r.write("logo.png", png(8, 8, qRgb(255, 0, 0)));
+        r.write("old.png", png(8, 8, qRgb(0, 0, 255)));
+        r.commitAll("first");
+        r.write("logo.png", png(16, 12, qRgb(0, 255, 0)));
+        QFile::remove(r.file("old.png"));
+
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 5000);
+        QCOMPARE(kinds(m), QStringList({"listTotal", "listFile", "listFile", "gap", "file", "image", "gap", "file",
+                                        "empty", "gap"}));
+        // The edited image: its picture, without +N -M.
+        QCOMPARE(role(m, 4, ChangesModel::PathRole).toString(), QString("logo.png"));
+        QVERIFY(!role(m, 4, ChangesModel::CountsShownRole).toBool());
+        QVERIFY(!role(m, 1, ChangesModel::CountsShownRole).toBool());
+        QCOMPARE(role(m, 5, ChangesModel::ImageWidthRole).toInt(), 16);
+        QCOMPARE(role(m, 5, ChangesModel::ImageHeightRole).toInt(), 12);
+        QCOMPARE(role(m, 5, ChangesModel::ImageUrlRole).toUrl().toLocalFile(), r.file("logo.png"));
+        QVERIFY(role(m, 5, ChangesModel::TextRole).toString().startsWith(QString::fromUtf8("PNG · 16×12")));
+        // The deleted one has no file to show: git's binary note stays.
+        QCOMPARE(role(m, 8, ChangesModel::TextRole).toString(), QString("Binary file not shown"));
+        QVERIFY(role(m, 7, ChangesModel::CountsShownRole).toBool());
+    }
 
     void changesModelLaysOutFilesAndRows() {
         Repo r;

@@ -5,6 +5,8 @@ pkgdesc='A terminal built for AI agents'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'ttf-jetbrains-mono-nerd' 'noto-fonts-emoji')
+optdepends=('qt6-svg: preview changed SVG images in the changes pane'
+            'qt6-imageformats: preview changed WebP, HEIC, TIFF, and ICNS images')
 makedepends=('gcc' 'make' 'zig' 'minisign' 'curl')
 source=()
 sha256sums=()

@@ -37,6 +37,9 @@ FocusScope {
     // `[diff] font_size` (unset follows `[editor] font_size`), as on the Mac.
     readonly property int diffSize: Math.round(config.diffFontSize)
     readonly property int lineHeight: Math.round(diffSize * 1.45)
+    // One line of diff text as laid out, which a wrapped row adds per line.
+    readonly property real textHeight: diffMetrics.height
+    FontMetrics { id: diffMetrics; font.family: pane.mono; font.pixelSize: pane.diffSize }
     readonly property int numberWidth: Math.round(diffSize * 3.2)
     readonly property string mono: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
 
@@ -374,6 +377,7 @@ FocusScope {
                     required property int added
                     required property int removed
                     required property bool viewed
+                    required property bool countsShown
                     width: ListView.view.width
                     height: 22
                     color: lfHover.hovered ? appTheme.surface0 : "transparent"
@@ -402,6 +406,7 @@ FocusScope {
                     }
                     Text {
                         id: lfCounts
+                        visible: lf.countsShown
                         anchors.right: parent.right
                         anchors.rightMargin: 14
                         anchors.verticalCenter: parent.verticalCenter
@@ -428,6 +433,7 @@ FocusScope {
                     required property bool collapsed
                     required property bool viewed
                     required property bool conflicted
+                    required property bool countsShown
                     readonly property bool current: changes.pathAt(pane.cursor) === path && pane.cursor >= 0
                     width: ListView.view.width
                     height: 34
@@ -484,7 +490,7 @@ FocusScope {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 12
                         Text {
-                            visible: !fh.conflicted
+                            visible: fh.countsShown
                             anchors.verticalCenter: parent.verticalCenter
                             textFormat: Text.StyledText
                             text: "<font color='" + appTheme.success + "'>+" + fh.added + "</font> <font color='"
@@ -566,7 +572,9 @@ FocusScope {
                                                   : conflict === "marker" ? appTheme.palette(5)
                                                   : isAdded ? appTheme.success : isRemoved ? appTheme.error : "transparent"
                     width: ListView.view.width
-                    height: pane.lineHeight
+                    // Long lines soft-wrap, as on the Mac; each row stays at
+                    // least one line tall, with the gutter on its first line.
+                    height: Math.max(pane.lineHeight, lineText.contentHeight + pane.lineHeight - pane.textHeight)
                     color: isHeader ? Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.08)
                            : tint.a > 0 ? Qt.rgba(tint.r, tint.g, tint.b, 0.12) : "transparent"
                     // A thin bar beside the change block the cursor is on.
@@ -598,7 +606,7 @@ FocusScope {
                         Rectangle {
                             visible: gutterHover.hovered && ln.comments.length === 0
                             x: 2
-                            anchors.verticalCenter: parent.verticalCenter
+                            y: Math.round((pane.lineHeight - height) / 2)
                             width: 12
                             height: 12
                             radius: 6
@@ -610,7 +618,7 @@ FocusScope {
                     Rectangle {
                         visible: ln.comments.length > 0
                         x: 2
-                        anchors.verticalCenter: parent.verticalCenter
+                        y: Math.round((pane.lineHeight - height) / 2)
                         width: 14
                         height: 12
                         radius: 3
@@ -645,7 +653,8 @@ FocusScope {
                         id: oldNo
                         x: 4
                         width: pane.numberWidth
-                        anchors.verticalCenter: parent.verticalCenter
+                        height: pane.lineHeight
+                        verticalAlignment: Text.AlignVCenter
                         horizontalAlignment: Text.AlignRight
                         text: ln.oldNumber > 0 ? ln.oldNumber : ""
                         color: appTheme.overlay0
@@ -656,7 +665,8 @@ FocusScope {
                         id: newNo
                         anchors.left: oldNo.right
                         width: pane.numberWidth
-                        anchors.verticalCenter: parent.verticalCenter
+                        height: pane.lineHeight
+                        verticalAlignment: Text.AlignVCenter
                         horizontalAlignment: Text.AlignRight
                         text: ln.number > 0 ? ln.number : ""
                         color: appTheme.overlay0
@@ -668,19 +678,20 @@ FocusScope {
                         anchors.left: newNo.right
                         anchors.leftMargin: 8
                         width: Math.round(pane.diffSize * 0.9)
-                        anchors.verticalCenter: parent.verticalCenter
+                        height: pane.lineHeight
+                        verticalAlignment: Text.AlignVCenter
                         text: ln.isAdded ? "+" : ln.isRemoved ? "−" : ""
                         color: ln.tint
                         font.family: pane.mono
                         font.pixelSize: pane.diffSize
                     }
                     Text {
+                        id: lineText
                         anchors.left: sign.right
                         anchors.right: parent.right
                         anchors.rightMargin: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        clip: true
-                        elide: Text.ElideNone
+                        y: Math.round((pane.lineHeight - pane.textHeight) / 2)
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                         // Changed characters of a paired line get a stronger tint.
                         textFormat: ln.emphasisStart >= 0 ? Text.RichText : Text.PlainText
                         text: {
@@ -694,7 +705,7 @@ FocusScope {
                             const c = ln.tint
                             const bg = "rgba(" + Math.round(c.r * 255) + "," + Math.round(c.g * 255) + ","
                                        + Math.round(c.b * 255) + ",0.35)"
-                            return "<span style='white-space:pre'>" + before + "<span style='background-color:" + bg + "'>"
+                            return "<span style='white-space:pre-wrap'>" + before + "<span style='background-color:" + bg + "'>"
                                    + mid + "</span>" + after + "</span>"
                         }
                         color: ln.isHeader ? appTheme.overlay0 : appTheme.foreground
@@ -722,6 +733,47 @@ FocusScope {
                     }
                     HoverHandler { id: moreHover; cursorShape: Qt.PointingHandCursor }
                     TapHandler { onTapped: changes.showFullDiff(more.path) }
+                }
+            }
+
+            // An image file: the working-tree picture, at most 360 px tall and
+            // never wider than the pane, with its type, size, and bytes below.
+            DelegateChoice {
+                roleValue: "image"
+                delegate: Item {
+                    id: im
+                    required property string text
+                    required property url imageUrl
+                    required property int imageWidth
+                    required property int imageHeight
+                    readonly property real fit: Math.min(1, 360 / Math.max(1, imageHeight),
+                                                           Math.max(1, width - 24) / Math.max(1, imageWidth))
+                    width: ListView.view.width
+                    height: 10 + picture.height + 8 + caption.implicitHeight + 10
+                    Image {
+                        id: picture
+                        x: 12
+                        y: 10
+                        width: Math.max(1, Math.round(im.imageWidth * im.fit))
+                        height: Math.max(1, Math.round(im.imageHeight * im.fit))
+                        source: im.imageUrl
+                        sourceSize.width: width
+                        sourceSize.height: height
+                        asynchronous: true
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
+                        mipmap: true
+                    }
+                    Text {
+                        id: caption
+                        x: 12
+                        anchors.top: picture.bottom
+                        anchors.topMargin: 8
+                        text: im.text
+                        color: appTheme.overlay0
+                        font.family: pane.mono
+                        font.pixelSize: 11
+                    }
                 }
             }
 

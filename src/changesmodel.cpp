@@ -5,6 +5,7 @@
 
 #include <QFile>
 #include <QSaveFile>
+#include <QUrl>
 
 #include <QDir>
 #include <QFutureWatcher>
@@ -217,10 +218,12 @@ void ChangesModel::requestLoad() {
         emit contentChanged();
     });
     watcher->setFuture(QtConcurrent::run([=] {
-        Loaded out{changes::load(root, created, scope, followed, tabPanes, *snapshots), {}};
+        Loaded out{changes::load(root, created, scope, followed, tabPanes, *snapshots), {}, {}};
         if (out.load.ok())
-            for (const changes::Section& s : out.load->sections)
+            for (const changes::Section& s : out.load->sections) {
                 out.rows.insert(s.path, computeRows(s, fullyShown.contains(s.path)));
+                if (const auto image = changes::imagePreview(s, root)) out.images.insert(s.path, *image);
+            }
         return out;
     }));
 }
@@ -248,6 +251,7 @@ void ChangesModel::applyLoad(const Loaded& loaded) {
     m_sections = load.sections;
     m_states.update(m_sections, changed);
     m_rows = loaded.rows;
+    m_images = loaded.images;
     reanchorComments();
     rebuildItems();
     if (toTop && m_focusPath.isEmpty() && !m_items.isEmpty()) emit scrollRequested(0);
@@ -293,6 +297,8 @@ void ChangesModel::rebuildItems() {
                 if (row.conflict == gitdiff::Row::Marker && row.text.startsWith("<<<<<<<")) ++conflicts;
             if (s.isConflicted && conflicts == 0) {
                 m_items << Item{Item::Resolved, i};
+            } else if (m_images.contains(s.path)) {
+                m_items << Item{Item::Image, i};
             } else if (rows.rows.isEmpty()) {
                 m_items << Item{Item::Empty, i};
             } else {
@@ -343,13 +349,18 @@ QHash<int, QByteArray> ChangesModel::roleNames() const {
             {ConflictIndexRole, "conflictIndex"},
             {ConflictTotalRole, "conflictTotal"},
             {CurrentLabelRole, "currentLabel"},
-            {IncomingLabelRole, "incomingLabel"}};
+            {IncomingLabelRole, "incomingLabel"},
+            {CountsShownRole, "countsShown"},
+            {ImageUrlRole, "imageUrl"},
+            {ImageWidthRole, "imageWidth"},
+            {ImageHeightRole, "imageHeight"}};
 }
 
 QVariant ChangesModel::data(const QModelIndex& index, int role) const {
     if (!index.isValid() || index.row() >= m_items.size()) return {};
     const Item& item = m_items[index.row()];
-    static const char* kinds[] = {"listTotal", "listFile", "file", "line", "more", "empty", "gap", "conflict", "resolved"};
+    static const char* kinds[] = {"listTotal", "listFile", "file",     "line",     "more",
+                                  "empty",     "gap",      "conflict", "resolved", "image"};
     if (role == KindRole) return QString::fromLatin1(kinds[item.kind]);
     if (role == SectionRole) return item.section;
 
@@ -357,7 +368,7 @@ QVariant ChangesModel::data(const QModelIndex& index, int role) const {
         if (role != TextRole) return {};
         QList<changes::FileListRow> rows;
         for (const changes::Section& s : m_sections)
-            rows << changes::FileListRow{s.path, s.status, changes::listCounts(s, false)};
+            rows << changes::FileListRow{s.path, s.status, changes::listCounts(s, m_images.contains(s.path))};
         return changes::fileListTotal(rows).value_or(QString());
     }
     if (item.section < 0 || item.section >= m_sections.size()) return {};
@@ -374,7 +385,23 @@ QVariant ChangesModel::data(const QModelIndex& index, int role) const {
     case ViewedRole: return m_states.state(s.path).isViewed;
     case FullyStagedRole: return s.isFullyStaged;
     case ConflictedRole: return s.isConflicted;
+    case CountsShownRole: return changes::listCounts(s, m_images.contains(s.path)).has_value();
     default: break;
+    }
+
+    if (item.kind == Item::Image) {
+        const changes::ImagePreview image = m_images.value(s.path);
+        switch (role) {
+        case TextRole: return changes::imageCaption(image);
+        case ImageWidthRole: return image.width;
+        case ImageHeightRole: return image.height;
+        case ImageUrlRole: {
+            QUrl url = QUrl::fromLocalFile(s.absolutePath(m_root));
+            url.setQuery(QStringLiteral("stamp=%1-%2").arg(s.fileModified.toMSecsSinceEpoch()).arg(s.fileSize));
+            return url;
+        }
+        default: return {};
+        }
     }
 
     if (item.kind == Item::More && role == RemainingRole) {

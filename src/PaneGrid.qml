@@ -43,9 +43,9 @@ Item {
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath}
     ListModel { id: changePanes }
 
-    function addPane(paneId, cwd, command, argv) {
+    function addPane(paneId, cwd, command, argv, name) {
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
-                       startArgv: JSON.stringify(argv || []) })
+                       startArgv: JSON.stringify(argv || []), startName: name || "" })
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
@@ -156,6 +156,7 @@ Item {
                 continue
             }
             paneStates[id] = { cwd: v ? v.workingDirectory : "" }
+            if (v && v.paneName.length > 0) paneStates[id].name = v.paneName
         }
         const ids = paneLayout.panes(saved)
         return { tree: saved, activePane: ids.indexOf(activePane) >= 0 ? activePane : (ids[0] || ""),
@@ -176,6 +177,7 @@ Item {
             required property string startDirectory
             required property string startCommand
             required property string startArgv
+            required property string startName
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
 
             x: rect.x
@@ -186,6 +188,7 @@ Item {
             dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
             paneId: entryId
             tabId: grid.tabId
+            paneName: startName
             argv: JSON.parse(startArgv)
 
             theme: appTheme

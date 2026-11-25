@@ -62,8 +62,12 @@ signals:
     // repository or the write failed (`error` says why).
     void snapshotFinished(const QString& paneId, const QString& commit, const QString& error);
     // An agent finished a turn that took a snapshot and changed files in
-    // `repositoryRoot`: the changes pane may open on it.
-    void turnFinishedWithChanges(const QString& paneId, const QString& repositoryRoot);
+    // `repositoryRoot`: the changes pane may open on it. `agentPanes` are the
+    // open panes with turn snapshots in that checkout (`paneId` among them);
+    // more than one means agents share the working tree, so no one turn's
+    // diff is the whole story.
+    void turnFinishedWithChanges(const QString& paneId, const QString& repositoryRoot,
+                                 const QStringList& agentPanes);
     // rowFiles may answer differently.
     void changedFilesChanged();
 

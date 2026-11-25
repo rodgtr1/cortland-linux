@@ -4,6 +4,7 @@
 
 #include "approvals.h"
 #include "ipcserver.h"
+#include "panenames.h"
 #include "telemetrycore.h"
 #include "worktrees.h"
 
@@ -46,7 +47,7 @@ bool isUuid(const QString& s) {
 bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
-                                        "type", "telemetry", "url", "id"};
+                                        "type", "telemetry", "url", "id", "name"};
     static const QStringList bools = {"focus", "force", "backlog"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -150,6 +151,7 @@ void Automation::registerPane(TerminalView* view) {
         emit agentRowsChanged();
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
+    connect(view, &TerminalView::paneNameChanged, this, &Automation::agentRowsChanged);
     connect(view, &TerminalView::workingDirectoryChanged, this, &Automation::agentRowsChanged);
     emit paneRegistered(view);
     emit agentRowsChanged();
@@ -175,7 +177,26 @@ QString Automation::paneLabel(const QString& paneId) const {
         ++count;
         if (v == view) index = count;
     }
+    if (!view->paneName().isEmpty()) return tr("%1 · %2").arg(title, view->paneName());
     return count > 1 ? tr("%1 · pane %2").arg(title).arg(index) : title;
+}
+
+QList<panenames::Pane> Automation::paneDirectory() const {
+    QList<panenames::Pane> out;
+    for (TerminalView* v : panes()) out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId())};
+    return out;
+}
+
+QString Automation::renamePane(const QString& paneId, const QString& name) {
+    TerminalView* v = pane(paneId);
+    if (!v) return tr("Pane not found");
+    QString error;
+    const QString normalized = panenames::normalized(name, &error);
+    if (normalized.isNull()) return error;
+    if (!panenames::holderOf(normalized, paneDirectory(), v->paneId()).isEmpty())
+        return tr("Another pane is already named \"%1\"").arg(normalized);
+    v->setPaneName(normalized);
+    return {};
 }
 
 int Automation::tabPaneCount(const QString& tabId) const {
@@ -191,6 +212,8 @@ QJsonObject Automation::paneInfo(TerminalView* v) const {
     const QString cwd = v->workingDirectory();
     if (!cwd.isEmpty() && cwd != "~") o["cwd"] = cwd;
     if (v->processId() > 0) o["process_id"] = qint64(v->processId());
+    if (!v->paneName().isEmpty()) o["name"] = v->paneName();
+    if (const QString tab = m_tabTitles.value(v->tabId()); !tab.isEmpty()) o["tab"] = tab;
     return o;
 }
 
@@ -221,7 +244,7 @@ QVariantList Automation::agentRows() const {
         // reported a state, or it reported usage.
         if (state == "idle" && usage.isEmpty() && !m_lastAgentEvent.contains(v->paneId())) continue;
         QVariantMap row{{"paneId", v->paneId()}, {"tabId", v->tabId()}, {"state", state},
-                        {"tab", m_tabTitles.value(v->tabId())},
+                        {"tab", m_tabTitles.value(v->tabId())}, {"name", v->paneName()},
                         {"directory", QFileInfo(v->workingDirectory()).fileName()},
                         {"sinceSeconds", qMax<qint64>(0, v->agent()->changedAt().secsTo(now))}};
         if (const auto u = usageFrom(usage)) {
@@ -437,7 +460,9 @@ QVariantList Automation::reviewAgentPanes() const {
         const auto usage = usageFrom(m_telemetry.value(v->paneId()));
         const QString name = usage && usage->model ? telemetry::shortModel(*usage->model) : tr("Agent");
         const QString title = m_tabTitles.value(v->tabId());
-        const QString place = tab.size() > 1 ? tr("%1 \u00b7 pane %2").arg(title).arg(tab.indexOf(v) + 1) : title;
+        const QString place = !v->paneName().isEmpty() ? tr("%1 \u00b7 %2").arg(title, v->paneName())
+                              : tab.size() > 1          ? tr("%1 \u00b7 pane %2").arg(title).arg(tab.indexOf(v) + 1)
+                                                        : title;
         out << QVariantMap{{"id", v->paneId()},
                            {"label", name + QStringLiteral(" \u00b7 ") + place},
                            {"directory", v->workingDirectory()},
@@ -567,15 +592,21 @@ void Automation::waitOutput(IpcConnection* c, TerminalView* view, const QString&
 
 void Automation::splitDone(int requestId, const QString& newPaneId, const QString& error) {
     QPointer<IpcConnection> c = m_pendingSplits.take(requestId);
-    if (!c) return;
+    if (!c) {
+        m_pendingNames.remove(requestId);
+        return;
+    }
     if (!error.isEmpty()) {
+        m_pendingNames.remove(requestId);
         c->reply(fail(error));
         return;
     }
     // The new view registers itself when QML creates it; give it a turn.
-    QTimer::singleShot(0, this, [this, c, newPaneId] {
+    QTimer::singleShot(0, this, [this, c, newPaneId, requestId] {
         if (!c) return;
         TerminalView* v = pane(newPaneId);
+        const QString name = m_pendingNames.take(requestId);
+        if (v && !name.isEmpty()) renamePane(v->paneId(), name);  // checked when the split was asked for
         c->reply(v ? ok({{"pane", paneInfo(v)}}) : fail("Unable to split pane (the tab may be at its pane limit)"));
     });
 }
@@ -594,8 +625,22 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         c->reply(fail("Invalid JSON command"));
         return;
     }
-    const QJsonObject r = doc.object();
+    QJsonObject r = doc.object();
     const QString action = r.value("action").toString();
+    // A pane can be named in place of its id: a pane's name, or the title of
+    // a tab with one pane (Linux addition). Hook reports keep ids only.
+    static const QStringList targeted = {"pane_current", "pane_split",  "pane_focus",        "pane_close",
+                                         "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
+                                         "pane_rename",  "events",      "wait_agent_status", "wait_output"};
+    if (targeted.contains(action) && r.value("pane_id").isString()) {
+        const QString given = r.value("pane_id").toString();
+        if (!given.isEmpty() && !isUuid(given)) {
+            QString error;
+            const QString id = panenames::resolve(given, paneDirectory(), &error);
+            if (id.isEmpty()) return c->reply(fail(error));
+            r["pane_id"] = id;
+        }
+    }
     const QString paneId = r.value("pane_id").toString().toLower();
     auto invalid = [&] { c->reply(fail("Invalid arguments for command: " + action)); };
     auto terminal = [&]() -> TerminalView* {
@@ -649,6 +694,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                 if (u->model) a["agent"] = telemetry::shortModel(*u->model);
                 if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) a["cost_usd"] = *cost;
             }
+            if (!v->paneName().isEmpty()) a["name"] = v->paneName();
             // The branch of a linked worktree the agent works in, as on the Mac.
             if (v->inWorktree() && !v->branch().isEmpty()) a["worktree"] = v->branch();
             list << a;
@@ -684,6 +730,14 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (r.contains("worktree") && !worktree::isValidBranchName(branch)) return invalid();
         TerminalView* source = pane(paneId);
         if (!source) return c->reply(fail("Pane not found"));
+        QString name;
+        if (r.contains("name")) {
+            QString error;
+            name = panenames::normalized(r.value("name").toString(), &error);
+            if (name.isNull()) return c->reply(fail(error));
+            if (!panenames::holderOf(name, paneDirectory()).isEmpty())
+                return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+        }
         if (tabPaneCount(source->tabId()) >= 4)
             return c->reply(fail("Unable to split pane (the tab may be at its pane limit)"));
         const QString from = source->workingDirectory();
@@ -696,12 +750,13 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             const QString repoDir = !sourceDir.isEmpty() ? sourceDir : !cwd.isEmpty() ? cwd : QDir::currentPath();
             QPointer<IpcConnection> conn(c);
             inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
-                         [this, conn, paneId, direction, argv, focus](const worktree::Result<QString>& res) {
+                         [this, conn, paneId, direction, argv, focus, name](const worktree::Result<QString>& res) {
                              if (!conn) return;
                              if (!res.value) return conn->reply(fail(res.error));
                              if (!pane(paneId)) return conn->reply(fail("Pane not found"));
                              const int id = m_nextRequest++;
                              m_pendingSplits.insert(id, conn);
+                             if (!name.isEmpty()) m_pendingNames.insert(id, name);
                              emit splitRequested(id, paneId, direction, *res.value, argv, focus);
                          });
             return;
@@ -709,8 +764,18 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (cwd.isEmpty()) cwd = sourceDir;
         const int id = m_nextRequest++;
         m_pendingSplits.insert(id, c);
+        if (!name.isEmpty()) m_pendingNames.insert(id, name);
         emit splitRequested(id, paneId, direction, cwd, argv, focus);
         return;
+    }
+
+    if (action == "pane_rename") {
+        if (!isUuid(paneId) || !r.value("name").isString()) return invalid();
+        TerminalView* v = pane(paneId);
+        if (!v) return c->reply(fail("Pane not found"));
+        if (const QString error = renamePane(paneId, r.value("name").toString()); !error.isEmpty())
+            return c->reply(fail(error));
+        return c->reply(ok({{"pane", paneInfo(v)}}));
     }
 
     if (action == "pane_focus") {

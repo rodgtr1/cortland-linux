@@ -42,6 +42,7 @@ Conventions used here:
 10. [Pane text semantics (`pane_read`, `wait_output`)](#10-pane-text-semantics-pane_read-wait_output)
 11. [Ambiguities and suspected bugs](#11-ambiguities-and-suspected-bugs)
 12. [Minimum compatible server checklist](#12-minimum-compatible-server-checklist)
+13. [Linux additions](#13-linux-additions)
 
 ---
 
@@ -1583,3 +1584,63 @@ telemetry, and the edit gate working without changes:
 **Optional** (only `cortland-ctl` subcommands use these)
 
 - [ ] `show_diff` open-file mode, the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`), and `extension_validate`/`extension_install`/`extension_update`.
+
+---
+
+## 13. Linux additions
+
+The Linux server accepts everything above unchanged. It also accepts the
+following, which the Mac server doesn't. A client that uses them works only
+against the Linux app; nothing a Mac client sends changes meaning.
+
+### 13.1 Pane names, and naming a pane in place of its id
+
+A terminal pane can have a **name**: at most 64 Characters, trimmed, with no
+control or format characters, not shaped like a UUID, and **unique across the
+window** (compared ignoring case). Names are kept in the saved session, so
+they survive a restart.
+
+Wherever these actions take `pane_id`, the value may be a **pane id, a pane
+name, or a tab title**: `pane_current`, `pane_split`, `pane_focus`,
+`pane_close`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_read`,
+`pane_rename`, `wait_agent_status`, `wait_output`, and the `pane_id` filter of
+`events`. A value that isn't a UUID is resolved in this order:
+
+1. a pane's name, ignoring case;
+2. a tab's title (as the tab strip shows it), ignoring case, **only when that
+   tab has one pane**.
+
+When nothing matches, the request fails with `"No pane or tab named \"x\""`.
+A split tab fails with `"Tab \"x\" has N panes; use a pane's name or id: …"`,
+listing each pane as `name (first 8 of its id)` or the id prefix alone, and
+two tabs with the same title fail with
+`"Several tabs are titled \"x\"; name a pane or use its id"`. Hook reports
+(`agent_status`, `report_telemetry`, `reset_telemetry`, `show_diff`) take ids
+only, as in §3.
+
+**`pane_rename`** names a pane:
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | **yes** | The pane: an id, or a name or tab title as above. |
+| `name` | string | **yes** | The new name. `""` clears it. |
+
+Reply `{"ok":true,"result":{"pane":PaneInfo}}`. Errors: `"Pane not found"`,
+`"Another pane is already named \"x\""`, and the name rules
+(`"Pane names are at most 64 characters"`,
+`"Pane names can't contain control characters"`,
+`"A pane name can't look like a pane id"`).
+
+**`pane_split`** takes an optional `name` (string) for the new pane, checked
+by the same rules before anything is split.
+
+**PaneInfo** (§3.9) gains `name` (omitted when unnamed) and `tab` (the tab's
+title, omitted when empty). **AgentInfo** (§3.10) gains `name`, omitted when
+unnamed.
+
+CLI: `cortland-ctl pane rename <pane> [name]` (no name clears it) and
+`cortland-ctl pane split <pane> --name <name>`; every `<pane>` argument, and
+`--pane` on `events` and `wait event`, accepts a name or tab title. MCP:
+`cortland_pane_split` takes `name`, and every `pane_id` argument accepts a
+name or tab title.
+

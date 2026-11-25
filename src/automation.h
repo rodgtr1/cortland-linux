@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QVariantMap>
 
+#include "panenames.h"
 #include "telemetrycore.h"
 
 class ApprovalDesk;
@@ -63,6 +64,10 @@ public:
     // Where a pane is, for an approval card: its tab's title, with "pane N"
     // when the tab is split, as on the Mac. "Unknown pane" when it's gone.
     Q_INVOKABLE QString paneLabel(const QString& paneId) const;
+    // Names a pane (empty clears the name). Returns an empty string, or why
+    // the name was refused (too long, control characters, or another pane
+    // already has it).
+    Q_INVOKABLE QString renamePane(const QString& paneId, const QString& name);
 
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
@@ -115,6 +120,8 @@ signals:
 
 private:
     QJsonObject paneInfo(TerminalView* view) const;
+    // Every pane with its name and tab title, for finding one by name.
+    QList<panenames::Pane> paneDirectory() const;
     int tabPaneCount(const QString& tabId) const;
     void broadcast(const QJsonObject& event);
     void onAgentState(TerminalView* view);
@@ -138,6 +145,7 @@ private:
     telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
+    QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     int m_nextRequest = 1;
     QString m_currentPaneId;
     ApprovalDesk* m_desk = nullptr;

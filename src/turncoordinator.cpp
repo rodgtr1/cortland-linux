@@ -112,22 +112,38 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
     if (cwd.isEmpty()) return;
     const QDateTime started = m_turnStartedAt.value(paneId);
     const turns::SnapshotService* service = &m_service;
-    auto* watcher = new QFutureWatcher<QString>(this);
+    const QSet<QString> openPanes(m_state.keyBegin(), m_state.keyEnd());
+    struct Finished {
+        QString root;
+        QStringList agentPanes;
+    };
+    auto* watcher = new QFutureWatcher<Finished>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, paneId] {
-        const QString root = watcher->result();
+        const Finished finished = watcher->result();
         watcher->deleteLater();
-        if (!root.isEmpty() && m_state.contains(paneId)) emit turnFinishedWithChanges(paneId, root);
+        if (finished.root.isEmpty() || !m_state.contains(paneId)) return;
+        QStringList agents;
+        for (const QString& p : finished.agentPanes)
+            if (m_state.contains(p)) agents << p;  // closed while this ran
+        emit turnFinishedWithChanges(paneId, finished.root, agents);
     });
-    watcher->setFuture(QtConcurrent::run(&m_pool, [=]() -> QString {
+    watcher->setFuture(QtConcurrent::run(&m_pool, [=]() -> Finished {
         const QString root = git::Service().repositoryRoot(cwd);
         if (root.isEmpty()) return {};
-        const auto listed = service->list(root, paneId);
+        const auto listed = service->list(root);
         if (!listed.ok()) return {};
+        QList<turns::Snapshot> own;
+        QStringList agents{paneId};
+        for (const turns::Snapshot& s : *listed) {
+            if (s.paneId == paneId) own << s;
+            else if (openPanes.contains(s.paneId) && !agents.contains(s.paneId)) agents << s.paneId;
+        }
         const auto shown = turns::finishedTurnToShow(
-            previous, turns::AgentState::Done, started, *listed, [&](const turns::Snapshot& s) {
+            previous, turns::AgentState::Done, started, own, [&](const turns::Snapshot& s) {
                 const auto changed = service->changesSinceSnapshot(s.commit, root);
                 return changed.ok() ? int(changed->size()) : 0;
             });
-        return shown ? root : QString();
+        if (!shown) return {};
+        return Finished{root, agents};
     }));
 }

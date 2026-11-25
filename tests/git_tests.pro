@@ -1,4 +1,4 @@
-QT = core testlib concurrent
+QT = core gui testlib concurrent
 CONFIG += c++20 testcase
 TARGET = git_tests
 TEMPLATE = app

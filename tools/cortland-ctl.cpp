@@ -77,6 +77,9 @@ QJsonObject paneRequest(const QStringList& args) {
             } else if (a == "--worktree") {
                 if (++i >= args.size()) throw CliError{"--worktree requires a branch name"};
                 r["worktree"] = args[i];
+            } else if (a == "--name") {
+                if (++i >= args.size()) throw CliError{"--name requires a name"};
+                r["name"] = args[i];
             } else if (a == "--no-focus") {
                 r["focus"] = false;
             } else if (a == "--exec") {
@@ -89,6 +92,10 @@ QJsonObject paneRequest(const QStringList& args) {
             }
         }
         return r;
+    }
+    if (sub == "rename") {
+        if (args.size() < 2) throw CliError{"pane rename requires a pane and a name (empty clears it)"};
+        return {{"action", "pane_rename"}, {"pane_id", args[1]}, {"name", args.mid(2).join(' ')}};
     }
     if (sub == "focus" || sub == "close") {
         if (args.size() != 2) throw CliError{"pane " + sub + " requires a pane ID"};
@@ -226,11 +233,13 @@ QJsonObject makeRequest(const QStringList& args) {
   ping | new-tab [cwd] | open-diff <file>
   agent-ready | agent-busy | agent-done | agent-idle
   agent-list                                       fleet status for every agent pane as JSON
+  <pane> is a pane id, a pane's name, or the title of a tab with one pane
   pane list | current
-  pane split <pane-id> [--direction right|down] [--cwd dir] [--worktree branch] [--no-focus] [--exec command args...]
-  pane focus|close <pane-id>
-  pane send-text <pane-id> <text> | send-key <pane-id> <key> | run <pane-id> <command>
-  pane read <pane-id> [--source visible|recent] [--lines count] [--since cursor] [--json]
+  pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus] [--exec command args...]
+  pane rename <pane> [name]                        name a pane; no name clears it
+  pane focus|close <pane>
+  pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>
+  pane read <pane> [--source visible|recent] [--lines count] [--since cursor] [--json]
                       wait first, then read once; never poll in a loop.
                       --source visible (default) is the screen: use it to check
                       progress. --source recent is the scrollback transcript
@@ -241,15 +250,15 @@ QJsonObject makeRequest(const QStringList& args) {
                       plus the current screen, and --since returns that screen
                       when anything has been written since the cursor; a
                       repaint overwrites cells, so there is no line-by-line delta
-  wait agent-status <pane-id> <idle|working|ready|done> [--timeout ms]
-  wait output <pane-id> <text> [--timeout ms]
-  wait event [--pane id] [--type agent_state|command|diff|telemetry] [--timeout ms]
+  wait agent-status <pane> <idle|working|ready|done> [--timeout ms]
+  wait output <pane> <text> [--timeout ms]
+  wait event [--pane pane] [--type agent_state|command|diff|telemetry] [--timeout ms]
                       block until the next matching event and print it as JSON;
                       exits 1 on timeout. Current state is not replayed.
   worktree list [--cwd dir]                        list worktrees as JSON (branch, path, head)
   worktree remove <branch> [--cwd dir] [--force]   tear down a --worktree split
   worktree prune [--cwd dir]                       drop stale worktree entries
-  events [--follow] [--pane id] [--type agent_state|command|diff]
+  events [--follow] [--pane pane] [--type agent_state|command|diff]
                       stream events as JSONL; replays current pane state on connect
   extension validate <folder> | install <url> | update <id>)");
     exit(1);
@@ -341,7 +350,7 @@ int main(int argc, char** argv) {
             if (result.value("truncated").toBool()) warn("truncated: cursor was stale or evicted; text is a full re-read");
             if (result.contains("cursor")) warn("cursor: " + result.value("cursor").toString());
         }
-    } else if (a0 == "pane" && QStringList{"list", "current", "split", "focus"}.contains(a1)) {
+    } else if (a0 == "pane" && QStringList{"list", "current", "split", "focus", "rename"}.contains(a1)) {
         printJson(*response);
     } else if (a0 == "wait" && (a1 == "agent-status" || a1 == "output")) {
         if (!result.value("matched").toBool()) return 1;

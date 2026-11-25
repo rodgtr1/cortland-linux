@@ -77,6 +77,23 @@ struct Section {
 // Extensions the Mac pane previews as images instead of a text diff.
 const QSet<QString>& previewableImageExtensions();
 
+// The working-tree picture a section shows in place of its diff, as the Mac's
+// makeImagePreview: git calls an image binary, so the pane shows the image
+// itself. Only for a previewable extension whose file is there and decodes
+// (a deleted image, or an SVG that won't render, keeps its text or "Binary
+// file" row). Reads the file's header only, but still blocks on the disk:
+// call it on the load's worker thread.
+struct ImagePreview {
+    int width = 0;   // pixels
+    int height = 0;
+    qint64 bytes = 0;
+    QString format;  // "PNG", "SVG", ...
+    bool operator==(const ImagePreview&) const = default;
+};
+std::optional<ImagePreview> imagePreview(const Section& section, const QString& repositoryRoot);
+// The line under the picture: "PNG · 640×480 · 12.3 kB".
+QString imageCaption(const ImagePreview& preview);
+
 struct Load {
     QList<Section> sections;  // path order
     // A snapshot scope found no snapshot in this checkout: show "No agent

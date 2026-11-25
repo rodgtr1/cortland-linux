@@ -23,7 +23,8 @@ QJsonObject object(const QJsonObject& properties, const QStringList& required = 
 
 QJsonObject str(const QString& description) { return {{"type", "string"}, {"description", description}}; }
 
-const QJsonObject kPaneId = str("Opaque pane ID from pane_list / pane_current / pane_split.");
+const QJsonObject kPaneId = str("Pane ID from pane_list / pane_current / pane_split, or a pane's name, or the title "
+                                "of a tab with one pane.");
 
 void copyString(const QJsonObject& args, QJsonObject& request, const QString& from, const QString& to) {
     const QJsonValue v = args.value(from);
@@ -94,6 +95,8 @@ QList<Tool> tools() {
                          {"command", QJsonObject{{"type", "array"}, {"items", QJsonObject{{"type", "string"}}},
                                                  {"description", "argv to launch in the new pane (e.g. [\"claude\", \"-p\", \"review tests\"])."}}},
                          {"focus", QJsonObject{{"type", "boolean"}, {"description", "Whether to focus the new pane. Defaults to true."}}},
+                         {"name", str("A name for the new pane (e.g. \"reviewer\"), usable in place of its ID. Must "
+                                      "be unique.")},
                          {"worktree", str("Branch name. Creates (or reuses) a git worktree for it from the source pane's "
                                           "repo and opens the new pane there — safe fan-out for parallel agents. "
                                           "Overrides cwd.")}},
@@ -107,6 +110,7 @@ QList<Tool> tools() {
                      if (a.value("command").isArray() && !a.value("command").toArray().isEmpty())
                          r["command"] = a.value("command").toArray();
                      if (a.value("worktree").isString()) r["worktree"] = a.value("worktree").toString();
+                     if (a.value("name").isString()) r["name"] = a.value("name").toString();
                      return r;
                  },
                  [](const QJsonObject& r) { return prettyJson(r.value("pane").isObject() ? r.value("pane") : QJsonObject()); },

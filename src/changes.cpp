@@ -1,6 +1,8 @@
 #include "changes.h"
 
 #include <QFileInfo>
+#include <QImageReader>
+#include <QLocale>
 #include <algorithm>
 
 namespace changes {
@@ -78,6 +80,26 @@ const QSet<QString>& previewableImageExtensions() {
     static const QSet<QString> extensions{"png",  "jpg", "jpeg", "gif", "heic", "heif", "webp",
                                           "tiff", "tif", "bmp",  "ico", "icns", "svg"};
     return extensions;
+}
+
+std::optional<ImagePreview> imagePreview(const Section& section, const QString& repositoryRoot) {
+    if (section.isConflicted) return std::nullopt;
+    const QString suffix = QFileInfo(section.path).suffix().toLower();
+    if (!previewableImageExtensions().contains(suffix)) return std::nullopt;
+    const QFileInfo info(section.absolutePath(repositoryRoot));
+    if (!info.isFile()) return std::nullopt;
+    QImageReader reader(info.filePath());
+    const QSize size = reader.size();
+    if (!reader.canRead() || !size.isValid() || size.isEmpty()) return std::nullopt;
+    return ImagePreview{size.width(), size.height(), info.size(), suffix.toUpper()};
+}
+
+QString imageCaption(const ImagePreview& preview) {
+    return QStringLiteral("%1 \u00B7 %2\u00D7%3 \u00B7 %4")
+        .arg(preview.format)
+        .arg(preview.width)
+        .arg(preview.height)
+        .arg(QLocale().formattedDataSize(preview.bytes, 1, QLocale::DataSizeSIFormat));
 }
 
 namespace {

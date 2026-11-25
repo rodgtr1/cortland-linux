@@ -20,6 +20,7 @@
 #include "config.h"
 #include "handoff.h"
 #include "panelayout.h"
+#include "panenames.h"
 #include "sessionstore.h"
 #include "keymap.h"
 #include "terminalcore.h"
@@ -282,6 +283,61 @@ private slots:
         QVERIFY(!PaneLayout::valid(QVariantMap{{"split", "row"}, {"children", QVariantList{PaneLayout::leaf("a")}}}));
         QVERIFY(!PaneLayout::valid(QVariantMap{{"split", "row"},
                                                {"children", QVariantList{PaneLayout::leaf("a"), PaneLayout::leaf("a")}}}));
+    }
+
+    // --- pane names -----------------------------------------------------------------------
+
+    void paneNamesNormalize() {
+        QString error;
+        QCOMPARE(panenames::normalized("  reviewer ", &error), QString("reviewer"));
+        // Empty clears, and is not an error.
+        QVERIFY(!panenames::normalized("   ", &error).isNull());
+        QVERIFY(panenames::normalized("   ", &error).isEmpty());
+        QVERIFY(panenames::normalized(QString(65, 'x'), &error).isNull());
+        QVERIFY(error.contains("64"));
+        QVERIFY(panenames::normalized("a\nb", &error).isNull());
+        QVERIFY(panenames::normalized("0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b", &error).isNull());
+        QCOMPARE(panenames::normalized(QString(64, 'x'), &error), QString(64, 'x'));
+    }
+
+    void paneNamesResolve() {
+        const QString a = "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b", b = "1b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b",
+                      c = "2b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b", d = "3b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b";
+        // Tab "api" has one pane; tab "proj (main)" is split into a named
+        // worker and an unnamed shell; "dup" is two single-pane tabs.
+        const QList<panenames::Pane> panes = {{a, "", "t1", "api"},
+                                              {b, "reviewer", "t2", "proj (main)"},
+                                              {c, "", "t2", "proj (main)"},
+                                              {d, "", "t3", "dup"},
+                                              {"4b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b", "", "t4", "dup"}};
+        QString error;
+        QCOMPARE(panenames::resolve(b.toUpper(), panes, &error), b);
+        QCOMPARE(panenames::resolve("ffffffff-2d4a-4e8b-9f3a-5c7d1e2f3a4b", panes, &error), QString());
+        QCOMPARE(error, QString("Pane not found"));
+        // Names first, ignoring case.
+        QCOMPARE(panenames::resolve("Reviewer", panes, &error), b);
+        // A single-pane tab by its title.
+        QCOMPARE(panenames::resolve("API", panes, &error), a);
+        // A split tab lists its panes instead of picking one.
+        QCOMPARE(panenames::resolve("proj (main)", panes, &error), QString());
+        QVERIFY(error.contains("has 2 panes"));
+        QVERIFY(error.contains("reviewer (1b6f3c1e)"));
+        QVERIFY(error.contains("2b6f3c1e"));
+        QCOMPARE(panenames::resolve("dup", panes, &error), QString());
+        QVERIFY(error.contains("Several tabs"));
+        QCOMPARE(panenames::resolve("nothing", panes, &error), QString());
+        QVERIFY(error.contains("No pane or tab named"));
+        // A name beats a tab title that happens to match.
+        QList<panenames::Pane> shadowed = panes;
+        shadowed[2].name = "api";
+        QCOMPARE(panenames::resolve("api", shadowed, &error), c);
+    }
+
+    void paneNamesHolder() {
+        const QList<panenames::Pane> panes = {{"a", "Reviewer", "t", ""}, {"b", "", "t", ""}};
+        QCOMPARE(panenames::holderOf("reviewer", panes), QString("a"));
+        QCOMPARE(panenames::holderOf("reviewer", panes, "a"), QString());  // renaming to its own name
+        QCOMPARE(panenames::holderOf("", panes), QString());
     }
 
     // --- config ---------------------------------------------------------------------------
@@ -864,6 +920,10 @@ private slots:
         // pane_read: json=true asks for command records; defaults fill in.
         QCOMPARE(find("cortland_pane_read").buildRequest({{"pane_id", "p"}, {"json", true}, {"lines", 5}}),
                  (QJsonObject{{"action", "pane_read"}, {"pane_id", "p"}, {"source", "visible"}, {"format", "json"}, {"lines", 5}}));
+        // pane_split passes a name for the new pane through.
+        QCOMPARE(find("cortland_pane_split").buildRequest({{"pane_id", "p"}, {"name", "reviewer"}}),
+                 (QJsonObject{{"action", "pane_split"}, {"pane_id", "p"}, {"direction", "right"}, {"focus", true},
+                              {"name", "reviewer"}}));
         QCOMPARE(find("cortland_worktree_remove").buildRequest({{"branch", "x"}}),
                  (QJsonObject{{"action", "worktree_remove"}, {"worktree", "x"}}));
         QCOMPARE(find("cortland_pane_read").render({{"text", "out"}, {"cursor", "1:2"}}), QString("out\n\n[cursor: 1:2]"));

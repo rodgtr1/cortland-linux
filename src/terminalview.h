@@ -70,6 +70,9 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(bool dimmed READ dimmed WRITE setDimmed)
     Q_PROPERTY(QString paneId READ paneId WRITE setPaneId NOTIFY paneIdChanged)
     Q_PROPERTY(QString tabId READ tabId WRITE setTabId NOTIFY tabIdChanged)
+    // The name the person or an agent gave this pane, for addressing it in
+    // cortland-ctl in place of its id. Empty when unnamed.
+    Q_PROPERTY(QString paneName READ paneName WRITE setPaneName NOTIFY paneNameChanged)
     Q_PROPERTY(QStringList argv MEMBER m_argv)
     Q_PROPERTY(QString agentState READ agentState NOTIFY agentStateChanged)
     // The git repository the pane's directory is in, and its branch; empty
@@ -126,6 +129,12 @@ public:
     void setPaneId(const QString& id);
     QString tabId() const { return m_tabId; }
     void setTabId(const QString& id);
+    QString paneName() const { return m_paneName; }
+    void setPaneName(const QString& name) {
+        if (name == m_paneName) return;
+        m_paneName = name;
+        emit paneNameChanged();
+    }
     QString agentState() const { return m_agent->stateName(); }
     AgentStateDetector* agent() const { return m_agent; }
     QString notice() const { return m_notice; }
@@ -196,6 +205,7 @@ signals:
     void linkActivated(const QString& url);
     void paneIdChanged();
     void tabIdChanged();
+    void paneNameChanged();
     void agentStateChanged();
     void branchChanged();
     void noticeChanged();
@@ -308,6 +318,7 @@ private:
 
     QString m_paneId;
     QString m_tabId;
+    QString m_paneName;
     QStringList m_argv;
     QString m_notice;
     bool m_staleWarned = false;

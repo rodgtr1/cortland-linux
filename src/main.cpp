@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QTemporaryDir>
 #include <QFile>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -173,8 +174,17 @@ int main(int argc, char* argv[]) {
 
     // The control socket. CORTLAND_SOCKET_PATH (normally only read by
     // clients) moves it too, so a test instance never takes over the real one.
+    // A pane hands that variable to everything it runs, real path included,
+    // so a scripted run started from a pane gets a private socket unless it
+    // was given one of its own; otherwise it would take over the running
+    // app's socket and delete it on quit.
     Automation automation;
-    IpcServer server(qEnvironmentVariable("CORTLAND_SOCKET_PATH"));
+    QString socketPath = qEnvironmentVariable("CORTLAND_SOCKET_PATH");
+    QTemporaryDir scriptSocketDir(QDir::tempPath() + "/cortland-script-XXXXXX");
+    if (parser.isSet(scriptOpt)
+        && (socketPath.isEmpty() || QFileInfo(socketPath) == QFileInfo(QDir::homePath() + "/.config/cortland/cortland.sock")))
+        socketPath = scriptSocketDir.filePath("cortland.sock");
+    IpcServer server(socketPath);
     Automation::setSocketPath(server.path());
     QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
     server.listen();

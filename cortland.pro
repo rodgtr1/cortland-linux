@@ -45,6 +45,7 @@ HEADERS += \
     src/streamscanner.h \
     src/config.h \
     src/panelayout.h \
+    src/panenames.h \
     src/sessionstore.h \
     src/shellintegration.h \
     src/keymap.h \
@@ -94,6 +95,7 @@ SOURCES += \
     src/streamscanner.cpp \
     src/config.cpp \
     src/panelayout.cpp \
+    src/panenames.cpp \
     src/sessionstore.cpp \
     src/shellintegration.cpp \
     src/keymap.cpp \

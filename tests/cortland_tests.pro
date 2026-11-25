@@ -17,6 +17,7 @@ HEADERS += \
     ../src/config.h \
     ../src/handoff.h \
     ../src/panelayout.h \
+    ../src/panenames.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
     ../src/terminalcore.h \
@@ -36,6 +37,7 @@ SOURCES += \
     ../src/config.cpp \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \
+    ../src/panenames.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \

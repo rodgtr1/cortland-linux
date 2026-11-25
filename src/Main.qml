@@ -338,6 +338,10 @@ ApplicationWindow {
                         onTriggered: win.renameTab(tabMenu.tabIndex)
                     }
                     MenuItem {
+                        text: qsTr("Rename Pane\u2026")
+                        onTriggered: win.renamePane(tabMenu.tabIndex)
+                    }
+                    MenuItem {
                         text: qsTr("Continue in Fresh Session\u2026")
                         onTriggered: win.continueInFreshSession(tabMenu.tabIndex)
                     }
@@ -424,7 +428,7 @@ ApplicationWindow {
                             for (const id of ids) {
                                 const p = (state.panes || {})[id] || {}
                                 if (p.changes) addChangesPane(id, p.changes.root, p.changes)
-                                else addPane(id, p.cwd || "", p.command || "", p.argv || [])
+                                else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "")
                             }
                             customTitle = state.title || ""
                             activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
@@ -518,6 +522,7 @@ ApplicationWindow {
             { title: qsTr("Split Pane Down"), shortcut: "Ctrl+Shift+Alt+D", icon: icon.splitDown,
               run: () => { if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) } },
             { title: qsTr("Close Pane"), shortcut: "Ctrl+Shift+Alt+W", icon: icon.close, run: () => win.closePane() },
+            { title: qsTr("Rename Pane"), shortcut: "", icon: icon.config, run: () => win.renamePane(stack.currentIndex) },
             { title: qsTr("Find in Terminal"), shortcut: "Ctrl+Shift+F", icon: icon.find,
               run: () => { if (win.currentGrid) win.currentGrid.openFind() } },
             { title: qsTr("Jump to Previous Prompt"), shortcut: "Ctrl+Shift+Up", icon: icon.up,
@@ -600,25 +605,52 @@ ApplicationWindow {
 
     // An agent finished a turn that changed files: show it per
     // `[changes] show_on_agent_done`, never moving focus or the selected tab.
-    function showFinishedTurn(agentPaneId, root) {
+    // `agentPanes` are the open panes with turns in the same checkout. The
+    // checkout is what gets reviewed, so it has one changes pane: whichever
+    // agent finishes refreshes that pane, wherever it is. A new one goes in
+    // the tab being looked at when an agent there works in this checkout,
+    // else beside the agent that finished. When agents share the checkout,
+    // it shows Uncommitted, the whole diff, since one turn's diff would hold
+    // the other agents' edits too and still miss the rest.
+    function showFinishedTurn(agentPaneId, root, agentPanes) {
         const agentTab = gridIndexFor(agentPaneId)
         if (agentTab < 0) return
         const setting = String(config.value("changes", "show_on_agent_done", "split")).toLowerCase()
         if (setting === "off") return
+        agentPanes = agentPanes && agentPanes.length > 0 ? agentPanes : [agentPaneId]
+        const shared = agentPanes.length > 1
         const matches = (v) => v.model.repositoryRoot === root && v.model.sourceKind === "uncommitted"
-        // A pane in the agent's tab, else one anywhere following this agent.
-        let existing = grids.itemAt(agentTab).changesPanes().find(matches)
-        for (let i = 0; !existing && i < grids.count; ++i) {
+
+        // The checkout's pane: in the current tab, else the agent's, else any.
+        const order = [stack.currentIndex, agentTab]
+        for (let i = 0; i < grids.count; ++i) if (order.indexOf(i) < 0) order.push(i)
+        let existing = null
+        for (const i of order) {
             const g = grids.itemAt(i)
-            if (g) existing = g.changesPanes().find(v => matches(v) && v.model.followedPane === agentPaneId)
+            if (g) existing = g.changesPanes().find(matches)
+            if (existing) break
         }
         if (existing) {
-            existing.model.showTurn(agentPaneId, "")
+            if (shared) existing.model.scope = 0
+            else existing.model.showTurn(agentPaneId, "")
             return
         }
-        const opts = { followedPane: agentPaneId }
-        if (setting !== "tab"
-                && grids.itemAt(agentTab).splitWithChanges(agentPaneId, "row", newPaneId(), root, opts, false))
+
+        // Where a new one goes: beside an agent of this checkout in the
+        // current tab (its active pane when that is one), else beside the
+        // agent that finished.
+        let tab = agentTab
+        let target = agentPaneId
+        const current = win.currentGrid
+        if (current && stack.currentIndex !== agentTab) {
+            const here = agentPanes.filter(p => current.hasPane(p))
+            if (here.length > 0) {
+                tab = stack.currentIndex
+                target = here.indexOf(current.activePane) >= 0 ? current.activePane : here[0]
+            }
+        }
+        const opts = shared ? {} : { followedPane: agentPaneId }
+        if (setting !== "tab" && grids.itemAt(tab).splitWithChanges(target, "row", newPaneId(), root, opts, false))
             return
         const paneId = newPaneId()
         const panes = {}
@@ -627,7 +659,7 @@ ApplicationWindow {
     }
     Connections {
         target: turnTracker
-        function onTurnFinishedWithChanges(paneId, root) { win.showFinishedTurn(paneId, root) }
+        function onTurnFinishedWithChanges(paneId, root, agentPanes) { win.showFinishedTurn(paneId, root, agentPanes) }
     }
 
     // Rename Tab: an empty name goes back to the automatic title.
@@ -638,6 +670,67 @@ ApplicationWindow {
         renameField.text = g.customTitle
         renameField.placeholderText = g.title
         renameDialog.open()
+    }
+
+    // Rename Pane: names the tab's focused terminal pane, so cortland-ctl and
+    // agents can address it by name. An empty name clears it.
+    function renamePane(i) {
+        const g = grids.itemAt(i)
+        const v = g ? g.activeView : null
+        if (!v || v.isChangesPane) return
+        paneRenameDialog.paneId = v.paneId
+        paneRenameField.text = v.paneName
+        paneRenameDialog.error = ""
+        paneRenameDialog.open()
+    }
+
+    Dialog {
+        id: paneRenameDialog
+        property string paneId: ""
+        property string error: ""
+        title: qsTr("Rename Pane")
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        implicitWidth: Math.min(380, win.width - 80)
+        Material.roundedScale: appTheme.radius
+        onOpened: { paneRenameField.forceActiveFocus(); paneRenameField.selectAll() }
+        // A refused name reopens the dialog with the reason (once it has
+        // finished closing; opening it during the close is ignored).
+        onAccepted: {
+            error = automation.renamePane(paneId, paneRenameField.text)
+            if (error.length > 0) Qt.callLater(open)
+        }
+        onRejected: error = ""
+        // Only a close that isn't followed by a reopen returns focus.
+        onClosed: Qt.callLater(() => {
+            if (!paneRenameDialog.visible && error.length === 0 && win.currentGrid)
+                win.currentGrid.focusPane(win.currentGrid.activePane)
+        })
+        Column {
+            width: paneRenameDialog.availableWidth
+            spacing: 8
+            Label {
+                width: parent.width
+                text: qsTr("Agents and cortland-ctl can use this name in place of the pane's id. Leave empty to clear it.")
+                wrapMode: Text.WordWrap
+                opacity: 0.7
+            }
+            TextField {
+                id: paneRenameField
+                width: parent.width
+                placeholderText: qsTr("e.g. reviewer")
+                onAccepted: paneRenameDialog.accept()
+                onTextChanged: paneRenameDialog.error = ""
+            }
+            Label {
+                width: parent.width
+                visible: paneRenameDialog.error.length > 0
+                text: paneRenameDialog.error
+                color: appTheme.error
+                wrapMode: Text.WordWrap
+            }
+        }
     }
 
     Dialog {

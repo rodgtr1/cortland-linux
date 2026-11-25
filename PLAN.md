@@ -20,7 +20,7 @@ image paste and file drops, and every gap the audit against the Mac found.
 Extensions (Phase 3 item 10) are deferred for now.
 
 Build with `bin/build`, run `build/cortland`, test with `bin/test` (four
-suites, 344 tests), install to the launcher with `bin/install` (it asks for
+suites, 350 tests), install to the launcher with `bin/install` (it asks for
 sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
 the launcher has none of today's work until `bin/install` runs. Installing
 while Cortland is open is safe; quit and reopen it to switch, and never
@@ -264,7 +264,13 @@ selectable text view as on the Mac; Ctrl+Enter sends.
    - ~~Keyboard review (`j`/`k`/`J`/`K`/`v`/`x`/`s`/`o`).~~
    - ~~Comments on diff lines sent to the agent as one prompt.~~
    - ~~Opens when an agent finishes a turn that changed files; "N files
-     changed" in the Agents panel.~~
+     changed" in the Agents panel.~~ Linux change (2026-11-25): a checkout
+     has one changes pane. Whichever agent finishes refreshes it wherever it
+     is; a new one opens in the tab being looked at when an agent there
+     works in that checkout, else beside the agent that finished. When
+     several open panes have turns in the checkout, it shows Uncommitted,
+     the whole diff, since one turn's diff would hold the other agents'
+     edits and still miss the rest.
    - ~~Merge conflicts: Use current / incoming / both per conflict, then
      Stage (mark resolved).~~
 
@@ -436,10 +442,14 @@ them up between phases.
 - [ ] Session cost history: one line per session snapshot in
       `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
 - [x] ~~Git panel: long pull and push output in a height-capped scroller.~~
-- [ ] Git panel and changes pane: preview changed images (the Mac
-      previews png/jpg/gif and friends instead of "Binary file not shown").
-- [ ] Changes pane: long lines are clipped; add horizontal scrolling or
-      wrapping.
+- [x] ~~Git panel and changes pane: preview changed images.~~ As on the
+      Mac: the working-tree picture (at most 360 px tall, never wider than
+      the pane) with "PNG · 800×500 · 2.3 kB" under it, and no +N −M. A
+      deleted image, or one that won't decode, keeps "Binary file not
+      shown". SVG needs `qt6-svg`, WebP/HEIC/TIFF `qt6-imageformats`
+      (optdepends).
+- [x] ~~Changes pane: long lines are clipped.~~ They soft-wrap, as on the
+      Mac, with the line numbers and comment icon on the first line.
 - [ ] Changes pane: select diff text with the mouse and copy it, and start
       a comment from a selection (today: gutter click and Shift+click).
 - [ ] Dialogs show a lighter band between title and buttons in offscreen

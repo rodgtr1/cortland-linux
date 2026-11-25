@@ -27,6 +27,17 @@ cortland-ctl pane list
 
 Use `CORTLAND_PANE_ID` as the initial target. Treat pane IDs as opaque runtime values and use IDs returned by `pane split` for subsequent operations.
 
+### Panes by name
+
+Anywhere a command takes a pane, it also takes a pane's **name**, or the title of a tab that has one pane. `pane list` shows each pane's `name` (when it has one) and `tab` title. When the user says "the reviewer pane" or "the api tab", pass that name instead of looking up an ID:
+
+```sh
+cortland-ctl pane read reviewer --source visible --lines 60
+cortland-ctl pane run api "npm test"
+```
+
+A name that matches nothing, or a tab with several panes, fails with an error listing the choices; never guess between them. Name the workers you launch (`--name`, below) so you and the user can both refer to them, and name an existing pane with `cortland-ctl pane rename <pane> <name>` (no name clears it). Names are unique across the window; pick another if a split reports the name is taken.
+
 ## Launch a worker
 
 Split without stealing the user's focus and launch with an argv array:
@@ -35,11 +46,12 @@ Split without stealing the user's focus and launch with an argv array:
 cortland-ctl pane split "$CORTLAND_PANE_ID" \
   --direction right \
   --cwd "$PWD" \
+  --name reviewer \
   --no-focus \
   --exec claude
 ```
 
-Read `result.pane.pane_id` from the JSON response. Do not guess a pane ID.
+Read `result.pane.pane_id` from the JSON response. Do not guess a pane ID. With `--name`, the name works too (`cortland-ctl pane run reviewer "…"`).
 
 Send an interactive prompt:
 

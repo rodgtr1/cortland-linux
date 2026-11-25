@@ -28,6 +28,7 @@ class TurnCoordinator;
 //   "line"       one diff row; `rowKind` is hunk, separator, context, added, removed
 //   "more"       "Show N more lines"
 //   "empty"      a file with nothing to draw ("No changes", "Binary file")
+//   "image"      an image file's working-tree picture, in place of its diff
 //   "conflict"   above a conflict's opening marker: "Conflict i/n" and the
 //                Use current / incoming / both buttons
 //   "resolved"   a conflicted file with no markers left: "Stage (mark resolved)"
@@ -101,6 +102,14 @@ public:
         ConflictTotalRole,
         CurrentLabelRole,
         IncomingLabelRole,
+        // File and list rows: whether +N -M shows (not for a conflicted file
+        // or one shown as a picture, as on the Mac).
+        CountsShownRole,
+        // Image rows: the file's URL (with its stamp, so a changed picture
+        // reloads) and its size in pixels; `text` is the caption.
+        ImageUrlRole,
+        ImageWidthRole,
+        ImageHeightRole,
     };
 
     explicit ChangesModel(QObject* parent = nullptr);
@@ -229,7 +238,7 @@ signals:
 
 private:
     struct Item {
-        enum Kind { ListTotal, ListFile, File, Line, More, Empty, Gap, Conflict, Resolved };
+        enum Kind { ListTotal, ListFile, File, Line, More, Empty, Gap, Conflict, Resolved, Image };
         Kind kind;
         int section = -1;
         int row = -1;  // index into that section's rows for a Line or Conflict
@@ -239,6 +248,7 @@ private:
     struct Loaded {
         git::Result<changes::Load> load;
         QHash<QString, gitdiff::Rows> rows;
+        QHash<QString, changes::ImagePreview> images;
     };
 
     changes::Source shownSource() const { return changes::shownSource(m_created, m_scope); }
@@ -266,6 +276,7 @@ private:
 
     QList<changes::Section> m_sections;
     QHash<QString, gitdiff::Rows> m_rows;
+    QHash<QString, changes::ImagePreview> m_images;  // sections shown as pictures
     changes::SectionStates m_states;
     bool m_loadedOnce = false;
     bool m_noSnapshot = false;
