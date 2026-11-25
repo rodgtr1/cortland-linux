@@ -9,20 +9,38 @@ there. Hence `cortland-linux`, not `cortland-omarchy`.
 The Mac app lives in `~/Repos/cortland` (Swift/AppKit, about 58k lines). It is
 the reference for behavior; none of its UI code ports directly.
 
-## Where we left off (2026-11-25)
+## Where we left off (2026-11-25, end of day)
 
-Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
-panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
-has started: the Files and Search panels, the full Preferences window,
-quick open, the command palette, Ctrl+click on file paths, and image paste
-and file drops, the shortcuts overlay, and the Hosts panel are in. Next is
-item 9, the built-in editor. Build
-with `bin/build`, run `build/cortland`, test with `bin/test` (four suites,
-344 tests), install
-to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
-still the 2026-11-24 build, so the launcher has none of the Git panel,
-changes pane, Files and Search, Preferences, palette, path-click, or drop work until
-`bin/install` runs again.
+Phases 1 and 2 are done, and Phase 3 is done except the built-in editor.
+Landed on 2026-11-25: the Git panel, turn snapshots, the changes pane, the
+Files, Search, and Hosts panels, the full Preferences window (with
+Interface size and Sidebar text size), quick open, the command palette
+(with tagged skills), the shortcuts overlay, Ctrl+click on file paths,
+image paste and file drops, and every gap the audit against the Mac found.
+Extensions (Phase 3 item 10) are deferred for now.
+
+Build with `bin/build`, run `build/cortland`, test with `bin/test` (four
+suites, 344 tests), install to the launcher with `bin/install` (it asks for
+sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
+the launcher has none of today's work until `bin/install` runs. Installing
+while Cortland is open is safe; quit and reopen it to switch, and never
+run the old and new builds side by side (the newer takes over the control
+socket, cutting the older window's panes off from hooks and cortland-ctl).
+
+Next, in order:
+
+1. **Use it on the real display** after `bin/install`, and note what's off:
+   typing latency, a side-by-side with foot, the dialog band (nit below),
+   and whether the Git panel keeps refreshing while minimized.
+2. **Phase 3 item 9, the built-in editor:** the largest piece left.
+3. **The Linux and Omarchy additions** (Waybar module, Hyprland focus,
+   default terminal, live theme check): smaller, good for quick wins.
+4. **Phase 4:** themes beyond Omarchy, translations, README and release.
+5. The open nits at the bottom of this file.
+
+Skills for this machine: `~/.claude/skills/delegate` (the person's own
+`/delegate`, unchanged from the Mac) and `cortland-panes` are installed;
+`delegate` needs Claude running inside a Cortland pane.
 
 Notes from testing on the real machine:
 
