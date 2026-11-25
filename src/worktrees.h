@@ -71,6 +71,12 @@ class WorktreeModel : public QObject {
     Q_PROPERTY(QVariantList worktrees READ worktrees NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString message READ message NOTIFY messageChanged)
+    // Git's own output behind `message`, shown smaller beneath it.
+    Q_PROPERTY(QString messageDetail READ messageDetail NOTIFY messageChanged)
+    // "ok", "error", or "" for a plain note.
+    Q_PROPERTY(QString messageKind READ messageKind NOTIFY messageChanged)
+    // What the running command is doing, e.g. "Merging 'x' into 'main'…".
+    Q_PROPERTY(QString activity READ activity NOTIFY busyChanged)
 
 public:
     using QObject::QObject;
@@ -79,6 +85,9 @@ public:
     QVariantList worktrees() const { return m_items; }
     bool busy() const { return m_busy > 0; }
     QString message() const { return m_message; }
+    QString messageDetail() const { return m_messageDetail; }
+    QString messageKind() const { return m_messageKind; }
+    QString activity() const { return m_activity; }
 
     // Lists the worktrees of the repository containing `directory`.
     Q_INVOKABLE void refresh(const QString& directory);
@@ -101,12 +110,18 @@ signals:
 
 private:
     template <typename Work, typename Done>
-    void runInBackground(Work work, Done done);
-    void setMessage(const QString& m);
+    void runInBackground(Work work, Done done, const QString& activity = {});
+    // `root` is the repository the message is about; the message is
+    // dropped once the panel shows a different repository.
+    void setMessage(const QString& m, const QString& root, const QString& kind = {}, const QString& detail = {});
 
     QString m_directory;
     QString m_root;
     QVariantList m_items;
     int m_busy = 0;
     QString m_message;
+    QString m_messageRoot;
+    QString m_messageDetail;
+    QString m_messageKind;
+    QString m_activity;
 };

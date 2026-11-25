@@ -151,21 +151,50 @@ Item {
             }
         }
 
-        Text {
+        Column {
             visible: worktreeModel.message.length > 0
             width: parent.width
-            text: worktreeModel.message
-            color: appTheme.palette(3)
-            font.pixelSize: Math.round(11 * config.sidebarTextScale)
-            wrapMode: Text.WordWrap
+            spacing: 2
+            Text {
+                width: parent.width
+                text: worktreeModel.message
+                color: worktreeModel.messageKind === "ok" ? appTheme.palette(2)
+                     : worktreeModel.messageKind === "error" ? appTheme.palette(1)
+                     : appTheme.palette(3)
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                font.bold: worktreeModel.messageKind.length > 0
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                visible: worktreeModel.messageDetail.length > 0
+                width: parent.width
+                text: worktreeModel.messageDetail
+                color: appTheme.foreground
+                opacity: 0.55
+                font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                font.family: "monospace"
+                wrapMode: Text.WrapAnywhere
+            }
             TapHandler { onTapped: worktreeModel.clearMessage() }
         }
-        Text {
+        Row {
             visible: worktreeModel.busy
-            text: qsTr("Working…")
-            color: appTheme.foreground
-            opacity: 0.6
-            font.pixelSize: Math.round(11 * config.sidebarTextScale)
+            spacing: 6
+            BusyIndicator {
+                running: worktreeModel.busy
+                width: 14
+                height: 14
+                padding: 0
+                anchors.verticalCenter: parent.verticalCenter
+                Material.accent: appTheme.foreground
+            }
+            Text {
+                text: worktreeModel.activity.length > 0 ? worktreeModel.activity : qsTr("Working…")
+                color: appTheme.foreground
+                opacity: 0.6
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                anchors.verticalCenter: parent.verticalCenter
+            }
         }
     }
 
