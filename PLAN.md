@@ -18,7 +18,7 @@ quick open, the command palette, Ctrl+click on file paths, and image paste
 and file drops, the shortcuts overlay, and the Hosts panel are in. Next is
 item 9, the built-in editor. Build
 with `bin/build`, run `build/cortland`, test with `bin/test` (four suites,
-343 tests), install
+344 tests), install
 to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
 still the 2026-11-24 build, so the launcher has none of the Git panel,
 changes pane, Files and Search, Preferences, palette, path-click, or drop work until
@@ -130,7 +130,9 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⌘K` | `Ctrl+Shift+K` | Keyboard shortcuts |
 | `⇧⌘H` | `Ctrl+Shift+H` | Hosts panel |
 
-All of these are configurable in `config.toml`.
+These are fixed for now, as on the Mac (which has no keybindings setting
+either); `Ctrl+Shift+K` lists them all. Rebinding through a
+`[keybindings]` section is an open nit below.
 
 Inside the Git panel's commit box, `Ctrl+Enter` commits. Inside a changes
 pane, single keys review: `j`/`k` next/previous change block, `J`/`K`
@@ -423,5 +425,24 @@ them up between phases.
       screenshots (every Material `Dialog`, not just the Git panel's).
       Check on the real display; if it shows there, give the dialogs an
       explicit background.
+- [ ] Rebindable shortcuts (`[keybindings]` in `config.toml`); neither app
+      has them yet.
+- [x] ~~Audit of finished items against the Mac (2026-11-25)~~, all fixed:
+      notifications are replaced per pane and withdrawn when stale (agent
+      working or idle again, failed mark cleared, pane closed, Cortland
+      active), and "Command failed" waits for the failed-command mark;
+      approval cards show the pane and how long it has waited, every new
+      request flags the window and (with needs_input) notifies; a
+      session-only "Auto-approve Agent Edits" in the palette and on the
+      Approvals page; `agent_list` carries `worktree`; the changes pane
+      won't mark a conflicted file Viewed and offers a menu for a line with
+      several comments; the Worktrees panel has agent state, changed and
+      conflicted counts, the Mac's ordering, Diff, and confirm dialogs for
+      Merge and Remove (with a fresh status read); Session Recall takes
+      Ctrl+1/2/3; the terminal scrollbar drags; the Git panel list takes
+      Up/Down, Enter, and Space; Continue in Fresh Session on a pane with
+      no agent says so.
+- [ ] Unverified from the audit: the Git panel may keep refreshing while
+      the window is minimized (the Mac also checks occlusion).
 - [ ] Session Recall: confirm the Ollama model tag for Codex titles
       (`gemma4:12b` is a guess; the Mac app's is Apple-only).

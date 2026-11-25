@@ -74,6 +74,11 @@ Popup {
                     } else if (event.key === Qt.Key_Escape) {
                         panel.close()
                         event.accepted = true
+                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_3) {
+                        // Ctrl+1/2/3 pick All / Claude / Codex, as ⌘1-3 on the Mac.
+                        recall.agentFilter = ["", "claude", "codex"][event.key - Qt.Key_1]
+                        list.currentIndex = 0
+                        event.accepted = true
                     }
                 }
             }

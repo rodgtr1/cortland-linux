@@ -11,8 +11,9 @@ HandoffCoordinator::HandoffCoordinator(Automation* automation, QObject* parent)
 void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     if (m_running.contains(paneId)) return;  // one at a time per pane
     TerminalView* view = m_automation->pane(paneId);
-    if (!view) return;
-    switch (handoff::startCheck(view->agentState())) {
+    // A changes pane (or a pane already gone) runs no agent: say so rather
+    // than doing nothing, as on the Mac.
+    switch (handoff::startCheck(view ? view->agentState() : QStringLiteral("idle"))) {
     case handoff::StartCheck::NoAgent:
         return emit alert(tr("No agent is running in this pane"),
                           tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code or "

@@ -64,7 +64,13 @@ Popup {
             ["Shift+PgUp  ·  Shift+PgDown", qsTr("Scroll a page")],
             ["Ctrl+=  ·  Ctrl+-  ·  Ctrl+0", qsTr("Zoom in / out / reset")]]],
         [qsTr("Git panel"), [
+            ["Up  ·  Down", qsTr("Select a changed file")],
+            ["Enter", qsTr("Show the selected file's changes")],
+            ["Space", qsTr("Stage or unstage the selected file")],
             ["Ctrl+Enter", qsTr("Commit the staged changes")]]],
+        [qsTr("Session Recall"), [
+            ["Enter  ·  Ctrl+Enter", qsTr("Resume / preview the selected session")],
+            ["Ctrl+1  ·  Ctrl+2  ·  Ctrl+3", qsTr("Show all sessions / Claude / Codex")]]],
         [qsTr("Changes pane"), [
             ["j  ·  k", qsTr("Next / previous change")],
             ["Shift+J  ·  Shift+K", qsTr("Next / previous file")],

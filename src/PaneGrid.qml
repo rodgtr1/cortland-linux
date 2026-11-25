@@ -293,17 +293,42 @@ Item {
             }
             function openFind() { findBar.open() }
 
-            // A thin scrollbar that appears only while scrolled back.
-            Rectangle {
-                visible: view.scrolledBack
+            // A thin scrollbar: shown while scrolled back, or when the pointer
+            // reaches the right edge of a pane with scrollback. Drag the thumb
+            // to scroll.
+            Item {
+                id: scrollStrip
                 anchors.right: parent.right
-                anchors.rightMargin: 3
-                width: 4
-                radius: 2
-                color: appTheme.foreground
-                opacity: 0.35
-                y: view.scrollPosition * view.height
-                height: Math.max(24, view.scrollSize * view.height)
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: 12
+                readonly property bool hasScrollback: view.scrollSize > 0 && view.scrollSize < 1
+                HoverHandler { id: stripHover }
+                Rectangle {
+                    id: thumb
+                    visible: view.scrolledBack || thumbDrag.active || (stripHover.hovered && scrollStrip.hasScrollback)
+                    anchors.right: parent.right
+                    anchors.rightMargin: 3
+                    width: stripHover.hovered || thumbDrag.active ? 7 : 4
+                    radius: width / 2
+                    color: appTheme.foreground
+                    opacity: thumbDrag.active ? 0.6 : 0.35
+                    y: view.scrollPosition * view.height
+                    height: Math.max(24, view.scrollSize * view.height)
+                    DragHandler {
+                        id: thumbDrag
+                        target: null
+                        xAxis.enabled: false
+                        property real startY: 0
+                        onActiveChanged: if (active) startY = thumb.y
+                        onTranslationChanged: {
+                            if (!active) return
+                            const track = Math.max(1, view.height - view.scrollSize * view.height)
+                            const top = Math.max(0, Math.min(track, startY + translation.y))
+                            view.scrollToFraction(top / track)
+                        }
+                    }
+                }
             }
         }
     }

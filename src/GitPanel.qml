@@ -278,6 +278,40 @@ Item {
         // By path, not index: a refresh resets the list and its currentIndex.
         property string selectedPath: ""
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        activeFocusOnTab: true
+
+        // Up and Down move the selection; Enter shows its changes, as on the
+        // Mac; Space stages or unstages it.
+        function selectedIndex() {
+            for (let i = 0; i < gitModel.files.length; ++i)
+                if (gitModel.files[i].path === selectedPath) return i
+            return -1
+        }
+        function step(delta) {
+            const n = gitModel.files.length
+            if (n === 0) return
+            const i = Math.max(0, Math.min(n - 1, selectedIndex() + delta))
+            selectedPath = gitModel.files[i].path
+            positionViewAtIndex(i, ListView.Contain)
+        }
+        Keys.onPressed: (event) => {
+            const i = selectedIndex()
+            const f = i >= 0 ? gitModel.files[i] : null
+            switch (event.key) {
+            case Qt.Key_Down: step(1); break
+            case Qt.Key_Up: step(-1); break
+            case Qt.Key_Return:
+            case Qt.Key_Enter:
+                if (f) panel.showChanges(gitModel.repositoryRoot, "uncommitted", "", f.path)
+                break
+            case Qt.Key_Space:
+                if (f) { if (f.staged) gitModel.unstage(f.path); else gitModel.stage(f.path) }
+                break
+            default:
+                return
+            }
+            event.accepted = true
+        }
 
         delegate: FileRow {
             id: row
@@ -288,6 +322,7 @@ Item {
             selected: fileList.selectedPath === modelData.path
             onClicked: {
                 fileList.selectedPath = modelData.path
+                fileList.forceActiveFocus()
                 panel.showChanges(gitModel.repositoryRoot, "uncommitted", "", modelData.path)
             }
             onMenuRequested: (x, y) => {
