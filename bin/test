@@ -20,3 +20,9 @@ cd "$ROOT/build/sessionrecall-tests"
 qmake6 "$ROOT/tests/sessionrecall_tests.pro"
 make -j"$(nproc)"
 ./sessionrecall_tests
+
+mkdir -p "$ROOT/build/git-tests"
+cd "$ROOT/build/git-tests"
+qmake6 "$ROOT/tests/git_tests.pro"
+make -j"$(nproc)"
+./git_tests

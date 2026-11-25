@@ -1,0 +1,127 @@
+#pragma once
+
+#include "gitservice.h"
+
+#include <QDateTime>
+#include <QElapsedTimer>
+#include <QFutureWatcher>
+#include <QHash>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QTimer>
+#include <functional>
+#include <memory>
+
+class QSocketNotifier;
+
+// Which file events can change what the Git panel, the changes pane, or a
+// pane's branch label read from git, and an inotify watcher that applies
+// those rules. Ported from the Mac app's GitWatchFilter and
+// RepositoryWatcher. The decisions are pure so they can be tested without a
+// file system.
+namespace gitwatch {
+
+enum class StatusDecision {
+    Drop,
+    Pass,
+    // Relevant, and the ignored-directory list may now be stale.
+    PassAndReloadIgnores,
+};
+
+// Whether an event under `gitDir` can change a pane's branch label. Checkout,
+// `switch -c`, a detached commit, and every rebase step rewrite HEAD; a
+// commit on a branch writes only its ref. A reftable repository keeps HEAD
+// in reftable/, so that directory counts too.
+bool isBranchEvent(const QString& path, const QString& gitDir);
+
+// Whether an event under `root` (or a linked worktree's `linkedGitDir`) can
+// change what `git status` and the diffs report: .gitignore and info/exclude
+// pass and reload the ignore list, git's object and reflog writes are
+// dropped (another write always reports the same change), and so is
+// anything under an ignored directory (node_modules/, build output).
+StatusDecision statusDecision(const QString& path, const QString& root, const QString& linkedGitDir,
+                              const std::function<bool(const QString&)>& isUnderIgnoredDirectory);
+
+// `path` lies under one of `directories` (root-relative, each ending in '/').
+bool isUnderIgnoredDirectory(const QString& path, const QString& root, const QSet<QString>& directories);
+
+// The untracked ignored entries of `root` (`git ls-files --ignored
+// --exclude-standard --others --directory`); a wholly ignored directory is
+// one entry ending in '/'.
+git::Result<QSet<QString>> loadIgnoredEntries(const QString& root, const git::Service& service = git::Service());
+
+// For a linked worktree whose `.git` is a file, the git directory it points
+// at; empty for a normal repository.
+QString linkedWorktreeGitDir(const QString& root);
+// `<root>/.git` when that is a directory, else the linked worktree's git
+// directory; empty when neither resolves.
+QString gitDirectory(const QString& root);
+
+// Watches a repository with inotify and emits `changed` on the thread it
+// lives on, debounced, and never more than once per `minimumIntervalMs`
+// however steady the writes (a build, an `npm install`).
+class RepositoryWatcher : public QObject {
+    Q_OBJECT
+public:
+    explicit RepositoryWatcher(QObject* parent = nullptr, int debounceMs = 300, int minimumIntervalMs = 1000);
+    ~RepositoryWatcher() override;
+
+    // For the Git panel and the changes pane: the whole working tree, minus
+    // ignored directories and git's object writes, plus a linked worktree's
+    // git directory. Watching starts once the ignore list has loaded
+    // (`ready`), so a large node_modules/ is never walked.
+    void watchStatus(const QString& root);
+    // For a pane's branch label: the git directory's HEAD (and reftable/) only.
+    void watchBranch(const QString& root);
+    void stop();
+
+    QString root() const { return m_root; }
+    bool isWatching() const { return m_fd >= 0 && !m_watches.isEmpty(); }
+    // How many directories are watched, for diagnostics.
+    int watchedDirectoryCount() const { return m_watches.size(); }
+
+    // Schedules a firing as an event would; public for tests.
+    void scheduleChange();
+
+    // How old a loaded ignore list may be before a firing reloads it, so a
+    // directory that becomes ignored later (a first build's output) is
+    // learned from its first burst.
+    static constexpr int kIgnoresStaleAfterMs = 10'000;
+
+signals:
+    void changed();
+    // The initial watches are in place.
+    void ready();
+
+private:
+    enum class Mode { None, Status, Branch };
+    bool openInotify();
+    void addTree(const QString& directory, bool recursive);
+    void addDirectory(const QString& directory);
+    void readEvents();
+    bool accepts(const QString& path);
+    void reloadIgnores();
+    void ignoresLoaded();
+    void fire();
+
+    Mode m_mode = Mode::None;
+    QString m_root;
+    QString m_gitDir;
+    QString m_linkedGitDir;
+    int m_fd = -1;
+    QSocketNotifier* m_notifier = nullptr;
+    QHash<int, QString> m_watches;  // watch descriptor -> directory
+    QSet<QString> m_watchedPaths;
+    QSet<QString> m_ignoredDirectories;
+    bool m_ignoresLoaded = false;
+    bool m_reloadPending = false;
+    QElapsedTimer m_ignoresLoadedAt;
+    QFutureWatcher<QSet<QString>> m_ignoreLoad;
+    int m_debounceMs;
+    int m_minimumIntervalMs;
+    QTimer m_pending;
+    QElapsedTimer m_lastFired;
+};
+
+} // namespace gitwatch

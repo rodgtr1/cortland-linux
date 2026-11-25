@@ -1,0 +1,2352 @@
+// Tests for the git engine behind the Git panel and the changes pane, ported
+// from the Mac app's GitServiceTests, GitDiscardChangesTests, GitFileItemTests,
+// GitOptimisticStagingTests, MergeConflictParserTests, InlineDiffRendererTests,
+// ChangesReviewCommentsTests, GitWatchFilterTests, TurnSnapshot*Tests,
+// ChangesOnAgentDoneTests, and AgentDashboardTurnFilesTests. Repository tests
+// run real git in throwaway repositories under QTemporaryDir, with the user's
+// global and system git config hidden so a signing or alias setting cannot
+// change the outcome.
+
+#include <QtTest>
+
+#include <QDir>
+#include <QFile>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QUuid>
+
+#include <sys/stat.h>
+
+#include "changes.h"
+#include "gitdiff.h"
+#include "gitservice.h"
+#include "gitwatch.h"
+#include "mergeconflicts.h"
+#include "reviewcomments.h"
+#include "turnsnapshots.h"
+
+using git::FileStatus;
+using turns::AgentState;
+
+namespace {
+
+QString newPane() { return QUuid::createUuid().toString(QUuid::WithoutBraces).toLower(); }
+
+// A throwaway repository (or plain directory) with helpers to drive it.
+struct Repo {
+    QTemporaryDir dir;
+    QString path;
+
+    explicit Repo(bool init = true, const QString& branch = "main") {
+        path = QFileInfo(dir.path()).canonicalFilePath();
+        if (init) git({"init", "-q", "-b", branch});
+    }
+
+    // Runs git as the test user and warns when it fails (unless allowed).
+    QString git(const QStringList& args, bool mustSucceed = true) const { return gitIn(path, args, mustSucceed); }
+
+    static QString gitIn(const QString& where, const QStringList& args, bool mustSucceed = true) {
+        git::RunOptions o;
+        o.env = {{"GIT_AUTHOR_NAME", "Test"},
+                 {"GIT_AUTHOR_EMAIL", "test@example.com"},
+                 {"GIT_COMMITTER_NAME", "Test"},
+                 {"GIT_COMMITTER_EMAIL", "test@example.com"}};
+        const git::ProcessResult r = git::runGit(where, args, o);
+        if (mustSucceed && !r.succeeded())
+            qWarning("git %s failed: %s", qPrintable(args.join(' ')), qPrintable(r.err()));
+        return r.out();
+    }
+
+    QString file(const QString& name) const { return path + '/' + name; }
+
+    void write(const QString& name, const QByteArray& content) const {
+        QDir().mkpath(QFileInfo(file(name)).absolutePath());
+        QFile f(file(name));
+        (void)f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        f.write(content);
+    }
+    QByteArray read(const QString& name) const {
+        QFile f(file(name));
+        (void)f.open(QIODevice::ReadOnly);
+        return f.readAll();
+    }
+    bool exists(const QString& name) const {
+        struct stat st {};
+        return ::lstat(QFile::encodeName(file(name)).constData(), &st) == 0;
+    }
+    void remove(const QString& name) const {
+        QFileInfo info(file(name));
+        if (info.isDir() && !info.isSymLink()) QDir(file(name)).removeRecursively();
+        else QFile::remove(file(name));
+    }
+    void commitAll(const QString& message) const {
+        git({"add", "-A"});
+        git({"commit", "-q", "-m", message});
+    }
+    QByteArray indexBytes() const {
+        QFile f(file(".git/index"));
+        (void)f.open(QIODevice::ReadOnly);
+        return f.readAll();
+    }
+    QStringList refs() const {
+        return git({"for-each-ref", "--format=%(refname) %(objectname)"}).split('\n', Qt::SkipEmptyParts);
+    }
+    QStringList snapshotRefs() const {
+        return git({"for-each-ref", "--format=%(refname)", turns::kRefPrefix}).split('\n', Qt::SkipEmptyParts);
+    }
+    QString status() const { return git({"status", "--porcelain"}); }
+    QSet<QString> filesIn(const QString& commit) const {
+        const QStringList l = git({"ls-tree", "-r", "--name-only", commit}).split('\n', Qt::SkipEmptyParts);
+        return QSet<QString>(l.begin(), l.end());
+    }
+    // Every regular file outside .git with its bytes.
+    QMap<QString, QByteArray> fileBytes() const {
+        QMap<QString, QByteArray> out;
+        QDirIterator it(path, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString p = it.next();
+            const QString rel = p.mid(path.size() + 1);
+            if (rel.startsWith(".git/")) continue;
+            QFile f(p);
+            (void)f.open(QIODevice::ReadOnly);
+            out.insert(rel, f.readAll());
+        }
+        return out;
+    }
+};
+
+// A repository with tracked.txt and a .gitignore for *.log (TurnSnapshotTests).
+void seedTracked(const Repo& r) {
+    r.write("tracked.txt", "original\n");
+    r.write(".gitignore", "*.log\n");
+    r.commitAll("initial");
+}
+
+// a.txt, b.txt, keep.txt and a .gitignore for *.log (TurnSnapshotRewindTests).
+void seedRewind(const Repo& r) {
+    r.write("a.txt", "a original\n");
+    r.write("b.txt", "b\n");
+    r.write("keep.txt", "keep\n");
+    r.write(".gitignore", "*.log\n");
+    r.commitAll("initial");
+}
+
+// After a snapshot of seedRewind: modifies a.txt, deletes b.txt, creates
+// new/dir/created.txt, and writes an ignored log.
+void makeTurnEdits(const Repo& r) {
+    r.write("a.txt", "a agent edit\n");
+    r.remove("b.txt");
+    r.write("new/dir/created.txt", "created\n");
+    r.write("debug.log", "log after\n");
+}
+
+QStringList paths(const QList<turns::Change>& changes) {
+    QStringList out;
+    for (const auto& c : changes) out << c.path;
+    return out;
+}
+
+QList<FileStatus> statuses(const QList<turns::Change>& changes) {
+    QList<FileStatus> out;
+    for (const auto& c : changes) out << c.status;
+    return out;
+}
+
+QDateTime at(double seconds) { return QDateTime::fromMSecsSinceEpoch(qint64(seconds * 1000), QTimeZone::UTC); }
+
+turns::Snapshot snap(const QString& pane, int sequence, double seconds, bool sessionStart = false) {
+    turns::Snapshot s;
+    s.paneId = pane;
+    s.sequence = sequence;
+    s.refName = turns::refName(pane, sequence);
+    s.commit = QString(40, QChar('0' + sequence % 10));
+    s.createdAt = at(seconds);
+    s.isSessionStart = sessionStart;
+    return s;
+}
+
+QStringList rowTexts(const QString& diff) {
+    QStringList out;
+    for (const auto& r : gitdiff::rows(diff).rows) out << r.text;
+    return out;
+}
+
+git::StatusEntry entry(const QString& path, QChar staged, QChar unstaged, const QString& original = {}) {
+    return git::StatusEntry{path, staged, unstaged, original};
+}
+
+// Runs real git, records each subcommand, and can fail checkout-index.
+struct RecordingRunner {
+    std::shared_ptr<QList<QStringList>> calls = std::make_shared<QList<QStringList>>();
+    std::shared_ptr<QList<git::RunOptions>> options = std::make_shared<QList<git::RunOptions>>();
+    bool failCheckoutIndex = false;
+    bool fake = false;  // answer success without running git
+
+    git::Runner runner() const {
+        auto c = calls;
+        auto o = options;
+        const bool fail = failCheckoutIndex, pretend = fake;
+        return [c, o, fail, pretend](const QString& root, const QStringList& args, const git::RunOptions& opts) {
+            c->append(args);
+            o->append(opts);
+            git::ProcessResult r;
+            if (pretend) {
+                r.started = true;
+                r.exitCode = 0;
+                return r;
+            }
+            if (fail && args.value(0) == "checkout-index") {
+                r.started = true;
+                r.exitCode = 128;
+                r.stderrBytes = "simulated failure";
+                return r;
+            }
+            return git::runGit(root, args, opts);
+        };
+    }
+    QList<QStringList> checkoutIndexCalls() const {
+        QList<QStringList> out;
+        for (const auto& a : *calls)
+            if (a.value(0) == "checkout-index") out << a;
+        return out;
+    }
+};
+
+git::StatusEntry statusItem(const Repo& r, const QString& path) {
+    const auto status = git::Service().status(r.path);
+    for (const auto& e : *status)
+        if (e.path == path) return e;
+    return {};
+}
+
+void seedChanges(const Repo& r) {
+    r.write("a.txt", "a1\na2\na3\n");
+    r.write("b.txt", "b\n");
+    r.write("c.txt", "c\n");
+    r.write(".gitignore", "*.log\n");
+    r.commitAll("initial");
+}
+
+} // namespace
+
+class GitTests : public QObject {
+    Q_OBJECT
+
+private:
+    QTemporaryDir m_home;
+
+private slots:
+    void initTestCase() {
+        // Hide the user's git config: a commit.gpgSign or alias there must not
+        // change what these repositories do.
+        const QString empty = m_home.path() + "/gitconfig";
+        (void)QFile(empty).open(QIODevice::WriteOnly);
+        qputenv("GIT_CONFIG_GLOBAL", empty.toUtf8());
+        qputenv("GIT_CONFIG_NOSYSTEM", "1");
+    }
+
+    // MARK: - Status parsing
+
+    void parsesUnstagedModifiedWithoutLosingLeadingSpace() {
+        const auto entries = git::parseStatusOutput(" M docs/pages/agentic-identity-framework.mdx\n");
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries[0], entry("docs/pages/agentic-identity-framework.mdx", ' ', 'M'));
+        QVERIFY(!entries[0].hasStagedChanges());
+        QVERIFY(entries[0].hasUnstagedChanges());
+    }
+
+    void parsesStagedModifiedAndUntracked() {
+        const auto staged = git::parseStatusLine("M  README.md");
+        QCOMPARE(staged->path, QString("README.md"));
+        QCOMPARE(staged->staged, QChar('M'));
+        QCOMPARE(staged->unstaged, QChar(' '));
+        QVERIFY(staged->hasStagedChanges());
+        QVERIFY(!staged->hasUnstagedChanges());
+        const auto untracked = git::parseStatusLine("?? Sources/NewFile.swift");
+        QCOMPARE(untracked->path, QString("Sources/NewFile.swift"));
+        QVERIFY(untracked->isUntracked());
+    }
+
+    void parsesRenamesAndCopies() {
+        auto e = git::parseStatusLine("R  old/path.swift -> new/path.swift");
+        QCOMPARE(e->path, QString("new/path.swift"));
+        QCOMPARE(e->originalPath, QString("old/path.swift"));
+        QCOMPARE(e->staged, QChar('R'));
+        e = git::parseStatusLine("R  \"old name.txt\" -> new.txt");
+        QCOMPARE(e->originalPath, QString("old name.txt"));
+        QCOMPARE(e->path, QString("new.txt"));
+        e = git::parseStatusLine("R  \"old name.txt\" -> \"new name.txt\"");
+        QCOMPARE(e->path, QString("new name.txt"));
+        e = git::parseStatusLine("C  original.txt -> copy.txt");
+        QCOMPARE(e->path, QString("copy.txt"));
+        QCOMPARE(e->staged, QChar('C'));
+        e = git::parseStatusLine("RM \"old -> name.txt\" -> new.txt");
+        QCOMPARE(e->path, QString("new.txt"));
+        QCOMPARE(e->unstaged, QChar('M'));
+        QVERIFY(git::parseStatusLine(" M \"docs/a -> b.md\"")->originalPath.isEmpty());
+    }
+
+    // git quotes any path that could be confused with its own framing, so a
+    // name holding " -> " always arrives quoted and keeps its whole name.
+    void namesWithArrowsKeepTheirWholeName() {
+        QCOMPARE(git::parseStatusLine("?? \"untracked -> arrow.txt\"")->path, QString("untracked -> arrow.txt"));
+        QCOMPARE(git::parseStatusLine(" M \"docs/a -> b.md\"")->path, QString("docs/a -> b.md"));
+        const auto both = git::parseStatusLine("R  \"a -> b.txt\" -> \"dest -> arrow.txt\"");
+        QCOMPARE(both->path, QString("dest -> arrow.txt"));
+        QCOMPARE(both->originalPath, QString("a -> b.txt"));
+        QCOMPARE(git::parseStatusLine("R  \"a -> b.txt\" -> renamed.txt")->path, QString("renamed.txt"));
+        QCOMPARE(git::parseStatusLine("R  \"we\\\"ird -> a.txt\" -> \"b.txt\"")->path, QString("b.txt"));
+    }
+
+    void unquotesPaths() {
+        QCOMPARE(git::parseStatusLine(" M docs/my notes.md")->path, QString("docs/my notes.md"));
+        QCOMPARE(git::parseStatusLine("?? \"weird \\\"name\\\".txt\"")->path, QString("weird \"name\".txt"));
+        QCOMPARE(git::parseStatusLine("?? \"caf\\303\\251.txt\"")->path, QString::fromUtf8("café.txt"));
+        QCOMPARE(git::unquotePath("\"tab\\there\""), QString("tab\there"));
+    }
+
+    void rejectsMalformedShortLines() {
+        QVERIFY(!git::parseStatusLine("M"));
+        QVERIFY(!git::parseStatusLine(""));
+    }
+
+    void unmergedStatusesAreConflicts() {
+        QVERIFY(git::parseStatusLine("UU src/conflicted.swift")->isConflicted());
+        for (const QString& s : QStringList{"AA", "DD", "DU", "UA", "AU", "UD"})
+            QVERIFY2(git::parseStatusLine(s + " f")->isConflicted(), qPrintable(s));
+        for (const QString& s : QStringList{"M  staged.txt", " M unstaged.txt", "?? untracked.txt", "AM f"})
+            QVERIFY2(!git::parseStatusLine(s)->isConflicted(), qPrintable(s));
+    }
+
+    void statusSummaryCountsChangedAndConflicted() {
+        QVERIFY(git::StatusSummary::of({}).clean());
+        const auto s = git::StatusSummary::of(git::parseStatusOutput(" M edited.swift\n?? brand-new.txt\nUU conflicted.swift\nM  staged.txt\n"));
+        QVERIFY(!s.clean());
+        QCOMPARE(s.changed, 3);
+        QCOMPARE(s.conflicted, 1);
+        const auto only = git::StatusSummary::of(git::parseStatusOutput("AA both-added.txt\n"));
+        QVERIFY(!only.clean());
+        QCOMPARE(only.changed, 0);
+    }
+
+    // MARK: - Status entry (GitFileItem)
+
+    void statusEntryDerivedState() {
+        const auto staged = entry("src/app.swift", 'M', ' ');
+        QCOMPARE(staged.fileName(), QString("app.swift"));
+        QVERIFY(staged.isStaged());
+        QCOMPARE(staged.displayStatus(), FileStatus::Modified);
+        QVERIFY(!entry("a.txt", ' ', 'M').isStaged());
+        QCOMPARE(entry("a.txt", ' ', 'M').displayStatus(), FileStatus::Modified);
+        QVERIFY(!entry("new.txt", '?', '?').isStaged());
+        QCOMPARE(entry("new.txt", '?', '?').displayStatus(), FileStatus::Untracked);
+        const auto uu = entry("merge.txt", 'U', 'U');
+        QVERIFY(uu.isConflicted());
+        QVERIFY(!uu.isStaged());
+        QCOMPARE(uu.displayStatus(), FileStatus::Unmerged);
+        const auto am = entry("f", 'A', 'M');
+        QVERIFY(!am.isConflicted());
+        QVERIFY(am.isStaged());
+        QCOMPARE(am.displayStatus(), FileStatus::Added);
+        const auto dir = entry("build/", '?', '?');
+        QVERIFY(dir.isDirectory());
+        QCOMPARE(dir.fileName(), QString("build"));
+        QCOMPARE(entry("a/b/c/deep.md", 'M', ' ').fileName(), QString("deep.md"));
+        const auto unknown = entry("f", 'X', ' ');
+        QCOMPARE(unknown.stagedStatus(), FileStatus::Unmodified);
+        QVERIFY(unknown.isStaged());
+        QCOMPARE(git::displayName(FileStatus::Unmerged), QString("Conflict"));
+        QCOMPARE(git::displayName(FileStatus::Unmodified), QString());
+    }
+
+    void fullyStagedOnlyWithNothingUnstagedLeft() {
+        QVERIFY(entry("a", 'M', ' ').isFullyStaged());
+        QVERIFY(!entry("a", 'M', 'M').isFullyStaged());
+        QVERIFY(!entry("a", '?', '?').isFullyStaged());
+        QVERIFY(!entry("a", 'U', 'U').isFullyStaged());
+        QVERIFY(!entry("a", ' ', 'M').isFullyStaged());
+    }
+
+    void sortsByFullPath() {
+        const auto sorted = git::sortedByPath({entry("Sources/b/index.swift", ' ', 'M'), entry("README.md", ' ', 'M'),
+                                               entry("Sources/a/index.swift", ' ', 'M'), entry("Sources/a/Zed.swift", ' ', 'M')});
+        QStringList p;
+        for (const auto& e : sorted) p << e.path;
+        QCOMPARE(p, (QStringList{"README.md", "Sources/a/Zed.swift", "Sources/a/index.swift", "Sources/b/index.swift"}));
+    }
+
+    void optimisticStaging() {
+        auto apply = [](const git::StatusEntry& e, bool staged) -> std::optional<git::StatusEntry> {
+            const auto chars = git::optimisticStatusChars(e, staged);
+            if (!chars) return std::nullopt;
+            return entry(e.path, chars->first, chars->second);
+        };
+        QCOMPARE(apply(entry("n", '?', '?'), true)->displayStatus(), FileStatus::Added);
+        QCOMPARE(apply(entry("a", ' ', 'M'), true)->stagedStatus(), FileStatus::Modified);
+        QCOMPARE(apply(entry("g", ' ', 'D'), true)->stagedStatus(), FileStatus::Deleted);
+        QCOMPARE(apply(entry("a", 'M', 'M'), true)->unstagedStatus(), FileStatus::Unmodified);
+        QCOMPARE(apply(entry("a", 'A', ' '), true)->stagedStatus(), FileStatus::Added);
+        QCOMPARE(apply(entry("n", 'A', ' '), false)->displayStatus(), FileStatus::Untracked);
+        QCOMPARE(apply(entry("a", 'M', ' '), false)->unstagedStatus(), FileStatus::Modified);
+        QVERIFY(!apply(entry("a", 'M', ' '), false)->isStaged());
+        QCOMPARE(apply(entry("n", 'A', 'M'), false)->displayStatus(), FileStatus::Untracked);
+        QVERIFY(!git::optimisticStatusChars(entry("m", 'U', 'U'), true));
+        QVERIFY(!git::optimisticStatusChars(entry("m", 'U', 'U'), false));
+        QCOMPARE(apply(*apply(entry("a", ' ', 'M'), true), false)->unstaged, QChar('M'));
+        QCOMPARE(apply(*apply(entry("n", '?', '?'), true), false)->staged, QChar('?'));
+    }
+
+    // MARK: - Patch helpers
+
+    void conflictMarkerDiffShowsWorkingTreeWithMarkers() {
+        const QString content = "one\n<<<<<<< HEAD\nmain-change\n=======\nfeature-change\n>>>>>>> b81eefa (feat)\nthree\n";
+        const QStringList lines = git::conflictMarkerDiff("f.txt", content).split('\n');
+        QCOMPARE(lines[0], QString("diff --git a/f.txt b/f.txt"));
+        QCOMPARE(lines[1], QString("conflict"));
+        QCOMPARE(lines[4], QString("@@ -1,7 +1,7 @@"));
+        QCOMPARE(lines[5], QString(" one"));
+        QCOMPARE(lines[6], QString(" <<<<<<< HEAD"));
+        QCOMPARE(lines[10], QString(" >>>>>>> b81eefa (feat)"));
+    }
+
+    void conflictMarkerDiffTrimsToTheConflictRegion() {
+        QStringList lines;
+        for (int i = 1; i <= 50; ++i) lines << QString("line%1").arg(i);
+        lines.insert(30, ">>>>>>> branch");
+        lines.insert(30, "incoming");
+        lines.insert(30, "=======");
+        lines.insert(30, "current");
+        lines.insert(30, "<<<<<<< HEAD");
+        const QString diff = git::conflictMarkerDiff("f.txt", lines.join('\n') + '\n');
+        QVERIFY(diff.contains("<<<<<<< HEAD"));
+        QVERIFY(diff.contains(">>>>>>> branch"));
+        QVERIFY(!diff.contains(" line1\n"));
+        QVERIFY(!diff.contains(" line50\n"));
+        QVERIFY(diff.contains(" line28\n"));
+    }
+
+    void splitDiffByFile() {
+        const auto byFile = git::splitDiffByFile(
+            "diff --git a/foo.swift b/foo.swift\nindex 111..222 100644\n--- a/foo.swift\n+++ b/foo.swift\n@@ -1 +1 @@\n-old\n+new\n"
+            "diff --git a/bar.swift b/bar.swift\n@@ -2 +2 @@\n+added\n* Unmerged path baz.swift");
+        QCOMPARE(byFile.size(), 2);
+        QVERIFY(byFile["foo.swift"].contains("+new"));
+        QVERIFY(!byFile["foo.swift"].contains("+added"));
+        QVERIFY(byFile["bar.swift"].contains("+added"));
+        QVERIFY(!byFile["bar.swift"].contains("Unmerged path"));
+    }
+
+    void pathFromDiffHeader() {
+        QCOMPARE(*git::pathFromDiffHeader("diff --git \"a/my file.txt\" \"b/my file.txt\""), QString("my file.txt"));
+        QCOMPARE(*git::pathFromDiffHeader("diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\""), QString::fromUtf8("café.txt"));
+        QCOMPARE(*git::pathFromDiffHeader("diff --git a/x/y.txt b/x/y.txt"), QString("x/y.txt"));
+    }
+
+    void parsesNameStatus() {
+        const auto e = git::parseNameStatusOutput("M\tSources/App.swift\nA\tSources/New.swift\nD\tSources/Gone.swift\n");
+        QCOMPARE(e, (QList<git::BranchDiffEntry>{{"Sources/App.swift", 'M'}, {"Sources/New.swift", 'A'}, {"Sources/Gone.swift", 'D'}}));
+        const auto r = git::parseNameStatusOutput("R100\told/path.swift\tnew/path.swift\n");
+        QCOMPARE(r.size(), 1);
+        QCOMPARE(r[0].path, QString("new/path.swift"));
+        QCOMPARE(r[0].status, QChar('R'));
+        QCOMPARE(git::parseNameStatusOutput("A\t\"caf\\303\\251.txt\"\n")[0].path, QString::fromUtf8("café.txt"));
+        QVERIFY(git::parseNameStatusOutput("\n\n").isEmpty());
+    }
+
+    // MARK: - Service against real repositories
+
+    void defaultBranchFallsBackToLocalMainThenMaster() {
+        Repo r;
+        r.write("README", "hi");
+        r.commitAll("init");
+        git::Service s;
+        QCOMPARE(**s.defaultBranch(r.path), QString("main"));
+        r.git({"branch", "-m", "master"});
+        QCOMPARE(**s.defaultBranch(r.path), QString("master"));
+        r.git({"branch", "-m", "trunk"});
+        QVERIFY(s.defaultBranch(r.path).ok());
+        QVERIFY(!s.defaultBranch(r.path)->has_value());
+    }
+
+    void defaultBranchPrefersOriginHead() {
+        Repo upstream;
+        upstream.write("README", "hi");
+        upstream.commitAll("init");
+        upstream.git({"branch", "-m", "trunk"});
+        QTemporaryDir parent;
+        const QString clone = parent.path() + "/clone";
+        Repo::gitIn(parent.path(), {"clone", "-q", upstream.path, clone});
+        QCOMPARE(**git::Service().defaultBranch(clone), QString("trunk"));
+    }
+
+    void untrackedCrlfFileHasOneAddedLinePerLine() {
+        Repo r;
+        r.write("crlf.txt", "one\r\ntwo\r\nthree");
+        const auto diff = git::Service().untrackedFileDiff("crlf.txt", r.path);
+        QStringList added;
+        for (const QString& l : diff->split('\n'))
+            if (l.startsWith('+') && !l.startsWith("+++")) added << l;
+        QCOMPARE(added, (QStringList{"+one", "+two", "+three"}));
+        QVERIFY(diff->contains("@@ -0,0 +1,3 @@"));
+        r.write("lf.txt", "one\ntwo\n");
+        QVERIFY(git::Service().untrackedFileDiff("lf.txt", r.path)->contains("@@ -0,0 +1,2 @@\n+one\n+two\n"));
+    }
+
+    void statusFailsOutsideARepository() {
+        Repo plain(false);
+        const auto s = git::Service().status(plain.path);
+        QVERIFY(!s.ok());
+        QCOMPARE(s.error.kind, git::Error::GitFailed);
+        QVERIFY2(s.error.message().contains("not a git repository"), qPrintable(s.error.message()));
+        QVERIFY(!git::Service().repositoryState(plain.path).ok());
+        QCOMPARE(git::Service().repositoryRoot(plain.path), QString());
+    }
+
+    void statusReadsRenamesUntrackedAndConflicts() {
+        Repo r;
+        r.write("README", "base\n");
+        r.write("conflict.txt", "base\n");
+        r.commitAll("init");
+        r.git({"checkout", "-q", "-b", "other"});
+        r.write("conflict.txt", "other\n");
+        r.commitAll("other");
+        r.git({"checkout", "-q", "main"});
+        r.write("conflict.txt", "main\n");
+        r.commitAll("main");
+        r.git({"merge", "-q", "other"}, false);
+        r.git({"mv", "README", "MOVED"});
+        r.write("dir/new.txt", "n\n");
+
+        git::Service s;
+        const auto status = s.status(r.path);
+        QVERIFY(status.ok());
+        QHash<QString, git::StatusEntry> byPath;
+        for (const auto& e : *status) byPath.insert(e.path, e);
+        QCOMPARE(byPath["MOVED"].originalPath, QString("README"));
+        QVERIFY(byPath["conflict.txt"].isConflicted());
+        QVERIFY(byPath["dir/new.txt"].isUntracked());
+
+        const auto diffs = s.diffsByPath(*status, r.path);
+        QVERIFY(diffs.ok());
+        QVERIFY(diffs->value("conflict.txt").contains("\nconflict\n"));
+        QVERIFY(diffs->value("conflict.txt").contains("<<<<<<< HEAD"));
+        QVERIFY(diffs->value("dir/new.txt").contains("+n"));
+        QVERIFY(diffs->value("MOVED").contains("rename to MOVED"));
+    }
+
+    void nonUtf8OutputIsNotBlank() {
+        Repo r;
+        r.write("latin1.txt", "caf\xe9\n");
+        r.commitAll("init");
+        r.write("latin1.txt", "caf\xe9 au lait\n");
+        r.write("na\xefve.txt", "x\n");  // a file name that is not UTF-8
+        git::Service s;
+        const auto status = s.status(r.path);
+        QVERIFY(status.ok());
+        QCOMPARE(status->size(), 2);
+        const auto diffs = s.diffsByPath(*status, r.path);
+        const QString d = diffs->value("latin1.txt");
+        QVERIFY2(d.contains("+caf") && d.contains("au lait"), qPrintable(d));
+        QVERIFY(d.contains(QChar(0xFFFD)));
+    }
+
+    void changedFilesAgainstDefaultBranchListsCommittedWork() {
+        Repo r;
+        r.write("README", "base");
+        r.commitAll("init");
+        r.git({"checkout", "-q", "-b", "feature"});
+        r.write("feature.txt", "hello");
+        r.write("README", "base\nmore");
+        r.commitAll("work");
+        git::Service s;
+        const auto entries = s.changedFilesAgainstDefaultBranch(r.path, "main");
+        QCOMPARE(*entries, (QList<git::BranchDiffEntry>{{"README", 'M'}, {"feature.txt", 'A'}}));
+
+        const auto state = s.repositoryState(r.path);
+        QVERIFY(state.ok());
+        QCOMPARE(state->branch, QString("feature"));
+        QCOMPARE(state->branchDiffBase, QString("main"));
+        QCOMPARE(state->branchDiffFiles.size(), 2);
+        QVERIFY(!state->upstream);
+        QVERIFY2(state->warnings.isEmpty(), qPrintable(state->warnings.join("; ")));
+
+        r.git({"checkout", "-q", "main"});
+        QVERIFY(s.changedFilesAgainstDefaultBranch(r.path, "main")->isEmpty());
+        QCOMPARE(s.repositoryState(r.path)->branchDiffBase, QString());
+        QVERIFY(!s.changedFilesAgainstDefaultBranch(r.path, "no-such-branch").ok());
+    }
+
+    void upstreamCountsAheadAndBehind() {
+        Repo upstream;
+        upstream.write("a", "1");
+        upstream.commitAll("one");
+        QTemporaryDir parent;
+        const QString clone = parent.path() + "/clone";
+        Repo::gitIn(parent.path(), {"clone", "-q", upstream.path, clone});
+        upstream.write("a", "2");
+        upstream.commitAll("two");
+        QFile f(clone + "/b");
+        (void)f.open(QIODevice::WriteOnly);
+        f.write("b");
+        f.close();
+        Repo::gitIn(clone, {"add", "b"});
+        Repo::gitIn(clone, {"commit", "-q", "-m", "local"});
+        Repo::gitIn(clone, {"fetch", "-q"});
+        const auto u = git::Service().upstream(clone);
+        QVERIFY(u.ok() && u->has_value());
+        QCOMPARE((*u)->name, QString("origin/main"));
+        QCOMPARE((*u)->ahead, 1);
+        QCOMPARE((*u)->behind, 1);
+    }
+
+    void diffsRunWithoutOptionalLocksAndPinnedFlags() {
+        RecordingRunner rec;
+        rec.fake = true;
+        git::Service s(rec.runner());
+        QVERIFY(s.diffsByPath({}, "/repo").ok());
+        const QStringList flags{"--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"};
+        QCOMPARE(*rec.calls, (QList<QStringList>{QStringList{"diff"} + flags + QStringList{"--cached"}, QStringList{"diff"} + flags}));
+        rec.calls->clear();
+        QVERIFY(s.diffsAgainstDefaultBranchByPath("/repo", "main").ok());
+        QCOMPARE(*rec.calls, (QList<QStringList>{QStringList{"diff"} + flags + QStringList{"main...HEAD"}}));
+        for (const auto& o : *rec.options) QVERIFY(!o.optionalLocks);
+    }
+
+    void diffsAgainstDefaultBranchByPathKeysCommittedFiles() {
+        Repo r;
+        QString original;
+        for (int i = 1; i <= 20; ++i) original += QString("line %1\n").arg(i);
+        r.write("README", "base\n");
+        r.write("old.txt", original.toUtf8());
+        r.commitAll("init");
+        r.git({"checkout", "-q", "-b", "feature"});
+        r.write("feature.txt", "hello\n");
+        r.write("README", "base\nmore\n");
+        r.git({"mv", "old.txt", "new.txt"});
+        r.commitAll("work");
+        r.write("README", "base\nmore\nuncommitted\n");
+        r.write("staged.txt", "scratch\n");
+        r.git({"add", "staged.txt"});
+        r.write("untracked.txt", "untracked\n");
+
+        const auto diffs = git::Service().diffsAgainstDefaultBranchByPath(r.path, "main");
+        const QStringList keys = diffs->keys();
+        QCOMPARE(QSet<QString>(keys.begin(), keys.end()), (QSet<QString>{"README", "feature.txt", "new.txt"}));
+        QVERIFY(diffs->value("feature.txt").contains("+hello"));
+        QVERIFY(diffs->value("README").contains("+more"));
+        QVERIFY(!diffs->value("README").contains("uncommitted"));
+        QVERIFY(diffs->value("new.txt").contains("rename to new.txt"));
+    }
+
+    // diff.noprefix, diff.mnemonicPrefix, color, and an external diff all
+    // change the patch the parser keys on.
+    void diffsSurviveConfigThatBreaksParsing_data() {
+        QTest::addColumn<QStringList>("config");
+        QTest::newRow("noprefix") << QStringList{"diff.noprefix", "true"};
+        QTest::newRow("mnemonicPrefix") << QStringList{"diff.mnemonicPrefix", "true"};
+        QTest::newRow("color") << QStringList{"color.ui", "always"};
+        QTest::newRow("external") << QStringList{"diff.external", "false"};
+    }
+    void diffsSurviveConfigThatBreaksParsing() {
+        QFETCH(QStringList, config);
+        Repo r;
+        r.write("README", "base\n");
+        r.commitAll("init");
+        r.git(QStringList{"config"} + config);
+        r.write("README", "base\nchanged\n");
+        const auto diffs = git::Service().diffsByPath({entry("README", ' ', 'M')}, r.path);
+        QCOMPARE(diffs->keys(), QStringList{"README"});
+        QVERIFY2(diffs->value("README").contains("\n+changed"), qPrintable(diffs->value("README")));
+    }
+
+    void diffsIgnoreTextconv() {
+        Repo r;
+        r.write(".gitattributes", "*.txt diff=upper\n");
+        r.write("a.txt", "base\n");
+        r.commitAll("init");
+        r.git({"config", "diff.upper.textconv", "tr a-z A-Z <"});
+        r.write("a.txt", "base\nchanged\n");
+        const auto diff = git::Service().unstagedDiff(r.path);
+        QVERIFY2(diff->contains("+changed") && !diff->contains("CHANGED"), qPrintable(*diff));
+    }
+
+    void stageUnstageAndUnbornHead() {
+        Repo r;
+        r.write("new.txt", "n\n");
+        git::Service s;
+        QVERIFY(s.stage(r.path, "new.txt").ok());
+        QCOMPARE(r.status(), QString("A  new.txt\n"));
+        // No commits yet: there is no HEAD to reset to.
+        QVERIFY(s.unstage(r.path, "new.txt").ok());
+        QCOMPARE(r.status(), QString("?? new.txt\n"));
+        QVERIFY(s.stageAll(r.path).ok());
+        QVERIFY(s.unstageAll(r.path).ok());
+        QCOMPARE(r.status(), QString("?? new.txt\n"));
+        r.commitAll("init");
+        r.write("new.txt", "changed\n");
+        QVERIFY(s.stage(r.path, "new.txt").ok());
+        QCOMPARE(r.status(), QString("M  new.txt\n"));
+        QVERIFY(s.unstage(r.path, "new.txt").ok());
+        QCOMPARE(r.status(), QString(" M new.txt\n"));
+        const auto bad = s.stage(r.path, "missing.txt");
+        QVERIFY(!bad.ok());
+        QVERIFY(bad.error.message().contains("missing.txt"));
+    }
+
+    // MARK: - Discard (GitDiscardChangesTests)
+
+    void discardStagedNewFile() {
+        Repo r;
+        r.write("README", "base\n");
+        r.commitAll("init");
+        r.write("new.txt", "fresh\n");
+        r.git({"add", "new.txt"});
+        const auto done = git::Service().discard(r.path, entry("new.txt", 'A', ' '));
+        QVERIFY2(done.ok(), qPrintable(done.error.message()));
+        QVERIFY(!r.exists("new.txt"));
+        QCOMPARE(r.status(), QString());
+    }
+
+    void discardStagedRenameRestoresSource() {
+        for (bool edit : {false, true}) {
+            Repo r;
+            r.write("README", "base\n");
+            r.commitAll("init");
+            r.git({"mv", "README", "MOVED"});
+            if (edit) r.write("MOVED", "edited\n");
+            const auto item = statusItem(r, "MOVED");
+            QCOMPARE(item.originalPath, QString("README"));
+            if (edit) QCOMPARE(item.unstagedStatus(), FileStatus::Modified);
+            const auto done = git::Service().discard(r.path, item);
+            QVERIFY2(done.ok(), qPrintable(done.error.message()));
+            QCOMPARE(r.read("README"), QByteArray("base\n"));
+            QVERIFY(!r.exists("MOVED"));
+            QCOMPARE(r.status(), QString());
+        }
+    }
+
+    void discardOtherCases() {
+        Repo r;
+        r.write("a.txt", "a\n");
+        r.write("b.txt", "b\n");
+        r.commitAll("init");
+        git::Service s;
+        // Unstaged edit: back to the index.
+        r.write("a.txt", "edited\n");
+        QVERIFY(s.discard(r.path, statusItem(r, "a.txt")).ok());
+        QCOMPARE(r.read("a.txt"), QByteArray("a\n"));
+        // Staged plus unstaged: back to HEAD.
+        r.write("b.txt", "staged\n");
+        r.git({"add", "b.txt"});
+        r.write("b.txt", "more\n");
+        QVERIFY(s.discard(r.path, statusItem(r, "b.txt")).ok());
+        QCOMPARE(r.read("b.txt"), QByteArray("b\n"));
+        // Untracked file and directory, but a nested repository survives.
+        r.write("junk/x.txt", "x\n");
+        r.write("loose.txt", "x\n");
+        Repo::gitIn(r.path, {"init", "-q", r.file("nested")});
+        r.write("nested/inner.txt", "keep\n");
+        QVERIFY(s.discard(r.path, statusItem(r, "loose.txt")).ok());
+        QVERIFY(!r.exists("loose.txt"));
+        QVERIFY(s.discard(r.path, entry("junk/", '?', '?')).ok());
+        QVERIFY(!r.exists("junk"));
+        QVERIFY(s.discard(r.path, entry("nested/", '?', '?')).ok());
+        QCOMPARE(r.read("nested/inner.txt"), QByteArray("keep\n"));
+        // A failure reports git's error instead of doing nothing.
+        const auto failed = s.discard(r.path, entry("not-there.txt", ' ', 'M'));
+        QVERIFY(!failed.ok());
+        QVERIFY2(failed.error.message().contains("not-there.txt"), qPrintable(failed.error.message()));
+    }
+
+    void commitAndUserOperations() {
+        Repo r;
+        r.git({"config", "user.name", "Test"});
+        r.git({"config", "user.email", "t@example.com"});
+        r.write("a", "1");
+        r.git({"add", "a"});
+        git::Service s;
+        const auto empty = s.commit(r.path, "  ");
+        QVERIFY(!empty.ok());
+        QCOMPARE(empty.error.message(), QString("Commit message cannot be empty"));
+        QVERIFY(s.commit(r.path, "first").ok());
+        QCOMPARE(r.git({"log", "--format=%s"}).trimmed(), QString("first"));
+        // No remote: push fails with git's reason, not an empty success.
+        const auto push = s.push(r.path);
+        QVERIFY(!push.ok());
+        QVERIFY(!push.error.message().isEmpty());
+    }
+
+    void gitTimesOut() {
+        Repo r;
+        git::RunOptions o;
+        o.timeoutMs = 300;
+        QElapsedTimer t;
+        t.start();
+        const QStringList args{"-c", "alias.slow=!sleep 5", "slow"};
+        const auto result = git::runGit(r.path, args, o);
+        QVERIFY(result.timedOut);
+        QVERIFY(!result.succeeded());
+        QVERIFY(t.elapsed() < 4000);
+        QCOMPARE(git::failureOf(args, result).kind, git::Error::TimedOut);
+        QCOMPARE(git::kUserOperationTimeoutMs, 30 * 60 * 1000);
+    }
+
+    // MARK: - Diff parsing
+
+    void parsesHunksNumbersAndTotals() {
+        const auto files = gitdiff::parse(
+            "diff --git a/doc.mdx b/doc.mdx\nindex 3eff452..d8eabce 100644\n--- a/doc.mdx\n+++ b/doc.mdx\n"
+            "@@ -71,3 +71,3 @@ spec:\n environment: production\n-# despatching\n+# dispatching\n actor: octocat\n"
+            "diff --git a/new.txt b/new.txt\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/new.txt\n"
+            "@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n"
+            "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100755\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n");
+        QCOMPARE(files.size(), 3);
+        const auto& doc = files[0];
+        QCOMPARE(doc.path, QString("doc.mdx"));
+        QCOMPARE(doc.change, gitdiff::FileDiff::Modified);
+        QCOMPARE(doc.hunks.size(), 1);
+        QCOMPARE(doc.hunks[0].section, QString("spec:"));
+        QCOMPARE(doc.hunks[0].oldStart, 71);
+        QCOMPARE(doc.hunks[0].newCount, 3);
+        const auto& lines = doc.hunks[0].lines;
+        QCOMPARE(lines.size(), 4);
+        QCOMPARE(lines[0].oldNumber, 71);
+        QCOMPARE(lines[0].newNumber, 71);
+        QCOMPARE(lines[1].kind, gitdiff::Line::Removed);
+        QCOMPARE(lines[1].oldNumber, 72);
+        QCOMPARE(lines[1].newNumber, 0);
+        QCOMPARE(lines[2].kind, gitdiff::Line::Added);
+        QCOMPARE(lines[2].newNumber, 72);
+        QCOMPARE(lines[3].newNumber, 73);
+        QCOMPARE(doc.oldMode, QString("100644"));
+        QVERIFY(!doc.modeChanged());
+        QCOMPARE(files[1].change, gitdiff::FileDiff::Added);
+        QCOMPARE(files[1].oldPath, QString());
+        QVERIFY(files[1].hunks[0].lines.last().noNewlineAtEnd);
+        QCOMPARE(files[2].change, gitdiff::FileDiff::Deleted);
+        QCOMPARE(files[2].path, QString("gone.txt"));
+        const auto t = gitdiff::totals(files);
+        QCOMPARE(t.files, 3);
+        QCOMPARE(t.added, 3);
+        QCOMPARE(t.removed, 2);
+    }
+
+    void parsesRenamesBinaryAndModes() {
+        const auto files = gitdiff::parse(
+            "diff --git a/old name.txt b/new name.txt\nsimilarity index 90%\nrename from old name.txt\nrename to new name.txt\n"
+            "index 1..2 100644\n--- a/old name.txt\n+++ b/new name.txt\n@@ -1 +1 @@\n-a\n+b\n"
+            "diff --git a/img.png b/img.png\nindex 1..2 100644\nBinary files a/img.png and b/img.png differ\n"
+            "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n");
+        QCOMPARE(files.size(), 3);
+        QCOMPARE(files[0].change, gitdiff::FileDiff::Renamed);
+        QCOMPARE(files[0].oldPath, QString("old name.txt"));
+        QCOMPARE(files[0].path, QString("new name.txt"));
+        QCOMPARE(files[0].similarity, 90);
+        QVERIFY(files[1].isBinary);
+        QVERIFY(files[1].hunks.isEmpty());
+        QVERIFY(files[2].modeChanged());
+        QCOMPARE(files[2].newMode, QString("100755"));
+    }
+
+    void parsesARealRepositoryDiff() {
+        Repo r;
+        r.write("a.txt", "1\n2\n3\n");
+        r.write("b.txt", "b\n");
+        r.commitAll("init");
+        r.git({"mv", "b.txt", "c.txt"});
+        r.write("a.txt", "1\nTWO\n3\n");
+        r.git({"add", "-A"});
+        const auto files = gitdiff::parse(*git::Service().stagedDiff(r.path));
+        QCOMPARE(files.size(), 2);
+        QCOMPARE(files[0].path, QString("a.txt"));
+        QCOMPARE(files[0].added, 1);
+        QCOMPARE(files[1].change, gitdiff::FileDiff::Renamed);
+        QCOMPARE(files[1].path, QString("c.txt"));
+    }
+
+    // MARK: - Rows (InlineDiffRendererTests)
+
+    void rowsHideMetadataAndHoldOnlyCode() {
+        const QString diff = "diff --git a/doc.mdx b/doc.mdx\nindex 3eff452..d8eabce 100644\n--- a/doc.mdx\n+++ b/doc.mdx\n"
+                             "@@ -71,3 +71,3 @@ spec:\n environment: production\n-# whether by directly despatching the workflow.\n"
+                             "+# whether by directly dispatching the workflow.\n actor: octocat";
+        QCOMPARE(rowTexts(diff), (QStringList{"spec:", "environment: production", "# whether by directly despatching the workflow.",
+                                              "# whether by directly dispatching the workflow.", "actor: octocat"}));
+        const auto rows = gitdiff::rows(diff).rows;
+        QCOMPARE(rows[0].kind, gitdiff::Row::HunkHeader);
+        QCOMPARE(rows[0].number, 0);
+        QCOMPARE(rows[1].kind, gitdiff::Row::Context);
+        QCOMPARE(rows[1].number, 71);
+        QCOMPARE(rows[2].kind, gitdiff::Row::Removed);
+        QCOMPARE(rows[2].number, 0);
+        QCOMPARE(rows[2].oldNumber, 72);
+        QCOMPARE(rows[3].kind, gitdiff::Row::Added);
+        QCOMPARE(rows[3].number, 72);
+        QCOMPARE(rows[4].number, 73);
+        // The removed line sits directly above its replacement, emphasized.
+        QCOMPARE(rows[2].emphasisStart, 23);
+        QCOMPARE(rows[2].emphasisLength, 1);
+        QCOMPARE(rows[3].emphasisStart, 23);
+    }
+
+    void hunksWithoutSectionTextSeparateOnlyBetweenHunks() {
+        const QString diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+uno\n"
+                             "@@ -10,1 +10,1 @@\n-ten\n+diez\n@@ -20,1 +20,1 @@ func twenty()\n-twenty\n+veinte";
+        QCOMPARE(rowTexts(diff), (QStringList{"one", "uno", "⋯", "ten", "diez", "func twenty()", "twenty", "veinte"}));
+    }
+
+    void changeCountsSkipFileHeaders() {
+        const auto c = gitdiff::changeCounts(
+            "diff --git a/a.txt b/a.txt\nindex 111..222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,4 +1,4 @@\n keep\n-old\n+new\n+extra\n"
+            "---- removed line that starts with dashes\ndiff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n+another");
+        QCOMPARE(c, (gitdiff::Counts{3, 2}));
+    }
+
+    void intralineDifference() {
+        auto d = gitdiff::intralineDifference("# directly despatching the workflow.", "# directly dispatching the workflow.");
+        QCOMPARE(*d.oldRange, std::make_pair(12, 1));
+        QCOMPARE(*d.newRange, std::make_pair(12, 1));
+        d = gitdiff::intralineDifference("completely different content here", "nothing in common with that line");
+        QVERIFY(!d.oldRange && !d.newRange);
+        d = gitdiff::intralineDifference("programatically issues", "programmatically issues");
+        QVERIFY(!d.oldRange);
+        QCOMPARE(d.newRange->second, 1);
+    }
+
+    void conflictRowsCarryMarkersAndSides() {
+        const QString diff = "diff --git a/f.txt b/f.txt\nconflict\n--- a/f.txt\n+++ b/f.txt\n@@ -1,7 +1,7 @@\n one\n <<<<<<< HEAD\n"
+                             " main-change\n =======\n feature-change\n >>>>>>> b81eefa (feat)\n three";
+        const auto rows = gitdiff::rows(diff).rows;
+        QCOMPARE(rows[0].text, QString("one"));
+        QCOMPARE(rows[0].number, 1);
+        QCOMPARE(rows[0].conflict, gitdiff::Row::NotConflict);
+        QCOMPARE(rows[1].conflict, gitdiff::Row::Marker);
+        QCOMPARE(rows[2].conflict, gitdiff::Row::Ours);
+        QCOMPARE(rows[3].conflict, gitdiff::Row::Marker);
+        QCOMPARE(rows[4].conflict, gitdiff::Row::Theirs);
+        QCOMPARE(rows[5].conflict, gitdiff::Row::Marker);
+        QCOMPARE(rows[6].conflict, gitdiff::Row::NotConflict);
+        QCOMPARE(rows[6].number, 7);
+        QVERIFY(gitdiff::parse(diff)[0].isConflict);
+        // Without the flag, a marker lookalike is ordinary context.
+        const auto plain = gitdiff::rows("diff --git a/d b/d\n--- a/d\n+++ b/d\n@@ -1,3 +1,3 @@\n <<<<<<< HEAD\n-old\n+new").rows;
+        QCOMPARE(plain[0].conflict, gitdiff::Row::NotConflict);
+    }
+
+    void untrackedPatchRowsAreAllAddedWithNumbers() {
+        const auto rows = gitdiff::rows("diff --git a/new.txt b/new.txt\nnew file\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+first line\n+second line").rows;
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows[0].kind, gitdiff::Row::Added);
+        QCOMPARE(rows[0].number, 1);
+        QCOMPARE(rows[1].number, 2);
+        QVERIFY(gitdiff::rows("No changes").rows.isEmpty());
+    }
+
+    // A row-limited walk builds exactly the first rows of a full one,
+    // including a change block cut in the middle, and counts every row.
+    void lineLimitedRowsAreAPrefix() {
+        const QString diff = "diff --git a/f.swift b/f.swift\n@@ -1,4 +1,5 @@ func a()\n let x = 1\n-let y = 2\n-let z = 3\n"
+                             "+let y = 20\n+let z = 30\n+let w = 40\n return x\n@@ -10,2 +11,2 @@\n-old\n+new";
+        const auto full = gitdiff::rows(diff);
+        QCOMPARE(full.total, 11);
+        QCOMPARE(full.rows.size(), 11);
+        for (int limit = 1; limit <= full.total + 1; ++limit) {
+            const auto partial = gitdiff::rows(diff, limit);
+            QCOMPARE(partial.total, full.total);
+            QCOMPARE(partial.rows.size(), std::min(limit, full.total));
+            for (int i = 0; i < partial.rows.size(); ++i) {
+                QCOMPARE(partial.rows[i].text, full.rows[i].text);
+                QCOMPARE(partial.rows[i].number, full.rows[i].number);
+                QCOMPARE(partial.rows[i].kind, full.rows[i].kind);
+            }
+        }
+    }
+
+    void changeBlocksAreRunsOfChangedRows() {
+        const auto rows = gitdiff::rows("@@ -1,5 +1,5 @@ f()\n a\n-b\n+B\n c\n+d\n").rows;
+        QCOMPARE(gitdiff::changeBlocks(rows), (QList<std::pair<int, int>>{{2, 4}, {5, 6}}));
+        QVERIFY(gitdiff::changeBlocks(gitdiff::rows("@@ -1,2 +1,2 @@\n a\n b\n").rows).isEmpty());
+    }
+
+    void truncationAndCollapseRules() {
+        QCOMPARE(gitdiff::renderedDiffLines(4000, false).remaining, 0);
+        const auto big = gitdiff::renderedDiffLines(12345, false);
+        QCOMPARE(big.rendered, 5000);
+        QCOMPARE(big.remaining, 7345);
+        QCOMPARE(gitdiff::renderedDiffLines(12345, true).rendered, 12345);
+        QVERIFY(gitdiff::startsCollapsed("web/package-lock.json", 3));
+        QVERIFY(gitdiff::startsCollapsed("Cargo.lock", 0));
+        QVERIFY(gitdiff::startsCollapsed("src/a.cpp", 501));
+        QVERIFY(!gitdiff::startsCollapsed("src/a.cpp", 500));
+        QCOMPARE(gitdiff::totalText(7, 120, 34), QString("7 files, +120 -34"));
+        QCOMPARE(gitdiff::totalText(1, 1, 0), QString("1 file, +1 -0"));
+    }
+
+    // MARK: - Merge conflicts
+
+    void mergeConflicts() {
+        const QString sample = "one\n<<<<<<< HEAD\ncurrent-a\ncurrent-b\n=======\nincoming-a\n>>>>>>> 703c621 (main)\nlast\n";
+        const auto found = mergeconflict::conflicts(sample);
+        QCOMPARE(found.size(), 1);
+        const auto& c = found[0];
+        QCOMPARE(c.currentLabel, QString("HEAD"));
+        QCOMPARE(c.incomingLabel, QString("703c621 (main)"));
+        auto sub = [&](mergeconflict::Range r) { return sample.mid(r.start, r.length); };
+        QCOMPARE(sub(c.current), QString("current-a\ncurrent-b\n"));
+        QCOMPARE(sub(c.incoming), QString("incoming-a\n"));
+        QCOMPARE(sub(c.openingMarker), QString("<<<<<<< HEAD"));
+        QCOMPARE(sub(c.separatorMarker), QString("======="));
+        QCOMPARE(sub(c.closingMarker), QString(">>>>>>> 703c621 (main)"));
+        using mergeconflict::Resolution;
+        QCOMPARE(mergeconflict::resolvedText(c, sample, Resolution::Current), QString("current-a\ncurrent-b\n"));
+        QCOMPARE(mergeconflict::resolvedText(c, sample, Resolution::Incoming), QString("incoming-a\n"));
+        QCOMPARE(mergeconflict::resolve(sample, c, Resolution::Both), QString("one\ncurrent-a\ncurrent-b\nincoming-a\nlast\n"));
+
+        const QString threeWay = "<<<<<<< HEAD\nours\n||||||| base\noriginal\n=======\ntheirs\n>>>>>>> branch\n";
+        const auto t = mergeconflict::conflicts(threeWay)[0];
+        QCOMPARE(threeWay.mid(t.current.start, t.current.length), QString("ours\n"));
+        QCOMPARE(threeWay.mid(t.incoming.start, t.incoming.length), QString("theirs\n"));
+        QCOMPARE(mergeconflict::conflicts("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\nmiddle\n<<<<<<< HEAD\nc\n=======\nd\n>>>>>>> y\n").size(), 2);
+        QVERIFY(mergeconflict::conflicts("<<<<<<< HEAD\nstuff\nno closing markers\n").isEmpty());
+    }
+
+    // MARK: - Review comments
+
+    void reviewMessageMatchesTheDocumentedFormat() {
+        using namespace reviewcomments;
+        const QString header = changes::Source::uncommitted().commentIntro();
+        Comment a{"1", "Sources/App/Service.swift", "This shadows the outer value.", {{gitdiff::Row::Added, 301, "    let added = 3"}},
+                  Location{301, 303}, Anchor::Attached, {}};
+        Comment b{"2", "Sources/App/Service.swift", "Use a constant for the flag.",
+                  {{gitdiff::Row::Removed, 0, "    let args = [\"diff\"]"}, {gitdiff::Row::Added, 244, "    let args = [\"diff\", \"--no-color\"]"}},
+                  Location{244, 244}, Anchor::Attached, {}};
+        QCOMPARE(message({a, b}, header),
+                 header + "\n\n1. Sources/App/Service.swift:244\n   > -    let args = [\"diff\"]\n"
+                          "   > +    let args = [\"diff\", \"--no-color\"]\n   Use a constant for the flag.\n\n"
+                          "2. Sources/App/Service.swift:301-303\n   > +    let added = 3\n   This shadows the outer value.");
+        // Only the first line differs between sources.
+        const QString branch = message({a}, changes::Source::branch("main").commentIntro());
+        QCOMPARE(branch.split('\n').first(),
+                 QString("Review comments on the changes committed on this branch (compared with main). Please address each one."));
+        QCOMPARE(branch.split('\n').mid(1), message({a}, header).split('\n').mid(1));
+    }
+
+    void reviewMessageDetails() {
+        using namespace reviewcomments;
+        const QString h = "H";
+        QList<Line> eleven;
+        for (int n = 1; n <= 11; ++n) eleven << Line{gitdiff::Row::Added, n, QString("line %1").arg(n)};
+        const QString capped = message({Comment{"x", "a.txt", "Too long.", eleven, Location{1, 11}, Anchor::Attached, {}}}, h);
+        QStringList quoted;
+        for (const QString& l : capped.split('\n'))
+            if (l.startsWith("   >")) quoted << l;
+        QCOMPARE(quoted.size(), 9);
+        QCOMPARE(quoted[7], QString("   > +line 8"));
+        QCOMPARE(quoted[8], QString("   > ... (3 more lines)"));
+        QList<Line> eight;
+        for (int n = 1; n <= 8; ++n) eight << Line{gitdiff::Row::Context, n, QString("line %1").arg(n)};
+        const QString full = message({Comment{"x", "a.txt", "Fine.", eight, Location{1, 8}, Anchor::Attached, {}}}, h);
+        QVERIFY(!full.contains("more lines"));
+        QVERIFY(full.contains("   >  line 8"));
+
+        QVERIFY(message({Comment{"x", "a.txt", "Ok.", {{gitdiff::Row::Added, 4, "x"}}, Location{4, 4}, Anchor::Attached, {}}}, h)
+                    .indexOf("has changed") < 0);
+        QVERIFY(message({Comment{"x", "a.txt", "First.\nSecond.\n\nFourth.", {{gitdiff::Row::Added, 4, "x"}}, Location{4, 4}, Anchor::Attached, {}}}, h)
+                    .endsWith("   > +x\n   First.\n   Second.\n   \n   Fourth."));
+        QVERIFY(message({Comment{"x", "a.txt", "Rename it.", {{gitdiff::Row::Added, 7, "old"}}, Location{7, 7}, Anchor::Detached, {}}}, h)
+                    .endsWith("1. a.txt:7\n   > +old\n   (This code has changed since the comment was written.)\n   Rename it."));
+        const QString ordered = message({Comment{"1", "b.swift", "third", {}, Location{5, 5}, Anchor::Attached, {}},
+                                         Comment{"2", "a.swift", "second", {}, Location{20, 20}, Anchor::Attached, {}},
+                                         Comment{"3", "a.swift", "first", {}, Location{3, 3}, Anchor::Attached, {}}},
+                                        h);
+        QStringList headings;
+        for (const QString& l : ordered.split('\n'))
+            if (!l.isEmpty() && l[0].isDigit()) headings << l;
+        QCOMPARE(headings, (QStringList{"1. a.swift:3", "2. a.swift:20", "3. b.swift:5"}));
+        // A removed-only file has no number and shows just the path.
+        const auto rows = gitdiff::rows("@@ -1,2 +0,0 @@\n-a\n-b\n").rows;
+        QVERIFY(!location(rows, {0, 2}));
+        QCOMPARE(message({Comment{"x", "gone.txt", "Why delete this?", lines(rows, {0, 2}), std::nullopt, Anchor::Attached, {}}}, h),
+                 QString("H\n\n1. gone.txt\n   > -a\n   > -b\n   Why delete this?"));
+        QCOMPARE(countText(1), QString("1 comment"));
+        QCOMPARE(countText(3), QString("3 comments"));
+    }
+
+    void commentLocations() {
+        using namespace reviewcomments;
+        auto rows = gitdiff::rows("@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n").rows;
+        QCOMPARE(*location(rows, {2, 3}), (Location{2, 2}));
+        QCOMPARE(*location(rows, *lineRange(rows, 0, 3)), (Location{1, 3}));
+        rows = gitdiff::rows("@@ -1,3 +1,2 @@\n a\n-b\n c\n").rows;
+        QCOMPARE(*location(rows, {1, 2}), (Location{2, 2}));  // borrows the following number
+        rows = gitdiff::rows("@@ -1,2 +1,1 @@\n a\n-b\n").rows;
+        QCOMPARE(*location(rows, {1, 2}), (Location{1, 1}));  // then the preceding one
+        // A hunk header is trimmed out of a selection; nothing but headers is no range.
+        rows = gitdiff::rows("@@ -1,2 +1,2 @@ func first()\n a\n-b\n+B\n").rows;
+        QCOMPARE(*lineRange(rows, 0, 1), (RowRange{1, 2}));
+        QCOMPARE(lines(rows, {1, 2}), (QList<Line>{{gitdiff::Row::Context, 1, "a"}}));
+        QVERIFY(!lineRange(rows, 0, 0));
+        // A separator inside a selection is left out of the quote.
+        rows = gitdiff::rows("@@ -1,1 +1,1 @@\n-a\n+A\n@@ -10,1 +10,1 @@\n-b\n+B\n").rows;
+        QCOMPARE(rows[2].kind, gitdiff::Row::Separator);
+        const auto all = *lineRange(rows, 0, rows.size() - 1);
+        QCOMPARE(lines(rows, all), (QList<Line>{{gitdiff::Row::Removed, 0, "a"}, {gitdiff::Row::Added, 1, "A"},
+                                                {gitdiff::Row::Removed, 0, "b"}, {gitdiff::Row::Added, 10, "B"}}));
+        QCOMPARE(*location(rows, all), (Location{1, 10}));
+    }
+
+    void commentsReanchor() {
+        using namespace reviewcomments;
+        const QList<Line> quoted{{gitdiff::Row::Removed, 0, "b"}, {gitdiff::Row::Added, 2, "B"}};
+        auto rows = gitdiff::rows("@@ -1,5 +1,6 @@\n new\n a\n-b\n+B\n c\n").rows;
+        const auto moved = *reanchor(quoted, rows);
+        QCOMPARE(*location(rows, moved), (Location{3, 3}));
+        QVERIFY(!reanchor(quoted, gitdiff::rows("@@ -1,3 +1,3 @@\n a\n-b\n+C\n c\n").rows));
+        QVERIFY(!reanchor(QList<Line>{{gitdiff::Row::Added, 2, "b"}}, gitdiff::rows("@@ -1,2 +1,2 @@\n a\n b\n").rows));
+        QVERIFY(!reanchor(QList<Line>{{gitdiff::Row::Added, 2, "x"}}, gitdiff::rows("@@ -1,2 +1,4 @@\n a\n+x\n b\n+x\n").rows));
+        rows = gitdiff::rows("@@ -1,1 +1,1 @@\n-a\n+A\n@@ -10,1 +10,1 @@\n-b\n+B\n").rows;
+        const QList<Line> across{{gitdiff::Row::Added, 1, "A"}, {gitdiff::Row::Removed, 0, "b"}};
+        QCOMPARE(lines(rows, *reanchor(across, rows)), across);
+
+        Comment c{"id", "a.txt", "note", quoted, Location{2, 2}, Anchor::Pending, {}};
+        reanchor(c, gitdiff::rows("@@ -1,3 +1,3 @@\n a\n-b\n+C\n").rows);
+        QCOMPARE(c.anchor, Anchor::Detached);
+        reanchor(c, gitdiff::rows("@@ -1,5 +1,6 @@\n new\n a\n-b\n+B\n c\n").rows);
+        QCOMPARE(c.anchor, Anchor::Attached);
+        QCOMPARE(*c.location, (Location{3, 3}));
+    }
+
+    void commentAgents() {
+        using namespace reviewcomments;
+        const Agent one{"1", "opus · repo"}, two{"2", "codex · repo"};
+        QCOMPARE(SendMode::forAgents({}).kind, SendMode::Copy);
+        QCOMPARE(SendMode::forAgents({one}).kind, SendMode::Send);
+        QCOMPARE(SendMode::forAgents({one}).agents, QList<Agent>{one});
+        QCOMPARE(SendMode::forAgents({one, two}).kind, SendMode::Choose);
+        const QList<AgentPane> panes{{"a", "root", "/repo", true},          {"b", "root slash", "/repo/", true},
+                                     {"c", "inside", "/repo/Sources/App", true}, {"d", "outside", "/elsewhere", true},
+                                     {"e", "sibling", "/repo-other", true},    {"f", "parent", "/", true},
+                                     {"g", "shell", "/repo", false},           {"h", "unknown", "", true}};
+        QStringList labels;
+        for (const auto& a : candidates(panes, "/repo")) labels << a.label;
+        QCOMPARE(labels, (QStringList{"root", "root slash", "inside"}));
+        QVERIFY(isWithin("/repo", "/repo"));
+        QVERIFY(isWithin("/repo/a", "/repo/"));
+        QVERIFY(!isWithin("/repo-other", "/repo"));
+        QVERIFY(!isWithin("/rep", "/repo"));
+    }
+
+    // MARK: - Watch filter
+
+    void branchFilterPassesOnlyHead() {
+        for (const QString& gitDir : QStringList{"/r/.git", "/main/.git/worktrees/feature"}) {
+            QVERIFY(gitwatch::isBranchEvent(gitDir + "/HEAD", gitDir));
+            QVERIFY(gitwatch::isBranchEvent(gitDir + "/reftable/tables.list", gitDir));
+            for (const QString& other : QStringList{"/index", "/HEAD.lock", "/ORIG_HEAD", "/refs/heads/main", "/logs/HEAD"})
+                QVERIFY(!gitwatch::isBranchEvent(gitDir + other, gitDir));
+        }
+        QVERIFY(!gitwatch::isBranchEvent("/r/src/HEAD", "/r/.git"));
+    }
+
+    void statusFilterLayouts() {
+        using gitwatch::StatusDecision;
+        auto decide = [](const QString& path, const QString& root = "/r", const QString& linked = {}) {
+            return gitwatch::statusDecision(path, root, linked, [root](const QString& p) { return p.startsWith(root + "/node_modules/"); });
+        };
+        QCOMPARE(decide("/r/.git/objects/ab/cdef"), StatusDecision::Drop);
+        QCOMPARE(decide("/r/.git/objects"), StatusDecision::Drop);
+        QCOMPARE(decide("/r/.git/logs/HEAD"), StatusDecision::Drop);
+        for (const QString& kept : QStringList{"index", "HEAD", "refs/heads/main", "MERGE_HEAD", "rebase-merge/done", "packed-refs"})
+            QCOMPARE(decide("/r/.git/" + kept), StatusDecision::Pass);
+        QCOMPARE(decide("/r/node_modules/pkg/index.js"), StatusDecision::Drop);
+        QCOMPARE(decide("/r/node_modules_tracked.txt"), StatusDecision::Pass);
+        QCOMPARE(decide("/r/src/main.swift"), StatusDecision::Pass);
+        QCOMPARE(decide("/r/.gitignore"), StatusDecision::PassAndReloadIgnores);
+        QCOMPARE(decide("/r/src/.gitignore"), StatusDecision::PassAndReloadIgnores);
+        QCOMPARE(decide("/r/.git/info/exclude"), StatusDecision::PassAndReloadIgnores);
+        const QString linked = "/main/.git/worktrees/wt";
+        QCOMPARE(decide(linked + "/logs/HEAD", "/wt", linked), StatusDecision::Drop);
+        QCOMPARE(decide(linked + "/objects/ab/cd", "/wt", linked), StatusDecision::Drop);
+        for (const QString& kept : QStringList{"index", "HEAD", "refs/worktree/snap", "MERGE_HEAD"})
+            QCOMPARE(decide(linked + "/" + kept, "/wt", linked), StatusDecision::Pass);
+        QCOMPARE(decide(linked + "/info/exclude", "/wt", linked), StatusDecision::PassAndReloadIgnores);
+        QCOMPARE(decide("/wt/node_modules/a.js", "/wt", linked), StatusDecision::Drop);
+        QCOMPARE(decide("/wt/.gitignore", "/wt", linked), StatusDecision::PassAndReloadIgnores);
+
+        const QSet<QString> dirs{"build/", "a/b/"};
+        QVERIFY(gitwatch::isUnderIgnoredDirectory("/r/build/a.o", "/r", dirs));
+        QVERIFY(gitwatch::isUnderIgnoredDirectory("/r/build", "/r", dirs));
+        QVERIFY(gitwatch::isUnderIgnoredDirectory("/r/a/b/c", "/r", dirs));
+        QVERIFY(!gitwatch::isUnderIgnoredDirectory("/r/buildx/a.o", "/r", dirs));
+        QVERIFY(!gitwatch::isUnderIgnoredDirectory("/elsewhere/build/a.o", "/r", dirs));
+        QVERIFY(!gitwatch::isUnderIgnoredDirectory("/r/a/c", "/r", dirs));
+    }
+
+    void ignoredEntriesAndGitDirectories() {
+        Repo r;
+        r.write(".gitignore", "node_modules/\nbuild/\n");
+        r.write("build/tracked.txt", "t\n");
+        r.git({"add", "-f", "build/tracked.txt"});
+        r.write("build/out.o", "o\n");
+        r.write("node_modules/pkg/index.js", "x\n");
+        r.write("tracked.txt", "one\n");
+        r.commitAll("init");
+        const auto entries = gitwatch::loadIgnoredEntries(r.path);
+        QVERIFY(entries.ok());
+        QVERIFY(entries->contains("node_modules/"));
+        // build/ holds a tracked file, so git lists it file by file.
+        QVERIFY(!entries->contains("build/"));
+        QVERIFY(entries->contains("build/out.o"));
+
+        QCOMPARE(gitwatch::gitDirectory(r.path), r.path + "/.git");
+        QCOMPARE(gitwatch::linkedWorktreeGitDir(r.path), QString());
+        QTemporaryDir other;
+        const QString wt = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        r.git({"worktree", "add", "-q", "-b", "feature", wt});
+        QCOMPARE(gitwatch::linkedWorktreeGitDir(wt), r.path + "/.git/worktrees/wt");
+        QCOMPARE(gitwatch::gitDirectory(wt), r.path + "/.git/worktrees/wt");
+        QCOMPARE(*git::gitdirPointer("gitdir: ../x/.git/worktrees/y\n"), QString("../x/.git/worktrees/y"));
+        QVERIFY(!git::gitdirPointer("nothing here"));
+    }
+
+    void watcherFiresForTrackedWritesOnly() {
+        Repo r;
+        r.write(".gitignore", "node_modules/\n");
+        r.write("tracked.txt", "one\n");
+        r.write("node_modules/pkg/index.js", "x\n");
+        r.commitAll("init");
+        gitwatch::RepositoryWatcher watcher(nullptr, 50, 200);
+        QSignalSpy ready(&watcher, &gitwatch::RepositoryWatcher::ready);
+        QSignalSpy changed(&watcher, &gitwatch::RepositoryWatcher::changed);
+        watcher.watchStatus(r.path);
+        QVERIFY(ready.wait(5000));
+        QTest::qWait(300);
+        changed.clear();
+
+        r.write("node_modules/pkg/index.js", "y\n");
+        r.write("node_modules/pkg/new.js", "z\n");
+        r.write(".git/objects/zz-test", "o");
+        QVERIFY2(!changed.wait(600), "a write under node_modules/ or .git/objects fired");
+
+        r.write("tracked.txt", "two\n");
+        QVERIFY2(changed.wait(3000), "a tracked write never fired");
+        QTest::qWait(400);
+        changed.clear();
+        // A directory created after watching started is watched too.
+        r.write("fresh/dir/a.txt", "a\n");
+        QVERIFY(changed.wait(3000));
+        QTest::qWait(400);
+        changed.clear();
+        r.write("fresh/dir/a.txt", "b\n");
+        QVERIFY(changed.wait(3000));
+    }
+
+    void branchWatcherFiresOnCheckoutOnly() {
+        Repo r;
+        r.write("tracked.txt", "one\n");
+        r.commitAll("init");
+        gitwatch::RepositoryWatcher watcher(nullptr, 50, 200);
+        QSignalSpy changed(&watcher, &gitwatch::RepositoryWatcher::changed);
+        watcher.watchBranch(r.path);
+        QVERIFY(watcher.isWatching());
+        r.write("tracked.txt", "two\n");
+        r.git({"add", "tracked.txt"});
+        QVERIFY2(!changed.wait(600), "an index write fired the branch watcher");
+        r.git({"checkout", "-q", "-b", "other"});
+        QVERIFY2(changed.wait(3000), "a checkout never fired");
+    }
+
+    // Asserts on the gaps between firings, not on how many land in a window.
+    void minimumIntervalCapsFirings() {
+        const int interval = 400;
+        gitwatch::RepositoryWatcher watcher(nullptr, 20, interval);
+        QList<qint64> fired;
+        QElapsedTimer clock;
+        clock.start();
+        connect(&watcher, &gitwatch::RepositoryWatcher::changed, this, [&] { fired << clock.elapsed(); });
+        watcher.scheduleChange();
+        QTRY_COMPARE_WITH_TIMEOUT(fired.size(), 1, 2000);
+        for (int i = 0; i < 20; ++i) {
+            watcher.scheduleChange();
+            QTest::qWait(50);
+        }
+        QTest::qWait(interval + 200);
+        QVERIFY(fired.size() >= 3);
+        for (int i = 1; i < fired.size(); ++i)
+            QVERIFY2(fired[i] - fired[i - 1] >= interval - 30, qPrintable(QString::number(fired[i] - fired[i - 1])));
+        const int settled = fired.size();
+        QTest::qWait(300);
+        QCOMPARE(fired.size(), settled);
+    }
+
+    // MARK: - Turn rules (TurnSnapshotTests 1, TurnSnapshotChangesTests 5)
+
+    void turnStartRules() {
+        QVERIFY(turns::startsTurn(AgentState::Done, AgentState::Working, true));
+        QVERIFY(turns::startsTurn(AgentState::Idle, AgentState::Working, true));
+        QVERIFY(!turns::startsTurn(AgentState::Ready, AgentState::Working, true));
+        QVERIFY(!turns::startsTurn(AgentState::Working, AgentState::Working, true));
+        for (AgentState next : {AgentState::Idle, AgentState::Ready, AgentState::Done})
+            for (AgentState prev : {AgentState::Idle, AgentState::Working, AgentState::Ready, AgentState::Done})
+                QVERIFY(!turns::startsTurn(prev, next, true));
+        QVERIFY(!turns::startsTurn(AgentState::Done, AgentState::Working, false));
+        QVERIFY(!turns::startsTurn(AgentState::Idle, AgentState::Working, false));
+        QVERIFY(turns::isSessionStart(AgentState::Idle));
+        QVERIFY(!turns::isSessionStart(AgentState::Done));
+    }
+
+    // MARK: - Snapshot contents and isolation
+
+    void snapshotCapturesTrackedStagedAndUntrackedButNotIgnored() {
+        Repo r;
+        seedTracked(r);
+        r.write("tracked.txt", "modified\n");
+        r.write("staged.txt", "staged\n");
+        r.git({"add", "staged.txt"});
+        r.write("dir/untracked.txt", "untracked\n");
+        r.write("debug.log", "ignored\n");
+        turns::SnapshotService service;
+        const auto s = service.takeSnapshot(newPane(), r.path);
+        QVERIFY2(s.ok(), qPrintable(s.error.message()));
+        QCOMPARE(r.filesIn(s->commit), (QSet<QString>{".gitignore", "tracked.txt", "staged.txt", "dir/untracked.txt"}));
+        QCOMPARE(r.git({"show", s->commit + ":tracked.txt"}), QString("modified\n"));
+        QCOMPARE(r.git({"show", s->commit + ":dir/untracked.txt"}), QString("untracked\n"));
+        r.remove("tracked.txt");
+        QCOMPARE(r.filesIn(service.takeSnapshot(newPane(), r.path)->commit),
+                 (QSet<QString>{".gitignore", "staged.txt", "dir/untracked.txt"}));
+    }
+
+    void snapshotLeavesStatusIndexAndHeadUnchanged() {
+        Repo r;
+        seedTracked(r);
+        r.write("tracked.txt", "modified\n");
+        r.write("staged.txt", "staged\n");
+        r.git({"add", "staged.txt"});
+        r.write("untracked.txt", "untracked\n");
+        r.status();
+        const QString statusBefore = r.status();
+        const QByteArray indexBefore = r.indexBytes();
+        const QString headBefore = r.git({"rev-parse", "HEAD"});
+        const QString branchesBefore = r.git({"for-each-ref", "refs/heads"});
+        QVERIFY(turns::SnapshotService().takeSnapshot(newPane(), r.path).ok());
+        QCOMPARE(r.indexBytes(), indexBefore);
+        QCOMPARE(r.git({"rev-parse", "HEAD"}), headBefore);
+        QCOMPARE(r.git({"symbolic-ref", "HEAD"}), QString("refs/heads/main\n"));
+        QCOMPARE(r.git({"for-each-ref", "refs/heads"}), branchesBefore);
+        QCOMPARE(r.status(), statusBefore);
+        QVERIFY(!r.exists(".git/index.lock"));
+        QCOMPARE(r.git({"stash", "list"}), QString());
+    }
+
+    void snapshotIgnoresSigningConfig() {
+        Repo r;
+        seedTracked(r);
+        r.git({"config", "commit.gpgSign", "true"});
+        r.git({"config", "gpg.program", "false"});
+        const auto s = turns::SnapshotService().takeSnapshot(newPane(), r.path);
+        QVERIFY2(s.ok(), qPrintable(s.error.message()));
+    }
+
+    void snapshotsInLinkedWorktrees() {
+        Repo r;
+        seedTracked(r);
+        QTemporaryDir other;
+        const QString wt = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        r.git({"worktree", "add", "-q", "-b", "feature", wt});
+        QFile f(wt + "/tracked.txt");
+        (void)f.open(QIODevice::WriteOnly);
+        f.write("worktree change\n");
+        f.close();
+        QFile g(wt + "/wt-only.txt");
+        (void)g.open(QIODevice::WriteOnly);
+        g.write("new\n");
+        g.close();
+        Repo::gitIn(wt, {"add", "wt-only.txt"});
+        turns::SnapshotService service;
+        const auto inWorktree = service.takeSnapshot(newPane(), wt);
+        QVERIFY(inWorktree.ok());
+        QCOMPARE(r.filesIn(inWorktree->commit), (QSet<QString>{".gitignore", "tracked.txt", "wt-only.txt"}));
+        QCOMPARE(Repo::gitIn(wt, {"show", inWorktree->commit + ":tracked.txt"}), QString("worktree change\n"));
+        QCOMPARE(r.status(), QString());
+        const auto inMain = service.takeSnapshot(newPane(), r.path);
+        QCOMPARE(*service.list(r.path), QList<turns::Snapshot>{*inMain});
+        QCOMPARE(*service.list(wt), QList<turns::Snapshot>{*inWorktree});
+        QCOMPARE(r.snapshotRefs(), QStringList{inMain->refName});
+        // The refs live in the git directory each checkout's watcher watches.
+        QVERIFY(QFileInfo::exists(r.path + "/.git/" + inMain->refName));
+        QVERIFY(QFileInfo::exists(gitwatch::linkedWorktreeGitDir(wt) + "/" + inWorktree->refName));
+    }
+
+    void pruningInOneWorktreeKeepsTheOthers() {
+        Repo r;
+        seedTracked(r);
+        QTemporaryDir other;
+        const QString wt = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        r.git({"worktree", "add", "-q", "-b", "feature", wt});
+        turns::SnapshotService service;
+        const QString mainPane = newPane(), wtPane = newPane();
+        const QList<turns::Snapshot> mainSnapshots{*service.takeSnapshot(mainPane, r.path), *service.takeSnapshot(mainPane, r.path)};
+        QList<turns::Snapshot> wtSnapshots;
+        for (int i = 0; i < turns::kRetainedCount + 2; ++i) wtSnapshots << *service.takeSnapshot(wtPane, wt);
+        QCOMPARE(*service.list(wt), wtSnapshots.mid(2));
+        QCOMPARE(*service.list(r.path), mainSnapshots);
+    }
+
+    void repositoryWithNoCommitsSnapshotsAsParentlessCommit() {
+        Repo r;
+        r.write("first.txt", "hello\n");
+        const auto s = turns::SnapshotService().takeSnapshot(newPane(), r.path);
+        QVERIFY2(s.ok(), qPrintable(s.error.message()));
+        QVERIFY(s->head.isEmpty());
+        QCOMPARE(r.filesIn(s->commit), QSet<QString>{"first.txt"});
+        QCOMPARE(r.git({"rev-list", "--parents", "-n", "1", s->commit}).trimmed(), s->commit);
+        QVERIFY(!r.exists(".git/index"));
+        QVERIFY(!git::runGit(r.path, {"rev-parse", "--verify", "--quiet", "HEAD"}).succeeded());
+    }
+
+    void sequencesIncreasePerPaneAndListReturnsMetadata() {
+        Repo r;
+        seedTracked(r);
+        const QString head = r.git({"rev-parse", "HEAD"}).trimmed();
+        turns::SnapshotService service;
+        const QString a = newPane(), b = newPane();
+        const auto a1 = *service.takeSnapshot(a, r.path);
+        const auto b1 = *service.takeSnapshot(b, r.path);
+        r.write("tracked.txt", "next\n");
+        const auto a2 = *service.takeSnapshot(a, r.path);
+        const auto a3 = *service.takeSnapshot(a, r.path);
+        QCOMPARE((QList<int>{a1.sequence, a2.sequence, a3.sequence}), (QList<int>{1, 2, 3}));
+        QCOMPARE(b1.sequence, 1);
+        QCOMPARE(a1.refName, "refs/worktree/cortland/turns/" + a + "/1");
+        QCOMPARE(*service.list(r.path, a), (QList<turns::Snapshot>{a1, a2, a3}));
+        QCOMPARE(*service.list(r.path, b), QList<turns::Snapshot>{b1});
+        QCOMPARE(*service.list(r.path), (QList<turns::Snapshot>{a1, b1, a2, a3}));
+        for (const auto& s : {a1, a2, a3, b1}) {
+            QCOMPARE(s.head, head);
+            QCOMPARE(r.git({"rev-parse", s.refName}).trimmed(), s.commit);
+            QCOMPARE(r.git({"rev-parse", s.commit + "^"}).trimmed(), head);
+        }
+        const auto meta = turns::parseMetadata(r.git({"log", "-1", "--format=%B", a2.refName}));
+        QCOMPARE(*meta, (turns::Metadata{a, 2, head, a2.createdAt, false}));
+        QCOMPARE(*turns::SnapshotService().list(r.path), (QList<turns::Snapshot>{a1, b1, a2, a3}));
+    }
+
+    void parseRefNameRejectsForeignRefs() {
+        const QString pane = newPane();
+        const auto parsed = turns::parseRefName(turns::refName(pane, 7));
+        QCOMPARE(parsed->first, pane);
+        QCOMPARE(parsed->second, 7);
+        QVERIFY(!turns::parseRefName("refs/heads/main"));
+        QVERIFY(!turns::parseRefName("refs/worktree/cortland/turns/not-a-uuid/1"));
+        QVERIFY(!turns::parseRefName("refs/cortland/turns/" + pane + "/1"));
+        QVERIFY(!turns::parseRefName("refs/worktree/cortland/turns/" + pane.toUpper() + "/x"));
+    }
+
+    void malformedSnapshotRefIsSkipped() {
+        Repo r;
+        seedTracked(r);
+        const QString pane = newPane();
+        r.git({"update-ref", turns::refName(pane, 9), r.git({"rev-parse", "HEAD"}).trimmed()});
+        turns::SnapshotService service;
+        QVERIFY(service.list(r.path)->isEmpty());
+        const auto s = *service.takeSnapshot(pane, r.path);
+        QCOMPARE(s.sequence, 1);
+        QCOMPARE(*service.list(r.path), QList<turns::Snapshot>{s});
+    }
+
+    void retentionKeepsNewestFiftyAcrossPanes() {
+        Repo r;
+        seedTracked(r);
+        turns::SnapshotService service;
+        const QString a = newPane(), b = newPane();
+        QList<turns::Snapshot> taken;
+        for (int i = 0; i < 53; ++i) taken << *service.takeSnapshot(i % 2 == 0 ? a : b, r.path);
+        QCOMPARE(*service.list(r.path), taken.mid(3));
+        QCOMPARE(r.snapshotRefs().size(), 50);
+        // Pruning a pane's oldest refs does not reuse its sequence numbers.
+        QCOMPARE(service.takeSnapshot(a, r.path)->sequence, 28);
+    }
+
+    void snapshotTurnOutsideARepositoryIsANoOp() {
+        Repo plain(false);
+        plain.write("file.txt", "not in git\n");
+        const auto s = turns::SnapshotService().snapshotTurn(newPane(), plain.path);
+        QVERIFY(s.ok());
+        QVERIFY(!s->has_value());
+        QVERIFY(!plain.exists(".git"));
+
+        Repo r;
+        seedTracked(r);
+        r.write("sub/deep/file.txt", "x\n");
+        const QString pane = newPane();
+        const auto inSub = turns::SnapshotService().snapshotTurn(pane, r.file("sub/deep"));
+        QCOMPARE((*inSub)->paneId, pane);
+        QVERIFY(r.filesIn((*inSub)->commit).contains("sub/deep/file.txt"));
+        QVERIFY(!turns::SnapshotService().takeSnapshot("not-a-uuid", r.path).ok());
+    }
+
+    // MARK: - Changes since a snapshot (TurnSnapshotChangesTests)
+
+    void listsFilesModifiedCreatedAndDeletedAfterSnapshot() {
+        Repo r;
+        seedChanges(r);
+        r.write("a.txt", "a1\nA2\na3\n");
+        turns::SnapshotService service;
+        const auto taken = *service.takeSnapshot(newPane(), r.path);
+        r.write("a.txt", "a1\nA2\na3\nturn\n");
+        r.write("dir/created.txt", "new\n");
+        r.remove("b.txt");
+        const auto result = *service.changesSinceSnapshot(taken.commit, r.path);
+        QCOMPARE(paths(result), (QStringList{"a.txt", "b.txt", "dir/created.txt"}));
+        QCOMPARE(statuses(result), (QList<FileStatus>{FileStatus::Modified, FileStatus::Deleted, FileStatus::Added}));
+        const QString aDiff = result[0].diff;
+        QVERIFY2(aDiff.contains("@@ -1,3 +1,4 @@") && aDiff.contains("+turn") && !aDiff.contains("-a2"), qPrintable(aDiff));
+        QVERIFY(result[1].diff.contains("-b"));
+        QVERIFY(result[2].diff.contains("+new"));
+    }
+
+    void omitsUntouchedAndIgnoredFiles() {
+        Repo r;
+        seedChanges(r);
+        r.write("b.txt", "dirty before\n");
+        r.write("old-untracked.txt", "untracked before\n");
+        turns::SnapshotService service;
+        const auto taken = *service.takeSnapshot(newPane(), r.path);
+        QVERIFY(service.changesSinceSnapshot(taken.commit, r.path)->isEmpty());
+        r.write("build.log", "noise\n");
+        r.write("c.txt", "turn\n");
+        QCOMPARE(paths(*service.changesSinceSnapshot(taken.commit, r.path)), QStringList{"c.txt"});
+    }
+
+    void fileCommittedDuringTheTurnStillAppears() {
+        Repo r;
+        seedChanges(r);
+        turns::SnapshotService service;
+        const auto taken = *service.takeSnapshot(newPane(), r.path);
+        r.write("c.txt", "committed in turn\n");
+        r.write("added.txt", "new and committed\n");
+        r.commitAll("agent commit");
+        QCOMPARE(r.status(), QString());
+        const auto result = *service.changesSinceSnapshot(taken.commit, r.path);
+        QCOMPARE(paths(result), (QStringList{"added.txt", "c.txt"}));
+        QCOMPARE(statuses(result), (QList<FileStatus>{FileStatus::Added, FileStatus::Modified}));
+    }
+
+    void computingChangesLeavesTheRepositoryAlone() {
+        Repo r;
+        seedChanges(r);
+        r.write("a.txt", "before\n");
+        turns::SnapshotService service;
+        const auto taken = *service.takeSnapshot(newPane(), r.path);
+        r.write("staged.txt", "staged\n");
+        r.git({"add", "staged.txt"});
+        r.write("a.txt", "after\n");
+        r.write("u.txt", "untracked\n");
+        r.remove("b.txt");
+        r.status();
+        const QString statusBefore = r.status();
+        const QByteArray indexBefore = r.indexBytes();
+        const QStringList refsBefore = r.refs();
+        const QString objectsBefore = r.git({"count-objects", "-v"});
+        QCOMPARE(paths(*service.changesSinceSnapshot(taken.commit, r.path)), (QStringList{"a.txt", "b.txt", "staged.txt", "u.txt"}));
+        QCOMPARE(r.indexBytes(), indexBefore);
+        QCOMPARE(r.refs(), refsBefore);
+        QCOMPARE(r.git({"count-objects", "-v"}), objectsBefore);
+        QCOMPARE(r.status(), statusBefore);
+        QVERIFY(!r.exists(".git/index.lock"));
+    }
+
+    void sessionStartTrailer() {
+        Repo r;
+        seedChanges(r);
+        turns::SnapshotService service;
+        const QString pane = newPane();
+        const auto start = *service.takeSnapshot(pane, r.path, true);
+        const auto next = *service.takeSnapshot(pane, r.path);
+        QVERIFY(start.isSessionStart);
+        QVERIFY(!next.isSessionStart);
+        QVERIFY(r.git({"log", "-1", "--format=%B", start.refName}).contains("Cortland-Session-Start: true"));
+        QVERIFY(!r.git({"log", "-1", "--format=%B", next.refName}).contains("Cortland-Session-Start"));
+        QList<bool> flags;
+        const auto listed = *service.list(r.path);
+        for (const auto& s : listed) flags << s.isSessionStart;
+        QCOMPARE(flags, (QList<bool>{true, false}));
+
+        // A message written before the trailer existed reads as not a session start.
+        const QString other = newPane();
+        const QString message = "Cortland turn snapshot\n\nCortland-Pane: " + other
+                                + "\nCortland-Sequence: 1\nCortland-Head: none\nCortland-Created: 1700000000.000000";
+        const QString tree = r.git({"write-tree"}).trimmed();
+        const QString commit = r.git({"commit-tree", tree, "-m", message}).trimmed();
+        r.git({"update-ref", turns::refName(other, 1), commit});
+        const auto old = *service.list(r.path, other);
+        QCOMPARE(old.size(), 1);
+        QVERIFY(!old[0].isSessionStart);
+        QCOMPARE(old[0].createdAt, at(1700000000));
+        QVERIFY(!turns::parseMetadata(message)->isSessionStart);
+    }
+
+    // MARK: - Snapshot selection
+
+    void snapshotSelection() {
+        const QString a = newPane(), b = newPane();
+        QList<turns::Snapshot> s{snap(a, 1, 1, true), snap(b, 1, 2, true), snap(a, 2, 3)};
+        QCOMPARE(*turns::turnSnapshot(s), s[2]);
+        QCOMPARE(*changes::snapshot(changes::Scope::ThisTurn, s), s[2]);
+        s = {snap(a, 1, 1, true), snap(a, 2, 2), snap(a, 3, 3, true), snap(a, 4, 4)};
+        QCOMPARE(*turns::sessionSnapshot(s), s[2]);
+        QCOMPARE(*changes::snapshot(changes::Scope::ThisSession, s), s[2]);
+        s = {snap(b, 1, 1), snap(a, 7, 2), snap(a, 8, 3)};
+        QCOMPARE(*turns::sessionSnapshot(s), s[1]);
+        QVERIFY(!turns::turnSnapshot({}) && !turns::sessionSnapshot({}));
+        QVERIFY(!changes::snapshot(changes::Scope::ThisTurn, {}));
+        // Other panes' session starts never leak into this pane's session.
+        s = {snap(a, 1, 1), snap(b, 1, 2, true), snap(a, 2, 3), snap(b, 2, 4, true), snap(a, 3, 5)};
+        QCOMPARE(*turns::sessionSnapshot(s), s[0]);
+    }
+
+    void snapshotSelectionFollowsPanesAndTabs() {
+        const QString inTab = newPane(), elsewhere = newPane(), followed = newPane();
+        QList<turns::Snapshot> s{snap(inTab, 1, 1, true), snap(elsewhere, 1, 2, true), snap(inTab, 2, 3), snap(elsewhere, 2, 4)};
+        const QSet<QString> tab{inTab, newPane()};
+        QCOMPARE(*turns::turnSnapshot(s, {}, tab), s[2]);
+        QCOMPARE(*turns::sessionSnapshot(s, {}, tab), s[0]);
+        s = {snap(followed, 1, 1, true), snap(inTab, 1, 2, true)};
+        QCOMPARE(*turns::turnSnapshot(s, followed, {inTab}), s[0]);
+        QCOMPARE(*turns::turnSnapshot(s, newPane(), {inTab}), s[1]);
+        s = {snap(inTab, 1, 1, true), snap(elsewhere, 1, 2, true), snap(elsewhere, 2, 3)};
+        QCOMPARE(*turns::turnSnapshot(s, {}, {newPane()}), s[2]);
+        QCOMPARE(*turns::sessionSnapshot(s, {}, {newPane()}), s[1]);
+        // ChangesOnAgentDoneTests: following an agent.
+        const QString agent = newPane(), other = newPane();
+        s = {snap(agent, 1, 10, true), snap(agent, 2, 20), snap(other, 1, 30, true), snap(other, 2, 40)};
+        QCOMPARE(changes::snapshot(changes::Scope::ThisTurn, s, agent)->sequence, 2);
+        QCOMPARE(changes::snapshot(changes::Scope::ThisSession, s, agent)->sequence, 1);
+        QCOMPARE(changes::snapshot(changes::Scope::ThisSession, s, agent)->paneId, agent);
+        QVERIFY(!changes::snapshot(changes::Scope::Uncommitted, s, agent));
+    }
+
+    void finishedTurnToShow() {
+        const QString agent = newPane();
+        const QList<turns::Snapshot> s{snap(agent, 1, 50), snap(agent, 2, 100.2)};
+        auto finished = [&](AgentState prev, AgentState next, QDateTime started, QList<turns::Snapshot> snaps, int count) {
+            return turns::finishedTurnToShow(prev, next, started, snaps, [count](const turns::Snapshot&) { return count; });
+        };
+        QCOMPARE(finished(AgentState::Working, AgentState::Done, at(100), s, 2)->sequence, 2);
+        QVERIFY(!finished(AgentState::Working, AgentState::Done, QDateTime(), s, 2));
+        QVERIFY(!finished(AgentState::Working, AgentState::Done, at(100), {}, 2));
+        QVERIFY(!finished(AgentState::Working, AgentState::Done, at(100), s, 0));
+        QCOMPARE(finished(AgentState::Ready, AgentState::Done, at(100), s, 2)->sequence, 2);
+        QVERIFY(!finished(AgentState::Working, AgentState::Ready, at(100), s, 2));
+        QVERIFY(!finished(AgentState::Done, AgentState::Done, at(100), s, 2));
+        QVERIFY(!finished(AgentState::Idle, AgentState::Done, at(100), s, 2));
+        QVERIFY(!finished(AgentState::Working, AgentState::Done, at(100), {snap(agent, 1, 50)}, 2));
+        int asked = 0;
+        turns::finishedTurnToShow(AgentState::Working, AgentState::Ready, at(1), {}, [&](const turns::Snapshot&) { return ++asked; });
+        QCOMPARE(asked, 0);
+        QVERIFY(!turns::currentTurnSnapshot(QDateTime(), {snap(agent, 1, 100)}));
+        QCOMPARE(turns::currentTurnSnapshot(at(100), {snap(agent, 1, 50), snap(agent, 2, 100.1)})->sequence, 2);
+    }
+
+    // MARK: - Rewind (TurnSnapshotRewindTests)
+
+    void rewindRestoresModifiedRecreatesDeletedDeletesCreatedAndLeavesIgnored() {
+        Repo r;
+        seedRewind(r);
+        r.write("debug.log", "log before\n");
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        makeTurnEdits(r);
+        const auto reverted = service.rewind(s.commit, r.path);
+        QVERIFY2(reverted.ok(), qPrintable(reverted.error.message()));
+        QCOMPARE(paths(*reverted), (QStringList{"a.txt", "b.txt", "new/dir/created.txt"}));
+        QCOMPARE(r.read("a.txt"), QByteArray("a original\n"));
+        QCOMPARE(r.read("b.txt"), QByteArray("b\n"));
+        QVERIFY(!r.exists("new"));
+        QCOMPARE(r.read("debug.log"), QByteArray("log after\n"));
+        QCOMPARE(r.status(), QString());
+        QVERIFY(service.changesSinceSnapshot(s.commit, r.path)->isEmpty());
+    }
+
+    void rewindKeepsAFileTheTurnUnignoredByEditingGitignore() {
+        Repo r;
+        r.write(".gitignore", ".env\n*.log\n");
+        r.write("a.txt", "a\n");
+        r.commitAll("initial");
+        r.write(".env", "SECRET=1\n");
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        r.write(".gitignore", "*.log\n");
+        r.write("new.txt", "new\n");
+        const auto reverted = *service.rewind(s.commit, r.path);
+        QCOMPARE(paths(reverted), (QStringList{".gitignore", "new.txt"}));
+        QCOMPARE(r.read(".gitignore"), QByteArray(".env\n*.log\n"));
+        QCOMPARE(r.read(".env"), QByteArray("SECRET=1\n"));
+        QVERIFY(!r.exists("new.txt"));
+    }
+
+    void rewindKeepsADirectoryThatStillHoldsOtherFiles() {
+        Repo r;
+        seedRewind(r);
+        r.write("logs/keep.log", "ignored\n");
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        r.write("logs/created.txt", "created\n");
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        QVERIFY(!r.exists("logs/created.txt"));
+        QCOMPARE(r.read("logs/keep.log"), QByteArray("ignored\n"));
+    }
+
+    void rewindKeepsLocalEditsToSkipWorktreeAndAssumeUnchangedFiles() {
+        Repo r;
+        seedRewind(r);
+        r.git({"update-index", "--skip-worktree", "a.txt"});
+        r.git({"update-index", "--assume-unchanged", "b.txt"});
+        r.write("a.txt", "a local edit\n");
+        r.write("b.txt", "b local edit\n");
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        r.write("keep.txt", "keep agent edit\n");
+        const auto reverted = *service.rewind(s.commit, r.path);
+        QCOMPARE(paths(reverted), QStringList{"keep.txt"});
+        QCOMPARE(r.read("keep.txt"), QByteArray("keep\n"));
+        QCOMPARE(r.read("a.txt"), QByteArray("a local edit\n"));
+        QCOMPARE(r.read("b.txt"), QByteArray("b local edit\n"));
+        // The real index keeps its flags: S is skip-worktree, h assume-unchanged.
+        QCOMPARE(r.git({"ls-files", "-v", "a.txt", "b.txt"}), QString("S a.txt\nh b.txt\n"));
+    }
+
+    void rewindLeavesUnchangedFilesAndRestoresTheExecutableBit() {
+        Repo r;
+        seedRewind(r);
+        r.write("run.sh", "#!/bin/sh\n");
+        QFile::setPermissions(r.file("run.sh"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup | QFile::ExeGroup);
+        r.write("plain.sh", "#!/bin/sh\n");
+        r.commitAll("scripts");
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        const QDateTime past = QDateTime::fromSecsSinceEpoch(1'600'000'000);
+        {
+            QFile keep(r.file("keep.txt"));
+            (void)keep.open(QIODevice::ReadWrite);
+            keep.setFileTime(past, QFileDevice::FileModificationTime);
+        }
+        QFile::setPermissions(r.file("run.sh"), QFile::ReadOwner | QFile::WriteOwner);
+        QFile::setPermissions(r.file("plain.sh"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QCOMPARE(paths(*service.changesSinceSnapshot(s.commit, r.path)), (QStringList{"plain.sh", "run.sh"}));
+        makeTurnEdits(r);
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        QVERIFY(QFileInfo(r.file("run.sh")).permissions() & QFile::ExeOwner);
+        QVERIFY(!(QFileInfo(r.file("plain.sh")).permissions() & QFile::ExeOwner));
+        QCOMPARE(QFileInfo(r.file("keep.txt")).lastModified(), past);
+    }
+
+    void rewindPastACommitLeavesHeadAndBranch() {
+        Repo r;
+        seedRewind(r);
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        makeTurnEdits(r);
+        r.commitAll("agent commit");
+        const QString head = r.git({"rev-parse", "HEAD"});
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        QCOMPARE(r.git({"rev-parse", "HEAD"}), head);
+        QCOMPARE(r.git({"symbolic-ref", "HEAD"}), QString("refs/heads/main\n"));
+        QCOMPARE(r.git({"rev-list", "--count", "HEAD"}), QString("2\n"));
+        QCOMPARE(r.read("a.txt"), QByteArray("a original\n"));
+        QVERIFY(!r.exists("new/dir/created.txt"));
+        const QStringList st = r.status().split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(QSet<QString>(st.begin(), st.end()), (QSet<QString>{" M a.txt", " D new/dir/created.txt", "?? b.txt"}));
+    }
+
+    void rewindLeavesTheRealIndexAndCreatesOnlyTheUndoRef() {
+        Repo r;
+        seedRewind(r);
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        makeTurnEdits(r);
+        r.write("staged.txt", "staged\n");
+        r.git({"add", "staged.txt"});
+        const QByteArray indexBefore = r.indexBytes();
+        QStringList refsBefore = r.refs();
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        QCOMPARE(r.indexBytes(), indexBefore);
+        QVERIFY(!r.exists(".git/index.lock"));
+        const QString undo = **service.rewindUndoCommit(r.path);
+        refsBefore << turns::kRewindUndoRef + " " + undo;
+        refsBefore.sort();
+        QCOMPARE(r.refs(), refsBefore);
+    }
+
+    void undoRewindRestoresThePreRewindState() {
+        Repo r;
+        seedRewind(r);
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        makeTurnEdits(r);
+        const QByteArray indexBefore = r.indexBytes();
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        QVERIFY(service.rewindUndoCommit(r.path)->has_value());
+        const auto undone = service.undoRewind(r.path);
+        QVERIFY2(undone.ok(), qPrintable(undone.error.message()));
+        QCOMPARE(r.read("a.txt"), QByteArray("a agent edit\n"));
+        QVERIFY(!r.exists("b.txt"));
+        QCOMPARE(r.read("new/dir/created.txt"), QByteArray("created\n"));
+        QCOMPARE(r.read("debug.log"), QByteArray("log after\n"));
+        QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        QCOMPARE(r.indexBytes(), indexBefore);
+        QCOMPARE(paths(*service.changesSinceSnapshot(s.commit, r.path)), (QStringList{"a.txt", "b.txt", "new/dir/created.txt"}));
+        const auto again = service.undoRewind(r.path);
+        QCOMPARE(again.error.kind, git::Error::NoRewindUndo);
+        QCOMPARE(again.error.message(), QString("There is no rewind to undo."));
+    }
+
+    void secondRewindReplacesTheUndoAndNewTurnsDeleteIt() {
+        Repo r;
+        seedRewind(r);
+        turns::SnapshotService service;
+        const QString pane = newPane();
+        auto latest = *service.takeSnapshot(pane, r.path);
+        r.write("a.txt", "first edit\n");
+        QVERIFY(service.rewind(latest.commit, r.path).ok());
+        const QString firstUndo = **service.rewindUndoCommit(r.path);
+        r.write("a.txt", "second edit\n");
+        QVERIFY(service.rewind(latest.commit, r.path).ok());
+        const QString secondUndo = **service.rewindUndoCommit(r.path);
+        QVERIFY(firstUndo != secondUndo);
+        QVERIFY(service.undoRewind(r.path).ok());
+        QCOMPARE(r.read("a.txt"), QByteArray("second edit\n"));
+
+        for (int i = 0; i < turns::kRetainedCount; ++i) latest = *service.takeSnapshot(pane, r.path);
+        r.write("a.txt", "edit\n");
+        QVERIFY(service.rewind(latest.commit, r.path).ok());
+        const QString undo = **service.rewindUndoCommit(r.path);
+        const auto listed = *service.list(r.path);
+        QCOMPARE(listed.size(), turns::kRetainedCount);
+        for (const auto& s : listed) QVERIFY(s.commit != undo);
+        QVERIFY(service.prune(r.path).ok());
+        QCOMPARE(*service.list(r.path), listed);
+        QCOMPARE(**service.rewindUndoCommit(r.path), undo);
+        QVERIFY(service.takeSnapshot(pane, r.path).ok());
+        QCOMPARE(service.list(r.path)->size(), turns::kRetainedCount);
+        QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+    }
+
+    void rewindAndUndoInALinkedWorktreeLeaveTheMainCheckoutAlone() {
+        Repo r;
+        seedRewind(r);
+        QTemporaryDir other;
+        const QString wtPath = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        r.git({"worktree", "add", "-q", "-b", "feature", wtPath});
+        r.write("a.txt", "main edit\n");
+        r.write("main-only.txt", "main new\n");
+        const QByteArray mainIndex = r.indexBytes();
+        const QString mainStatus = r.status();
+        turns::SnapshotService service;
+        const auto s = *service.takeSnapshot(newPane(), wtPath);
+        const QStringList mainRefs = r.refs();
+        Repo wt(false);
+        wt.path = wtPath;
+        makeTurnEdits(wt);
+        QVERIFY(service.rewind(s.commit, wtPath).ok());
+        QCOMPARE(wt.read("a.txt"), QByteArray("a original\n"));
+        QVERIFY(!wt.exists("new"));
+        QVERIFY(service.rewindUndoCommit(wtPath)->has_value());
+        QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        QCOMPARE(r.read("a.txt"), QByteArray("main edit\n"));
+        QCOMPARE(r.status(), mainStatus);
+        QCOMPARE(r.indexBytes(), mainIndex);
+        QCOMPARE(r.refs(), mainRefs);
+        QVERIFY(service.undoRewind(wtPath).ok());
+        QCOMPARE(wt.read("a.txt"), QByteArray("a agent edit\n"));
+        QCOMPARE(wt.read("new/dir/created.txt"), QByteArray("created\n"));
+        QCOMPARE(r.status(), mainStatus);
+        QCOMPARE(r.refs(), mainRefs);
+    }
+
+    void rewindOfMoreFilesThanOneBatch() {
+        Repo r;
+        seedRewind(r);
+        QStringList names;
+        for (int i = 1; i <= 7; ++i) names << QString("many/file%1.txt").arg(i);
+        for (const QString& n : names) r.write(n, ("original " + n + "\n").toUtf8());
+        r.commitAll("many");
+        RecordingRunner rec;
+        turns::SnapshotService service(rec.runner(), 3);
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        for (int i = 0; i < 5; ++i) r.write(names[i], "edited\n");
+        r.remove(names[5]);
+        r.remove(names[6]);
+        r.write("many/created.txt", "created\n");
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        for (const QString& n : names) QCOMPARE(r.read(n), ("original " + n + "\n").toUtf8());
+        QVERIFY(!r.exists("many/created.txt"));
+        QVERIFY(service.changesSinceSnapshot(s.commit, r.path)->isEmpty());
+        QList<int> sizes;
+        QSet<QString> restored;
+        for (const auto& call : rec.checkoutIndexCalls()) {
+            sizes << call.size() - 3;
+            for (const QString& p : call.mid(3)) restored.insert(p);
+        }
+        QCOMPARE(sizes, (QList<int>{3, 3, 1}));
+        QCOMPARE(restored, QSet<QString>(names.begin(), names.end()));
+        // Every git call the service made skipped optional locks.
+        for (const auto& o : *rec.options) QVERIFY(!o.optionalLocks);
+    }
+
+    void failedCheckoutLeavesCreatedFilesAndTheUndoRef() {
+        Repo r;
+        seedRewind(r);
+        RecordingRunner rec;
+        rec.failCheckoutIndex = true;
+        turns::SnapshotService service(rec.runner());
+        const auto s = *service.takeSnapshot(newPane(), r.path);
+        makeTurnEdits(r);
+        const auto failed = service.rewind(s.commit, r.path);
+        QVERIFY(!failed.ok());
+        QVERIFY(failed.error.message().contains("simulated failure"));
+        QCOMPARE(r.read("new/dir/created.txt"), QByteArray("created\n"));
+        QCOMPARE(r.read("a.txt"), QByteArray("a agent edit\n"));
+        QVERIFY(service.rewindUndoCommit(r.path)->has_value());
+    }
+
+    void rewindWhereADirectoryReplacedASnapshotFileAndBack() {
+        Repo r;
+        seedRewind(r);
+        turns::SnapshotService service;
+        auto s = *service.takeSnapshot(newPane(), r.path);
+        r.remove("b.txt");
+        r.write("b.txt/inner/one.txt", "inside\n");
+        r.write("b.txt/two.txt", "inside\n");
+        r.write("other/created.txt", "elsewhere\n");
+        QVERIFY(!turns::restoreBlocker({"b.txt"}, {"b.txt/inner/one.txt", "b.txt/two.txt"}, r.path));
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        QCOMPARE(r.read("b.txt"), QByteArray("b\n"));
+        QVERIFY(!r.exists("other"));
+        QVERIFY(service.changesSinceSnapshot(s.commit, r.path)->isEmpty());
+        QVERIFY(service.undoRewind(r.path).ok());
+        QCOMPARE(r.read("b.txt/inner/one.txt"), QByteArray("inside\n"));
+        QCOMPARE(r.read("other/created.txt"), QByteArray("elsewhere\n"));
+
+        Repo d;
+        seedRewind(d);
+        d.write("dir/deep.txt", "deep\n");
+        d.commitAll("dir");
+        s = *service.takeSnapshot(newPane(), d.path);
+        d.remove("dir");
+        d.write("dir", "now a file\n");
+        QVERIFY(service.rewind(s.commit, d.path).ok());
+        QCOMPARE(d.read("dir/deep.txt"), QByteArray("deep\n"));
+        QVERIFY(service.changesSinceSnapshot(s.commit, d.path)->isEmpty());
+    }
+
+    void createdPathsInTheWay() {
+        QCOMPARE(turns::createdPathsInTheWay({"b.txt/inner/one.txt", "b.txt/two.txt", "dir", "other/x.txt", "b.txtx/y"},
+                                             {"b.txt", "dir/deep.txt", "a.txt"}),
+                 (QSet<QString>{"b.txt/inner/one.txt", "b.txt/two.txt", "dir"}));
+        QVERIFY(turns::createdPathsInTheWay({"new.txt"}, {}).isEmpty());
+    }
+
+    void rewindRefusesWhenBlocked() {
+        // A created directory where a file goes back holds an ignored file.
+        {
+            Repo r;
+            seedRewind(r);
+            turns::SnapshotService service;
+            const auto s = *service.takeSnapshot(newPane(), r.path);
+            r.write("a.txt", "a agent edit\n");
+            r.remove("b.txt");
+            r.write("b.txt/created.txt", "created\n");
+            r.write("b.txt/nested/debug.log", "ignored\n");
+            r.write("other/created.txt", "created\n");
+            const auto before = r.fileBytes();
+            const QStringList refsBefore = r.refs();
+            const auto refused = service.rewind(s.commit, r.path);
+            QCOMPARE(refused.error.kind, git::Error::RestoreBlocked);
+            QCOMPARE(refused.error.path, QString("b.txt"));
+            QVERIFY(refused.error.isDirectory);
+            const QString m = refused.error.message();
+            QVERIFY(m.contains("\"b.txt\"") && m.contains("Move or remove") && m.contains("Nothing was changed"));
+            QVERIFY(!m.contains(QChar(0x2014)) && !m.contains(QChar(0x2013)));
+            QCOMPARE(r.fileBytes(), before);
+            QCOMPARE(r.refs(), refsBefore);
+        }
+        // A refused rewind leaves an older undo ref as it was.
+        {
+            Repo r;
+            seedRewind(r);
+            turns::SnapshotService service;
+            const auto s = *service.takeSnapshot(newPane(), r.path);
+            r.write("a.txt", "a agent edit\n");
+            QVERIFY(service.rewind(s.commit, r.path).ok());
+            const QString older = **service.rewindUndoCommit(r.path);
+            r.remove("b.txt");
+            r.write("b.txt/debug.log", "ignored\n");
+            const auto before = r.fileBytes();
+            QCOMPARE(service.rewind(s.commit, r.path).error.kind, git::Error::RestoreBlocked);
+            QCOMPARE(r.fileBytes(), before);
+            QCOMPARE(**service.rewindUndoCommit(r.path), older);
+        }
+        // An ignored file stands where a directory goes back.
+        {
+            Repo r;
+            seedRewind(r);
+            r.write(".gitignore", "*.log\nignored-file\n");
+            r.commitAll("ignore");
+            r.write("ignored-file/deep.txt", "deep\n");
+            r.git({"add", "-f", "ignored-file/deep.txt"});
+            r.git({"commit", "-q", "-m", "tracked under ignored name"});
+            turns::SnapshotService service;
+            const auto s = *service.takeSnapshot(newPane(), r.path);
+            r.remove("ignored-file");
+            r.write("ignored-file", "now an ignored file\n");
+            const auto before = r.fileBytes();
+            const auto refused = service.rewind(s.commit, r.path);
+            QCOMPARE(refused.error.kind, git::Error::RestoreBlocked);
+            QCOMPARE(refused.error.path, QString("ignored-file"));
+            QVERIFY(!refused.error.isDirectory);
+            QCOMPARE(r.fileBytes(), before);
+            QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        }
+    }
+
+    void restoreBlockerNamesTheFirstUncreatedOccupant() {
+        Repo r;
+        seedRewind(r);
+        r.write("dir/ignored.log", "x\n");
+        r.write("file", "x\n");
+        QCOMPARE(turns::restoreBlocker({"dir"}, {}, r.path)->path, QString("dir"));
+        QCOMPARE(turns::restoreBlocker({"file/inner.txt"}, {}, r.path)->path, QString("file"));
+        QVERIFY(!turns::restoreBlocker({"file/inner.txt"}, {"file"}, r.path));
+        QVERIFY(!turns::restoreBlocker({"a.txt", "missing/x.txt"}, {}, r.path));
+    }
+
+    void undoRewindRefusesWhenBlocked() {
+        {
+            Repo r;
+            seedRewind(r);
+            turns::SnapshotService service;
+            const auto s = *service.takeSnapshot(newPane(), r.path);
+            r.write("new/created.txt", "created\n");
+            QVERIFY(service.rewind(s.commit, r.path).ok());
+            const QString undo = **service.rewindUndoCommit(r.path);
+            r.write(".gitignore", "*.log\nnew\n");
+            r.git({"commit", "-q", "-am", "ignore new"});
+            r.write("new", "in the way\n");
+            const auto before = r.fileBytes();
+            const auto refused = service.undoRewind(r.path);
+            QCOMPARE(refused.error.kind, git::Error::RestoreBlocked);
+            QCOMPARE(refused.error.path, QString("new"));
+            QVERIFY(!refused.error.isDirectory);
+            QCOMPARE(r.fileBytes(), before);
+            QCOMPARE(**service.rewindUndoCommit(r.path), undo);
+        }
+        {
+            Repo r;
+            seedRewind(r);
+            turns::SnapshotService service;
+            const auto s = *service.takeSnapshot(newPane(), r.path);
+            r.write("made.txt", "created\n");
+            QVERIFY(service.rewind(s.commit, r.path).ok());
+            const QString undo = **service.rewindUndoCommit(r.path);
+            r.write("made.txt/debug.log", "ignored\n");
+            const auto refused = service.undoRewind(r.path);
+            QCOMPARE(refused.error.path, QString("made.txt"));
+            QVERIFY(refused.error.isDirectory);
+            QCOMPARE(**service.rewindUndoCommit(r.path), undo);
+        }
+    }
+
+    void rewindUpdateTurnMarks() {
+        auto rewound = [](const Repo& r, turns::SnapshotService& service, const QString& pane) {
+            seedRewind(r);
+            const auto s = *service.takeSnapshot(pane, r.path);
+            r.write("a.txt", "a agent edit\n");
+            return service.rewind(s.commit, r.path).ok();
+        };
+        const QString pane = newPane();
+        {
+            Repo r;
+            turns::SnapshotService service;
+            QVERIFY(rewound(r, service, pane));
+            const auto undo = *service.rewindUndoCommit(r.path);
+            service.markRewindUpdateTurn(pane, r.path);
+            QVERIFY(service.takeSnapshot(pane, r.path).ok());
+            QCOMPARE(*service.rewindUndoCommit(r.path), undo);
+            QVERIFY(service.takeSnapshot(pane, r.path).ok());
+            QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        }
+        {
+            Repo r;
+            turns::SnapshotService service;
+            QVERIFY(rewound(r, service, pane));
+            service.markRewindUpdateTurn(pane, r.path);
+            QVERIFY(service.takeSnapshot(newPane(), r.path).ok());  // another pane's turn
+            QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        }
+        {
+            Repo r;
+            turns::SnapshotService service;
+            QVERIFY(rewound(r, service, pane));
+            service.markRewindUpdateTurn(pane, r.path);
+            service.clearRewindUpdateTurn(pane, r.path);
+            QVERIFY(service.takeSnapshot(pane, r.path).ok());
+            QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        }
+        {
+            Repo r, other(false);
+            turns::SnapshotService service;
+            QVERIFY(rewound(r, service, pane));
+            service.markRewindUpdateTurn(pane, other.path);
+            QVERIFY(service.takeSnapshot(pane, r.path).ok());
+            QVERIFY(!service.rewindUndoCommit(r.path)->has_value());
+        }
+    }
+
+    // MARK: - Changes pane decisions
+
+    void rewindDecisionsAndWording() {
+        using namespace changes::rewind;
+        using changes::Scope;
+        QVERIFY(!showsRewind(Scope::Uncommitted, true, 3));
+        QVERIFY(showsRewind(Scope::ThisTurn, true, 1));
+        QVERIFY(showsRewind(Scope::ThisSession, true, 2));
+        QVERIFY(!showsRewind(Scope::ThisTurn, true, 0));
+        QVERIFY(!showsRewind(Scope::ThisSession, false, 0));
+        QCOMPARE(counts(QList<FileStatus>{FileStatus::Modified, FileStatus::Deleted, FileStatus::Added, FileStatus::Added, FileStatus::Modified}),
+                 (Counts{3, 2}));
+        const QString turn = confirmationMessage({3, 1}, Scope::ThisTurn);
+        QVERIFY(turn.startsWith("3 files will be restored and 1 file will be deleted, putting the working tree back to how it was when this turn started."));
+        QVERIFY(turn.contains("Commits made since are not undone"));
+        QVERIFY(turn.contains("The agent's conversation still assumes its edits exist, so it should be told."));
+        QVERIFY(confirmationMessage({1, 0}, Scope::ThisSession).startsWith("1 file will be restored and 0 files will be deleted"));
+        QVERIFY(confirmationMessage({1, 0}, Scope::ThisSession).contains("when this session started."));
+        QCOMPARE(confirmationTitle(Scope::ThisTurn), QString("Rewind This Turn?"));
+        QCOMPARE(confirmationTitle(Scope::ThisSession), QString("Rewind This Session?"));
+
+        QCOMPARE(agentPrompt(Scope::ThisTurn, {"a.txt", "src/b.swift"}, {"new.txt"}),
+                 QString("The user rewound the working tree to how it was when this turn started.\n\n"
+                         "Files restored to how they were then:\n- a.txt\n- src/b.swift\n\n"
+                         "Files deleted (created since then):\n- new.txt\n\n"
+                         "Commits made since were not undone, so reverted content shows as uncommitted changes.\n\n"
+                         "Do not assume your earlier edits exist. Re-read files before continuing."));
+        QVERIFY(agentPrompt(Scope::ThisSession, {"a.txt"}, {}).startsWith("The user rewound the working tree to how it was when this session started."));
+        QVERIFY(!agentPrompt(Scope::ThisTurn, {"a.txt"}, {}).contains("Files deleted"));
+        QVERIFY(agentPrompt(Scope::ThisTurn, {}, {"new.txt"}).contains("Files deleted (created since then):\n- new.txt\n\n"));
+        const QString neither = agentPrompt(Scope::ThisTurn, {}, {});
+        QVERIFY(!neither.contains("Files") && !neither.contains("\n\n\n"));
+        QStringList restored, deleted;
+        for (int i = 1; i <= 23; ++i) restored << QString("r%1.txt").arg(i);
+        for (int i = 1; i <= 20; ++i) deleted << QString("d%1.txt").arg(i);
+        const QString capped = agentPrompt(Scope::ThisTurn, restored, deleted);
+        QVERIFY(capped.contains("- r20.txt\n- and 3 more\n\n"));
+        QVERIFY(!capped.contains("r21.txt"));
+        QVERIFY(capped.contains("- d20.txt\n\n"));
+        QCOMPARE(undoAgentPrompt(), QString("The user undid the rewind. The working tree is back to how it was just before the rewind. "
+                                            "Re-read files before continuing."));
+        const QString pane = newPane();
+        QCOMPARE(undoPromptPane(Record{pane, true}), pane);
+        QCOMPARE(undoPromptPane(Record{pane, false}), QString());
+        QCOMPARE(undoPromptPane(std::nullopt), QString());
+
+        for (Action action : {Action::Rewind, Action::Undo}) {
+            const QString name = action == Action::Rewind ? "Rewind" : "Undo Rewind";
+            QCOMPARE(availability(action, AgentState::Working),
+                     (Availability{false, "The agent is still working. " + name + " is available when it stops."}));
+            QCOMPARE(availability(action, AgentState::Ready),
+                     (Availability{false, "The agent is waiting for input. " + name + " is available when it stops."}));
+            QVERIFY(availability(action, AgentState::Done).isEnabled);
+            QCOMPARE(availability(action, std::nullopt), availability(action, AgentState::Idle));
+        }
+        QCOMPARE(availability(Action::Rewind, AgentState::Idle).toolTip, QString("Put the working tree back to how it was at this scope's start"));
+    }
+
+    void scopesAndSources() {
+        using namespace changes;
+        QCOMPARE(allScopes().size(), 3);
+        QStringList titles;
+        for (Scope s : allScopes()) titles << title(s);
+        QCOMPARE(titles, (QStringList{"Uncommitted", "This turn", "This session"}));
+        QVERIFY(Source::uncommitted().offersScopes());
+        QVERIFY(!Source::branch("main").offersScopes());
+        for (Scope s : allScopes()) {
+            QCOMPARE(shownSource(Source::uncommitted(), s), source(s));
+            QCOMPARE(shownSource(Source::branch("main"), s), Source::branch("main"));
+        }
+        QCOMPARE(Source::branch("main").tabTitle(), QString("Changes vs main"));
+        QVERIFY(source(Scope::ThisTurn).commentIntro().contains("turn"));
+        QVERIFY(source(Scope::ThisSession).commentIntro().contains("session"));
+        Section section;
+        section.path = "a.txt";
+        QCOMPARE(stageAction(section, Source::uncommitted()), StageAction::Stage);
+        QCOMPARE(stageAction(section, source(Scope::ThisTurn)), StageAction::None);
+        section.isFullyStaged = true;
+        QCOMPARE(stageAction(section, Source::uncommitted()), StageAction::Unstage);
+        section.isConflicted = true;
+        QCOMPARE(stageAction(section, Source::uncommitted()), StageAction::None);
+        QCOMPARE(showOnAgentDone("TAB"), ShowOnAgentDone::Tab);
+        QCOMPARE(showOnAgentDone("popup"), ShowOnAgentDone::Split);
+        QCOMPARE(placement(ShowOnAgentDone::Split, false, 4, 4), Placement::Tab);
+        QCOMPARE(placement(ShowOnAgentDone::Split, true, 4, 4), Placement::Reuse);
+        QCOMPARE(placement(ShowOnAgentDone::Off, true, 1, 4), Placement::None);
+    }
+
+    void sectionStatesAndReconcile() {
+        using namespace changes;
+        auto section = [](const QString& path, const QString& diff) {
+            Section s;
+            s.path = path;
+            s.diff = diff;
+            return s;
+        };
+        QString big = "@@ -0,0 +1,501 @@\n";
+        for (int i = 0; i < 501; ++i) big += "+x\n";
+        const QList<Section> first{section("a.txt", "@@ -1 +1 @@\n-a\n+b\n"), section("package-lock.json", "@@ -1 +1 @@\n-a\n+b\n"),
+                                   section("big.txt", big)};
+        SectionStates states;
+        states.update(first, {});
+        QVERIFY(!states.state("a.txt").isCollapsed);
+        QVERIFY(states.state("package-lock.json").isCollapsed);
+        QVERIFY(states.state("big.txt").isCollapsed);
+        states.setViewed(true, "a.txt");
+        QVERIFY(states.state("a.txt").isCollapsed && states.state("a.txt").isViewed);
+        QList<Section> second{section("a.txt", "@@ -1 +1 @@\n-a\n+c\n"), section("new.txt", "@@ -0,0 +1 @@\n+n\n")};
+        const auto changed = SectionStates::contentChangedPaths(first, second);
+        QCOMPARE(changed, QSet<QString>{"a.txt"});
+        states.update(second, changed);
+        QVERIFY(!states.state("a.txt").isViewed && !states.state("a.txt").isCollapsed);
+        QVERIFY(!states.state("big.txt").isCollapsed);  // forgotten, back to the default
+
+        const auto plan = ReconcilePlan::make(first, second);
+        QCOMPARE(plan.steps, (QList<ReconcilePlan::Step>{{ReconcilePlan::Rebuild, "a.txt"}, {ReconcilePlan::Insert, "new.txt"}}));
+        QCOMPARE(plan.removed, (QStringList{"package-lock.json", "big.txt"}));
+        QVERIFY(ReconcilePlan::make(second, second).isNoOp());
+
+        QVERIFY(!fileListTotal({FileListRow{"a", FileStatus::Modified, gitdiff::Counts{1, 1}}}));
+        QCOMPARE(*fileListTotal({FileListRow{"a", FileStatus::Modified, gitdiff::Counts{100, 30}},
+                                 FileListRow{"b", FileStatus::Unmerged, std::nullopt},
+                                 FileListRow{"c", FileStatus::Added, gitdiff::Counts{20, 4}}}),
+                 QString("3 files, +120 -34"));
+    }
+
+    void loadEachScope() {
+        Repo r;
+        seedRewind(r);
+        turns::SnapshotService service;
+        const QString pane = newPane();
+        // No snapshot yet: the snapshot scopes say so rather than show nothing.
+        auto turn = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisTurn, pane, {}, service);
+        QVERIFY(turn.ok());
+        QVERIFY(turn->noSnapshot);
+        const auto s = *service.takeSnapshot(pane, r.path, true);
+        makeTurnEdits(r);
+        r.write("keep.txt", "staged\n");
+        r.git({"add", "keep.txt"});
+
+        const auto uncommitted = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::Uncommitted, pane, {}, service);
+        QStringList p;
+        for (const auto& sec : uncommitted->sections) p << sec.path;
+        QCOMPARE(p, (QStringList{"a.txt", "b.txt", "keep.txt", "new/dir/created.txt"}));
+        QVERIFY(uncommitted->sections[2].isFullyStaged);
+        QCOMPARE(uncommitted->sections[3].status, FileStatus::Untracked);
+
+        turn = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisTurn, pane, {}, service);
+        QCOMPARE(turn->snapshot->commit, s.commit);
+        QCOMPARE(changes::rewind::counts(turn->sections), (changes::rewind::Counts{3, 1}));
+        QVERIFY(!turn->hasRewindUndo);
+        QVERIFY(service.rewind(s.commit, r.path).ok());
+        const auto session = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisSession, pane, {}, service);
+        QVERIFY(session->sections.isEmpty());
+        QVERIFY(session->hasRewindUndo);
+        // A failed status is an error, never an empty list.
+        Repo plain(false);
+        QVERIFY(!changes::load(plain.path, changes::Source::uncommitted(), changes::Scope::Uncommitted, {}, {}, service).ok());
+    }
+
+    void branchScopeLoad() {
+        Repo r;
+        r.write("README", "base\n");
+        r.commitAll("init");
+        r.git({"checkout", "-q", "-b", "feature"});
+        r.write("feature.txt", "hello\n");
+        r.commitAll("work");
+        turns::SnapshotService service;
+        const auto loaded = changes::load(r.path, changes::Source::branch("main"), changes::Scope::ThisTurn, {}, {}, service);
+        QCOMPARE(loaded->sections.size(), 1);
+        QCOMPARE(loaded->sections[0].status, FileStatus::Added);
+        QVERIFY(loaded->sections[0].diff.contains("+hello"));
+    }
+
+    // MARK: - Files changed this turn (AgentDashboardTurnFilesTests)
+
+    void changedFilesStoreRules() {
+        using turns::ChangedFilesStore;
+        using U = ChangedFilesStore::Update;
+        QCOMPARE(ChangedFilesStore::update(AgentState::Done, AgentState::Working), U::Remove);
+        QCOMPARE(ChangedFilesStore::update(AgentState::Idle, AgentState::Working), U::Remove);
+        QCOMPARE(ChangedFilesStore::update(AgentState::Working, AgentState::Ready), U::Recompute);
+        QCOMPARE(ChangedFilesStore::update(AgentState::Ready, AgentState::Done), U::Recompute);
+        QCOMPARE(ChangedFilesStore::update(AgentState::Done, AgentState::Idle), U::Remove);
+        QCOMPARE(ChangedFilesStore::update(AgentState::Working, AgentState::Working), U::None);
+        QCOMPARE(ChangedFilesStore::update(AgentState::Ready, AgentState::Working), U::None);
+
+        auto result = [](QStringList files, double finished, const QString& root = "/repo") {
+            turns::PaneTurnFiles r;
+            r.repositoryRoot = root;
+            for (const QString& f : files) r.files << turns::ChangedFile{root, f, FileStatus::Modified};
+            r.finishedAt = at(finished);
+            r.turnStartedAt = at(50);
+            return r;
+        };
+        const QString a = newPane(), b = newPane();
+        ChangedFilesStore store;
+        store.land(result({"a.swift"}, 100), a, AgentState::Working, at(50));
+        QVERIFY(store.entries().isEmpty());  // moved on while it ran
+        store.land(result({"a.swift"}, 100), a, AgentState::Done, at(60));
+        QVERIFY(store.entries().isEmpty());  // a later turn started
+        store.land(result({"a.swift", "shared.swift"}, 100), a, AgentState::Done, at(50));
+        store.land(result({"shared.swift", "b.swift"}, 200), b, AgentState::Ready, at(50));
+        const auto row = turns::AgentRowFiles::make({a, b}, store);
+        QCOMPARE(row.count, 3);
+        QCOMPARE(row.paneId, b);
+        // The same path in another checkout is another file.
+        store.land(result({"a.swift"}, 300, "/other"), a, AgentState::Done, at(50));
+        QCOMPARE(turns::AgentRowFiles::make({a, b}, store).count, 3);
+        QCOMPARE(turns::AgentRowFiles::make({a, b}, store).paneId, a);
+        store.remove(a);
+        store.keepOnly({});
+        QVERIFY(store.entries().isEmpty());
+        QCOMPARE(turns::AgentRowFiles::make({a}, store), turns::AgentRowFiles{});
+    }
+
+    void computeListsFilesSinceTheTurnsSnapshot() {
+        Repo r;
+        r.write("edit.txt", "a\n");
+        r.write("gone.txt", "b\n");
+        r.commitAll("initial");
+        turns::SnapshotService service;
+        const QString a = newPane();
+        const QDateTime started = QDateTime::currentDateTimeUtc().addMSecs(-5);
+        QVERIFY(service.takeSnapshot(a, r.path).ok());
+        r.write("edit.txt", "a changed\n");
+        r.write("new.txt", "new\n");
+        r.remove("gone.txt");
+        const auto result = turns::ChangedFilesStore::compute(a, r.path, started, QDateTime::currentDateTimeUtc(), service);
+        QCOMPARE(result.repositoryRoot, r.path);
+        QStringList p;
+        QList<FileStatus> st;
+        for (const auto& f : result.files) {
+            p << f.path;
+            st << f.status;
+        }
+        QCOMPARE(p, (QStringList{"edit.txt", "gone.txt", "new.txt"}));
+        QCOMPARE(st, (QList<FileStatus>{FileStatus::Modified, FileStatus::Deleted, FileStatus::Added}));
+        QCOMPARE(result.files[0].absolutePath(), r.file("edit.txt"));
+        QVERIFY(turns::ChangedFilesStore::compute(a, r.path, QDateTime(), QDateTime::currentDateTimeUtc(), service).files.isEmpty());
+        QVERIFY(turns::ChangedFilesStore::compute(a, r.path, started.addSecs(60), QDateTime::currentDateTimeUtc(), service).files.isEmpty());
+        QVERIFY(turns::ChangedFilesStore::compute(newPane(), r.path, started, QDateTime::currentDateTimeUtc(), service).files.isEmpty());
+    }
+};
+
+QTEST_GUILESS_MAIN(GitTests)
+#include "git_tests.moc"
