@@ -1,5 +1,6 @@
 #include "automation.h"
 
+#include "approvals.h"
 #include "ipcserver.h"
 #include "telemetrycore.h"
 #include "terminalview.h"
@@ -583,12 +584,31 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
     }
 
     if (action == "show_diff") {
-        const QString path = r.value("path").toString();
-        if (!path.startsWith('/') || !r.value("old").isString() || !r.value("new").isString()) return invalid();
-        // No approval desk in this build yet: answering with an error makes
-        // both edit-gate clients fall back to the agent's own prompt, rather
-        // than approving anything silently.
-        return c->reply(fail("The approval desk is not available in this build yet"));
+        const QString raw = r.value("path").toString();
+        if (!raw.startsWith('/') || !r.value("old").isString() || !r.value("new").isString()) return invalid();
+        // validatedDiffPath: absolute, symlinks resolved, may not exist yet,
+        // but not a directory.
+        const QString path = approval::canonical(raw);
+        if (QFileInfo(path).isDir()) return invalid();
+        const QString oldText = r.value("old").toString(), newText = r.value("new").toString();
+        if (oldText.isEmpty() && newText.isEmpty()) {
+            emit openFileRequested(path);
+            return c->reply(ok());
+        }
+        // An unparseable pane id makes the request unscoped, not invalid.
+        const QString scope = isUuid(paneId) ? paneId : QString();
+        if (!m_desk) return c->reply(fail("The approval desk is not available"));
+        QPointer<IpcConnection> conn(c);
+        const int id = m_desk->request(scope, path, oldText, newText, [conn](bool accepted) {
+            if (conn) conn->reply({{"ok", true}, {"accepted", accepted}});
+        });
+        if (id > 0 && conn) {
+            // Parked: answer when a person decides, or drop the entry if the
+            // hook process dies first.
+            connect(c, &IpcConnection::hungUp, this, [this, id] { m_desk->withdraw(id); });
+            c->watchForHangup();
+        }
+        return;
     }
 
     if (action == "worktree_list" || action == "worktree_remove" || action == "worktree_prune")
@@ -611,4 +631,24 @@ void Automation::setRateOverrides(const QVariantMap& overrides) {
     }
     m_rates = telemetry::withOverrides(telemetry::defaultRates(), extra);
     emit agentRowsChanged();
+}
+
+void Automation::setApprovalDesk(ApprovalDesk* desk) {
+    m_desk = desk;
+    connect(desk, &ApprovalDesk::decision, this, &Automation::emitDiffEvent);
+    connect(desk, &ApprovalDesk::parkedChanged, this, [this](const QString& paneId, bool parked) {
+        if (TerminalView* v = pane(paneId)) v->agent()->approvalParked(parked);
+    });
+    desk->setWorktreeResolver([this](const QString& paneId) -> QString {
+        // A linked worktree's root holds a .git *file* pointing at the main
+        // repository; walk up from the pane's directory to find one.
+        TerminalView* v = pane(paneId);
+        if (!v) return {};
+        QDir dir(v->workingDirectory());
+        while (true) {
+            const QFileInfo git(dir.filePath(".git"));
+            if (git.exists()) return git.isFile() ? dir.absolutePath() : QString();
+            if (!dir.cdUp()) return {};
+        }
+    });
 }

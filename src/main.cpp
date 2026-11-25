@@ -1,6 +1,9 @@
 // Cortland: a terminal built for AI agents.
 
 #include <QCommandLineParser>
+#include <QDir>
+#include <QFileInfo>
+#include <QSaveFile>
 #include <QFile>
 #include <QGuiApplication>
 #include <QIcon>
@@ -13,6 +16,7 @@
 #include <QtQml>
 
 #include "agentinstaller.h"
+#include "approvals.h"
 #include "automation.h"
 #include "config.h"
 #include "ipcserver.h"
@@ -24,6 +28,23 @@
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
+
+// One word, owner-only, replaced atomically; never through a symlink.
+static void writeApprovalModeFile(const QString& mode) {
+    const QString path = QDir::homePath() + "/.config/cortland/approval-mode";
+    QFile existing(path);
+    if (!QFileInfo(path).isSymLink() && existing.open(QIODevice::ReadOnly) &&
+        existing.readAll().trimmed() == mode.toUtf8())
+        return;
+    existing.close();
+    if (QFileInfo(path).isSymLink()) QFile::remove(path);
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return;
+    f.write(mode.toUtf8() + "\n");
+    f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    f.commit();
+}
 
 int main(int argc, char* argv[]) {
     // GTK's accessibility bridge, loaded with the desktop's platform theme,
@@ -118,6 +139,28 @@ int main(int argc, char* argv[]) {
     auto applyRates = [&] { automation.setRateOverrides(config.value("telemetry", "rates").toMap()); };
     QObject::connect(&config, &Config::changed, &automation, applyRates);
     applyRates();
+
+    ApprovalDesk desk;
+    automation.setApprovalDesk(&desk);
+    auto applyApproval = [&] {
+        const QVariantMap a = config.section("approval");
+        const QString mode = config.approvalMode();
+        approval::Policy policy;
+        policy.globalAuto = mode != "ask";
+        for (const QVariant& v : a.value("auto_allow").toList()) policy.autoAllow << v.toString();
+        for (const QVariant& v : a.value("always_ask").toList()) policy.alwaysAsk << v.toString();
+        policy.worktreeAutoApprove = a.value("worktree_auto_approve").toBool();
+        desk.setPolicy(policy);
+        desk.setContextLines(config.value("diff", "context_lines", 3).toInt());
+        // The shell wrappers and worker shims read the mode from this file
+        // each time an agent starts (protocol §8.1).
+        writeApprovalModeFile(mode);
+    };
+    QObject::connect(&config, &Config::changed, &desk, applyApproval);
+    applyApproval();
+    // Requests still waiting when Cortland quits: accepted, except always_ask
+    // paths, which are rejected.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &desk, &ApprovalDesk::drainAll);
     Notifier notifier(&automation, &config);
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
@@ -139,6 +182,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("automation", &automation);
     engine.rootContext()->setContextProperty("notifier", &notifier);
     engine.rootContext()->setContextProperty("agentInstaller", &agentInstaller);
+    engine.rootContext()->setContextProperty("approvals", &desk);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

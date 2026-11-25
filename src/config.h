@@ -26,6 +26,7 @@ class Config : public QObject {
     Q_PROPERTY(QStringList shellArgs READ shellArgs NOTIFY changed)
     Q_PROPERTY(QString defaultCwd READ defaultCwd NOTIFY changed)
     Q_PROPERTY(bool shellIntegration READ shellIntegration NOTIFY changed)
+    Q_PROPERTY(QString approvalMode READ approvalMode NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -49,12 +50,22 @@ public:
     QStringList shellArgs() const;
     QString defaultCwd() const { return str("shell", "default_cwd", "~"); }
     bool shellIntegration() const { return flag("shell", "integration", true); }
+    // ask | auto | review | bypass; the legacy "claude-auto" means review and
+    // anything unrecognized means ask.
+    QString approvalMode() const {
+        const QString m = str("approval", "mode", "ask");
+        if (m == "claude-auto") return "review";
+        return QStringList{"ask", "auto", "review", "bypass"}.contains(m) ? m : "ask";
+    }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 
     // Any value by section and key, for settings read elsewhere.
     Q_INVOKABLE QVariant value(const QString& section, const QString& key, const QVariant& fallback = {}) const;
     QVariantMap section(const QString& name) const { return m_values.value(name).toMap(); }
+    // Sets one string key by editing just its line (adding the section or key
+    // when missing), so comments and the rest of the file stay as written.
+    Q_INVOKABLE bool setString(const QString& section, const QString& key, const QString& value);
 
     static QString defaultText();
     // Parses TOML into nested maps; returns false (and sets `error`) on a

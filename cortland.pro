@@ -15,6 +15,7 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 HEADERS += \
     src/agentinstaller.h \
     src/agentstate.h \
+    src/approvals.h \
     src/automation.h \
     src/boxdrawing.h \
     src/ipcserver.h \
@@ -29,6 +30,7 @@ HEADERS += \
     src/ptyprocess.h \
     src/terminalcore.h \
     src/terminalview.h \
+    src/textdiff.h \
     src/theme.h \
     src/translator.h \
     tools/telemetrycore.h
@@ -37,6 +39,7 @@ SOURCES += \
     src/main.cpp \
     src/agentinstaller.cpp \
     src/agentstate.cpp \
+    src/approvals.cpp \
     src/automation.cpp \
     src/boxdrawing.cpp \
     src/ipcserver.cpp \
@@ -51,6 +54,7 @@ SOURCES += \
     src/ptyprocess.cpp \
     src/terminalcore.cpp \
     src/terminalview.cpp \
+    src/textdiff.cpp \
     src/theme.cpp \
     src/translator.cpp \
     tools/telemetrycore.cpp

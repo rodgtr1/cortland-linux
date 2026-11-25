@@ -173,6 +173,9 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("right") }
     Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("up") }
     Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("down") }
+    // The oldest waiting edit: accept or reject from the keyboard.
+    Shortcut { sequence: "Ctrl+Shift+Return"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(true) }
+    Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = true }
@@ -323,6 +326,12 @@ ApplicationWindow {
         return -1
     }
 
+    // An edit waiting for review opens the panel that shows it.
+    Connections {
+        target: approvals
+        function onPendingChanged() { if (approvals.count > 0) win.sidebarVisible = true }
+    }
+
     Connections {
         target: notifier
         function onActivatePane(paneId, token) {
@@ -349,6 +358,12 @@ ApplicationWindow {
         function onCloseRequested(paneId) {
             const i = win.gridIndexFor(paneId)
             if (i >= 0) grids.itemAt(i).removePane(paneId)
+        }
+        function onOpenFileRequested(path) {
+            // cortland-ctl open-diff: read the file in the person's editor.
+            const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
+            const dir = path.substring(0, path.lastIndexOf("/")) || "/"
+            win.openTab(null, dir, "${EDITOR:-nvim} " + quoted)
         }
         function onNewTabRequested(cwd) {
             win.openTab(null, cwd || win.expandHome(config.defaultCwd), "")

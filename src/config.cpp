@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QSaveFile>
 
 #define TOML_EXCEPTIONS 0
@@ -214,4 +215,38 @@ long_running_command = false
 long_running_threshold_seconds = 30
 background_grace_seconds = 0
 )");
+}
+
+bool Config::setString(const QString& section, const QString& key, const QString& value) {
+    QString escaped = value;
+    escaped.replace("\\", "\\\\").replace("\"", "\\\"");
+    const QString line = key + " = \"" + escaped + "\"";
+    QFile f(m_path);
+    QStringList lines;
+    if (f.open(QIODevice::ReadOnly)) lines = QString::fromUtf8(f.readAll()).split('\n');
+    f.close();
+    int start = -1;
+    for (int i = 0; i < lines.size(); ++i)
+        if (lines[i].trimmed() == "[" + section + "]") { start = i; break; }
+    if (start < 0) {
+        if (!lines.isEmpty() && !lines.last().isEmpty()) lines << "";
+        lines << "[" + section + "]" << line << "";
+    } else {
+        int end = int(lines.size());
+        for (int i = start + 1; i < lines.size(); ++i)
+            if (lines[i].trimmed().startsWith('[')) { end = i; break; }
+        const QRegularExpression keyLine("^\\s*" + QRegularExpression::escape(key) + "\\s*=");
+        bool done = false;
+        for (int i = start + 1; i < end && !done; ++i)
+            if (keyLine.match(lines[i]).hasMatch()) { lines[i] = line; done = true; }
+        if (!done) lines.insert(start + 1, line);
+    }
+    // Through a symlink to its target, so a dotfiles repo keeps its link.
+    const QFileInfo info(m_path);
+    QSaveFile out(info.isSymLink() ? info.canonicalFilePath() : m_path);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.write(lines.join('\n').toUtf8());
+    if (!out.commit()) return false;
+    reload();
+    return true;
 }

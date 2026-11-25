@@ -1,0 +1,240 @@
+#include "approvals.h"
+
+#include "textdiff.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QRegularExpression>
+
+namespace approval {
+namespace {
+
+QString expandTilde(const QString& p) {
+    if (p == "~") return QDir::homePath();
+    if (p.startsWith("~/")) return QDir::homePath() + p.mid(1);
+    return p;
+}
+
+// A glob as a regex body, without anchors.
+QString regexBody(const QString& pattern) {
+    QString out;
+    for (int i = 0; i < pattern.size(); ++i) {
+        const QChar c = pattern[i];
+        if (c == '*') {
+            if (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+                // ** spans separators only as a whole segment; foo**bar is a
+                // within-segment wildcard, so it can't widen across folders.
+                const bool before = i == 0 || pattern[i - 1] == '/';
+                const bool after = i + 2 >= pattern.size() || pattern[i + 2] == '/';
+                if (before && after) {
+                    out += ".*";
+                    i += 1;
+                    if (i + 1 < pattern.size() && pattern[i + 1] == '/') ++i;
+                    continue;
+                }
+                out += "[^/]*";
+                ++i;
+                continue;
+            }
+            out += "[^/]*";
+        } else if (c == '?') {
+            out += "[^/]";
+        } else {
+            out += QRegularExpression::escape(QString(c));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+QString canonical(const QString& path) {
+    const QString expanded = expandTilde(path);
+    if (!expanded.startsWith('/')) return expanded;
+    // The file may not exist yet (a new file): resolve the deepest existing
+    // parent and keep the rest as written.
+    QString existing = QDir::cleanPath(expanded);
+    QString rest;
+    while (!QFileInfo::exists(existing) && existing != "/") {
+        rest = "/" + QFileInfo(existing).fileName() + rest;
+        existing = QFileInfo(existing).absolutePath();
+    }
+    const QString resolved = QFileInfo(existing).canonicalFilePath();
+    return QDir::cleanPath((resolved.isEmpty() ? existing : resolved) + rest);
+}
+
+bool isWithin(const QString& path, const QString& root) {
+    if (path == root) return true;
+    return path.startsWith(root.endsWith('/') ? root : root + "/");
+}
+
+GlobResult globMatch(const QString& pattern, const QString& canonicalPath, bool caseInsensitive) {
+    if (pattern.trimmed().isEmpty()) return GlobResult::NoMatch;
+    const QString p = expandTilde(pattern.trimmed());
+    const QString prefix = p.startsWith('/') ? "^" : "(^|/)";
+    QRegularExpression re(prefix + regexBody(p) + "$",
+                          caseInsensitive ? QRegularExpression::CaseInsensitiveOption : QRegularExpression::NoPatternOption);
+    if (!re.isValid()) return GlobResult::Invalid;
+    return re.match(canonicalPath).hasMatch() ? GlobResult::Match : GlobResult::NoMatch;
+}
+
+bool isOverBroad(const QString& pattern) {
+    if (pattern.trimmed().isEmpty()) return true;
+    for (const char* probe : {"/a", "/z/y/x/w.txt", "/home/nobody/.env", "/etc/hosts"})
+        if (globMatch(pattern, QString::fromLatin1(probe), false) != GlobResult::Match) return false;
+    return true;
+}
+
+void SessionApprovals::record(Remember scope, const QString& path) {
+    const QString c = canonical(path);
+    switch (scope) {
+    case Remember::File: files.insert(c); break;
+    case Remember::Folder: folders << QFileInfo(c).absolutePath(); break;
+    case Remember::Session: sessionWide = true; break;
+    case Remember::None: break;
+    }
+}
+
+bool SessionApprovals::allows(const QString& path) const {
+    if (sessionWide) return true;
+    const QString c = canonical(path);
+    if (files.contains(c)) return true;
+    for (const QString& f : folders)
+        if (isWithin(c, f)) return true;
+    return false;
+}
+
+bool isAlwaysAsk(const QString& path, const Policy& policy) {
+    const QString c = canonical(path);
+    // Case-insensitive, and a pattern that fails to compile counts as a
+    // match: this is the security override, so every doubt means asking.
+    for (const QString& pattern : policy.alwaysAsk)
+        if (globMatch(pattern, c, true) != GlobResult::NoMatch) return true;
+    return false;
+}
+
+Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
+                const QString& worktreeRoot) {
+    const QString c = canonical(path);
+    if (isAlwaysAsk(c, policy)) return Decision::Ask;
+    if (session.allows(c)) return Decision::Allow;
+    if (policy.worktreeAutoApprove && !worktreeRoot.isEmpty() && isWithin(c, canonical(worktreeRoot)))
+        return Decision::Allow;
+    // auto_allow grants silence, so it fails the other way: case-sensitive
+    // (Linux paths are), and over-broad or broken patterns are ignored.
+    for (const QString& pattern : policy.autoAllow) {
+        if (isOverBroad(pattern)) {
+            qWarning().noquote() << "Ignoring over-broad auto_allow pattern:" << pattern;
+            continue;
+        }
+        if (globMatch(pattern, c, false) == GlobResult::Match) return Decision::Allow;
+    }
+    return policy.globalAuto ? Decision::Allow : Decision::Ask;
+}
+
+} // namespace approval
+
+// --- desk ------------------------------------------------------------------------------
+
+ApprovalDesk::ApprovalDesk(QObject* parent) : QObject(parent) {}
+
+approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path) const {
+    const QString root = m_policy.worktreeAutoApprove && m_worktreeRoot ? m_worktreeRoot(paneId) : QString();
+    return approval::decide(path, m_policy, m_session.value(paneId), root);
+}
+
+int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
+                          Completion completion) {
+    if (decideFor(paneId, path) == approval::Decision::Allow) {
+        emit decision(path, "accepted");
+        completion(true);
+        return 0;
+    }
+    const int id = m_nextId++;
+    const bool hadParked = countForPane(paneId) > 0;
+    m_entries.append({id, paneId, path, oldText, newText, approval::isAlwaysAsk(path, m_policy), std::move(completion)});
+    emit decision(path, "pending");
+    if (!paneId.isEmpty() && !hadParked) emit parkedChanged(paneId, true);
+    emit pendingChanged();
+    return id;
+}
+
+void ApprovalDesk::finish(int index, bool accepted) {
+    Entry e = m_entries.takeAt(index);
+    emit decision(e.path, accepted ? "accepted" : "rejected");
+    if (!e.paneId.isEmpty() && countForPane(e.paneId) == 0) emit parkedChanged(e.paneId, false);
+    emit pendingChanged();
+    e.completion(accepted);
+}
+
+void ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
+    for (int i = 0; i < m_entries.size(); ++i) {
+        if (m_entries[i].id != id) continue;
+        const QString paneId = m_entries[i].paneId, path = m_entries[i].path;
+        finish(i, accepted);
+        if (!accepted || remember.isEmpty() || remember == "none") return;
+        const approval::Remember scope = remember == "file"     ? approval::Remember::File
+                                       : remember == "folder"   ? approval::Remember::Folder
+                                       : remember == "session"  ? approval::Remember::Session
+                                                                : approval::Remember::None;
+        m_session[paneId].record(scope, path);
+        // A new allowance may cover other waiting requests from the pane.
+        for (int k = m_entries.size() - 1; k >= 0; --k)
+            if (m_entries[k].paneId == paneId && decideFor(paneId, m_entries[k].path) == approval::Decision::Allow)
+                finish(k, true);
+        return;
+    }
+}
+
+void ApprovalDesk::resolveFirst(bool accepted) {
+    if (!m_entries.isEmpty()) resolve(m_entries.first().id, accepted);
+}
+
+void ApprovalDesk::withdraw(int id) {
+    for (int i = 0; i < m_entries.size(); ++i) {
+        if (m_entries[i].id != id) continue;
+        const Entry e = m_entries.takeAt(i);
+        emit decision(e.path, "withdrawn");
+        if (!e.paneId.isEmpty() && countForPane(e.paneId) == 0) emit parkedChanged(e.paneId, false);
+        emit pendingChanged();
+        return;
+    }
+}
+
+void ApprovalDesk::drainAll() {
+    while (!m_entries.isEmpty()) finish(0, !m_entries.first().alwaysAsk);
+}
+
+int ApprovalDesk::countForPane(const QString& paneId) const {
+    int n = 0;
+    for (const Entry& e : m_entries)
+        if (e.paneId == paneId) ++n;
+    return n;
+}
+
+QVariantList ApprovalDesk::pending() const {
+    QVariantList out;
+    for (const Entry& e : m_entries) {
+        const textdiff::Result d = textdiff::diff(e.oldText, e.newText, m_context);
+        QVariantList lines;
+        for (const textdiff::Line& l : d.lines) {
+            const char* kind = l.kind == textdiff::Line::Added     ? "add"
+                             : l.kind == textdiff::Line::Removed   ? "del"
+                             : l.kind == textdiff::Line::Hunk      ? "hunk"
+                                                                   : "ctx";
+            lines << QVariantMap{{"kind", kind}, {"text", l.text}, {"oldLine", l.oldLine}, {"newLine", l.newLine}};
+        }
+        const QFileInfo info(e.path);
+        out << QVariantMap{{"id", e.id},
+                           {"paneId", e.paneId},
+                           {"path", e.path},
+                           {"name", info.fileName()},
+                           {"directory", QString(info.absolutePath()).replace(QDir::homePath(), "~")},
+                           {"isNew", e.oldText.isEmpty()},
+                           {"added", d.added},
+                           {"removed", d.removed},
+                           {"lines", lines},
+                           {"alwaysAsk", e.alwaysAsk}};
+    }
+    return out;
+}

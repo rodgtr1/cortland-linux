@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QSocketNotifier>
+#include <QTimer>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -116,6 +117,26 @@ void IpcConnection::reply(const QJsonObject& response) {
     if (m_fd >= 0) writeAll(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n', 10000);
     close();
     deleteLater();
+}
+
+void IpcConnection::watchForHangup() {
+    if (m_hangupTimer || m_fd < 0) return;
+    m_hangupTimer = new QTimer(this);
+    m_hangupTimer->setInterval(1000);
+    connect(m_hangupTimer, &QTimer::timeout, this, [this] {
+        if (m_fd < 0) {
+            m_hangupTimer->stop();
+            return;
+        }
+        pollfd p{m_fd, 0, 0};
+        if (::poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR))) {
+            m_hangupTimer->stop();
+            close();
+            emit hungUp(this);
+            deleteLater();
+        }
+    });
+    m_hangupTimer->start();
 }
 
 bool IpcConnection::beginStream() {

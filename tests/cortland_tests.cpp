@@ -9,6 +9,8 @@
 
 #include "agentinstaller.h"
 #include "agentstate.h"
+#include "approvals.h"
+#include "textdiff.h"
 #include "boxdrawing.h"
 #include "streamscanner.h"
 #include "config.h"
@@ -303,6 +305,24 @@ private slots:
         QVERIFY(config.error().isEmpty());
     }
 
+    void configSetsOneLine() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        write(path, "# keep me\n[approval]\n# comment\nmode = \"ask\"\nauto_allow = []\n\n[font]\nsize = 12\n");
+        Config config(path);
+        QVERIFY(config.setString("approval", "mode", "auto"));
+        QCOMPARE(config.approvalMode(), QString("auto"));
+        QVERIFY(config.setString("font", "family", "Iosevka"));  // a new key in an existing section
+        QVERIFY(config.setString("theme", "name", "omarchy"));   // a new section
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(f.readAll());
+        QVERIFY(text.startsWith("# keep me\n[approval]\n# comment\nmode = \"auto\"\n"));
+        QVERIFY(text.contains("[font]\nfamily = \"Iosevka\"\nsize = 12"));
+        QVERIFY(text.contains("[theme]\nname = \"omarchy\""));
+        QCOMPARE(config.fontFamily(), QString("Iosevka"));
+    }
+
     // --- session --------------------------------------------------------------------------
 
     void sessionRoundTrips() {
@@ -523,6 +543,87 @@ private slots:
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/usr/bin/x"), QString("/usr/bin/x"));
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/home/a b/x"), QString("'/home/a b/x'"));
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/it's"), QString("'/it'\\''s'"));
+    }
+
+
+    // --- approval desk ----------------------------------------------------------------------
+
+    void approvalGlobs() {
+        using approval::GlobResult;
+        QCOMPARE(approval::globMatch(".env", "/repo/.env", false), GlobResult::Match);
+        QCOMPARE(approval::globMatch(".env", "/repo/x.env", false), GlobResult::NoMatch);
+        QCOMPARE(approval::globMatch("src/**", "/repo/src/a/b.cpp", false), GlobResult::Match);
+        QCOMPARE(approval::globMatch("*.pem", "/repo/keys/a.pem", false), GlobResult::Match);
+        QCOMPARE(approval::globMatch("/etc/*", "/etc/hosts", false), GlobResult::Match);
+        QCOMPARE(approval::globMatch("/etc/*", "/etc/a/b", false), GlobResult::NoMatch);  // * stays in a segment
+        QCOMPARE(approval::globMatch(".ENV", "/repo/.env", true), GlobResult::Match);
+        QVERIFY(approval::isOverBroad("**"));
+        QVERIFY(approval::isOverBroad("*"));
+        QVERIFY(!approval::isOverBroad("src/**"));
+        QVERIFY(approval::isWithin("/wt/a/b", "/wt/a"));
+        QVERIFY(!approval::isWithin("/wt/ab", "/wt/a"));  // a sibling, not inside
+    }
+
+    void approvalPrecedence() {
+        approval::Policy p;
+        approval::SessionApprovals none;
+        QCOMPARE(approval::decide("/repo/a.cpp", p, none), approval::Decision::Ask);
+        p.autoAllow = {"src/**", "**"};  // the over-broad one is ignored
+        QCOMPARE(approval::decide("/repo/src/a.cpp", p, none), approval::Decision::Allow);
+        QCOMPARE(approval::decide("/repo/a.cpp", p, none), approval::Decision::Ask);
+        p.globalAuto = true;
+        QCOMPARE(approval::decide("/repo/a.cpp", p, none), approval::Decision::Allow);
+        // always_ask wins over everything, remembered allowances included.
+        p.alwaysAsk = {".env"};
+        approval::SessionApprovals all;
+        all.record(approval::Remember::Session, "/repo/x");
+        QCOMPARE(approval::decide("/repo/.env", p, all), approval::Decision::Ask);
+        // Worktree auto-approve covers only paths inside the worktree.
+        approval::Policy w;
+        w.worktreeAutoApprove = true;
+        QCOMPARE(approval::decide("/wt/feat/a.cpp", w, none, "/wt/feat"), approval::Decision::Allow);
+        QCOMPARE(approval::decide("/repo/a.cpp", w, none, "/wt/feat"), approval::Decision::Ask);
+    }
+
+    void approvalDeskParksAndRemembers() {
+        ApprovalDesk desk;
+        QSignalSpy parked(&desk, &ApprovalDesk::parkedChanged);
+        QList<bool> answers;
+        const int a = desk.request("pane", "/repo/dir/a.cpp", "x\n", "y\n", [&](bool ok) { answers << ok; });
+        const int b = desk.request("pane", "/repo/dir/b.cpp", "x\n", "y\n", [&](bool ok) { answers << ok; });
+        QVERIFY(a > 0 && b > 0);
+        QCOMPARE(desk.count(), 2);
+        QCOMPARE(parked.count(), 1);  // first request for the pane
+        // Remembering the folder answers the other waiting request too.
+        desk.resolve(a, true, "folder");
+        QCOMPARE(answers, (QList<bool>{true, true}));
+        QCOMPARE(desk.count(), 0);
+        QCOMPARE(parked.count(), 2);  // and the pane is no longer parked
+        // ...and the next edit in that folder is allowed without asking.
+        QCOMPARE(desk.request("pane", "/repo/dir/c.cpp", "x\n", "y\n", [&](bool ok) { answers << ok; }), 0);
+        // A withdrawn request is never answered; drainAll rejects always_ask.
+        approval::Policy p;
+        p.alwaysAsk = {"*.pem"};
+        desk.setPolicy(p);
+        const int w = desk.request("other", "/k/a.pem", "", "k", [&](bool ok) { answers << ok; });
+        desk.withdraw(w);
+        desk.request("other", "/k/b.pem", "", "k", [&](bool ok) { answers << ok; });
+        desk.drainAll();
+        QCOMPARE(answers, (QList<bool>{true, true, true, false}));
+    }
+
+    void textDiffHunks() {
+        const textdiff::Result r = textdiff::diff("a\nb\nc\nd\ne\nf\ng\nh\n", "a\nB\nc\nd\ne\nf\ng\nh\ni\n", 1);
+        QCOMPARE(r.added, 2);
+        QCOMPARE(r.removed, 1);
+        QStringList kinds;
+        for (const auto& l : r.lines)
+            kinds << (l.kind == textdiff::Line::Hunk ? "@" : l.kind == textdiff::Line::Added ? "+"
+                      : l.kind == textdiff::Line::Removed ? "-" : " ");
+        // Two hunks (the changes are far apart), each with one context line.
+        QCOMPARE(kinds.join(""), QString("@ -+ @ +"));
+        QCOMPARE(r.lines[2].text, QString("b"));
+        QCOMPARE(r.lines[3].newLine, 2);
     }
 
 private:

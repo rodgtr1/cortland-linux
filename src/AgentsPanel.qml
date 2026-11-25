@@ -55,9 +55,36 @@ Rectangle {
         font.weight: Font.DemiBold
     }
 
+    // Edits waiting for review, oldest first.
+    Column {
+        id: review
+        anchors.top: heading.bottom
+        anchors.topMargin: approvals.count > 0 ? 10 : 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 10
+        anchors.rightMargin: 10
+        spacing: 8
+        Text {
+            visible: approvals.count > 0
+            text: qsTr("%n edit(s) to review", "", approvals.count)
+            color: appTheme.palette(3)
+            font.pixelSize: 11
+            font.weight: Font.Medium
+        }
+        Repeater {
+            model: approvals.pending
+            delegate: ApprovalCard {
+                required property var modelData
+                request: modelData
+                width: review.width
+            }
+        }
+    }
+
     ListView {
         id: list
-        anchors.top: heading.bottom
+        anchors.top: review.bottom
         anchors.topMargin: 10
         anchors.left: parent.left
         anchors.right: parent.right

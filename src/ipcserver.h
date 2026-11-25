@@ -26,6 +26,11 @@ public:
     // slow or gone.
     bool streamLine(const QJsonObject& event);
     bool closed() const { return m_fd < 0; }
+    // For a request that waits on a person: emits hungUp when the client
+    // closes the connection fully. A half-close (both edit-gate clients send
+    // their request and then shut their write side) doesn't count, only
+    // POLLHUP, which needs both directions closed.
+    void watchForHangup();
 
 signals:
     void requestReady(IpcConnection* connection, const QByteArray& line);
@@ -43,6 +48,7 @@ private:
     bool m_gotRequest = false;
     bool m_streaming = false;
     bool m_tooLarge = false;
+    class QTimer* m_hangupTimer = nullptr;
 };
 
 // Cortland's control socket (docs/protocol.md §1): AF_UNIX at

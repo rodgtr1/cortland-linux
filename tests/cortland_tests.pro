@@ -10,6 +10,8 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 HEADERS += \
     ../src/agentinstaller.h \
     ../src/agentstate.h \
+    ../src/approvals.h \
+    ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/streamscanner.h \
     ../src/config.h \
@@ -24,6 +26,8 @@ SOURCES += \
     cortland_tests.cpp \
     ../src/agentinstaller.cpp \
     ../src/agentstate.cpp \
+    ../src/approvals.cpp \
+    ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/streamscanner.cpp \
     ../src/config.cpp \

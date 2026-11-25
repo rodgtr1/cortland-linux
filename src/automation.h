@@ -10,6 +10,7 @@
 
 #include "telemetrycore.h"
 
+class ApprovalDesk;
 class IpcConnection;
 class TerminalView;
 
@@ -57,6 +58,8 @@ public:
     // over the built-in rate card.
     void setRateOverrides(const QVariantMap& overrides);
 
+    void setApprovalDesk(ApprovalDesk* desk);
+
     // Emits a `diff` event (used by the approval desk).
     void emitDiffEvent(const QString& path, const QString& decision);
 
@@ -67,6 +70,8 @@ signals:
     void focusRequested(const QString& paneId);
     void closeRequested(const QString& paneId);
     void newTabRequested(const QString& cwd);
+    // show_diff with empty old and new: open the file for reading.
+    void openFileRequested(const QString& path);
     void telemetryChanged(const QString& paneId);
     void agentStatesChanged();
     void agentRowsChanged();
@@ -95,4 +100,5 @@ private:
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     int m_nextRequest = 1;
     QString m_currentPaneId;
+    ApprovalDesk* m_desk = nullptr;
 };

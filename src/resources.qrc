@@ -2,6 +2,7 @@
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
         <file alias="AgentsPanel.qml">AgentsPanel.qml</file>
+        <file alias="ApprovalCard.qml">ApprovalCard.qml</file>
         <file alias="PaneGrid.qml">PaneGrid.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>

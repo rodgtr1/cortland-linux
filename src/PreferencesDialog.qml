@@ -70,6 +70,52 @@ Dialog {
 
         Label {
             Layout.fillWidth: true
+            Layout.topMargin: 10
+            text: qsTr("Approvals")
+            font.pixelSize: 15
+            font.weight: Font.DemiBold
+        }
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            opacity: 0.75
+            text: qsTr("How much agents may do without asking. Applies to the next agent started in a pane.")
+        }
+        ButtonGroup { id: modeGroup }
+        Repeater {
+            model: [
+                { mode: "ask", title: qsTr("Ask before changes"),
+                  detail: qsTr("Claude Code edits come to Cortland for review; Codex runs read-only and asks before going further.") },
+                { mode: "auto", title: qsTr("Auto-approve edits inside the workspace"),
+                  detail: qsTr("Edits inside the project directory apply without asking. Anything outside it still asks.") },
+                { mode: "review", title: qsTr("Auto inside the workspace, safety-reviewed"),
+                  detail: qsTr("The same, with requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
+                { mode: "bypass", title: qsTr("Full access (no prompts, no sandbox)"),
+                  detail: qsTr("No boundary and no prompts anywhere.") }
+            ]
+            delegate: RadioButton {
+                required property var modelData
+                Layout.fillWidth: true
+                ButtonGroup.group: modeGroup
+                checked: config.approvalMode === modelData.mode
+                onClicked: config.setString("approval", "mode", modelData.mode)
+                contentItem: Column {
+                    leftPadding: 32
+                    spacing: 2
+                    Label { text: modelData.title }
+                    Label {
+                        width: dialog.availableWidth - 40
+                        text: modelData.detail
+                        opacity: 0.65
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
             Layout.topMargin: 8
             wrapMode: Text.WordWrap
             opacity: 0.6

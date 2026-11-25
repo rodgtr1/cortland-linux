@@ -1,0 +1,120 @@
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QSet>
+#include <QStringList>
+#include <QVariantList>
+#include <functional>
+
+// The approval desk: agent file edits (show_diff from Claude Code's edit gate
+// or Pi's extension) that need a person, decided by the same policy as the
+// Mac app (docs/protocol.md §3.3, §6).
+namespace approval {
+
+// "Approve & remember" scopes; every one lasts until Cortland quits.
+enum class Remember { None, File, Folder, Session };
+
+// Allowances granted through "approve & remember", per pane.
+struct SessionApprovals {
+    bool sessionWide = false;
+    QSet<QString> files;
+    QStringList folders;
+    void record(Remember scope, const QString& path);
+    bool allows(const QString& path) const;
+};
+
+enum class GlobResult { Match, NoMatch, Invalid };
+
+// `**` spans directories, `*` stays within a segment, `?` is one character.
+// A pattern starting with `/` or `~` is anchored to the full path; any other
+// matches on a `/` boundary anywhere in it (`.env`, `Sources/**`).
+GlobResult globMatch(const QString& pattern, const QString& canonicalPath, bool caseInsensitive);
+// ~ expanded, symlinks resolved, . and .. collapsed.
+QString canonical(const QString& path);
+bool isWithin(const QString& path, const QString& root);
+// An auto_allow pattern that would match every path is ignored, so a typo
+// can never become a blanket approval.
+bool isOverBroad(const QString& pattern);
+
+struct Policy {
+    bool globalAuto = false;
+    QStringList autoAllow;
+    QStringList alwaysAsk;
+    bool worktreeAutoApprove = false;
+};
+
+enum class Decision { Ask, Allow };
+// Highest precedence first: always_ask, remembered allowances, the pane's
+// worktree (when enabled), auto_allow, then the global mode.
+Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
+                const QString& worktreeRoot = {});
+bool isAlwaysAsk(const QString& path, const Policy& policy);
+
+} // namespace approval
+
+// The queue of parked requests, shown as review cards in the Agents panel.
+class ApprovalDesk : public QObject {
+    Q_OBJECT
+    // [{id, paneId, path, name, directory, added, removed, lines: [{kind, text, oldLine, newLine}], alwaysAsk}]
+    Q_PROPERTY(QVariantList pending READ pending NOTIFY pendingChanged)
+    Q_PROPERTY(int count READ count NOTIFY pendingChanged)
+
+public:
+    using Completion = std::function<void(bool accepted)>;
+
+    explicit ApprovalDesk(QObject* parent = nullptr);
+
+    void setPolicy(const approval::Policy& policy) { m_policy = policy; }
+    void setContextLines(int lines) { m_context = lines; }
+    // Where a pane's worktree root is, for worktree-scoped auto-approve.
+    void setWorktreeResolver(std::function<QString(const QString& paneId)> resolver) {
+        m_worktreeRoot = std::move(resolver);
+    }
+
+    // Decides now (allowed silently) or parks the request; `completion` runs
+    // exactly once with the decision, unless the request is withdrawn.
+    // Returns the parked entry's id, or 0 when decided immediately.
+    int request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
+                Completion completion);
+    // The client went away: drop the entry without answering it.
+    void withdraw(int id);
+    // Resolves every parked request as Cortland closes: normal paths are
+    // accepted (fail open), always_ask paths rejected (fail closed).
+    void drainAll();
+
+    Q_INVOKABLE void resolve(int id, bool accepted, const QString& remember = QString());
+    // Accept or reject the oldest request, for keyboard shortcuts.
+    Q_INVOKABLE void resolveFirst(bool accepted);
+
+    QVariantList pending() const;
+    int count() const { return int(m_entries.size()); }
+    int countForPane(const QString& paneId) const;
+
+signals:
+    void pendingChanged();
+    // pending, accepted, rejected, or withdrawn; for the `diff` event.
+    void decision(const QString& path, const QString& decision);
+    // A pane gained its first, or lost its last, parked request.
+    void parkedChanged(const QString& paneId, bool parked);
+
+private:
+    struct Entry {
+        int id;
+        QString paneId;
+        QString path;
+        QString oldText;
+        QString newText;
+        bool alwaysAsk;
+        Completion completion;
+    };
+    approval::Decision decideFor(const QString& paneId, const QString& path) const;
+    void finish(int index, bool accepted);
+
+    approval::Policy m_policy;
+    QHash<QString, approval::SessionApprovals> m_session;
+    QList<Entry> m_entries;
+    std::function<QString(const QString&)> m_worktreeRoot;
+    int m_nextId = 1;
+    int m_context = 3;
+};
