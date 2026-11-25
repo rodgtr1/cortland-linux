@@ -52,6 +52,11 @@ public:
     Q_INVOKABLE void splitDone(int requestId, const QString& newPaneId, const QString& error);
     Q_INVOKABLE void tabTitleChanged(const QString& tabId, const QString& title);
 
+    // Types `text` into an agent pane as one paste, then presses Enter after
+    // a pause (a TUI would swallow a Return inside the paste). False when the
+    // pane is gone or its process has exited.
+    Q_INVOKABLE bool sendToAgent(const QString& paneId, const QString& text);
+
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
 

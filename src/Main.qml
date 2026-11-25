@@ -189,7 +189,10 @@ ApplicationWindow {
         const out = []
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
-            if (g && paneLayout.count(g.tree) > 0) out.push(g.sessionState())
+            if (!g) continue
+            // A tab holding only changes panes saves nothing.
+            const state = g.sessionState()
+            if (paneLayout.count(state.tree) > 0) out.push(state)
         }
         return { tabs: out, activeTab: stack.currentIndex }
     }
@@ -358,6 +361,8 @@ ApplicationWindow {
                 directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
                 onOpenFile: (path) => win.openInEditor(path)
+                onShowChanges: (root, sourceKind, defaultBranch, path) =>
+                    win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
 
                 // Drag the sidebar's right edge to resize it.
                 Item {
@@ -400,13 +405,15 @@ ApplicationWindow {
                             const ids = paneLayout.panes(state.tree)
                             for (const id of ids) {
                                 const p = (state.panes || {})[id] || {}
-                                addPane(id, p.cwd || "", p.command || "", p.argv || [])
+                                if (p.changes) addChangesPane(id, p.changes.root, p.changes)
+                                else addPane(id, p.cwd || "", p.command || "", p.argv || [])
                             }
                             customTitle = state.title || ""
                             activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
                             tree = state.tree
                         }
                         onEmptied: win.removeTab(index)
+                        onOpenFile: (path) => win.openInEditor(path)
                         onPaneFinished: (paneId) => removePane(paneId)
                     }
                 }
@@ -419,6 +426,32 @@ ApplicationWindow {
         const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
         const dir = path.substring(0, path.lastIndexOf("/")) || "/"
         win.openTab(null, dir, "${EDITOR:-nvim} " + quoted)
+    }
+
+    // A changes pane on `root` ({sourceKind, defaultBranch, focusPath,
+    // followedPane}): the one already open for that checkout and source, or
+    // a new tab beside the current one.
+    function openChanges(root, opts) {
+        opts = opts || {}
+        const kind = opts.sourceKind || "uncommitted"
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const v of g.changesPanes()) {
+                const m = v.model
+                if (m.repositoryRoot !== root || m.sourceKind !== kind
+                        || (kind === "branch" && m.defaultBranch !== (opts.defaultBranch || ""))) continue
+                win.selectTab(i)
+                g.focusPane(v.paneId)
+                if (opts.followedPane) m.showTurn(opts.followedPane, opts.focusPath || "")
+                else if (opts.focusPath) m.focusFile(opts.focusPath)
+                return
+            }
+        }
+        const paneId = newPaneId()
+        const panes = {}
+        panes[paneId] = { changes: Object.assign({ root: root }, opts) }
+        openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
     }
 
     // Rename Tab: an empty name goes back to the automatic title.

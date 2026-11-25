@@ -28,6 +28,7 @@ HEADERS += \
     src/reviewcomments.h \
     src/mergeconflicts.h \
     src/changes.h \
+    src/changesmodel.h \
     src/handoff.h \
     src/sessionrecall.h \
     src/sessionrecall_p.h \
@@ -68,6 +69,7 @@ SOURCES += \
     src/reviewcomments.cpp \
     src/mergeconflicts.cpp \
     src/changes.cpp \
+    src/changesmodel.cpp \
     src/handoff.cpp \
     src/sessionrecall.cpp \
     src/sessionrecall_scan.cpp \

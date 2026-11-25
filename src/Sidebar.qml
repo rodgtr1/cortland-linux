@@ -12,6 +12,7 @@ Rectangle {
     property bool shown: visible
     signal activated(string paneId)
     signal openFile(string path)
+    signal showChanges(string root, string sourceKind, string defaultBranch, string path)
 
     readonly property var titles: ({ agents: qsTr("Agents"), git: qsTr("Git"), worktrees: qsTr("Worktrees") })
 
@@ -45,6 +46,8 @@ Rectangle {
             directory: sidebar.directory
             shown: sidebar.shown && sidebar.panel === "git"
             onOpenFile: (path) => sidebar.openFile(path)
+            onShowChanges: (root, sourceKind, defaultBranch, path) =>
+                sidebar.showChanges(root, sourceKind, defaultBranch, path)
         }
         WorktreesPanel {
             directory: sidebar.directory

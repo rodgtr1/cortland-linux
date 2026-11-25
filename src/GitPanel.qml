@@ -15,6 +15,8 @@ Item {
     property bool shown: false
     // A file path to open in the person's editor.
     signal openFile(string path)
+    // A changes pane on this repository, scrolled to `path`.
+    signal showChanges(string root, string sourceKind, string defaultBranch, string path)
 
     onDirectoryChanged: gitModel.setDirectory(directory)
     onShownChanged: gitModel.panelVisible = shown
@@ -284,7 +286,10 @@ Item {
             file: modelData
             width: ListView.view.width
             selected: fileList.selectedPath === modelData.path
-            onClicked: fileList.selectedPath = modelData.path
+            onClicked: {
+                fileList.selectedPath = modelData.path
+                panel.showChanges(gitModel.repositoryRoot, "uncommitted", "", modelData.path)
+            }
             onMenuRequested: (x, y) => {
                 fileList.selectedPath = modelData.path
                 fileMenu.file = modelData
@@ -312,6 +317,11 @@ Item {
         id: fileMenu
         property var file: null
         Material.roundedScale: appTheme.radius
+        MenuItem {
+            text: qsTr("Show Changes")
+            enabled: fileMenu.file !== null
+            onTriggered: panel.showChanges(gitModel.repositoryRoot, "uncommitted", "", fileMenu.file.path)
+        }
         MenuItem {
             text: qsTr("Open in Editor")
             enabled: fileMenu.file !== null && !fileMenu.file.isDirectory && fileMenu.file.status !== "D"
@@ -372,6 +382,7 @@ Item {
                 required property var modelData
                 file: modelData
                 width: ListView.view.width
+                onClicked: panel.showChanges(gitModel.repositoryRoot, "branch", gitModel.branchDiffBase, modelData.path)
             }
         }
     }

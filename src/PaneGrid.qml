@@ -22,6 +22,7 @@ Item {
         if (customTitle.length > 0) return customTitle
         const v = activeView
         if (!v) return ""
+        if (v.isChangesPane) return v.paneTitle
         // "dotfiles (main)": the directory's name, and the branch when it is
         // in a git repository, as on the Mac. The root shows as "~".
         const dir = v.workingDirectory
@@ -32,12 +33,44 @@ Item {
 
     signal emptied()
     signal paneFinished(string paneId)
+    // A changes pane asked to open a file in the editor.
+    signal openFile(string path)
 
     ListModel { id: panes }
+    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath}
+    ListModel { id: changePanes }
 
     function addPane(paneId, cwd, command, argv) {
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
                        startArgv: JSON.stringify(argv || []) })
+    }
+
+    // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
+    // followedPane, focusPath}.
+    function addChangesPane(paneId, root, opts) {
+        opts = opts || {}
+        changePanes.append({ entryId: paneId, root: root, sourceKind: opts.sourceKind || "uncommitted",
+                             defaultBranch: opts.defaultBranch || "", followedPane: opts.followedPane || "",
+                             focusPath: opts.focusPath || "" })
+    }
+
+    // Splits `target` with a changes pane beside it; false at the pane limit.
+    function splitWithChanges(target, direction, newId, root, opts, focus) {
+        if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
+        addChangesPane(newId, root, opts)
+        tree = paneLayout.split(tree, target, direction, newId)
+        if (focus !== false) Qt.callLater(focusPane, newId)
+        return true
+    }
+
+    // The changes panes of this tab, for reuse.
+    function changesPanes() {
+        const out = []
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isChangesPane) out.push(v)
+        }
+        return out
     }
 
     function openFind() {
@@ -73,6 +106,12 @@ Item {
                 break
             }
         }
+        for (let i = 0; i < changePanes.count; ++i) {
+            if (changePanes.get(i).entryId === paneId) {
+                changePanes.remove(i)
+                break
+            }
+        }
         const next = paneLayout.remove(tree, paneId)
         const ids = paneLayout.panes(tree)
         const fallback = paneLayout.cycle(tree, paneId, -1)
@@ -103,13 +142,21 @@ Item {
         return out
     }
 
+    // Changes panes are not restored: they are left out of the saved tree.
     function sessionState() {
         const paneStates = {}
+        let saved = tree
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
+            if (v && v.isChangesPane) {
+                saved = paneLayout.remove(saved, id)
+                continue
+            }
             paneStates[id] = { cwd: v ? v.workingDirectory : "" }
         }
-        return { tree: tree, activePane: activePane, title: customTitle, panes: paneStates }
+        const ids = paneLayout.panes(saved)
+        return { tree: saved, activePane: ids.indexOf(activePane) >= 0 ? activePane : (ids[0] || ""),
+                 title: customTitle, panes: paneStates }
     }
 
     onCurrentChanged: if (current) Qt.callLater(focusPane, activePane)
@@ -245,6 +292,45 @@ Item {
                 opacity: 0.35
                 y: view.scrollPosition * view.height
                 height: Math.max(24, view.scrollSize * view.height)
+            }
+        }
+    }
+
+    Repeater {
+        model: changePanes
+        delegate: ChangesPane {
+            id: changesView
+            required property string entryId
+            required property string root
+            required property string sourceKind
+            required property string defaultBranch
+            required property string followedPane
+            required property string focusPath
+            readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            x: rect.x
+            y: rect.y
+            width: rect.width
+            height: rect.height
+            visible: grid.current && width > 0 && height > 0
+            dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
+            paneId: entryId
+
+            Component.onCompleted: {
+                model.sourceKind = sourceKind
+                model.defaultBranch = defaultBranch
+                model.tabPanes = paneLayout.panes(grid.tree)
+                if (followedPane.length > 0) model.showTurn(followedPane, focusPath)
+                else if (focusPath.length > 0) model.focusFile(focusPath)
+                model.repositoryRoot = root
+                grid.views[entryId] = changesView
+                if (grid.activePane.length === 0) grid.activePane = entryId
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
+            }
+            onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
+            onOpenFile: (path) => grid.openFile(path)
+            Connections {
+                target: grid
+                function onTreeChanged() { changesView.model.tabPanes = paneLayout.panes(grid.tree) }
             }
         }
     }

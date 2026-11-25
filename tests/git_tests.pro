@@ -7,6 +7,7 @@ INCLUDEPATH += ../src
 
 HEADERS += \
     ../src/changes.h \
+    ../src/changesmodel.h \
     ../src/gitdiff.h \
     ../src/gitpanelmodel.h \
     ../src/gitservice.h \
@@ -19,6 +20,7 @@ HEADERS += \
 SOURCES += \
     git_tests.cpp \
     ../src/changes.cpp \
+    ../src/changesmodel.cpp \
     ../src/gitdiff.cpp \
     ../src/gitpanelmodel.cpp \
     ../src/gitservice.cpp \

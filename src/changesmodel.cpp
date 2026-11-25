@@ -1,0 +1,608 @@
+#include "changesmodel.h"
+
+#include "turncoordinator.h"
+
+#include <QDir>
+#include <QFutureWatcher>
+#include <QtConcurrent>
+
+namespace {
+
+ChangesModel::Environment g_env;
+QPointer<TurnCoordinator> g_turns;
+// Every live model, so an agent state change reaches each pane's Rewind.
+QSet<ChangesModel*> g_models;
+
+// The snapshot service when there is no app (tests construct the model bare).
+turns::SnapshotService& fallbackSnapshots() {
+    static turns::SnapshotService service;
+    return service;
+}
+
+turns::SnapshotService& snapshotService() { return g_turns ? g_turns->service() : fallbackSnapshots(); }
+
+QString rowKindName(gitdiff::Row::Kind kind) {
+    switch (kind) {
+    case gitdiff::Row::HunkHeader: return QStringLiteral("hunk");
+    case gitdiff::Row::Separator: return QStringLiteral("separator");
+    case gitdiff::Row::Added: return QStringLiteral("added");
+    case gitdiff::Row::Removed: return QStringLiteral("removed");
+    case gitdiff::Row::Context: break;
+    }
+    return QStringLiteral("context");
+}
+
+QString conflictName(gitdiff::Row::ConflictPart part) {
+    switch (part) {
+    case gitdiff::Row::Marker: return QStringLiteral("marker");
+    case gitdiff::Row::Ours: return QStringLiteral("ours");
+    case gitdiff::Row::Base: return QStringLiteral("base");
+    case gitdiff::Row::Theirs: return QStringLiteral("theirs");
+    case gitdiff::Row::NotConflict: break;
+    }
+    return {};
+}
+
+// The rows a section draws: capped unless the person asked for all of them.
+gitdiff::Rows computeRows(const changes::Section& section, bool fullyShown) {
+    return gitdiff::rows(section.diff, fullyShown ? -1 : gitdiff::kMaxRenderedDiffLines);
+}
+
+} // namespace
+
+void ChangesModel::setEnvironment(const Environment& environment) {
+    g_env = environment;
+    g_turns = environment.turns;
+}
+
+void ChangesModel::agentStatesChanged() {
+    for (ChangesModel* m : std::as_const(g_models)) emit m->rewindChanged();
+}
+
+ChangesModel::ChangesModel(QObject* parent) : QAbstractListModel(parent), m_watcher(this) {
+    connect(&m_watcher, &gitwatch::RepositoryWatcher::changed, this, [this] {
+        if (m_active) requestLoad();
+        else m_stale = true;
+    });
+    if (g_turns) {
+        // A new turn snapshot moves the This turn / This session baseline.
+        connect(g_turns, &TurnCoordinator::snapshotFinished, this, [this] {
+            if (m_scope == changes::Scope::Uncommitted) return;
+            if (m_active) requestLoad();
+            else m_stale = true;
+        });
+    }
+    g_models.insert(this);
+}
+
+ChangesModel::~ChangesModel() { g_models.remove(this); }
+
+// --- configuration -------------------------------------------------------------------------
+
+void ChangesModel::setRepositoryRoot(const QString& root) {
+    if (root == m_root) return;
+    m_root = root;
+    m_watcher.stop();
+    if (!root.isEmpty()) m_watcher.watchStatus(root);
+    configure();
+}
+
+void ChangesModel::setSourceKind(const QString& kind) {
+    const changes::Source next = kind == "branch" ? changes::Source::branch(m_created.defaultBranch)
+                                                  : changes::Source::uncommitted();
+    if (next == m_created) return;
+    m_created = next;
+    configure();
+}
+
+void ChangesModel::setDefaultBranch(const QString& branch) {
+    if (branch == m_created.defaultBranch) return;
+    m_created.defaultBranch = branch;
+    configure();
+}
+
+void ChangesModel::setFollowedPane(const QString& paneId) {
+    if (paneId == m_followedPane) return;
+    m_followedPane = paneId;
+    configure();
+}
+
+void ChangesModel::setTabPanes(const QStringList& panes) {
+    if (panes == m_tabPanes) return;
+    m_tabPanes = panes;
+    // Only the snapshot choice reads this, and only as a fallback.
+    if (m_scope != changes::Scope::Uncommitted) configure();
+}
+
+void ChangesModel::setScope(int scope) {
+    const auto next = changes::Scope(std::clamp(scope, 0, 2));
+    if (next == m_scope) return;
+    m_scope = next;
+    m_snapshot.reset();
+    m_noSnapshot = false;
+    m_scrollToTop = true;
+    configure();
+}
+
+void ChangesModel::setActive(bool active) {
+    if (active == m_active) return;
+    m_active = active;
+    emit activeChanged();
+    if (active && m_stale) requestLoad();
+}
+
+void ChangesModel::configure() {
+    emit configChanged();
+    emit rewindChanged();
+    requestLoad();
+}
+
+QStringList ChangesModel::scopeTitles() const {
+    QStringList out;
+    for (changes::Scope s : changes::allScopes()) out << changes::title(s);
+    return out;
+}
+
+QString ChangesModel::title() const { return shownSource().tabTitle(); }
+
+QString ChangesModel::message() const {
+    if (!m_error.isEmpty()) return m_error;
+    if (!m_loadedOnce) return tr("Loading changes…");
+    if (m_noSnapshot) return tr("No agent turn recorded in this repository yet.");
+    if (m_sections.isEmpty()) return tr("No changes");
+    return {};
+}
+
+bool ChangesModel::allCollapsed() const {
+    if (m_sections.isEmpty()) return false;
+    for (const changes::Section& s : m_sections)
+        if (!m_states.state(s.path).isCollapsed) return false;
+    return true;
+}
+
+QString ChangesModel::absolutePath(const QString& path) const {
+    QString p = path;
+    if (p.endsWith('/')) p.chop(1);
+    return QDir(m_root).filePath(p);
+}
+
+// --- loading -------------------------------------------------------------------------------
+
+void ChangesModel::refresh() { requestLoad(); }
+
+void ChangesModel::showTurn(const QString& paneId, const QString& path) {
+    m_focusPath = path;
+    m_followedPane = paneId;
+    if (m_scope != changes::Scope::ThisTurn) {
+        m_scope = changes::Scope::ThisTurn;
+        m_snapshot.reset();
+    }
+    configure();
+}
+
+void ChangesModel::requestLoad() {
+    if (m_root.isEmpty()) return;
+    m_stale = false;
+    if (m_inFlight) {
+        m_againWhenDone = true;
+        return;
+    }
+    m_inFlight = true;
+    emit contentChanged();
+    const int generation = ++m_generation;
+    const QString root = m_root;
+    const changes::Source created = m_created;
+    const changes::Scope scope = m_scope;
+    const QString followed = m_followedPane;
+    const QSet<QString> tabPanes(m_tabPanes.begin(), m_tabPanes.end());
+    QSet<QString> fullyShown;
+    for (const changes::Section& s : m_sections)
+        if (m_states.isFullyShown(s.path)) fullyShown.insert(s.path);
+    turns::SnapshotService* snapshots = &snapshotService();
+
+    auto* watcher = new QFutureWatcher<Loaded>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
+        const Loaded loaded = watcher->result();
+        watcher->deleteLater();
+        m_inFlight = false;
+        if (generation == m_generation) applyLoad(loaded);
+        if (m_againWhenDone) {
+            m_againWhenDone = false;
+            requestLoad();
+        }
+        emit contentChanged();
+    });
+    watcher->setFuture(QtConcurrent::run([=] {
+        Loaded out{changes::load(root, created, scope, followed, tabPanes, *snapshots), {}};
+        if (out.load.ok())
+            for (const changes::Section& s : out.load->sections)
+                out.rows.insert(s.path, computeRows(s, fullyShown.contains(s.path)));
+        return out;
+    }));
+}
+
+void ChangesModel::applyLoad(const Loaded& loaded) {
+    m_loadedOnce = true;
+    if (!loaded.load.ok()) {
+        m_error = tr("Couldn't load %1: %2").arg(shownSource().loadSubject(), loaded.load.error.message());
+        emit rewindChanged();
+        return;
+    }
+    m_error.clear();
+    const changes::Load& load = *loaded.load;
+    const QSet<QString> changed = changes::SectionStates::contentChangedPaths(m_sections, load.sections);
+    const changes::ReconcilePlan plan = changes::ReconcilePlan::make(m_sections, load.sections);
+    const bool sameSnapshot = m_snapshot == load.snapshot && m_noSnapshot == load.noSnapshot;
+    m_noSnapshot = load.noSnapshot;
+    m_snapshot = load.snapshot;
+    m_hasRewindUndo = load.hasRewindUndo;
+    emit rewindChanged();
+    // Nothing on screen would change: keep the rows (and the scroll position).
+    const bool toTop = std::exchange(m_scrollToTop, false);
+    if (plan.isNoOp() && sameSnapshot && !m_items.isEmpty()) return applyFocus();
+
+    m_sections = load.sections;
+    m_states.update(m_sections, changed);
+    m_rows = loaded.rows;
+    rebuildItems();
+    if (toTop && m_focusPath.isEmpty() && !m_items.isEmpty()) emit scrollRequested(0);
+    applyFocus();
+}
+
+void ChangesModel::focusFile(const QString& path) {
+    m_focusPath = path;
+    if (m_loadedOnce && !m_inFlight) applyFocus();
+}
+
+void ChangesModel::applyFocus() {
+    if (m_focusPath.isEmpty()) return;
+    const QString path = m_focusPath;
+    m_focusPath.clear();
+    bool known = false;
+    for (const changes::Section& s : m_sections) known = known || s.path == path;
+    if (!known) return;
+    m_states.expand(path);
+    rebuildItems();
+    emit scrollRequested(fileRow(path));
+}
+
+void ChangesModel::rowsFor(const changes::Section& section) {
+    m_rows.insert(section.path, computeRows(section, m_states.isFullyShown(section.path)));
+}
+
+void ChangesModel::rebuildItems() {
+    beginResetModel();
+    m_items.clear();
+    if (m_sections.size() >= 2) {
+        m_items << Item{Item::ListTotal};
+        for (int i = 0; i < m_sections.size(); ++i) m_items << Item{Item::ListFile, i};
+        m_items << Item{Item::Gap, -1};
+    }
+    for (int i = 0; i < m_sections.size(); ++i) {
+        const changes::Section& s = m_sections[i];
+        m_items << Item{Item::File, i};
+        if (!m_states.state(s.path).isCollapsed) {
+            const gitdiff::Rows& rows = m_rows[s.path];
+            if (rows.rows.isEmpty()) {
+                m_items << Item{Item::Empty, i};
+            } else {
+                for (int r = 0; r < rows.rows.size(); ++r) m_items << Item{Item::Line, i, r};
+                const auto lines = gitdiff::renderedDiffLines(rows.total, m_states.isFullyShown(s.path));
+                if (lines.remaining > 0) m_items << Item{Item::More, i};
+            }
+        }
+        m_items << Item{Item::Gap, i};
+    }
+    endResetModel();
+    emit contentChanged();
+}
+
+// --- the list model ------------------------------------------------------------------------
+
+int ChangesModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : m_items.size(); }
+
+QHash<int, QByteArray> ChangesModel::roleNames() const {
+    return {{KindRole, "kind"},
+            {PathRole, "path"},
+            {SectionRole, "section"},
+            {RowKindRole, "rowKind"},
+            {NumberRole, "number"},
+            {OldNumberRole, "oldNumber"},
+            {TextRole, "text"},
+            {ConflictRole, "conflict"},
+            {EmphasisStartRole, "emphasisStart"},
+            {EmphasisLengthRole, "emphasisLength"},
+            {StatusRole, "status"},
+            {StatusNameRole, "statusName"},
+            {OriginalPathRole, "originalPath"},
+            {AddedRole, "added"},
+            {RemovedRole, "removed"},
+            {CollapsedRole, "collapsed"},
+            {ViewedRole, "viewed"},
+            {FullyStagedRole, "fullyStaged"},
+            {ConflictedRole, "conflicted"},
+            {RemainingRole, "remaining"}};
+}
+
+QVariant ChangesModel::data(const QModelIndex& index, int role) const {
+    if (!index.isValid() || index.row() >= m_items.size()) return {};
+    const Item& item = m_items[index.row()];
+    static const char* kinds[] = {"listTotal", "listFile", "file", "line", "more", "empty", "gap"};
+    if (role == KindRole) return QString::fromLatin1(kinds[item.kind]);
+    if (role == SectionRole) return item.section;
+
+    if (item.kind == Item::ListTotal) {
+        if (role != TextRole) return {};
+        QList<changes::FileListRow> rows;
+        for (const changes::Section& s : m_sections)
+            rows << changes::FileListRow{s.path, s.status, changes::listCounts(s, false)};
+        return changes::fileListTotal(rows).value_or(QString());
+    }
+    if (item.section < 0 || item.section >= m_sections.size()) return {};
+    const changes::Section& s = m_sections[item.section];
+
+    switch (role) {
+    case PathRole: return s.path;
+    case StatusRole: return QString(git::statusChar(s.isConflicted ? git::FileStatus::Unmerged : s.status));
+    case StatusNameRole: return git::displayName(s.isConflicted ? git::FileStatus::Unmerged : s.status);
+    case OriginalPathRole: return s.originalPath;
+    case AddedRole: return s.isConflicted ? 0 : s.counts().added;
+    case RemovedRole: return s.isConflicted ? 0 : s.counts().removed;
+    case CollapsedRole: return m_states.state(s.path).isCollapsed;
+    case ViewedRole: return m_states.state(s.path).isViewed;
+    case FullyStagedRole: return s.isFullyStaged;
+    case ConflictedRole: return s.isConflicted;
+    default: break;
+    }
+
+    if (item.kind == Item::More && role == RemainingRole) {
+        const gitdiff::Rows& rows = m_rows[s.path];
+        return gitdiff::renderedDiffLines(rows.total, m_states.isFullyShown(s.path)).remaining;
+    }
+    if (item.kind == Item::Empty && role == TextRole) {
+        const auto files = gitdiff::parse(s.diff);
+        return !files.isEmpty() && files.first().isBinary ? tr("Binary file not shown") : tr("No changes");
+    }
+    if (item.kind != Item::Line) return {};
+    const auto rowsIt = m_rows.constFind(s.path);
+    if (rowsIt == m_rows.constEnd() || item.row >= rowsIt->rows.size()) return {};
+    const gitdiff::Row& row = rowsIt->rows[item.row];
+    switch (role) {
+    case RowKindRole: return rowKindName(row.kind);
+    case NumberRole: return row.number;
+    case OldNumberRole: return row.oldNumber;
+    case TextRole: return row.text;
+    case ConflictRole: return conflictName(row.conflict);
+    case EmphasisStartRole: return row.emphasisStart;
+    case EmphasisLengthRole: return row.emphasisLength;
+    default: return {};
+    }
+}
+
+// --- section actions -----------------------------------------------------------------------
+
+void ChangesModel::toggleCollapsed(const QString& path) {
+    m_states.toggleCollapsed(path);
+    rebuildItems();
+}
+
+void ChangesModel::setViewed(const QString& path, bool viewed) {
+    m_states.setViewed(viewed, path);
+    rebuildItems();
+}
+
+void ChangesModel::showFullDiff(const QString& path) {
+    m_states.showFullDiff(path);
+    for (const changes::Section& s : m_sections)
+        if (s.path == path) rowsFor(s);
+    rebuildItems();
+}
+
+void ChangesModel::toggleAllCollapsed() {
+    const bool expand = allCollapsed();
+    for (const changes::Section& s : m_sections) {
+        if (expand) m_states.expand(s.path);
+        else m_states.collapse(s.path);
+    }
+    rebuildItems();
+}
+
+void ChangesModel::stageToggle(const QString& path) {
+    const changes::Section* section = nullptr;
+    for (const changes::Section& s : m_sections)
+        if (s.path == path) section = &s;
+    if (!section) return;
+    const changes::StageAction action = changes::stageAction(*section, shownSource());
+    if (action == changes::StageAction::None) return;
+    const QString root = m_root;
+    const bool stage = action == changes::StageAction::Stage;
+    auto* watcher = new QFutureWatcher<git::VoidResult>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, stage] {
+        const git::VoidResult r = watcher->result();
+        watcher->deleteLater();
+        if (!r.ok()) emit failed(stage ? tr("Stage Failed") : tr("Unstage Failed"), r.error.message());
+        requestLoad();
+    });
+    watcher->setFuture(QtConcurrent::run([root, path, stage] {
+        git::Service service;
+        return stage ? service.stage(root, path) : service.unstage(root, path);
+    }));
+}
+
+// --- rewind --------------------------------------------------------------------------------
+
+std::optional<turns::AgentState> ChangesModel::agentState(const QString& paneId) const {
+    if (!g_env.paneExists || !g_env.paneExists(paneId)) return std::nullopt;
+    return g_turns ? g_turns->state(paneId) : turns::AgentState::Idle;
+}
+
+bool ChangesModel::showsRewind() const {
+    return offersScopes() && changes::rewind::showsRewind(m_scope, m_snapshot.has_value(), m_sections.size());
+}
+
+bool ChangesModel::rewindEnabled() const {
+    if (m_rewinding || !m_snapshot) return false;
+    return changes::rewind::availability(changes::rewind::Action::Rewind, agentState(m_snapshot->paneId)).isEnabled;
+}
+
+QString ChangesModel::rewindToolTip() const {
+    if (m_snapshot) {
+        const auto a = changes::rewind::availability(changes::rewind::Action::Rewind, agentState(m_snapshot->paneId));
+        if (!a.isEnabled) return a.toolTip;
+    }
+    return tr("Put the working tree back to how it was at this scope's start");
+}
+
+bool ChangesModel::undoRewindEnabled() const {
+    if (m_rewinding) return false;
+    const QString pane = m_lastRewind ? m_lastRewind->paneId : QString();
+    return pane.isEmpty() || changes::rewind::availability(changes::rewind::Action::Undo, agentState(pane)).isEnabled;
+}
+
+QString ChangesModel::undoRewindToolTip() const {
+    if (m_lastRewind && !m_lastRewind->paneId.isEmpty()) {
+        const auto a = changes::rewind::availability(changes::rewind::Action::Undo, agentState(m_lastRewind->paneId));
+        if (!a.isEnabled) return a.toolTip;
+    }
+    return tr("Restore the working tree as it was before the last rewind");
+}
+
+QVariantMap ChangesModel::rewindConfirmation() const {
+    return {{"title", changes::rewind::confirmationTitle(m_scope)},
+            {"message", changes::rewind::confirmationMessage(changes::rewind::counts(m_sections), m_scope)}};
+}
+
+void ChangesModel::setNote(const QString& note) {
+    if (note == m_note) return;
+    m_note = note;
+    emit noteChanged();
+}
+
+void ChangesModel::clearNote() { setNote({}); }
+
+void ChangesModel::rewind(bool notifyAgent) {
+    if (!m_snapshot || !rewindEnabled()) {
+        if (m_snapshot) emit failed(tr("Rewind Failed"), rewindToolTip());
+        return;
+    }
+    const turns::Snapshot snapshot = *m_snapshot;
+    const changes::Scope scope = m_scope;
+    const QString root = m_root;
+    turns::SnapshotService* service = &snapshotService();
+    m_rewinding = true;
+    emit rewindChanged();
+    auto* watcher = new QFutureWatcher<git::Result<QList<turns::Change>>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [=, this] {
+        const auto r = watcher->result();
+        watcher->deleteLater();
+        m_rewinding = false;
+        if (!r.ok()) {
+            emit failed(tr("Rewind Failed"), r.error.message());
+        } else {
+            bool updated = false;
+            if (notifyAgent) {
+                QStringList restored, deleted;
+                for (const turns::Change& c : *r) {
+                    if (c.status != git::FileStatus::Added) restored << c.path;
+                    else if (!c.path.endsWith('/')) deleted << c.path;
+                }
+                // The turn this prompt starts must keep the undo ref.
+                service->markRewindUpdateTurn(snapshot.paneId, root);
+                updated = g_env.sendToAgent &&
+                          g_env.sendToAgent(snapshot.paneId, changes::rewind::agentPrompt(scope, restored, deleted));
+                if (!updated) {
+                    service->clearRewindUpdateTurn(snapshot.paneId, root);
+                    setNote(tr("Rewound. The agent could not be told."));
+                }
+            }
+            m_lastRewind = changes::rewind::Record{snapshot.paneId, updated};
+        }
+        emit rewindChanged();
+        requestLoad();
+    });
+    auto work = [service, snapshot, root] { return service->rewind(snapshot.commit, root); };
+    watcher->setFuture(g_turns ? QtConcurrent::run(g_turns->queue(), work) : QtConcurrent::run(work));
+}
+
+void ChangesModel::undoRewind() {
+    if (!undoRewindEnabled()) return;
+    const QString promptPane = changes::rewind::undoPromptPane(m_lastRewind);
+    const QString root = m_root;
+    turns::SnapshotService* service = &snapshotService();
+    m_rewinding = true;
+    emit rewindChanged();
+    auto* watcher = new QFutureWatcher<git::VoidResult>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [=, this] {
+        const git::VoidResult r = watcher->result();
+        watcher->deleteLater();
+        m_rewinding = false;
+        if (!r.ok()) {
+            emit failed(tr("Undo Rewind Failed"), r.error.message());
+        } else {
+            m_lastRewind.reset();
+            if (!promptPane.isEmpty() &&
+                !(g_env.sendToAgent && g_env.sendToAgent(promptPane, changes::rewind::undoAgentPrompt())))
+                setNote(tr("Rewind undone. The agent could not be told."));
+        }
+        emit rewindChanged();
+        requestLoad();
+    });
+    auto work = [service, root] { return service->undoRewind(root); };
+    watcher->setFuture(g_turns ? QtConcurrent::run(g_turns->queue(), work) : QtConcurrent::run(work));
+}
+
+// --- keyboard review -----------------------------------------------------------------------
+
+int ChangesModel::fileRow(const QString& path) const {
+    for (int i = 0; i < m_items.size(); ++i)
+        if (m_items[i].kind == Item::File && m_sections[m_items[i].section].path == path) return i;
+    return -1;
+}
+
+QString ChangesModel::pathAt(int row) const {
+    if (row < 0 || row >= m_items.size()) return {};
+    const Item& item = m_items[row];
+    if (item.kind == Item::ListTotal || item.kind == Item::ListFile || item.section < 0) {
+        // Above the sections: the first file.
+        return m_sections.isEmpty() ? QString() : m_sections.first().path;
+    }
+    return m_sections[item.section].path;
+}
+
+int ChangesModel::nextFileRow(int fromRow, bool forward) const {
+    if (forward) {
+        for (int i = std::max(fromRow + 1, 0); i < m_items.size(); ++i)
+            if (m_items[i].kind == Item::File) return i;
+    } else {
+        for (int i = std::min<int>(fromRow - 1, m_items.size() - 1); i >= 0; --i)
+            if (m_items[i].kind == Item::File) return i;
+    }
+    return -1;
+}
+
+int ChangesModel::nextBlockRow(int fromRow, bool forward) const {
+    auto isChange = [this](int i) {
+        if (i < 0 || i >= m_items.size() || m_items[i].kind != Item::Line) return false;
+        const Item& item = m_items[i];
+        return m_rows[m_sections[item.section].path].rows[item.row].isChange();
+    };
+    // A block starts at a changed row whose row above is not one.
+    auto startsBlock = [&](int i) { return isChange(i) && !isChange(i - 1); };
+    if (forward) {
+        for (int i = std::max(fromRow + 1, 0); i < m_items.size(); ++i)
+            if (startsBlock(i)) return i;
+    } else {
+        for (int i = std::min<int>(fromRow - 1, m_items.size() - 1); i >= 0; --i)
+            if (startsBlock(i)) return i;
+    }
+    return -1;
+}
+
+int ChangesModel::nextUnviewedRow(const QString& path) const {
+    bool after = false;
+    for (const changes::Section& s : m_sections) {
+        if (after && !m_states.state(s.path).isViewed) return fileRow(s.path);
+        if (s.path == path) after = true;
+    }
+    return -1;
+}

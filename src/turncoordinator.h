@@ -35,6 +35,10 @@ public:
     // The app's one snapshot service, shared with the changes pane.
     turns::SnapshotService& service() { return m_service; }
 
+    // The one thread snapshots are written on. Rewinds run here too, so a
+    // rewind never interleaves with a snapshot.
+    QThreadPool* queue() { return &m_pool; }
+
     // Blocks until queued snapshots are written (tests, and quitting).
     void waitForSnapshots();
 

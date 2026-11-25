@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 
 #include "changes.h"
+#include "changesmodel.h"
 #include "gitdiff.h"
 #include "gitpanelmodel.h"
 #include "gitservice.h"
@@ -1047,6 +1048,180 @@ private slots:
         QVERIFY(!c.turnStartedAt(other).isValid());
         c.paneClosed(other);
         QCOMPARE(c.state(other), AgentState::Idle);
+    }
+
+    // MARK: - Changes pane model
+
+    static QStringList kinds(const ChangesModel& m) {
+        QStringList out;
+        for (int i = 0; i < m.rowCount(); ++i) out << m.data(m.index(i), ChangesModel::KindRole).toString();
+        return out;
+    }
+    static QVariant role(const ChangesModel& m, int row, int r) { return m.data(m.index(row), r); }
+
+    void changesModelLaysOutFilesAndRows() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "one\nthe value two\nthree\n");
+        r.write("b.txt", "keep\n");
+        r.commitAll("first");
+        r.write("a.txt", "one\nthe value TWO\nthree\n");
+        r.write("c.txt", "new\n");
+
+        ChangesModel m;
+        m.setActive(true);
+        QCOMPARE(m.message(), QString("Loading changes…"));
+        m.setRepositoryRoot(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 5000);
+        QCOMPARE(m.title(), QString("Uncommitted Changes"));
+        QVERIFY(m.offersScopes());
+        QCOMPARE(m.message(), QString());
+        QCOMPARE(kinds(m), QStringList({"listTotal", "listFile", "listFile", "gap", "file", "line", "line", "line",
+                                        "line", "gap", "file", "line", "gap"}));
+        QCOMPARE(role(m, 0, ChangesModel::TextRole).toString(), QString("2 files, +2 -1"));
+        QCOMPARE(role(m, 4, ChangesModel::PathRole).toString(), QString("a.txt"));
+        QCOMPARE(role(m, 4, ChangesModel::StatusRole).toString(), QString("M"));
+        QCOMPARE(role(m, 4, ChangesModel::AddedRole).toInt(), 1);
+        QCOMPARE(role(m, 6, ChangesModel::RowKindRole).toString(), QString("removed"));
+        QCOMPARE(role(m, 6, ChangesModel::OldNumberRole).toInt(), 2);
+        QCOMPARE(role(m, 7, ChangesModel::RowKindRole).toString(), QString("added"));
+        QCOMPARE(role(m, 7, ChangesModel::TextRole).toString(), QString("the value TWO"));
+        QCOMPARE(role(m, 7, ChangesModel::NumberRole).toInt(), 2);
+        QVERIFY(role(m, 7, ChangesModel::EmphasisStartRole).toInt() >= 0);
+        QCOMPARE(role(m, 10, ChangesModel::StatusRole).toString(), QString("?"));
+
+        // Keyboard review: files, change blocks, and the file at a row.
+        QCOMPARE(m.nextFileRow(0, true), 4);
+        QCOMPARE(m.nextFileRow(4, true), 10);
+        QCOMPARE(m.nextFileRow(10, true), -1);
+        QCOMPARE(m.nextFileRow(10, false), 4);
+        QCOMPARE(m.nextBlockRow(4, true), 6);
+        QCOMPARE(m.nextBlockRow(6, true), 11);
+        QCOMPARE(m.nextBlockRow(11, false), 6);
+        QCOMPARE(m.pathAt(0), QString("a.txt"));
+        QCOMPARE(m.pathAt(11), QString("c.txt"));
+
+        // Viewed collapses the file and the next unviewed one is offered.
+        m.setViewed("a.txt", true);
+        QVERIFY(m.isViewed("a.txt"));
+        QCOMPARE(kinds(m).mid(4, 3), QStringList({"file", "gap", "file"}));
+        QCOMPARE(m.nextUnviewedRow("a.txt"), m.fileRow("c.txt"));
+        QVERIFY(!m.allCollapsed());
+        m.toggleAllCollapsed();
+        QVERIFY(m.allCollapsed());
+        m.toggleAllCollapsed();
+        QVERIFY(!m.allCollapsed());
+
+        // `s` stages, and the refresh shows it.
+        // Waits on the model's own refresh: polling `git status` here could
+        // take index.lock under the model's `git add`.
+        QSignalSpy failedSpy(&m, &ChangesModel::failed);
+        m.stageToggle("c.txt");
+        QTRY_COMPARE_WITH_TIMEOUT(role(m, m.fileRow("c.txt"), ChangesModel::FullyStagedRole).toBool(), true, 5000);
+        QCOMPARE(failedSpy.size(), 0);
+        QCOMPARE(r.status(), QString(" M a.txt\nA  c.txt\n"));
+
+        // The branch source never stages and has no scopes.
+        ChangesModel branch;
+        branch.setSourceKind("branch");
+        branch.setDefaultBranch("main");
+        QVERIFY(!branch.offersScopes());
+        QVERIFY(!branch.allowsStaging());
+        QCOMPARE(branch.title(), QString("Changes vs main"));
+    }
+
+    void changesModelCapsLongDiffs() {
+        Repo r;
+        identify(r);
+        r.write("seed", "x\n");
+        r.commitAll("first");
+        QByteArray big;
+        for (int i = 0; i < gitdiff::kMaxRenderedDiffLines + 40; ++i) big += "line " + QByteArray::number(i) + "\n";
+        r.write("big.txt", big);
+
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        // Over 500 changed lines: starts collapsed.
+        QCOMPARE(kinds(m), QStringList({"file", "gap"}));
+        m.toggleCollapsed("big.txt");
+        const QStringList k = kinds(m);
+        QCOMPARE(k.count("line"), gitdiff::kMaxRenderedDiffLines);
+        QCOMPARE(k.at(k.size() - 2), QString("more"));
+        QVERIFY(role(m, k.size() - 2, ChangesModel::RemainingRole).toInt() > 0);
+        m.showFullDiff("big.txt");
+        QVERIFY(!kinds(m).contains("more"));
+        QVERIFY(kinds(m).count("line") > gitdiff::kMaxRenderedDiffLines);
+    }
+
+    void changesModelRewindsATurnAndUndoes() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "before\n");
+        r.commitAll("first");
+
+        TurnCoordinator turns;
+        QList<std::pair<QString, QString>> sent;
+        ChangesModel::setEnvironment({&turns, [](const QString&) { return true; },
+                                      [&sent](const QString& pane, const QString& text) {
+                                          sent.append({pane, text});
+                                          return true;
+                                      }});
+        const QString pane = newPane();
+
+        ChangesModel m;
+        m.setActive(true);
+        m.setFollowedPane(pane);
+        m.setScope(1);
+        m.setRepositoryRoot(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.message(), QString("No agent turn recorded in this repository yet."), 5000);
+        QVERIFY(!m.showsRewind());
+
+        // A turn starts, the agent edits and creates, and finishes.
+        QSignalSpy taken(&turns, &TurnCoordinator::snapshotFinished);
+        turns.agentStateChanged(pane, AgentState::Working, true, r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(taken.size(), 1, 10000);
+        r.write("a.txt", "after\n");
+        r.write("new.txt", "created\n");
+        turns.agentStateChanged(pane, AgentState::Done, true, r.path);
+        ChangesModel::agentStatesChanged();
+        m.refresh();
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 5000);
+        QCOMPARE(m.title(), QString("Changes This Turn"));
+        QVERIFY(m.showsRewind());
+        QVERIFY(m.rewindEnabled());
+        QVERIFY(m.rewindConfirmation().value("message").toString().contains("1 file"));
+
+        // While the agent works, Rewind waits.
+        turns.agentStateChanged(pane, AgentState::Working, true, r.path);
+        QVERIFY(!m.rewindEnabled());
+        turns.agentStateChanged(pane, AgentState::Done, true, r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(taken.size(), 2, 10000);
+        // The second turn's snapshot already holds the edits: nothing to rewind.
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 0, 5000);
+        m.setScope(2);  // This session reaches back to the first turn
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 5000);
+        QVERIFY(m.rewindEnabled());
+
+        m.rewind(true);
+        QTRY_VERIFY_WITH_TIMEOUT(m.showsUndoRewind(), 10000);
+        QCOMPARE(r.read("a.txt"), QByteArray("before\n"));
+        QVERIFY(!r.exists("new.txt"));
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.at(0).first, pane);
+        QVERIFY(sent.at(0).second.contains("a.txt"));
+        QVERIFY(sent.at(0).second.contains("new.txt"));
+        QCOMPARE(m.note(), QString());
+
+        m.undoRewind();
+        QTRY_VERIFY_WITH_TIMEOUT(!m.showsUndoRewind(), 10000);
+        QCOMPARE(r.read("a.txt"), QByteArray("after\n"));
+        QVERIFY(r.exists("new.txt"));
+        QCOMPARE(sent.size(), 2);
+        QCOMPARE(sent.at(1).second, changes::rewind::undoAgentPrompt());
+
+        ChangesModel::setEnvironment({});
     }
 
     // MARK: - Diff parsing

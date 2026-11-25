@@ -405,6 +405,17 @@ void Automation::onAgentState(TerminalView* view) {
     broadcast(e);
 }
 
+bool Automation::sendToAgent(const QString& paneId, const QString& text) {
+    TerminalView* view = pane(paneId);
+    if (!view || !view->running() || text.isEmpty()) return false;
+    view->paste(text);
+    QPointer<TerminalView> guard(view);
+    QTimer::singleShot(150, this, [guard] {
+        if (guard) guard->sendText("\r");
+    });
+    return true;
+}
+
 void Automation::emitDiffEvent(const QString& path, const QString& decision) {
     broadcast({{"type", "diff"}, {"path", path}, {"decision", decision}, {"at", isoNow()}});
 }

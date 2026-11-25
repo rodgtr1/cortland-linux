@@ -18,6 +18,7 @@
 #include "agentinstaller.h"
 #include "approvals.h"
 #include "automation.h"
+#include "changesmodel.h"
 #include "config.h"
 #include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
@@ -189,6 +190,13 @@ int main(int argc, char* argv[]) {
     QObject::connect(&config, &Config::changed, &handoffs, applyHandoff);
     applyHandoff();
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
+    qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
+    ChangesModel::setEnvironment({
+        &turnCoordinator,
+        [&automation](const QString& paneId) { return automation.pane(paneId) != nullptr; },
+        [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+    });
+    QObject::connect(&automation, &Automation::agentStatesChanged, [] { ChangesModel::agentStatesChanged(); });
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
