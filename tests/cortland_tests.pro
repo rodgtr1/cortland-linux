@@ -4,7 +4,7 @@ TARGET = cortland_tests
 TEMPLATE = app
 
 GHOSTTY = $$PWD/../third_party/ghostty-vt
-INCLUDEPATH += ../src $$GHOSTTY/include
+INCLUDEPATH += ../src ../tools $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
@@ -38,4 +38,6 @@ SOURCES += \
     ../src/terminalcore.cpp \
     ../src/theme.cpp \
     ../src/translator.cpp \
-    ../src/worktrees.cpp
+    ../src/worktrees.cpp \
+    ../tools/ipcclient.cpp \
+    ../tools/mcpcatalog.cpp

@@ -23,6 +23,7 @@
 #include "theme.h"
 #include "translator.h"
 #include "worktrees.h"
+#include "mcpcatalog.h"
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -693,6 +694,42 @@ private slots:
         QVERIFY(worktree::remove("feat/x", repo, true).value);
         QVERIFY(!worktree::remove("feat/x", repo, false).error.isEmpty());
         QCOMPARE(worktree::list(dir.path()).error, worktree::kNotARepository);
+    }
+
+
+    // --- MCP catalog ----------------------------------------------------------------------------
+
+    void mcpCatalogMatchesTheMacServer() {
+        const QList<mcp::Tool> tools = mcp::tools();
+        QStringList names;
+        for (const auto& t : tools) names << t.name;
+        QCOMPARE(names, QStringList({"cortland_ping", "cortland_pane_list", "cortland_agent_list", "cortland_pane_current",
+                                     "cortland_new_tab", "cortland_pane_split", "cortland_pane_focus", "cortland_pane_close",
+                                     "cortland_pane_send_text", "cortland_pane_run", "cortland_pane_send_key",
+                                     "cortland_pane_read", "cortland_wait_agent_status", "cortland_wait_output",
+                                     "cortland_wait_event", "cortland_worktree_list", "cortland_worktree_remove",
+                                     "cortland_worktree_prune"}));
+        auto find = [&](const QString& n) {
+            for (const auto& t : tools)
+                if (t.name == n) return t;
+            return mcp::Tool{};
+        };
+        // pane_run's `command` argument is the socket's `text`.
+        QCOMPARE(find("cortland_pane_run").buildRequest({{"pane_id", "p"}, {"command", "ls"}}),
+                 (QJsonObject{{"action", "pane_run"}, {"pane_id", "p"}, {"text", "ls"}}));
+        // pane_read: json=true asks for command records; defaults fill in.
+        QCOMPARE(find("cortland_pane_read").buildRequest({{"pane_id", "p"}, {"json", true}, {"lines", 5}}),
+                 (QJsonObject{{"action", "pane_read"}, {"pane_id", "p"}, {"source", "visible"}, {"format", "json"}, {"lines", 5}}));
+        QCOMPARE(find("cortland_worktree_remove").buildRequest({{"branch", "x"}}),
+                 (QJsonObject{{"action", "worktree_remove"}, {"worktree", "x"}}));
+        QCOMPARE(find("cortland_pane_read").render({{"text", "out"}, {"cursor", "1:2"}}), QString("out\n\n[cursor: 1:2]"));
+        bool threw = false;
+        try {
+            find("cortland_pane_close").buildRequest({});
+        } catch (const mcp::ToolError& e) {
+            threw = e.message == "Missing required string argument: pane_id";
+        }
+        QVERIFY(threw);
     }
 
 private:

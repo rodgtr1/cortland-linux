@@ -13,7 +13,7 @@
 
 namespace {
 
-const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"};
+const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"};
 
 // The status hooks, the same table as the Mac installer (protocol §7).
 struct Hook {

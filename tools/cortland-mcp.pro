@@ -1,0 +1,10 @@
+QT = core
+CONFIG += c++20 console release
+CONFIG -= app_bundle
+TARGET = cortland-mcp
+TEMPLATE = app
+DESTDIR = $$OUT_PWD
+OBJECTS_DIR = obj/mcp
+MOC_DIR = moc/mcp
+HEADERS += ipcclient.h mcpcatalog.h
+SOURCES += cortland-mcp.cpp ipcclient.cpp mcpcatalog.cpp
