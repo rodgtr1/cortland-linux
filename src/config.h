@@ -27,6 +27,10 @@ class Config : public QObject {
     Q_PROPERTY(QString defaultCwd READ defaultCwd NOTIFY changed)
     Q_PROPERTY(bool shellIntegration READ shellIntegration NOTIFY changed)
     Q_PROPERTY(QString approvalMode READ approvalMode NOTIFY changed)
+    Q_PROPERTY(qreal uiScale READ uiScale NOTIFY changed)
+    Q_PROPERTY(qreal editorFontSize READ editorFontSize NOTIFY changed)
+    Q_PROPERTY(qreal diffFontSize READ diffFontSize NOTIFY changed)
+    Q_PROPERTY(bool boldIsBright READ boldIsBright NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -40,6 +44,13 @@ public:
     QString cursorShape() const { return str("cursor", "shape", "block"); }
     bool cursorBlink() const { return flag("cursor", "blink", true); }
     int padding() const { return int(num("window", "padding", 14)); }
+    // `[window] ui_scale` (Linux only): the size of everything but the
+    // terminal's text: the rail, sidebar, tabs, dialogs, and changes pane.
+    qreal uiScale() const { return std::clamp(num("window", "ui_scale", 1.0), 0.75, 2.0); }
+    qreal editorFontSize() const { return std::clamp(num("editor", "font_size", 13), 8.0, 32.0); }
+    // `[diff] font_size`; unset follows the editor's size, as on the Mac.
+    qreal diffFontSize() const { return std::clamp(num("diff", "font_size", editorFontSize()), 8.0, 32.0); }
+    bool boldIsBright() const { return flag("font", "bold_is_bright", false); }
     qreal opacity() const { return std::clamp(num("window", "opacity", 1.0), 0.1, 1.0); }
     qint64 scrollbackLines() const { return qint64(num("behavior", "scrollback_lines", 10000)); }
     bool allowHyperlinks() const { return flag("behavior", "allow_hyperlinks", true); }
@@ -67,6 +78,9 @@ public:
     // when missing), so comments and the rest of the file stay as written.
     Q_INVOKABLE bool setString(const QString& section, const QString& key, const QString& value);
     Q_INVOKABLE bool setBool(const QString& section, const QString& key, bool value);
+    // Whole numbers are written without a decimal point.
+    Q_INVOKABLE bool setNumber(const QString& section, const QString& key, double value);
+    Q_INVOKABLE bool setStringList(const QString& section, const QString& key, const QStringList& values);
 
     static QString defaultText();
     // Parses TOML into nested maps; returns false (and sets `error`) on a

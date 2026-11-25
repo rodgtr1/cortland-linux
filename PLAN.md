@@ -13,12 +13,13 @@ the reference for behavior; none of its UI code ports directly.
 
 Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
 panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
-has started: the Files and Search panels are in. Next is quick open and the
-command palette. Build with `bin/build`, run `build/cortland`, test with
-`bin/test` (four suites, 329 tests), install to the launcher with
-`bin/install`. The installed `/usr/bin/cortland` is still the 2026-11-24
-build, so the launcher has none of the Git panel, changes pane, or Files and
-Search work until `bin/install` runs again.
+has started: the Files and Search panels and the full Preferences window
+are in. Next is quick open and the command palette. Build with `bin/build`,
+run `build/cortland`, test with `bin/test` (four suites, 331 tests), install
+to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
+still the 2026-11-24 build, so the launcher has none of the Git panel,
+changes pane, Files and Search, or Preferences work until `bin/install`
+runs again.
 
 Notes from testing on the real machine:
 
@@ -253,8 +254,16 @@ is several here: Open Terminal Here, Show in File Manager (through
 4. Clicking a file path in a pane opens it in the editor (`:line:column`,
    `~`, relative paths, and paths wrapped across rows resolved).
 5. Paste an image as a temp-file path; drop files and images on a pane.
-6. A full Preferences window like the Mac app's (Terminal, Editor, Agents,
-   Approvals). Today it has Agents and Approvals; the rest is `config.toml`.
+6. ~~A full Preferences window like the Mac app's.~~ Pages for General,
+   Terminal, Editor, Agents, Approvals, and Notifications, each control
+   writing its one line of `config.toml`. Appearance (themes) waits for
+   Phase 4, and the Editor page gains the built-in editor's settings with
+   item 9. Linux additions: **Interface size** (`[window] ui_scale`, 75–200%)
+   scales the rail, sidebar, tabs, dialogs, and changes pane through Qt's
+   high-DPI factor, live, while the terminal divides it back out so its text
+   stays at `[font] size`. `[diff] font_size` (unset follows
+   `[editor] font_size`) sizes the changes pane's diff, and
+   `[font] bold_is_bright` is now drawn.
 7. Keyboard shortcuts overlay (`?` and the palette).
 8. Hosts in the sidebar (from `~/.ssh/config`, opening an `ssh` session).
 9. Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
@@ -348,8 +357,6 @@ them up between phases.
       wrapping.
 - [ ] Changes pane: select diff text with the mouse and copy it, and start
       a comment from a selection (today: gutter click and Shift+click).
-- [ ] `[changes] show_on_agent_done` in Preferences (it works from
-      `config.toml` today).
 - [ ] Dialogs show a lighter band between title and buttons in offscreen
       screenshots (every Material `Dialog`, not just the Git panel's).
       Check on the real display; if it shows there, give the dialogs an

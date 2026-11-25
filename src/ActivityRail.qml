@@ -13,8 +13,8 @@ Rectangle {
     property int badge: 0
     signal panelClicked(string id)
 
-    // `[window] rail_icon_size`; the buttons and the rail grow with the icons.
-    readonly property int iconSize: Math.max(16, Math.min(48, Number(config.value("window", "rail_icon_size", 26)) || 26))
+    // `[window] ui_scale` makes these, and everything else, bigger.
+    readonly property int iconSize: 26
     readonly property int buttonSize: iconSize + 18
     width: buttonSize + 8
     color: appTheme.mantle

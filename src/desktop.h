@@ -11,4 +11,6 @@ public:
     // Opens the file manager on `path`'s folder with `path` selected, through
     // org.freedesktop.FileManager1 when one answers, else on the folder.
     Q_INVOKABLE void showInFileManager(const QString& path) const;
+    // Installed fixed-pitch font families, sorted, for the font pickers.
+    Q_INVOKABLE QStringList monospaceFamilies() const;
 };

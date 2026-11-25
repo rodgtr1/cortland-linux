@@ -534,7 +534,8 @@ bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool inc
     const bool sameShape = frame.cols == cols && frame.rows == rows && frame.rows_.size() == rows &&
                            frame.background == toRgb(colors.background) &&
                            frame.foreground == toRgb(colors.foreground) && frame.selection == m_selectionColor;
-    const bool full = !incremental || !sameShape || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
+    const bool full = !incremental || !sameShape || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || m_forceFull;
+    m_forceFull = false;
 
     frame.cols = cols;
     frame.rows = rows;
@@ -607,6 +608,9 @@ bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool inc
                 ghostty_render_state_row_cells_get(m_cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style);
                 c.flags = style.flags;
                 c.underline = GHOSTTY_STYLE_UNDERLINE(style);
+                if (m_boldIsBright && (style.flags & GHOSTTY_STYLE_FLAG_BOLD) &&
+                    style.fg_color.tag == GHOSTTY_STYLE_COLOR_PALETTE && style.fg_color.value.palette < 8)
+                    c.fg = toRgb(colors.palette[style.fg_color.value.palette + 8]);
                 if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) {
                     std::swap(c.fg, c.bg);
                     c.hasBg = true;

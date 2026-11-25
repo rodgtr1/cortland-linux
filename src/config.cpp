@@ -161,9 +161,10 @@ padding = 14
 # opacity: 0.1 to 1.0. Omarchy's Hyprland rules already make windows
 #   translucent, so 1.0 avoids applying it twice.
 opacity = 1.0
-# rail_icon_size: pixels for the icons in the rail on the left (16 to 48).
-#   The rail widens with them. Linux only.
-rail_icon_size = 26
+# ui_scale: 0.75 to 2.0. The size of the rail, sidebar, tabs, dialogs, and
+#   changes pane, leaving the terminal's text as [font] size sets it.
+#   Linux only (macOS has its own text size setting).
+ui_scale = 1.0
 
 [behavior]
 # scrollback_lines: integer; -1 for unlimited.
@@ -189,6 +190,25 @@ default_cwd = "~"
 #   zsh when a pane starts (working directory, prompt and command marks, and
 #   the claude/codex approval-mode wrappers) without editing your rc files.
 integration = true
+
+[diff]
+# context_lines: unchanged lines shown around each change.
+context_lines = 3
+# font_size: points for the changes pane's diff text; unset follows
+#   [editor] font_size.
+# font_size = 13
+
+[editor]
+# font_size: points for the built-in editor.
+font_size = 13
+# show_hidden_files: true | false. Shows hidden and gitignored files, dimmed,
+#   in the Files panel.
+show_hidden_files = false
+
+[changes]
+# show_on_agent_done: "split" | "tab" | "off". What happens when an agent
+#   finishes a turn that changed files.
+show_on_agent_done = "split"
 
 [approval]
 # mode: "ask" | "auto" | "review" | "bypass". See the Mac README; applies to
@@ -235,6 +255,20 @@ bool Config::setString(const QString& section, const QString& key, const QString
 
 bool Config::setBool(const QString& section, const QString& key, bool value) {
     return setRaw(section, key, value ? "true" : "false");
+}
+
+bool Config::setNumber(const QString& section, const QString& key, double value) {
+    const bool whole = value == double(qint64(value));
+    return setRaw(section, key, whole ? QString::number(qint64(value)) : QString::number(value, 'g', 6));
+}
+
+bool Config::setStringList(const QString& section, const QString& key, const QStringList& values) {
+    QStringList quoted;
+    for (QString v : values) {
+        v.replace("\\", "\\\\").replace("\"", "\\\"");
+        quoted << "\"" + v + "\"";
+    }
+    return setRaw(section, key, "[" + quoted.join(", ") + "]");
 }
 
 bool Config::setRaw(const QString& section, const QString& key, const QString& value) {

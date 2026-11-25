@@ -65,6 +65,13 @@ public:
     void feed(const QByteArray& bytes);
     void resize(int cols, int rows, int cellWidth, int cellHeight, int padding);
     void setPalette(const TerminalPalette& palette);
+    // `[font] bold_is_bright`: bold text in one of the eight normal palette
+    // colors draws in its bright twin, as in xterm and the Mac app.
+    void setBoldIsBright(bool on) {
+        if (on == m_boldIsBright) return;
+        m_boldIsBright = on;
+        m_forceFull = true;
+    }
     void setScrollbackLines(qint64 lines);
     // The cursor programs reset to: "block", "ibeam" (a bar), or "underline".
     void setDefaultCursor(const QString& shape, bool blink);
@@ -170,6 +177,8 @@ private:
     GhosttySelectionGesture m_gesture = nullptr;
     GhosttySelectionGestureEvent m_press = nullptr, m_drag = nullptr, m_release = nullptr;
     QRgb m_selectionColor = qRgb(0x29, 0x2e, 0x42);
+    bool m_boldIsBright = false;
+    bool m_forceFull = false;
     bool m_held = false;
     GhosttySearch m_search = nullptr;
 };

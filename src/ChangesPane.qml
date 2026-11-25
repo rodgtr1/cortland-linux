@@ -34,7 +34,10 @@ FocusScope {
     property int cursor: -1
     // The last line whose gutter was clicked, where Shift+click extends from.
     property int commentAnchor: -1
-    readonly property int lineHeight: 18
+    // `[diff] font_size` (unset follows `[editor] font_size`), as on the Mac.
+    readonly property int diffSize: Math.round(config.diffFontSize)
+    readonly property int lineHeight: Math.round(diffSize * 1.45)
+    readonly property int numberWidth: Math.round(diffSize * 3.2)
     readonly property string mono: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
 
     ChangesModel {
@@ -629,35 +632,35 @@ FocusScope {
                     Text {
                         id: oldNo
                         x: 4
-                        width: 40
+                        width: pane.numberWidth
                         anchors.verticalCenter: parent.verticalCenter
                         horizontalAlignment: Text.AlignRight
                         text: ln.oldNumber > 0 ? ln.oldNumber : ""
                         color: appTheme.overlay0
                         font.family: pane.mono
-                        font.pixelSize: 11
+                        font.pixelSize: pane.diffSize - 1
                     }
                     Text {
                         id: newNo
                         anchors.left: oldNo.right
-                        width: 40
+                        width: pane.numberWidth
                         anchors.verticalCenter: parent.verticalCenter
                         horizontalAlignment: Text.AlignRight
                         text: ln.number > 0 ? ln.number : ""
                         color: appTheme.overlay0
                         font.family: pane.mono
-                        font.pixelSize: 11
+                        font.pixelSize: pane.diffSize - 1
                     }
                     Text {
                         id: sign
                         anchors.left: newNo.right
                         anchors.leftMargin: 8
-                        width: 12
+                        width: Math.round(pane.diffSize * 0.9)
                         anchors.verticalCenter: parent.verticalCenter
                         text: ln.isAdded ? "+" : ln.isRemoved ? "−" : ""
                         color: ln.tint
                         font.family: pane.mono
-                        font.pixelSize: 12
+                        font.pixelSize: pane.diffSize
                     }
                     Text {
                         anchors.left: sign.right
@@ -684,7 +687,7 @@ FocusScope {
                         }
                         color: ln.isHeader ? appTheme.overlay0 : appTheme.foreground
                         font.family: pane.mono
-                        font.pixelSize: 12
+                        font.pixelSize: pane.diffSize
                         font.italic: ln.rowKind === "hunk"
                     }
                 }

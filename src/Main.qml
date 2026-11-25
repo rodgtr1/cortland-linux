@@ -561,6 +561,7 @@ ApplicationWindow {
     PreferencesDialog {
         id: preferences
         anchors.centerIn: parent
+        onEditConfigFile: win.openInEditor(config.path)
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 

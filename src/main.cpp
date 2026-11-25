@@ -15,6 +15,8 @@
 #include <QQuickWindow>
 #include <QUrl>
 #include <QtQml>
+#include <QtGui/private/qhighdpiscaling_p.h>
+#include <QResizeEvent>
 
 #include "agentinstaller.h"
 #include "approvals.h"
@@ -136,6 +138,30 @@ int main(int argc, char* argv[]) {
     shellintegration::install();
     // Tests point these at temporary files so they never touch the real ones.
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+    // `[window] ui_scale` scales the whole window through Qt's own high-DPI
+    // factor, on top of Hyprland's; the terminal divides it back out of its
+    // font size and padding (PaneGrid.qml). Live: windows re-layout at the
+    // new size when it changes.
+    qreal appliedScale = 0;
+    auto applyScale = [&config, &last = appliedScale] {
+        const qreal scale = config.uiScale();
+        if (qFuzzyCompare(scale, last)) return;
+        const qreal previous = last > 0 ? last : scale;
+        last = scale;
+        QHighDpiScaling::setGlobalFactor(scale);
+        // The window keeps its size on screen and its logical size changes,
+        // which Qt doesn't announce: a resize event makes the panes re-lay
+        // out to fill it.
+        if (qFuzzyCompare(previous, scale)) return;
+        for (QWindow* w : QGuiApplication::topLevelWindows()) {
+            if (!w->isVisible()) continue;
+            QResizeEvent resize(w->size(), (QSizeF(w->size()) * scale / previous).toSize());
+            QCoreApplication::sendEvent(w, &resize);
+            w->requestUpdate();
+        }
+    };
+    QObject::connect(&config, &Config::changed, &config, applyScale);
+    applyScale();
     PaneLayout paneLayout;
     SessionStore session(qEnvironmentVariable("CORTLAND_SESSION_FILE"));
 

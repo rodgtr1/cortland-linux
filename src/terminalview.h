@@ -59,6 +59,7 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(qreal backgroundOpacity READ backgroundOpacity WRITE setBackgroundOpacity)
     Q_PROPERTY(bool clipboardWrite MEMBER m_clipboardWrite)
     Q_PROPERTY(bool allowHyperlinks MEMBER m_allowHyperlinks)
+    Q_PROPERTY(bool boldIsBright READ boldIsBright WRITE setBoldIsBright)
     Q_PROPERTY(QString shellProgram MEMBER m_shellProgram)
     Q_PROPERTY(QStringList shellArgs MEMBER m_shellArgs)
     Q_PROPERTY(bool shellIntegration MEMBER m_shellIntegration)
@@ -90,6 +91,8 @@ public:
     void setFontFamily(const QString& f);
     qreal fontSize() const { return m_font.pointSizeF(); }
     void setFontSize(qreal s);
+    bool boldIsBright() const { return m_boldIsBright; }
+    void setBoldIsBright(bool on);
     int padding() const { return m_padding; }
     void setPadding(int p);
     Theme* theme() const { return m_theme; }
@@ -279,6 +282,7 @@ private:
     bool m_dimmed = false;
     bool m_clipboardWrite = true;
     bool m_allowHyperlinks = true;
+    bool m_boldIsBright = false;
     QString m_shellProgram;
     QStringList m_shellArgs;
     bool m_shellIntegration = true;

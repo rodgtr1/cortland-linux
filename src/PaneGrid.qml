@@ -189,8 +189,11 @@ Item {
             workingDirectory: startDirectory
             command: startCommand
             fontFamily: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
-            fontSize: config.fontSize
-            padding: config.padding
+            // The interface scale enlarges everything, so the terminal takes
+            // it back out: its text stays the size [font] size says.
+            fontSize: config.fontSize / config.uiScale
+            padding: Math.round(config.padding / config.uiScale)
+            boldIsBright: config.boldIsBright
             cursorShape: config.cursorShape
             cursorBlink: config.cursorBlink
             backgroundOpacity: config.opacity

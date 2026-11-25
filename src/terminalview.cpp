@@ -232,6 +232,14 @@ void TerminalView::applyTheme() {
     requestFrame();
 }
 
+void TerminalView::setBoldIsBright(bool on) {
+    if (on == m_boldIsBright) return;
+    m_boldIsBright = on;
+    m_core->setBoldIsBright(on);
+    ++m_renderGeneration;
+    requestFrame();
+}
+
 void TerminalView::setCursorBlink(bool on) {
     m_cursorBlinkEnabled = on;
     m_core->setDefaultCursor(m_cursorShape, on);

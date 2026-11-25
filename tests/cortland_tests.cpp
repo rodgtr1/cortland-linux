@@ -329,6 +329,44 @@ private slots:
         QCOMPARE(config.fontFamily(), QString("Iosevka"));
     }
 
+    void configSetsNumbersBoolsAndLists() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        write(path, "[window]\npadding = 14\n\n[approval]\nauto_allow = []\n");
+        Config config(path);
+        QVERIFY(config.setNumber("window", "padding", 20));
+        QVERIFY(config.setNumber("window", "ui_scale", 1.25));
+        QVERIFY(config.setBool("editor", "show_hidden_files", true));
+        QVERIFY(config.setStringList("approval", "auto_allow", {"src/**", "docs/\"x\".md"}));
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(f.readAll());
+        QVERIFY2(text.contains("padding = 20\n"), qPrintable(text));
+        QVERIFY(text.contains("ui_scale = 1.25"));
+        QVERIFY(text.contains("[editor]\nshow_hidden_files = true"));
+        QVERIFY(text.contains("auto_allow = [\"src/**\", \"docs/\\\"x\\\".md\"]"));
+        QCOMPARE(config.padding(), 20);
+        QCOMPARE(config.uiScale(), 1.25);
+        QCOMPARE(config.value("editor", "show_hidden_files").toBool(), true);
+        QCOMPARE(config.value("approval", "auto_allow").toList().size(), 2);
+        QCOMPARE(config.value("approval", "auto_allow").toList()[1].toString(), QString("docs/\"x\".md"));
+        QVERIFY(config.setStringList("approval", "auto_allow", {}));
+        QVERIFY(config.value("approval", "auto_allow").toList().isEmpty());
+    }
+
+    void configClampsScaleAndFollowsEditorForDiffs() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        write(path, "[window]\nui_scale = 9\n\n[editor]\nfont_size = 15\n");
+        Config config(path);
+        QCOMPARE(config.uiScale(), 2.0);
+        QCOMPARE(config.diffFontSize(), 15.0);  // unset follows the editor
+        QVERIFY(config.setNumber("diff", "font_size", 11));
+        QCOMPARE(config.diffFontSize(), 11.0);
+        QVERIFY(config.setNumber("window", "ui_scale", 0.1));
+        QCOMPARE(config.uiScale(), 0.75);
+    }
+
     // --- session --------------------------------------------------------------------------
 
     void sessionRoundTrips() {

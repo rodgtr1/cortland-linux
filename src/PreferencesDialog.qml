@@ -3,128 +3,549 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Preferences. For now the Agents page: hook each agent CLI into Cortland so
-// its state, context usage, and cost show up live. Everything else lives in
-// config.toml, which applies live too.
+// Preferences, laid out like the Mac app's: a page per topic, picked from
+// the list on the left. Every control writes its key into config.toml by
+// editing just that line, and the change applies live, as an edit to the
+// file by hand does.
 Dialog {
     id: dialog
-    title: qsTr("Preferences")
     modal: true
-    standardButtons: Dialog.Close
+    padding: 0
+    topPadding: 0
     // Corners match the windows (Hyprland's rounding), as in every Omarchy app.
     Material.roundedScale: appTheme.radius
-    // A fixed width: Material's Dialog derives its natural width from its
-    // button bar, which takes its width from the dialog, a binding loop.
-    implicitWidth: Math.min(560, parent ? parent.width - 80 : 560)
+    // Fixed sizes: Material's Dialog derives its natural size from its
+    // contents, which take theirs from the dialog, a binding loop.
+    implicitWidth: Math.min(780, parent ? parent.width - 60 : 780)
+    implicitHeight: Math.min(640, parent ? parent.height - 60 : 640)
 
-    ColumnLayout {
-        width: dialog.availableWidth
-        spacing: 14
+    signal editConfigFile()
 
-        Label {
+    // Drawn here rather than by Material, whose layered background can
+    // leave the page side transparent.
+    background: Rectangle {
+        color: dialog.Material.dialogColor
+        radius: Math.min(10, appTheme.radius)
+        border.color: appTheme.surface0
+    }
+
+    property int page: 0
+    readonly property var pages: [
+        { title: qsTr("General"), icon: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>' },
+        { title: qsTr("Terminal"), icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>' },
+        { title: qsTr("Editor"), icon: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>' },
+        { title: qsTr("Agents"), icon: '<path d="M10 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z"/><path d="M18.5 14.5c.3 1.9 1 2.6 2.9 2.9-1.9.3-2.6 1-2.9 2.9-.3-1.9-1-2.6-2.9-2.9 1.9-.3 2.6-1 2.9-2.9z"/>' },
+        { title: qsTr("Approvals"), icon: '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>' },
+        { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' }
+    ]
+
+    function svg(body, color) {
+        return "data:image/svg+xml;utf8," + encodeURIComponent(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + color
+            + '" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
+    }
+    function num(section, key, fallback) {
+        const v = Number(config.value(section, key, fallback))
+        return isNaN(v) ? fallback : v
+    }
+    function flag(section, key, fallback) {
+        const v = config.value(section, key, fallback)
+        return typeof v === "boolean" ? v : fallback
+    }
+    function list(section, key) {
+        const v = config.value(section, key, [])
+        return Array.isArray(v) ? v.join(", ") : ""
+    }
+    function splitList(text) {
+        return text.split(",").map(s => s.trim()).filter(s => s.length > 0)
+    }
+
+    // --- building blocks ------------------------------------------------------------------
+
+    component Heading: Label {
+        Layout.fillWidth: true
+        Layout.topMargin: 18
+        font.pixelSize: 13
+        font.weight: Font.DemiBold
+    }
+    component Help: Label {
+        Layout.fillWidth: true
+        Layout.topMargin: 2
+        wrapMode: Text.WordWrap
+        opacity: 0.6
+        font.pixelSize: 12
+    }
+    component Check: CheckBox {
+        id: check
+        property string section
+        property string key
+        property bool fallback: false
+        Layout.fillWidth: true
+        Layout.leftMargin: -8
+        Layout.topMargin: -4
+        Layout.bottomMargin: -4
+        checked: dialog.flag(section, key, fallback)
+        onToggled: config.setBool(section, key, checked)
+    }
+    // A slider with its value beside it. Writes once the value stops
+    // changing, so dragging doesn't rewrite the file at every step.
+    component SliderRow: RowLayout {
+        id: sr
+        property string section
+        property string key
+        property real fallback
+        property real from
+        property real to
+        property real stepSize: 1
+        property string suffix: ""
+        property int decimals: 0
+        property real value: dialog.num(section, key, fallback)
+        property bool percent: false
+        Layout.fillWidth: true
+        spacing: 12
+        Slider {
+            id: slider
             Layout.fillWidth: true
-            text: qsTr("Agents")
-            font.pixelSize: 15
-            font.weight: Font.DemiBold
+            from: sr.from
+            to: sr.to
+            stepSize: sr.stepSize
+            snapMode: Slider.SnapAlways
+            value: sr.value
+            onMoved: save.restart()
         }
         Label {
-            Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-            opacity: 0.75
-            text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once.")
+            Layout.preferredWidth: 56
+            horizontalAlignment: Text.AlignRight
+            text: sr.percent ? Math.round(slider.value * 100) + "%" : slider.value.toFixed(sr.decimals) + sr.suffix
+            font.features: { "tnum": 1 }
         }
+        Timer {
+            id: save
+            interval: 250
+            onTriggered: config.setNumber(sr.section, sr.key, Number(slider.value.toFixed(Math.max(2, sr.decimals))))
+        }
+    }
+    component Choice: ComboBox {
+        id: choice
+        property string section
+        property string key
+        property string fallback
+        // [{ value, text }]
+        property var options: []
+        Layout.preferredWidth: 300
+        implicitHeight: 38
+        topInset: 0
+        bottomInset: 0
+        textRole: "text"
+        valueRole: "value"
+        model: options
+        currentIndex: {
+            const v = String(config.value(section, key, fallback))
+            const i = options.findIndex(o => o.value === v)
+            return i >= 0 ? i : options.findIndex(o => o.value === fallback)
+        }
+        onActivated: config.setString(section, key, currentValue)
+    }
+    component NumberField: TextField {
+        id: nf
+        property string section
+        property string key
+        property int fallback
+        property int minimum: 0
+        Layout.preferredWidth: 100
+        implicitHeight: 38
+        topPadding: 8
+        bottomPadding: 8
+        horizontalAlignment: TextInput.AlignRight
+        validator: IntValidator { bottom: nf.minimum }
+        text: String(dialog.num(section, key, fallback))
+        onEditingFinished: if (acceptableInput) config.setNumber(section, key, Number(text))
+    }
+    component GlobField: TextField {
+        id: gf
+        property string section
+        property string key
+        Layout.fillWidth: true
+        implicitHeight: 38
+        topPadding: 8
+        bottomPadding: 8
+        text: dialog.list(section, key)
+        onEditingFinished: config.setStringList(section, key, dialog.splitList(text))
+    }
 
-        Repeater {
-            model: agentInstaller.agents
-            delegate: RowLayout {
-                required property var modelData
-                Layout.fillWidth: true
-                spacing: 12
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
-                    Label { text: modelData.name; font.weight: Font.Medium }
-                    Label {
-                        opacity: 0.7
-                        font.pixelSize: 12
-                        text: modelData.installed ? qsTr("Integration installed.")
-                            : modelData.detected ? qsTr("Detected. Integration not installed.")
-                            : qsTr("Not detected on this machine.")
+    // --- layout: the page list, then the page ----------------------------------------------
+
+    contentItem: RowLayout {
+        spacing: 0
+
+        Rectangle {
+            Layout.preferredWidth: 190
+            Layout.fillHeight: true
+            color: appTheme.mantle
+            radius: Math.min(8, appTheme.radius)
+            // Square on the right, where it meets the page.
+            Rectangle { anchors.right: parent.right; width: parent.radius; height: parent.height; color: parent.color }
+
+            Column {
+                anchors.fill: parent
+                anchors.topMargin: 18
+                spacing: 2
+                Label {
+                    x: 20
+                    text: qsTr("Preferences")
+                    font.pixelSize: 16
+                    font.weight: Font.DemiBold
+                    bottomPadding: 12
+                }
+                Repeater {
+                    model: dialog.pages
+                    delegate: Rectangle {
+                        id: navItem
+                        required property var modelData
+                        required property int index
+                        readonly property bool current: dialog.page === index
+                        x: 8
+                        width: parent.width - 16
+                        height: 34
+                        radius: Math.min(6, appTheme.radius)
+                        color: current ? appTheme.surface0 : navHover.hovered ? Qt.lighter(appTheme.mantle, 1.3) : "transparent"
+                        Image {
+                            x: 12
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 18
+                            height: 18
+                            sourceSize: Qt.size(36, 36)
+                            source: dialog.svg(navItem.modelData.icon, navItem.current ? appTheme.accent : appTheme.overlay0)
+                        }
+                        Label {
+                            x: 42
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: navItem.modelData.title
+                            color: navItem.current ? appTheme.foreground : appTheme.subtext0
+                        }
+                        HoverHandler { id: navHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: { dialog.page = navItem.index; pageScroll.contentItem.contentY = 0 } }
                     }
+                }
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 0
+
+            ScrollView {
+                id: pageScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+
+                StackLayout {
+                    x: 28
+                    width: pageScroll.availableWidth - 56
+                    currentIndex: dialog.page
+                    // The page's own height, not the tallest page's.
+                    height: children[currentIndex] ? children[currentIndex].implicitHeight + 28 : 0
+
+                    // --- General ---------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Interface size") }
+                        SliderRow {
+                            section: "window"; key: "ui_scale"; fallback: 1.0
+                            from: 0.75; to: 2.0; stepSize: 0.05; percent: true
+                        }
+                        Help { text: qsTr("The rail, sidebar, tabs, dialogs, and changes pane. The terminal's text keeps the size set under Terminal.") }
+
+                        Heading { text: qsTr("Window opacity") }
+                        SliderRow {
+                            section: "window"; key: "opacity"; fallback: 1.0
+                            from: 0.3; to: 1.0; stepSize: 0.05; percent: true
+                        }
+                        Help { text: qsTr("Omarchy's Hyprland rules already make windows translucent, so 100% avoids applying it twice.") }
+
+                        Heading { text: qsTr("Behavior") }
+                        Check {
+                            section: "behavior"; key: "restore_session"; fallback: true
+                            text: qsTr("Reopen previous tabs on launch (off starts with one tab at ~/)")
+                        }
+                        Check {
+                            section: "behavior"; key: "confirm_close"; fallback: true
+                            text: qsTr("Confirm before closing tabs and panes that are running something")
+                        }
+
+                        Heading { text: qsTr("Config file") }
+                        Help { text: config.path }
+                        Button {
+                            text: qsTr("Edit config.toml…")
+                            onClicked: { dialog.close(); dialog.editConfigFile() }
+                        }
+                    }
+
+                    // --- Terminal -------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Font family") }
+                        ComboBox {
+                            id: familyBox
+                            Layout.preferredWidth: 300
+                            implicitHeight: 38
+                            topInset: 0
+                            bottomInset: 0
+                            readonly property var families: [qsTr("System monospace")].concat(desktop.monospaceFamilies())
+                            model: families
+                            currentIndex: config.fontFamily.length === 0 ? 0 : Math.max(0, families.indexOf(config.fontFamily))
+                            onActivated: (i) => config.setString("font", "family", i === 0 ? "" : families[i])
+                        }
+                        Heading { text: qsTr("Font size") }
+                        SliderRow {
+                            section: "font"; key: "size"; fallback: 13
+                            from: 8; to: 24; suffix: " pt"
+                        }
+                        Check {
+                            Layout.topMargin: 4
+                            section: "font"; key: "bold_is_bright"; fallback: false
+                            text: qsTr("Use bright colors for bold text")
+                        }
+
+                        Heading { text: qsTr("Content padding") }
+                        SliderRow {
+                            section: "window"; key: "padding"; fallback: 14
+                            from: 0; to: 32; suffix: " px"
+                        }
+
+                        Heading { text: qsTr("Cursor") }
+                        Choice {
+                            section: "cursor"; key: "shape"; fallback: "block"
+                            options: [{ value: "block", text: qsTr("Block") }, { value: "ibeam", text: qsTr("Bar") },
+                                      { value: "underline", text: qsTr("Underline") }]
+                        }
+                        Check { section: "cursor"; key: "blink"; fallback: true; text: qsTr("Blink") }
+
+                        Heading { text: qsTr("Scrollback") }
+                        RowLayout {
+                            NumberField { section: "behavior"; key: "scrollback_lines"; fallback: 10000; minimum: -1 }
+                            Label { text: qsTr("lines (-1 for unlimited)"); opacity: 0.6 }
+                        }
+
+                        Heading { text: qsTr("Links and clipboard") }
+                        Check {
+                            section: "behavior"; key: "allow_hyperlinks"; fallback: true
+                            text: qsTr("Open links with Ctrl+click")
+                        }
+                        Check {
+                            section: "behavior"; key: "clipboard_write"; fallback: true
+                            text: qsTr("Let programs copy to the clipboard (OSC 52)")
+                        }
+
+                        Heading { text: qsTr("Shell integration") }
+                        Check {
+                            section: "shell"; key: "integration"; fallback: true
+                            text: qsTr("Load Cortland's shell integration into bash and zsh")
+                        }
+                        Help { text: qsTr("Reports each command, its exit status, and the directory, for failed-command marks, notifications, and the Files and Git panels. Applies to new panes.") }
+                    }
+
+                    // --- Editor ---------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Opening files") }
+                        Help { text: qsTr("Files open in $EDITOR (nvim when unset) in a new tab. The built-in editor is still to come.") }
+
+                        Heading { text: qsTr("Diff font size") }
+                        SliderRow {
+                            section: "diff"; key: "font_size"; fallback: config.diffFontSize
+                            from: 8; to: 32; suffix: " pt"
+                        }
+                        Help { text: qsTr("The changes pane's diff text.") }
+
+                        Heading { text: qsTr("Diff context") }
+                        RowLayout {
+                            NumberField { section: "diff"; key: "context_lines"; fallback: 3 }
+                            Label { text: qsTr("unchanged lines around each change"); opacity: 0.6 }
+                        }
+
+                        Heading { text: qsTr("Files panel") }
+                        Check {
+                            section: "editor"; key: "show_hidden_files"; fallback: false
+                            text: qsTr("Show hidden and gitignored files, dimmed (Ctrl+Shift+.)")
+                        }
+                    }
+
+                    // --- Agents ---------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Agent integrations") }
+                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once.") }
+                        Repeater {
+                            model: agentInstaller.agents
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Layout.topMargin: 6
+                                spacing: 12
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    Label { text: modelData.name; font.weight: Font.Medium }
+                                    Label {
+                                        opacity: 0.6
+                                        font.pixelSize: 12
+                                        text: modelData.installed ? qsTr("Integration installed.")
+                                            : modelData.detected ? qsTr("Detected. Integration not installed.")
+                                            : qsTr("Not detected on this machine.")
+                                    }
+                                }
+                                Button {
+                                    text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
+                                    enabled: modelData.detected
+                                    flat: modelData.installed
+                                    onClicked: agentInstaller.install(modelData.id)
+                                }
+                            }
+                        }
+                        Label {
+                            visible: agentInstaller.lastError.length > 0
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            color: appTheme.error
+                            text: agentInstaller.lastError
+                        }
+
+                        Heading { text: qsTr("When an agent finishes a turn that changed files") }
+                        Choice {
+                            Layout.preferredWidth: 360
+                            section: "changes"; key: "show_on_agent_done"; fallback: "split"
+                            options: [{ value: "split", text: qsTr("Show the changes beside the agent") },
+                                      { value: "tab", text: qsTr("Show the changes in a new tab") },
+                                      { value: "off", text: qsTr("Don't show the changes") }]
+                        }
+                        Help { text: qsTr("The changes pane never takes keyboard focus. Needs an agent with Cortland's hooks installed (above). A changes pane already open for the same checkout is reused.") }
+                    }
+
+                    // --- Approvals -------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Heading { text: qsTr("Agent permissions") }
+                        Help { text: qsTr("How much agents may do without asking. Applies to the next agent started, including in an open pane; running sessions keep their permissions.") }
+                        ButtonGroup { id: modeGroup }
+                        Repeater {
+                            model: [
+                                { mode: "ask", title: qsTr("Ask before changes"),
+                                  detail: qsTr("Claude Code edits come to Cortland for review; Codex runs read-only and asks before going further.") },
+                                { mode: "auto", title: qsTr("Auto-approve edits inside the workspace"),
+                                  detail: qsTr("Edits inside the project directory apply without asking. Anything outside it still asks.") },
+                                { mode: "review", title: qsTr("Auto inside the workspace, safety-reviewed"),
+                                  detail: qsTr("The same, with requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
+                                { mode: "bypass", title: qsTr("Full access (no prompts, no sandbox)"),
+                                  detail: qsTr("No boundary and no prompts anywhere.") }
+                            ]
+                            delegate: RadioButton {
+                                id: radio
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Layout.leftMargin: -8
+                                ButtonGroup.group: modeGroup
+                                checked: config.approvalMode === modelData.mode
+                                onClicked: config.setString("approval", "mode", modelData.mode)
+                                // With text set, Material puts the circle at the left instead
+                                // of centering it over the labels; it then lines up with the title.
+                                text: modelData.title
+                                Binding { target: radio.indicator; property: "y"; value: radio.topPadding + (titleLabel.height - radio.indicator.height) / 2 }
+                                contentItem: Column {
+                                    leftPadding: 32
+                                    spacing: 2
+                                    Label { id: titleLabel; text: radio.modelData.title }
+                                    Label {
+                                        width: radio.availableWidth - 32
+                                        text: radio.modelData.detail
+                                        opacity: 0.6
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+                            }
+                        }
+
+                        Heading { text: qsTr("Always allow (comma-separated globs)") }
+                        GlobField { section: "approval"; key: "auto_allow"; placeholderText: "src/**, docs/**" }
+                        Help { text: qsTr("Claude and Pi edits to these paths apply without asking. Codex doesn't show its auto-applied edits to Cortland.") }
+
+                        Heading { text: qsTr("Always ask (comma-separated globs)") }
+                        GlobField { section: "approval"; key: "always_ask"; placeholderText: ".env, **/secrets/**, *.pem" }
+                        Help { text: qsTr("Highest precedence for Claude and Pi, but it can't override Codex's own sandbox or reviewer.") }
+
+                        Check {
+                            Layout.topMargin: 12
+                            section: "approval"; key: "worktree_auto_approve"; fallback: false
+                            text: qsTr("Auto-approve edits inside registered worktrees")
+                        }
+                        Help { text: qsTr("Claude and Pi edits inside the pane's registered worktree apply automatically. Codex's workspace already follows the directory it starts in.") }
+                    }
+
+                    // --- Notifications ---------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Check {
+                            Layout.topMargin: 14
+                            id: notifyAll
+                            section: "notifications"; key: "enabled"; fallback: false
+                            text: qsTr("Enable desktop notifications")
+                        }
+                        Help { text: qsTr("Off by default. Cortland only notifies when its window isn't focused, and never steals focus. Clicking a notification opens that tab and pane.") }
+
+                        Heading { text: qsTr("Notify me when") }
+                        Check { enabled: notifyAll.checked; section: "notifications"; key: "needs_input"; text: qsTr("An agent needs input") }
+                        Check { enabled: notifyAll.checked; section: "notifications"; key: "finished"; text: qsTr("An agent finished") }
+                        Check { enabled: notifyAll.checked; section: "notifications"; key: "command_failed"; text: qsTr("A command failed (in a pane you weren't viewing)") }
+                        Check { enabled: notifyAll.checked; section: "notifications"; key: "long_running_command"; text: qsTr("A long-running command finished") }
+
+                        Heading { text: qsTr("Long-running threshold") }
+                        RowLayout {
+                            NumberField { enabled: notifyAll.checked; section: "notifications"; key: "long_running_threshold_seconds"; fallback: 30; minimum: 1 }
+                            Label { text: qsTr("seconds a command must run to count"); opacity: 0.6 }
+                        }
+                        Heading { text: qsTr("Background grace") }
+                        RowLayout {
+                            NumberField { enabled: notifyAll.checked; section: "notifications"; key: "background_grace_seconds"; fallback: 0 }
+                            Label { text: qsTr("seconds"); opacity: 0.6 }
+                        }
+                        Help { text: qsTr("How long Cortland must be in the background before finished and failed notifications fire, so a quick look away doesn't ping. \"Needs input\" ignores this.") }
+                    }
+                }
+            }
+
+            // The file's own error, so a broken edit by hand isn't a mystery.
+            Label {
+                visible: config.error.length > 0
+                Layout.fillWidth: true
+                Layout.leftMargin: 28
+                Layout.rightMargin: 28
+                wrapMode: Text.WordWrap
+                color: appTheme.error
+                font.pixelSize: 12
+                text: qsTr("config.toml doesn't parse, so these may not apply: %1").arg(config.error)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.margins: 12
+                Label {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 16
+                    opacity: 0.5
+                    font.pixelSize: 11
+                    elide: Text.ElideMiddle
+                    text: qsTr("Saved to %1 as you change them").arg(config.path)
                 }
                 Button {
-                    text: modelData.installed ? qsTr("Reinstall") : qsTr("Install")
-                    enabled: modelData.detected
-                    onClicked: agentInstaller.install(modelData.id)
+                    text: qsTr("Close")
+                    flat: true
+                    onClicked: dialog.close()
                 }
             }
-        }
-
-        Label {
-            visible: agentInstaller.lastError.length > 0
-            Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-            color: appTheme.palette(1)
-            text: agentInstaller.lastError
-        }
-
-        Label {
-            Layout.fillWidth: true
-            Layout.topMargin: 10
-            text: qsTr("Approvals")
-            font.pixelSize: 15
-            font.weight: Font.DemiBold
-        }
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-            opacity: 0.75
-            text: qsTr("How much agents may do without asking. Applies to the next agent started in a pane.")
-        }
-        ButtonGroup { id: modeGroup }
-        Repeater {
-            model: [
-                { mode: "ask", title: qsTr("Ask before changes"),
-                  detail: qsTr("Claude Code edits come to Cortland for review; Codex runs read-only and asks before going further.") },
-                { mode: "auto", title: qsTr("Auto-approve edits inside the workspace"),
-                  detail: qsTr("Edits inside the project directory apply without asking. Anything outside it still asks.") },
-                { mode: "review", title: qsTr("Auto inside the workspace, safety-reviewed"),
-                  detail: qsTr("The same, with requests that cross the workspace boundary going to the agent's own reviewer instead of you.") },
-                { mode: "bypass", title: qsTr("Full access (no prompts, no sandbox)"),
-                  detail: qsTr("No boundary and no prompts anywhere.") }
-            ]
-            delegate: RadioButton {
-                required property var modelData
-                Layout.fillWidth: true
-                ButtonGroup.group: modeGroup
-                checked: config.approvalMode === modelData.mode
-                onClicked: config.setString("approval", "mode", modelData.mode)
-                // With text set, Material puts the circle at the left instead
-                // of centering it over the labels; it then lines up with the title.
-                text: modelData.title
-                Binding { target: indicator; property: "y"; value: topPadding + (titleLabel.height - indicator.height) / 2 }
-                contentItem: Column {
-                    leftPadding: 32
-                    spacing: 2
-                    Label { id: titleLabel; text: modelData.title }
-                    Label {
-                        width: dialog.availableWidth - 40
-                        text: modelData.detail
-                        opacity: 0.65
-                        font.pixelSize: 12
-                        wrapMode: Text.WordWrap
-                    }
-                }
-            }
-        }
-
-        Label {
-            Layout.fillWidth: true
-            Layout.topMargin: 8
-            wrapMode: Text.WordWrap
-            opacity: 0.6
-            font.pixelSize: 12
-            text: qsTr("Other settings are in %1 and apply as soon as the file is saved.").arg(config.path)
         }
     }
 }
