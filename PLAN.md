@@ -126,6 +126,7 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⇧⌘M` | `Ctrl+Shift+M` | Markdown: reader / editor |
 | `⇧⌥F` | `Ctrl+Shift+Alt+I` | Format Document |
 | `⌘,` | `Ctrl+,` | Preferences |
+| `⌘K` | `Ctrl+Shift+K` | Keyboard shortcuts |
 
 All of these are configurable in `config.toml`.
 
@@ -248,8 +249,7 @@ selectable text view as on the Mac; Ctrl+Enter sends.
 ### Phase 3: Files, editor, and the rest
 
 **Status (2026-11-25):** items 1–6 are built and tested (each is described
-under its item below); 7–10 remain, with item 7, the shortcuts overlay,
-next. Item 1 in more detail: the Files panel
+under its item below); 8–10 remain (item 7, the shortcuts overlay, is done too). Item 1 in more detail: the Files panel
 (`src/filetreemodel`, `FilesPanel.qml`, `Ctrl+Shift+E`) shows the focused
 pane's repository, or its folder outside one. Folders load as they open,
 gitignored and hidden entries are dimmed when hidden files are on
@@ -310,7 +310,10 @@ is several here: Open Terminal Here, Show in File Manager (through
    commit box growing to fit. `[diff] font_size` (unset follows
    `[editor] font_size`) sizes the changes pane's diff, and
    `[font] bold_is_bright` is now drawn.
-7. Keyboard shortcuts overlay (`?` and the palette).
+7. ~~Keyboard shortcuts overlay (`?` and the palette).~~ `Ctrl+Shift+K`
+   (the Mac's ⌘K; a bare `?` would be typed into the terminal) and the
+   palette's "Keyboard Shortcuts": `ShortcutsOverlay.qml`, every binding by
+   category with the changes pane's keys, and a filter field.
 8. Hosts in the sidebar (from `~/.ssh/config`, opening an `ssh` session).
 9. Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
    Mine, Format Document, send a selection to an agent, Markdown read mode

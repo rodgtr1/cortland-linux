@@ -11,6 +11,7 @@
         <file alias="SearchPanel.qml">SearchPanel.qml</file>
         <file alias="FilterList.qml">FilterList.qml</file>
         <file alias="CommandPalette.qml">CommandPalette.qml</file>
+        <file alias="ShortcutsOverlay.qml">ShortcutsOverlay.qml</file>
         <file alias="ChangesPane.qml">ChangesPane.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>

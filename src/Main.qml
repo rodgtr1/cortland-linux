@@ -260,6 +260,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+S"; context: Qt.ApplicationShortcut; onActivated: win.showSessions() }
     Shortcut { sequence: "Ctrl+Shift+O"; context: Qt.ApplicationShortcut; onActivated: win.showQuickOpen() }
     Shortcut { sequence: "Ctrl+Shift+P"; context: Qt.ApplicationShortcut; onActivated: commandPalette.show(win.paletteCommands()) }
+    Shortcut { sequence: "Ctrl+Shift+K"; context: Qt.ApplicationShortcut; onActivated: shortcutsOverlay.open() }
     Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
@@ -532,6 +533,7 @@ ApplicationWindow {
             { title: qsTr("Zoom Out"), shortcut: "Ctrl+-", icon: icon.zoomOut, run: () => { if (term) term.zoom(-1) } },
             { title: qsTr("Reset Zoom"), shortcut: "Ctrl+0", icon: icon.zoomReset, run: () => { if (term) term.resetZoom() } },
             { title: qsTr("Preferences"), shortcut: "Ctrl+,", icon: icon.gear, run: () => preferences.open() },
+            { title: qsTr("Keyboard Shortcuts"), shortcut: "Ctrl+Shift+K", icon: icon.config, run: () => shortcutsOverlay.open() },
             { title: qsTr("Show Files Panel"), shortcut: "Ctrl+Shift+E", icon: icon.folder, run: () => win.showPanel("files") },
             { title: qsTr("Show Git Panel"), shortcut: "Ctrl+Shift+G", icon: icon.git, run: () => win.showPanel("git") },
             { title: qsTr("Show Search Panel"), shortcut: "Ctrl+Shift+Alt+F", icon: icon.find, run: () => win.showPanel("search") },
@@ -688,6 +690,11 @@ ApplicationWindow {
                    : quickOpenModel.searching ? "" : qsTr("No matching files")
         onQueryChanged: quickOpenModel.query = query
         onActivated: (i) => win.openInEditor(quickOpenModel.pathAt(i))
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+    }
+
+    ShortcutsOverlay {
+        id: shortcutsOverlay
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
