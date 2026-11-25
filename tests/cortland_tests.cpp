@@ -465,7 +465,7 @@ private slots:
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(home + "/.codex");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(home + "/.claude/settings.json", "{\n  \"theme\": \"auto\"\n}\n");
         write(home + "/.codex/config.toml", "[tui]\nx = true\n");
@@ -514,7 +514,7 @@ private slots:
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(home + "/.claude/settings.json", "[1, 2");
         AgentInstaller installer(home, helpers);
@@ -531,7 +531,7 @@ private slots:
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(dir.path() + "/dotfiles");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(dir.path() + "/dotfiles/settings.json", "{}");
         QVERIFY(QFile::link(dir.path() + "/dotfiles/settings.json", home + "/.claude/settings.json"));
