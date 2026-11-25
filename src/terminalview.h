@@ -8,9 +8,21 @@
 #include <QSet>
 #include <QTimer>
 
+#include <QStringDecoder>
+
+#include "agentstate.h"
+#include "streamscanner.h"
 #include "terminalcore.h"
 
 class Pty;
+
+// A finished shell command, from OSC 133 C (command line) to D (exit code).
+struct CommandRecord {
+    QString command;
+    int exitCode = 0;
+    double duration = -1;  // seconds; negative when unknown
+    QString output;
+};
 class Theme;
 class QSGTextNode;
 
@@ -50,6 +62,11 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString shellProgram MEMBER m_shellProgram)
     Q_PROPERTY(QStringList shellArgs MEMBER m_shellArgs)
     Q_PROPERTY(bool dimmed READ dimmed WRITE setDimmed)
+    Q_PROPERTY(QString paneId READ paneId WRITE setPaneId NOTIFY paneIdChanged)
+    Q_PROPERTY(QString tabId READ tabId WRITE setTabId NOTIFY tabIdChanged)
+    Q_PROPERTY(QStringList argv MEMBER m_argv)
+    Q_PROPERTY(QString agentState READ agentState NOTIFY agentStateChanged)
+    Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
 
 public:
     explicit TerminalView(QQuickItem* parent = nullptr);
@@ -91,6 +108,37 @@ public:
     void setDimmed(bool d);
 
     TerminalCore* core() const { return m_core; }
+    QString paneId() const { return m_paneId; }
+    void setPaneId(const QString& id);
+    QString tabId() const { return m_tabId; }
+    void setTabId(const QString& id);
+    QString agentState() const { return m_agent->stateName(); }
+    AgentStateDetector* agent() const { return m_agent; }
+    QString notice() const { return m_notice; }
+    // The pid of the pane's root process (shell or worker); 0 before start.
+    qint64 processId() const;
+    bool isWorker() const { return !m_argv.isEmpty(); }
+
+    // --- automation (docs/protocol.md §10) ---
+    // The bottom 12 rows of the screen, optionally the last `lines` of them.
+    QString readVisible(int lines = 0) const;
+    struct RecentRead {
+        QString text;
+        QString cursor;
+        bool truncated = false;
+    };
+    RecentRead readRecent(int lines, const QString& since) const;
+    QList<CommandRecord> commandRecords(int lines = 0) const;
+    // True when `match` is in the retained output or on screen.
+    bool outputContains(const QString& match) const;
+    // The retained output with CSI sequences removed (wait_output's seed).
+    QString matcherText() const { return StreamScanner::stripCsi(m_raw); }
+    // Writes a named key (enter, tab, escape, up, ctrl-c, ...). False for an
+    // unknown name.
+    bool sendKeyName(const QString& key);
+    // An agent_status report from the socket.
+    void reportAgentStatus(const QString& token, int protocolVersion);
+    Q_INVOKABLE void dismissNotice();
     Pty* pty() const { return m_pty; }
 
     Q_INVOKABLE void sendText(const QString& text);
@@ -123,6 +171,15 @@ signals:
     void desktopNotification(const QString& title, const QString& body);
     void outputReceived(const QByteArray& data);
     void linkActivated(const QString& url);
+    void paneIdChanged();
+    void tabIdChanged();
+    void agentStateChanged();
+    void noticeChanged();
+    // A shell command finished (OSC 133 D). `recorded` is false when no C
+    // mark preceded it, so `command` is the previous record's or empty.
+    void commandCompleted(const QString& command, int exitCode, double duration, bool recorded);
+    // Output with CSI sequences removed, chunk by chunk, for output waits.
+    void matcherOutput(const QString& text);
 
 protected:
     void componentComplete() override;
@@ -147,6 +204,10 @@ protected:
 
 private:
     void start();
+    void handleOutput(const QByteArray& data);
+    void userInput(const QByteArray& bytes);
+    void finishRecord(int exitCode);
+    QStringList paneEnvironment() const;
     void updateMetrics();
     void relayout();
     void requestFrame();
@@ -202,4 +263,26 @@ private:
     bool m_allowHyperlinks = true;
     QString m_shellProgram;
     QStringList m_shellArgs;
+
+    QString m_paneId;
+    QString m_tabId;
+    QStringList m_argv;
+    QString m_notice;
+    bool m_staleWarned = false;
+    AgentStateDetector* m_agent = nullptr;
+    StreamScanner m_scanner;
+    QStringDecoder m_decoder{QStringDecoder::Utf8};
+    // The rolling raw output buffer behind pane_read's cursor: `m_total` is
+    // every UTF-8 byte ever appended, `m_dropped` the bytes trimmed off the
+    // front, so m_dropped + utf8(m_raw) == m_total.
+    QString m_raw;
+    qint64 m_total = 0;
+    qint64 m_dropped = 0;
+    // Main-screen text saved when a full-screen program switched to the
+    // alternate screen, which the engine can't format while it is active.
+    QString m_mainHistory;
+    QList<CommandRecord> m_records;
+    bool m_recording = false;
+    CommandRecord m_current;
+    QElapsedTimer m_commandClock;
 };

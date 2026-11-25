@@ -22,6 +22,8 @@ public:
     using QObject::QObject;
 
     Q_INVOKABLE static QVariantMap leaf(const QString& paneId);
+    // A new pane or tab id: a lowercase UUID, as the control socket expects.
+    Q_INVOKABLE static QString newId();
     // Splits `paneId` and places `newId` after it ("row" = to the right,
     // "column" = below). Returns the tree unchanged when the tab is full.
     Q_INVOKABLE static QVariantMap split(const QVariantMap& tree, const QString& paneId,

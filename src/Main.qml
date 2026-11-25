@@ -20,8 +20,6 @@ ApplicationWindow {
     Material.accent: appTheme.accent
     Material.roundedScale: appTheme.radius
 
-    property int nextPane: 1
-    property int nextTab: 1
     // Tab state handed to a PaneGrid when its delegate is created.
     property var pendingTabs: ({})
     property bool closingConfirmed: false
@@ -37,7 +35,7 @@ ApplicationWindow {
 
     ListModel { id: tabs }
 
-    function newPaneId() { return "pane-" + nextPane++ }
+    function newPaneId() { return paneLayout.newId() }
 
     // "~" is expanded by the pane when it starts the shell.
     function expandHome(path) { return path }
@@ -45,7 +43,7 @@ ApplicationWindow {
     // Opens a tab. `state` is a saved tab ({tree, panes, activePane, title})
     // or empty for a fresh one running `command` in `cwd`.
     function openTab(state, cwd, command, select) {
-        const tabId = "tab-" + nextTab++
+        const tabId = paneLayout.newId()
         if (!state || !state.tree) {
             const paneId = newPaneId()
             const panes = {}
@@ -53,7 +51,7 @@ ApplicationWindow {
             state = { tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }
         }
         pendingTabs[tabId] = state
-        tabs.append({ tabId: tabId })
+        tabs.append({ entryTabId: tabId })
         if (select !== false) stack.currentIndex = tabs.count - 1
     }
 
@@ -119,12 +117,6 @@ ApplicationWindow {
     function restoreSession() {
         const saved = session.load()
         if (!saved.tabs || saved.tabs.length === 0) return false
-        // Pane ids from the file are kept, so the counter starts above them.
-        for (const tab of saved.tabs)
-            for (const id of paneLayout.panes(tab.tree)) {
-                const n = parseInt(id.replace("pane-", ""))
-                if (n >= nextPane) nextPane = n + 1
-            }
         for (const tab of saved.tabs) openTab(tab, "", "", false)
         selectTab(Math.min(saved.activeTab || 0, tabs.count - 1))
         return true
@@ -205,17 +197,18 @@ ApplicationWindow {
                 model: tabs
                 delegate: PaneGrid {
                     id: grid
-                    required property string tabId
+                    required property string entryTabId
                     required property int index
+                    tabId: entryTabId
                     current: StackLayout.isCurrentItem
 
                     Component.onCompleted: {
-                        const state = win.pendingTabs[tabId]
-                        delete win.pendingTabs[tabId]
+                        const state = win.pendingTabs[entryTabId]
+                        delete win.pendingTabs[entryTabId]
                         const ids = paneLayout.panes(state.tree)
                         for (const id of ids) {
                             const p = (state.panes || {})[id] || {}
-                            addPane(id, p.cwd || "", p.command || "")
+                            addPane(id, p.cwd || "", p.command || "", p.argv || [])
                         }
                         customTitle = state.title || ""
                         activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
@@ -248,5 +241,46 @@ ApplicationWindow {
     Connections {
         target: Qt.application
         function onAboutToQuit() { win.saveSession() }
+    }
+
+    // --- control socket -----------------------------------------------------------
+    Binding {
+        target: automation
+        property: "currentPaneId"
+        value: win.currentGrid ? win.currentGrid.activePane : ""
+    }
+
+    function gridIndexFor(paneId) {
+        for (let i = 0; i < grids.count; ++i)
+            if (grids.itemAt(i) && grids.itemAt(i).hasPane(paneId)) return i
+        return -1
+    }
+
+    Connections {
+        target: automation
+        function onSplitRequested(requestId, paneId, direction, cwd, argv, focus) {
+            const i = win.gridIndexFor(paneId)
+            if (i < 0) {
+                automation.splitDone(requestId, "", qsTr("Pane not found"))
+                return
+            }
+            const newId = win.newPaneId()
+            const done = grids.itemAt(i).splitPane(paneId, direction, newId, cwd, argv, focus)
+            automation.splitDone(requestId, done ? newId : "",
+                                 done ? "" : "Unable to split pane (the tab may be at its pane limit)")
+        }
+        function onFocusRequested(paneId) {
+            const i = win.gridIndexFor(paneId)
+            if (i < 0) return
+            win.selectTab(i)
+            grids.itemAt(i).focusPane(paneId)
+        }
+        function onCloseRequested(paneId) {
+            const i = win.gridIndexFor(paneId)
+            if (i >= 0) grids.itemAt(i).removePane(paneId)
+        }
+        function onNewTabRequested(cwd) {
+            win.openTab(null, cwd || win.expandHome(config.defaultCwd), "")
+        }
     }
 }

@@ -1,0 +1,68 @@
+#pragma once
+
+#include <QByteArray>
+#include <QHash>
+#include <QJsonObject>
+#include <QObject>
+#include <QPointer>
+#include <functional>
+
+class QSocketNotifier;
+
+// One client connection: a request line in, then either one reply line and
+// a close, or (for `events`) a stream of lines until the client goes away.
+class IpcConnection : public QObject {
+    Q_OBJECT
+public:
+    IpcConnection(int fd, QObject* parent);
+    ~IpcConnection() override;
+
+    // Sends one reply line and closes.
+    void reply(const QJsonObject& response);
+    // Turns the connection into an event stream. Returns false if the
+    // client is gone.
+    bool beginStream();
+    // Writes one line to a stream; false if the client was dropped for being
+    // slow or gone.
+    bool streamLine(const QJsonObject& event);
+    bool closed() const { return m_fd < 0; }
+
+signals:
+    void requestReady(IpcConnection* connection, const QByteArray& line);
+    // The client fully hung up (not a half-close).
+    void hungUp(IpcConnection* connection);
+
+private:
+    void onReadable();
+    void close();
+    bool writeAll(const QByteArray& data, int timeoutMs);
+
+    int m_fd = -1;
+    QSocketNotifier* m_notifier = nullptr;
+    QByteArray m_buffer;
+    bool m_gotRequest = false;
+    bool m_streaming = false;
+    bool m_tooLarge = false;
+};
+
+// Cortland's control socket (docs/protocol.md §1): AF_UNIX at
+// ~/.config/cortland/cortland.sock, owner-only, one JSON request per line.
+class IpcServer : public QObject {
+    Q_OBJECT
+public:
+    explicit IpcServer(const QString& path = {}, QObject* parent = nullptr);
+    ~IpcServer() override;
+
+    bool listen();
+    QString path() const { return m_path; }
+
+signals:
+    void request(IpcConnection* connection, const QByteArray& line);
+
+private:
+    void onAcceptable();
+
+    QString m_path;
+    int m_fd = -1;
+    QSocketNotifier* m_notifier = nullptr;
+};

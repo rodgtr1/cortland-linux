@@ -35,7 +35,7 @@ resizes the window, takes screenshots, and dumps the visible text.
 | OSC 7 (working directory) | Pass | Callback fires with the URL. |
 | OSC 52 (clipboard write) | Pass | Text reaches the system clipboard. |
 | OSC 133 (prompt marks) | Pass | Prompt, output, and command-end events arrive; Ctrl+Shift+Up jumps between prompts. |
-| OSC 666 (Pi agent status) | Pass | Arrives through the unknown-sequence callback as `666;state=busy;agent=pi`. |
+| OSC 666 (agent status) | Pass | Unknown OSCs reach the app through the unknown-sequence callback (tested with a made-up payload; the real one is `666;vte.ext.cortland.agent=<token>`, see `docs/protocol.md`). |
 | Title (OSC 0/2) | Pass | |
 | Bracketed paste | Pass | Encoded by the engine from the current mode. |
 | Synchronized output (2026) | Wired | Render-hold callback connected; Claude Code's redraws showed no tearing in screenshots. Needs a visual check on a real display. |

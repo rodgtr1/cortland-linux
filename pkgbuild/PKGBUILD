@@ -17,6 +17,8 @@ build() {
 package() {
   cd "$startdir/.."
   install -Dm755 build/cortland "$pkgdir/usr/bin/cortland"
+  install -Dm755 build/tools/cortland-ctl "$pkgdir/usr/bin/cortland-ctl"
+  install -Dm755 build/tools/cortland-agent-status "$pkgdir/usr/bin/cortland-agent-status"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/cortland.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cortland.svg"
   install -Dm644 "$startdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"

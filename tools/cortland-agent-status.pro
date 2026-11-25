@@ -1,0 +1,10 @@
+QT = core
+CONFIG += c++20 console release
+CONFIG -= app_bundle
+TARGET = cortland-agent-status
+TEMPLATE = app
+DESTDIR = $$OUT_PWD
+OBJECTS_DIR = obj/status
+MOC_DIR = moc/status
+HEADERS += ipcclient.h
+SOURCES += cortland-agent-status.cpp ipcclient.cpp

@@ -103,8 +103,15 @@ public:
     // The text of one viewport row, for URL detection.
     QString rowText(int row) const;
 
-    // Text of the visible screen, for `pane read --source visible`.
+    // Text of the visible screen.
     QString visibleText() const;
+    // The viewport's rows, trailing spaces trimmed, blank rows kept. With
+    // `markGhost`, dim suggestion text after the cursor (a shell's or agent's
+    // autosuggestion) is wrapped as ⟦suggested, not typed: …⟧.
+    QStringList visibleLines(bool markGhost) const;
+    // The active screen's scrollback and screen as plain text, one line per
+    // row, trailing blank rows dropped.
+    QString screenText() const;
     QString title() const;
     QString pwd() const;
 

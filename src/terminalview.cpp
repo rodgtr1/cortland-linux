@@ -1,5 +1,6 @@
 #include "terminalview.h"
 
+#include "automation.h"
 #include "boxdrawing.h"
 #include "keymap.h"
 #include "ptyprocess.h"
@@ -127,13 +128,14 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     m_core->setPalette(TerminalPalette{});
     m_pty = new Pty(this);
 
-    connect(m_pty, &Pty::output, this, [this](const QByteArray& data) {
-        m_core->feed(data);
-        emit outputReceived(data);
-        requestFrame();
-    });
+    m_agent = new AgentStateDetector(this);
+    m_agent->setScreenReader([this] { return readVisible(); });
+    connect(m_agent, &AgentStateDetector::stateChanged, this, &TerminalView::agentStateChanged);
+
+    connect(m_pty, &Pty::output, this, &TerminalView::handleOutput);
     connect(m_pty, &Pty::finished, this, [this](int code) {
         m_running = false;
+        m_agent->processExited(isWorker());
         emit runningChanged();
         emit finished(code);
     });
@@ -313,17 +315,25 @@ void TerminalView::start() {
     m_started = true;
     QStringList args = m_shellArgs;
     QString program = m_shellProgram;
-    if (!m_command.isEmpty()) {
-        args.clear();
-        // A command runs through the login shell, so PATH and aliases match
-        // what the person gets when they type it.
-        if (program.isEmpty()) program = QString::fromLocal8Bit(qgetenv("SHELL"));
-        if (program.isEmpty()) program = QStringLiteral("/bin/sh");
-        args << QStringLiteral("-lc") << m_command;
+    if (program.isEmpty()) program = QString::fromLocal8Bit(qgetenv("SHELL"));
+    if (program.isEmpty()) program = QStringLiteral("/bin/bash");
+    if (!m_argv.isEmpty()) {
+        // A worker (pane_split with a command): the argv is passed as
+        // positional parameters to an interactive shell and never re-parsed,
+        // with Cortland's shim directory first on PATH (protocol §8.2).
+        const QString shellName = program.section('/', -1);
+        args = {QStringLiteral("-i"), QStringLiteral("-c"),
+                QStringLiteral("[ -n \"$CORTLAND_SHIM_DIR\" ] && PATH=\"$CORTLAND_SHIM_DIR:$PATH\"; exec \"$@\""),
+                QStringLiteral("-") + shellName};
+        args += m_argv;
+    } else if (!m_command.isEmpty()) {
+        // A command line (cortland -e) runs through the login shell, so PATH
+        // and aliases match what the person gets when they type it.
+        args = {QStringLiteral("-lc"), m_command};
     }
     QString dir = m_startDirectory;
     if (dir.startsWith(QLatin1Char('~'))) dir = QDir::homePath() + dir.mid(1);
-    m_running = m_pty->start(program, args, dir, m_environment, m_cols, m_rows,
+    m_running = m_pty->start(program, args, dir, paneEnvironment(), m_cols, m_rows,
                              int(m_cols * m_cellW * m_dpr), int(m_rows * m_cellH * m_dpr));
     emit runningChanged();
     emit gridChanged();
@@ -637,6 +647,7 @@ bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
     if (action != GHOSTTY_KEY_ACTION_RELEASE) {
         if (!m_scroll.atBottom()) m_core->scrollToBottom();
         resetBlink();
+        userInput(bytes);
     }
     m_pty->write(bytes);
     return true;
@@ -690,6 +701,7 @@ void TerminalView::inputMethodEvent(QInputMethodEvent* e) {
                                              e->commitString(), 0);
         if (bytes.isEmpty()) bytes = e->commitString().toUtf8();
         if (!m_scroll.atBottom()) m_core->scrollToBottom();
+        userInput(bytes);
         m_pty->write(bytes);
         resetBlink();
     }
@@ -883,7 +895,9 @@ void TerminalView::sendText(const QString& text) { m_pty->write(text.toUtf8()); 
 void TerminalView::paste(const QString& text) {
     if (text.isEmpty()) return;
     if (!m_scroll.atBottom()) m_core->scrollToBottom();
-    m_pty->write(m_core->encodePaste(text));
+    const QByteArray bytes = m_core->encodePaste(text);
+    userInput(bytes);
+    m_pty->write(bytes);
 }
 
 void TerminalView::pasteClipboard() { paste(QGuiApplication::clipboard()->text()); }
@@ -922,4 +936,223 @@ void TerminalView::resetZoom() {
     m_font.setPointSizeF(m_baseFontSize);
     updateMetrics();
     relayout();
+}
+
+// --- automation --------------------------------------------------------------------
+
+QStringList TerminalView::paneEnvironment() const {
+    const QString config = QDir::homePath() + QStringLiteral("/.config/cortland");
+    QStringList env = m_environment;
+    env << QStringLiteral("TERM_PROGRAM=Cortland")
+        << QStringLiteral("TERM_PROGRAM_VERSION=") + QCoreApplication::applicationVersion()
+        << QStringLiteral("CORTLAND_ENV=1")
+        << QStringLiteral("CORTLAND_SOCKET_PATH=") + Automation::socketPath()
+        << QStringLiteral("CORTLAND_APPROVAL_MODE=ask")
+        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode")
+        << QStringLiteral("CORTLAND_SHIM_DIR=") + config + QStringLiteral("/shims");
+    if (!m_paneId.isEmpty()) env << QStringLiteral("CORTLAND_PANE_ID=") + m_paneId;
+    return env;
+}
+
+void TerminalView::setPaneId(const QString& id) {
+    if (id == m_paneId) return;
+    m_paneId = id.toLower();
+    if (Automation::instance()) Automation::instance()->registerPane(this);
+    emit paneIdChanged();
+}
+
+void TerminalView::setTabId(const QString& id) {
+    if (id == m_tabId) return;
+    m_tabId = id.toLower();
+    emit tabIdChanged();
+}
+
+qint64 TerminalView::processId() const { return m_pty && m_pty->pid() > 0 ? m_pty->pid() : 0; }
+
+void TerminalView::handleOutput(const QByteArray& data) {
+    // A switch to the alternate screen hides the main screen from the
+    // engine's formatter, so its text is saved at the switch.
+    qsizetype cut = -1;
+    for (const char* seq : {"\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"}) {
+        const qsizetype at = data.indexOf(seq);
+        if (at >= 0 && (cut < 0 || at < cut)) cut = at;
+    }
+    if (cut >= 0 && !m_core->alternateScreen()) {
+        m_core->feed(data.left(cut));
+        m_mainHistory = m_core->screenText();
+        m_core->feed(data.mid(cut));
+    } else {
+        m_core->feed(data);
+    }
+
+    const QString text = m_decoder(data);
+    m_raw += text;
+    m_total += text.toUtf8().size();
+    if (m_raw.size() > 80000) {
+        m_raw = m_raw.right(64000);
+        m_dropped = m_total - m_raw.toUtf8().size();
+    }
+
+    // Walk the marks in order, so a command's output is exactly the bytes
+    // between its C and D marks, even when both arrive in one chunk.
+    qsizetype pos = 0;
+    auto capture = [&](qsizetype upTo) {
+        if (m_recording && upTo > pos && !m_core->alternateScreen() && m_current.output.size() < 256000)
+            m_current.output += QString::fromUtf8(data.mid(pos, upTo - pos)).left(256000 - m_current.output.size());
+        pos = std::max(pos, upTo);
+    };
+    for (const StreamScanner::Event& ev : m_scanner.feed(data)) {
+        capture(ev.start);
+        pos = std::max(pos, ev.end);
+        if (ev.kind == StreamScanner::Event::AgentToken) {
+            m_agent->handleToken(ev.value);
+        } else if (ev.value == "C") {
+            m_recording = true;
+            m_current = CommandRecord{};
+            m_current.command = QString::fromUtf8(QByteArray::fromBase64(ev.param.toLatin1())).trimmed();
+            m_commandClock.start();
+        } else if (ev.value == "D") {
+            bool ok = false;
+            const int code = ev.param.section(';', 0, 0).toInt(&ok);
+            finishRecord(ok ? code : 0);
+        }
+    }
+    capture(data.size());
+
+    if (!m_agent->hookAuthoritative()) m_agent->handleOutput(StreamScanner::transcript(text));
+    emit matcherOutput(StreamScanner::stripCsi(text));
+    emit outputReceived(data);
+    requestFrame();
+}
+
+void TerminalView::finishRecord(int exitCode) {
+    const bool recorded = m_recording;
+    if (m_recording) {
+        m_recording = false;
+        m_current.exitCode = exitCode;
+        m_current.duration = m_commandClock.elapsed() / 1000.0;
+        m_current.output = StreamScanner::stripCsi(StreamScanner::stripOsc(m_current.output))
+                               .replace(QStringLiteral("\r\n"), QStringLiteral("\n"))
+                               .trimmed();
+        m_records.append(m_current);
+        while (m_records.size() > 100) m_records.removeFirst();
+        // Past 2,000,000 characters in total, older outputs keep their tail.
+        qsizetype total = 0;
+        for (const auto& r : m_records) total += r.output.size();
+        for (int i = 0; total > 2000000 && i < m_records.size() - 1; ++i) {
+            if (m_records[i].output.size() <= 8000) continue;
+            total -= m_records[i].output.size() - 8000;
+            m_records[i].output = m_records[i].output.right(8000);
+        }
+    }
+    const CommandRecord last = m_records.isEmpty() ? CommandRecord{} : m_records.last();
+    emit commandCompleted(last.command, exitCode, recorded ? last.duration : -1, recorded);
+    m_agent->commandFinished();
+}
+
+void TerminalView::userInput(const QByteArray& bytes) { m_agent->handleInput(bytes); }
+
+QString TerminalView::readVisible(int lines) const {
+    QStringList rows = m_core->visibleLines(true);
+    if (rows.size() > 12) rows = rows.mid(rows.size() - 12);
+    if (lines > 0 && rows.size() > lines) rows = rows.mid(rows.size() - lines);
+    return rows.join('\n');
+}
+
+static QString lastLines(const QString& text, int lines) {
+    if (lines <= 0) return text;
+    QStringList rows = text.split('\n');
+    if (rows.size() > lines) rows = rows.mid(rows.size() - lines);
+    return rows.join('\n');
+}
+
+static QString dropTrailingBlank(QString s) {
+    while (!s.isEmpty() && (s.endsWith('\n') || s.endsWith(' '))) s.chop(1);
+    return s;
+}
+
+TerminalView::RecentRead TerminalView::readRecent(int lines, const QString& since) const {
+    RecentRead out;
+    const QString generation = QString::number(processId());
+    out.cursor = generation + ':' + QString::number(m_total);
+
+    // A cursor is valid only for this process and while its bytes are still
+    // retained; anything else is a full re-read, flagged as truncated.
+    bool valid = false;
+    qint64 offset = 0;
+    if (!since.isEmpty()) {
+        const QString gen = since.section(':', 0, 0), off = since.section(':', 1);
+        bool okGen = false, okOff = false;
+        gen.toLongLong(&okGen);
+        offset = off.toLongLong(&okOff);
+        valid = okGen && okOff && gen == generation && offset >= m_dropped && offset <= m_total;
+    }
+    const bool alternate = m_core->alternateScreen();
+
+    if (valid) {
+        if (alternate) {
+            // A full-screen program redraws in place: return its current
+            // frame, or nothing if no output arrived since the cursor.
+            out.text = offset >= m_total ? QString() : lastLines(dropTrailingBlank(m_core->screenText()), lines);
+            return out;
+        }
+        const QByteArray bytes = m_raw.toUtf8().mid(offset - m_dropped);
+        out.text = lastLines(StreamScanner::transcript(QString::fromUtf8(bytes)), lines);
+        return out;
+    }
+    out.truncated = !since.isEmpty();
+    if (alternate) {
+        const QString main = dropTrailingBlank(m_mainHistory);
+        const QString frame = dropTrailingBlank(m_core->screenText());
+        out.text = lastLines(main.isEmpty() ? frame : main + '\n' + frame, lines);
+    } else {
+        out.text = lastLines(dropTrailingBlank(m_core->screenText()), lines);
+    }
+    return out;
+}
+
+QList<CommandRecord> TerminalView::commandRecords(int lines) const {
+    if (lines <= 0 || lines >= m_records.size()) return m_records;
+    return m_records.mid(m_records.size() - lines);
+}
+
+bool TerminalView::outputContains(const QString& match) const {
+    return matcherText().contains(match) || readVisible().contains(match);
+}
+
+bool TerminalView::sendKeyName(const QString& key) {
+    const QString k = key.toLower();
+    const bool app = m_core->modeEnabled(GHOSTTY_MODE_CURSOR_KEYS);
+    QByteArray bytes;
+    if (k == "enter" || k == "return") bytes = "\r";
+    else if (k == "tab") bytes = "\t";
+    else if (k == "escape" || k == "esc") bytes = "\x1b";
+    else if (k == "backspace") bytes = "\x7f";
+    else if (k == "ctrl-c" || k == "control-c") bytes = "\x03";
+    else if (k == "ctrl-d" || k == "control-d") bytes = "\x04";
+    else if (k == "up") bytes = app ? "\x1bOA" : "\x1b[A";
+    else if (k == "down") bytes = app ? "\x1bOB" : "\x1b[B";
+    else if (k == "right") bytes = app ? "\x1bOC" : "\x1b[C";
+    else if (k == "left") bytes = app ? "\x1bOD" : "\x1b[D";
+    else return false;
+    m_pty->write(bytes);
+    return true;
+}
+
+void TerminalView::reportAgentStatus(const QString& token, int protocolVersion) {
+    if (protocolVersion < 2 && !m_staleWarned) {
+        m_staleWarned = true;
+        qWarning().noquote() << QStringLiteral(
+            "Pane %1: agent-status hook reported wire protocol v%2, but this build speaks v2. The installed "
+            "cortland-agent-status is stale; relaunch Cortland to refresh ~/.local/bin.")
+                                    .arg(m_paneId).arg(protocolVersion);
+        m_notice = tr("Agent status helper is out of date. Relaunch Cortland or re-run the installer.");
+        emit noticeChanged();
+    }
+    m_agent->handleToken(token);
+}
+
+void TerminalView::dismissNotice() {
+    m_notice.clear();
+    emit noticeChanged();
 }

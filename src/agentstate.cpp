@@ -1,0 +1,185 @@
+#include "agentstate.h"
+
+#include <QStringList>
+
+namespace {
+
+// From the Mac app. "esc to cancel" is left out on purpose: it is in the
+// ordinary running-spinner footer too.
+const QStringList kPromptMarkers = {
+    "do you want to proceed?",
+    "do you want to continue?",
+    "don't ask again",
+    "allow command?",
+    "press enter to confirm or esc to cancel",
+    "enter to submit answer",
+    "enter to submit all",
+};
+
+// A marker must start a line once leading spaces and box borders are
+// removed, so a file or diff that merely contains the phrase doesn't count.
+QString stripChrome(const QString& line) {
+    static const QString chrome = QStringLiteral(" \t│┃║▌▏▎▍");
+    int i = 0;
+    while (i < line.size() && chrome.contains(line[i])) ++i;
+    return line.mid(i);
+}
+
+bool workingCue(const QString& lower) {
+    if (lower.contains("esc to interrupt")) return true;
+    for (const char* cue : {"running", "thinking", "working", "generating"}) {
+        const QString c = QString::fromLatin1(cue);
+        if (lower.contains(c + "...") || lower.contains(c + QChar(0x2026))) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+AgentStateDetector::AgentStateDetector(QObject* parent) : QObject(parent) {
+    // Without hooks, 2.5 s of quiet after working means the agent finished.
+    m_quiet.setSingleShot(true);
+    m_quiet.setInterval(2500);
+    connect(&m_quiet, &QTimer::timeout, this, [this] {
+        if (!m_explicit && m_state == Working) apply(Done, false);
+    });
+    m_gatedPoll.setInterval(1500);
+    connect(&m_gatedPoll, &QTimer::timeout, this, &AgentStateDetector::pollGated);
+}
+
+QString AgentStateDetector::name(State s) {
+    switch (s) {
+    case Working: return QStringLiteral("working");
+    case Ready: return QStringLiteral("ready");
+    case Done: return QStringLiteral("done");
+    default: return QStringLiteral("idle");
+    }
+}
+
+bool AgentStateDetector::stateForToken(const QString& raw, State& out) {
+    const QString t = raw.trimmed().toLower();
+    if (t == "busy" || t == "working" || t == "running" || t == "gated") out = Working;
+    else if (t == "ready" || t == "prompt" || t == "waiting" || t == "needs-user" || t == "needs_user") out = Ready;
+    else if (t == "done" || t == "finished" || t == "complete") out = Done;
+    else if (t == "idle" || t == "clear" || t == "reset") out = Idle;
+    else return false;
+    return true;
+}
+
+bool AgentStateDetector::isGated(const QString& token) { return token.trimmed().toLower() == "gated"; }
+
+QSet<QString> AgentStateDetector::promptMarkers(const QString& lowered, bool lineAnchored) {
+    QSet<QString> out;
+    if (!lineAnchored) {
+        for (const QString& m : kPromptMarkers)
+            if (lowered.contains(m)) out.insert(m);
+        if (lowered.contains("do you want to") && lowered.contains("1. yes")) out.insert("do you want to");
+        return out;
+    }
+    const QStringList lines = lowered.split('\n');
+    auto anyStarts = [&](const QString& m) {
+        for (const QString& l : lines)
+            if (stripChrome(l).startsWith(m)) return true;
+        return false;
+    };
+    for (const QString& m : kPromptMarkers)
+        if (anyStarts(m)) out.insert(m);
+    if (anyStarts("do you want to") && anyStarts("1. yes")) out.insert("do you want to");
+    return out;
+}
+
+void AgentStateDetector::apply(State s, bool authoritative) {
+    if (authoritative) m_explicit = true;
+    if (s == m_state) return;
+    m_state = s;
+    m_changedAt = QDateTime::currentDateTimeUtc();
+    emit stateChanged(s);
+}
+
+void AgentStateDetector::reset() {
+    m_explicit = false;
+    m_gatedPoll.stop();
+    m_quiet.stop();
+    m_recent.clear();
+    m_suppressed.clear();
+    apply(Idle, false);
+}
+
+bool AgentStateDetector::handleToken(const QString& token) {
+    State s;
+    if (!stateForToken(token, s)) return false;
+    const State before = m_state;
+    m_quiet.stop();
+    if (isGated(token)) {
+        // A machine reviewer has the question. Stay working, but watch the
+        // screen: if the reviewer hands it to the person, a prompt appears.
+        // Markers already on screen (an old prompt) don't count.
+        if (m_readScreen) m_suppressed = promptMarkers(m_readScreen().toLower(), true);
+        m_gatedPoll.start();
+    } else if (s != before) {
+        m_gatedPoll.stop();
+    }
+    apply(s, true);
+    return true;
+}
+
+void AgentStateDetector::pollGated() {
+    if (!m_readScreen || m_state != Working) return;
+    const QSet<QString> markers = promptMarkers(m_readScreen().toLower(), true) - m_suppressed;
+    if (!markers.isEmpty()) {
+        m_gatedPoll.stop();
+        apply(Ready, true);
+    }
+}
+
+void AgentStateDetector::handleOutput(const QString& text) {
+    if (m_explicit || text.isEmpty()) return;
+    m_recent += text.toLower();
+    if (m_recent.size() > 8000) m_recent = m_recent.right(4000);
+    if (!(promptMarkers(m_recent, false) - m_suppressed).isEmpty()) {
+        m_quiet.stop();
+        apply(Ready, false);
+        return;
+    }
+    if (workingCue(text.toLower())) {
+        apply(Working, false);
+        m_quiet.start();
+    } else if (m_state == Working) {
+        m_quiet.start();
+    }
+}
+
+void AgentStateDetector::handleInput(const QByteArray& bytes) {
+    if (bytes.isEmpty()) return;
+    if (m_explicit) {
+        // No hook fires when a permission prompt is answered, so an answer
+        // (Enter, or a single menu digit) is what moves ready to working.
+        if (m_state != Ready) return;
+        const char last = bytes.back();
+        const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
+        if (last == '\r' || last == '\n' || digit) apply(Working, true);
+        return;
+    }
+    if (m_state == Ready || m_state == Done) {
+        // The prompt that was answered is still in the recent text; ignore it
+        // until something new arrives.
+        m_suppressed = promptMarkers(m_recent, false);
+        m_recent.clear();
+        apply(Working, false);
+        m_quiet.start();
+    }
+}
+
+void AgentStateDetector::commandFinished() { reset(); }
+
+void AgentStateDetector::processExited(bool worker) {
+    if (worker) {
+        m_gatedPoll.stop();
+        m_quiet.stop();
+        apply(Done, m_explicit);
+    } else {
+        reset();
+    }
+}
+
+void AgentStateDetector::approvalParked(bool parked) { apply(parked ? Ready : Working, true); }

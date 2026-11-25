@@ -4,7 +4,9 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
+#include "agentstate.h"
 #include "boxdrawing.h"
+#include "streamscanner.h"
 #include "config.h"
 #include "panelayout.h"
 #include "sessionstore.h"
@@ -314,6 +316,108 @@ private slots:
         QVERIFY(store.save({{"tabs", QVariantList{}}}));
         QVERIFY(store.load().isEmpty());
         QVERIFY(QFile::exists(path));
+    }
+
+
+    // --- stream scanner ---------------------------------------------------------------------
+
+    void scannerFindsAgentTokensAndMarks() {
+        StreamScanner s;
+        auto ev = s.feed("x\x1b]666;vte.ext.cortland.agent=busy\x1b\\y\x1b]133;C;bWFrZQ==\x07z\x1b]133;D;3\x1b\\");
+        QCOMPARE(ev.size(), 3);
+        QCOMPARE(ev[0].kind, StreamScanner::Event::AgentToken);
+        QCOMPARE(ev[0].value, QString("busy"));
+        QCOMPARE(ev[1].value, QString("C"));
+        QCOMPARE(QString::fromUtf8(QByteArray::fromBase64(ev[1].param.toLatin1())), QString("make"));
+        QCOMPARE(ev[2].value, QString("D"));
+        QCOMPARE(ev[2].param, QString("3"));
+        QVERIFY(ev[1].end <= ev[2].start);
+        // Unknown or malformed payloads are ignored.
+        QVERIFY(s.feed("\x1b]666;state=busy\x07\x1b]666;vte.ext.cortland.agent=b@d\x07").isEmpty());
+    }
+
+    void scannerJoinsSplitSequences() {
+        StreamScanner s;
+        QVERIFY(s.feed("abc\x1b]666;vte.ext.cort").isEmpty());
+        QVERIFY(s.feed("land.agent=rea").isEmpty());
+        const auto ev = s.feed("dy\x1b");
+        QVERIFY(ev.isEmpty());
+        const auto done = s.feed("\\tail");
+        QCOMPARE(done.size(), 1);
+        QCOMPARE(done[0].value, QString("ready"));
+    }
+
+    void scannerTextHelpers() {
+        QCOMPARE(StreamScanner::stripCsi("a\x1b[1;31mb\x1b[0mc"), QString("abc"));
+        QCOMPARE(StreamScanner::stripOsc("a\x1b]0;title\x07" "b"), QString("ab"));
+        QCOMPARE(StreamScanner::collapseCarriageReturns("10%\r50%\r100%\ndone"), QString("100%\ndone"));
+    }
+
+    // --- agent state ------------------------------------------------------------------------
+
+    void agentTokensAndAliases() {
+        AgentStateDetector::State s;
+        QVERIFY(AgentStateDetector::stateForToken(" BUSY ", s));
+        QCOMPARE(s, AgentStateDetector::Working);
+        QVERIFY(AgentStateDetector::stateForToken("needs_user", s));
+        QCOMPARE(s, AgentStateDetector::Ready);
+        QVERIFY(AgentStateDetector::stateForToken("gated", s));
+        QCOMPARE(s, AgentStateDetector::Working);
+        QVERIFY(!AgentStateDetector::stateForToken("busyish", s));
+    }
+
+    void agentHooksAreAuthoritative() {
+        AgentStateDetector d;
+        QSignalSpy changed(&d, &AgentStateDetector::stateChanged);
+        QVERIFY(d.handleToken("ready"));
+        QCOMPARE(d.state(), AgentStateDetector::Ready);
+        QVERIFY(d.hookAuthoritative());
+        // Text heuristics are off once a hook has reported.
+        d.handleOutput("Thinking...");
+        QCOMPARE(d.state(), AgentStateDetector::Ready);
+        // Typing doesn't answer a prompt; Enter or a menu digit does.
+        d.handleInput("abc");
+        QCOMPARE(d.state(), AgentStateDetector::Ready);
+        d.handleInput("2");
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        d.handleToken("busy");  // same state: no new signal
+        QCOMPARE(changed.count(), 2);
+        // A finished shell command resets everything.
+        d.commandFinished();
+        QCOMPARE(d.state(), AgentStateDetector::Idle);
+        QVERIFY(!d.hookAuthoritative());
+    }
+
+    void agentHeuristicsWithoutHooks() {
+        AgentStateDetector d;
+        d.handleOutput("✻ Thinking… (esc to interrupt)");
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        d.handleOutput("Do you want to proceed?\n❯ 1. Yes\n  2. No");
+        QCOMPARE(d.state(), AgentStateDetector::Ready);
+        d.handleInput("\r");
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        QTRY_COMPARE_WITH_TIMEOUT(d.state(), AgentStateDetector::Done, 4000);
+    }
+
+    void agentWorkerExitIsDone() {
+        AgentStateDetector d;
+        d.handleToken("busy");
+        d.processExited(true);
+        QCOMPARE(d.state(), AgentStateDetector::Done);
+        d.processExited(false);
+        QCOMPARE(d.state(), AgentStateDetector::Idle);
+    }
+
+    void agentGatedWatchesForAPrompt() {
+        AgentStateDetector d;
+        QString screen = "working on it";
+        d.setScreenReader([&] { return screen; });
+        d.handleToken("gated");
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        // A prompt that starts a line, past box borders, means the reviewer
+        // handed the question to the person.
+        screen = "│ Do you want to proceed?\n│ 1. Yes";
+        QTRY_COMPARE_WITH_TIMEOUT(d.state(), AgentStateDetector::Ready, 3000);
     }
 
 private:

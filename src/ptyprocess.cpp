@@ -53,7 +53,6 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     if (pid == 0) {
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
-        setenv("TERM_PROGRAM", "cortland", 1);
         for (QByteArray& e : envStorage) putenv(e.data());
         if (!cwd.isEmpty() && chdir(cwd.constData()) != 0) {
             const char* home = getenv("HOME");

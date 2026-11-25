@@ -402,6 +402,65 @@ QString TerminalCore::visibleText() const {
     return lines.join('\n');
 }
 
+QStringList TerminalCore::visibleLines(bool markGhost) const {
+    Frame f;
+    auto* self = const_cast<TerminalCore*>(this);
+    if (!m_readState) ghostty_render_state_new(nullptr, &self->m_readState);
+    self->snapshotInto(m_readState, f, false);
+    QStringList lines;
+    for (int y = 0; y < f.rows_.size(); ++y) {
+        const auto& cells = f.rows_[y].cells;
+        int ghostStart = -1;
+        if (markGhost && y == f.cursorY && f.cursorVisible) {
+            // A run of faint text starting at the cursor and reaching the end
+            // of the row's content is a suggestion, not input.
+            int x = f.cursorX;
+            while (x < cells.size() && cells[x].text.isEmpty()) ++x;
+            if (x < cells.size() && (cells[x].flags & GHOSTTY_STYLE_FLAG_FAINT)) {
+                bool allFaint = true;
+                for (int k = x; k < cells.size(); ++k)
+                    if (!cells[k].text.isEmpty() && !(cells[k].flags & GHOSTTY_STYLE_FLAG_FAINT)) allFaint = false;
+                if (allFaint) ghostStart = x;
+            }
+        }
+        QString line, ghost;
+        for (int x = 0; x < cells.size(); ++x) {
+            const FrameCell& c = cells[x];
+            if (c.spacer) continue;
+            const QString t = c.text.isEmpty() ? QStringLiteral(" ") : c.text;
+            if (ghostStart >= 0 && x >= ghostStart) ghost += t;
+            else line += t;
+        }
+        while (ghost.endsWith(' ')) ghost.chop(1);
+        if (!ghost.isEmpty()) {
+            while (line.endsWith(' ')) line.chop(1);
+            line += QStringLiteral(" ⟦suggested, not typed: %1⟧").arg(ghost);
+        }
+        while (line.endsWith(' ')) line.chop(1);
+        lines << line;
+    }
+    return lines;
+}
+
+QString TerminalCore::screenText() const {
+    GhosttyFormatter formatter = nullptr;
+    if (ghostty_formatter_terminal_new(nullptr, &formatter, m_term) != GHOSTTY_SUCCESS) return {};
+    GhosttyFormatterFormat plain = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EMIT, &plain);
+    bool trim = true;
+    ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_TRIM, &trim);
+    uint8_t* buf = nullptr;
+    size_t len = 0;
+    QString out;
+    if (ghostty_formatter_format_alloc(formatter, nullptr, &buf, &len) == GHOSTTY_SUCCESS) {
+        out = QString::fromUtf8(reinterpret_cast<const char*>(buf), qsizetype(len));
+        ghostty_free(nullptr, buf, len);
+    }
+    ghostty_formatter_free(formatter);
+    while (out.endsWith('\n') || out.endsWith(' ')) out.chop(1);
+    return out;
+}
+
 static QString borrowed(GhosttyTerminal term, GhosttyTerminalData key) {
     GhosttyString s{nullptr, 0};
     if (ghostty_terminal_get(term, key, &s) != GHOSTTY_SUCCESS || !s.ptr) return {};

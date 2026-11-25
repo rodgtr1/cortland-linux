@@ -11,7 +11,9 @@
 #include <QUrl>
 #include <QtQml>
 
+#include "automation.h"
 #include "config.h"
+#include "ipcserver.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
@@ -72,6 +74,14 @@ int main(int argc, char* argv[]) {
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
     PaneLayout paneLayout;
     SessionStore session(qEnvironmentVariable("CORTLAND_SESSION_FILE"));
+
+    // The control socket. CORTLAND_SOCKET_PATH (normally only read by
+    // clients) moves it too, so a test instance never takes over the real one.
+    Automation automation;
+    IpcServer server(qEnvironmentVariable("CORTLAND_SOCKET_PATH"));
+    Automation::setSocketPath(server.path());
+    QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
+    server.listen();
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
@@ -89,6 +99,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("config", &config);
     engine.rootContext()->setContextProperty("paneLayout", &paneLayout);
     engine.rootContext()->setContextProperty("session", &session);
+    engine.rootContext()->setContextProperty("automation", &automation);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

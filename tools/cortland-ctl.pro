@@ -1,0 +1,10 @@
+QT = core
+CONFIG += c++20 console release
+CONFIG -= app_bundle
+TARGET = cortland-ctl
+TEMPLATE = app
+DESTDIR = $$OUT_PWD
+OBJECTS_DIR = obj/ctl
+MOC_DIR = moc/ctl
+HEADERS += ipcclient.h
+SOURCES += cortland-ctl.cpp ipcclient.cpp

@@ -13,7 +13,11 @@ INCLUDEPATH += $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    src/agentstate.h \
+    src/automation.h \
     src/boxdrawing.h \
+    src/ipcserver.h \
+    src/streamscanner.h \
     src/config.h \
     src/panelayout.h \
     src/sessionstore.h \
@@ -27,7 +31,11 @@ HEADERS += \
 
 SOURCES += \
     src/main.cpp \
+    src/agentstate.cpp \
+    src/automation.cpp \
     src/boxdrawing.cpp \
+    src/ipcserver.cpp \
+    src/streamscanner.cpp \
     src/config.cpp \
     src/panelayout.cpp \
     src/sessionstore.cpp \

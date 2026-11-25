@@ -1,0 +1,72 @@
+#pragma once
+
+#include <QDateTime>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QTimer>
+#include <functional>
+
+// One pane's agent state: idle, working, ready (needs input), or done. The
+// same model as the Mac app's AgentStateDetector (docs/protocol.md §5).
+//
+// Hooks report tokens (OSC 666 or the socket); after the first report the
+// pane is hook-authoritative and text heuristics stop. Without hooks, the
+// state is inferred from the agent's output: permission-prompt phrases mean
+// ready, spinner cues mean working, and quiet after working means done.
+class AgentStateDetector : public QObject {
+    Q_OBJECT
+public:
+    enum State { Idle, Working, Ready, Done };
+    Q_ENUM(State)
+
+    explicit AgentStateDetector(QObject* parent = nullptr);
+
+    State state() const { return m_state; }
+    QString stateName() const { return name(m_state); }
+    QDateTime changedAt() const { return m_changedAt; }
+    bool hookAuthoritative() const { return m_explicit; }
+
+    static QString name(State s);
+    // Maps a report token (busy, ready, done, idle, gated, and their aliases)
+    // to a state; false for an unknown token.
+    static bool stateForToken(const QString& token, State& out);
+    static bool isGated(const QString& token);
+
+    // Reads the bottom of the pane's screen, for the gated watch.
+    void setScreenReader(std::function<QString()> reader) { m_readScreen = std::move(reader); }
+
+    // A hook report. Returns false for an unknown token (ignored).
+    bool handleToken(const QString& token);
+    // Output from the pane (escape sequences already removed), for the
+    // heuristics used when no hook is installed.
+    void handleOutput(const QString& text);
+    // Bytes the user typed into the pane.
+    void handleInput(const QByteArray& bytes);
+    // OSC 133 D: a shell command finished, so any agent run is over.
+    void commandFinished();
+    // The pane's process exited. A worker pane (started with a command)
+    // ends `done`; a shell pane resets to idle.
+    void processExited(bool worker);
+    // A parked edit approval (show_diff) started or ended for this pane.
+    void approvalParked(bool parked);
+
+    static QSet<QString> promptMarkers(const QString& lowered, bool lineAnchored);
+
+signals:
+    void stateChanged(AgentStateDetector::State state);
+
+private:
+    void apply(State s, bool authoritative);
+    void reset();
+    void pollGated();
+
+    State m_state = Idle;
+    QDateTime m_changedAt = QDateTime::currentDateTimeUtc();
+    bool m_explicit = false;
+    QString m_recent;
+    QTimer m_quiet;
+    QTimer m_gatedPoll;
+    QSet<QString> m_suppressed;
+    std::function<QString()> m_readScreen;
+};

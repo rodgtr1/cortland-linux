@@ -7,6 +7,7 @@ import Cortland
 Item {
     id: grid
 
+    property string tabId: ""
     property var tree: ({})
     property string activePane: ""
     property string customTitle: ""
@@ -31,8 +32,9 @@ Item {
 
     ListModel { id: panes }
 
-    function addPane(paneId, cwd, command) {
-        panes.append({ paneId: paneId, startDirectory: cwd || "", startCommand: command || "" })
+    function addPane(paneId, cwd, command, argv) {
+        panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
+                       startArgv: JSON.stringify(argv || []) })
     }
 
     function focusPane(paneId) {
@@ -42,18 +44,23 @@ Item {
         v.forceActiveFocus()
     }
 
-    function split(direction, newId) {
-        if (!paneLayout.canSplit(tree)) return false
-        const from = activeView
-        addPane(newId, from ? from.workingDirectory : "", "")
-        tree = paneLayout.split(tree, activePane, direction, newId)
-        Qt.callLater(focusPane, newId)
+    // Splits `target` ("row" = new pane to the right, "column" = below).
+    function splitPane(target, direction, newId, cwd, argv, focus) {
+        if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
+        const from = views[target]
+        addPane(newId, cwd || (from ? from.workingDirectory : ""), "", argv)
+        tree = paneLayout.split(tree, target, direction, newId)
+        if (focus !== false) Qt.callLater(focusPane, newId)
         return true
     }
 
+    function split(direction, newId) { return splitPane(activePane, direction, newId, "", [], true) }
+
+    function hasPane(paneId) { return paneLayout.panes(tree).indexOf(paneId) >= 0 }
+
     function removePane(paneId) {
         for (let i = 0; i < panes.count; ++i) {
-            if (panes.get(i).paneId === paneId) {
+            if (panes.get(i).entryId === paneId) {
                 panes.remove(i)
                 break
             }
@@ -98,29 +105,34 @@ Item {
     }
 
     onCurrentChanged: if (current) Qt.callLater(focusPane, activePane)
+    onTitleChanged: automation.tabTitleChanged(tabId, title)
+    onTabIdChanged: automation.tabTitleChanged(tabId, title)
 
     Repeater {
         model: panes
         delegate: TerminalView {
             id: view
-            required property string paneId
-            // Not "command" or "workingDirectory": those would shadow the
-            // view's own properties.
+            // Model fields are named so they don't shadow the view's own
+            // properties (paneId, command, workingDirectory, argv).
+            required property string entryId
             required property string startDirectory
             required property string startCommand
-            readonly property var rect: grid.rects[paneId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            required property string startArgv
+            readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
 
             x: rect.x
             y: rect.y
             width: rect.width
             height: rect.height
             visible: width > 0 && height > 0
-            dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== paneId
+            dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
+            paneId: entryId
+            tabId: grid.tabId
+            argv: JSON.parse(startArgv)
 
             theme: appTheme
             workingDirectory: startDirectory
             command: startCommand
-            environment: ["CORTLAND_PANE_ID=" + paneId]
             fontFamily: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
             fontSize: config.fontSize
             padding: config.padding
@@ -134,13 +146,69 @@ Item {
             shellArgs: config.shellArgs
 
             Component.onCompleted: {
-                grid.views[paneId] = view
-                if (grid.activePane.length === 0) grid.activePane = paneId
-                if (grid.current && grid.activePane === paneId) Qt.callLater(grid.focusPane, paneId)
+                grid.views[entryId] = view
+                if (grid.activePane.length === 0) grid.activePane = entryId
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
-            onActiveFocusChanged: if (activeFocus) grid.activePane = paneId
-            onFinished: grid.paneFinished(paneId)
+            onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
+            // A shell pane closes when its shell exits. A worker pane (started
+            // with a command) stays, so its output can still be read and
+            // its final "done" state observed; any key then closes it.
+            onFinished: if (!view.isWorkerPane) grid.paneFinished(entryId)
+            readonly property bool isWorkerPane: startArgv !== "[]"
             onLinkActivated: (url) => Qt.openUrlExternally(url)
+
+            Rectangle {
+                visible: view.isWorkerPane && !view.running
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 8
+                width: exitedText.implicitWidth + 16
+                height: exitedText.implicitHeight + 8
+                radius: Math.min(4, appTheme.radius)
+                color: appTheme.surface
+                Text {
+                    id: exitedText
+                    anchors.centerIn: parent
+                    text: qsTr("Process exited · press any key to close")
+                    color: appTheme.foreground
+                    font.pixelSize: 11
+                }
+            }
+            Keys.onPressed: (event) => {
+                if (view.isWorkerPane && !view.running) {
+                    event.accepted = true
+                    grid.paneFinished(entryId)
+                }
+            }
+
+            // A notice from Cortland about this pane (a stale hook helper).
+            Rectangle {
+                visible: view.notice.length > 0
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: noticeText.implicitHeight + 12
+                color: appTheme.surface
+                Text {
+                    id: noticeText
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    anchors.rightMargin: 28
+                    text: view.notice
+                    color: appTheme.foreground
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                }
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "×"
+                    color: appTheme.foreground
+                    TapHandler { onTapped: view.dismissNotice() }
+                }
+            }
 
             // A thin scrollbar that appears only while scrolled back.
             Rectangle {
