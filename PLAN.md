@@ -15,7 +15,9 @@ Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
 panel, turn snapshots, and the changes pane landed on 2026-11-25; the next
 session starts Phase 3 with the Files and Search sidebar. Build with
 `bin/build`, run `build/cortland`, test with `bin/test` (four suites, 319
-tests), install to the launcher with `bin/install`.
+tests), install to the launcher with `bin/install`. The installed
+`/usr/bin/cortland` is still the 2026-11-24 build, so the launcher has none
+of the Git panel or changes pane work until `bin/install` runs again.
 
 Notes from testing on the real machine:
 
@@ -112,6 +114,12 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 
 All of these are configurable in `config.toml`.
 
+Inside the Git panel's commit box, `Ctrl+Enter` commits. Inside a changes
+pane, single keys review: `j`/`k` next/previous change block, `J`/`K`
+next/previous file, `v` Viewed, `x` collapse, `s` stage or unstage, `o`
+open in the editor, `c` comment; `Ctrl+Enter` sends the review comments.
+These match the Mac app, with `Ctrl` in place of `⌘`.
+
 ## Phases
 
 ### Phase 0: Prototype the engine (done 2026-11-24)
@@ -149,8 +157,10 @@ Still open:
 
 - Moving the pty and engine onto a worker thread (see throughput above).
 - A careful pass on a real Wayland display: input latency, crisp text at
-  fractional scaling, and the new rail, sidebar, and tabs. Everything so far
-  was checked through offscreen screenshots and a first launch.
+  fractional scaling, the rail, sidebar, and tabs, and now the Git panel
+  and the changes pane (scopes, Rewind, review comments, conflicts, the
+  split that opens when an agent finishes). Everything so far was checked
+  through offscreen screenshots and a first launch.
 
 1. ~~Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
    PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.~~
