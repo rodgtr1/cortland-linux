@@ -13,7 +13,10 @@ Rectangle {
     property int badge: 0
     signal panelClicked(string id)
 
-    width: 48
+    // `[window] rail_icon_size`; the buttons and the rail grow with the icons.
+    readonly property int iconSize: Math.max(16, Math.min(48, Number(config.value("window", "rail_icon_size", 26)) || 26))
+    readonly property int buttonSize: iconSize + 18
+    width: buttonSize + 8
     color: appTheme.mantle
 
     // Stroked 24x24 outlines, tinted by rewriting the stroke color.
@@ -47,7 +50,7 @@ Rectangle {
     function icon(body, color) {
         return "data:image/svg+xml;utf8," + encodeURIComponent(
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + color
-            + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
+            + '" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
     }
 
     // The hairline between the rail and the sidebar.
@@ -68,14 +71,14 @@ Rectangle {
                 id: button
                 required property var modelData
                 readonly property bool selected: rail.panel === modelData.id
-                width: 40
-                height: 40
+                width: rail.buttonSize
+                height: rail.buttonSize
 
                 Image {
                     anchors.centerIn: parent
-                    width: 22
-                    height: 22
-                    sourceSize: Qt.size(44, 44)
+                    width: rail.iconSize
+                    height: rail.iconSize
+                    sourceSize: Qt.size(rail.iconSize * 2, rail.iconSize * 2)
                     source: rail.icon(button.modelData.svg, button.selected ? appTheme.foreground : appTheme.overlay0)
                     opacity: press.pressed ? 0.7 : 1
                 }

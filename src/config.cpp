@@ -161,6 +161,9 @@ padding = 14
 # opacity: 0.1 to 1.0. Omarchy's Hyprland rules already make windows
 #   translucent, so 1.0 avoids applying it twice.
 opacity = 1.0
+# rail_icon_size: pixels for the icons in the rail on the left (16 to 48).
+#   The rail widens with them. Linux only.
+rail_icon_size = 26
 
 [behavior]
 # scrollback_lines: integer; -1 for unlimited.

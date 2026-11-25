@@ -99,10 +99,14 @@ Dialog {
                 ButtonGroup.group: modeGroup
                 checked: config.approvalMode === modelData.mode
                 onClicked: config.setString("approval", "mode", modelData.mode)
+                // With text set, Material puts the circle at the left instead
+                // of centering it over the labels; it then lines up with the title.
+                text: modelData.title
+                Binding { target: indicator; property: "y"; value: topPadding + (titleLabel.height - indicator.height) / 2 }
                 contentItem: Column {
                     leftPadding: 32
                     spacing: 2
-                    Label { text: modelData.title }
+                    Label { id: titleLabel; text: modelData.title }
                     Label {
                         width: dialog.availableWidth - 40
                         text: modelData.detail

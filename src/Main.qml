@@ -29,7 +29,7 @@ ApplicationWindow {
     property bool sidebarVisible: false
     property string sidebarPanel: "agents"
     property real sidebarWidth: 240
-    readonly property real sidebarMaxWidth: Math.max(180, Math.min(600, width - 48 - 240))
+    readonly property real sidebarMaxWidth: Math.max(180, Math.min(600, width - rail.width - 240))
 
     // The rail and Ctrl+Shift+<panel>: a new panel opens; the panel already
     // showing toggles the sidebar.
@@ -313,7 +313,7 @@ ApplicationWindow {
             Layout.maximumHeight: 36
             spacing: 0
             Rectangle {
-                Layout.preferredWidth: 48 + (win.sidebarVisible ? win.sidebarWidth : 0)
+                Layout.preferredWidth: rail.width + (win.sidebarVisible ? win.sidebarWidth : 0)
                 Layout.fillHeight: true
                 color: appTheme.mantle
             }
@@ -353,7 +353,8 @@ ApplicationWindow {
             spacing: 0
 
             ActivityRail {
-                Layout.preferredWidth: 48
+                id: rail
+                Layout.preferredWidth: rail.width
                 Layout.fillHeight: true
                 panel: win.sidebarPanel
                 sidebarVisible: win.sidebarVisible
