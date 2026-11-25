@@ -933,6 +933,17 @@ void TerminalView::scrollPage(int direction) {
     requestFrame();
 }
 
+QVariantMap TerminalView::find(const QString& needle, int direction) {
+    const TerminalCore::FindResult r = m_core->find(needle, direction);
+    requestFrame();
+    return {{"index", r.index}, {"total", r.total}};
+}
+
+void TerminalView::endFind() {
+    m_core->endFind();
+    requestFrame();
+}
+
 void TerminalView::jumpToPrompt(int direction) {
     m_core->scrollPrompts(direction);
     requestFrame();

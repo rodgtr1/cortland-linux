@@ -149,6 +149,9 @@ public:
     Q_INVOKABLE void scrollToFraction(qreal fraction);
     Q_INVOKABLE void scrollPage(int direction);
     Q_INVOKABLE void jumpToPrompt(int direction);
+    // Find in this pane's scrollback; returns {index, total} for the find bar.
+    Q_INVOKABLE QVariantMap find(const QString& needle, int direction);
+    Q_INVOKABLE void endFind();
     Q_INVOKABLE QString visibleText() const;
     Q_INVOKABLE void zoom(qreal delta);
     Q_INVOKABLE void resetZoom();

@@ -99,6 +99,17 @@ public:
     bool hasSelection() const;
     QString selectionText() const;
 
+    // Find in scrollback and screen. direction > 0 moves to the next match
+    // upward from the bottom (newest first), < 0 back down; both wrap. The
+    // match becomes the selection and is scrolled into view. Returns the
+    // 1-based position of the selected match (0 when none) and the total.
+    struct FindResult {
+        int index = 0;
+        int total = 0;
+    };
+    FindResult find(const QString& needle, int direction);
+    void endFind();
+
     // The OSC 8 hyperlink under a viewport cell, if any.
     QString hyperlinkAt(QPoint cell) const;
     // The text of one viewport row, for URL detection.
@@ -160,4 +171,5 @@ private:
     GhosttySelectionGestureEvent m_press = nullptr, m_drag = nullptr, m_release = nullptr;
     QRgb m_selectionColor = qRgb(0x29, 0x2e, 0x42);
     bool m_held = false;
+    GhosttySearch m_search = nullptr;
 };

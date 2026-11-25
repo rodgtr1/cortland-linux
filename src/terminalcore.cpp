@@ -75,6 +75,7 @@ TerminalCore::TerminalCore(int cols, int rows, QObject* parent) : QObject(parent
 }
 
 TerminalCore::~TerminalCore() {
+    ghostty_search_free(m_search);
     ghostty_selection_gesture_event_free(m_release);
     ghostty_selection_gesture_event_free(m_drag);
     ghostty_selection_gesture_event_free(m_press);
@@ -322,6 +323,41 @@ void TerminalCore::selectionClear() {
 bool TerminalCore::hasSelection() const {
     GhosttySelection sel{};
     return ghostty_terminal_get(m_term, GHOSTTY_TERMINAL_DATA_SELECTION, &sel) == GHOSTTY_SUCCESS;
+}
+
+TerminalCore::FindResult TerminalCore::find(const QString& needle, int direction) {
+    FindResult result;
+    if (needle.isEmpty()) {
+        endFind();
+        return result;
+    }
+    if (!m_search && ghostty_search_new(nullptr, &m_search, m_term) != GHOSTTY_SUCCESS) return result;
+    const QByteArray bytes = needle.toUtf8();
+    // Resubmitting the same needle keeps the results, so each Enter only
+    // catches up with what the terminal printed since.
+    GhosttyString s{reinterpret_cast<const uint8_t*>(bytes.constData()), size_t(bytes.size())};
+    ghostty_search_set(m_search, GHOSTTY_SEARCH_OPT_NEEDLE, &s);
+    ghostty_search_run(m_search);
+    const GhosttyResult moved =
+        direction < 0 ? ghostty_search_select_prev(m_search) : ghostty_search_select_next(m_search);
+    size_t total = 0;
+    ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_TOTAL_MATCHES, &total);
+    result.total = int(total);
+    if (moved != GHOSTTY_SUCCESS) return result;
+    GhosttySelection match{};
+    if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_SELECTED_MATCH, &match) == GHOSTTY_SUCCESS)
+        ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_SELECTION, &match);
+    size_t index = 0;
+    if (ghostty_search_get(m_search, GHOSTTY_SEARCH_DATA_SELECTED_INDEX, &index) == GHOSTTY_SUCCESS)
+        result.index = int(index) + 1;
+    return result;
+}
+
+void TerminalCore::endFind() {
+    // Freeing releases the search's tracked state inside the terminal; the
+    // last match stays selected, so it can still be copied.
+    ghostty_search_free(m_search);
+    m_search = nullptr;
 }
 
 QString TerminalCore::format(const GhosttySelection* selection) const {

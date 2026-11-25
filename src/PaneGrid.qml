@@ -37,6 +37,11 @@ Item {
                        startArgv: JSON.stringify(argv || []) })
     }
 
+    function openFind() {
+        const v = views[activePane]
+        if (v) v.openFind()
+    }
+
     function focusPane(paneId) {
         const v = views[paneId]
         if (!v) return
@@ -210,6 +215,17 @@ Item {
                     TapHandler { onTapped: view.dismissNotice() }
                 }
             }
+
+            FindBar {
+                id: findBar
+                view: view
+                visible: false
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: 8
+                onClosed: grid.focusPane(entryId)
+            }
+            function openFind() { findBar.open() }
 
             // A thin scrollbar that appears only while scrolled back.
             Rectangle {
