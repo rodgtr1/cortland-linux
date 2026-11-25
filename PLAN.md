@@ -247,7 +247,9 @@ selectable text view as on the Mac; Ctrl+Enter sends.
 
 ### Phase 3: Files, editor, and the rest
 
-**Status (2026-11-25):** item 1 is built and tested. The Files panel
+**Status (2026-11-25):** items 1–6 are built and tested (each is described
+under its item below); 7–10 remain, with item 7, the shortcuts overlay,
+next. Item 1 in more detail: the Files panel
 (`src/filetreemodel`, `FilesPanel.qml`, `Ctrl+Shift+E`) shows the focused
 pane's repository, or its folder outside one. Folders load as they open,
 gitignored and hidden entries are dimmed when hidden files are on
@@ -394,7 +396,8 @@ them up between phases.
 - [ ] `[behavior]` keys that are accepted but do nothing yet:
       `scroll_on_output`, `scroll_on_keystroke`, `mouse_autohide`,
       `audible_bell`.
-- [ ] Links that aren't http, https, or mailto ask before opening.
+- [x] ~~Links that aren't http, https, or mailto ask before opening.~~
+      (With Ctrl+click on paths, Phase 3 item 4.)
 - [ ] Session cost history: one line per session snapshot in
       `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
 - [x] ~~Git panel: long pull and push output in a height-capped scroller.~~
