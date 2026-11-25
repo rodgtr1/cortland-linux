@@ -1050,6 +1050,58 @@ private slots:
         QCOMPARE(c.state(other), AgentState::Idle);
     }
 
+    void coordinatorCountsTurnFilesAndReportsFinishedTurns() {
+        Repo r;
+        seedTracked(r);
+        const QString pane = newPane();
+        TurnCoordinator c;
+        QSignalSpy finished(&c, &TurnCoordinator::turnFinishedWithChanges);
+        QSignalSpy files(&c, &TurnCoordinator::changedFilesChanged);
+
+        // A turn that changes nothing: no changes pane, no line.
+        c.agentStateChanged(pane, AgentState::Working, true, r.path);
+        c.agentStateChanged(pane, AgentState::Done, true, r.path);
+        c.waitForSnapshots();
+        QTRY_VERIFY_WITH_TIMEOUT(files.size() >= 1, 5000);
+        QCOMPARE(finished.size(), 0);
+        QCOMPARE(c.rowFiles({pane}).value("count").toInt(), 0);
+
+        // A turn that edits and creates a file.
+        c.agentStateChanged(pane, AgentState::Working, true, r.path);
+        QCOMPARE(c.rowFiles({pane}).value("count").toInt(), 0);  // a started turn's files are unknown
+        c.waitForSnapshots();
+        r.write("tracked.txt", "edited\n");
+        r.write("made.txt", "new\n");
+        c.agentStateChanged(pane, AgentState::Done, true, r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(finished.at(0).at(0).toString(), pane);
+        QCOMPARE(finished.at(0).at(1).toString(), r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(c.rowFiles({pane}).value("count").toInt(), 2, 5000);
+        const QVariantMap row = c.rowFiles({newPane(), pane});
+        QCOMPARE(row.value("paneId").toString(), pane);
+        QCOMPARE(row.value("repositoryRoot").toString(), r.path);
+
+        // Undoing them clears the count once recomputed (committing would
+        // not: the count is the tree against the turn's snapshot).
+        r.write("tracked.txt", "original\n");
+        r.remove("made.txt");
+        c.recomputeStopped();
+        QTRY_COMPARE_WITH_TIMEOUT(c.rowFiles({pane}).value("count").toInt(), 0, 5000);
+
+        // `show_on_agent_done = "off"` stops the check.
+        c.setShowsFinishedTurns(false);
+        c.agentStateChanged(pane, AgentState::Working, true, r.path);
+        c.waitForSnapshots();
+        r.write("tracked.txt", "again\n");
+        c.agentStateChanged(pane, AgentState::Done, true, r.path);
+        c.waitForSnapshots();
+        QTest::qWait(100);
+        QCOMPARE(finished.size(), 1);
+
+        c.paneClosed(pane);
+        QCOMPARE(c.rowFiles({pane}).value("count").toInt(), 0);
+    }
+
     // MARK: - Changes pane model
 
     static QStringList kinds(const ChangesModel& m) {

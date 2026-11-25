@@ -323,6 +323,9 @@ QVariantList Automation::agentTabs() const {
                         {"detail", labels.value(headline) + QStringLiteral(" \u00b7 ") + elapsed(std::max<qint64>(0, since))}};
         for (TerminalView* v : views)
             if (v->agentState() == state && state != "idle") row["paneId"] = v->paneId();
+        QStringList paneIds;
+        for (TerminalView* v : views) paneIds << v->paneId();
+        row["paneIds"] = paneIds;
 
         // Telemetry: one line per billed pane when there are several, else
         // the tab's own. The context bar follows the primary (focused if

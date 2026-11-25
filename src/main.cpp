@@ -197,6 +197,13 @@ int main(int argc, char* argv[]) {
         [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
     });
     QObject::connect(&automation, &Automation::agentStatesChanged, [] { ChangesModel::agentStatesChanged(); });
+    auto applyChanges = [&] {
+        turnCoordinator.setShowsFinishedTurns(
+            changes::showOnAgentDone(config.value("changes", "show_on_agent_done", "split").toString()) !=
+            changes::ShowOnAgentDone::Off);
+    };
+    QObject::connect(&config, &Config::changed, &turnCoordinator, applyChanges);
+    applyChanges();
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
@@ -224,6 +231,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("recall", &recall);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("gitModel", &gitModel);
+    engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

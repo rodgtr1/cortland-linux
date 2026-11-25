@@ -454,6 +454,38 @@ ApplicationWindow {
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
     }
 
+    // An agent finished a turn that changed files: show it per
+    // `[changes] show_on_agent_done`, never moving focus or the selected tab.
+    function showFinishedTurn(agentPaneId, root) {
+        const agentTab = gridIndexFor(agentPaneId)
+        if (agentTab < 0) return
+        const setting = String(config.value("changes", "show_on_agent_done", "split")).toLowerCase()
+        if (setting === "off") return
+        const matches = (v) => v.model.repositoryRoot === root && v.model.sourceKind === "uncommitted"
+        // A pane in the agent's tab, else one anywhere following this agent.
+        let existing = grids.itemAt(agentTab).changesPanes().find(matches)
+        for (let i = 0; !existing && i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (g) existing = g.changesPanes().find(v => matches(v) && v.model.followedPane === agentPaneId)
+        }
+        if (existing) {
+            existing.model.showTurn(agentPaneId, "")
+            return
+        }
+        const opts = { followedPane: agentPaneId }
+        if (setting !== "tab"
+                && grids.itemAt(agentTab).splitWithChanges(agentPaneId, "row", newPaneId(), root, opts, false))
+            return
+        const paneId = newPaneId()
+        const panes = {}
+        panes[paneId] = { changes: Object.assign({ root: root }, opts) }
+        openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "", false)
+    }
+    Connections {
+        target: turnTracker
+        function onTurnFinishedWithChanges(paneId, root) { win.showFinishedTurn(paneId, root) }
+    }
+
     // Rename Tab: an empty name goes back to the automatic title.
     function renameTab(i) {
         const g = grids.itemAt(i)

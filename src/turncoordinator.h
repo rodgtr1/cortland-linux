@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QString>
 #include <QThreadPool>
+#include <QVariantMap>
 
 // Takes a turn snapshot when a pane's agent starts a turn, as the Mac app's
 // TerminalViewController does: it remembers each pane's last agent state,
@@ -17,6 +18,8 @@
 // that turn's snapshot (turns::currentTurnSnapshot).
 class TurnCoordinator : public QObject {
     Q_OBJECT
+    // Bumped whenever rowFiles may answer differently, for QML bindings.
+    Q_PROPERTY(int changedFilesTick READ changedFilesTick NOTIFY changedFilesChanged)
 public:
     explicit TurnCoordinator(QObject* parent = nullptr, git::Runner runner = {});
     ~TurnCoordinator() override;
@@ -32,6 +35,18 @@ public:
     QDateTime turnStartedAt(const QString& paneId) const { return m_turnStartedAt.value(paneId); }
     turns::AgentState state(const QString& paneId) const { return m_state.value(paneId, turns::AgentState::Idle); }
 
+    // The "N files changed" line of an Agents row for these panes (one
+    // tab's): {count, paneId, repositoryRoot}; count 0 for no line.
+    Q_INVOKABLE QVariantMap rowFiles(const QStringList& paneIds) const;
+    int changedFilesTick() const { return m_changedFilesTick; }
+    // Recomputes every ready or done pane's files, so a commit or rewind
+    // made since shows (the Agents panel calls this when it appears).
+    Q_INVOKABLE void recomputeStopped();
+
+    // Whether a finished turn is checked for changes to show
+    // (`[changes] show_on_agent_done` is not "off").
+    void setShowsFinishedTurns(bool shows) { m_showsFinishedTurns = shows; }
+
     // The app's one snapshot service, shared with the changes pane.
     turns::SnapshotService& service() { return m_service; }
 
@@ -46,10 +61,23 @@ signals:
     // A snapshot finished: `commit` is empty when the pane was not in a
     // repository or the write failed (`error` says why).
     void snapshotFinished(const QString& paneId, const QString& commit, const QString& error);
+    // An agent finished a turn that took a snapshot and changed files in
+    // `repositoryRoot`: the changes pane may open on it.
+    void turnFinishedWithChanges(const QString& paneId, const QString& repositoryRoot);
+    // rowFiles may answer differently.
+    void changedFilesChanged();
 
 private:
+    void recomputeFiles(const QString& paneId);
+    void checkFinishedTurn(const QString& paneId, turns::AgentState previous);
+
     turns::SnapshotService m_service;
     QThreadPool m_pool;
     QHash<QString, turns::AgentState> m_state;
     QHash<QString, QDateTime> m_turnStartedAt;
+    QHash<QString, QString> m_directory;     // each pane's last working directory
+    QHash<QString, QDateTime> m_changedAt;  // when each pane's state last changed
+    turns::ChangedFilesStore m_files;
+    bool m_showsFinishedTurns = true;
+    int m_changedFilesTick = 0;
 };

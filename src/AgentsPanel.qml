@@ -9,6 +9,8 @@ import QtQuick.Controls
 Rectangle {
     id: panel
     color: appTheme.mantle
+    // A commit or rewind made while the panel was hidden changes the counts.
+    onVisibleChanged: if (visible) turnTracker.recomputeStopped()
 
     signal activated(string paneId)
 
@@ -140,6 +142,22 @@ Rectangle {
                         ToolTip.visible: lineHover.hovered
                         ToolTip.delay: 600
                         ToolTip.text: modelData.tooltip
+                    }
+                }
+                // "N files changed" by the tab's agents this turn: opens the turn.
+                Text {
+                    id: filesLine
+                    readonly property var files: (turnTracker.changedFilesTick, turnTracker.rowFiles(row.modelData.paneIds || []))
+                    visible: files.count > 0
+                    width: parent.width
+                    text: files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count)
+                    color: filesHover.hovered ? appTheme.accent : appTheme.overlay0
+                    font.pointSize: 8
+                    font.features: { "tnum": 1 }
+                    elide: Text.ElideRight
+                    HoverHandler { id: filesHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler {
+                        onTapped: win.openChanges(filesLine.files.repositoryRoot, { followedPane: filesLine.files.paneId })
                     }
                 }
                 // How full the context window is.

@@ -172,8 +172,12 @@ FocusScope {
         color: appTheme.mantle
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: appTheme.surface0 }
 
+        // Short labels when the switch and the buttons would collide.
+        readonly property bool tight: (changes.offersScopes ? scopes.implicitWidth : 0) + 420 > width
+
         // The scope switch, as a segmented control.
         Row {
+            id: scopes
             visible: changes.offersScopes
             x: 12
             anchors.verticalCenter: parent.verticalCenter
@@ -221,7 +225,7 @@ FocusScope {
             BarButton {
                 visible: changes.showsUndoRewind
                 enabled: changes.undoRewindEnabled
-                label: qsTr("Undo Rewind")
+                label: bar.tight ? qsTr("Undo") : qsTr("Undo Rewind")
                 tip: changes.undoRewindToolTip
                 onClicked: changes.undoRewind()
             }
@@ -234,7 +238,9 @@ FocusScope {
             }
             BarButton {
                 visible: changes.fileCount > 0
-                label: changes.allCollapsed ? qsTr("Expand All") : qsTr("Collapse All")
+                label: bar.tight ? (changes.allCollapsed ? "\u229e" : "\u229f")
+                       : changes.allCollapsed ? qsTr("Expand All") : qsTr("Collapse All")
+                tip: bar.tight ? (changes.allCollapsed ? qsTr("Expand All") : qsTr("Collapse All")) : ""
                 onClicked: changes.toggleAllCollapsed()
             }
         }
