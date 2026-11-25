@@ -4,6 +4,10 @@
 #include <QFont>
 #include <QPointer>
 #include <QQuickItem>
+
+#include "links.h"
+
+#include <optional>
 #include <QStringList>
 #include <QSet>
 #include <QTimer>
@@ -186,6 +190,8 @@ signals:
     void unknownOsc(const QString& content);
     void semanticPrompt(int kind, int exitCode, bool hasExitCode);
     void desktopNotification(const QString& title, const QString& body);
+    // Ctrl+click on a file path: open it in the editor, at `line` when given.
+    void fileActivated(const QString& path, int line, int column);
     void outputReceived(const QByteArray& data);
     void linkActivated(const QString& url);
     void paneIdChanged();
@@ -239,7 +245,9 @@ private:
     QPoint cellAt(QPointF pos) const;
     bool reportMouse(GhosttyMouseAction action, Qt::MouseButton button, Qt::KeyboardModifiers mods,
                      QPointF pos, Qt::MouseButtons held);
-    QString linkAt(QPoint cell) const;
+    // What Ctrl+click on `cell` opens: an OSC 8 link, else the path or URL
+    // under it, read across soft-wrapped rows (links.h).
+    std::optional<links::Target> linkTargetAt(QPoint cell) const;
     bool isGridSafe(char32_t cp);
 
     TerminalCore* m_core = nullptr;
@@ -268,6 +276,12 @@ private:
     qreal m_wheelAccumulator = 0;
 
     bool m_selecting = false;
+    // A Ctrl+click that opened a link: its motion and release go nowhere.
+    bool m_linkClick = false;
+    // The last hover's answer, so holding Ctrl over one cell doesn't stat a
+    // file on every pixel of motion.
+    mutable QPoint m_hoverCell{-1, -1};
+    mutable bool m_hoverIsLink = false;
     bool m_cursorBlinkEnabled = true;
     bool m_blinkOn = true;
     QTimer m_blinkTimer;

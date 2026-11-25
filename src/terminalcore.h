@@ -121,6 +121,8 @@ public:
     QString hyperlinkAt(QPoint cell) const;
     // The text of one viewport row, for URL detection.
     QString rowText(int row) const;
+    // Whether viewport row `row` soft-wraps into the next one.
+    bool rowWraps(int row) const;
 
     // Text of the visible screen.
     QString visibleText() const;

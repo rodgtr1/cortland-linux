@@ -100,11 +100,6 @@ bool isEmoji(const QString& text) {
     return false;
 }
 
-const QRegularExpression& urlPattern() {
-    static const QRegularExpression re(R"re((?:https?|ftp|file)://[^\s<>"'`]+)re");
-    return re;
-}
-
 } // namespace
 
 TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
@@ -800,35 +795,46 @@ bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button
     return true;
 }
 
-QString TerminalView::linkAt(QPoint cell) const {
+std::optional<links::Target> TerminalView::linkTargetAt(QPoint cell) const {
+    const QString cwd = workingDirectory();
     const QString osc8 = m_core->hyperlinkAt(cell);
-    if (!osc8.isEmpty()) return osc8;
-    const QString text = m_core->rowText(cell.y());
-    auto it = urlPattern().globalMatch(text);
-    while (it.hasNext()) {
-        const auto m = it.next();
-        if (cell.x() >= m.capturedStart() && cell.x() < m.capturedEnd()) {
-            QString url = m.captured();
-            while (!url.isEmpty() && QStringLiteral(".,;:!?)]}'\"").contains(url.back())) url.chop(1);
-            return url;
-        }
+    if (!osc8.isEmpty()) return links::target(osc8, cwd, links::isRegularFile);
+    // The logical line: the clicked row with the rows it soft-wraps from and
+    // into, so a path broken across rows is read whole.
+    int top = cell.y(), bottom = cell.y();
+    while (top > 0 && m_core->rowWraps(top - 1)) --top;
+    while (bottom < m_rows - 1 && m_core->rowWraps(bottom)) ++bottom;
+    QString text;
+    int offset = 0;
+    for (int y = top; y <= bottom; ++y) {
+        const QString row = m_core->rowText(y);
+        if (y < cell.y()) offset += int(row.size());
+        // Only the last row's trailing blanks are padding; a wrapped row is
+        // full by definition.
+        text += row;
     }
-    return {};
+    offset += cell.x();
+    return links::targetAt(text, offset, cwd, links::isRegularFile);
 }
 
 void TerminalView::mousePressEvent(QMouseEvent* e) {
     forceActiveFocus(Qt::MouseFocusReason);
     e->accept();
-    if (reportMouse(GHOSTTY_MOUSE_ACTION_PRESS, e->button(), e->modifiers(), e->position(), e->buttons()))
-        return;
     const QPoint cell = cellAt(e->position());
+    // Ctrl+click on a file or link is Cortland's even inside a program that
+    // tracks the mouse, as ⌘+click is on the Mac; on anything else it goes
+    // on to the program or the selection as usual.
+    m_linkClick = false;
     if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier) && m_allowHyperlinks) {
-        const QString url = linkAt(cell);
-        if (!url.isEmpty()) {
-            emit linkActivated(url);
+        if (const auto t = linkTargetAt(cell)) {
+            m_linkClick = true;
+            if (t->kind == links::Target::File) emit fileActivated(t->path, t->line, t->column);
+            else emit linkActivated(t->url);
             return;
         }
     }
+    if (reportMouse(GHOSTTY_MOUSE_ACTION_PRESS, e->button(), e->modifiers(), e->position(), e->buttons()))
+        return;
     if (e->button() == Qt::MiddleButton) {
         paste(QGuiApplication::clipboard()->text(QClipboard::Selection));
         return;
@@ -847,6 +853,7 @@ void TerminalView::mouseDoubleClickEvent(QMouseEvent* e) {
 }
 
 void TerminalView::mouseMoveEvent(QMouseEvent* e) {
+    if (m_linkClick) return;
     if (reportMouse(GHOSTTY_MOUSE_ACTION_MOTION, Qt::NoButton, e->modifiers(), e->position(), e->buttons()))
         return;
     if (m_selecting && (e->buttons() & Qt::LeftButton)) {
@@ -857,6 +864,10 @@ void TerminalView::mouseMoveEvent(QMouseEvent* e) {
 }
 
 void TerminalView::mouseReleaseEvent(QMouseEvent* e) {
+    if (m_linkClick) {
+        m_linkClick = false;
+        return;
+    }
     if (reportMouse(GHOSTTY_MOUSE_ACTION_RELEASE, e->button(), e->modifiers(), e->position(), e->buttons()))
         return;
     if (m_selecting && e->button() == Qt::LeftButton) {
@@ -872,7 +883,17 @@ void TerminalView::mouseReleaseEvent(QMouseEvent* e) {
 
 void TerminalView::hoverMoveEvent(QHoverEvent* e) {
     // Hover motion is never reported (see reportMouse).
-    const bool overLink = (e->modifiers() & Qt::ControlModifier) && !linkAt(cellAt(e->position())).isEmpty();
+    bool overLink = false;
+    if ((e->modifiers() & Qt::ControlModifier) && m_allowHyperlinks) {
+        const QPoint cell = cellAt(e->position());
+        if (cell != m_hoverCell) {
+            m_hoverCell = cell;
+            m_hoverIsLink = linkTargetAt(cell).has_value();
+        }
+        overLink = m_hoverIsLink;
+    } else {
+        m_hoverCell = QPoint(-1, -1);
+    }
     setCursor(overLink ? Qt::PointingHandCursor : Qt::IBeamCursor);
 }
 

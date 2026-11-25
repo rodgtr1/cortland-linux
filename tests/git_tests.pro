@@ -13,6 +13,7 @@ HEADERS += \
     ../src/filetreemodel.h \
     ../src/searchmodel.h \
     ../src/palette.h \
+    ../src/links.h \
     ../src/gitservice.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
@@ -29,6 +30,7 @@ SOURCES += \
     ../src/filetreemodel.cpp \
     ../src/searchmodel.cpp \
     ../src/palette.cpp \
+    ../src/links.cpp \
     ../src/gitservice.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \

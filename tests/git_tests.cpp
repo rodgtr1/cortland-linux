@@ -29,6 +29,7 @@
 #include "gitpanelmodel.h"
 #include "gitservice.h"
 #include "gitwatch.h"
+#include "links.h"
 #include "mergeconflicts.h"
 #include "palette.h"
 #include "reviewcomments.h"
@@ -3394,6 +3395,71 @@ private slots:
             QCOMPARE(m.rowCount(), 0);
             QCOMPARE(m.query(), QString());
         }
+    }
+
+    // --- Ctrl+click on paths and links ----------------------------------------------------
+
+    void linkTokensStopAtProseAndBrackets() {
+        const QString line = "error: src/app.cpp:12:3: expected ';' (see ./notes.md).";
+        QCOMPARE(links::tokenAt(line, line.indexOf("app")), QString("src/app.cpp:12:3"));
+        QCOMPARE(links::tokenAt(line, line.indexOf("notes")), QString("./notes.md"));
+        QCOMPARE(links::tokenAt(line, line.indexOf(" (")), QString());
+        const QString url = "docs: https://example.com/a?b=1&c=2, then";
+        QCOMPARE(links::tokenAt(url, url.indexOf("example")), QString("https://example.com/a?b=1&c=2"));
+        QCOMPARE(links::tokenAt("x", 5), QString());
+    }
+
+    void linkTargetsPreferFilesAndPeelLineNumbers() {
+        const QSet<QString> files{"/repo/src/app.cpp", "/repo/odd:12", "/home/me/notes.md", "/repo/example.com/notes.md"};
+        const auto isFile = [&](const QString& p) { return files.contains(p); };
+        using T = links::Target;
+        QCOMPARE(links::target("src/app.cpp", "/repo", isFile), std::optional<T>(T{T::File, "/repo/src/app.cpp", 0, 0, {}}));
+        QCOMPARE(links::target("src/app.cpp:12", "/repo", isFile), std::optional<T>(T{T::File, "/repo/src/app.cpp", 12, 0, {}}));
+        QCOMPARE(links::target("./src/../src/app.cpp:12:8", "/repo", isFile), std::optional<T>(T{T::File, "/repo/src/app.cpp", 12, 8, {}}));
+        QCOMPARE(links::target("/repo/src/app.cpp", "/elsewhere", isFile)->path, QString("/repo/src/app.cpp"));
+        QCOMPARE(links::target("file:///repo/src/app.cpp", "", isFile)->path, QString("/repo/src/app.cpp"));
+        QCOMPARE(links::target("file://host/repo/src/app%2Ecpp", "", isFile)->path, QString("/repo/src/app.cpp"));
+        // A name that really ends in `:12` opens as itself.
+        QCOMPARE(links::target("odd:12", "/repo", isFile), std::optional<T>(T{T::File, "/repo/odd:12", 0, 0, {}}));
+        // Three numbers is not a position.
+        QVERIFY(!links::target("src/app.cpp:1:2:3", "/repo", isFile));
+        QVERIFY(!links::target("src/missing.cpp:3", "/repo", isFile));
+        // A file wins over the link it looks like.
+        QCOMPARE(links::target("example.com/notes.md", "/repo", isFile)->kind, T::File);
+        QCOMPARE(links::target("example.com/notes.md", "/other", isFile), std::optional<T>(T{T::Url, {}, 0, 0, "https://example.com/notes.md"}));
+        QCOMPARE(links::target("https://x.dev/a.", "/repo", isFile)->url, QString("https://x.dev/a"));
+        QCOMPARE(links::target("docs.example.co.uk:8080/x", "", isFile)->url, QString("https://docs.example.co.uk:8080/x"));
+        QCOMPARE(links::target("mailto:a@b.co", "", isFile)->url, QString("mailto:a@b.co"));
+        QCOMPARE(links::target("ssh://host/x", "", isFile)->url, QString("ssh://host/x"));
+        QVERIFY(!links::target("build/out.tar.gz", "/repo", isFile));
+        QVERIFY(!links::target("note:something", "", isFile));
+        QVERIFY(!links::target("file:///nowhere", "", isFile));
+        QVERIFY(!links::target("src/app.cpp", "", isFile));  // relative, with no folder to resolve it in
+        QCOMPARE(links::target("~/notes.md", "/repo", [&](const QString& p) { return p == QDir::homePath() + "/notes.md"; })->path,
+                 QDir::homePath() + "/notes.md");
+        QVERIFY(links::opensWithoutConfirmation("https://x.dev"));
+        QVERIFY(links::opensWithoutConfirmation("mailto:a@b.co"));
+        QVERIFY(!links::opensWithoutConfirmation("ssh://host"));
+    }
+
+    void linkTargetsReadNarrowerPieces() {
+        const QSet<QString> files{"/repo/src/app.cpp"};
+        const auto isFile = [&](const QString& p) { return files.contains(p); };
+        const QString opt = "cc --out=src/app.cpp";
+        QCOMPARE(links::targetAt(opt, opt.indexOf("app"), "/repo", isFile)->path, QString("/repo/src/app.cpp"));
+        const QString diff = "+++ b/src/app.cpp";
+        QCOMPARE(links::targetAt(diff, diff.indexOf("app"), "/repo", isFile)->path, QString("/repo/src/app.cpp"));
+        const QString list = "touched src/app.cpp,src/other.cpp";
+        QCOMPARE(links::targetAt(list, list.indexOf("app"), "/repo", isFile)->path, QString("/repo/src/app.cpp"));
+        // A path soft-wrapped across rows arrives as one joined line.
+        const QString wrapped = QString("see src/ap") + "p.cpp:7 for it";
+        QCOMPARE(links::targetAt(wrapped, 6, "/repo", isFile)->line, 7);
+        // A URL keeps its query; its pieces aren't links of their own.
+        const QString url = "open https://x.dev/a?f=src/app.cpp";
+        QCOMPARE(links::targetAt(url, url.indexOf("x.dev"), "/repo", isFile)->url, QString("https://x.dev/a?f=src/app.cpp"));
+        QVERIFY(!links::targetAt("plain words here", 3, "/repo", isFile));
+        QVERIFY(links::isRegularFile(QCoreApplication::applicationFilePath()));
+        QVERIFY(!links::isRegularFile(QDir::tempPath()));
     }
 };
 

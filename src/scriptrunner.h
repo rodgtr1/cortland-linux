@@ -32,7 +32,8 @@ private:
     void next();
     TerminalView* pane() const;
     void sendKey(const QString& spec);
-    void mouse(QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons);
+    void mouse(QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons,
+               Qt::KeyboardModifiers mods = Qt::NoModifier);
 
     QQuickWindow* m_window;
     QStringList m_lines;

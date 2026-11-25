@@ -417,6 +417,16 @@ QString TerminalCore::rowText(int row) const {
     return line;
 }
 
+bool TerminalCore::rowWraps(int row) const {
+    GhosttyGridRef ref;
+    if (!gridRef(QPoint(0, row), ref)) return false;
+    GhosttyRow r = 0;
+    if (ghostty_grid_ref_row(&ref, &r) != GHOSTTY_SUCCESS) return false;
+    bool wraps = false;
+    ghostty_row_get(r, GHOSTTY_ROW_DATA_WRAP, &wraps);
+    return wraps;
+}
+
 QString TerminalCore::visibleText() const {
     // Read the render state's cells rather than the formatter, so this is
     // exactly what the person sees (the viewport, including when scrolled).

@@ -34,7 +34,10 @@ Item {
     signal emptied()
     signal paneFinished(string paneId)
     // A changes pane asked to open a file in the editor.
-    signal openFile(string path)
+    // A file to open in the editor, at `line` when it's above 0.
+    signal openFile(string path, int line)
+    // A link from a pane that isn't a web or mail link: the window asks first.
+    signal confirmLink(string url)
 
     ListModel { id: panes }
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath}
@@ -219,7 +222,13 @@ Item {
             // its final "done" state observed; any key then closes it.
             onFinished: if (!view.isWorkerPane) grid.paneFinished(entryId)
             readonly property bool isWorkerPane: startArgv !== "[]"
-            onLinkActivated: (url) => Qt.openUrlExternally(url)
+            // Program output picks the link (an OSC 8 target can differ from
+            // its text), so only web and mail links open without asking.
+            onLinkActivated: (url) => {
+                if (/^(https?|mailto):/i.test(url)) Qt.openUrlExternally(url)
+                else grid.confirmLink(url)
+            }
+            onFileActivated: (path, line, column) => grid.openFile(path, line)
 
             Rectangle {
                 visible: view.isWorkerPane && !view.running
@@ -330,7 +339,7 @@ Item {
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
-            onOpenFile: (path) => grid.openFile(path)
+            onOpenFile: (path) => grid.openFile(path, 0)
             Connections {
                 target: grid
                 function onTreeChanged() { changesView.model.tabPanes = paneLayout.panes(grid.tree) }

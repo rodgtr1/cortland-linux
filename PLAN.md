@@ -14,12 +14,12 @@ the reference for behavior; none of its UI code ports directly.
 Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
 panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
 has started: the Files and Search panels, the full Preferences window,
-quick open, and the command palette are in. Next is item 4, clicking a file
-path in a pane to open it. Build with `bin/build`,
-run `build/cortland`, test with `bin/test` (four suites, 336 tests), install
+quick open, the command palette, and Ctrl+click on file paths are in. Next
+is item 5, pasting and dropping images and files. Build with `bin/build`,
+run `build/cortland`, test with `bin/test` (four suites, 339 tests), install
 to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
 still the 2026-11-24 build, so the launcher has none of the Git panel,
-changes pane, Files and Search, Preferences, or palette work until
+changes pane, Files and Search, Preferences, palette, or path-click work until
 `bin/install` runs again.
 
 Notes from testing on the real machine:
@@ -272,8 +272,17 @@ is several here: Open Terminal Here, Show in File Manager (through
 3. ~~Editor, terminal mode: files open in `$EDITOR`/nvim in a pane.~~ A new
    tab beside the current one, at a line with `+N` (Files, Search, Git,
    quick open, Edit Config File).
-4. Clicking a file path in a pane opens it in the editor (`:line:column`,
-   `~`, relative paths, and paths wrapped across rows resolved).
+4. ~~Clicking a file path in a pane opens it in the editor (`:line:column`,
+   `~`, relative paths, and paths wrapped across rows resolved).~~
+   Ctrl+click (the Mac's ⌘+click), handled before mouse reporting so it
+   works inside full-screen programs too; `src/links` is the Mac's
+   TerminalLinkNormalizer. Files win over URLs, a `:line[:column]` suffix
+   comes off only when the bare path exists, `file://` links count, and a
+   token is retried split at `=`/`,` and without git's `a/`/`b/` prefixes.
+   The pointer becomes a hand only over something that will open. Links
+   that aren't web or mail (ssh://, custom schemes) ask first, as on the
+   Mac. The editor gets the line (`+N`); the column has nowhere to go
+   until the built-in editor (item 9).
 5. Paste an image as a temp-file path; drop files and images on a pane.
 6. ~~A full Preferences window like the Mac app's.~~ Pages for General,
    Terminal, Editor, Agents, Approvals, and Notifications, each control

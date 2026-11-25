@@ -165,7 +165,15 @@ ApplicationWindow {
             action()
             return
         }
+        confirm.title = qsTr("Still running")
         confirm.message = message.arg(processes.join(", "))
+        confirm.action = action
+        confirm.open()
+    }
+    // Asks before `action`, always.
+    function askThen(title, message, action) {
+        confirm.title = title
+        confirm.message = message
         confirm.action = action
         confirm.open()
     }
@@ -420,7 +428,10 @@ ApplicationWindow {
                             tree = state.tree
                         }
                         onEmptied: win.removeTab(index)
-                        onOpenFile: (path) => win.openInEditor(path)
+                        onOpenFile: (path, line) => win.openInEditor(path, line)
+                        onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),
+                            qsTr("A program in this pane printed a link to %1, which isn't a web page.").arg(url),
+                            () => Qt.openUrlExternally(url))
                         onPaneFinished: (paneId) => removePane(paneId)
                     }
                 }

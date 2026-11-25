@@ -55,6 +55,10 @@ void ScriptRunner::next() {
                 mouse(i == 0 ? QEvent::MouseButtonPress : QEvent::MouseButtonDblClick, p, Qt::LeftButton, Qt::LeftButton);
                 mouse(QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton);
             }
+        } else if (cmd == "ctrlclick" && view && nums.size() >= 2) {
+            const QPointF p = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
+            mouse(QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+            mouse(QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
         } else if (cmd == "drag" && view && nums.size() >= 4) {
             const QPointF a = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
             const QPointF b = view->mapToScene(QPointF(nums[2].toDouble(), nums[3].toDouble()));
@@ -81,8 +85,9 @@ void ScriptRunner::next() {
     QCoreApplication::quit();
 }
 
-void ScriptRunner::mouse(QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons) {
-    QMouseEvent e(type, pos, pos, m_window->mapToGlobal(pos), button, buttons, Qt::NoModifier);
+void ScriptRunner::mouse(QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons,
+                         Qt::KeyboardModifiers mods) {
+    QMouseEvent e(type, pos, pos, m_window->mapToGlobal(pos), button, buttons, mods);
     e.setTimestamp(ulong(m_clock.elapsed()));
     QCoreApplication::sendEvent(m_window, &e);
 }
