@@ -133,7 +133,6 @@ Still open:
 
 - A first look on a real Wayland display; so far everything has been checked
   through offscreen screenshots.
-- Items 10 and 11 below, found by checking the plan against the Mac app.
 
 1. ~~Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
    PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.~~
@@ -160,11 +159,13 @@ Still open:
 9. ~~Notifications through the freedesktop notification service (mako on
    Omarchy) with an action that focuses the pane; the window is marked urgent
    when an agent needs input.~~
-10. Failed commands join the attention cycle: a non-zero exit in a pane you
+10. ~~Failed commands join the attention cycle: a non-zero exit in a pane you
     aren't viewing shows a "Command failed" row in the Agents panel and joins
     `Ctrl+Shift+J`; it clears when you visit the pane or its next command
-    succeeds. (Today Linux only sends the notification.)
-11. Git branch in the tab title, beside the directory, as on the Mac.
+    succeeds.~~
+11. ~~Git branch in the tab title, beside the directory, as on the Mac.~~
+12. ~~The Mac app's look: icon rail with the Agents badge, sidebar header,
+    one Agents row per tab, equal-width tabs with state dots, Rename Tab.~~
 
 ### Phase 2: Agent features
 
@@ -281,7 +282,7 @@ Small gaps against the Mac app, found by checking this plan against its
 README, CHANGELOG, and default `config.toml`. None blocks daily use; pick
 them up between phases.
 
-- [ ] New tabs open next to the current tab, not at the end.
+- [x] ~~New tabs open next to the current tab, not at the end.~~
 - [ ] `[behavior]` keys that are accepted but do nothing yet:
       `scroll_on_output`, `scroll_on_keystroke`, `mouse_autohide`,
       `audible_bell`.
