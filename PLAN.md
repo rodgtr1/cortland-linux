@@ -9,6 +9,22 @@ there. Hence `cortland-linux`, not `cortland-omarchy`.
 The Mac app lives in `~/Repos/cortland` (Swift/AppKit, about 58k lines). It is
 the reference for behavior; none of its UI code ports directly.
 
+## Where we left off (2026-11-24)
+
+Phase 1 and Phase 2 items 1–5 are done and the UI matches the Mac app's
+layout. The next session starts with the Git panel (Phase 2, "Next" list).
+Build with `bin/build`, run `build/cortland`, test with `bin/test` (four
+suites, 305 tests), install to the launcher with `bin/install`.
+
+Notes from testing on the real machine:
+
+- Session restore reopens the last tabs and splits by default
+  (`[behavior] restore_session`).
+- Edits stop at the approval desk whenever Cortland's `[approval] mode` is
+  `ask`, even if Claude itself is in its auto mode; this matches the Mac
+  app. Pick Review or Auto in Preferences → Approvals to change it.
+- Font and colors follow Omarchy by choice (`[font] family`, `[theme] name`).
+
 ## Goals
 
 - **Full Cortland, not a cut-down version.** Every feature listed below is in
@@ -115,7 +131,7 @@ synchronized-output redraws, and a side-by-side with foot.
 
 The first version good enough to use every day.
 
-**Status (2026-11-24):** items 1–9 are built and tested headless (offscreen
+**Status (2026-11-24):** items 1–12 are built and tested headless (offscreen
 with the GPU renderer, against real Claude Code, Codex, Pi, nvim, and btop),
 and the agent hooks are installed on the development machine. Done since the
 first pass:
@@ -131,8 +147,10 @@ first pass:
 
 Still open:
 
-- A first look on a real Wayland display; so far everything has been checked
-  through offscreen screenshots.
+- Moving the pty and engine onto a worker thread (see throughput above).
+- A careful pass on a real Wayland display: input latency, crisp text at
+  fractional scaling, and the new rail, sidebar, and tabs. Everything so far
+  was checked through offscreen screenshots and a first launch.
 
 1. ~~Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
    PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.~~
@@ -170,8 +188,17 @@ Still open:
 ### Phase 2: Agent features
 
 **Status (2026-11-24):** items 1–5 are built, tested, and committed. The git
-engine behind items 6 and 7 (status, diffs, turn snapshots, rewind, review
-comments) is being ported from the Mac sources; the panels come after it.
+engine behind items 6 and 7 is ported and committed with 109 tests
+(`src/gitservice`, `gitdiff`, `turnsnapshots`, `reviewcomments`, `gitwatch`,
+`mergeconflicts`, `changes`), but nothing in the UI uses it yet. Next:
+
+1. Git panel (item 6) as a rail icon with `Ctrl+Shift+G`, on
+   `git::Service::repositoryState` and the repository watcher.
+2. Take turn snapshots when an agent starts a turn (`turns::startsTurn` on
+   each pane's agent-state change, `snapshotTurn` on a worker thread).
+3. Changes pane (item 7) on `changes::load` and `gitdiff::rows`, then Rewind,
+   keyboard review, comments, auto-open, and "N files changed" in the
+   Agents rows.
 
 1. ~~Approval desk: Claude and Pi edits routed to inline diff cards; accept,
    reject, or remember for file, folder, or session. The four approval modes
