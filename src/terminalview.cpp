@@ -784,9 +784,16 @@ static GhosttyMouseButton toGhostty(Qt::MouseButton b) {
 
 bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button, Qt::KeyboardModifiers mods,
                                QPointF pos, Qt::MouseButtons held) {
-    // Programs that turned on mouse tracking get the events, unless Shift is
-    // held, which by convention always selects text instead.
-    if (!m_core->mouseTracking() || (mods & Qt::ShiftModifier)) return false;
+    // As on the Mac: only a full-screen program (the alternate screen: vim,
+    // lazygit) that turned on mouse tracking gets clicks and drags. On the
+    // normal screen they belong to Cortland even when the program asked for
+    // them. Claude Code and other inline REPLs keep tracking on, which made a
+    // drag unable to select and a click able to pick whatever prompt option
+    // sat under the pointer. Shift always selects, by convention.
+    if (!m_core->mouseTracking() || (mods & Qt::ShiftModifier) || !m_core->alternateScreen()) return false;
+    // Hover isn't sent, only a drag: a program that re-renders on every
+    // pixel of pointer motion flickers.
+    if (action == GHOSTTY_MOUSE_ACTION_MOTION && held == Qt::NoButton) return true;
     const QByteArray bytes =
         m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos, held != Qt::NoButton);
     if (!bytes.isEmpty()) m_pty->write(bytes);
@@ -864,11 +871,7 @@ void TerminalView::mouseReleaseEvent(QMouseEvent* e) {
 }
 
 void TerminalView::hoverMoveEvent(QHoverEvent* e) {
-    if (m_core->mouseTracking() && !(e->modifiers() & Qt::ShiftModifier)) {
-        const QByteArray bytes = m_core->encodeMouse(GHOSTTY_MOUSE_ACTION_MOTION, GHOSTTY_MOUSE_BUTTON_UNKNOWN,
-                                                     keymap::mods(e->modifiers()), e->position(), false);
-        if (!bytes.isEmpty()) m_pty->write(bytes);
-    }
+    // Hover motion is never reported (see reportMouse).
     const bool overLink = (e->modifiers() & Qt::ControlModifier) && !linkAt(cellAt(e->position())).isEmpty();
     setCursor(overLink ? Qt::PointingHandCursor : Qt::IBeamCursor);
 }
@@ -881,7 +884,10 @@ void TerminalView::wheelEvent(QWheelEvent* e) {
     const int whole = int(m_wheelAccumulator);
     if (whole == 0) return;
     m_wheelAccumulator -= whole;
-    if (m_core->mouseTracking() && !(e->modifiers() & Qt::ShiftModifier)) {
+    // On the normal screen the wheel scrolls Cortland's scrollback, which is
+    // the program's output, even when the program tracks the mouse: scrolling
+    // over an inline prompt must not pick an option.
+    if (m_core->mouseTracking() && m_core->alternateScreen() && !(e->modifiers() & Qt::ShiftModifier)) {
         const GhosttyMouseButton b = whole < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE;
         for (int i = 0; i < std::abs(whole); ++i) {
             const QByteArray bytes = m_core->encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, b,
