@@ -1,5 +1,7 @@
 #include "terminalview.h"
 
+#include <QMetaMethod>
+
 #include "automation.h"
 #include "boxdrawing.h"
 #include "keymap.h"
@@ -1044,8 +1046,14 @@ void TerminalView::handleOutput(const QByteArray& data) {
     }
     capture(data.size());
 
-    if (!m_agent->hookAuthoritative()) m_agent->handleOutput(StreamScanner::transcript(text));
-    emit matcherOutput(StreamScanner::stripCsi(text));
+    // The screen-reading detector looks at what was printed last (its prompt
+    // check keeps only a few thousand characters), so a flood is cut to its
+    // tail before it is lowercased and scanned.
+    if (!m_agent->hookAuthoritative())
+        m_agent->handleOutput(StreamScanner::transcript(text.size() > 16384 ? text.right(16384) : text));
+    // Only a pending wait_output listens; don't strip a flood for nobody.
+    if (isSignalConnected(QMetaMethod::fromSignal(&TerminalView::matcherOutput)))
+        emit matcherOutput(StreamScanner::stripCsi(text));
     emit outputReceived(data);
     requestFrame();
 }

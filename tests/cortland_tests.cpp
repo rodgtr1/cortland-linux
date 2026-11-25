@@ -8,6 +8,7 @@
 #include <QProcess>
 #include <QStandardPaths>
 #include <QtTest>
+#include <QRandomGenerator>
 
 #include "agentinstaller.h"
 #include "agentstate.h"
@@ -805,6 +806,23 @@ private slots:
 
         handoff::WaitMachine closed(t0);
         QCOMPARE(closed.onPaneClosed(), A::Cancel);
+    }
+
+
+    // The hand-written strippers must remove exactly what the patterns they
+    // replaced did; compare them on random soups of the interesting bytes.
+    void strippersMatchTheirPatterns() {
+        static const QRegularExpression csi(QStringLiteral("\x1b\\[[0-9;?]*[ -/]*[@-~]"));
+        static const QRegularExpression osc(QStringLiteral("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)"));
+        const QString alphabet = QStringLiteral("\x1b\x1b\x1b[[]]\x07\;?0 9/@~mAaé\n");
+        QRandomGenerator rng(42);
+        for (int round = 0; round < 20000; ++round) {
+            QString s;
+            const int len = int(rng.bounded(24));
+            for (int i = 0; i < len; ++i) s += alphabet[int(rng.bounded(int(alphabet.size())))];
+            QCOMPARE(StreamScanner::stripCsi(s), QString(s).remove(csi));
+            QCOMPARE(StreamScanner::stripOsc(s), QString(s).remove(osc));
+        }
     }
 
 private:

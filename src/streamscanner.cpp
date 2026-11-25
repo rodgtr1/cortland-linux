@@ -53,14 +53,53 @@ QVector<StreamScanner::Event> StreamScanner::feed(const QByteArray& chunk) {
     return events;
 }
 
+// Both strippers run on every chunk of output, so they are hand-written
+// linear scans rather than regular expressions, which cost seconds on a
+// flood of colored output. Each removes exactly what its pattern describes
+// and keeps an ESC that doesn't start a complete sequence.
+
+// CSI: ESC [ params [0-9;?]* intermediates [ -/]* final [@-~]
 QString StreamScanner::stripCsi(const QString& s) {
-    static const QRegularExpression csi(QStringLiteral("\x1b\\[[0-9;?]*[ -/]*[@-~]"));
-    return QString(s).remove(csi);
+    if (!s.contains(QChar(0x1b))) return s;
+    QString out;
+    out.reserve(s.size());
+    const qsizetype n = s.size();
+    qsizetype kept = 0;
+    for (qsizetype i = 0; i < n; ++i) {
+        if (s[i] != QChar(0x1b) || i + 1 >= n || s[i + 1] != QChar('[')) continue;
+        qsizetype j = i + 2;
+        while (j < n && ((s[j] >= QChar('0') && s[j] <= QChar('9')) || s[j] == QChar(';') || s[j] == QChar('?'))) ++j;
+        while (j < n && s[j] >= QChar(' ') && s[j] <= QChar('/')) ++j;
+        if (j >= n || s[j] < QChar('@') || s[j] > QChar('~')) continue;
+        out.append(QStringView(s).sliced(kept, i - kept));
+        kept = j + 1;
+        i = j;
+    }
+    out.append(QStringView(s).sliced(kept));
+    return out;
 }
 
+// OSC: ESC ] anything but BEL or ESC, then BEL or ESC backslash
 QString StreamScanner::stripOsc(const QString& s) {
-    static const QRegularExpression osc(QStringLiteral("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)"));
-    return QString(s).remove(osc);
+    if (!s.contains(QChar(0x1b))) return s;
+    QString out;
+    out.reserve(s.size());
+    const qsizetype n = s.size();
+    qsizetype kept = 0;
+    for (qsizetype i = 0; i < n; ++i) {
+        if (s[i] != QChar(0x1b) || i + 1 >= n || s[i + 1] != QChar(']')) continue;
+        qsizetype j = i + 2;
+        while (j < n && s[j] != QChar(0x07) && s[j] != QChar(0x1b)) ++j;
+        qsizetype end = -1;
+        if (j < n && s[j] == QChar(0x07)) end = j + 1;
+        else if (j + 1 < n && s[j] == QChar(0x1b) && s[j + 1] == QChar('\\')) end = j + 2;
+        if (end < 0) continue;
+        out.append(QStringView(s).sliced(kept, i - kept));
+        kept = end;
+        i = end - 1;
+    }
+    out.append(QStringView(s).sliced(kept));
+    return out;
 }
 
 QString StreamScanner::collapseCarriageReturns(const QString& s) {
