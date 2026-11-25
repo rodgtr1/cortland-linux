@@ -259,6 +259,13 @@ Dialog {
                         }
                         Help { text: qsTr("The rail, sidebar, tabs, dialogs, and changes pane. The terminal's text keeps the size set under Terminal.") }
 
+                        Heading { text: qsTr("Sidebar text size") }
+                        SliderRow {
+                            section: "sidebar"; key: "font_size"; fallback: 13
+                            from: 10; to: 24; suffix: " pt"
+                        }
+                        Help { text: qsTr("The text in the Files, Search, Git, Agents, and Worktrees panels, on top of the interface size. Rows grow to fit.") }
+
                         Heading { text: qsTr("Window opacity") }
                         SliderRow {
                             section: "window"; key: "opacity"; fallback: 1.0

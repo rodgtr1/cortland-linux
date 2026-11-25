@@ -166,6 +166,12 @@ opacity = 1.0
 #   Linux only (macOS has its own text size setting).
 ui_scale = 1.0
 
+[sidebar]
+# font_size: points for the text in the sidebar panels (Files, Search, Git,
+#   Agents, Worktrees); their smaller text and rows follow in proportion.
+#   Linux only.
+font_size = 13
+
 [behavior]
 # scrollback_lines: integer; -1 for unlimited.
 scrollback_lines = 10000

@@ -29,6 +29,16 @@ Notes from testing on the real machine:
   `ask`, even if Claude itself is in its auto mode; this matches the Mac
   app. Pick Review or Auto in Preferences → Approvals to change it.
 - Font and colors follow Omarchy by choice (`[font] family`, `[theme] name`).
+- On the 3840×2560 display at Hyprland scale 1.67, the sidebar text read
+  small next to a larger terminal font; Interface size and Sidebar text
+  size (Preferences → General) are the fix.
+- The `delegate` skill (the person's own, not bundled with Cortland) works
+  unchanged from the Mac: installed at `~/.claude/skills/delegate`, with
+  `cortland-panes` beside it. A scripted run of its split / wait / read /
+  feedback loop against a test instance passed; it needs Claude running in
+  a Cortland pane (`CORTLAND_ENV=1`), not foot. `pane read --source visible`
+  now skips blank rows below the text, so a pane that hasn't filled its
+  screen doesn't read as empty.
 
 ## Goals
 
@@ -261,7 +271,10 @@ is several here: Open Terminal Here, Show in File Manager (through
    item 9. Linux additions: **Interface size** (`[window] ui_scale`, 75–200%)
    scales the rail, sidebar, tabs, dialogs, and changes pane through Qt's
    high-DPI factor, live, while the terminal divides it back out so its text
-   stays at `[font] size`. `[diff] font_size` (unset follows
+   stays at `[font] size`. **Sidebar text size** (`[sidebar] font_size`,
+   10–24 pt, default 13) enlarges the Files, Search, Git, Agents, and
+   Worktrees panels' text on top of that, with their rows, icons, and the
+   commit box growing to fit. `[diff] font_size` (unset follows
    `[editor] font_size`) sizes the changes pane's diff, and
    `[font] bold_is_bright` is now drawn.
 7. Keyboard shortcuts overlay (`?` and the palette).
@@ -292,6 +305,9 @@ Things the Mac app can't do, all optional and off without Omarchy:
 - **Default terminal:** register with `xdg-terminal-exec` so Cortland can
   replace foot as the Omarchy terminal.
 - **Live theme:** `omarchy-theme-set` recolors every open pane immediately.
+- ~~**Interface size and sidebar text size:**~~ `[window] ui_scale` and
+  `[sidebar] font_size`, in Preferences → General, since Linux has no
+  system-wide text size setting the way macOS does.
 
 ## Dropped from the Mac app
 

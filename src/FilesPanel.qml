@@ -91,7 +91,7 @@ Item {
     Rectangle {
         id: bar
         width: parent.width
-        height: 30
+        height: Math.round(30 * config.sidebarTextScale)
         color: "transparent"
         Text {
             anchors.left: parent.left
@@ -101,7 +101,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             text: fileTree.rootName.length > 0 ? fileTree.rootName : qsTr("No folder")
             color: fileTree.rootName.length > 0 ? appTheme.foreground : appTheme.overlay0
-            font.pixelSize: 12
+            font.pixelSize: Math.round(12 * config.sidebarTextScale)
             font.weight: Font.DemiBold
             elide: Text.ElideMiddle
             HoverHandler { id: rootHover }
@@ -168,7 +168,7 @@ Item {
             readonly property color textColor: ignored ? appTheme.overlay0 : hidden ? appTheme.subtext0 : appTheme.foreground
 
             width: ListView.view.width
-            height: 22
+            height: Math.round(22 * config.sidebarTextScale)
             color: selected ? (list.activeFocus ? Qt.alpha(appTheme.accent, 0.28) : appTheme.surface0)
                    : rowHover.hovered ? Qt.lighter(appTheme.mantle, 1.25) : "transparent"
 
@@ -193,10 +193,10 @@ Item {
 
             Image {
                 id: chevron
-                x: 6 + row.depth * 14
+                x: 6 + row.depth * Math.round(14 * config.sidebarTextScale)
                 anchors.verticalCenter: parent.verticalCenter
-                width: 12
-                height: 12
+                width: Math.round(12 * config.sidebarTextScale)
+                height: Math.round(12 * config.sidebarTextScale)
                 visible: row.isDirectory
                 sourceSize: Qt.size(24, 24)
                 source: panel.svg('<path d="M9 6l6 6-6 6"/>', appTheme.overlay0, 2.4)
@@ -204,10 +204,10 @@ Item {
             }
             Image {
                 id: icon
-                x: chevron.x + 15
+                x: chevron.x + Math.round(15 * config.sidebarTextScale)
                 anchors.verticalCenter: parent.verticalCenter
-                width: 15
-                height: 15
+                width: Math.round(15 * config.sidebarTextScale)
+                height: Math.round(15 * config.sidebarTextScale)
                 sourceSize: Qt.size(30, 30)
                 opacity: row.ignored ? 0.4 : row.hidden ? 0.55 : 1
                 source: panel.svg(row.isDirectory ? (row.expanded ? panel.folderOpenIcon : panel.folderIcon) : panel.fileIcon,
@@ -221,7 +221,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 text: row.name
                 color: row.textColor
-                font.pixelSize: 13
+                font.pixelSize: Math.round(13 * config.sidebarTextScale)
                 elide: Text.ElideRight
             }
         }
@@ -279,7 +279,7 @@ Item {
             visible: list.count === 0 && !fileTree.loading
             text: fileTree.root.length === 0 ? qsTr("Focus a terminal to show its folder.") : qsTr("This folder is empty.")
             color: appTheme.overlay0
-            font.pixelSize: 12
+            font.pixelSize: Math.round(12 * config.sidebarTextScale)
         }
     }
 

@@ -21,7 +21,7 @@ Item {
         property bool danger: false
         signal clicked()
         implicitWidth: sbText.implicitWidth + 16
-        implicitHeight: 24
+        implicitHeight: Math.round(24 * config.sidebarTextScale)
         radius: Math.min(4, appTheme.radius)
         color: primary ? appTheme.accent : sbHover.hovered ? Qt.lighter(appTheme.background, 1.4) : appTheme.background
         opacity: enabled ? 1 : 0.5
@@ -30,7 +30,7 @@ Item {
             anchors.centerIn: parent
             text: sb.label
             color: sb.primary ? appTheme.accentForeground : sb.danger ? appTheme.palette(1) : appTheme.foreground
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
         }
         HoverHandler { id: sbHover; cursorShape: Qt.PointingHandCursor }
         TapHandler { onTapped: if (sb.enabled) sb.clicked() }
@@ -49,7 +49,7 @@ Item {
                   : qsTr("The focused pane isn't in a git repository.")
             color: appTheme.foreground
             opacity: worktreeModel.repositoryRoot.length > 0 ? 1 : 0.6
-            font.pixelSize: 12
+            font.pixelSize: Math.round(12 * config.sidebarTextScale)
             font.weight: worktreeModel.repositoryRoot.length > 0 ? Font.Medium : Font.Normal
             wrapMode: Text.WordWrap
         }
@@ -61,7 +61,7 @@ Item {
             spacing: 6
             Rectangle {
                 width: parent.width
-                height: 28
+                height: Math.round(28 * config.sidebarTextScale)
                 radius: Math.min(4, appTheme.radius)
                 color: appTheme.background
                 border.color: branchInput.activeFocus ? appTheme.accent : appTheme.muted
@@ -73,7 +73,7 @@ Item {
                     verticalAlignment: TextInput.AlignVCenter
                     color: appTheme.foreground
                     selectionColor: appTheme.accent
-                    font.pixelSize: 12
+                    font.pixelSize: Math.round(12 * config.sidebarTextScale)
                     clip: true
                     onAccepted: createButton.clicked()
                     Text {
@@ -82,7 +82,7 @@ Item {
                         text: qsTr("New branch, e.g. feature/login")
                         color: appTheme.foreground
                         opacity: 0.4
-                        font.pixelSize: 12
+                        font.pixelSize: Math.round(12 * config.sidebarTextScale)
                     }
                 }
             }
@@ -100,7 +100,7 @@ Item {
                     text: qsTr("and run")
                     color: appTheme.foreground
                     opacity: 0.6
-                    font.pixelSize: 11
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
                 }
                 Repeater {
                     id: agentChoice
@@ -112,7 +112,7 @@ Item {
                         text: modelData.label
                         color: agentChoice.value === modelData.id ? appTheme.accent : appTheme.foreground
                         opacity: agentChoice.value === modelData.id ? 1 : 0.6
-                        font.pixelSize: 11
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
                         font.underline: agentChoice.value === modelData.id
                         TapHandler { onTapped: agentChoice.value = modelData.id }
                     }
@@ -125,7 +125,7 @@ Item {
             width: parent.width
             text: worktreeModel.message
             color: appTheme.palette(3)
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
             wrapMode: Text.WordWrap
             TapHandler { onTapped: worktreeModel.clearMessage() }
         }
@@ -134,7 +134,7 @@ Item {
             text: qsTr("Working…")
             color: appTheme.foreground
             opacity: 0.6
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
         }
     }
 
@@ -168,7 +168,7 @@ Item {
                     Text {
                         text: row.modelData.branch.length > 0 ? row.modelData.branch : qsTr("(detached)")
                         color: appTheme.foreground
-                        font.pixelSize: 12
+                        font.pixelSize: Math.round(12 * config.sidebarTextScale)
                         font.weight: Font.Medium
                     }
                     Text {
@@ -176,13 +176,13 @@ Item {
                         text: qsTr("main checkout")
                         color: appTheme.foreground
                         opacity: 0.5
-                        font.pixelSize: 11
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                     Text {
                         visible: row.modelData.dirty
                         text: qsTr("● uncommitted")
                         color: appTheme.palette(3)
-                        font.pixelSize: 11
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                 }
                 Text {
@@ -190,7 +190,7 @@ Item {
                     text: row.modelData.head + "  " + row.modelData.path.replace(/^\/home\/[^/]+/, "~")
                     color: appTheme.foreground
                     opacity: 0.5
-                    font.pixelSize: 10
+                    font.pixelSize: Math.round(10 * config.sidebarTextScale)
                     elide: Text.ElideMiddle
                 }
                 Row {

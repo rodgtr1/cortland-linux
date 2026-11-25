@@ -28,7 +28,7 @@ Rectangle {
     Rectangle {
         id: header
         width: parent.width
-        height: 32
+        height: Math.round(32 * config.sidebarTextScale)
         color: appTheme.crust
         Text {
             anchors.left: parent.left
@@ -36,7 +36,7 @@ Rectangle {
             anchors.verticalCenter: parent.verticalCenter
             text: (sidebar.titles[sidebar.panel] || "").toLocaleUpperCase(Qt.locale())
             color: appTheme.foreground
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
             font.weight: Font.DemiBold
         }
     }

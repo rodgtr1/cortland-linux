@@ -44,7 +44,7 @@ Rectangle {
             visible: approvals.count > 0
             text: qsTr("Pending approvals").toLocaleUpperCase(Qt.locale())
             color: appTheme.overlay0
-            font.pixelSize: 10
+            font.pixelSize: Math.round(10 * config.sidebarTextScale)
             font.weight: Font.DemiBold
         }
         Repeater {
@@ -100,7 +100,7 @@ Rectangle {
                 y: 7
                 text: "●"
                 color: row.stateColor
-                font.pixelSize: 10
+                font.pixelSize: Math.round(10 * config.sidebarTextScale)
             }
 
             Column {
@@ -116,7 +116,7 @@ Rectangle {
                     width: parent.width
                     text: row.modelData.title || qsTr("Terminal")
                     color: appTheme.foreground
-                    font.pixelSize: 13
+                    font.pixelSize: Math.round(13 * config.sidebarTextScale)
                     font.weight: Font.Medium
                     elide: Text.ElideRight
                 }
@@ -124,7 +124,7 @@ Rectangle {
                     width: parent.width
                     text: row.modelData.detail
                     color: row.stateColor
-                    font.pixelSize: 11
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     elide: Text.ElideRight
                 }
                 Repeater {
@@ -194,7 +194,7 @@ Rectangle {
             horizontalAlignment: Text.AlignHCenter
             text: qsTr("No agent activity.\nAgent states from Claude/Codex\nsessions appear here.")
             color: appTheme.overlay0
-            font.pixelSize: 12
+            font.pixelSize: Math.round(12 * config.sidebarTextScale)
             wrapMode: Text.WordWrap
         }
     }
@@ -219,7 +219,7 @@ Rectangle {
             width: parent.width - 24
             text: automation.sessionTotals.text || ""
             color: appTheme.foreground
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
             font.weight: Font.Medium
             font.features: { "tnum": 1 }
             elide: Text.ElideRight

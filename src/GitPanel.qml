@@ -59,7 +59,7 @@ Item {
         property bool primary: false
         signal clicked()
         implicitWidth: sbText.implicitWidth + 16
-        implicitHeight: 24
+        implicitHeight: Math.round(24 * config.sidebarTextScale)
         radius: Math.min(4, appTheme.radius)
         color: primary ? appTheme.accent : sbHover.hovered && enabled ? Qt.lighter(appTheme.background, 1.4) : appTheme.background
         border.color: primary ? "transparent" : appTheme.surface0
@@ -69,7 +69,7 @@ Item {
             anchors.centerIn: parent
             text: sb.label
             color: sb.primary ? appTheme.accentForeground : appTheme.foreground
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
         }
         HoverHandler { id: sbHover; cursorShape: sb.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
         TapHandler { onTapped: if (sb.enabled) sb.clicked() }
@@ -83,7 +83,7 @@ Item {
         default property alias trailing: trailingSlot.data
         signal clicked()
         signal menuRequested(real x, real y)
-        height: 24
+        height: Math.round(24 * config.sidebarTextScale)
         color: selected ? appTheme.surface0 : frHover.hovered ? Qt.lighter(appTheme.mantle, 1.25) : "transparent"
         HoverHandler { id: frHover }
         TapHandler { acceptedButtons: Qt.LeftButton; onTapped: fr.clicked() }
@@ -104,7 +104,7 @@ Item {
             horizontalAlignment: Text.AlignHCenter
             text: fr.file.status
             color: panel.statusColor(fr.file.status)
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
             font.weight: Font.DemiBold
         }
         Text {
@@ -122,7 +122,7 @@ Item {
                        + fr.file.directory.replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
                      : "")
             color: appTheme.foreground
-            font.pixelSize: 13
+            font.pixelSize: Math.round(13 * config.sidebarTextScale)
         }
         Row {
             id: trailingSlot
@@ -136,7 +136,7 @@ Item {
     Rectangle {
         id: header
         width: parent.width
-        height: 50
+        height: Math.round(50 * config.sidebarTextScale)
         color: appTheme.crust
 
         Column {
@@ -153,7 +153,7 @@ Item {
                     text: panel.hasRepository ? (gitModel.branch.length > 0 ? gitModel.branch : qsTr("unknown"))
                                               : qsTr("No repository")
                     color: panel.hasRepository ? appTheme.accent : appTheme.overlay0
-                    font.pixelSize: 13
+                    font.pixelSize: Math.round(13 * config.sidebarTextScale)
                     font.weight: Font.DemiBold
                     elide: Text.ElideMiddle
                 }
@@ -164,7 +164,7 @@ Item {
                           + (gitModel.ahead > 0 && gitModel.behind > 0 ? " " : "")
                           + (gitModel.behind > 0 ? "↓" + gitModel.behind : "")
                     color: appTheme.warning
-                    font.pixelSize: 11
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     font.weight: Font.DemiBold
                     HoverHandler { id: syncHover }
                     ToolTip.visible: syncHover.hovered && text.length > 0
@@ -183,7 +183,7 @@ Item {
                 color: !panel.hasRepository ? appTheme.overlay0
                        : gitModel.error.length > 0 ? appTheme.error
                        : gitModel.clean ? appTheme.success : appTheme.warning
-                font.pixelSize: 11
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
             }
         }
 
@@ -194,7 +194,7 @@ Item {
             anchors.rightMargin: 10
             anchors.verticalCenter: parent.verticalCenter
             width: 24
-            height: 24
+            height: Math.round(24 * config.sidebarTextScale)
             Image {
                 id: refreshIcon
                 anchors.centerIn: parent
@@ -296,8 +296,8 @@ Item {
                 fileMenu.popup(row, x, y)
             }
             SmallButton {
-                implicitWidth: 60
-                implicitHeight: 20
+                implicitWidth: Math.round(60 * config.sidebarTextScale)
+                implicitHeight: Math.round(20 * config.sidebarTextScale)
                 label: row.modelData.staged ? qsTr("Unstage") : qsTr("Stage")
                 onClicked: row.modelData.staged ? gitModel.unstage(row.modelData.path)
                                                 : gitModel.stage(row.modelData.path)
@@ -309,7 +309,7 @@ Item {
             visible: panel.hasRepository && gitModel.clean && !gitModel.loading
             text: qsTr("Nothing to commit")
             color: appTheme.overlay0
-            font.pixelSize: 12
+            font.pixelSize: Math.round(12 * config.sidebarTextScale)
         }
     }
 
@@ -365,7 +365,7 @@ Item {
             y: 8
             text: qsTr("Changes vs %1").arg(gitModel.branchDiffBase).toLocaleUpperCase(Qt.locale())
             color: appTheme.overlay0
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
             font.weight: Font.DemiBold
         }
         ListView {
@@ -394,7 +394,8 @@ Item {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        height: panel.hasRepository ? 128 : 0
+        // Tall enough for the label, box, and button at any text size.
+        height: panel.hasRepository ? commitButton.y + commitButton.height + 10 : 0
         color: appTheme.crust
 
         Text {
@@ -403,7 +404,7 @@ Item {
             y: 8
             text: qsTr("Commit Message")
             color: appTheme.foreground
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
             font.weight: Font.DemiBold
         }
         Text {
@@ -412,7 +413,7 @@ Item {
             anchors.verticalCenter: commitLabel.verticalCenter
             text: qsTr("%1 staged").arg(gitModel.stagedCount)
             color: appTheme.overlay0
-            font.pixelSize: 11
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
         }
         Rectangle {
             id: commitBox
@@ -422,7 +423,7 @@ Item {
             anchors.right: parent.right
             anchors.leftMargin: 12
             anchors.rightMargin: 12
-            height: 60
+            height: Math.round(60 * config.sidebarTextScale)
             radius: Math.min(4, appTheme.radius)
             color: appTheme.background
             border.color: commitField.activeFocus ? appTheme.accent : appTheme.surface0
@@ -437,7 +438,7 @@ Item {
                     selectionColor: appTheme.accent
                     selectedTextColor: appTheme.accentForeground
                     font.family: config.fontFamily
-                    font.pixelSize: 12
+                    font.pixelSize: Math.round(12 * config.sidebarTextScale)
                     leftPadding: 6
                     rightPadding: 6
                     topPadding: 4
@@ -464,11 +465,12 @@ Item {
             }
         }
         SmallButton {
+            id: commitButton
             anchors.top: commitBox.bottom
             anchors.topMargin: 8
             anchors.right: parent.right
             anchors.rightMargin: 12
-            implicitWidth: 80
+            implicitWidth: Math.round(80 * config.sidebarTextScale)
             primary: true
             label: gitModel.operation === "commit" ? qsTr("Committing…") : qsTr("Commit")
             enabled: commitField.text.trim().length > 0 && gitModel.operation.length === 0
@@ -573,7 +575,7 @@ Item {
                         color: appTheme.foreground
                         selectionColor: appTheme.accent
                         font.family: config.fontFamily
-                        font.pixelSize: 11
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                 }
             }

@@ -22,13 +22,13 @@ Item {
         anchors.right: parent.right
         anchors.margins: 8
         // A compact box, not Material's tall floating-label field.
-        height: 30
+        height: Math.round(30 * config.sidebarTextScale)
         leftPadding: 28
         rightPadding: 8
         topPadding: 0
         bottomPadding: 0
         verticalAlignment: TextInput.AlignVCenter
-        font.pixelSize: 13
+        font.pixelSize: Math.round(13 * config.sidebarTextScale)
         color: appTheme.foreground
         selectionColor: Qt.alpha(appTheme.accent, 0.4)
         selectedTextColor: appTheme.foreground
@@ -52,7 +52,7 @@ Item {
                 visible: field.text.length === 0
                 text: qsTr("Search files…")
                 color: appTheme.overlay0
-                font.pixelSize: 13
+                font.pixelSize: Math.round(13 * config.sidebarTextScale)
             }
         }
         text: searchModel.query
@@ -73,7 +73,7 @@ Item {
         anchors.rightMargin: 12
         text: searchModel.status
         color: appTheme.overlay0
-        font.pixelSize: 11
+        font.pixelSize: Math.round(11 * config.sidebarTextScale)
         elide: Text.ElideRight
     }
 
@@ -104,7 +104,7 @@ Item {
             required property int matchCount
 
             width: ListView.view.width
-            height: 58
+            height: Math.round(58 * config.sidebarTextScale)
             color: ListView.isCurrentItem && results.activeFocus ? Qt.alpha(appTheme.accent, 0.28)
                    : hover.hovered ? Qt.lighter(appTheme.mantle, 1.25) : "transparent"
             HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
@@ -134,7 +134,7 @@ Item {
                 width: parent.width - 24 - countText.width
                 text: result.fileName
                 color: appTheme.foreground
-                font.pixelSize: 12
+                font.pixelSize: Math.round(12 * config.sidebarTextScale)
                 font.weight: Font.Medium
                 elide: Text.ElideRight
             }
@@ -145,7 +145,7 @@ Item {
                 anchors.baseline: name.baseline
                 text: result.matchCount
                 color: appTheme.overlay0
-                font.pixelSize: 10
+                font.pixelSize: Math.round(10 * config.sidebarTextScale)
             }
             Text {
                 id: where
@@ -155,7 +155,7 @@ Item {
                 width: parent.width - 24
                 text: result.relativePath + ":" + result.line
                 color: appTheme.overlay0
-                font.pixelSize: 10
+                font.pixelSize: Math.round(10 * config.sidebarTextScale)
                 elide: Text.ElideMiddle
             }
             Text {
@@ -166,7 +166,7 @@ Item {
                 textFormat: Text.StyledText
                 elide: Text.ElideRight
                 font.family: config.fontFamily
-                font.pixelSize: 11
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
                 color: appTheme.subtext0
                 // The match in the accent color, the rest muted.
                 text: {
