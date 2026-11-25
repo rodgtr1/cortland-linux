@@ -1111,6 +1111,10 @@ void TerminalView::userInput(const QByteArray& bytes) { m_agent->handleInput(byt
 
 QString TerminalView::readVisible(int lines) const {
     QStringList rows = m_core->visibleLines(true);
+    // The bottom 12 rows, as on the Mac, where an agent's dialogs sit. Blank
+    // rows below the last text don't count, so a screen that isn't full yet
+    // reads as its text rather than as empty lines.
+    while (!rows.isEmpty() && rows.last().trimmed().isEmpty()) rows.removeLast();
     if (rows.size() > 12) rows = rows.mid(rows.size() - 12);
     if (lines > 0 && rows.size() > lines) rows = rows.mid(rows.size() - lines);
     return rows.join('\n');
