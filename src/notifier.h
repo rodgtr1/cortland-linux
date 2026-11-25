@@ -7,6 +7,7 @@
 
 #include <optional>
 
+class ApprovalDesk;
 class Automation;
 class Config;
 class TerminalView;
@@ -33,6 +34,10 @@ public:
     enum class Kind { NeedsInput, Finished, CommandFailed, LongRunning };
 
     Notifier(Automation* automation, Config* config, QObject* parent = nullptr);
+
+    // Each new edit waiting for review flags the window and, with
+    // needs_input on, sends "Agent waiting for edit approval", as on the Mac.
+    void setApprovalDesk(ApprovalDesk* desk);
 
     // The notification showing for a pane, for tests: its kind, or nothing.
     std::optional<Kind> showing(const QString& paneId) const;
@@ -67,6 +72,8 @@ private:
         Kind kind = Kind::NeedsInput;
     };
     QHash<QString, Delivered> m_delivered;
+    ApprovalDesk* m_desk = nullptr;
+    int m_lastPendingCount = 0;
     QHash<QString, QString> m_lastAgentState;
     // The last command each pane ran and how it ended, for a failure's text.
     QHash<QString, QPair<QString, int>> m_lastCommand;

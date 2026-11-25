@@ -1,5 +1,6 @@
 #include "notifier.h"
 
+#include "approvals.h"
 #include "automation.h"
 #include "config.h"
 #include "terminalview.h"
@@ -125,6 +126,21 @@ void Notifier::onFailureMark(const QString& paneId, bool marked) {
 std::optional<Notifier::Kind> Notifier::showing(const QString& paneId) const {
     if (!m_delivered.contains(paneId)) return std::nullopt;
     return m_delivered[paneId].kind;
+}
+
+void Notifier::setApprovalDesk(ApprovalDesk* desk) {
+    m_desk = desk;
+    connect(desk, &ApprovalDesk::pendingChanged, this, [this] {
+        const int count = m_desk->count();
+        const bool grew = count > m_lastPendingCount;
+        m_lastPendingCount = count;
+        if (!grew) return;
+        if (!inForeground()) emit wantAttention();
+        if (!allowed("needs_input", false)) return;
+        const QVariantMap newest = m_desk->pending().constLast().toMap();
+        send(newest.value("paneId").toString(), Kind::NeedsInput, tr("Agent waiting for edit approval"),
+             newest.value("name").toString());
+    });
 }
 
 QString Notifier::showingName(const QString& paneId) const {

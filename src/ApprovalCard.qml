@@ -75,6 +75,23 @@ Rectangle {
             }
             TapHandler { onTapped: card.expanded = !card.expanded }
         }
+        // Who is asking and for how long, as on the Mac.
+        Text {
+            id: waiting
+            width: content.width
+            property real now: Date.now()
+            Timer { interval: 1000; running: card.visible; repeat: true; onTriggered: waiting.now = Date.now() }
+            text: {
+                const s = Math.max(0, Math.floor((now - card.request.requestedAt) / 1000))
+                const elapsed = s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m " + (s % 60) + "s"
+                              : Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m"
+                return qsTr("%1 · waiting %2").arg(automation.paneLabel(card.request.paneId)).arg(elapsed)
+            }
+            color: appTheme.foreground
+            opacity: 0.7
+            font.pixelSize: 11
+            elide: Text.ElideRight
+        }
         Text {
             width: content.width
             text: card.request.directory

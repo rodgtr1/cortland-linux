@@ -546,6 +546,9 @@ ApplicationWindow {
             { title: qsTr("Show Uncommitted Changes"), shortcut: "", icon: icon.diff,
               run: () => { if (gitModel.repositoryRoot.length > 0) win.openChanges(gitModel.repositoryRoot, {}) } },
             { title: qsTr("Edit Config File"), shortcut: "", icon: icon.config, run: () => win.openInEditor(config.path) },
+            { title: approvals.sessionAutoApprove ? qsTr("Stop Auto-approving Agent Edits (this session)")
+                                                  : qsTr("Auto-approve Agent Edits (this session)"),
+              shortcut: "", icon: icon.eye, run: () => { approvals.sessionAutoApprove = !approvals.sessionAutoApprove } },
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) }
         ]

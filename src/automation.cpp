@@ -164,6 +164,20 @@ QList<TerminalView*> Automation::panes() const {
     return out;
 }
 
+QString Automation::paneLabel(const QString& paneId) const {
+    TerminalView* view = pane(paneId);
+    if (!view) return tr("Unknown pane");
+    QString title = m_tabTitles.value(view->tabId());
+    if (title.isEmpty()) title = view->title();
+    int index = 0, count = 0;
+    for (TerminalView* v : panes()) {
+        if (v->tabId() != view->tabId()) continue;
+        ++count;
+        if (v == view) index = count;
+    }
+    return count > 1 ? tr("%1 · pane %2").arg(title).arg(index) : title;
+}
+
 int Automation::tabPaneCount(const QString& tabId) const {
     int n = 0;
     for (TerminalView* v : panes())
@@ -635,6 +649,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                 if (u->model) a["agent"] = telemetry::shortModel(*u->model);
                 if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) a["cost_usd"] = *cost;
             }
+            // The branch of a linked worktree the agent works in, as on the Mac.
+            if (v->inWorktree() && !v->branch().isEmpty()) a["worktree"] = v->branch();
             list << a;
         }
         return c->reply(ok({{"agents", list}}));

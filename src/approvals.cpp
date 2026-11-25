@@ -234,7 +234,8 @@ QVariantList ApprovalDesk::pending() const {
                            {"added", d.added},
                            {"removed", d.removed},
                            {"lines", lines},
-                           {"alwaysAsk", e.alwaysAsk}};
+                           {"alwaysAsk", e.alwaysAsk},
+                           {"requestedAt", e.requestedAt.toMSecsSinceEpoch()}};
     }
     return out;
 }

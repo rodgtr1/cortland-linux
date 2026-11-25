@@ -60,6 +60,9 @@ public:
     // Every pane as review comments see a possible recipient:
     // [{id, label ("Opus · dotfiles · pane 2"), directory, runsAgent}].
     QVariantList reviewAgentPanes() const;
+    // Where a pane is, for an approval card: its tab's title, with "pane N"
+    // when the tab is split, as on the Mac. "Unknown pane" when it's gone.
+    Q_INVOKABLE QString paneLabel(const QString& paneId) const;
 
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }

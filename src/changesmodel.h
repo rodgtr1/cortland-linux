@@ -176,6 +176,9 @@ public:
     // `git add` on a conflicted file whose markers are gone.
     Q_INVOKABLE void stageResolved(const QString& path);
     Q_INVOKABLE bool isViewed(const QString& path) const { return m_states.state(path).isViewed; }
+    // A file with merge conflicts can't be marked Viewed, as on the Mac:
+    // Viewed collapses it, which would hide its resolve buttons.
+    Q_INVOKABLE bool isConflicted(const QString& path) const;
     Q_INVOKABLE QString absolutePath(const QString& path) const;
 
     // Rewind: the confirmation's {title, message}, then the rewind itself.

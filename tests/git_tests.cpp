@@ -1303,6 +1303,11 @@ private slots:
         QCOMPARE(role(m, conflictRow, ChangesModel::CurrentLabelRole).toString(), QString("HEAD"));
         QCOMPARE(role(m, conflictRow, ChangesModel::IncomingLabelRole).toString(), QString("other"));
         QCOMPARE(role(m, conflictRow + 1, ChangesModel::ConflictRole).toString(), QString("marker"));
+        // A conflicted file can't be marked Viewed (that would collapse its
+        // resolve buttons out of sight).
+        QVERIFY(m.isConflicted("f.txt"));
+        m.setViewed("f.txt", true);
+        QVERIFY(!m.isViewed("f.txt"));
 
         m.resolveConflict("f.txt", 0, 1);  // incoming
         QTRY_VERIFY_WITH_TIMEOUT(kinds(m).contains("resolved"), 5000);

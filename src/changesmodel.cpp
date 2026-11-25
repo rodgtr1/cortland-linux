@@ -434,7 +434,14 @@ void ChangesModel::toggleCollapsed(const QString& path) {
     rebuildItems();
 }
 
+bool ChangesModel::isConflicted(const QString& path) const {
+    for (const changes::Section& s : m_sections)
+        if (s.path == path) return s.isConflicted;
+    return false;
+}
+
 void ChangesModel::setViewed(const QString& path, bool viewed) {
+    if (viewed && isConflicted(path)) return;
     m_states.setViewed(viewed, path);
     rebuildItems();
 }
@@ -689,7 +696,7 @@ int ChangesModel::nextBlockRow(int fromRow, bool forward) const {
 int ChangesModel::nextUnviewedRow(const QString& path) const {
     bool after = false;
     for (const changes::Section& s : m_sections) {
-        if (after && !m_states.state(s.path).isViewed) return fileRow(s.path);
+        if (after && !m_states.state(s.path).isViewed && !s.isConflicted) return fileRow(s.path);
         if (s.path == path) after = true;
     }
     return -1;

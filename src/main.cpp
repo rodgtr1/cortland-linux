@@ -201,7 +201,7 @@ int main(int argc, char* argv[]) {
     automation.setApprovalDesk(&desk);
     auto applyApproval = [&] {
         const QVariantMap a = config.section("approval");
-        const QString mode = config.approvalMode();
+        const QString mode = ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove());
         approval::Policy policy;
         policy.globalAuto = mode != "ask";
         for (const QVariant& v : a.value("auto_allow").toList()) policy.autoAllow << v.toString();
@@ -214,11 +214,13 @@ int main(int argc, char* argv[]) {
         writeApprovalModeFile(mode);
     };
     QObject::connect(&config, &Config::changed, &desk, applyApproval);
+    QObject::connect(&desk, &ApprovalDesk::sessionAutoApproveChanged, &desk, applyApproval);
     applyApproval();
     // Requests still waiting when Cortland quits: accepted, except always_ask
     // paths, which are rejected.
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &desk, &ApprovalDesk::drainAll);
     Notifier notifier(&automation, &config);
+    notifier.setApprovalDesk(&desk);
     HandoffCoordinator handoffs(&automation);
     // CORTLAND_RECALL_HOME points Session Recall at another home's logs (tests).
     SessionRecallModel recall(qEnvironmentVariable("CORTLAND_RECALL_HOME"));

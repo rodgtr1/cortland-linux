@@ -368,6 +368,20 @@ private slots:
         QCOMPARE(config.uiScale(), 0.75);
     }
 
+    void sessionAutoApproveRaisesOnlyAsk() {
+        QCOMPARE(ApprovalDesk::effectiveMode("ask", true), QString("auto"));
+        QCOMPARE(ApprovalDesk::effectiveMode("ask", false), QString("ask"));
+        QCOMPARE(ApprovalDesk::effectiveMode("review", true), QString("review"));
+        QCOMPARE(ApprovalDesk::effectiveMode("bypass", true), QString("bypass"));
+        QCOMPARE(ApprovalDesk::effectiveMode("auto", false), QString("auto"));
+        ApprovalDesk desk;
+        QSignalSpy spy(&desk, &ApprovalDesk::sessionAutoApproveChanged);
+        desk.setSessionAutoApprove(true);
+        desk.setSessionAutoApprove(true);
+        QCOMPARE(spy.count(), 1);
+        QVERIFY(desk.sessionAutoApprove());
+    }
+
     // --- dropped files and pasted images ---------------------------------------------------
 
     void dropPathsAreQuotedForTheShell() {

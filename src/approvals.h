@@ -1,5 +1,7 @@
 #pragma once
 
+#include <QDateTime>
+
 #include <QHash>
 #include <QObject>
 #include <QSet>
@@ -59,6 +61,10 @@ class ApprovalDesk : public QObject {
     // [{id, paneId, path, name, directory, added, removed, lines: [{kind, text, oldLine, newLine}], alwaysAsk}]
     Q_PROPERTY(QVariantList pending READ pending NOTIFY pendingChanged)
     Q_PROPERTY(int count READ count NOTIFY pendingChanged)
+    // "Auto-approve agent edits" for this session only, as the Mac's View
+    // menu toggle: raises an `ask` config mode to `auto` until turned off or
+    // Cortland quits. Nothing is written to config.toml.
+    Q_PROPERTY(bool sessionAutoApprove READ sessionAutoApprove WRITE setSessionAutoApprove NOTIFY sessionAutoApproveChanged)
 
 public:
     using Completion = std::function<void(bool accepted)>;
@@ -66,6 +72,17 @@ public:
     explicit ApprovalDesk(QObject* parent = nullptr);
 
     void setPolicy(const approval::Policy& policy) { m_policy = policy; }
+    bool sessionAutoApprove() const { return m_sessionAutoApprove; }
+    void setSessionAutoApprove(bool on) {
+        if (on == m_sessionAutoApprove) return;
+        m_sessionAutoApprove = on;
+        emit sessionAutoApproveChanged();
+    }
+    // The mode agents start with: the config's, raised from ask to auto by
+    // the session toggle (review and bypass already go further).
+    static QString effectiveMode(const QString& configMode, bool sessionAuto) {
+        return sessionAuto && configMode == QStringLiteral("ask") ? QStringLiteral("auto") : configMode;
+    }
     void setContextLines(int lines) { m_context = lines; }
     // Where a pane's worktree root is, for worktree-scoped auto-approve.
     void setWorktreeResolver(std::function<QString(const QString& paneId)> resolver) {
@@ -93,6 +110,7 @@ public:
 
 signals:
     void pendingChanged();
+    void sessionAutoApproveChanged();
     // pending, accepted, rejected, or withdrawn; for the `diff` event.
     void decision(const QString& path, const QString& decision);
     // A pane gained its first, or lost its last, parked request.
@@ -107,11 +125,13 @@ private:
         QString newText;
         bool alwaysAsk;
         Completion completion;
+        QDateTime requestedAt = QDateTime::currentDateTimeUtc();
     };
     approval::Decision decideFor(const QString& paneId, const QString& path) const;
     void finish(int index, bool accepted);
 
     approval::Policy m_policy;
+    bool m_sessionAutoApprove = false;
     QHash<QString, approval::SessionApprovals> m_session;
     QList<Entry> m_entries;
     std::function<QString(const QString&)> m_worktreeRoot;

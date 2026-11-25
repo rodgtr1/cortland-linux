@@ -122,7 +122,7 @@ FocusScope {
             return true
         case Qt.Key_V: {
             const path = changes.pathAt(anchorRow())
-            if (path.length === 0) return true
+            if (path.length === 0 || changes.isConflicted(path)) return true
             const viewed = !changes.isViewed(path)
             changes.setViewed(path, viewed)
             // Marking a file Viewed moves on to the next one not yet viewed.
@@ -492,8 +492,9 @@ FocusScope {
                             font.pixelSize: 11
                             font.family: pane.mono
                         }
-                        // Viewed (v)
+                        // Viewed (v); not on a file with conflicts.
                         Row {
+                            visible: !fh.conflicted
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: 5
                             Rectangle {
@@ -622,7 +623,18 @@ FocusScope {
                             font.bold: true
                         }
                         HoverHandler { id: iconHover; cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: pane.openComment(ln.index, ln.index, ln.comments[0]) }
+                        // One comment opens; several offer a choice, as on the Mac.
+                        TapHandler {
+                            onTapped: {
+                                if (ln.comments.length === 1) {
+                                    pane.openComment(ln.index, ln.index, ln.comments[0])
+                                    return
+                                }
+                                commentPicker.row = ln.index
+                                commentPicker.comments = ln.comments
+                                commentPicker.popup(parent, 0, parent.height)
+                            }
+                        }
                         ToolTip.visible: iconHover.hovered
                         ToolTip.delay: 300
                         ToolTip.text: ln.comments.map(c => c.text).join("\n\n")
@@ -865,6 +877,23 @@ FocusScope {
                 }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: pane.sendComments() }
+            }
+        }
+        Menu {
+            id: commentPicker
+            property int row: -1
+            property var comments: []
+            Material.roundedScale: appTheme.radius
+            Repeater {
+                model: commentPicker.comments
+                delegate: MenuItem {
+                    required property var modelData
+                    text: {
+                        const first = modelData.text.split("\n")[0]
+                        return first.length > 50 ? first.substring(0, 50) + "…" : first
+                    }
+                    onTriggered: pane.openComment(commentPicker.row, commentPicker.row, modelData)
+                }
             }
         }
         Menu {

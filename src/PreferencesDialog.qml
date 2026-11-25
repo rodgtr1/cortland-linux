@@ -476,6 +476,18 @@ Dialog {
                             }
                         }
 
+                        // Not a Check: this one is never saved to config.toml.
+                        CheckBox {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: -8
+                            Layout.topMargin: 4
+                            text: qsTr("Auto-approve edits inside the workspace for this session only")
+                            checked: approvals.sessionAutoApprove
+                            enabled: config.approvalMode === "ask"
+                            onToggled: approvals.sessionAutoApprove = checked
+                        }
+                        Help { text: qsTr("Raises Ask to Auto until you turn it off or quit, without changing config.toml. Also in the command palette.") }
+
                         Heading { text: qsTr("Always allow (comma-separated globs)") }
                         GlobField { section: "approval"; key: "auto_allow"; placeholderText: "src/**, docs/**" }
                         Help { text: qsTr("Claude and Pi edits to these paths apply without asking. Codex doesn't show its auto-applied edits to Cortland.") }
