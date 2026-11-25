@@ -49,6 +49,17 @@ Result<QString> prune(const QString& directory);
 Result<QString> merge(const QString& branch, const QString& directory);
 // True when the checkout at `path` has uncommitted changes.
 bool isDirty(const QString& path);
+// Changed and conflicted file counts from `git status`; nothing when git
+// can't read the checkout (which callers treat as dirty).
+struct StatusSummary {
+    int changed = 0;
+    int conflicted = 0;
+    bool clean() const { return changed == 0 && conflicted == 0; }
+};
+std::optional<StatusSummary> statusSummary(const QString& path);
+// The Remove dialog's text and whether Remove Anyway forces, as on the Mac:
+// only a worktree the dialog warned about is forced.
+QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane);
 
 } // namespace worktree
 
@@ -76,6 +87,9 @@ public:
     Q_INVOKABLE void remove(const QString& branch, bool force);
     Q_INVOKABLE void merge(const QString& branch);
     Q_INVOKABLE void prune();
+    // A fresh status read for the Remove dialog (the row's is from the
+    // last refresh): {message, force}.
+    Q_INVOKABLE QVariantMap removeCheck(const QString& path, const QString& name, bool hasPane) const;
     Q_INVOKABLE void clearMessage();
 
 signals:

@@ -798,6 +798,27 @@ private slots:
         QVERIFY(QFileInfo::exists(*made.value + "/.env"));  // copied by .worktreeinclude
         QCOMPARE(*worktree::ensure("feat/x", repo).value, *made.value);  // reused, not recreated
         QCOMPARE(worktree::list(repo).value->size(), 2);
+        // The Remove dialog's fresh status read: counts, and its wording.
+        QVERIFY(worktree::statusSummary(*made.value)->clean());
+        write(*made.value + "/a.txt", "two\n");
+        write(*made.value + "/b.txt", "new\n");
+        const auto summary = worktree::statusSummary(*made.value);
+        QCOMPARE(summary->changed, 2);
+        QCOMPARE(summary->conflicted, 0);
+        QCOMPARE(worktree::removeMessage("feat/x", summary, true),
+                 QString("feat/x has 2 changed files and an active agent pane. Removing it may delete local work."));
+        QCOMPARE(worktree::removeMessage("feat/x", worktree::StatusSummary{}, false),
+                 QString("feat/x is clean. Remove its worktree?"));
+        QCOMPARE(worktree::removeMessage("x", worktree::StatusSummary{1, 2}, true),
+                 QString("x has 1 changed file, 2 conflicted, and an active agent pane. Removing it may delete local work."));
+        QCOMPARE(worktree::removeMessage("x", std::nullopt, false),
+                 QString("x's status could not be read. Removing it may delete local work."));
+        QVERIFY(!worktree::statusSummary(dir.path() + "/not-a-repo"));
+        QFile::remove(*made.value + "/b.txt");
+        QProcess restore;
+        restore.setWorkingDirectory(*made.value);
+        restore.start("git", {"checkout", "--", "a.txt"});
+        restore.waitForFinished();
 
         // A commit on the branch merges into the clean main checkout.
         write(*made.value + "/a.txt", "two\n");

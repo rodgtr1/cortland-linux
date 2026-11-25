@@ -756,12 +756,29 @@ ApplicationWindow {
 
     // A worktree in a tab: the pane already in it if there is one, else a new
     // tab there, running `command` (an agent) when given.
+    // The agent states of the panes working in `path` or a folder inside it.
+    function paneStatesInside(path) {
+        const out = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const id of paneLayout.panes(g.tree)) {
+                const v = g.views[id]
+                if (v && !v.isChangesPane && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/")))
+                    out.push(v.agentState)
+            }
+        }
+        return out
+    }
+
     function openWorktree(path, command) {
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
             for (const id of paneLayout.panes(g.tree)) {
                 const v = g.views[id]
-                if (v && v.workingDirectory === path && command.length === 0) {
+                // A pane anywhere inside the worktree counts, as on the Mac.
+                if (v && !v.isChangesPane && command.length === 0
+                        && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/"))) {
                     win.focusPaneAnywhere(id)
                     return
                 }

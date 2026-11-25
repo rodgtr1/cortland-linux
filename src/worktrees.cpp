@@ -1,5 +1,7 @@
 #include "worktrees.h"
 
+#include <QCoreApplication>
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -198,6 +200,34 @@ bool isDirty(const QString& path) {
     return !g.ok || !g.out.trimmed().isEmpty();
 }
 
+std::optional<StatusSummary> statusSummary(const QString& path) {
+    const Git g = git(path, {"status", "--porcelain"}, 60000);
+    if (!g.ok) return std::nullopt;
+    StatusSummary s;
+    static const QStringList conflictCodes{"DD", "AU", "UD", "UA", "DU", "AA", "UU"};
+    for (const QString& line : g.out.split('\n', Qt::SkipEmptyParts)) {
+        if (conflictCodes.contains(line.left(2))) ++s.conflicted;
+        else ++s.changed;
+    }
+    return s;
+}
+
+QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane) {
+    if (!summary) return QCoreApplication::translate("Worktrees", "%1's status could not be read. Removing it may delete local work.").arg(name);
+    QStringList clauses;
+    if (summary->changed > 0)
+        clauses << (summary->changed == 1 ? QCoreApplication::translate("Worktrees", "1 changed file")
+                                          : QCoreApplication::translate("Worktrees", "%1 changed files").arg(summary->changed));
+    if (summary->conflicted > 0) clauses << QCoreApplication::translate("Worktrees", "%1 conflicted").arg(summary->conflicted);
+    if (hasPane) clauses << QCoreApplication::translate("Worktrees", "an active agent pane");
+    if (clauses.isEmpty()) return QCoreApplication::translate("Worktrees", "%1 is clean. Remove its worktree?").arg(name);
+    QString joined;
+    if (clauses.size() == 1) joined = clauses[0];
+    else if (clauses.size() == 2) joined = clauses[0] + QCoreApplication::translate("Worktrees", " and ") + clauses[1];
+    else joined = clauses.mid(0, clauses.size() - 1).join(", ") + QCoreApplication::translate("Worktrees", ", and ") + clauses.last();
+    return QCoreApplication::translate("Worktrees", "%1 has %2. Removing it may delete local work.").arg(name, joined);
+}
+
 } // namespace worktree
 
 // --- model --------------------------------------------------------------------------------
@@ -241,9 +271,12 @@ void WorktreeModel::refresh(const QString& directory) {
             bool first = true;
             for (const worktree::Info& i : r.value.value_or(QList<worktree::Info>{})) {
                 if (i.bare) continue;
+                const auto summary = worktree::statusSummary(i.path);
                 l.items << QVariantMap{{"path", i.path}, {"branch", i.branch}, {"head", i.head.left(8)},
                                        {"detached", i.detached}, {"locked", i.locked}, {"primary", first},
-                                       {"dirty", worktree::isDirty(i.path)},
+                                       {"dirty", !summary || !summary->clean()},
+                                       {"changed", summary ? summary->changed : 0},
+                                       {"conflicted", summary ? summary->conflicted : 0},
                                        {"name", QFileInfo(i.path).fileName()}};
                 first = false;
             }
@@ -293,4 +326,9 @@ void WorktreeModel::prune() {
                         setMessage(r.value ? (r.value->isEmpty() ? tr("Nothing to prune.") : *r.value) : r.error);
                         refresh({});
                     });
+}
+
+QVariantMap WorktreeModel::removeCheck(const QString& path, const QString& name, bool hasPane) const {
+    const auto summary = worktree::statusSummary(path);
+    return {{"message", worktree::removeMessage(name, summary, hasPane)}, {"force", !summary || !summary->clean()}};
 }

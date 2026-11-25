@@ -9,7 +9,38 @@ Item {
     id: panel
     // The directory whose repository is shown: the focused pane's.
     property string directory: ""
-    property string pendingRemove: ""
+
+    // The most actionable agent state among panes in each worktree, and the
+    // rows in the Mac's order: needs input, working, done, then changed over
+    // clean, with the main checkout last.
+    readonly property var rows: {
+        automation.agentRows
+        const priority = { ready: 0, working: 1, done: 2 }
+        const out = worktreeModel.worktrees.map(w => {
+            const states = win.paneStatesInside(w.path)
+            let best = ""
+            for (const s of states)
+                if (priority[s] !== undefined && (best === "" || priority[s] < priority[best])) best = s
+            return Object.assign({}, w, { agentState: best, hasPane: states.length > 0 })
+        })
+        const rank = r => priority[r.agentState] !== undefined ? priority[r.agentState] : r.dirty ? 4 : 5
+        out.sort((a, b) => (a.primary - b.primary) || (rank(a) - rank(b))
+                           || a.branch.localeCompare(b.branch, undefined, { sensitivity: "base" }))
+        return out
+    }
+    function stateText(state) {
+        return state === "ready" ? qsTr("needs input") : state === "working" ? qsTr("working")
+             : state === "done" ? qsTr("done") : ""
+    }
+    function stateColor(state) {
+        return state === "ready" ? appTheme.warning : state === "working" ? appTheme.accent : appTheme.success
+    }
+    function countsText(r) {
+        const parts = []
+        if (r.changed > 0) parts.push(r.changed === 1 ? qsTr("1 changed") : qsTr("%1 changed").arg(r.changed))
+        if (r.conflicted > 0) parts.push(qsTr("%1 conflicted").arg(r.conflicted))
+        return parts.join(" · ")
+    }
 
     onDirectoryChanged: if (visible) worktreeModel.refresh(directory)
     onVisibleChanged: if (visible) worktreeModel.refresh(directory)
@@ -146,7 +177,7 @@ Item {
         anchors.bottom: footer.top
         clip: true
         spacing: 2
-        model: worktreeModel.worktrees
+        model: panel.rows
         boundsBehavior: Flickable.StopAtBounds
 
         delegate: Rectangle {
@@ -179,9 +210,15 @@ Item {
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                     Text {
+                        visible: row.modelData.agentState.length > 0
+                        text: "● " + panel.stateText(row.modelData.agentState)
+                        color: panel.stateColor(row.modelData.agentState)
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    }
+                    Text {
                         visible: row.modelData.dirty
-                        text: qsTr("● uncommitted")
-                        color: appTheme.palette(3)
+                        text: panel.countsText(row.modelData) || qsTr("uncommitted")
+                        color: row.modelData.conflicted > 0 ? appTheme.error : appTheme.palette(3)
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                 }
@@ -194,30 +231,23 @@ Item {
                     elide: Text.ElideMiddle
                 }
                 Row {
-                    visible: rowHover.hovered || panel.pendingRemove === row.modelData.branch
+                    visible: rowHover.hovered
                     spacing: 6
                     SmallButton { label: qsTr("Open"); onClicked: win.openWorktree(row.modelData.path, "") }
+                    // A worktree's diff is its uncommitted changes, as on the Mac.
+                    SmallButton { label: qsTr("Diff"); onClicked: win.openChanges(row.modelData.path, {}) }
                     SmallButton {
                         visible: !row.modelData.primary && row.modelData.branch.length > 0
-                        label: qsTr("Merge into main")
+                        label: qsTr("Merge")
                         enabled: !worktreeModel.busy
-                        onClicked: worktreeModel.merge(row.modelData.branch)
+                        onClicked: mergeDialog.ask(row.modelData.branch)
                     }
                     SmallButton {
                         visible: !row.modelData.primary && row.modelData.branch.length > 0
                         danger: true
                         enabled: !worktreeModel.busy
-                        // Uncommitted work needs a second click to discard.
-                        label: panel.pendingRemove === row.modelData.branch ? qsTr("Discard changes and remove")
-                                                                            : qsTr("Remove")
-                        onClicked: {
-                            if (row.modelData.dirty && panel.pendingRemove !== row.modelData.branch) {
-                                panel.pendingRemove = row.modelData.branch
-                                return
-                            }
-                            worktreeModel.remove(row.modelData.branch, row.modelData.dirty)
-                            panel.pendingRemove = ""
-                        }
+                        label: qsTr("Remove")
+                        onClicked: removeDialog.ask(row.modelData)
                     }
                 }
             }
@@ -235,5 +265,66 @@ Item {
             enabled: !worktreeModel.busy
             onClicked: worktreeModel.prune()
         }
+    }
+
+    // Merge asks first, saying what it runs and when it refuses, as on the Mac.
+    Dialog {
+        id: mergeDialog
+        property string branch: ""
+        readonly property string target: {
+            const p = worktreeModel.worktrees.find(w => w.primary)
+            return p && p.branch.length > 0 ? p.branch : "main"
+        }
+        function ask(b) { branch = b; open() }
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Merge '%1' into '%2'?").arg(branch).arg(target)
+        Material.roundedScale: appTheme.radius
+        implicitWidth: Math.min(480, parent ? parent.width - 80 : 480)
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAboutToShow: standardButton(Dialog.Ok).text = qsTr("Merge")
+        Label {
+            width: mergeDialog.implicitWidth - mergeDialog.leftPadding - mergeDialog.rightPadding
+            wrapMode: Text.WordWrap
+            text: qsTr("This runs git merge %1 in the main checkout. It's refused if '%2' has uncommitted changes, and aborted (leaving '%2' clean) if the merge conflicts.")
+                  .arg(mergeDialog.branch).arg(mergeDialog.target)
+        }
+        onAccepted: worktreeModel.merge(branch)
+    }
+
+    // Remove re-reads the worktree's status first (the row's is from the last
+    // refresh) and names what would be lost; only a warned-about worktree is
+    // forced, so git still refuses if files changed since.
+    Dialog {
+        id: removeDialog
+        property var row: null
+        property string message: ""
+        property bool force: false
+        function ask(r) {
+            row = r
+            const check = worktreeModel.removeCheck(r.path, r.branch, r.hasPane)
+            message = check.message
+            force = check.force
+            open()
+        }
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Remove Worktree?")
+        Material.roundedScale: appTheme.radius
+        implicitWidth: Math.min(480, parent ? parent.width - 80 : 480)
+        Label {
+            width: removeDialog.implicitWidth - removeDialog.leftPadding - removeDialog.rightPadding
+            wrapMode: Text.WordWrap
+            text: removeDialog.message
+        }
+        standardButtons: Dialog.Ok | Dialog.Apply | Dialog.Cancel
+        onAboutToShow: {
+            standardButton(Dialog.Ok).text = qsTr("Remove Anyway")
+            standardButton(Dialog.Apply).text = qsTr("Open Diff")
+        }
+        onApplied: { close(); win.openChanges(row.path, {}) }
+        onAccepted: worktreeModel.remove(row.branch, force)
     }
 }
