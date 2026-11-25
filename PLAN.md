@@ -86,6 +86,13 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⌘B` | `Ctrl+Shift+B` | Toggle sidebar |
 | `⌘C` / `⌘V` | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste |
 | `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font zoom |
+| `⌘[` / `⌘]` | `Ctrl+Shift+[` / `Ctrl+Shift+]` | Focus previous / next pane |
+| `⌘F` | `Ctrl+Shift+F` | Find in the pane's scrollback |
+| `⇧⌘E` / `⇧⌘G` / `⇧⌘F` | `Ctrl+Shift+E` / `Ctrl+Shift+G` / `Ctrl+Shift+Alt+F` | Files / Git / Search panel |
+| `⇧⌘M` | `Ctrl+Shift+M` | Markdown: reader / editor |
+| `⇧⌥F` | `Ctrl+Shift+Alt+I` | Format Document |
+| `⌘,` | `Ctrl+,` | Preferences |
+| `` ⌃` `` | `` Ctrl+` `` | Arcade panel |
 
 All of these are configurable in `config.toml`.
 
@@ -108,56 +115,71 @@ synchronized-output redraws, and a side-by-side with foot.
 
 The first version good enough to use every day.
 
-**Status (2026-11-24):** items 1–9 below are built and tested headless
-(offscreen with the GPU renderer, against real Claude Code, Codex, Pi, nvim,
-and btop). The agent hooks are installed on the development machine. Still
-open in this phase:
+**Status (2026-11-24):** items 1–9 are built and tested headless (offscreen
+with the GPU renderer, against real Claude Code, Codex, Pi, nvim, and btop),
+and the agent hooks are installed on the development machine. Done since the
+first pass:
 
-- Find in scrollback, and drag-to-reorder tabs.
-- Installing the `cortland-panes` skill for each agent (the Mac installer
-  does; the Linux one doesn't yet).
-- Moving the pty and engine onto a worker thread: about 60 MB/s through the
-  whole app today against the engine's 234 MB/s.
+- ~~Find in scrollback~~ (`Ctrl+Shift+F`, the engine's own search, k of n).
+- ~~Drag-to-reorder tabs.~~
+- ~~Installing the `cortland-panes` skill for each agent~~ (with the hooks;
+  refreshed on launch, symlinks left alone).
+- Throughput: two regexes filtering every output chunk were replaced, which
+  halved the time to print 160 MB (6.1 s to 3.0 s). Still open: moving the
+  engine onto a worker thread, for the rest of the gap to the engine's
+  234 MB/s.
+
+Still open:
+
 - A first look on a real Wayland display; so far everything has been checked
   through offscreen screenshots.
+- The Phase 1 items from the parity check below.
 
-1. Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
-   PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.
-2. Terminal pane, complete:
-   - Scene-graph renderer with a glyph atlas, ligatures, crisp text at
-     fractional scaling, frames synced to the display.
-   - Scrollback, mouse selection, copy and paste, bracketed paste.
-   - OSC 7, 8, 52, 133, 666; find in scrollback; font zoom.
-   - Colors from Omarchy's `colors.toml`, following theme switches live.
-3. Tabs and up to 4 splits per tab; drag to reorder tabs; session restore of
-   tabs, panes, and working directories.
-4. `config.toml` with the Mac schema (Linux-relevant keys), reloaded live,
-   ignored while it fails to parse.
-5. Shell integration for zsh and bash (prompt marks, cwd, agent-exit cleanup).
-6. Control socket server and the C++ `cortland-agent-status` and
+1. ~~Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
+   PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.~~
+2. ~~Terminal pane, complete:~~
+   - ~~Scene-graph renderer with a glyph atlas, ligatures, crisp text at
+     fractional scaling, frames synced to the display.~~ (Crispness at
+     fractional scaling still needs the real-display check.)
+   - ~~Scrollback, mouse selection, copy and paste, bracketed paste.~~
+   - ~~OSC 7, 8, 52, 133, 666; find in scrollback; font zoom.~~
+   - ~~Colors from Omarchy's `colors.toml`, following theme switches live.~~
+3. ~~Tabs and up to 4 splits per tab; drag to reorder tabs; session restore of
+   tabs, panes, and working directories.~~
+4. ~~`config.toml` with the Mac schema (Linux-relevant keys), reloaded live,
+   ignored while it fails to parse.~~
+5. ~~Shell integration for zsh and bash (prompt marks, cwd, agent-exit cleanup).~~
+6. ~~Control socket server and the C++ `cortland-agent-status` and
    `cortland-ctl` (pane list/current/split/focus/close/run/send/read, `wait`,
-   `events --follow`).
-7. Preferences → Agents installer for Claude Code, Codex, and Pi, using the
+   `events --follow`).~~
+7. ~~Preferences → Agents installer for Claude Code, Codex, and Pi, using the
    same hook contract and scripts as the Mac app, and refreshing installed
-   helpers on launch the same way.
-8. Agents panel: live state per pane, context-usage bar, cost (port of
-   `CortlandTelemetryCore`), jump to the next agent needing attention.
-9. Notifications through the freedesktop notification service (mako on
+   helpers on launch the same way.~~
+8. ~~Agents panel: live state per pane, context-usage bar, cost (port of
+   `CortlandTelemetryCore`), jump to the next agent needing attention.~~
+9. ~~Notifications through the freedesktop notification service (mako on
    Omarchy) with an action that focuses the pane; the window is marked urgent
-   when an agent needs input.
+   when an agent needs input.~~
 
 ### Phase 2: Agent features
 
-1. Approval desk: Claude and Pi edits routed to inline diff cards; accept,
+**Status (2026-11-24):** items 1–5 are built, tested, and committed. The git
+engine behind items 6 and 7 (status, diffs, turn snapshots, rewind, review
+comments) is being ported from the Mac sources; the panels come after it.
+
+1. ~~Approval desk: Claude and Pi edits routed to inline diff cards; accept,
    reject, or remember for file, folder, or session. The four approval modes
-   and `auto_allow`/`always_ask`/`worktree_auto_approve`.
-2. Worktrees panel and `pane split --worktree`.
-3. `cortland-mcp`, the MCP server, with the same tool catalog.
-4. Session Recall: search, deep search inside transcripts, read-only
+   and `auto_allow`/`always_ask`/`worktree_auto_approve`.~~
+2. ~~Worktrees panel and `pane split --worktree`.~~
+3. ~~`cortland-mcp`, the MCP server, with the same tool catalog.~~
+4. ~~Session Recall: search, deep search inside transcripts, read-only
    preview, resume in the right directory. Local titles for Codex sessions via
-   Ollama when installed.
-5. Continue in Fresh Session (handoff files in `.cortland/handoffs/`).
-6. Git panel: status, stage, unstage, discard, commit, push, pull.
+   Ollama when installed.~~
+   The Ollama model tag (`gemma4:12b`) is unverified; the Mac app's is
+   Apple-only.
+5. ~~Continue in Fresh Session (handoff files in `.cortland/handoffs/`).~~
+6. Git panel: status, stage, unstage, discard, commit, push, pull. Long
+   pull and push output in a scroller; changed images preview.
 7. Changes pane:
    - Uncommitted, This turn, and This session scopes from turn snapshots
      under `refs/worktree/cortland/turns/`, and Rewind with Undo.
@@ -181,6 +203,11 @@ open in this phase:
    extensions work on both platforms; install, enable, update, remove.
 5. Paste an image as a temp-file path; drag files onto a pane.
 6. Keyboard shortcuts overlay (`?` and the palette).
+7. Clicking a file path in a pane opens it in the editor (`:line:column`,
+   `~`, relative paths, and paths wrapped across rows resolved).
+8. Send an editor selection to an agent.
+9. A full Preferences window like the Mac app's (Terminal, Editor, Agents,
+   Approvals). Today it has Agents and Approvals; the rest is `config.toml`.
 
 ### Phase 4: Extras and release
 
@@ -188,6 +215,41 @@ open in this phase:
 2. Translations (Omarchy's 50 languages).
 3. README with screenshots, a GitHub release, and a package in
    `omarchy-pkgs`.
+
+## Parity check against the Mac app (2026-11-24)
+
+The phases above were checked against the Mac app's README, CHANGELOG, and
+default `config.toml`, not only against this plan. These are the features
+the Mac app has that the plan didn't list, or that the Linux build is still
+missing. Each is assigned to a phase.
+
+Phase 1 (terminal and agents):
+
+- Git branch in the tab title (the Mac title is cwd plus branch; Linux shows
+  the shell's title or the directory).
+- New tabs open next to the current tab, not at the end.
+- `[behavior]` keys that are read but not implemented: `scroll_on_output`,
+  `scroll_on_keystroke`, `mouse_autohide`, `audible_bell`.
+- Failed commands join the attention cycle: a non-zero exit in a pane you
+  aren't viewing shows a "Command failed" row in the Agents panel and joins
+  `Ctrl+Shift+J`; it clears when you visit the pane or the next command
+  succeeds. Linux only sends the notification today.
+- Session cost history: one line per session snapshot in
+  `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
+- Links that aren't http, https, or mailto ask before opening.
+- Themes off Omarchy: `[theme] name` with the four Catppuccin flavors and
+  custom JSON palettes in `~/.config/cortland/themes/`. On Omarchy the
+  default stays "follow the Omarchy theme".
+
+Phase 2: changed images preview in the git panel, and long pull/push output
+in a scroller (both now listed under item 6).
+
+Phase 3: file-path clicks, send selection to an agent, and the full
+Preferences window (now items 7–9).
+
+Not carried over: `[window] enable_blur` (Hyprland owns blur), Sparkle and
+signing (see below), and the Commands timeline panel, which the Mac app has
+since removed (its data stays available as `pane read --json`).
 
 ## Linux and Omarchy additions
 
