@@ -270,6 +270,34 @@ bool AgentInstaller::installPi() {
     return writeIfChanged(m_home + "/.pi/agent/extensions/cortland-status.ts", source);
 }
 
+QString AgentInstaller::skillRoot(const QString& agent) const {
+    if (agent == "codex") return m_home + "/.codex/skills";
+    if (agent == "pi") return m_home + "/.pi/agent/skills";
+    return m_home + "/.claude/skills";
+}
+
+void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
+    const QString root = skillRoot(agent);
+    const QString dir = root + "/cortland-panes";
+    // A symlinked skill is the person pointing the agent at their own copy;
+    // replacing it would quietly undo that.
+    if (QFileInfo(dir).isSymLink()) return;
+    // A refresh is not an install: only maintain a copy an install put there.
+    if (refreshOnly && !QFileInfo(dir).isDir()) return;
+    for (const QString file : {QStringLiteral("SKILL.md"), QStringLiteral("agents/openai.yaml")}) {
+        QFile res(":/agents/cortland-panes/" + file);
+        if (!res.open(QIODevice::ReadOnly)) continue;
+        // Best effort: the hooks are what the install promises, and a skill
+        // that failed to copy must not undo wiring that landed.
+        if (!writeIfChanged(dir + "/" + file, res.readAll()))
+            qWarning().noquote() << "Could not install the cortland-panes skill:" << m_lastError;
+    }
+    // The skill's name before the Cortland rename; two skills describing the
+    // same panes, one naming binaries that no longer exist, is worse than one.
+    const QString legacy = root + "/sidekick-panes";
+    if (QFileInfo(legacy).isDir() && !QFileInfo(legacy).isSymLink()) QDir(legacy).removeRecursively();
+}
+
 bool AgentInstaller::install(const QString& agent) {
     m_lastError.clear();
     bool ok = installHelpers();
@@ -281,7 +309,9 @@ bool AgentInstaller::install(const QString& agent) {
             m_lastError = tr("Unknown agent %1").arg(agent);
             ok = false;
         }
+        if (ok) installSkill(agent, false);
     }
+    if (ok) m_lastError.clear();  // a skill copy failure is only logged
     emit changed();
     return ok;
 }
@@ -299,5 +329,7 @@ void AgentInstaller::refresh() {
     if (installed("claude")) installClaude();
     if (installed("codex")) installCodex();
     if (installed("pi")) installPi();
+    for (const QString agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
+        if (installed(agent)) installSkill(agent, true);
     emit changed();
 }

@@ -48,6 +48,11 @@ private:
     bool installClaude();
     bool installCodex();
     bool installPi();
+    // The cortland-panes skill, which teaches the agent to drive panes
+    // through cortland-ctl and the MCP tools. A refresh only updates a copy
+    // that is already there.
+    void installSkill(const QString& agent, bool refreshOnly);
+    QString skillRoot(const QString& agent) const;
     bool writeIfChanged(const QString& path, const QByteArray& content);
     QString helper(const QString& name) const;
     QString readText(const QString& path) const;

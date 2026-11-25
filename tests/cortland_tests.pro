@@ -43,3 +43,4 @@ SOURCES += \
     ../src/worktrees.cpp \
     ../tools/ipcclient.cpp \
     ../tools/mcpcatalog.cpp
+RESOURCES += ../src/resources.qrc

@@ -460,6 +460,42 @@ private slots:
 
     // --- agent installer ----------------------------------------------------------------------
 
+    void installerManagesThePanesSkill() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(home + "/.codex");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        write(home + "/.claude/skills/sidekick-panes/SKILL.md", "old");
+        const QString elsewhere = dir.path() + "/mine";
+        QDir().mkpath(elsewhere);
+        QDir().mkpath(home + "/.codex/skills");
+        QFile::link(elsewhere, home + "/.codex/skills/cortland-panes");
+
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.install("codex"));
+        QFile skill(home + "/.claude/skills/cortland-panes/SKILL.md");
+        QVERIFY(skill.open(QIODevice::ReadOnly));
+        QVERIFY(skill.readAll().contains("name: cortland-panes"));
+        QVERIFY(QFileInfo::exists(home + "/.claude/skills/cortland-panes/agents/openai.yaml"));
+        QVERIFY(!QFileInfo::exists(home + "/.claude/skills/sidekick-panes"));
+        QVERIFY(QDir(elsewhere).isEmpty());  // a symlinked skill is theirs
+
+        // A refresh restores a stale copy but never creates a removed one.
+        write(home + "/.claude/skills/cortland-panes/SKILL.md", "stale");
+        QDir(home + "/.claude/skills/cortland-panes/agents").removeRecursively();
+        installer.refresh();
+        QFile again(home + "/.claude/skills/cortland-panes/SKILL.md");
+        QVERIFY(again.open(QIODevice::ReadOnly));
+        QVERIFY(again.readAll() != "stale");
+        QDir(home + "/.claude/skills/cortland-panes").removeRecursively();
+        installer.refresh();
+        QVERIFY(!QFileInfo::exists(home + "/.claude/skills/cortland-panes"));
+    }
+
     void installerWritesClaudeAndCodexHooks() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
@@ -773,6 +809,7 @@ private slots:
 
 private:
     static void write(const QString& path, const QByteArray& contents) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.write(contents);
