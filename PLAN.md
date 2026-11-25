@@ -108,6 +108,19 @@ synchronized-output redraws, and a side-by-side with foot.
 
 The first version good enough to use every day.
 
+**Status (2026-11-24):** items 1–9 below are built and tested headless
+(offscreen with the GPU renderer, against real Claude Code, Codex, Pi, nvim,
+and btop). The agent hooks are installed on the development machine. Still
+open in this phase:
+
+- Find in scrollback, and drag-to-reorder tabs.
+- Installing the `cortland-panes` skill for each agent (the Mac installer
+  does; the Linux one doesn't yet).
+- Moving the pty and engine onto a worker thread: about 60 MB/s through the
+  whole app today against the engine's 234 MB/s.
+- A first look on a real Wayland display; so far everything has been checked
+  through offscreen screenshots.
+
 1. Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
    PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.
 2. Terminal pane, complete:
