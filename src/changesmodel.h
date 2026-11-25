@@ -3,6 +3,7 @@
 #include "changes.h"
 #include "gitdiff.h"
 #include "gitwatch.h"
+#include "reviewcomments.h"
 
 #include <QAbstractListModel>
 #include <QHash>
@@ -27,6 +28,9 @@ class TurnCoordinator;
 //   "line"       one diff row; `rowKind` is hunk, separator, context, added, removed
 //   "more"       "Show N more lines"
 //   "empty"      a file with nothing to draw ("No changes", "Binary file")
+//   "conflict"   above a conflict's opening marker: "Conflict i/n" and the
+//                Use current / incoming / both buttons
+//   "resolved"   a conflicted file with no markers left: "Stage (mark resolved)"
 //   "gap"        the space after a file
 class ChangesModel : public QAbstractListModel {
     Q_OBJECT
@@ -62,6 +66,9 @@ class ChangesModel : public QAbstractListModel {
     Q_PROPERTY(QString undoRewindToolTip READ undoRewindToolTip NOTIFY rewindChanged)
     // A short note under the bar ("Rewound. The agent could not be told.").
     Q_PROPERTY(QString note READ note NOTIFY noteChanged)
+    // Review comments waiting to be sent.
+    Q_PROPERTY(int commentCount READ commentCount NOTIFY commentsChanged)
+    Q_PROPERTY(QString commentCountText READ commentCountText NOTIFY commentsChanged)
 
 public:
     enum Role {
@@ -85,6 +92,15 @@ public:
         FullyStagedRole,
         ConflictedRole,
         RemainingRole,
+        // Line rows: the comments that start here, [{id, text}], for the icon.
+        CommentsRole,
+        // Line rows: inside a comment's lines.
+        CommentedRole,
+        // Conflict rows: which conflict of how many, and the sides' labels.
+        ConflictIndexRole,
+        ConflictTotalRole,
+        CurrentLabelRole,
+        IncomingLabelRole,
     };
 
     explicit ChangesModel(QObject* parent = nullptr);
@@ -96,6 +112,9 @@ public:
         std::function<bool(const QString& paneId)> paneExists;
         // Sends a prompt to an agent pane; false when it could not.
         std::function<bool(const QString& paneId, const QString& text)> sendToAgent;
+        // Panes that may take review comments (reviewcomments::AgentPane).
+        std::function<QList<reviewcomments::AgentPane>()> agentPanes;
+        std::function<void(const QString& text)> copyToClipboard;
     };
     static void setEnvironment(const Environment& environment);
     // An agent changed state somewhere: Rewind's availability may change.
@@ -151,6 +170,11 @@ public:
     Q_INVOKABLE void toggleAllCollapsed();
     // `s`: stage, unstage, or nothing (see changes::stageAction).
     Q_INVOKABLE void stageToggle(const QString& path);
+    // Rewrites conflict `index` of `path` with one side (0 current,
+    // 1 incoming, 2 both), then refreshes.
+    Q_INVOKABLE void resolveConflict(const QString& path, int index, int choice);
+    // `git add` on a conflicted file whose markers are gone.
+    Q_INVOKABLE void stageResolved(const QString& path);
     Q_INVOKABLE bool isViewed(const QString& path) const { return m_states.state(path).isViewed; }
     Q_INVOKABLE QString absolutePath(const QString& path) const;
 
@@ -167,6 +191,27 @@ public:
     Q_INVOKABLE int nextBlockRow(int fromRow, bool forward) const;
     // The header row of the first file after `path` not marked Viewed.
     Q_INVOKABLE int nextUnviewedRow(const QString& path) const;
+    // The change block holding display row `row` (or starting after it, when
+    // `row` is a file header): {from, to} display rows, or {} for none.
+    Q_INVOKABLE QVariantMap blockAt(int row) const;
+
+    // Review comments. A comment covers display rows `from..to` of one file,
+    // trimmed to its diff lines; prepareComment says whether that works and
+    // what it quotes ({path, quote}), or {} when it does not.
+    Q_INVOKABLE QVariantMap prepareComment(int from, int to) const;
+    Q_INVOKABLE void addComment(int from, int to, const QString& text);
+    Q_INVOKABLE void updateComment(const QString& id, const QString& text);
+    Q_INVOKABLE void deleteComment(const QString& id);
+    Q_INVOKABLE void discardComments();
+    int commentCount() const { return m_comments.size(); }
+    QString commentCountText() const { return reviewcomments::countText(m_comments.size()); }
+    // Who the comments would go to now: {kind: "copy"|"send"|"choose",
+    // label (the button's), agents: [{id, label}]}.
+    Q_INVOKABLE QVariantMap sendMode() const;
+    // Sends to `agentId`, or copies when it is empty; the comments clear on success.
+    Q_INVOKABLE bool deliverComments(const QString& agentId);
+    // The prompt the comments make (tests and Copy).
+    QString commentMessage() const;
 
 signals:
     void configChanged();
@@ -177,13 +222,16 @@ signals:
     // Scroll so `row` is at the top (a focused file after a load).
     void scrollRequested(int row);
     void failed(const QString& title, const QString& message);
+    void commentsChanged();
 
 private:
     struct Item {
-        enum Kind { ListTotal, ListFile, File, Line, More, Empty, Gap };
+        enum Kind { ListTotal, ListFile, File, Line, More, Empty, Gap, Conflict, Resolved };
         Kind kind;
         int section = -1;
-        int row = -1;  // index into that section's rows for a Line
+        int row = -1;  // index into that section's rows for a Line or Conflict
+        int conflict = -1;  // a Conflict's index
+        int total = 0;      // a Conflict's count in its file
     };
     struct Loaded {
         git::Result<changes::Load> load;
@@ -197,6 +245,9 @@ private:
     void rebuildItems();
     void rowsFor(const changes::Section& section);
     void applyFocus();
+    // The (section, diff row) of a display row; section -1 for none.
+    std::pair<int, int> lineAt(int row) const;
+    void reanchorComments();
     std::optional<turns::AgentState> agentState(const QString& paneId) const;
     void setNote(const QString& note);
 
@@ -228,6 +279,8 @@ private:
     bool m_rewinding = false;
     std::optional<changes::rewind::Record> m_lastRewind;
     QString m_note;
+    QList<reviewcomments::Comment> m_comments;
+    int m_nextCommentId = 1;
 
     gitwatch::RepositoryWatcher m_watcher;
 };

@@ -57,6 +57,10 @@ public:
     // pane is gone or its process has exited.
     Q_INVOKABLE bool sendToAgent(const QString& paneId, const QString& text);
 
+    // Every pane as review comments see a possible recipient:
+    // [{id, label ("Opus · dotfiles · pane 2"), directory, runsAgent}].
+    QVariantList reviewAgentPanes() const;
+
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
 

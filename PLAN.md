@@ -11,11 +11,11 @@ the reference for behavior; none of its UI code ports directly.
 
 ## Where we left off (2026-11-25)
 
-Phase 1 and Phase 2 items 1–6 are done and the UI matches the Mac app's
-layout. The Git panel and turn snapshots landed on 2026-11-25; next is the
-changes pane (Phase 2, "Next" list). Build with `bin/build`, run
-`build/cortland`, test with `bin/test` (four suites, 313 tests), install to
-the launcher with `bin/install`.
+Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
+panel, turn snapshots, and the changes pane landed on 2026-11-25; the next
+session starts Phase 3 with the Files and Search sidebar. Build with
+`bin/build`, run `build/cortland`, test with `bin/test` (four suites, 319
+tests), install to the launcher with `bin/install`.
 
 Notes from testing on the real machine:
 
@@ -187,20 +187,14 @@ Still open:
 
 ### Phase 2: Agent features
 
-**Status (2026-11-25):** items 1–6 are built and tested. The Git panel
-(`src/gitpanelmodel`, `GitPanel.qml`) is a rail icon with `Ctrl+Shift+G`
-and follows the focused pane's repository. The git engine behind item 7 is
-ported with its tests (`src/gitdiff`, `turnsnapshots`, `reviewcomments`,
-`mergeconflicts`, `changes`), but no UI uses it yet. Next:
-
-1. ~~Take turn snapshots when an agent starts a turn~~ (`TurnCoordinator`:
-   hooked turn starts only, written in order on one worker thread, with
-   each pane's turn start time for `turns::currentTurnSnapshot`).
-2. Changes pane (item 7) on `changes::load` and `gitdiff::rows`, then Rewind,
-   keyboard review, comments, auto-open, and "N files changed" in the
-   Agents rows. Clicking a row in the Git panel (uncommitted or "Changes
-   vs main") opens it there, as on the Mac; today a click only selects the
-   row, and the right-click menu has Open in Editor.
+**Status (2026-11-25):** all seven items are built and tested. The Git
+panel (`src/gitpanelmodel`, `GitPanel.qml`) is a rail icon with
+`Ctrl+Shift+G`. `TurnCoordinator` takes turn snapshots on hooked turn
+starts, counts each turn's changed files, and reports finished turns. The
+changes pane (`src/changesmodel`, `ChangesPane.qml`) is a pane type in the
+grid beside terminals. On Linux, review comments start from a gutter click
+(Shift+click extends to a range) or `c`, since diff text is not a
+selectable text view as on the Mac; Ctrl+Enter sends.
 
 1. ~~Approval desk: Claude and Pi edits routed to inline diff cards; accept,
    reject, or remember for file, folder, or session. The four approval modes
@@ -215,14 +209,16 @@ ported with its tests (`src/gitdiff`, `turnsnapshots`, `reviewcomments`,
    Also Stage All / Unstage All, ahead/behind counts, the read-only
    "Changes vs main" list, `Ctrl+Enter` to commit, and a refresh that
    pauses while the panel is hidden.
-7. Changes pane:
-   - Uncommitted, This turn, and This session scopes from turn snapshots
-     under `refs/worktree/cortland/turns/`, and Rewind with Undo.
-   - Gutter line numbers, collapsible files, Viewed checkboxes, file list.
-   - Keyboard review (`j`/`k`/`J`/`K`/`v`/`x`/`s`/`o`).
-   - Comments on diff lines sent to the agent as one prompt.
-   - Opens when an agent finishes a turn that changed files; "N files
-     changed" in the Agents panel.
+7. ~~Changes pane:~~
+   - ~~Uncommitted, This turn, and This session scopes from turn snapshots
+     under `refs/worktree/cortland/turns/`, and Rewind with Undo.~~
+   - ~~Gutter line numbers, collapsible files, Viewed checkboxes, file list.~~
+   - ~~Keyboard review (`j`/`k`/`J`/`K`/`v`/`x`/`s`/`o`).~~
+   - ~~Comments on diff lines sent to the agent as one prompt.~~
+   - ~~Opens when an agent finishes a turn that changed files; "N files
+     changed" in the Agents panel.~~
+   - ~~Merge conflicts: Use current / incoming / both per conflict, then
+     Stage (mark resolved).~~
 
 ### Phase 3: Files, editor, and the rest
 
@@ -322,7 +318,14 @@ them up between phases.
 - [ ] Session cost history: one line per session snapshot in
       `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
 - [x] ~~Git panel: long pull and push output in a height-capped scroller.~~
-- [ ] Git panel: preview changed images.
+- [ ] Git panel and changes pane: preview changed images (the Mac
+      previews png/jpg/gif and friends instead of "Binary file not shown").
+- [ ] Changes pane: long lines are clipped; add horizontal scrolling or
+      wrapping.
+- [ ] Changes pane: select diff text with the mouse and copy it, and start
+      a comment from a selection (today: gutter click and Shift+click).
+- [ ] `[changes] show_on_agent_done` in Preferences (it works from
+      `config.toml` today).
 - [ ] Dialogs show a lighter band between title and buttons in offscreen
       screenshots (every Material `Dialog`, not just the Git panel's).
       Check on the real display; if it shows there, give the dialogs an

@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QSaveFile>
 #include <QFile>
+#include <QClipboard>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QLoggingCategory>
@@ -195,6 +196,16 @@ int main(int argc, char* argv[]) {
         &turnCoordinator,
         [&automation](const QString& paneId) { return automation.pane(paneId) != nullptr; },
         [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+        [&automation] {
+            QList<reviewcomments::AgentPane> out;
+            for (const QVariant& v : automation.reviewAgentPanes()) {
+                const QVariantMap m = v.toMap();
+                out << reviewcomments::AgentPane{m.value("id").toString(), m.value("label").toString(),
+                                                 m.value("directory").toString(), m.value("runsAgent").toBool()};
+            }
+            return out;
+        },
+        [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
     });
     QObject::connect(&automation, &Automation::agentStatesChanged, [] { ChangesModel::agentStatesChanged(); });
     auto applyChanges = [&] {

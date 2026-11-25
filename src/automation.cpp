@@ -408,6 +408,24 @@ void Automation::onAgentState(TerminalView* view) {
     broadcast(e);
 }
 
+QVariantList Automation::reviewAgentPanes() const {
+    QHash<QString, QList<TerminalView*>> byTab;
+    for (TerminalView* v : panes()) byTab[v->tabId()] << v;
+    QVariantList out;
+    for (TerminalView* v : panes()) {
+        const QList<TerminalView*>& tab = byTab[v->tabId()];
+        const auto usage = usageFrom(m_telemetry.value(v->paneId()));
+        const QString name = usage && usage->model ? telemetry::shortModel(*usage->model) : tr("Agent");
+        const QString title = m_tabTitles.value(v->tabId());
+        const QString place = tab.size() > 1 ? tr("%1 \u00b7 pane %2").arg(title).arg(tab.indexOf(v) + 1) : title;
+        out << QVariantMap{{"id", v->paneId()},
+                           {"label", name + QStringLiteral(" \u00b7 ") + place},
+                           {"directory", v->workingDirectory()},
+                           {"runsAgent", v->agentState() != "idle"}};
+    }
+    return out;
+}
+
 bool Automation::sendToAgent(const QString& paneId, const QString& text) {
     TerminalView* view = pane(paneId);
     if (!view || !view->running() || text.isEmpty()) return false;

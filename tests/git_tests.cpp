@@ -1182,6 +1182,128 @@ private slots:
         QCOMPARE(branch.title(), QString("Changes vs main"));
     }
 
+    void changesModelCollectsAndSendsReviewComments() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "one\ntwo\nthree\nfour\n");
+        r.commitAll("first");
+        r.write("a.txt", "one\nTWO\nthree\nfour\nfive\n");
+
+        QList<std::pair<QString, QString>> sent;
+        QString copied;
+        QList<reviewcomments::AgentPane> panes;
+        ChangesModel::setEnvironment({nullptr, [](const QString&) { return true; },
+                                      [&sent](const QString& pane, const QString& text) {
+                                          sent.append({pane, text});
+                                          return true;
+                                      },
+                                      [&panes] { return panes; }, [&copied](const QString& t) { copied = t; }});
+
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        // file, then: hunk? no section text, so straight to the lines.
+        const int header = m.fileRow("a.txt");
+        const int firstLine = header + 1;
+        QCOMPARE(role(m, firstLine, ChangesModel::TextRole).toString(), QString("one"));
+
+        // `c` from the header takes the first change block (two -> TWO).
+        const QVariantMap block = m.blockAt(header);
+        QCOMPARE(block.value("from").toInt(), firstLine + 1);
+        QCOMPARE(block.value("to").toInt(), firstLine + 2);
+        const QVariantMap prepared = m.prepareComment(block.value("from").toInt(), block.value("to").toInt());
+        QCOMPARE(prepared.value("path").toString(), QString("a.txt"));
+        QCOMPARE(prepared.value("quote").toString(), QString("- two\n+ TWO"));
+        // Not across files, and not on a header.
+        QVERIFY(m.prepareComment(header, header).isEmpty());
+
+        m.addComment(block.value("from").toInt(), block.value("to").toInt(), "  Keep it lowercase.  ");
+        m.addComment(firstLine + 5, firstLine + 5, "Why five?");
+        QCOMPARE(m.commentCount(), 2);
+        QCOMPARE(m.commentCountText(), QString("2 comments"));
+        const QVariantList starting = role(m, firstLine + 1, ChangesModel::CommentsRole).toList();
+        QCOMPARE(starting.size(), 1);
+        QCOMPARE(starting.at(0).toMap().value("text").toString(), QString("Keep it lowercase."));
+        QVERIFY(role(m, firstLine + 2, ChangesModel::CommentedRole).toBool());
+        QVERIFY(!role(m, firstLine, ChangesModel::CommentedRole).toBool());
+
+        // A refresh that moves the lines keeps the comment on them.
+        r.write("a.txt", "zero\none\nTWO\nthree\nfour\nfive\n");
+        m.refresh();
+        QTRY_COMPARE_WITH_TIMEOUT(role(m, firstLine + 2, ChangesModel::CommentsRole).toList().size(), 1, 5000);
+        QCOMPARE(m.commentCount(), 2);
+
+        // No agent in the repository: Copy.
+        QCOMPARE(m.sendMode().value("kind").toString(), QString("copy"));
+        // One agent: Send to it; two: choose.
+        panes = {{"p1", "Opus · demo", r.path, true}, {"p2", "Idle", r.path, false}};
+        QCOMPARE(m.sendMode().value("kind").toString(), QString("send"));
+        QCOMPARE(m.sendMode().value("label").toString(), QString("Send to Opus · demo"));
+        panes << reviewcomments::AgentPane{"p3", "Codex · demo", r.file("sub"), true};
+        QCOMPARE(m.sendMode().value("kind").toString(), QString("choose"));
+        QCOMPARE(m.sendMode().value("agents").toList().size(), 2);
+
+        const QString message = m.commentMessage();
+        QVERIFY(message.startsWith("Review comments on the uncommitted changes"));
+        QVERIFY(message.contains("Keep it lowercase."));
+        QVERIFY(m.deliverComments("p3"));
+        QCOMPARE(sent.size(), 1);
+        QCOMPARE(sent.at(0).first, QString("p3"));
+        QCOMPARE(sent.at(0).second, message);
+        QCOMPARE(m.commentCount(), 0);
+        QCOMPARE(m.note(), QString("Sent 2 comments"));
+
+        // Copy, then edit and delete.
+        m.addComment(firstLine + 2, firstLine + 2, "copy me");
+        QVERIFY(m.deliverComments({}));
+        QVERIFY(copied.contains("copy me"));
+        m.addComment(firstLine + 2, firstLine + 2, "draft");
+        const QString id = role(m, firstLine + 2, ChangesModel::CommentsRole).toList().at(0).toMap().value("id").toString();
+        m.updateComment(id, "final");
+        QCOMPARE(role(m, firstLine + 2, ChangesModel::CommentsRole).toList().at(0).toMap().value("text").toString(),
+                 QString("final"));
+        m.deleteComment(id);
+        QCOMPARE(m.commentCount(), 0);
+
+        ChangesModel::setEnvironment({});
+    }
+
+    void changesModelResolvesConflicts() {
+        Repo r;
+        identify(r);
+        r.write("f.txt", "a\nb\nc\n");
+        r.commitAll("base");
+        r.git({"switch", "-q", "-c", "other"});
+        r.write("f.txt", "a\nB-other\nc\n");
+        r.commitAll("other");
+        r.git({"switch", "-q", "main"});
+        r.write("f.txt", "a\nB-main\nc\n");
+        r.commitAll("main");
+        r.git({"merge", "-q", "other"}, false);
+        QCOMPARE(r.status(), QString("UU f.txt\n"));
+
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        const int conflictRow = kinds(m).indexOf("conflict");
+        QVERIFY(conflictRow > 0);
+        QCOMPARE(role(m, conflictRow, ChangesModel::ConflictTotalRole).toInt(), 1);
+        QCOMPARE(role(m, conflictRow, ChangesModel::CurrentLabelRole).toString(), QString("HEAD"));
+        QCOMPARE(role(m, conflictRow, ChangesModel::IncomingLabelRole).toString(), QString("other"));
+        QCOMPARE(role(m, conflictRow + 1, ChangesModel::ConflictRole).toString(), QString("marker"));
+
+        m.resolveConflict("f.txt", 0, 1);  // incoming
+        QTRY_VERIFY_WITH_TIMEOUT(kinds(m).contains("resolved"), 5000);
+        QCOMPARE(r.read("f.txt"), QByteArray("a\nB-other\nc\n"));
+        QVERIFY(!kinds(m).contains("conflict"));
+
+        m.stageResolved("f.txt");
+        QTRY_VERIFY_WITH_TIMEOUT(!kinds(m).contains("resolved"), 5000);
+        QCOMPARE(r.status(), QString("M  f.txt\n"));
+    }
+
     void changesModelCapsLongDiffs() {
         Repo r;
         identify(r);

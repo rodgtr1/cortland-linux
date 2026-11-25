@@ -32,6 +32,8 @@ FocusScope {
 
     // The display row keyboard review acts from: the last row a key moved to.
     property int cursor: -1
+    // The last line whose gutter was clicked, where Shift+click extends from.
+    property int commentAnchor: -1
     readonly property int lineHeight: 18
     readonly property string mono: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
 
@@ -83,7 +85,26 @@ FocusScope {
         const max = Math.max(list.originY, list.originY + list.contentHeight - list.height)
         list.contentY = Math.max(list.originY, Math.min(max, list.contentY + dy))
     }
+    // A comment on display rows from..to; `existing` is {id, text} to edit one.
+    function openComment(from, to, existing) {
+        const prepared = changes.prepareComment(from, to)
+        if (!prepared.path) return
+        commentEditor.show(from, to, prepared.quote, existing || null)
+    }
+    // The review bar's primary action: copy, send, or choose an agent.
+    function sendComments() {
+        const mode = changes.sendMode()
+        reviewBar.mode = mode
+        if (mode.kind === "choose") agentMenu.popup(sendButton, 0, -agentMenu.implicitHeight - 4)
+        else changes.deliverComments(mode.kind === "send" ? mode.agents[0].id : "")
+    }
     function handleKey(event) {
+        // Ctrl+Enter sends the comments, as Cmd+Return does on the Mac.
+        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                && (event.modifiers & Qt.ControlModifier) && changes.commentCount > 0) {
+            sendComments()
+            return true
+        }
         if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return false
         const shift = event.modifiers & Qt.ShiftModifier
         const page = list.height - lineHeight
@@ -114,6 +135,12 @@ FocusScope {
         case Qt.Key_S: {
             const path = changes.pathAt(anchorRow())
             if (path.length > 0) changes.stageToggle(path)
+            return true
+        }
+        case Qt.Key_C: {
+            // The change block at the cursor, or the next one below it.
+            const block = changes.blockAt(anchorRow())
+            if (block.from !== undefined) { cursor = block.from; openComment(block.from, block.to) }
             return true
         }
         case Qt.Key_O: {
@@ -287,7 +314,7 @@ FocusScope {
         anchors.top: noteBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: parent.bottom
+        anchors.bottom: reviewBar.top
         clip: true
         model: changes
         boundsBehavior: Flickable.StopAtBounds
@@ -524,6 +551,8 @@ FocusScope {
                     required property string conflict
                     required property int emphasisStart
                     required property int emphasisLength
+                    required property var comments
+                    required property bool commented
                     readonly property bool isAdded: rowKind === "added"
                     readonly property bool isRemoved: rowKind === "removed"
                     readonly property bool isHeader: rowKind === "hunk" || rowKind === "separator"
@@ -538,6 +567,63 @@ FocusScope {
                            : tint.a > 0 ? Qt.rgba(tint.r, tint.g, tint.b, 0.12) : "transparent"
                     // A thin bar beside the change block the cursor is on.
                     Rectangle { visible: pane.cursor === ln.index; width: 3; height: parent.height; color: appTheme.accent }
+                    // Lines a comment quotes.
+                    Rectangle {
+                        visible: ln.commented
+                        anchors.fill: parent
+                        color: Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.10)
+                    }
+                    // The gutter: click to comment on this line, Shift+click
+                    // to extend from the last one clicked.
+                    Item {
+                        id: gutter
+                        width: sign.x + sign.width
+                        height: parent.height
+                        visible: !ln.isHeader
+                        HoverHandler { id: gutterHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler {
+                            onTapped: (point) => {
+                                const extend = (point.modifiers & Qt.ShiftModifier) && pane.commentAnchor >= 0
+                                const from = extend ? pane.commentAnchor : ln.index
+                                pane.commentAnchor = ln.index
+                                pane.cursor = ln.index
+                                pane.forceActiveFocus()
+                                pane.openComment(from, ln.index)
+                            }
+                        }
+                        Rectangle {
+                            visible: gutterHover.hovered && ln.comments.length === 0
+                            x: 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: 12
+                            height: 12
+                            radius: 6
+                            color: appTheme.accent
+                            Text { anchors.centerIn: parent; text: "+"; color: appTheme.accentForeground; font.pixelSize: 10; font.bold: true }
+                        }
+                    }
+                    // A comment starts here: click to edit it.
+                    Rectangle {
+                        visible: ln.comments.length > 0
+                        x: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 14
+                        height: 12
+                        radius: 3
+                        color: appTheme.accent
+                        Text {
+                            anchors.centerIn: parent
+                            text: ln.comments.length > 1 ? ln.comments.length : "\u2026"
+                            color: appTheme.accentForeground
+                            font.pixelSize: 9
+                            font.bold: true
+                        }
+                        HoverHandler { id: iconHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: pane.openComment(ln.index, ln.index, ln.comments[0]) }
+                        ToolTip.visible: iconHover.hovered
+                        ToolTip.delay: 300
+                        ToolTip.text: ln.comments.map(c => c.text).join("\n\n")
+                    }
 
                     // Gutter: old and new line numbers.
                     Text {
@@ -642,6 +728,72 @@ FocusScope {
             }
 
             DelegateChoice {
+                roleValue: "conflict"
+                delegate: Rectangle {
+                    id: cf
+                    required property string path
+                    required property int conflictIndex
+                    required property int conflictTotal
+                    required property string currentLabel
+                    required property string incomingLabel
+                    width: ListView.view.width
+                    height: 34
+                    color: Qt.rgba(appTheme.warning.r, appTheme.warning.g, appTheme.warning.b, 0.08)
+                    Row {
+                        x: 52
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 8
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: cf.conflictTotal > 1 ? qsTr("Conflict %1/%2").arg(cf.conflictIndex + 1).arg(cf.conflictTotal)
+                                                       : qsTr("Conflict")
+                            color: appTheme.warning
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                        BarButton {
+                            label: qsTr("Use %1").arg(cf.currentLabel)
+                            onClicked: changes.resolveConflict(cf.path, cf.conflictIndex, 0)
+                        }
+                        BarButton {
+                            label: qsTr("Use %1").arg(cf.incomingLabel)
+                            onClicked: changes.resolveConflict(cf.path, cf.conflictIndex, 1)
+                        }
+                        BarButton {
+                            label: qsTr("Use Both")
+                            onClicked: changes.resolveConflict(cf.path, cf.conflictIndex, 2)
+                        }
+                    }
+                }
+            }
+
+            DelegateChoice {
+                roleValue: "resolved"
+                delegate: Item {
+                    id: rs
+                    required property string path
+                    width: ListView.view.width
+                    height: 40
+                    Row {
+                        x: 52
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 10
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("\u2713 All conflicts resolved")
+                            color: appTheme.success
+                            font.pixelSize: 12
+                            font.weight: Font.Medium
+                        }
+                        BarButton {
+                            label: qsTr("Stage (mark resolved)")
+                            onClicked: changes.stageResolved(rs.path)
+                        }
+                    }
+                }
+            }
+
+            DelegateChoice {
                 roleValue: "gap"
                 delegate: Item { width: ListView.view.width; height: 12 }
             }
@@ -654,6 +806,184 @@ FocusScope {
         visible: pane.dimmed
         color: appTheme.background
         opacity: 0.25
+    }
+
+    // --- review comments -------------------------------------------------------------
+    Rectangle {
+        id: reviewBar
+        property var mode: ({ kind: "copy", label: "", agents: [] })
+        anchors.bottom: parent.bottom
+        width: parent.width
+        height: changes.commentCount > 0 ? 40 : 0
+        visible: height > 0
+        color: appTheme.mantle
+        Rectangle { width: parent.width; height: 1; color: appTheme.surface0 }
+        // Who would receive them, asked again whenever the bar may be seen.
+        function refreshMode() { mode = changes.sendMode() }
+        Connections {
+            target: changes
+            function onCommentsChanged() { reviewBar.refreshMode() }
+        }
+        Connections {
+            target: automation
+            function onAgentRowsChanged() { if (reviewBar.visible) reviewBar.refreshMode() }
+        }
+        Text {
+            x: 12
+            anchors.verticalCenter: parent.verticalCenter
+            text: changes.commentCountText
+            color: appTheme.foreground
+            font.pixelSize: 12
+            font.weight: Font.Medium
+        }
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+            BarButton {
+                label: qsTr("Discard")
+                tip: qsTr("Remove all comments")
+                onClicked: changes.discardComments()
+            }
+            Rectangle {
+                id: sendButton
+                implicitWidth: sendText.implicitWidth + 20
+                implicitHeight: 24
+                radius: Math.min(4, appTheme.radius)
+                color: appTheme.accent
+                Text {
+                    id: sendText
+                    anchors.centerIn: parent
+                    text: reviewBar.mode.label + "  Ctrl+\u21b5"
+                    color: appTheme.accentForeground
+                    font.pixelSize: 11
+                    font.weight: Font.Medium
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: pane.sendComments() }
+            }
+        }
+        Menu {
+            id: agentMenu
+            Material.roundedScale: appTheme.radius
+            Repeater {
+                model: reviewBar.mode.agents
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData.label
+                    onTriggered: changes.deliverComments(modelData.id)
+                }
+            }
+        }
+    }
+
+    // The comment editor, under the lines it is about.
+    Popup {
+        id: commentEditor
+        property int from: -1
+        property int to: -1
+        property var existing: null
+        property string quote: ""
+        x: 40
+        width: Math.min(560, pane.width - 60)
+        padding: 10
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Material.roundedScale: appTheme.radius
+        background: Rectangle {
+            color: appTheme.mantle
+            border.color: appTheme.accent
+            radius: Math.min(6, appTheme.radius)
+        }
+        function show(a, b, q, e) {
+            from = Math.min(a, b)
+            to = Math.max(a, b)
+            quote = q
+            existing = e
+            commentText.text = e ? e.text : ""
+            // Below the last line when it is on screen, else at the top.
+            const item = list.itemAtIndex(to)
+            const below = item ? item.mapToItem(pane, 0, item.height).y : list.y + 8
+            y = Math.min(below + 2, pane.height - implicitHeight - 8)
+            open()
+            commentText.forceActiveFocus()
+        }
+        function save() {
+            if (existing) changes.updateComment(existing.id, commentText.text)
+            else changes.addComment(from, to, commentText.text)
+            close()
+        }
+        onClosed: pane.forceActiveFocus()
+
+        contentItem: Column {
+            spacing: 8
+            Text {
+                width: parent.width
+                text: commentEditor.quote
+                color: appTheme.overlay0
+                font.family: pane.mono
+                font.pixelSize: 11
+                maximumLineCount: 4
+                elide: Text.ElideRight
+                wrapMode: Text.NoWrap
+            }
+            Rectangle {
+                width: parent.width
+                height: 70
+                radius: Math.min(4, appTheme.radius)
+                color: appTheme.background
+                border.color: commentText.activeFocus ? appTheme.accent : appTheme.surface0
+                ScrollView {
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    TextArea {
+                        id: commentText
+                        wrapMode: TextEdit.Wrap
+                        color: appTheme.foreground
+                        selectionColor: appTheme.accent
+                        selectedTextColor: appTheme.accentForeground
+                        font.pixelSize: 12
+                        leftPadding: 6
+                        rightPadding: 6
+                        topPadding: 4
+                        bottomPadding: 4
+                        background: null
+                        Text {
+                            x: commentText.leftPadding
+                            y: commentText.topPadding
+                            visible: commentText.text.length === 0 && !commentText.preeditText
+                            text: qsTr("Comment for the agent (Ctrl+Enter to save)")
+                            color: appTheme.overlay0
+                            font: commentText.font
+                        }
+                        Keys.onPressed: (event) => {
+                            if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                    && (event.modifiers & Qt.ControlModifier)) {
+                                commentEditor.save()
+                                event.accepted = true
+                            }
+                        }
+                    }
+                }
+            }
+            Row {
+                anchors.right: parent.right
+                spacing: 8
+                BarButton {
+                    visible: commentEditor.existing !== null
+                    label: qsTr("Delete")
+                    onClicked: { changes.deleteComment(commentEditor.existing.id); commentEditor.close() }
+                }
+                BarButton { label: qsTr("Cancel"); onClicked: commentEditor.close() }
+                BarButton {
+                    label: commentEditor.existing ? qsTr("Save") : qsTr("Comment")
+                    enabled: commentText.text.trim().length > 0
+                    onClicked: commentEditor.save()
+                }
+            }
+        }
     }
 
     // --- dialogs ---------------------------------------------------------------------

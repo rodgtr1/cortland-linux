@@ -1,6 +1,10 @@
 #include "changesmodel.h"
 
+#include "mergeconflicts.h"
 #include "turncoordinator.h"
+
+#include <QFile>
+#include <QSaveFile>
 
 #include <QDir>
 #include <QFutureWatcher>
@@ -244,6 +248,7 @@ void ChangesModel::applyLoad(const Loaded& loaded) {
     m_sections = load.sections;
     m_states.update(m_sections, changed);
     m_rows = loaded.rows;
+    reanchorComments();
     rebuildItems();
     if (toTop && m_focusPath.isEmpty() && !m_items.isEmpty()) emit scrollRequested(0);
     applyFocus();
@@ -283,10 +288,21 @@ void ChangesModel::rebuildItems() {
         m_items << Item{Item::File, i};
         if (!m_states.state(s.path).isCollapsed) {
             const gitdiff::Rows& rows = m_rows[s.path];
-            if (rows.rows.isEmpty()) {
+            int conflicts = 0;
+            for (const gitdiff::Row& row : rows.rows)
+                if (row.conflict == gitdiff::Row::Marker && row.text.startsWith("<<<<<<<")) ++conflicts;
+            if (s.isConflicted && conflicts == 0) {
+                m_items << Item{Item::Resolved, i};
+            } else if (rows.rows.isEmpty()) {
                 m_items << Item{Item::Empty, i};
             } else {
-                for (int r = 0; r < rows.rows.size(); ++r) m_items << Item{Item::Line, i, r};
+                int conflict = 0;
+                for (int r = 0; r < rows.rows.size(); ++r) {
+                    const gitdiff::Row& row = rows.rows[r];
+                    if (s.isConflicted && row.conflict == gitdiff::Row::Marker && row.text.startsWith("<<<<<<<"))
+                        m_items << Item{Item::Conflict, i, r, conflict++, conflicts};
+                    m_items << Item{Item::Line, i, r};
+                }
                 const auto lines = gitdiff::renderedDiffLines(rows.total, m_states.isFullyShown(s.path));
                 if (lines.remaining > 0) m_items << Item{Item::More, i};
             }
@@ -321,13 +337,19 @@ QHash<int, QByteArray> ChangesModel::roleNames() const {
             {ViewedRole, "viewed"},
             {FullyStagedRole, "fullyStaged"},
             {ConflictedRole, "conflicted"},
-            {RemainingRole, "remaining"}};
+            {RemainingRole, "remaining"},
+            {CommentsRole, "comments"},
+            {CommentedRole, "commented"},
+            {ConflictIndexRole, "conflictIndex"},
+            {ConflictTotalRole, "conflictTotal"},
+            {CurrentLabelRole, "currentLabel"},
+            {IncomingLabelRole, "incomingLabel"}};
 }
 
 QVariant ChangesModel::data(const QModelIndex& index, int role) const {
     if (!index.isValid() || index.row() >= m_items.size()) return {};
     const Item& item = m_items[index.row()];
-    static const char* kinds[] = {"listTotal", "listFile", "file", "line", "more", "empty", "gap"};
+    static const char* kinds[] = {"listTotal", "listFile", "file", "line", "more", "empty", "gap", "conflict", "resolved"};
     if (role == KindRole) return QString::fromLatin1(kinds[item.kind]);
     if (role == SectionRole) return item.section;
 
@@ -363,10 +385,36 @@ QVariant ChangesModel::data(const QModelIndex& index, int role) const {
         const auto files = gitdiff::parse(s.diff);
         return !files.isEmpty() && files.first().isBinary ? tr("Binary file not shown") : tr("No changes");
     }
+    if (item.kind == Item::Conflict) {
+        const QList<gitdiff::Row>& rows = m_rows[s.path].rows;
+        auto label = [&](const char* marker) {
+            for (int r = item.row; r < rows.size(); ++r)
+                if (rows[r].conflict == gitdiff::Row::Marker && rows[r].text.startsWith(marker))
+                    return rows[r].text.mid(7).trimmed();
+            return QString();
+        };
+        switch (role) {
+        case ConflictIndexRole: return item.conflict;
+        case ConflictTotalRole: return item.total;
+        case CurrentLabelRole: { const QString l = label("<<<<<<<"); return l.isEmpty() ? tr("Current") : l; }
+        case IncomingLabelRole: { const QString l = label(">>>>>>>"); return l.isEmpty() ? tr("Incoming") : l; }
+        default: return {};
+        }
+    }
     if (item.kind != Item::Line) return {};
     const auto rowsIt = m_rows.constFind(s.path);
     if (rowsIt == m_rows.constEnd() || item.row >= rowsIt->rows.size()) return {};
     const gitdiff::Row& row = rowsIt->rows[item.row];
+    if (role == CommentsRole || role == CommentedRole) {
+        QVariantList starting;
+        bool inside = false;
+        for (const reviewcomments::Comment& c : m_comments) {
+            if (c.path != s.path || c.anchor != reviewcomments::Anchor::Attached) continue;
+            if (c.rows.first == item.row) starting << QVariantMap{{"id", c.id}, {"text", c.text}};
+            inside = inside || (item.row >= c.rows.first && item.row < c.rows.end);
+        }
+        return role == CommentsRole ? QVariant(starting) : QVariant(inside);
+    }
     switch (role) {
     case RowKindRole: return rowKindName(row.kind);
     case NumberRole: return row.number;
@@ -427,6 +475,46 @@ void ChangesModel::stageToggle(const QString& path) {
         git::Service service;
         return stage ? service.stage(root, path) : service.unstage(root, path);
     }));
+}
+
+void ChangesModel::resolveConflict(const QString& path, int index, int choice) {
+    const QString file = absolutePath(path);
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+        const QString error = watcher->result();
+        watcher->deleteLater();
+        if (!error.isEmpty()) emit failed(tr("Couldn't Resolve the Conflict"), error);
+        requestLoad();
+    });
+    watcher->setFuture(QtConcurrent::run([file, index, choice]() -> QString {
+        // Read fresh, so the choice applies to the file as it is now.
+        constexpr qint64 kMaxSize = 10 * 1024 * 1024;
+        QFile in(file);
+        if (in.size() > kMaxSize) return QObject::tr("The file is too large to resolve here; use your editor.");
+        if (!in.open(QIODevice::ReadOnly)) return in.errorString();
+        const QByteArray bytes = in.readAll();
+        const QString text = QString::fromUtf8(bytes);
+        if (text.toUtf8() != bytes) return QObject::tr("The file is not UTF-8 text; use your editor.");
+        const QList<mergeconflict::Conflict> found = mergeconflict::conflicts(text);
+        if (index < 0 || index >= found.size()) return QObject::tr("That conflict is no longer in the file.");
+        const QString resolved = mergeconflict::resolve(text, found[index], mergeconflict::Resolution(std::clamp(choice, 0, 2)));
+        QSaveFile out(file);
+        if (!out.open(QIODevice::WriteOnly)) return out.errorString();
+        out.write(resolved.toUtf8());
+        return out.commit() ? QString() : out.errorString();
+    }));
+}
+
+void ChangesModel::stageResolved(const QString& path) {
+    const QString root = m_root;
+    auto* watcher = new QFutureWatcher<git::VoidResult>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
+        const git::VoidResult r = watcher->result();
+        watcher->deleteLater();
+        if (!r.ok()) emit failed(tr("Stage Failed"), r.error.message());
+        requestLoad();
+    });
+    watcher->setFuture(QtConcurrent::run([root, path] { return git::Service().stage(root, path); }));
 }
 
 // --- rewind --------------------------------------------------------------------------------
@@ -605,4 +693,129 @@ int ChangesModel::nextUnviewedRow(const QString& path) const {
         if (s.path == path) after = true;
     }
     return -1;
+}
+
+// --- review comments -----------------------------------------------------------------------
+
+std::pair<int, int> ChangesModel::lineAt(int row) const {
+    if (row < 0 || row >= m_items.size() || m_items[row].kind != Item::Line) return {-1, -1};
+    return {m_items[row].section, m_items[row].row};
+}
+
+QVariantMap ChangesModel::blockAt(int row) const {
+    auto isChange = [this](int i) {
+        const auto [section, r] = lineAt(i);
+        return section >= 0 && m_rows[m_sections[section].path].rows[r].isChange();
+    };
+    int start = row;
+    if (!isChange(start)) start = nextBlockRow(row, true);
+    if (start < 0 || !isChange(start)) return {};
+    while (isChange(start - 1)) --start;
+    int end = start;
+    while (isChange(end + 1)) ++end;
+    return {{"from", start}, {"to", end}};
+}
+
+QVariantMap ChangesModel::prepareComment(int from, int to) const {
+    if (from > to) std::swap(from, to);
+    const auto [sa, ra] = lineAt(from);
+    const auto [sb, rb] = lineAt(to);
+    if (sa < 0 || sa != sb) return {};
+    const QString path = m_sections[sa].path;
+    const QList<gitdiff::Row>& rows = m_rows[path].rows;
+    const auto range = reviewcomments::lineRange(rows, ra, rb);
+    if (!range) return {};
+    QStringList quote;
+    for (const reviewcomments::Line& l : reviewcomments::lines(rows, *range))
+        quote << (l.kind == gitdiff::Row::Added ? "+ " : l.kind == gitdiff::Row::Removed ? "- " : "  ") + l.text;
+    return {{"path", path}, {"quote", quote.join('\n')}};
+}
+
+void ChangesModel::addComment(int from, int to, const QString& text) {
+    if (from > to) std::swap(from, to);
+    const auto [sa, ra] = lineAt(from);
+    const auto [sb, rb] = lineAt(to);
+    if (sa < 0 || sa != sb || text.trimmed().isEmpty()) return;
+    const QString path = m_sections[sa].path;
+    const QList<gitdiff::Row>& rows = m_rows[path].rows;
+    const auto range = reviewcomments::lineRange(rows, ra, rb);
+    if (!range) return;
+    reviewcomments::Comment c;
+    c.id = QString::number(m_nextCommentId++);
+    c.path = path;
+    c.text = text.trimmed();
+    c.lines = reviewcomments::lines(rows, *range);
+    c.location = reviewcomments::location(rows, *range);
+    c.rows = *range;
+    m_comments << c;
+    rebuildItems();
+    emit commentsChanged();
+}
+
+void ChangesModel::updateComment(const QString& id, const QString& text) {
+    if (text.trimmed().isEmpty()) return deleteComment(id);
+    for (reviewcomments::Comment& c : m_comments)
+        if (c.id == id) c.text = text.trimmed();
+    rebuildItems();
+    emit commentsChanged();
+}
+
+void ChangesModel::deleteComment(const QString& id) {
+    m_comments.removeIf([&](const reviewcomments::Comment& c) { return c.id == id; });
+    rebuildItems();
+    emit commentsChanged();
+}
+
+void ChangesModel::discardComments() {
+    if (m_comments.isEmpty()) return;
+    m_comments.clear();
+    rebuildItems();
+    emit commentsChanged();
+}
+
+void ChangesModel::reanchorComments() {
+    for (reviewcomments::Comment& c : m_comments) {
+        const auto rows = m_rows.constFind(c.path);
+        if (rows == m_rows.constEnd()) c.anchor = reviewcomments::Anchor::Detached;
+        else reviewcomments::reanchor(c, rows->rows);
+    }
+}
+
+QVariantMap ChangesModel::sendMode() const {
+    const QList<reviewcomments::AgentPane> panes = g_env.agentPanes ? g_env.agentPanes() : QList<reviewcomments::AgentPane>{};
+    const auto mode = reviewcomments::SendMode::forAgents(reviewcomments::candidates(panes, m_root));
+    QVariantList agents;
+    for (const reviewcomments::Agent& a : mode.agents) agents << QVariantMap{{"id", a.id}, {"label", a.label}};
+    QString label;
+    switch (mode.kind) {
+    case reviewcomments::SendMode::Copy: label = tr("Copy Comments"); break;
+    case reviewcomments::SendMode::Send: label = tr("Send to %1").arg(mode.agents.first().label); break;
+    case reviewcomments::SendMode::Choose: label = tr("Send to Agent"); break;
+    }
+    static const char* kinds[] = {"copy", "send", "choose"};
+    return {{"kind", QString::fromLatin1(kinds[mode.kind])}, {"label", label}, {"agents", agents}};
+}
+
+QString ChangesModel::commentMessage() const {
+    return reviewcomments::message(m_comments, shownSource().commentIntro());
+}
+
+bool ChangesModel::deliverComments(const QString& agentId) {
+    if (m_comments.isEmpty()) return false;
+    const QString count = reviewcomments::countText(m_comments.size());
+    if (agentId.isEmpty()) {
+        if (!g_env.copyToClipboard) return false;
+        g_env.copyToClipboard(commentMessage());
+        setNote(tr("Copied %1").arg(count));
+    } else {
+        if (!g_env.sendToAgent || !g_env.sendToAgent(agentId, commentMessage())) {
+            setNote(tr("The comments could not be sent; they are still here."));
+            return false;
+        }
+        setNote(tr("Sent %1").arg(count));
+    }
+    m_comments.clear();
+    rebuildItems();
+    emit commentsChanged();
+    return true;
 }
