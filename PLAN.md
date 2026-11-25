@@ -133,7 +133,7 @@ Still open:
 
 - A first look on a real Wayland display; so far everything has been checked
   through offscreen screenshots.
-- The Phase 1 items from the parity check below.
+- Items 10 and 11 below, found by checking the plan against the Mac app.
 
 1. ~~Scaffold per the Omarchy layout: `bin/build`, `bin/test`, `bin/install`,
    PKGBUILD, `.desktop` file, icon, `Theme` and `Translator` classes.~~
@@ -160,6 +160,11 @@ Still open:
 9. ~~Notifications through the freedesktop notification service (mako on
    Omarchy) with an action that focuses the pane; the window is marked urgent
    when an agent needs input.~~
+10. Failed commands join the attention cycle: a non-zero exit in a pane you
+    aren't viewing shows a "Command failed" row in the Agents panel and joins
+    `Ctrl+Shift+J`; it clears when you visit the pane or its next command
+    succeeds. (Today Linux only sends the notification.)
+11. Git branch in the tab title, beside the directory, as on the Mac.
 
 ### Phase 2: Agent features
 
@@ -175,11 +180,8 @@ comments) is being ported from the Mac sources; the panels come after it.
 4. ~~Session Recall: search, deep search inside transcripts, read-only
    preview, resume in the right directory. Local titles for Codex sessions via
    Ollama when installed.~~
-   The Ollama model tag (`gemma4:12b`) is unverified; the Mac app's is
-   Apple-only.
 5. ~~Continue in Fresh Session (handoff files in `.cortland/handoffs/`).~~
-6. Git panel: status, stage, unstage, discard, commit, push, pull. Long
-   pull and push output in a scroller; changed images preview.
+6. Git panel: status, stage, unstage, discard, commit, push, pull.
 7. Changes pane:
    - Uncommitted, This turn, and This session scopes from turn snapshots
      under `refs/worktree/cortland/turns/`, and Rewind with Undo.
@@ -191,65 +193,32 @@ comments) is being ported from the Mac sources; the panels come after it.
 
 ### Phase 3: Files, editor, and the rest
 
-1. Sidebar: Files (git status, hidden-file toggle, refresh), Search, Hosts
-   (from `~/.ssh/config`).
+1. Sidebar: Files (git status, hidden-file toggle, refresh) and Search.
 2. Quick open and the command palette (including skill commands).
-3. Editor:
-   - `$EDITOR`/nvim mode first, since it is nearly free.
-   - Built-in editor with tree-sitter highlighting, live reload with
-     Reload/Keep Mine, Format Document, send selection to an agent,
-     Markdown read mode with wikilinks.
-4. Extensions: the same `extension.toml` manifest and JSON protocol, so
-   extensions work on both platforms; install, enable, update, remove.
-5. Paste an image as a temp-file path; drag files onto a pane.
-6. Keyboard shortcuts overlay (`?` and the palette).
-7. Clicking a file path in a pane opens it in the editor (`:line:column`,
+3. Editor, terminal mode: files open in `$EDITOR`/nvim in a pane. Nearly
+   free, and the Mac app's default.
+4. Clicking a file path in a pane opens it in the editor (`:line:column`,
    `~`, relative paths, and paths wrapped across rows resolved).
-8. Send an editor selection to an agent.
-9. A full Preferences window like the Mac app's (Terminal, Editor, Agents,
+5. Paste an image as a temp-file path; drop files and images on a pane.
+6. A full Preferences window like the Mac app's (Terminal, Editor, Agents,
    Approvals). Today it has Agents and Approvals; the rest is `config.toml`.
+7. Keyboard shortcuts overlay (`?` and the palette).
+8. Hosts in the sidebar (from `~/.ssh/config`, opening an `ssh` session).
+9. Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
+   Mine, Format Document, send a selection to an agent, Markdown read mode
+   with wikilinks.
+10. Extensions: the same `extension.toml` manifest and JSON protocol, so
+    extensions work on both platforms; install, enable, update, remove.
 
 ### Phase 4: Extras and release
 
-1. Arcade panel and games, ported one at a time.
+1. Themes away from Omarchy: `[theme] name` with the four Catppuccin
+   flavors and custom JSON palettes in `~/.config/cortland/themes/`. On
+   Omarchy the default stays "follow the Omarchy theme".
 2. Translations (Omarchy's 50 languages).
-3. README with screenshots, a GitHub release, and a package in
+3. Arcade panel and games, ported one at a time.
+4. README with screenshots, a GitHub release, and a package in
    `omarchy-pkgs`.
-
-## Parity check against the Mac app (2026-11-24)
-
-The phases above were checked against the Mac app's README, CHANGELOG, and
-default `config.toml`, not only against this plan. These are the features
-the Mac app has that the plan didn't list, or that the Linux build is still
-missing. Each is assigned to a phase.
-
-Phase 1 (terminal and agents):
-
-- Git branch in the tab title (the Mac title is cwd plus branch; Linux shows
-  the shell's title or the directory).
-- New tabs open next to the current tab, not at the end.
-- `[behavior]` keys that are read but not implemented: `scroll_on_output`,
-  `scroll_on_keystroke`, `mouse_autohide`, `audible_bell`.
-- Failed commands join the attention cycle: a non-zero exit in a pane you
-  aren't viewing shows a "Command failed" row in the Agents panel and joins
-  `Ctrl+Shift+J`; it clears when you visit the pane or the next command
-  succeeds. Linux only sends the notification today.
-- Session cost history: one line per session snapshot in
-  `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
-- Links that aren't http, https, or mailto ask before opening.
-- Themes off Omarchy: `[theme] name` with the four Catppuccin flavors and
-  custom JSON palettes in `~/.config/cortland/themes/`. On Omarchy the
-  default stays "follow the Omarchy theme".
-
-Phase 2: changed images preview in the git panel, and long pull/push output
-in a scroller (both now listed under item 6).
-
-Phase 3: file-path clicks, send selection to an agent, and the full
-Preferences window (now items 7–9).
-
-Not carried over: `[window] enable_blur` (Hyprland owns blur), Sparkle and
-signing (see below), and the Commands timeline panel, which the Mac app has
-since removed (its data stays available as `pane read --json`).
 
 ## Linux and Omarchy additions
 
@@ -270,6 +239,9 @@ Things the Mac app can't do, all optional and off without Omarchy:
 - Dock bounce (replaced by window urgency and notifications).
 - macOS paths. Logs go to `~/.local/state/cortland/`; config stays in
   `~/.config/cortland/`.
+- `[window] enable_blur`: Hyprland owns blur.
+- The Commands timeline panel, which the Mac app has since removed; its data
+  stays available as `pane read --json`.
 
 ## Testing
 
@@ -302,3 +274,21 @@ Things the Mac app can't do, all optional and off without Omarchy:
   app's hooks and skill), or move to `$XDG_RUNTIME_DIR`. Leaning: keep it.
 - Binary and package name: `cortland` (matching the Mac app's helpers) is
   the leaning.
+
+## Nits, for later
+
+Small gaps against the Mac app, found by checking this plan against its
+README, CHANGELOG, and default `config.toml`. None blocks daily use; pick
+them up between phases.
+
+- [ ] New tabs open next to the current tab, not at the end.
+- [ ] `[behavior]` keys that are accepted but do nothing yet:
+      `scroll_on_output`, `scroll_on_keystroke`, `mouse_autohide`,
+      `audible_bell`.
+- [ ] Links that aren't http, https, or mailto ask before opening.
+- [ ] Session cost history: one line per session snapshot in
+      `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
+- [ ] Git panel: long pull and push output in a height-capped scroller.
+- [ ] Git panel: preview changed images.
+- [ ] Session Recall: confirm the Ollama model tag for Codex titles
+      (`gemma4:12b` is a guess; the Mac app's is Apple-only).
