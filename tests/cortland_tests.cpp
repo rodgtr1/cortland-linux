@@ -2,8 +2,12 @@
 #include <QFile>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QtTest>
 
+#include "agentinstaller.h"
 #include "agentstate.h"
 #include "boxdrawing.h"
 #include "streamscanner.h"
@@ -418,6 +422,99 @@ private slots:
         // handed the question to the person.
         screen = "│ Do you want to proceed?\n│ 1. Yes";
         QTRY_COMPARE_WITH_TIMEOUT(d.state(), AgentStateDetector::Ready, 3000);
+    }
+
+
+    // --- agent installer ----------------------------------------------------------------------
+
+    void installerWritesClaudeAndCodexHooks() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(home + "/.codex");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        write(home + "/.claude/settings.json", "{\n  \"theme\": \"auto\"\n}\n");
+        write(home + "/.codex/config.toml", "[tui]\nx = true\n");
+
+        AgentInstaller installer(home, helpers);
+        QVERIFY(!installer.installed("claude"));
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.install("codex"));
+        QVERIFY(installer.installed("claude"));
+        QVERIFY(installer.installed("codex"));
+        QVERIFY(QFileInfo(home + "/.local/bin/cortland-agent-status").isExecutable());
+
+        QFile settings(home + "/.claude/settings.json");
+        QVERIFY(settings.open(QIODevice::ReadOnly));
+        const QJsonObject s = QJsonDocument::fromJson(settings.readAll()).object();
+        QCOMPARE(s.value("theme").toString(), QString("auto"));  // the person's keys survive
+        const QJsonObject hooks = s.value("hooks").toObject();
+        QCOMPARE(hooks.value("PreToolUse").toArray().size(), 2);  // busy + the edit gate
+        QCOMPARE(hooks.value("Stop").toArray().size(), 2);        // done + telemetry
+        const QJsonObject gate = hooks.value("PreToolUse").toArray()[1].toObject();
+        QCOMPARE(gate.value("matcher").toString(), QString("Edit|Write"));
+        QCOMPARE(gate.value("hooks").toArray()[0].toObject().value("timeout").toInt(), 600);
+
+        QFile codex(home + "/.codex/config.toml");
+        QVERIFY(codex.open(QIODevice::ReadOnly));
+        const QString c = QString::fromUtf8(codex.readAll());
+        QVERIFY(c.startsWith("[features]\nhooks = true\n"));
+        QVERIFY(c.contains("[tui]\nx = true"));
+        QCOMPARE(c.count("[[hooks.Stop]]"), 2);
+        QVERIFY(!c.contains("edit-gate"));  // Codex deliberately has no edit gate
+
+        // A second install changes nothing.
+        const QDateTime before = QFileInfo(settings.fileName()).lastModified();
+        const QString codexBefore = c;
+        QTest::qWait(20);
+        QVERIFY(installer.install("claude"));
+        QVERIFY(installer.install("codex"));
+        QCOMPARE(QFileInfo(settings.fileName()).lastModified(), before);
+        codex.close();
+        QVERIFY(codex.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(codex.readAll()), codexBefore);
+    }
+
+    void installerLeavesBrokenSettingsAlone() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        write(home + "/.claude/settings.json", "[1, 2");
+        AgentInstaller installer(home, helpers);
+        QVERIFY(!installer.install("claude"));
+        QVERIFY(!installer.lastError().isEmpty());
+        QFile f(home + "/.claude/settings.json");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("[1, 2"));
+    }
+
+    void installerWritesThroughSymlinks() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(dir.path() + "/dotfiles");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        write(dir.path() + "/dotfiles/settings.json", "{}");
+        QVERIFY(QFile::link(dir.path() + "/dotfiles/settings.json", home + "/.claude/settings.json"));
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("claude"));
+        QVERIFY(QFileInfo(home + "/.claude/settings.json").isSymLink());
+        QFile target(dir.path() + "/dotfiles/settings.json");
+        QVERIFY(target.open(QIODevice::ReadOnly));
+        QVERIFY(target.readAll().contains("cortland-agent-status"));
+    }
+
+    void installerQuotesOddPaths() {
+        QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/usr/bin/x"), QString("/usr/bin/x"));
+        QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/home/a b/x"), QString("'/home/a b/x'"));
+        QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/it's"), QString("'/it'\\''s'"));
     }
 
 private:

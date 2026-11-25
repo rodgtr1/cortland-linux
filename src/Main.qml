@@ -170,6 +170,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("right") }
     Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("up") }
     Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("down") }
+    Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = true }
     // Jump to the next agent that needs you: waiting for input first, then done.
@@ -261,6 +262,12 @@ ApplicationWindow {
             }
         }
         }
+    }
+
+    PreferencesDialog {
+        id: preferences
+        anchors.centerIn: parent
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
     Dialog {

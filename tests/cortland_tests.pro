@@ -8,6 +8,7 @@ INCLUDEPATH += ../src $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../src/agentinstaller.h \
     ../src/agentstate.h \
     ../src/boxdrawing.h \
     ../src/streamscanner.h \
@@ -21,6 +22,7 @@ HEADERS += \
 
 SOURCES += \
     cortland_tests.cpp \
+    ../src/agentinstaller.cpp \
     ../src/agentstate.cpp \
     ../src/boxdrawing.cpp \
     ../src/streamscanner.cpp \

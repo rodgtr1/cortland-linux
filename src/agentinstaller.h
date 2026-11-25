@@ -1,0 +1,58 @@
+#pragma once
+
+#include <QObject>
+#include <QString>
+#include <QVariantList>
+
+// Wires Claude Code, Codex, and Pi to Cortland: the status and telemetry
+// hooks, Claude Code's edit gate, and Pi's extension (docs/protocol.md §7).
+// The same entries as the Mac app's installer, pointing at helpers copied to
+// ~/.local/bin.
+//
+// Files are written only when their content changes, through any symlink to
+// its target (a dotfiles repo keeps its link). At launch, refresh() replaces
+// helpers that differ from this build's and adds any hook entry the contract
+// has gained, but only for agents already integrated: nothing is created
+// that the person never installed.
+class AgentInstaller : public QObject {
+    Q_OBJECT
+    // [{id, name, detected, installed}] for Preferences.
+    Q_PROPERTY(QVariantList agents READ agents NOTIFY changed)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
+
+public:
+    // `home` and `helperSource` are injectable for tests. helperSource is the
+    // directory holding this build's helpers; empty means next to the app.
+    explicit AgentInstaller(const QString& home = {}, const QString& helperSource = {}, QObject* parent = nullptr);
+
+    QVariantList agents() const;
+    QString lastError() const { return m_lastError; }
+
+    // Installs one agent's integration ("claude", "codex", "pi"); false with
+    // lastError set on failure.
+    Q_INVOKABLE bool install(const QString& agent);
+    bool detected(const QString& agent) const;
+    bool installed(const QString& agent) const;
+    void refresh();
+
+    // Exposed for tests.
+    QString binDirectory() const;
+    static QString shellQuotedIfNeeded(const QString& path);
+    static QString ensureCodexHooksEnabled(const QString& config);
+
+signals:
+    void changed();
+
+private:
+    bool installHelpers();
+    bool installClaude();
+    bool installCodex();
+    bool installPi();
+    bool writeIfChanged(const QString& path, const QByteArray& content);
+    QString helper(const QString& name) const;
+    QString readText(const QString& path) const;
+
+    QString m_home;
+    QString m_helperSource;
+    QString m_lastError;
+};

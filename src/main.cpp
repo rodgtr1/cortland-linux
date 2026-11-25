@@ -11,6 +11,7 @@
 #include <QUrl>
 #include <QtQml>
 
+#include "agentinstaller.h"
 #include "automation.h"
 #include "config.h"
 #include "ipcserver.h"
@@ -42,7 +43,9 @@ int main(int argc, char* argv[]) {
     QCommandLineOption execOpt({"e", "exec"}, "Run COMMAND in the first pane instead of the shell.", "command");
     QCommandLineOption dirOpt({"d", "working-directory"}, "Start the first pane in DIR.", "dir");
     QCommandLineOption scriptOpt("script", "Drive the window with a test script (developer option).", "file");
-    parser.addOptions({execOpt, dirOpt, scriptOpt});
+    QCommandLineOption hooksOpt("install-agent-hooks",
+                                "Install Cortland's hooks for each agent CLI found (claude, codex, pi), then exit.");
+    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt});
 
     // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
     // everything after -e is the command, never Cortland's own options, so
@@ -65,6 +68,23 @@ int main(int argc, char* argv[]) {
         command = commandParts.join(' ');
     }
     if (command.isEmpty() && parser.isSet(execOpt)) command = parser.value(execOpt);  // --exec=CMD
+
+    AgentInstaller agentInstaller;
+    if (parser.isSet(hooksOpt)) {
+        int failures = 0;
+        for (const QString agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")}) {
+            if (!agentInstaller.detected(agent)) {
+                printf("%s: not detected, skipped\n", qPrintable(agent));
+                continue;
+            }
+            const bool ok = agentInstaller.install(agent);
+            printf("%s: %s\n", qPrintable(agent), ok ? "installed" : qPrintable(agentInstaller.lastError()));
+            if (!ok) ++failures;
+        }
+        return failures ? 1 : 0;
+    }
+    // At launch, bring existing integrations up to this build (never create one).
+    if (!parser.isSet(scriptOpt)) agentInstaller.refresh();
 
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
@@ -108,6 +128,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("session", &session);
     engine.rootContext()->setContextProperty("automation", &automation);
     engine.rootContext()->setContextProperty("notifier", &notifier);
+    engine.rootContext()->setContextProperty("agentInstaller", &agentInstaller);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
