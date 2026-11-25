@@ -11,10 +11,19 @@ Rectangle {
     // Whether the sidebar itself is shown, so a hidden Git panel stops refreshing.
     property bool shown: visible
     signal activated(string paneId)
-    signal openFile(string path)
+    signal openFile(string path, int line)
+    signal openTerminal(string directory)
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
 
-    readonly property var titles: ({ agents: qsTr("Agents"), git: qsTr("Git"), worktrees: qsTr("Worktrees") })
+    readonly property var titles: ({ files: qsTr("Files"), agents: qsTr("Agents"), search: qsTr("Search"),
+                                     git: qsTr("Git"), worktrees: qsTr("Worktrees") })
+    readonly property var order: ["agents", "git", "worktrees", "files", "search"]
+
+    // Puts the cursor in the search field, or the tree, once its panel shows.
+    function focusPanel() {
+        if (panel === "search") searchPanel.focusField()
+        else if (panel === "files") filesPanel.focusTree()
+    }
 
     Rectangle {
         id: header
@@ -37,7 +46,7 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        currentIndex: sidebar.panel === "git" ? 1 : sidebar.panel === "worktrees" ? 2 : 0
+        currentIndex: Math.max(0, sidebar.order.indexOf(sidebar.panel))
 
         AgentsPanel {
             onActivated: (paneId) => sidebar.activated(paneId)
@@ -45,12 +54,23 @@ Rectangle {
         GitPanel {
             directory: sidebar.directory
             shown: sidebar.shown && sidebar.panel === "git"
-            onOpenFile: (path) => sidebar.openFile(path)
+            onOpenFile: (path) => sidebar.openFile(path, 0)
             onShowChanges: (root, sourceKind, defaultBranch, path) =>
                 sidebar.showChanges(root, sourceKind, defaultBranch, path)
         }
         WorktreesPanel {
             directory: sidebar.directory
+        }
+        FilesPanel {
+            id: filesPanel
+            directory: sidebar.directory
+            shown: sidebar.shown && sidebar.panel === "files"
+            onOpenFile: (path) => sidebar.openFile(path, 0)
+            onOpenTerminal: (directory) => sidebar.openTerminal(directory)
+        }
+        SearchPanel {
+            id: searchPanel
+            onOpenFile: (path, line) => sidebar.openFile(path, line)
         }
     }
 }

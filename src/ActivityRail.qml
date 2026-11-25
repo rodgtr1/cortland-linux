@@ -19,10 +19,18 @@ Rectangle {
     // Stroked 24x24 outlines, tinted by rewriting the stroke color.
     readonly property var panels: [
         {
+            id: "files", tip: qsTr("Files (Ctrl+Shift+E)"),
+            svg: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
+        },
+        {
             id: "agents", tip: qsTr("Agents (Ctrl+Shift+A)"),
             svg: '<path d="M10 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z"/>'
                  + '<path d="M18.5 14.5c.3 1.9 1 2.6 2.9 2.9-1.9.3-2.6 1-2.9 2.9-.3-1.9-1-2.6-2.9-2.9 1.9-.3 2.6-1 2.9-2.9z"/>'
                  + '<path d="M18 2.5c.2 1.3.7 1.8 2 2-1.3.2-1.8.7-2 2-.2-1.3-.7-1.8-2-2 1.3-.2 1.8-.7 2-2z"/>'
+        },
+        {
+            id: "search", tip: qsTr("Search (Ctrl+Shift+Alt+F)"),
+            svg: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>'
         },
         {
             id: "git", tip: qsTr("Git (Ctrl+Shift+G)"),

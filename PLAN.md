@@ -12,12 +12,13 @@ the reference for behavior; none of its UI code ports directly.
 ## Where we left off (2026-11-25)
 
 Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
-panel, turn snapshots, and the changes pane landed on 2026-11-25; the next
-session starts Phase 3 with the Files and Search sidebar. Build with
-`bin/build`, run `build/cortland`, test with `bin/test` (four suites, 319
-tests), install to the launcher with `bin/install`. The installed
-`/usr/bin/cortland` is still the 2026-11-24 build, so the launcher has none
-of the Git panel or changes pane work until `bin/install` runs again.
+panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
+has started: the Files and Search panels are in. Next is quick open and the
+command palette. Build with `bin/build`, run `build/cortland`, test with
+`bin/test` (four suites, 329 tests), install to the launcher with
+`bin/install`. The installed `/usr/bin/cortland` is still the 2026-11-24
+build, so the launcher has none of the Git panel, changes pane, or Files and
+Search work until `bin/install` runs again.
 
 Notes from testing on the real machine:
 
@@ -108,6 +109,7 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⌘[` / `⌘]` | `Ctrl+Shift+[` / `Ctrl+Shift+]` | Focus previous / next pane |
 | `⌘F` | `Ctrl+Shift+F` | Find in the pane's scrollback |
 | `⇧⌘E` / `⇧⌘G` / `⇧⌘F` | `Ctrl+Shift+E` / `Ctrl+Shift+G` / `Ctrl+Shift+Alt+F` | Files / Git / Search panel |
+| `⇧⌘.` | `Ctrl+Shift+.` | Show / hide hidden files |
 | `⇧⌘M` | `Ctrl+Shift+M` | Markdown: reader / editor |
 | `⇧⌥F` | `Ctrl+Shift+Alt+I` | Format Document |
 | `⌘,` | `Ctrl+,` | Preferences |
@@ -232,7 +234,19 @@ selectable text view as on the Mac; Ctrl+Enter sends.
 
 ### Phase 3: Files, editor, and the rest
 
-1. Sidebar: Files (git status, hidden-file toggle, refresh) and Search.
+**Status (2026-11-25):** item 1 is built and tested. The Files panel
+(`src/filetreemodel`, `FilesPanel.qml`, `Ctrl+Shift+E`) shows the focused
+pane's repository, or its folder outside one. Folders load as they open,
+gitignored and hidden entries are dimmed when hidden files are on
+(`Ctrl+Shift+.`, saved as `[editor] show_hidden_files`), and inotify
+watches the open folders. Search (`src/searchmodel`, `SearchPanel.qml`,
+`Ctrl+Shift+Alt+F`) runs ripgrep, or grep without it, and stops at 1000
+matches or 8 seconds, saying so. Files open in `$EDITOR` in a new tab,
+search results at their line (`+N`). The Mac's single "Open in Finder" item
+is several here: Open Terminal Here, Show in File Manager (through
+`org.freedesktop.FileManager1`), and Copy Path / Copy Relative Path.
+
+1. ~~Sidebar: Files (git status, hidden-file toggle, refresh) and Search.~~
 2. Quick open and the command palette (including skill commands).
 3. Editor, terminal mode: files open in `$EDITOR`/nvim in a pane. Nearly
    free, and the Mac app's default.

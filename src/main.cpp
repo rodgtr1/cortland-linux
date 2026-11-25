@@ -21,8 +21,11 @@
 #include "automation.h"
 #include "changesmodel.h"
 #include "config.h"
+#include "desktop.h"
+#include "filetreemodel.h"
 #include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
+#include "searchmodel.h"
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
@@ -227,6 +230,16 @@ int main(int argc, char* argv[]) {
     // Declared before the engine so it outlives every binding that reads it.
     WorktreeModel worktreeModel;
     GitPanelModel gitModel;
+    FileTreeModel fileTree;
+    SearchModel searchModel;
+    Desktop desktop;
+    // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
+    auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
+    QObject::connect(&config, &Config::changed, &fileTree, applyEditor);
+    applyEditor();
+    // Search follows the tree's root: the repository, or the folder outside one.
+    QObject::connect(&fileTree, &FileTreeModel::rootChanged, &searchModel,
+                     [&] { searchModel.setDirectory(fileTree.root()); });
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
@@ -242,6 +255,9 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("recall", &recall);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("gitModel", &gitModel);
+    engine.rootContext()->setContextProperty("fileTree", &fileTree);
+    engine.rootContext()->setContextProperty("searchModel", &searchModel);
+    engine.rootContext()->setContextProperty("desktop", &desktop);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));

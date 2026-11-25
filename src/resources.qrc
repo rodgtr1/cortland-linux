@@ -7,6 +7,8 @@
         <file alias="Sidebar.qml">Sidebar.qml</file>
         <file alias="WorktreesPanel.qml">WorktreesPanel.qml</file>
         <file alias="GitPanel.qml">GitPanel.qml</file>
+        <file alias="FilesPanel.qml">FilesPanel.qml</file>
+        <file alias="SearchPanel.qml">SearchPanel.qml</file>
         <file alias="ChangesPane.qml">ChangesPane.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>

@@ -10,6 +10,8 @@ HEADERS += \
     ../src/changesmodel.h \
     ../src/gitdiff.h \
     ../src/gitpanelmodel.h \
+    ../src/filetreemodel.h \
+    ../src/searchmodel.h \
     ../src/gitservice.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
@@ -23,6 +25,8 @@ SOURCES += \
     ../src/changesmodel.cpp \
     ../src/gitdiff.cpp \
     ../src/gitpanelmodel.cpp \
+    ../src/filetreemodel.cpp \
+    ../src/searchmodel.cpp \
     ../src/gitservice.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \

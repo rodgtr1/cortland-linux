@@ -2,7 +2,8 @@
 // from the Mac app's GitServiceTests, GitDiscardChangesTests, GitFileItemTests,
 // GitOptimisticStagingTests, MergeConflictParserTests, InlineDiffRendererTests,
 // ChangesReviewCommentsTests, GitWatchFilterTests, GitStatusModelTests, TurnSnapshot*Tests,
-// ChangesOnAgentDoneTests, and AgentDashboardTurnFilesTests. Repository tests
+// ChangesOnAgentDoneTests, AgentDashboardTurnFilesTests, and the Files and Search
+// sidebar panels (FileTreeNode, GitIgnoreChecker, SearchPanel summaries). Repository tests
 // run real git in throwaway repositories under QTemporaryDir, with the user's
 // global and system git config hidden so a signing or alias setting cannot
 // change the outcome.
@@ -11,7 +12,11 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QUuid>
 
@@ -19,12 +24,14 @@
 
 #include "changes.h"
 #include "changesmodel.h"
+#include "filetreemodel.h"
 #include "gitdiff.h"
 #include "gitpanelmodel.h"
 #include "gitservice.h"
 #include "gitwatch.h"
 #include "mergeconflicts.h"
 #include "reviewcomments.h"
+#include "searchmodel.h"
 #include "turnsnapshots.h"
 #include "turncoordinator.h"
 
@@ -2952,6 +2959,333 @@ private slots:
         QVERIFY(turns::ChangedFilesStore::compute(a, r.path, QDateTime(), QDateTime::currentDateTimeUtc(), service).files.isEmpty());
         QVERIFY(turns::ChangedFilesStore::compute(a, r.path, started.addSecs(60), QDateTime::currentDateTimeUtc(), service).files.isEmpty());
         QVERIFY(turns::ChangedFilesStore::compute(newPane(), r.path, started, QDateTime::currentDateTimeUtc(), service).files.isEmpty());
+    }
+
+    // --- the Files panel -----------------------------------------------------------------
+
+    static QStringList names(const QVector<filetree::Entry>& entries) {
+        QStringList out;
+        for (const auto& e : entries) out << e.name;
+        return out;
+    }
+    static QStringList treeRows(const FileTreeModel& m) {
+        QStringList out;
+        for (int i = 0; i < m.rowCount(); ++i) {
+            const QModelIndex at = m.index(i);
+            out << QString(at.data(FileTreeModel::DepthRole).toInt() * 2, ' ') + at.data(FileTreeModel::NameRole).toString()
+                       + (at.data(FileTreeModel::ExpandedRole).toBool() ? "/" : "");
+        }
+        return out;
+    }
+    static void seedTree(const Repo& r) {
+        r.write("src/main.cpp", "int main() {}\n");
+        r.write("src/lib/util.cpp", "\n");
+        r.write("Docs/guide.md", "# guide\n");
+        r.write("build/out.o", "x");
+        r.write("README.md", "hi\n");
+        r.write("app.log", "log\n");
+        r.write("b.txt", "b\n");
+        r.write(".env", "SECRET=1\n");
+        r.write(".gitignore", "build/\n*.log\n");
+    }
+
+    void fileTreeMatchesIgnoredPaths() {
+        const filetree::IgnoredSet ignored{"build/", "app.log", "deep/nested/"};
+        QVERIFY(filetree::isIgnored(ignored, "build"));
+        QVERIFY(filetree::isIgnored(ignored, "build/out.o"));
+        QVERIFY(filetree::isIgnored(ignored, "app.log"));
+        QVERIFY(filetree::isIgnored(ignored, "deep/nested/x/y.txt"));
+        QVERIFY(!filetree::isIgnored(ignored, "deep"));
+        QVERIFY(!filetree::isIgnored(ignored, "buildx"));
+        QVERIFY(!filetree::isIgnored(ignored, "src/build.cpp"));
+        QVERIFY(!filetree::isIgnored({}, "anything"));
+    }
+
+    void fileTreeScanSortsAndFilters() {
+        Repo r;
+        seedTree(r);
+        QVERIFY(QFile::link(r.file("src"), r.file("srclink")));
+        const auto ignored = filetree::loadIgnored(r.path);
+        QVERIFY(ignored.has_value());
+        QVERIFY(ignored->contains("build/"));
+        QVERIFY(ignored->contains("app.log"));
+        QVERIFY(!filetree::loadIgnored(QDir::tempPath() + "/no-such-dir-cortland").has_value());
+
+        // Folders first (a link to one counts), then names ignoring case.
+        const auto shown = filetree::scan(r.path, r.path, false, *ignored);
+        QCOMPARE(names(shown), (QStringList{"Docs", "src", "srclink", "b.txt", "README.md"}));
+        QVERIFY(shown[2].directory);
+        QCOMPARE(shown[2].path, r.file("srclink"));
+
+        // With hidden files on, hidden and ignored entries come back, flagged.
+        const auto all = filetree::scan(r.path, r.path, true, *ignored);
+        QCOMPARE(names(all), (QStringList{".git", "build", "Docs", "src", "srclink", ".env", ".gitignore", "app.log",
+                                          "b.txt", "README.md"}));
+        QVERIFY(all[0].hidden);
+        QVERIFY(all[1].ignored && !all[1].hidden);
+        QVERIFY(all[7].ignored);
+        QVERIFY(!all[2].ignored && !all[2].hidden);
+
+        // Only folders in `expanded` open.
+        const auto rows = filetree::build(r.path, {r.file("src"), r.file("src/lib"), r.file("Docs/none")}, false, *ignored);
+        QStringList flat;
+        for (const auto& row : rows) flat << QString(row.depth * 2, ' ') + row.entry.name;
+        QCOMPARE(flat, (QStringList{"Docs", "src", "  lib", "    util.cpp", "  main.cpp", "srclink", "b.txt", "README.md"}));
+    }
+
+    void fileTreeModelOpensAndClosesFolders() {
+        Repo r;
+        seedTree(r);
+        FileTreeModel m;
+        QSignalSpy roots(&m, &FileTreeModel::rootChanged);
+        m.setDirectory(r.file("src/lib"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.root(), r.path, 5000);
+        m.waitForIdle();
+        QCOMPARE(roots.count(), 1);
+        QCOMPARE(m.rootName(), QFileInfo(r.path).fileName());
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src", "b.txt", "README.md"}));
+
+        m.toggle(1);
+        m.waitForIdle();
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src/", "  lib", "  main.cpp", "b.txt", "README.md"}));
+        QCOMPARE(m.parentRow(3), 1);
+        QCOMPARE(m.parentRow(1), -1);
+        QCOMPARE(m.relativePath(r.file("src/main.cpp")), QString("src/main.cpp"));
+
+        // Opening a folder inserts its rows; the rest stay where they were.
+        QSignalSpy inserted(&m, &QAbstractItemModel::rowsInserted);
+        QSignalSpy reset(&m, &QAbstractItemModel::modelReset);
+        m.expand(r.file("src/lib"));
+        m.waitForIdle();
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src/", "  lib/", "    util.cpp", "  main.cpp", "b.txt", "README.md"}));
+        QCOMPARE(inserted.count(), 1);
+        QCOMPARE(inserted[0][1].toInt(), 3);
+        QCOMPARE(reset.count(), 0);
+
+        // Closing is immediate, and remembers the folders inside.
+        m.collapse(r.file("src"));
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src", "b.txt", "README.md"}));
+        m.waitForIdle();
+        m.expand(r.file("src"));
+        m.waitForIdle();
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src/", "  lib/", "    util.cpp", "  main.cpp", "b.txt", "README.md"}));
+
+        // Hidden files on: dimmed entries appear.
+        m.setShowHidden(true);
+        m.waitForIdle();
+        QVERIFY(m.rowOf(r.file(".env")) >= 0);
+        QVERIFY(m.index(m.rowOf(r.file("build"))).data(FileTreeModel::IgnoredRole).toBool());
+        QVERIFY(m.index(m.rowOf(r.file(".env"))).data(FileTreeModel::HiddenRole).toBool());
+        m.setShowHidden(false);
+        m.waitForIdle();
+        QCOMPARE(m.rowOf(r.file(".env")), -1);
+
+        // Another project, then back: its open folders come back with it.
+        Repo other;
+        other.write("x.txt", "x\n");
+        m.setDirectory(other.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.root(), other.path, 5000);
+        m.waitForIdle();
+        QCOMPARE(treeRows(m), (QStringList{"x.txt"}));
+        m.setDirectory(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.root(), r.path, 5000);
+        m.waitForIdle();
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src/", "  lib/", "    util.cpp", "  main.cpp", "b.txt", "README.md"}));
+
+        m.collapseAll();
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src", "b.txt", "README.md"}));
+
+        // Outside a repository, the folder itself is the root.
+        QTemporaryDir plain;
+        const QString plainPath = QFileInfo(plain.path()).canonicalFilePath();
+        QFile f(plainPath + "/only.txt");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        m.setDirectory(plainPath);
+        QTRY_COMPARE_WITH_TIMEOUT(m.root(), plainPath, 5000);
+        m.waitForIdle();
+        QCOMPARE(treeRows(m), (QStringList{"only.txt"}));
+    }
+
+    void fileTreeModelRevealsAFile() {
+        Repo r;
+        seedTree(r);
+        FileTreeModel m;
+        m.setRoot(r.path);
+        m.waitForIdle();
+        QSignalSpy revealed(&m, &FileTreeModel::revealed);
+        m.reveal(r.file("src/lib/util.cpp"));
+        m.waitForIdle();
+        QCOMPARE(revealed.count(), 1);
+        QCOMPARE(revealed[0][0].toInt(), m.rowOf(r.file("src/lib/util.cpp")));
+        QCOMPARE(treeRows(m), (QStringList{"Docs", "src/", "  lib/", "    util.cpp", "  main.cpp", "b.txt", "README.md"}));
+        // Already showing: answered at once.
+        m.reveal(r.file("src/main.cpp"));
+        QCOMPARE(revealed.count(), 2);
+        // An ignored file can't show, and a path elsewhere is not followed.
+        m.reveal(r.file("build/out.o"));
+        m.waitForIdle();
+        m.reveal("/etc/hostname");
+        m.waitForIdle();
+        QCOMPARE(revealed.count(), 2);
+    }
+
+    void fileTreeModelFollowsTheDisk() {
+        Repo r;
+        seedTree(r);
+        FileTreeModel m;
+        m.setRoot(r.path);
+        m.expand(r.file("src"));
+        m.waitForIdle();
+        const int before = m.rowCount();
+        r.write("src/added.cpp", "\n");
+        QTRY_VERIFY_WITH_TIMEOUT(m.rowOf(r.file("src/added.cpp")) >= 0, 5000);
+        QCOMPARE(m.rowCount(), before + 1);
+        // Editing a file's contents changes nothing shown.
+        QSignalSpy removed(&m, &QAbstractItemModel::rowsRemoved);
+        r.write("src/main.cpp", "int main() { return 1; }\n");
+        r.remove("b.txt");
+        QTRY_COMPARE_WITH_TIMEOUT(m.rowOf(r.file("b.txt")), -1, 5000);
+        QCOMPARE(removed.count(), 1);
+        // A newly ignored folder drops out with the next refresh.
+        r.write("dist/bundle.js", "x");
+        QTRY_VERIFY_WITH_TIMEOUT(m.rowOf(r.file("dist")) >= 0, 5000);
+        r.write(".gitignore", "build/\n*.log\ndist/\n");
+        m.refresh();
+        m.waitForIdle();
+        QCOMPARE(m.rowOf(r.file("dist")), -1);
+    }
+
+    void fileTreeModelWaitsWhileHidden() {
+        Repo r;
+        seedTree(r);
+        FileTreeModel m;
+        m.setPanelVisible(false);
+        m.setRoot(r.path);
+        m.waitForIdle();
+        QCOMPARE(m.rowCount(), 0);
+        m.setPanelVisible(true);
+        m.waitForIdle();
+        QCOMPARE(m.rowCount(), 4);
+    }
+
+    // --- the Search panel ----------------------------------------------------------------
+
+    void searchParsesRipgrepAndGrepLines() {
+        const QByteArray match =
+            R"({"type":"match","data":{"path":{"text":"/p/a.txt"},"lines":{"text":"  héllo wörld\n"},"line_number":7,"absolute_offset":0,"submatches":[{"match":{"text":"wörld"},"start":9,"end":15}]}})";
+        const auto m = search::parseRipgrepLine(match);
+        QVERIFY(m.has_value());
+        QCOMPARE(m->path, QString("/p/a.txt"));
+        QCOMPARE(m->line, 7);
+        QCOMPARE(m->text, QString("héllo wörld"));
+        QCOMPARE(m->text.mid(m->start, m->length), QString("wörld"));
+        QVERIFY(!search::parseRipgrepLine(R"({"type":"begin","data":{"path":{"text":"/p/a.txt"}}})"));
+        QVERIFY(!search::parseRipgrepLine(R"({"type":"match","data":{"path":{"bytes":"AAA="},"lines":{"text":"x"},"line_number":1}})"));
+
+        // A minified line is cut to a window around the match.
+        const QString longLine = QString(5000, 'a') + "NEEDLE" + QString(5000, 'b');
+        const QByteArray longJson = QJsonDocument(QJsonObject{
+            {"type", "match"},
+            {"data", QJsonObject{{"path", QJsonObject{{"text", "/p/min.js"}}},
+                                 {"lines", QJsonObject{{"text", longLine}}},
+                                 {"line_number", 1},
+                                 {"submatches", QJsonArray{QJsonObject{{"start", 5000}, {"end", 5006}}}}}}}).toJson(QJsonDocument::Compact);
+        const auto cut = search::parseRipgrepLine(longJson);
+        QVERIFY(cut.has_value());
+        QVERIFY(cut->text.size() <= 241);
+        QVERIFY(cut->text.startsWith(QStringLiteral("…")));
+        QCOMPARE(cut->text.mid(cut->start, cut->length), QString("NEEDLE"));
+
+        const auto g = search::parseGrepLine(QByteArray("/p/we:ird.txt\0" "12:\tlet needle = 1", sizeof("/p/we:ird.txt\0" "12:\tlet needle = 1") - 1), "needle");
+        QVERIFY(g.has_value());
+        QCOMPARE(g->path, QString("/p/we:ird.txt"));
+        QCOMPARE(g->line, 12);
+        QCOMPARE(g->text, QString("let needle = 1"));
+        QCOMPARE(g->text.mid(g->start, g->length), QString("needle"));
+        QVERIFY(!search::parseGrepLine("no nul here:1:x", "x"));
+    }
+
+    void searchGroupsAndSummarizes() {
+        const QVector<search::Match> matches{{"/p/b10.txt", 3, 0, 1, "x"}, {"/p/b2.txt", 9, 0, 1, "x"},
+                                             {"/p/b2.txt", 1, 0, 1, "x"}, {"/p/A.txt", 5, 0, 1, "x"}};
+        const auto files = search::group(matches);
+        QCOMPARE(files.size(), 3);
+        QCOMPARE(files[0].path, QString("/p/A.txt"));
+        QCOMPARE(files[1].path, QString("/p/b2.txt"));
+        QCOMPARE(files[1].matches.first().line, 1);
+        QCOMPARE(files[2].path, QString("/p/b10.txt"));
+
+        using search::Outcome;
+        QCOMPARE(search::summary(2, 3, Outcome::Complete), QString("2 files, 3 matches"));
+        QCOMPARE(search::summary(1, 1, Outcome::Complete), QString("1 file, 1 match"));
+        QCOMPARE(search::summary(0, 0, Outcome::Complete), QString("No results"));
+        QCOMPARE(search::summary(90, 1000, Outcome::CappedAtLimit), QString("90 files, first 1000 matches (limit reached)"));
+        QCOMPARE(search::summary(1, 4, Outcome::StoppedByTimeout), QString("Stopped after 8s: 1 file, 4 matches so far"));
+        QCOMPARE(search::summary(0, 0, Outcome::StoppedByTimeout), QString("Stopped after 8s: no matches yet"));
+        QCOMPARE(search::summary(0, 0, Outcome::Failed), QString("Search failed"));
+    }
+
+    void searchModelFindsMatchesWithEitherBackend() {
+        Repo r;
+        r.write("src/one.cpp", "alpha\nneedle here\nbeta needle\n");
+        r.write("two.md", "a needle\n");
+        r.write("app.log", "needle in a log\n");
+        r.write(".gitignore", "*.log\n");
+        r.write("none.txt", "nothing\n");
+
+        const QString rg = QStandardPaths::findExecutable("rg");
+        const QString grep = QStandardPaths::findExecutable("grep");
+        for (const bool useRipgrep : {true, false}) {
+            if (useRipgrep && rg.isEmpty()) continue;
+            SearchModel m;
+            m.setProgram(useRipgrep ? rg : grep, useRipgrep);
+            m.setDirectory(r.path);
+            QSignalSpy done(&m, &SearchModel::finished);
+            m.setQuery("needle");
+            QVERIFY(done.wait(5000));
+            // ripgrep honors .gitignore; grep doesn't.
+            const int files = useRipgrep ? 2 : 3;
+            QCOMPARE(m.rowCount(), files);
+            QCOMPARE(m.status(), QString("%1 files, %2 matches").arg(files).arg(useRipgrep ? 3 : 4));
+            const int one = useRipgrep ? 0 : 1;
+            const QModelIndex at = m.index(one);
+            QCOMPARE(at.data(SearchModel::RelativePathRole).toString(), QString("src/one.cpp"));
+            QCOMPARE(at.data(SearchModel::FileNameRole).toString(), QString("one.cpp"));
+            QCOMPARE(at.data(SearchModel::LineRole).toInt(), 2);
+            QCOMPARE(at.data(SearchModel::CountRole).toInt(), 2);
+            QCOMPARE(at.data(SearchModel::TextRole).toString(), QString("needle here"));
+            QCOMPARE(at.data(SearchModel::StartRole).toInt(), 0);
+            QCOMPARE(at.data(SearchModel::LengthRole).toInt(), 6);
+
+            m.setQuery("zzz-not-there");
+            QVERIFY(done.wait(5000));
+            QCOMPARE(m.rowCount(), 0);
+            QCOMPARE(m.status(), QString("No results"));
+
+            m.setQuery("   ");
+            QCOMPARE(m.rowCount(), 0);
+            QCOMPARE(m.status(), QString("Type to search files"));
+        }
+    }
+
+    void searchModelStopsAtTheCap() {
+        if (QStandardPaths::findExecutable("rg").isEmpty()) QSKIP("ripgrep isn't installed");
+        Repo r;
+        QByteArray tenLines;
+        for (int i = 0; i < 10; ++i) tenLines += "hit\n";
+        for (int i = 0; i < 120; ++i) r.write(QString("f%1.txt").arg(i), tenLines);
+        SearchModel m;
+        m.setDirectory(r.path);
+        QSignalSpy done(&m, &SearchModel::finished);
+        m.setQuery("hit");
+        m.searchNow();
+        QVERIFY(done.wait(8000));
+        QVERIFY2(m.status().endsWith("(limit reached)"), qPrintable(m.status()));
+        QVERIFY(m.status().contains("first 1000 matches"));
+        // A new query drops the old rows at once.
+        m.setQuery("");
+        QCOMPARE(m.rowCount(), 0);
     }
 };
 

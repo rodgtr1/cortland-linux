@@ -21,6 +21,9 @@ HEADERS += \
     src/gitbranch.h \
     src/gitwatch.h \
     src/gitpanelmodel.h \
+    src/filetreemodel.h \
+    src/searchmodel.h \
+    src/desktop.h \
     src/gitservice.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
@@ -62,6 +65,9 @@ SOURCES += \
     src/gitbranch.cpp \
     src/gitwatch.cpp \
     src/gitpanelmodel.cpp \
+    src/filetreemodel.cpp \
+    src/searchmodel.cpp \
+    src/desktop.cpp \
     src/gitservice.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \

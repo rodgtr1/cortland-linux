@@ -227,7 +227,15 @@ background_grace_seconds = 0
 bool Config::setString(const QString& section, const QString& key, const QString& value) {
     QString escaped = value;
     escaped.replace("\\", "\\\\").replace("\"", "\\\"");
-    const QString line = key + " = \"" + escaped + "\"";
+    return setRaw(section, key, "\"" + escaped + "\"");
+}
+
+bool Config::setBool(const QString& section, const QString& key, bool value) {
+    return setRaw(section, key, value ? "true" : "false");
+}
+
+bool Config::setRaw(const QString& section, const QString& key, const QString& value) {
+    const QString line = key + " = " + value;
     QFile f(m_path);
     QStringList lines;
     if (f.open(QIODevice::ReadOnly)) lines = QString::fromUtf8(f.readAll()).split('\n');

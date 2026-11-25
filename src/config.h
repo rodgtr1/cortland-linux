@@ -66,6 +66,7 @@ public:
     // Sets one string key by editing just its line (adding the section or key
     // when missing), so comments and the rest of the file stay as written.
     Q_INVOKABLE bool setString(const QString& section, const QString& key, const QString& value);
+    Q_INVOKABLE bool setBool(const QString& section, const QString& key, bool value);
 
     static QString defaultText();
     // Parses TOML into nested maps; returns false (and sets `error`) on a
@@ -77,6 +78,7 @@ signals:
     void errorChanged();
 
 private:
+    bool setRaw(const QString& section, const QString& key, const QString& value);
     void reload();
     void watch();
     QString str(const char* section, const char* key, const QString& fallback) const;

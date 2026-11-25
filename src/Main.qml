@@ -262,6 +262,18 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("agents") }
     Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("git") }
+    Shortcut { sequence: "Ctrl+Shift+E"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("files"); if (win.sidebarVisible) sidebar.focusPanel() } }
+    // Search always shows and focuses its field: the shortcut is how you search again.
+    Shortcut {
+        sequence: "Ctrl+Shift+Alt+F"
+        context: Qt.ApplicationShortcut
+        onActivated: { win.sidebarPanel = "search"; win.sidebarVisible = true; sidebar.focusPanel() }
+    }
+    Shortcut {
+        sequences: ["Ctrl+Shift+.", "Ctrl+>"]
+        context: Qt.ApplicationShortcut
+        onActivated: config.setBool("editor", "show_hidden_files", !fileTree.showHidden)
+    }
     // Jump to the next agent that needs you: waiting for input first, then done.
     Shortcut {
         sequence: "Ctrl+Shift+J"
@@ -354,13 +366,15 @@ ApplicationWindow {
             }
 
             Sidebar {
+                id: sidebar
                 visible: win.sidebarVisible
                 Layout.preferredWidth: win.sidebarWidth
                 Layout.fillHeight: true
                 panel: win.sidebarPanel
                 directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
-                onOpenFile: (path) => win.openInEditor(path)
+                onOpenFile: (path, line) => win.openInEditor(path, line)
+                onOpenTerminal: (directory) => win.openTab(null, directory, "")
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
 
@@ -421,11 +435,13 @@ ApplicationWindow {
         }
     }
 
-    // A file in the person's $EDITOR (nvim when unset), in a new tab beside it.
-    function openInEditor(path) {
+    // A file in the person's $EDITOR (nvim when unset), in a new tab beside
+    // it; at `line` when given, with the `+N` that vi, nano, emacs and
+    // helix all take.
+    function openInEditor(path, line) {
         const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
         const dir = path.substring(0, path.lastIndexOf("/")) || "/"
-        win.openTab(null, dir, "${EDITOR:-nvim} " + quoted)
+        win.openTab(null, dir, "${EDITOR:-nvim} " + (line > 0 ? "+" + line + " " : "") + quoted)
     }
 
     // A changes pane on `root` ({sourceKind, defaultBranch, focusPath,
