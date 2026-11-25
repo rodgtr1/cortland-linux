@@ -1,0 +1,882 @@
+#include "terminalview.h"
+
+#include "boxdrawing.h"
+#include "keymap.h"
+#include "ptyprocess.h"
+#include "theme.h"
+
+#include <QClipboard>
+#include <QCursor>
+#include <QDir>
+#include <QFontMetricsF>
+#include <QGuiApplication>
+#include <QInputMethodEvent>
+#include <QQuickWindow>
+#include <QRegularExpression>
+#include <QSGFlatColorMaterial>
+#include <QSGGeometryNode>
+#include <QSGTextNode>
+#include <QSGVertexColorMaterial>
+#include <QTextLayout>
+#include <QUrl>
+#include <cmath>
+
+namespace {
+
+struct Quad {
+    QRectF rect;
+    QRgb color;
+    qreal alpha = 1.0;
+};
+
+QSGGeometryNode* newGeometryNode() {
+    auto* node = new QSGGeometryNode;
+    auto* geometry = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), 0);
+    geometry->setDrawingMode(QSGGeometry::DrawTriangles);
+    node->setGeometry(geometry);
+    node->setFlag(QSGNode::OwnsGeometry);
+    node->setMaterial(new QSGVertexColorMaterial);
+    node->setFlag(QSGNode::OwnsMaterial);
+    return node;
+}
+
+void fillGeometry(QSGGeometryNode* node, const std::vector<Quad>& quads) {
+    QSGGeometry* g = node->geometry();
+    g->allocate(int(quads.size() * 6));
+    auto* v = g->vertexDataAsColoredPoint2D();
+    for (const Quad& q : quads) {
+        // The vertex color material expects premultiplied alpha.
+        const qreal a = q.alpha;
+        const uchar r = uchar(qRed(q.color) * a), gr = uchar(qGreen(q.color) * a),
+                    b = uchar(qBlue(q.color) * a), al = uchar(255 * a);
+        const float x0 = float(q.rect.left()), y0 = float(q.rect.top());
+        const float x1 = float(q.rect.right()), y1 = float(q.rect.bottom());
+        v[0].set(x0, y0, r, gr, b, al);
+        v[1].set(x1, y0, r, gr, b, al);
+        v[2].set(x0, y1, r, gr, b, al);
+        v[3].set(x1, y0, r, gr, b, al);
+        v[4].set(x1, y1, r, gr, b, al);
+        v[5].set(x0, y1, r, gr, b, al);
+        v += 6;
+    }
+    node->markDirty(QSGNode::DirtyGeometry);
+}
+
+// The scene-graph state of one view, owned by the scene graph so it is freed
+// with it on the render thread.
+class RootNode : public QSGNode {
+public:
+    struct Row {
+        QSGTextNode* node = nullptr;
+        quint64 key = 0;
+    };
+    QSGGeometryNode* background = nullptr;
+    QSGNode* text = nullptr;
+    QSGGeometryNode* foreground = nullptr;
+    QSGTextNode* preedit = nullptr;
+    std::vector<Row> rows;
+};
+
+quint64 mix(quint64 h, quint64 v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+// True for text that should draw as emoji: anything in the emoji blocks, or a
+// sequence joined by ZWJ, a variation selector, skin tones, or flag letters.
+bool isEmoji(const QString& text) {
+    for (char32_t cp : text.toUcs4()) {
+        if (cp == 0x200D || cp == 0xFE0F) return true;
+        if (cp >= 0x1F000 && cp <= 0x1FAFF) return true;
+        if (cp >= 0x2600 && cp <= 0x27BF && text.size() > 1) return true;
+    }
+    return false;
+}
+
+const QRegularExpression& urlPattern() {
+    static const QRegularExpression re(R"re((?:https?|ftp|file)://[^\s<>"'`]+)re");
+    return re;
+}
+
+} // namespace
+
+TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
+    setFlag(ItemHasContents, true);
+    setFlag(ItemAcceptsInputMethod, true);
+    setFlag(ItemIsFocusScope, true);
+    setAcceptedMouseButtons(Qt::AllButtons);
+    setAcceptHoverEvents(true);
+    setActiveFocusOnTab(false);
+    setCursor(Qt::IBeamCursor);
+
+    m_font = QFont(QStringLiteral("monospace"));
+    m_font.setStyleHint(QFont::Monospace);
+    m_font.setFixedPitch(true);
+    m_font.setPointSizeF(m_baseFontSize);
+    m_font.setKerning(false);
+
+    m_blinkTimer.setInterval(600);
+    connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
+        m_blinkOn = !m_blinkOn;
+        ++m_cursorBlinkGeneration;
+        update();
+    });
+
+    m_core = new TerminalCore(m_cols, m_rows, this);
+    m_core->setPalette(TerminalPalette{});
+    m_pty = new Pty(this);
+
+    connect(m_pty, &Pty::output, this, [this](const QByteArray& data) {
+        m_core->feed(data);
+        emit outputReceived(data);
+        requestFrame();
+    });
+    connect(m_pty, &Pty::finished, this, [this](int code) {
+        m_running = false;
+        emit runningChanged();
+        emit finished(code);
+    });
+    connect(m_core, &TerminalCore::writeToPty, this, [this](const QByteArray& d) { m_pty->write(d); });
+    connect(m_core, &TerminalCore::titleChanged, this, [this](const QString& t) {
+        if (t == m_title) return;
+        m_title = t;
+        emit titleChanged();
+    });
+    connect(m_core, &TerminalCore::pwdChanged, this, [this](const QString& url) {
+        const QString path = QUrl(url).toLocalFile();
+        if (path.isEmpty() || path == m_oscDirectory) return;
+        m_oscDirectory = path;
+        emit workingDirectoryChanged();
+    });
+    connect(m_core, &TerminalCore::clipboardWrite, this,
+            [](const QString& t) { QGuiApplication::clipboard()->setText(t); });
+    connect(m_core, &TerminalCore::bell, this, &TerminalView::bell);
+    connect(m_core, &TerminalCore::unknownOsc, this,
+            [this](const QByteArray& c) { emit unknownOsc(QString::fromUtf8(c)); });
+    connect(m_core, &TerminalCore::semanticPrompt, this, &TerminalView::semanticPrompt);
+    connect(m_core, &TerminalCore::desktopNotification, this, &TerminalView::desktopNotification);
+    connect(m_core, &TerminalCore::renderHoldChanged, this, [this](bool held) {
+        if (!held) requestFrame();
+    });
+
+    updateMetrics();
+}
+
+TerminalView::~TerminalView() = default;
+
+// --- properties ----------------------------------------------------------------
+
+QString TerminalView::workingDirectory() const {
+    if (!m_oscDirectory.isEmpty()) return m_oscDirectory;
+    if (m_running) {
+        const QString live = m_pty->foregroundWorkingDirectory();
+        if (!live.isEmpty()) return live;
+    }
+    return m_startDirectory.isEmpty() ? QDir::homePath() : m_startDirectory;
+}
+
+void TerminalView::setWorkingDirectory(const QString& dir) {
+    if (m_started) return;  // only the starting directory is settable
+    m_startDirectory = dir;
+    emit workingDirectoryChanged();
+}
+
+void TerminalView::setFontFamily(const QString& f) {
+    if (f.isEmpty() || f == m_font.family()) return;
+    m_font.setFamily(f);
+    updateMetrics();
+    relayout();
+}
+
+void TerminalView::setFontSize(qreal s) {
+    if (s <= 0) return;
+    m_baseFontSize = s;
+    m_font.setPointSizeF(s);
+    updateMetrics();
+    relayout();
+}
+
+void TerminalView::setPadding(int p) {
+    if (p == m_padding) return;
+    m_padding = std::max(0, p);
+    emit metricsChanged();
+    relayout();
+}
+
+void TerminalView::setTheme(Theme* theme) {
+    if (m_theme == theme) return;
+    if (m_theme) disconnect(m_theme, nullptr, this, nullptr);
+    m_theme = theme;
+    if (m_theme) connect(m_theme, &Theme::changed, this, &TerminalView::applyTheme);
+    applyTheme();
+}
+
+void TerminalView::applyTheme() {
+    m_core->setPalette(m_theme ? m_theme->palette() : TerminalPalette{});
+    ++m_renderGeneration;
+    requestFrame();
+}
+
+void TerminalView::setScrollbackLines(qint64 lines) {
+    m_scrollbackLines = lines;
+    m_core->setScrollbackLines(lines);
+}
+
+qreal TerminalView::scrollPosition() const {
+    return m_scroll.total ? qreal(m_scroll.offset) / qreal(m_scroll.total) : 0;
+}
+
+qreal TerminalView::scrollSize() const {
+    return m_scroll.total ? qreal(m_scroll.length) / qreal(m_scroll.total) : 1;
+}
+
+// --- layout ----------------------------------------------------------------------
+
+void TerminalView::updateMetrics() {
+    m_dpr = window() ? window()->effectiveDevicePixelRatio() : 1.0;
+    QFont base = m_font;
+    base.setLetterSpacing(QFont::AbsoluteSpacing, 0);
+    QFontMetricsF fm(base);
+    const qreal advance = fm.horizontalAdvance(QLatin1Char('M'));
+    // Cells are whole device pixels so backgrounds tile without seams and every
+    // glyph starts on the grid. The font gets letter spacing equal to the
+    // rounding, so text advances exactly one cell per character.
+    m_cellW = std::ceil(advance * m_dpr) / m_dpr;
+    m_cellH = std::ceil(fm.height() * m_dpr) / m_dpr;
+    m_ascent = std::round(fm.ascent() * m_dpr) / m_dpr;
+    m_line = std::max(1.0, std::round(fm.lineWidth() * m_dpr)) / m_dpr;
+    m_underlineY = std::min(m_cellH - m_line, m_ascent + std::max(m_line, std::round(fm.underlinePos() * m_dpr) / m_dpr));
+    m_font.setLetterSpacing(QFont::AbsoluteSpacing, m_cellW - advance);
+    m_safeCache.clear();
+    ++m_renderGeneration;
+    emit metricsChanged();
+}
+
+void TerminalView::relayout() {
+    if (width() <= 0 || height() <= 0) return;
+    const int cols = std::max(2, int((width() - 2 * m_padding) / m_cellW));
+    const int rows = std::max(1, int((height() - 2 * m_padding) / m_cellH));
+    if (!m_started) {
+        m_cols = cols;
+        m_rows = rows;
+        m_core->resize(cols, rows, int(std::round(m_cellW)), int(std::round(m_cellH)), m_padding);
+        start();
+        return;
+    }
+    if (cols == m_cols && rows == m_rows) {
+        requestFrame();
+        return;
+    }
+    m_cols = cols;
+    m_rows = rows;
+    m_core->resize(cols, rows, int(std::round(m_cellW)), int(std::round(m_cellH)), m_padding);
+    m_pty->resize(cols, rows, int(cols * m_cellW * m_dpr), int(rows * m_cellH * m_dpr));
+    emit gridChanged();
+    requestFrame();
+}
+
+void TerminalView::start() {
+    if (m_started) return;
+    m_started = true;
+    QStringList args;
+    QString program;
+    if (!m_command.isEmpty()) {
+        // A command runs through the login shell, so PATH and aliases match
+        // what the person gets when they type it.
+        program = QString::fromLocal8Bit(qgetenv("SHELL"));
+        if (program.isEmpty()) program = QStringLiteral("/bin/sh");
+        args << QStringLiteral("-lc") << m_command;
+    }
+    QString dir = m_startDirectory;
+    if (dir.startsWith(QLatin1Char('~'))) dir = QDir::homePath() + dir.mid(1);
+    m_running = m_pty->start(program, args, dir, m_environment, m_cols, m_rows,
+                             int(m_cols * m_cellW * m_dpr), int(m_rows * m_cellH * m_dpr));
+    emit runningChanged();
+    emit gridChanged();
+    if (!m_running) emit finished(-1);
+}
+
+void TerminalView::componentComplete() {
+    QQuickItem::componentComplete();
+    relayout();
+}
+
+void TerminalView::geometryChange(const QRectF& g, const QRectF& old) {
+    QQuickItem::geometryChange(g, old);
+    if (g.size() != old.size()) relayout();
+}
+
+void TerminalView::itemChange(ItemChange change, const ItemChangeData& value) {
+    QQuickItem::itemChange(change, value);
+    if (change == ItemSceneChange || change == ItemDevicePixelRatioHasChanged) {
+        updateMetrics();
+        relayout();
+    }
+}
+
+// --- frames ----------------------------------------------------------------------
+
+void TerminalView::requestFrame() {
+    m_frameDirty = true;
+    polish();
+}
+
+void TerminalView::refreshScroll() {
+    const ScrollState s = m_core->scrollState();
+    if (s.total != m_scroll.total || s.offset != m_scroll.offset || s.length != m_scroll.length) {
+        m_scroll = s;
+        emit scrollChanged();
+    }
+}
+
+void TerminalView::updatePolish() {
+    // Copying the engine's state happens on the GUI thread, once per frame
+    // however much output arrived since the last one.
+    if (m_frameDirty && m_core->snapshot(m_frame)) {
+        m_frameDirty = false;
+        const bool sel = m_core->hasSelection();
+        if (sel != m_hasSelection) {
+            m_hasSelection = sel;
+            emit selectionChanged();
+        }
+    }
+    refreshScroll();
+    update();
+}
+
+bool TerminalView::isGridSafe(char32_t cp) {
+    // A cell's text can go into the row's shared layout when the primary font
+    // draws it at exactly one cell's advance; anything else (fallback fonts,
+    // emoji, wide characters) is placed on its own so it can't shift the row.
+    if (cp >= 0x20 && cp < 0x7f) return true;
+    if (cp > 0xFFFF || boxdrawing::handles(cp)) return false;
+    auto it = m_safeCache.constFind(cp);
+    if (it != m_safeCache.constEnd()) return *it;
+    QFont base = m_font;
+    base.setLetterSpacing(QFont::AbsoluteSpacing, 0);
+    QFontMetricsF fm(base);
+    const QString s = QString(QChar(char16_t(cp)));
+    const bool safe = fm.inFontUcs4(uint(cp)) &&
+                      std::abs(fm.horizontalAdvance(s) - fm.horizontalAdvance(QLatin1Char('M'))) < 0.5;
+    m_safeCache.insert(cp, safe);
+    return safe;
+}
+
+QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
+    auto* root = static_cast<RootNode*>(old);
+    if (!root) {
+        root = new RootNode;
+        root->background = newGeometryNode();
+        root->text = new QSGNode;
+        root->foreground = newGeometryNode();
+        root->appendChildNode(root->background);
+        root->appendChildNode(root->text);
+        root->appendChildNode(root->foreground);
+    }
+    QQuickWindow* win = window();
+    const Frame& f = m_frame;
+    const qreal ox = m_padding, oy = m_padding;
+    const bool focused = hasActiveFocus();
+    const bool blinking = m_cursorBlinkEnabled && f.cursorBlinking && focused;
+    const bool cursorShown = f.cursorVisible && (!blinking || m_blinkOn) && m_preedit.isEmpty();
+    const bool blockCursor = cursorShown && focused && f.cursorStyle == GHOSTTY_CURSOR_STYLE_BLOCK;
+    const int cursorW = f.cursorWide ? 2 : 1;
+
+    std::vector<Quad> back;
+    std::vector<Quad> front;
+    back.reserve(512);
+    back.push_back({QRectF(0, 0, width(), height()), f.background});
+
+    QVector<boxdrawing::Piece> pieces;
+    for (int y = 0; y < f.rows_.size(); ++y) {
+        const auto& cells = f.rows_[y].cells;
+        const qreal top = oy + y * m_cellH;
+        // Backgrounds, merged into runs of one color.
+        for (int x = 0; x < cells.size();) {
+            const FrameCell& c = cells[x];
+            if (!c.hasBg && !c.selected) { ++x; continue; }
+            const QRgb color = c.selected ? f.selection : c.bg;
+            const int start = x;
+            while (x < cells.size() && (cells[x].hasBg || cells[x].selected) &&
+                   (cells[x].selected ? f.selection : cells[x].bg) == color)
+                ++x;
+            back.push_back({QRectF(ox + start * m_cellW, top, (x - start) * m_cellW, m_cellH), color});
+        }
+        // Procedural glyphs and decorations.
+        for (int x = 0; x < cells.size(); ++x) {
+            const FrameCell& c = cells[x];
+            const bool underCursor = blockCursor && y == f.cursorY && x >= f.cursorX && x < f.cursorX + cursorW;
+            const QRgb fg = underCursor ? f.background : c.fg;
+            const qreal alpha = (c.flags & GHOSTTY_STYLE_FLAG_FAINT) ? 0.6 : 1.0;
+            const qreal left = ox + x * m_cellW;
+            if (c.codepoint && boxdrawing::handles(c.codepoint) && !(c.flags & GHOSTTY_STYLE_FLAG_INVISIBLE)) {
+                pieces.clear();
+                boxdrawing::pieces(c.codepoint, m_cellW, m_cellH, m_line, pieces);
+                for (const auto& p : pieces)
+                    front.push_back({p.rect.translated(left, top), fg, p.alpha * alpha});
+            }
+            if (c.underline)
+                front.push_back({QRectF(left, top + m_underlineY, m_cellW * (c.wide ? 2 : 1), m_line), fg, alpha});
+            if (c.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH)
+                front.push_back({QRectF(left, top + std::round(m_ascent * 0.68), m_cellW * (c.wide ? 2 : 1), m_line), fg, alpha});
+        }
+    }
+
+    // The cursor: a filled block behind the text when focused, an outline when
+    // not, or a bar or underline in front.
+    if (cursorShown && f.cursorY < f.rows_.size()) {
+        const QRectF cell(ox + f.cursorX * m_cellW, oy + f.cursorY * m_cellH, m_cellW * cursorW, m_cellH);
+        const qreal thick = std::max(m_line, std::round(1.5 * m_dpr) / m_dpr);
+        switch (f.cursorStyle) {
+        case GHOSTTY_CURSOR_STYLE_BAR:
+            front.push_back({QRectF(cell.left(), cell.top(), thick * 1.4, cell.height()), f.cursorColor});
+            break;
+        case GHOSTTY_CURSOR_STYLE_UNDERLINE:
+            front.push_back({QRectF(cell.left(), cell.bottom() - thick, cell.width(), thick), f.cursorColor});
+            break;
+        default:
+            if (focused) {
+                back.push_back({cell, f.cursorColor});
+            } else {
+                front.push_back({QRectF(cell.left(), cell.top(), cell.width(), m_line), f.cursorColor});
+                front.push_back({QRectF(cell.left(), cell.bottom() - m_line, cell.width(), m_line), f.cursorColor});
+                front.push_back({QRectF(cell.left(), cell.top(), m_line, cell.height()), f.cursorColor});
+                front.push_back({QRectF(cell.right() - m_line, cell.top(), m_line, cell.height()), f.cursorColor});
+            }
+        }
+    }
+    fillGeometry(root->background, back);
+    fillGeometry(root->foreground, front);
+
+    // Text, one node per row, rebuilt only when the row changed.
+    const int rowCount = int(f.rows_.size());
+    while (int(root->rows.size()) > rowCount) {
+        RootNode::Row r = root->rows.back();
+        root->rows.pop_back();
+        root->text->removeChildNode(r.node);
+        delete r.node;
+    }
+    while (int(root->rows.size()) < rowCount) {
+        QSGTextNode* node = win->createTextNode();
+        node->setRenderType(QSGTextNode::NativeRendering);
+        root->text->appendChildNode(node);
+        root->rows.push_back({node, 0});
+    }
+
+    QFont bold = m_font, italic = m_font, boldItalic = m_font;
+    bold.setBold(true);
+    italic.setItalic(true);
+    boldItalic.setBold(true);
+    boldItalic.setItalic(true);
+
+    for (int y = 0; y < rowCount; ++y) {
+        const FrameRow& row = f.rows_[y];
+        quint64 key = mix(row.hash, quint64(y) << 32 | quint64(m_renderGeneration));
+        key = mix(key, f.foreground);
+        const bool cursorRow = blockCursor && y == f.cursorY;
+        if (cursorRow) key = mix(key, 0xC0FFEEULL ^ quint64(f.cursorX) ^ (quint64(f.background) << 20));
+        RootNode::Row& slot = root->rows[size_t(y)];
+        if (slot.key == key) continue;
+        slot.key = key;
+        QSGTextNode* node = slot.node;
+        node->clear();
+        node->setColor(QColor(f.foreground));
+
+        const qreal top = oy + y * m_cellH;
+        QString line;
+        line.reserve(row.cells.size());
+        QList<QTextLayout::FormatRange> formats;
+        auto colorFor = [&](int x, const FrameCell& c) {
+            const bool underCursor = cursorRow && x >= f.cursorX && x < f.cursorX + cursorW;
+            QColor color(underCursor ? f.background : c.fg);
+            if (c.flags & GHOSTTY_STYLE_FLAG_FAINT) color.setAlphaF(0.6);
+            return color;
+        };
+        auto fontFor = [&](const FrameCell& c) -> const QFont& {
+            const bool b = c.flags & GHOSTTY_STYLE_FLAG_BOLD, i = c.flags & GHOSTTY_STYLE_FLAG_ITALIC;
+            return b && i ? boldItalic : b ? bold : i ? italic : m_font;
+        };
+        struct Loose { int x; const FrameCell* cell; };
+        std::vector<Loose> loose;
+
+        for (int x = 0; x < row.cells.size(); ++x) {
+            const FrameCell& c = row.cells[x];
+            const bool drawable = !c.text.isEmpty() && !c.spacer && !(c.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) &&
+                                  !boxdrawing::handles(c.codepoint);
+            if (drawable && !c.wide && c.text.size() == 1 && isGridSafe(c.codepoint)) {
+                line += c.text;
+                QTextCharFormat fmt;
+                fmt.setForeground(colorFor(x, c));
+                fmt.setFont(fontFor(c), QTextCharFormat::FontPropertiesAll);
+                if (!formats.isEmpty() && formats.last().start + formats.last().length == x &&
+                    formats.last().format == fmt)
+                    formats.last().length++;
+                else
+                    formats.append({x, 1, fmt});
+            } else {
+                line += QLatin1Char(' ');
+                if (drawable) loose.push_back({x, &c});
+            }
+        }
+        if (!line.trimmed().isEmpty()) {
+            QTextLayout layout(line, m_font);
+            QTextOption opt;
+            opt.setWrapMode(QTextOption::NoWrap);
+            layout.setTextOption(opt);
+            layout.setFormats(formats);
+            layout.setCacheEnabled(false);
+            layout.beginLayout();
+            QTextLine tl = layout.createLine();
+            tl.setLineWidth(1e6);
+            layout.endLayout();
+            tl.setPosition(QPointF(0, m_ascent - tl.ascent()));
+            node->addTextLayout(QPointF(ox, top), &layout);
+        }
+        for (const Loose& l : loose) {
+            // A cell drawn on its own needs no letter spacing (spacing would
+            // split an emoji sequence apart), and emoji go to the color emoji
+            // font first so a sequence shapes as one glyph.
+            QFont font = fontFor(*l.cell);
+            font.setLetterSpacing(QFont::AbsoluteSpacing, 0);
+            if (isEmoji(l.cell->text)) font.setFamilies({QStringLiteral("emoji"), m_font.family()});
+            QTextLayout layout(l.cell->text, font);
+            QTextCharFormat fmt;
+            fmt.setForeground(colorFor(l.x, *l.cell));
+            layout.setFormats({{0, int(l.cell->text.size()), fmt}});
+            layout.beginLayout();
+            QTextLine tl = layout.createLine();
+            tl.setLineWidth(1e6);
+            layout.endLayout();
+            // Center the glyph in its cell(s): fallback fonts rarely match the
+            // primary font's advance.
+            const qreal span = m_cellW * (l.cell->wide ? 2 : 1);
+            const qreal dx = std::max(0.0, (span - tl.naturalTextWidth()) / 2);
+            tl.setPosition(QPointF(0, m_ascent - tl.ascent()));
+            node->addTextLayout(QPointF(ox + l.x * m_cellW + std::round(dx * m_dpr) / m_dpr, top), &layout);
+        }
+    }
+
+    // Text being composed in an input method, drawn at the cursor.
+    if (!m_preedit.isEmpty()) {
+        if (!root->preedit) {
+            root->preedit = win->createTextNode();
+            root->preedit->setRenderType(QSGTextNode::NativeRendering);
+            root->appendChildNode(root->preedit);
+        }
+        root->preedit->clear();
+        QTextLayout layout(m_preedit, m_font);
+        QTextCharFormat fmt;
+        fmt.setForeground(QColor(f.foreground));
+        fmt.setFontUnderline(true);
+        fmt.setBackground(QColor(f.selection));
+        layout.setFormats({{0, int(m_preedit.size()), fmt}});
+        layout.beginLayout();
+        QTextLine tl = layout.createLine();
+        tl.setLineWidth(1e6);
+        layout.endLayout();
+        tl.setPosition(QPointF(0, m_ascent - tl.ascent()));
+        root->preedit->addTextLayout(QPointF(ox + f.cursorX * m_cellW, oy + f.cursorY * m_cellH), &layout);
+    } else if (root->preedit) {
+        root->removeChildNode(root->preedit);
+        delete root->preedit;
+        root->preedit = nullptr;
+    }
+    return root;
+}
+
+void TerminalView::releaseResources() {}
+
+// --- input: keyboard ---------------------------------------------------------------
+
+bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
+    const GhosttyKey key = keymap::physicalKey(e);
+    const QString text = e->text();
+    if (key == GHOSTTY_KEY_UNIDENTIFIED && text.isEmpty()) return false;
+    const QByteArray bytes =
+        m_core->encodeKey(key, keymap::mods(e->modifiers()), action, text, keymap::unshiftedCodepoint(e));
+    if (bytes.isEmpty()) return action == GHOSTTY_KEY_ACTION_RELEASE || key != GHOSTTY_KEY_UNIDENTIFIED;
+    if (action != GHOSTTY_KEY_ACTION_RELEASE) {
+        if (!m_scroll.atBottom()) m_core->scrollToBottom();
+        resetBlink();
+    }
+    m_pty->write(bytes);
+    return true;
+}
+
+void TerminalView::keyPressEvent(QKeyEvent* e) {
+    const auto mods = e->modifiers() & ~Qt::KeypadModifier;
+    const auto ctrlShift = Qt::ControlModifier | Qt::ShiftModifier;
+    if (mods == ctrlShift) {
+        switch (e->key()) {
+        case Qt::Key_C: copySelection(); return;
+        case Qt::Key_V: pasteClipboard(); return;
+        case Qt::Key_Up: jumpToPrompt(-1); return;
+        case Qt::Key_Down: jumpToPrompt(1); return;
+        default: break;
+        }
+    }
+    if (mods == Qt::ShiftModifier) {
+        switch (e->key()) {
+        case Qt::Key_PageUp: scrollPage(-1); return;
+        case Qt::Key_PageDown: scrollPage(1); return;
+        case Qt::Key_Insert: pasteClipboard(); return;
+        default: break;
+        }
+    }
+    if (mods == Qt::ControlModifier) {
+        switch (e->key()) {
+        case Qt::Key_Equal: case Qt::Key_Plus: zoom(1); return;
+        case Qt::Key_Minus: zoom(-1); return;
+        case Qt::Key_0: resetZoom(); return;
+        default: break;
+        }
+    }
+    if (!sendKey(e, e->isAutoRepeat() ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS))
+        QQuickItem::keyPressEvent(e);
+}
+
+void TerminalView::keyReleaseEvent(QKeyEvent* e) {
+    if (e->isAutoRepeat()) return;
+    sendKey(e, GHOSTTY_KEY_ACTION_RELEASE);
+}
+
+void TerminalView::inputMethodEvent(QInputMethodEvent* e) {
+    if (!e->commitString().isEmpty()) {
+        // Committed text from an input method has no physical key; the encoder
+        // sends it as plain text in every keyboard mode.
+        QByteArray bytes = m_core->encodeKey(GHOSTTY_KEY_UNIDENTIFIED, 0, GHOSTTY_KEY_ACTION_PRESS,
+                                             e->commitString(), 0);
+        if (bytes.isEmpty()) bytes = e->commitString().toUtf8();
+        if (!m_scroll.atBottom()) m_core->scrollToBottom();
+        m_pty->write(bytes);
+        resetBlink();
+    }
+    if (e->preeditString() != m_preedit) {
+        m_preedit = e->preeditString();
+        update();
+    }
+    e->accept();
+}
+
+QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery q) const {
+    switch (q) {
+    case Qt::ImEnabled: return true;
+    case Qt::ImHints: return int(Qt::ImhNoPredictiveText | Qt::ImhNoAutoUppercase);
+    case Qt::ImCursorRectangle:
+        return QRectF(m_padding + m_frame.cursorX * m_cellW, m_padding + m_frame.cursorY * m_cellH, m_cellW, m_cellH);
+    case Qt::ImFont: return m_font;
+    case Qt::ImCursorPosition: return 0;
+    case Qt::ImSurroundingText: return QString();
+    default: return QQuickItem::inputMethodQuery(q);
+    }
+}
+
+void TerminalView::resetBlink() {
+    m_blinkOn = true;
+    ++m_cursorBlinkGeneration;
+    if (hasActiveFocus() && m_cursorBlinkEnabled) m_blinkTimer.start();
+    update();
+}
+
+// --- input: mouse --------------------------------------------------------------------
+
+QPoint TerminalView::cellAt(QPointF pos) const {
+    const int x = int(std::floor((pos.x() - m_padding) / m_cellW));
+    const int y = int(std::floor((pos.y() - m_padding) / m_cellH));
+    return QPoint(std::clamp(x, 0, std::max(0, m_cols - 1)), std::clamp(y, 0, std::max(0, m_rows - 1)));
+}
+
+static GhosttyMouseButton toGhostty(Qt::MouseButton b) {
+    switch (b) {
+    case Qt::LeftButton: return GHOSTTY_MOUSE_BUTTON_LEFT;
+    case Qt::RightButton: return GHOSTTY_MOUSE_BUTTON_RIGHT;
+    case Qt::MiddleButton: return GHOSTTY_MOUSE_BUTTON_MIDDLE;
+    case Qt::BackButton: return GHOSTTY_MOUSE_BUTTON_EIGHT;
+    case Qt::ForwardButton: return GHOSTTY_MOUSE_BUTTON_NINE;
+    default: return GHOSTTY_MOUSE_BUTTON_UNKNOWN;
+    }
+}
+
+bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button, Qt::KeyboardModifiers mods,
+                               QPointF pos, Qt::MouseButtons held) {
+    // Programs that turned on mouse tracking get the events, unless Shift is
+    // held, which by convention always selects text instead.
+    if (!m_core->mouseTracking() || (mods & Qt::ShiftModifier)) return false;
+    const QByteArray bytes =
+        m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos, held != Qt::NoButton);
+    if (!bytes.isEmpty()) m_pty->write(bytes);
+    return true;
+}
+
+QString TerminalView::linkAt(QPoint cell) const {
+    const QString osc8 = m_core->hyperlinkAt(cell);
+    if (!osc8.isEmpty()) return osc8;
+    const QString text = m_core->rowText(cell.y());
+    auto it = urlPattern().globalMatch(text);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        if (cell.x() >= m.capturedStart() && cell.x() < m.capturedEnd()) {
+            QString url = m.captured();
+            while (!url.isEmpty() && QStringLiteral(".,;:!?)]}'\"").contains(url.back())) url.chop(1);
+            return url;
+        }
+    }
+    return {};
+}
+
+void TerminalView::mousePressEvent(QMouseEvent* e) {
+    forceActiveFocus(Qt::MouseFocusReason);
+    e->accept();
+    if (reportMouse(GHOSTTY_MOUSE_ACTION_PRESS, e->button(), e->modifiers(), e->position(), e->buttons()))
+        return;
+    const QPoint cell = cellAt(e->position());
+    if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ControlModifier)) {
+        const QString url = linkAt(cell);
+        if (!url.isEmpty()) {
+            emit linkActivated(url);
+            return;
+        }
+    }
+    if (e->button() == Qt::MiddleButton) {
+        paste(QGuiApplication::clipboard()->text(QClipboard::Selection));
+        return;
+    }
+    if (e->button() == Qt::LeftButton) {
+        m_selecting = true;
+        m_core->selectionPress(cell, e->position(), quint64(e->timestamp()) * 1000000ULL);
+        requestFrame();
+    }
+}
+
+void TerminalView::mouseDoubleClickEvent(QMouseEvent* e) {
+    // Qt turns the second click into a double-click event; the selection
+    // gesture counts clicks itself, so treat it as another press.
+    mousePressEvent(e);
+}
+
+void TerminalView::mouseMoveEvent(QMouseEvent* e) {
+    if (reportMouse(GHOSTTY_MOUSE_ACTION_MOTION, Qt::NoButton, e->modifiers(), e->position(), e->buttons()))
+        return;
+    if (m_selecting && (e->buttons() & Qt::LeftButton)) {
+        m_core->selectionDrag(cellAt(e->position()), e->position(), int(std::round(m_cellW)), m_padding,
+                              int(height()));
+        requestFrame();
+    }
+}
+
+void TerminalView::mouseReleaseEvent(QMouseEvent* e) {
+    if (reportMouse(GHOSTTY_MOUSE_ACTION_RELEASE, e->button(), e->modifiers(), e->position(), e->buttons()))
+        return;
+    if (m_selecting && e->button() == Qt::LeftButton) {
+        m_selecting = false;
+        m_core->selectionRelease(cellAt(e->position()));
+        // Selecting copies to the primary selection, as Linux terminals do,
+        // so middle-click pastes it anywhere.
+        const QString text = m_core->selectionText();
+        if (!text.isEmpty()) QGuiApplication::clipboard()->setText(text, QClipboard::Selection);
+        requestFrame();
+    }
+}
+
+void TerminalView::hoverMoveEvent(QHoverEvent* e) {
+    if (m_core->mouseTracking() && !(e->modifiers() & Qt::ShiftModifier)) {
+        const QByteArray bytes = m_core->encodeMouse(GHOSTTY_MOUSE_ACTION_MOTION, GHOSTTY_MOUSE_BUTTON_UNKNOWN,
+                                                     keymap::mods(e->modifiers()), e->position(), false);
+        if (!bytes.isEmpty()) m_pty->write(bytes);
+    }
+    const bool overLink = (e->modifiers() & Qt::ControlModifier) && !linkAt(cellAt(e->position())).isEmpty();
+    setCursor(overLink ? Qt::PointingHandCursor : Qt::IBeamCursor);
+}
+
+void TerminalView::wheelEvent(QWheelEvent* e) {
+    // Touchpads report pixels, wheels report notches (120 per notch, 3 lines).
+    const qreal lines = !e->pixelDelta().isNull() ? -e->pixelDelta().y() / m_cellH
+                                                  : -e->angleDelta().y() / 120.0 * 3;
+    m_wheelAccumulator += lines;
+    const int whole = int(m_wheelAccumulator);
+    if (whole == 0) return;
+    m_wheelAccumulator -= whole;
+    if (m_core->mouseTracking() && !(e->modifiers() & Qt::ShiftModifier)) {
+        const GhosttyMouseButton b = whole < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE;
+        for (int i = 0; i < std::abs(whole); ++i) {
+            const QByteArray bytes = m_core->encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, b,
+                                                         keymap::mods(e->modifiers()), e->position(), false);
+            m_pty->write(bytes);
+        }
+        return;
+    }
+    if (m_core->alternateScreen()) {
+        // Full-screen programs without mouse support get arrow keys.
+        for (int i = 0; i < std::abs(whole); ++i) {
+            QKeyEvent k(QEvent::KeyPress, whole < 0 ? Qt::Key_Up : Qt::Key_Down, Qt::NoModifier);
+            sendKey(&k, GHOSTTY_KEY_ACTION_PRESS);
+        }
+        return;
+    }
+    m_core->scrollRows(whole);
+    requestFrame();
+}
+
+void TerminalView::focusInEvent(QFocusEvent* e) {
+    QQuickItem::focusInEvent(e);
+    const QByteArray b = m_core->encodeFocus(true);
+    if (!b.isEmpty()) m_pty->write(b);
+    resetBlink();
+}
+
+void TerminalView::focusOutEvent(QFocusEvent* e) {
+    QQuickItem::focusOutEvent(e);
+    const QByteArray b = m_core->encodeFocus(false);
+    if (!b.isEmpty()) m_pty->write(b);
+    m_blinkTimer.stop();
+    m_blinkOn = true;
+    update();
+}
+
+// --- actions -------------------------------------------------------------------------
+
+void TerminalView::sendText(const QString& text) { m_pty->write(text.toUtf8()); }
+
+void TerminalView::paste(const QString& text) {
+    if (text.isEmpty()) return;
+    if (!m_scroll.atBottom()) m_core->scrollToBottom();
+    m_pty->write(m_core->encodePaste(text));
+}
+
+void TerminalView::pasteClipboard() { paste(QGuiApplication::clipboard()->text()); }
+
+void TerminalView::copySelection() {
+    const QString text = m_core->selectionText();
+    if (!text.isEmpty()) QGuiApplication::clipboard()->setText(text);
+}
+
+void TerminalView::scrollToFraction(qreal fraction) {
+    if (!m_scroll.total) return;
+    const qreal maxOffset = qreal(m_scroll.total - std::min(m_scroll.total, m_scroll.length));
+    m_core->scrollToRow(quint64(std::clamp(fraction, 0.0, 1.0) * maxOffset));
+    requestFrame();
+}
+
+void TerminalView::scrollPage(int direction) {
+    m_core->scrollRows(direction * std::max(1, m_rows - 1));
+    requestFrame();
+}
+
+void TerminalView::jumpToPrompt(int direction) {
+    m_core->scrollPrompts(direction);
+    requestFrame();
+}
+
+QString TerminalView::visibleText() const { return m_core->visibleText(); }
+
+void TerminalView::zoom(qreal delta) {
+    m_font.setPointSizeF(std::clamp(m_font.pointSizeF() + delta, 5.0, 48.0));
+    updateMetrics();
+    relayout();
+}
+
+void TerminalView::resetZoom() {
+    m_font.setPointSizeF(m_baseFontSize);
+    updateMetrics();
+    relayout();
+}

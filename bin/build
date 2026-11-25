@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
+    "$ROOT/bin/fetch-ghostty-vt"
+fi
+mkdir -p "$ROOT/build"
+cd "$ROOT/build"
+
+qmake6 "$ROOT/cortland.pro"
+make -j"$(nproc)"
+
+echo "Built $ROOT/build/cortland"

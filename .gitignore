@@ -6,3 +6,6 @@ Makefile
 .qmake.stash
 *.o
 moc_*
+/pkgbuild/pkg/
+/pkgbuild/src/
+*.pkg.tar.*

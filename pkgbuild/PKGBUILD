@@ -1,0 +1,23 @@
+pkgname=cortland
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A terminal built for AI agents'
+arch=('x86_64' 'aarch64')
+license=('MIT')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'ttf-jetbrains-mono-nerd' 'noto-fonts-emoji')
+makedepends=('gcc' 'make' 'zig' 'minisign' 'curl')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/cortland "$pkgdir/usr/bin/cortland"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$startdir/cortland.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cortland.svg"
+  install -Dm644 "$startdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"
+}

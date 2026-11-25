@@ -1,0 +1,92 @@
+// Cortland: a terminal built for AI agents.
+
+#include <QCommandLineParser>
+#include <QFile>
+#include <QGuiApplication>
+#include <QIcon>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QUrl>
+#include <QtQml>
+
+#include "scriptrunner.h"
+#include "terminalview.h"
+#include "theme.h"
+#include "translator.h"
+
+int main(int argc, char* argv[]) {
+    QGuiApplication app(argc, argv);
+    app.setApplicationName("cortland");
+    app.setApplicationVersion("0.1.0");
+
+    // Matches the window to cortland.desktop, so the compositor (Wayland
+    // app_id) and the launcher pick up the installed icon.
+    app.setDesktopFileName("cortland");
+    app.setWindowIcon(QIcon::fromTheme("cortland"));
+
+    QQuickStyle::setStyle("Material");
+
+    QCommandLineParser parser;
+    parser.setApplicationDescription("A terminal built for AI agents.");
+    parser.addHelpOption();
+    parser.addVersionOption();
+    QCommandLineOption execOpt({"e", "exec"}, "Run COMMAND in the first pane instead of the shell.", "command");
+    QCommandLineOption dirOpt({"d", "working-directory"}, "Start the first pane in DIR.", "dir");
+    QCommandLineOption scriptOpt("script", "Drive the window with a test script (developer option).", "file");
+    parser.addOptions({execOpt, dirOpt, scriptOpt});
+
+    // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
+    // everything after -e is the command, never Cortland's own options, so
+    // split the arguments there before parsing.
+    QStringList ours = app.arguments();
+    QStringList commandParts;
+    for (int i = 1; i < ours.size(); ++i) {
+        if (ours[i] == "-e" || ours[i] == "--exec") {
+            commandParts = ours.mid(i + 1);
+            ours = ours.mid(0, i);
+            break;
+        }
+    }
+    parser.process(ours);
+    QString command;
+    if (commandParts.size() == 1) {
+        command = commandParts.first();  // one string: a shell command line
+    } else {
+        for (QString& part : commandParts) part = "'" + part.replace("'", "'\\''") + "'";
+        command = commandParts.join(' ');
+    }
+    if (command.isEmpty() && parser.isSet(execOpt)) command = parser.value(execOpt);  // --exec=CMD
+
+    // Installed before anything is translated, and every qsTr() binding is
+    // re-evaluated when the Omarchy language changes.
+    Translator translator;
+    app.installTranslator(&translator);
+
+    Theme theme;
+    qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
+    qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
+
+    QVariantMap launch;
+    launch["command"] = command;
+    launch["directory"] = parser.value(dirOpt);
+    launch["scripted"] = parser.isSet(scriptOpt);
+
+    QQmlApplicationEngine engine;
+    QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+    engine.rootContext()->setContextProperty("translator", &translator);
+    engine.rootContext()->setContextProperty("theme", &theme);
+    engine.rootContext()->setContextProperty("launch", launch);
+    engine.load(QUrl("qrc:/Main.qml"));
+    if (engine.rootObjects().isEmpty())
+        return 1;
+
+    if (parser.isSet(scriptOpt)) {
+        QFile f(parser.value(scriptOpt));
+        if (!f.open(QIODevice::ReadOnly)) qFatal("cannot read script %s", qPrintable(f.fileName()));
+        auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        new ScriptRunner(window, QString::fromUtf8(f.readAll()).split('\n'));
+    }
+    return app.exec();
+}

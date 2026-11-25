@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cortland
+Comment=A terminal built for AI agents
+Exec=cortland
+Icon=cortland
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;agent;claude;codex;
+StartupWMClass=cortland
+X-TerminalArgExec=-e
+X-TerminalArgDir=--working-directory=
