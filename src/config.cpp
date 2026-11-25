@@ -181,6 +181,10 @@ program = ""
 args = []
 # default_cwd: starting directory for new tabs; "~" is home.
 default_cwd = "~"
+# integration: true | false. Loads Cortland's shell integration into bash and
+#   zsh when a pane starts (working directory, prompt and command marks, and
+#   the claude/codex approval-mode wrappers) without editing your rc files.
+integration = true
 
 [approval]
 # mode: "ask" | "auto" | "review" | "bypass". See the Mac README; applies to

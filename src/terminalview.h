@@ -61,6 +61,7 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(bool allowHyperlinks MEMBER m_allowHyperlinks)
     Q_PROPERTY(QString shellProgram MEMBER m_shellProgram)
     Q_PROPERTY(QStringList shellArgs MEMBER m_shellArgs)
+    Q_PROPERTY(bool shellIntegration MEMBER m_shellIntegration)
     Q_PROPERTY(bool dimmed READ dimmed WRITE setDimmed)
     Q_PROPERTY(QString paneId READ paneId WRITE setPaneId NOTIFY paneIdChanged)
     Q_PROPERTY(QString tabId READ tabId WRITE setTabId NOTIFY tabIdChanged)
@@ -263,6 +264,7 @@ private:
     bool m_allowHyperlinks = true;
     QString m_shellProgram;
     QStringList m_shellArgs;
+    bool m_shellIntegration = true;
 
     QString m_paneId;
     QString m_tabId;

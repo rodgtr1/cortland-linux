@@ -4,6 +4,7 @@
 #include "boxdrawing.h"
 #include "keymap.h"
 #include "ptyprocess.h"
+#include "shellintegration.h"
 #include "theme.h"
 
 #include <QClipboard>
@@ -146,7 +147,11 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
         emit titleChanged();
     });
     connect(m_core, &TerminalCore::pwdChanged, this, [this](const QString& url) {
-        const QString path = QUrl(url).toLocalFile();
+        // file://<host>/<path>: the host names this machine (it's the
+        // shell's $HOSTNAME), so only the path matters. toLocalFile() would
+        // turn a host into a //host/share path.
+        const QUrl parsed(url);
+        const QString path = parsed.scheme() == "file" ? parsed.path(QUrl::FullyDecoded) : QString();
         if (path.isEmpty() || path == m_oscDirectory) return;
         m_oscDirectory = path;
         emit workingDirectoryChanged();
@@ -331,9 +336,12 @@ void TerminalView::start() {
         // and aliases match what the person gets when they type it.
         args = {QStringLiteral("-lc"), m_command};
     }
+    QStringList env = paneEnvironment();
+    if (m_argv.isEmpty() && m_command.isEmpty() && m_shellIntegration)
+        shellintegration::prepare(program, args, env);
     QString dir = m_startDirectory;
     if (dir.startsWith(QLatin1Char('~'))) dir = QDir::homePath() + dir.mid(1);
-    m_running = m_pty->start(program, args, dir, paneEnvironment(), m_cols, m_rows,
+    m_running = m_pty->start(program, args, dir, env, m_cols, m_rows,
                              int(m_cols * m_cellW * m_dpr), int(m_rows * m_cellH * m_dpr));
     emit runningChanged();
     emit gridChanged();

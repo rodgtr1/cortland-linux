@@ -21,6 +21,7 @@ HEADERS += \
     src/config.h \
     src/panelayout.h \
     src/sessionstore.h \
+    src/shellintegration.h \
     src/keymap.h \
     src/scriptrunner.h \
     src/ptyprocess.h \
@@ -39,6 +40,7 @@ SOURCES += \
     src/config.cpp \
     src/panelayout.cpp \
     src/sessionstore.cpp \
+    src/shellintegration.cpp \
     src/keymap.cpp \
     src/scriptrunner.cpp \
     src/ptyprocess.cpp \

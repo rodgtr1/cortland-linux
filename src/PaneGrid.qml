@@ -144,6 +144,7 @@ Item {
             allowHyperlinks: config.allowHyperlinks
             shellProgram: config.shellProgram
             shellArgs: config.shellArgs
+            shellIntegration: config.shellIntegration
 
             Component.onCompleted: {
                 grid.views[entryId] = view

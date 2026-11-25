@@ -17,6 +17,7 @@
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
+#include "shellintegration.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
@@ -70,6 +71,7 @@ int main(int argc, char* argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
+    shellintegration::install();
     // Tests point these at temporary files so they never touch the real ones.
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
     PaneLayout paneLayout;

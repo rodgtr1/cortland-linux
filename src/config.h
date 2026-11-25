@@ -25,6 +25,7 @@ class Config : public QObject {
     Q_PROPERTY(QString shellProgram READ shellProgram NOTIFY changed)
     Q_PROPERTY(QStringList shellArgs READ shellArgs NOTIFY changed)
     Q_PROPERTY(QString defaultCwd READ defaultCwd NOTIFY changed)
+    Q_PROPERTY(bool shellIntegration READ shellIntegration NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -47,6 +48,7 @@ public:
     QString shellProgram() const { return str("shell", "program", ""); }
     QStringList shellArgs() const;
     QString defaultCwd() const { return str("shell", "default_cwd", "~"); }
+    bool shellIntegration() const { return flag("shell", "integration", true); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

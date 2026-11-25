@@ -1,0 +1,304 @@
+#include "shellintegration.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
+
+namespace shellintegration {
+namespace {
+
+// The approval-mode helper and claude/codex wrappers, shared by both shells.
+// Identical to the Mac app's, so an agent behaves the same on both.
+const char* kWrappers = R"SH(
+# Resolve the approval mode at agent launch, not pane launch. Preferences writes
+# one data-only word atomically; the env value is a fallback if it is unreadable.
+__cortland_approval_mode() {
+    local mode="$CORTLAND_APPROVAL_MODE"
+    if [[ -n "$CORTLAND_APPROVAL_MODE_FILE" && -r "$CORTLAND_APPROVAL_MODE_FILE" ]]; then
+        IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
+    fi
+    [[ "$mode" == "claude-auto" ]] && mode="review"
+    printf '%s' "${mode:-ask}"
+}
+
+# Apply Cortland's provider-neutral mode only inside Cortland. Explicit caller
+# flags always win, so one-off agent launches remain possible.
+claude() {
+    local arg mode
+    for arg in "$@"; do
+        case "$arg" in
+            --permission-mode|--permission-mode=*) command claude "$@"; return ;;
+        esac
+    done
+    mode="$(__cortland_approval_mode)"
+    case "$mode" in
+        auto) command claude --permission-mode acceptEdits "$@" ;;
+        review) command claude --permission-mode auto "$@" ;;
+        bypass) command claude --permission-mode bypassPermissions "$@" ;;
+        *) command claude "$@" ;;
+    esac
+}
+
+codex() {
+    local arg prev mode
+    prev=""
+    for arg in "$@"; do
+        case "$arg" in
+            --sandbox|--sandbox=*|-s|-s=*|--ask-for-approval|--ask-for-approval=*|-a|-a=*|--full-auto|--yolo|--dangerously-bypass-approvals-and-sandbox|-c=approvals_reviewer=*|--config=approvals_reviewer=*)
+                command codex "$@"; return ;;
+            # Bare `approvals_reviewer=...` is a caller's own reviewer only as the
+            # value of a preceding -c/--config; anywhere else it is prose.
+            approvals_reviewer=*)
+                case "$prev" in
+                    -c|--config) command codex "$@"; return ;;
+                esac ;;
+        esac
+        prev="$arg"
+    done
+    mode="$(__cortland_approval_mode)"
+    # CORTLAND_ACTIVE_APPROVAL_REVIEWER names whoever answers this session's
+    # approval requests, for the status hooks Codex spawns: the auto-reviewer
+    # answers without the human typing, so its PermissionRequest is not a cue to
+    # report "needs input".
+    case "$mode" in
+        auto) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+        review) CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
+        bypass) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
+        *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+    esac
+}
+)SH";
+
+const char* kBash = R"SH(# Cortland shell integration (bash)
+# Emits OSC 7 (working directory) and OSC 133 (prompt/command marks).
+# Safe to source from any terminal; it only activates inside Cortland.
+
+[[ "$TERM_PROGRAM" != "Cortland" ]] && return
+[[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
+CORTLAND_SHELL_INTEGRATION_ACTIVE=1
+
+__cortland_report_cwd() {
+    printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$PWD"
+}
+
+# Command start goes through PS0 (bash 4.4+), which bash expands after reading
+# a command line and before running it. Unlike a DEBUG trap it can't clobber
+# one a prompt framework such as Starship already installed. PS0 runs in a
+# subshell, so whether a command ran is read back from the history number.
+__cortland_ps0() {
+    local line
+    line="$(HISTTIMEFORMAT= builtin history 1)"
+    line="${line#*[0-9]  }"
+    printf '\e]133;C;%s\e\\' "$(printf '%s' "$line" | base64 | tr -d '\n')"
+}
+
+__cortland_history_number() {
+    local line
+    line="$(HISTTIMEFORMAT= builtin history 1)"
+    line="${line#"${line%%[![:space:]]*}"}"
+    printf '%s' "${line%% *}"
+}
+
+__cortland_precmd() {
+    local exit_code=$?
+    local number
+    number="$(__cortland_history_number)"
+    if [[ -n "$__cortland_last_history" && "$number" != "$__cortland_last_history" ]]; then
+        printf '\e]133;D;%s\e\\' "$exit_code"
+    fi
+    __cortland_last_history="$number"
+    __cortland_report_cwd
+    # Reset kitty keyboard-protocol flags at every prompt. A TUI that dies
+    # without popping its flags (dropped SSH session, crashed agent CLI)
+    # would otherwise leave the pane emitting CSI-u sequences bash can't read.
+    printf '\e[=0;1u'
+    printf '\e]133;A\e\\'
+    return $exit_code
+}
+
+PS0="${PS0}\$(__cortland_ps0)"
+# Run first, so it sees the command's exit status, and keep whatever the
+# prompt framework already registered, whether PROMPT_COMMAND is a string or
+# (bash 5.1+) an array.
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(__cortland_precmd "${PROMPT_COMMAND[@]}")
+else
+    PROMPT_COMMAND="__cortland_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+fi
+)SH";
+
+const char* kZsh = R"SH(# Cortland shell integration (zsh)
+# Emits OSC 7 (working directory) and OSC 133 (prompt/command marks).
+# Safe to source from any terminal; it only activates inside Cortland.
+
+[[ "$TERM_PROGRAM" != "Cortland" ]] && return
+[[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
+typeset -g CORTLAND_SHELL_INTEGRATION_ACTIVE=1
+
+__cortland_report_cwd() {
+    printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
+}
+
+__cortland_preexec() {
+    typeset -g __CORTLAND_COMMAND_RAN=1
+    # Carry the command line, base64-encoded, in the C mark so Cortland can
+    # report it in command records without re-scraping the prompt.
+    printf '\e]133;C;%s\e\\' "$(printf '%s' "$1" | base64 | tr -d '\n')"
+}
+
+__cortland_precmd() {
+    local exit_code=$?
+    if [[ -n "$__CORTLAND_COMMAND_RAN" ]]; then
+        unset __CORTLAND_COMMAND_RAN
+        printf '\e]133;D;%s\e\\' "$exit_code"
+    fi
+    __cortland_report_cwd
+    # Reset kitty keyboard-protocol flags at every prompt (see the bash note).
+    printf '\e[=0;1u'
+    printf '\e]133;A\e\\'
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __cortland_precmd
+add-zsh-hook preexec __cortland_preexec
+add-zsh-hook chpwd __cortland_report_cwd
+)SH";
+
+// bash --rcfile: the user's ~/.bashrc first, exactly as bash would load it,
+// then the integration.
+const char* kBashRc = R"SH(# Cortland: loads your ~/.bashrc, then Cortland's shell integration.
+[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+. "$HOME/.config/cortland/shell-integration/cortland.bash"
+)SH";
+
+// zsh reads $ZDOTDIR/.zshenv first. This one puts the user's ZDOTDIR back, so
+// zsh goes on to load their .zprofile/.zshrc as usual, and loads the
+// integration for interactive shells.
+const char* kZshEnv = R"SH(# Cortland: restores your ZDOTDIR, then loads your .zshenv.
+if [[ -n "$CORTLAND_USER_ZDOTDIR" ]]; then
+    ZDOTDIR="$CORTLAND_USER_ZDOTDIR"
+else
+    unset ZDOTDIR
+fi
+unset CORTLAND_USER_ZDOTDIR
+[[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && source "${ZDOTDIR:-$HOME}/.zshenv"
+[[ -o interactive ]] && source "$HOME/.config/cortland/shell-integration/cortland.zsh"
+)SH";
+
+const char* kShimPreamble = R"SH(
+shim_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+new_path=
+old_ifs=$IFS
+IFS=:
+for dir in $PATH; do
+    phys=$(CDPATH= cd -- "$dir" 2>/dev/null && pwd)
+    [ "$phys" = "$shim_dir" ] && continue
+    new_path="${new_path:+$new_path:}$dir"
+done
+IFS=$old_ifs
+PATH=$new_path
+export PATH
+
+mode="$CORTLAND_APPROVAL_MODE"
+if [ -n "$CORTLAND_APPROVAL_MODE_FILE" ] && [ -r "$CORTLAND_APPROVAL_MODE_FILE" ]; then
+    IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
+fi
+[ "$mode" = "claude-auto" ] && mode=review
+)SH";
+
+const char* kClaudeShim = R"SH(
+for arg in "$@"; do
+    case "$arg" in
+        --permission-mode|--permission-mode=*) exec claude "$@" ;;
+    esac
+done
+
+case "$mode" in
+    auto) exec claude --permission-mode acceptEdits "$@" ;;
+    review) exec claude --permission-mode auto "$@" ;;
+    bypass) exec claude --permission-mode bypassPermissions "$@" ;;
+    *) exec claude "$@" ;;
+esac
+)SH";
+
+const char* kCodexShim = R"SH(
+prev=""
+for arg in "$@"; do
+    case "$arg" in
+        --sandbox|--sandbox=*|-s|-s=*|--ask-for-approval|--ask-for-approval=*|-a|-a=*|--full-auto|--yolo|--dangerously-bypass-approvals-and-sandbox|-c=approvals_reviewer=*|--config=approvals_reviewer=*)
+            exec codex "$@" ;;
+        approvals_reviewer=*)
+            case "$prev" in
+                -c|--config) exec codex "$@" ;;
+            esac ;;
+    esac
+    prev="$arg"
+done
+
+case "$mode" in
+    auto) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+        exec codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+    review) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review
+        exec codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
+    bypass) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+        exec codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
+    *) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+        exec codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+esac
+)SH";
+
+bool writeFile(const QString& path, const QString& contents, bool executable = false) {
+    QFile existing(path);
+    if (existing.open(QIODevice::ReadOnly) && existing.readAll() == contents.toUtf8()) return true;
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    f.write(contents.toUtf8());
+    if (!f.commit()) return false;
+    if (executable)
+        QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup |
+                                        QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther);
+    return true;
+}
+
+QString shim(const char* name, const char* body) {
+    return QStringLiteral("#!/bin/sh\n# Cortland worker shim (%1): written and refreshed by Cortland at launch.\n"
+                          "# Worker panes prepend this directory to PATH so `%1` picks up the pane's\n"
+                          "# approval mode even when a wrapper (e.g. `sh -c 'exec %1 ...'`) hides it\n"
+                          "# from Cortland's argv injection.\n")
+               .arg(QString::fromLatin1(name)) +
+           QString::fromUtf8(kShimPreamble) + QString::fromUtf8(body);
+}
+
+} // namespace
+
+QString directory() { return QDir::homePath() + "/.config/cortland/shell-integration"; }
+QString shimDirectory() { return QDir::homePath() + "/.config/cortland/shims"; }
+
+QString bashScript() { return QString::fromUtf8(kBash) + QString::fromUtf8(kWrappers); }
+QString zshScript() { return QString::fromUtf8(kZsh) + QString::fromUtf8(kWrappers); }
+
+void install() {
+    const QString dir = directory();
+    QDir().mkpath(dir + "/zsh");
+    writeFile(dir + "/cortland.bash", bashScript());
+    writeFile(dir + "/cortland.zsh", zshScript());
+    writeFile(dir + "/bashrc", QString::fromUtf8(kBashRc));
+    writeFile(dir + "/zsh/.zshenv", QString::fromUtf8(kZshEnv));
+    QDir().mkpath(shimDirectory());
+    writeFile(shimDirectory() + "/claude", shim("claude", kClaudeShim), true);
+    writeFile(shimDirectory() + "/codex", shim("codex", kCodexShim), true);
+}
+
+void prepare(const QString& program, QStringList& args, QStringList& environment) {
+    if (!args.isEmpty()) return;  // the person chose their own arguments
+    const QString name = QFileInfo(program).fileName();
+    if (name == "bash") {
+        args << "--rcfile" << directory() + "/bashrc";
+    } else if (name == "zsh") {
+        environment << "CORTLAND_USER_ZDOTDIR=" + qEnvironmentVariable("ZDOTDIR");
+        environment << "ZDOTDIR=" + directory() + "/zsh";
+    }
+}
+
+} // namespace shellintegration
