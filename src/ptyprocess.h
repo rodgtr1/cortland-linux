@@ -34,8 +34,12 @@ signals:
 
 private:
     void onReadable();
+    void onExited();
 
     int m_fd = -1;
     pid_t m_pid = -1;
     QSocketNotifier* m_notifier = nullptr;
+    QSocketNotifier* m_exitNotifier = nullptr;
+    int m_pidfd = -1;
+    bool m_exited = false;
 };

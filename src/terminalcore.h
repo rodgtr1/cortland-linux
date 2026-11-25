@@ -136,10 +136,12 @@ private:
     static void onNotification(GhosttyTerminal, void* self, const GhosttyTerminalDesktopNotification* n);
 
     bool gridRef(QPoint cell, GhosttyGridRef& out) const;
+    bool snapshotInto(GhosttyRenderState state, Frame& frame, bool incremental);
     QString format(const GhosttySelection* selection) const;
 
     GhosttyTerminal m_term = nullptr;
     GhosttyRenderState m_render = nullptr;
+    GhosttyRenderState m_readState = nullptr;
     GhosttyRenderStateRowIterator m_rows = nullptr;
     GhosttyRenderStateRowCells m_cells = nullptr;
     GhosttyKeyEncoder m_keys = nullptr;

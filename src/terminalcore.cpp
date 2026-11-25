@@ -86,6 +86,7 @@ TerminalCore::~TerminalCore() {
     ghostty_render_state_row_cells_free(m_cells);
     ghostty_render_state_row_iterator_free(m_rows);
     ghostty_render_state_free(m_render);
+    if (m_readState) ghostty_render_state_free(m_readState);
     ghostty_terminal_free(m_term);
 }
 
@@ -381,11 +382,12 @@ QString TerminalCore::rowText(int row) const {
 QString TerminalCore::visibleText() const {
     // Read the render state's cells rather than the formatter, so this is
     // exactly what the person sees (the viewport, including when scrolled).
+    // A separate render state, so reading never consumes the renderer's dirty
+    // rows, and a full copy, since this frame has no previous rows.
     Frame f;
-    const bool held = m_held;
-    const_cast<TerminalCore*>(this)->m_held = false;
-    const_cast<TerminalCore*>(this)->snapshot(f);
-    const_cast<TerminalCore*>(this)->m_held = held;
+    auto* self = const_cast<TerminalCore*>(this);
+    if (!m_readState) ghostty_render_state_new(nullptr, &self->m_readState);
+    self->snapshotInto(m_readState, f, false);
     QStringList lines;
     for (const FrameRow& row : f.rows_) {
         QString line;
@@ -413,15 +415,29 @@ QString TerminalCore::pwd() const { return borrowed(m_term, GHOSTTY_TERMINAL_DAT
 
 bool TerminalCore::snapshot(Frame& frame) {
     if (m_held) return false;
-    if (ghostty_render_state_update(m_render, m_term) != GHOSTTY_SUCCESS) return false;
+    return snapshotInto(m_render, frame, true);
+}
+
+bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool incremental) {
+    if (ghostty_render_state_update(state, m_term) != GHOSTTY_SUCCESS) return false;
 
     GhosttyRenderStateColors colors = GHOSTTY_INIT_SIZED(GhosttyRenderStateColors);
-    ghostty_render_state_get(m_render, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
+    ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_COLORS, &colors);
     GhosttyRenderStateCursor cursor = GHOSTTY_INIT_SIZED(GhosttyRenderStateCursor);
-    ghostty_render_state_get(m_render, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor);
+    ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &cursor);
     uint16_t cols = 0, rows = 0;
-    ghostty_render_state_get(m_render, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
-    ghostty_render_state_get(m_render, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows);
+    ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
+    ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows);
+    GhosttyRenderStateDirty dirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+    ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty);
+
+    // Only rows the engine marks dirty are copied again; a frame of the same
+    // size keeps every other row from the last copy. A size or color change
+    // copies everything.
+    const bool sameShape = frame.cols == cols && frame.rows == rows && frame.rows_.size() == rows &&
+                           frame.background == toRgb(colors.background) &&
+                           frame.foreground == toRgb(colors.foreground) && frame.selection == m_selectionColor;
+    const bool full = !incremental || !sameShape || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL;
 
     frame.cols = cols;
     frame.rows = rows;
@@ -437,10 +453,23 @@ bool TerminalCore::snapshot(Frame& frame) {
     frame.cursorStyle = cursor.visual_style;
     frame.rows_.resize(rows);
 
-    ghostty_render_state_get(m_render, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &m_rows);
+    if (!full && dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
+        ghostty_render_state_clean(state);
+        return true;
+    }
+
+    ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &m_rows);
     int y = 0;
     uint32_t cps[16];
     while (ghostty_render_state_row_iterator_next(m_rows) && y < rows) {
+        if (!full) {
+            bool rowDirty = true;
+            ghostty_render_state_row_get(m_rows, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &rowDirty);
+            if (!rowDirty) {
+                ++y;
+                continue;
+            }
+        }
         FrameRow& row = frame.rows_[y++];
         row.cells.resize(cols);
         quint64 hash = 1469598103934665603ULL;
@@ -494,7 +523,7 @@ bool TerminalCore::snapshot(Frame& frame) {
         }
         row.hash = hash;
     }
-    ghostty_render_state_clean(m_render);
+    ghostty_render_state_clean(state);
     return true;
 }
 

@@ -32,7 +32,7 @@ Item {
     ListModel { id: panes }
 
     function addPane(paneId, cwd, command) {
-        panes.append({ paneId: paneId, cwd: cwd || "", command: command || "" })
+        panes.append({ paneId: paneId, startDirectory: cwd || "", startCommand: command || "" })
     }
 
     function focusPane(paneId) {
@@ -104,8 +104,10 @@ Item {
         delegate: TerminalView {
             id: view
             required property string paneId
-            required property string cwd
-            required property string command
+            // Not "command" or "workingDirectory": those would shadow the
+            // view's own properties.
+            required property string startDirectory
+            required property string startCommand
             readonly property var rect: grid.rects[paneId] || ({ x: 0, y: 0, width: 0, height: 0 })
 
             x: rect.x
@@ -116,8 +118,8 @@ Item {
             dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== paneId
 
             theme: appTheme
-            workingDirectory: cwd
-            command: view.command
+            workingDirectory: startDirectory
+            command: startCommand
             environment: ["CORTLAND_PANE_ID=" + paneId]
             fontFamily: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
             fontSize: config.fontSize

@@ -1,0 +1,1585 @@
+# Cortland control socket: wire protocol
+
+This is the protocol spoken by the Cortland macOS app's control socket, taken
+from the Swift source in `~/Repos/cortland` (commit `208dcc0`, Cortland 0.9.0).
+The Linux server must implement it exactly as written here, so that these
+clients keep working without changes:
+
+- `cortland-ctl` (`Sources/cortland-ctl/main.swift`)
+- `cortland-agent-status`, including its `edit-gate` subcommand (`Sources/cortland-agent-status/`)
+- `cortland-mcp` (`Sources/CortlandMCPCore/ToolCatalog.swift`)
+- `cortland-telemetry` (`Sources/cortland-telemetry/main.swift`)
+- the Pi extensions (`scripts/pi-cortland-status.ts`, the copy embedded in
+  `AgentIntegrationInstaller.swift`, and `scripts/permission-gate.ts`)
+
+All four helpers share one client implementation,
+`Sources/CortlandIPCCore/CortlandIPCClient.swift`.
+
+Conventions used here:
+
+- **[mac]** marks behavior tied to macOS. The Linux port has to substitute
+  something for it.
+- **[ambiguous]** marks places where the code is unclear or looks wrong. These
+  are called out rather than guessed at.
+- **[app policy]** marks behavior the app decides internally, with no effect on
+  the wire format. It is described only as far as a compatible server needs it.
+- A *Character* is a Swift `String.count` unit, which is an extended grapheme
+  cluster. Several length limits are counted in Characters, not bytes.
+
+---
+
+## Contents
+
+1. [Transport](#1-transport)
+2. [Request and response envelope](#2-request-and-response-envelope)
+3. [Commands](#3-commands)
+4. [Event stream (`events`)](#4-event-stream-events)
+5. [Agent status model](#5-agent-status-model)
+6. [Edit gate (approval desk) protocol](#6-edit-gate-approval-desk-protocol)
+7. [Hook contract (Claude Code, Codex, Pi)](#7-hook-contract-claude-code-codex-pi)
+8. [Environment exported into panes](#8-environment-exported-into-panes)
+9. [Pane ids and pane records](#9-pane-ids-and-pane-records)
+10. [Pane text semantics (`pane_read`, `wait_output`)](#10-pane-text-semantics-pane_read-wait_output)
+11. [Ambiguities and suspected bugs](#11-ambiguities-and-suspected-bugs)
+12. [Minimum compatible server checklist](#12-minimum-compatible-server-checklist)
+
+---
+
+## 1. Transport
+
+### 1.1 Socket path
+
+| Side | Rule |
+|---|---|
+| Server (`IPCServer.init`) | Always `$HOME/.config/cortland/cortland.sock`. The server never reads `CORTLAND_SOCKET_PATH` or `XDG_CONFIG_HOME`. |
+| Clients (`defaultCortlandSocketPath()`) | `$CORTLAND_SOCKET_PATH` if it is set (an empty value still counts as set in the Swift helpers). Otherwise `~/.config/cortland/cortland.sock`, with `~` expanded from `HOME`. |
+| Pi extension (TypeScript) | `$CORTLAND_SOCKET_PATH` if it is set and non-empty, else `join(os.homedir(), ".config", "cortland", "cortland.sock")`. |
+| Exported into panes | `CORTLAND_SOCKET_PATH=$HOME/.config/cortland/cortland.sock` (see §8). |
+
+**Linux:** listen on `$HOME/.config/cortland/cortland.sock`. Do not move it to
+`$XDG_RUNTIME_DIR`. `cortland-mcp` is often started outside any pane (by Claude
+Desktop or Cursor, for example), so it never sees `CORTLAND_SOCKET_PATH` and
+falls back to the default path. If you want a runtime-dir socket as well, make
+the `~/.config` path a working alias of it.
+
+### 1.2 Socket file setup (server)
+
+Done in this order at startup:
+
+1. Create `~/.config/cortland/` if it is missing, then **force its mode to
+   `0700`**. The mode is set even when the directory already existed.
+2. If a file already exists at the socket path, `unlink` it. There is no check
+   for whether another instance is still listening there. **[ambiguous]** A
+   second app instance therefore takes the socket from the first one.
+3. `socket(AF_UNIX, SOCK_STREAM, 0)` with `FD_CLOEXEC`.
+4. If the path does not fit in `sun_path`, give up and run with no socket.
+   **[mac]** `sun_path` is 104 bytes on macOS and 108 on Linux.
+5. `bind`, then `chmod(path, 0600)`, then `listen(fd, 5)`.
+6. On shutdown: `shutdown(fd, SHUT_RDWR)`, `close`, then `unlink` the path.
+
+### 1.3 Accepting connections
+
+For each accepted fd:
+
+| Step | Detail |
+|---|---|
+| Peer check | Read the peer's credentials and compare the uid with `getuid()`. On a mismatch, or if the credentials can't be read, close the fd **with no response**. **[mac]** macOS uses `getsockopt(SOL_LOCAL, LOCAL_PEERCRED)` with `xucred`. On Linux use `SO_PEERCRED` (`struct ucred.uid`). |
+| `FD_CLOEXEC` | Set on every client fd. Pane shells forked during a request must not inherit it. If one did, the client's wait for EOF could hang for the life of that pane. |
+| SIGPIPE | **[mac]** macOS sets `SO_NOSIGPIPE` on the client fd. On Linux, use `MSG_NOSIGNAL` on every send or ignore `SIGPIPE` for the whole process. This is required: fire-and-forget clients close before the reply is written (§1.5). |
+| Request read timeout | `SO_RCVTIMEO` of **10 s** while reading the request line. A read that times out is treated like EOF (§1.4). |
+| Accept errors | Retry on `EINTR`. For any other error (`EMFILE`, for example), sleep 100 ms and retry. |
+
+### 1.4 Framing: exactly one request per connection
+
+- The client writes **one JSON object followed by `\n`** (UTF-8). It then
+  either half-closes its write side (`shutdown(fd, SHUT_WR)`, used for
+  request/response and fire-and-forget) or keeps the write side open (used for
+  `events` streams). Both are legal for request/response.
+- The server reads in 4096-byte chunks until it sees a chunk containing `\n`,
+  or reaches EOF or an error, or reaches the size cap.
+  - On EOF or error with **no** bytes read: close silently. No response.
+  - On EOF or error with some bytes read: treat what arrived as the request.
+    This covers a client that half-closes without a trailing newline.
+- The whole buffer, which can include bytes after the newline if they arrived
+  in the same chunk, is decoded as UTF-8 and trimmed of leading and trailing
+  whitespace and newlines. **[ambiguous]** Anything after the first newline
+  stays in the buffer and makes the JSON fail to parse. No current client
+  sends it. A Linux server should parse only up to the first `\n`, which
+  accepts everything the Swift server accepts.
+- **Max request size: 16 MiB** (`16 * 1024 * 1024 = 16777216` bytes). The
+  check happens per chunk (`while count < max`), so the buffer can go up to
+  4095 bytes past the cap before the check trips. If no newline has arrived by
+  then, the server:
+  1. drains and discards the rest of the request until `\n`, EOF, or
+     **10 s** (a fresh `SO_RCVTIMEO` before each read), then
+  2. replies `{"ok":false,"error":"Request exceeds maximum size of 16777216 bytes"}`
+     and closes.
+- The server writes **one JSON object followed by `\n`**, then **closes** the
+  connection. `events` is the only exception (§4).
+- **Response write timeout:** the server switches the fd to non-blocking and
+  writes with `poll(POLLOUT)` against a **10 s** deadline. A client that stops
+  reading gets a truncated response, or none at all, and then the close.
+
+### 1.5 Client read behavior (what the server must satisfy)
+
+| Client call | Behavior | Used by |
+|---|---|---|
+| `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-mcp`, `cortland-agent-status edit-gate` |
+| `sendFireAndForget(cmd)` | Write the line, `SHUT_WR`, `close`. **Never reads the reply.** | `cortland-agent-status <status>`, `cortland-telemetry` |
+| `stream(cmd, onLine)` | Write the line and **keep the write side open**. Hand every `\n`-terminated line to the callback until EOF. | `cortland-ctl events` |
+| `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. | `cortland-ctl wait event`, MCP `cortland_wait_event` |
+| Pi `cortlandRequestDiff` | `socket.end(line)` (which half-closes), reads until the first `\n` or `end`, gives up after 600 s idle. | Pi edit gate |
+
+Consequences for the server:
+
+- Every response must be a single line. JSON escapes newlines, so the encoded
+  object never contains a raw `\n`.
+- Expect requests whose client has already gone away, which is the normal case
+  for fire-and-forget. Read the request, act on it, and let the response write
+  fail quietly with `EPIPE`.
+- `waitForLine` and `stream` keep the write side open. If the server read EOF
+  on an `events` connection, the subscriber is gone (§4.1).
+
+### 1.6 Concurrency model (Swift reference)
+
+Each connection is handled on a background thread. Commands are applied to UI
+state on the main thread. The completion handler may run later, for
+`show_diff` approvals, waits, worktree commands that shell out to git, and
+`pane_run`'s 150 ms Enter delay. The response is then written off the main
+thread. Any number of requests can be outstanding at once, for example many
+blocked `wait_*` calls plus a parked `show_diff`. A Linux server must not
+serialize connections behind a blocked one.
+
+---
+
+## 2. Request and response envelope
+
+### 2.1 Request object
+
+The request is decoded into a single struct (`IPCCommand`) **for every
+action**. Every key below is optional except `action`. Unknown keys are
+ignored. `null` counts as absent.
+
+| Key | JSON type | Used by |
+|---|---|---|
+| `action` | string, **required** | all |
+| `path` | string | `show_diff`, `extension_validate` |
+| `old` | string | `show_diff` |
+| `new` | string | `show_diff` |
+| `cwd` | string | `new_tab`, `pane_split`, `worktree_*` |
+| `pane_id` | string | most pane commands, `agent_status`, telemetry, `events` |
+| `direction` | string | `pane_split` |
+| `focus` | bool | `pane_split` |
+| `command` | array of strings | `pane_split` |
+| `text` | string | `pane_send_text`, `pane_run` |
+| `key` | string | `pane_send_key` |
+| `source` | string | `pane_read` |
+| `lines` | integer | `pane_read` |
+| `since` | string | `pane_read` |
+| `status` | string | `agent_status`, `wait_agent_status` |
+| `match` | string | `wait_output` |
+| `timeout_ms` | integer | `wait_agent_status`, `wait_output` |
+| `format` | string | `pane_read` |
+| `worktree` | string | `pane_split`, `worktree_remove` |
+| `force` | bool | `worktree_remove` |
+| `type` | string | `events` |
+| `backlog` | bool | `events` |
+| `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
+| `protocol_version` | integer | `agent_status` |
+| `url` | string | `extension_install` |
+| `id` | string | `extension_update` |
+
+**Type strictness.** Swift's `JSONDecoder` is strict. If *any* listed key has
+the wrong JSON type, the whole request is rejected with
+`"Invalid JSON command"`, even when the action doesn't use that key. Examples:
+`"focus":"true"`, `"lines":"10"`, `"command":"ls"`, `"protocol_version":"2"`.
+Bools must be JSON `true` or `false`, not `0` or `1`. **[ambiguous]** It is
+unclear whether an integer key accepts a number with a fractional part such as
+`10.0`; that depends on the Foundation version. The helpers always send plain
+integers. Accept integers only, or accept integral floats, but reject
+non-integral values.
+
+### 2.2 Response object (`IPCResponse`)
+
+```json
+{"ok": true}
+{"ok": false, "error": "<message>"}
+{"ok": true, "accepted": true}
+{"ok": true, "result": { ... }}
+```
+
+| Key | Type | Presence |
+|---|---|---|
+| `ok` | bool | always |
+| `error` | string | only when `ok` is false (in practice) |
+| `accepted` | bool | only on a `show_diff` that went through approval |
+| `result` | object (`IPCResult`) | only on commands that return data |
+
+Keys whose value is nil are **omitted, not written as `null`**. This applies
+throughout, including nested objects. If encoding ever fails, the server sends
+`{"ok":false}`. Key order doesn't matter, because every client parses into a
+dictionary. Swift's encoder escapes `/` as `\/`, and both forms are valid JSON.
+
+`IPCResult` keys, each present only when set:
+
+| Key | Type | Set by |
+|---|---|---|
+| `panes` | array of PaneInfo (§9.2) | `pane_list` |
+| `pane` | PaneInfo | `pane_current`, `pane_split`, `pane_focus` |
+| `agents` | array of AgentInfo (§3.10) | `agent_list` |
+| `text` | string | `pane_read` (text formats), `worktree_prune`, `extension_update` |
+| `matched` | bool | `wait_agent_status`, `wait_output` |
+| `commands` | array of CommandRecord (§3.18) | `pane_read` with `format:"json"` |
+| `worktrees` | array of WorktreeInfo (§3.21) | `worktree_list` |
+| `cursor` | string | `pane_read` with `source:"recent"` |
+| `truncated` | bool, only ever `true` | `pane_read` with `source:"recent"` |
+| `validation` | object | `extension_validate` |
+| `installation` | object | `extension_install` |
+| `update` | object | `extension_update` |
+
+### 2.3 Errors that apply to every action
+
+These come from the transport and parse stage, before any command runs. Each
+one closes the connection right after the response.
+
+| Condition | Response |
+|---|---|
+| Request over the size cap | `{"ok":false,"error":"Request exceeds maximum size of 16777216 bytes"}` |
+| Empty after trimming, or not valid UTF-8 | `{"ok":false,"error":"Empty or invalid request"}` |
+| JSON doesn't parse, `action` is missing, or a key has the wrong type | `{"ok":false,"error":"Invalid JSON command"}` |
+| Action recognized but arguments fail validation | `{"ok":false,"error":"Invalid arguments for command: <action>"}` |
+| Action not recognized | `{"ok":false,"error":"Unknown command: <action>"}` |
+| App window/controller not attached yet | `{"ok":false,"error":"No delegate"}` |
+| `events` when 64 subscribers are already connected | `{"ok":false,"error":"Too many event subscribers"}` |
+| Peer uid differs from the server's | no response, connection closed |
+
+### 2.4 Shared argument validators
+
+| Name | Rule |
+|---|---|
+| **UUID** | Parsed with Swift `UUID(uuidString:)`: the canonical hyphenated 8-4-4-4-12 hex form, upper or lower case. Braces, missing hyphens, and anything else are rejected. The server always *emits* lowercase. |
+| **validatedDirectory** | Must start with `/`. Symlinks are resolved and the path standardized (`.` and `..` removed). The result must exist and be a directory. The **resolved** path is the one used. |
+| **validatedDiffPath** | Must start with `/`. Symlinks are resolved and the path standardized. The file **may be missing**, since a new-file write is allowed, but if it exists it must not be a directory. The resolved path is the one used. |
+| **validatedExtensionFolder** | Must start with `/`. The path is standardized but **symlinks are not resolved**. It must exist and be a directory. |
+| **branch name** | Non-empty, at most 255 Characters, does not start with `-`, and contains no scalar below `0x20`, no space, and no `0x7F`. Git enforces the rest when it runs. The worktree service adds more checks (§3.21). |
+| **timeout** | `timeout_ms` defaults to `30000` and must be in `1...3600000`. Anything outside that range is invalid. |
+
+---
+
+## 3. Commands
+
+The dispatch switch is in `IPCCommandType.parse` (`IPCServer.swift`) and the
+handlers are in `AutomationCoordinator.swift`. **There are 28 request/response
+actions, plus `events`.** Sections 3.1 to 3.28 follow the switch order.
+
+Quick reference:
+
+| # | action | Blocks? | Required fields | Success result |
+|---|---|---|---|---|
+| 1 | `ping` | no | none | `{"ok":true}` |
+| 2 | `new_tab` | no | none | `{"ok":true}` |
+| 3 | `show_diff` | **yes (human)** | `path`, `old`, `new` | `{"ok":true}` or `{"ok":true,"accepted":bool}` |
+| 4–7 | `agent_ready` / `agent_busy` / `agent_done` / `agent_idle` | no | none | `{"ok":true}` |
+| 8 | `agent_status` | no | `pane_id`, `status` | `{"ok":true}` |
+| 9 | `pane_list` | no | none | `result.panes` |
+| 10 | `agent_list` | no | none | `result.agents` |
+| 11 | `pane_current` | no | none | `result.pane` |
+| 12 | `pane_split` | yes, if `worktree` (git) | `pane_id`, `direction` | `result.pane` |
+| 13 | `pane_focus` | no | `pane_id` | `result.pane` |
+| 14 | `pane_close` | no | `pane_id` | `{"ok":true}` |
+| 15 | `pane_send_text` | no | `pane_id`, `text` | `{"ok":true}` |
+| 16 | `pane_run` | 150 ms | `pane_id`, `text` | `{"ok":true}` |
+| 17 | `pane_send_key` | no | `pane_id`, `key` | `{"ok":true}` |
+| 18 | `pane_read` | no | `pane_id` | `result.text` (plus `cursor`, `truncated`) or `result.commands` |
+| 19 | `wait_agent_status` | **yes** | `pane_id`, `status` | `result.matched` |
+| 20 | `wait_output` | **yes** | `pane_id`, `match` | `result.matched` |
+| 21 | `worktree_list` | yes (git) | none | `result.worktrees` |
+| 22 | `worktree_remove` | yes (git) | `worktree` | `{"ok":true}` |
+| 23 | `worktree_prune` | yes (git) | none | `result.text` |
+| 24 | `report_telemetry` | no | `pane_id`, `telemetry` | `{"ok":true}` |
+| 25 | `reset_telemetry` | no | `pane_id` | `{"ok":true}` |
+| 26 | `extension_validate` | yes (runs the extension) | `path` | `result.validation` |
+| 27 | `extension_install` | yes (git clone) | `url` | `result.installation` |
+| 28 | `extension_update` | yes (git pull) | `id` | `result.update` (plus `text`) |
+| — | `events` | stream | none | JSONL stream (§4) |
+
+Pane lookup rules used below:
+
+- "Pane not found" lookups search **every tab** for a pane with that id, of
+  any type.
+- "Terminal pane not found" lookups also require the pane to be a terminal.
+  An editor or uncommitted-changes pane fails with this error too.
+
+### 3.1 `ping`
+
+Request: `{"action":"ping"}`. Response: `{"ok":true}`. No side effects.
+`cortland-ctl ping` prints `Cortland is running`.
+
+### 3.2 `new_tab`
+
+| Field | Type | Req | Default | Notes |
+|---|---|---|---|---|
+| `cwd` | string | no | none | Checked with validatedDirectory. **An invalid `cwd` does not cause an error.** It is dropped silently and the tab opens as if no `cwd` was given. |
+
+Side effect: opens a new terminal tab. What directory a tab with no `cwd`
+starts in is an [app policy] matter. The terminal falls back to `$HOME` when
+it has no initial directory.
+
+Errors: `"Tab limit (20) reached; close a tab first"` (`Limits.maxTabs = 20`).
+
+`cortland-ctl new-tab [dir]` always sends a `cwd`: either the argument with
+`~` expanded, or the CLI's own current directory. MCP sends `args.cwd`, or the
+MCP server's own current directory.
+
+```json
+{"action":"new_tab","cwd":"/home/u/proj"}
+{"ok":true}
+```
+
+### 3.3 `show_diff`
+
+This is both the edit-approval request and the "open a file" command.
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `path` | string | **yes** | Checked with validatedDiffPath. Must be absolute; a relative path makes the whole request invalid. |
+| `old` | string | **yes** | Current file body. May be `""`. |
+| `new` | string | **yes** | Proposed body. May be `""`. |
+| `pane_id` | string | no | If it doesn't parse as a UUID it is **ignored silently** (the request is treated as unscoped), not rejected. It scopes "approve & remember" grants and worktree auto-approve to that pane. It also sets the pane's state to `ready` while the request is parked. |
+
+Behavior:
+
+1. If `old == ""` and `new == ""`: **open the file** in the editor and reply
+   `{"ok":true}` straight away. There is no `accepted` key. This is
+   `cortland-ctl open-diff <file>`.
+2. Otherwise run the approval policy ([app policy]; order is
+   `always_ask` > session "remember" grants > worktree auto-approve >
+   `auto_allow` globs > global auto mode):
+   - **Allowed silently:** emit the `diff` event `accepted` and reply
+     `{"ok":true,"accepted":true}`.
+   - **No window to review in** (the app is closing): the request fails open.
+     Reply `accepted: true`, except for `always_ask` paths, which fail closed
+     with `accepted: false`. Emit `accepted` or `rejected` to match.
+   - **Otherwise park the request:** emit `diff` `pending` and add the request
+     to the approval queue. If a `pane_id` was given, flip that pane to
+     `ready` (§5.6). **The connection stays open with no reply** until a human
+     decides. Then emit `accepted` or `rejected`, flip the pane back to
+     `working`, and reply `{"ok":true,"accepted":true|false}`.
+   - **Client hangs up while the request is parked:** withdraw the entry
+     without answering it, emit `diff` `withdrawn`, and flip the pane back to
+     `working`. See §6.3 for an important caveat about half-close.
+   - **Window closes while requests are queued:** every entry is resolved.
+     Normal paths get `accepted:true`. `always_ask` paths get `accepted:false`.
+
+There is no server-side timeout. The client's timeout is the only bound
+(600 s for the Claude hook and for Pi).
+
+```json
+{"action":"show_diff","path":"/home/u/proj/a.txt","old":"x\n","new":"y\n","pane_id":"0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b"}
+{"ok":true,"accepted":false}
+```
+
+### 3.4–3.7 `agent_ready`, `agent_busy`, `agent_done`, `agent_idle` (legacy)
+
+No fields. These set the **active tab's** aggregate state (the tab badge) to
+`ready`, `working`, `done`, or `idle`, with no pane involved. They do **not**
+go through any pane's detector and do **not** emit an `agent_state` event.
+For `ready` and `done`, macOS also bounces the Dock icon **[mac]**. The
+response is always `{"ok":true}`. The `cortland-ctl agent-ready`, `agent-busy`,
+`agent-done`, and `agent-idle` subcommands send these. Current hooks don't use
+them.
+
+### 3.8 `agent_status` (pane-addressed hook report)
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | **yes** | Must be a UUID. |
+| `status` | string | **yes** | Must be a token recognized by §5.2: trimmed, case-insensitive, and must map to a state. An unknown token makes the request invalid. |
+| `protocol_version` | integer | no | Missing is treated as `0`. See §5.4. |
+
+Behavior: if `protocol_version` is lower than 2, the pane is first flagged as
+having a stale helper (§5.4), and the report is delivered anyway. The **raw
+token** goes to that pane's detector, exactly as if it had arrived as OSC 666
+(§5.3). Reply `{"ok":true}`.
+
+Errors: `"Terminal pane not found"`.
+
+Sent by `cortland-agent-status` as fire-and-forget, so the reply is never read:
+
+```json
+{"action":"agent_status","pane_id":"0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b","status":"busy","protocol_version":2}
+```
+
+### 3.9 `pane_list`
+
+No fields. Returns every pane in every tab, in tab order and then pane order,
+**including editor and uncommitted-changes panes**.
+
+```json
+{"ok":true,"result":{"panes":[
+  {"pane_id":"0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b","tab_id":"7d2e4f60-1a3b-4c5d-8e9f-0a1b2c3d4e5f",
+   "type":"terminal","cwd":"/home/u/proj","focused":true,"agent_status":"working","process_id":48213}
+]}}
+```
+
+With no tabs the result is `{"ok":true,"result":{"panes":[]}}`.
+`cortland-ctl pane list` prints the **entire response** (`ok` plus `result`),
+pretty-printed with sorted keys. Scripts and the skill read
+`result.pane(s)...`, so keep this envelope exactly as shown.
+
+### 3.10 `agent_list`
+
+No fields. Returns one row per pane whose agent state is **not `idle`**,
+across all tabs.
+
+AgentInfo:
+
+| Key | Type | Notes |
+|---|---|---|
+| `pane_id` | string | lowercase UUID |
+| `tab_id` | string | lowercase UUID |
+| `tab` | string | The tab's title: directory and branch, or the user's rename. |
+| `agent` | string, omitted if nil | Short form of the model from the pane's latest telemetry. To shorten: strip a leading `claude-`, strip a trailing `-\d{8}`, then turn each `(\d)-(\d)` into `$1.$2`. So `claude-opus-4-8` becomes `opus-4.8`. Nil until the pane has reported telemetry. |
+| `state` | string | `working`, `ready`, or `done` |
+| `since_s` | integer | `max(0, floor(now - agentStateChangedAt))` |
+| `cost_usd` | number, omitted if nil | §3.24 cost rule |
+| `worktree` | string, omitted if nil | The pane's git branch, but only when its directory is inside a *linked* worktree. |
+
+```json
+{"ok":true,"result":{"agents":[{"pane_id":"…","tab_id":"…","tab":"proj (main)","agent":"opus-4.8","state":"ready","since_s":42,"cost_usd":0.1834}]}}
+```
+
+`cortland-ctl agent-list` prints just `result.agents`.
+
+### 3.11 `pane_current`
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | no | If present it must be a UUID, otherwise the request is invalid. If absent, the server uses the active pane of the active tab. |
+
+Reply `{"ok":true,"result":{"pane":PaneInfo}}`. Errors: `"Pane not found"`,
+both for an unknown id and for "no active pane".
+
+`cortland-ctl pane current` sends `$CORTLAND_PANE_ID` as `pane_id` whenever
+that variable is set. So "current" means *the pane this shell runs in*, not
+the focused pane. Without the variable, it means the focused pane.
+
+### 3.12 `pane_split`
+
+| Field | Type | Req | Default | Notes |
+|---|---|---|---|---|
+| `pane_id` | string | **yes** | none | UUID of the pane to split. It can be any pane type. |
+| `direction` | string | **yes** | none | Case-sensitive. `"right"` or `"horizontal"` puts the new pane beside the old one. `"down"` or `"vertical"` puts it below. **The server has no default.** If the field is missing, the request is invalid. The CLI and MCP always send `"right"` unless told otherwise. |
+| `cwd` | string | no | the source pane's directory | Checked with validatedDirectory. **If present and invalid, the request is invalid**, unlike `new_tab`. |
+| `command` | array of strings | no | none (plain shell) | argv for the new pane. It must have 1 to 256 elements, each at most 32768 Characters. An empty array is invalid. |
+| `focus` | bool | no | `true` | Whether to focus the new pane. |
+| `worktree` | string | no | none | Branch name, checked with the branch rule. It overrides `cwd` (see below). |
+
+Behavior:
+
+- Without `worktree`: split the target pane right away. The new pane starts
+  in `cwd`, or in the source pane's directory. That is the pane model's
+  `currentDirectory`, falling back to the terminal's tracked directory, unless
+  that is empty or `~`. If neither exists, the new pane starts in `$HOME`.
+- With `worktree`, the server works off the main thread:
+  1. The repository directory is the source pane's directory, else the
+     request's `cwd`, else the app process's current directory.
+  2. Find the repo root. If there is none, fail with
+     `"Not a git repository — worktree commands need a directory inside one"`.
+  3. Look the branch up in `git worktree list --porcelain`. If a worktree
+     already exists for it, reuse that path.
+  4. Otherwise the path is `<parent of repo root>/<repo dir name>.worktrees/<branch with every "/" changed to "-">`.
+     Create the parent directory. Run `git worktree add <path> <branch>` if
+     `refs/heads/<branch>` exists, else `git worktree add -b <branch> <path>`.
+  5. Copy the files that `.worktreeinclude` lists. A file is copied only if it
+     is both included and gitignored ([app policy], best-effort).
+  6. Split with `cwd` set to the worktree path.
+- `command` launch (§8.2): the new pane runs
+  `$SHELL -i -c '<workerLaunchScript>' -<shellname> <argv...>`, where
+  `workerLaunchScript` is
+  `[ -n "$CORTLAND_SHIM_DIR" ] && PATH="$CORTLAND_SHIM_DIR:$PATH"; exec "$@"`.
+  The argv is passed as positional parameters and is never re-parsed by a
+  shell. When the program's basename is `claude` or `codex`, approval flags
+  are injected into argv first (§8.3). When the worker exits, the pane's agent
+  state becomes `done`; it does not reset to `idle` (§5.5).
+
+Reply: `{"ok":true,"result":{"pane":PaneInfo}}` for the **new** pane. Its
+`focused` is true when `focus` was true and the tab is active.
+
+Errors:
+
+| Message | When |
+|---|---|
+| `"Pane not found"` | The target pane doesn't exist, either when the request arrives or when it is looked up again after the worktree step. |
+| `"Unable to split pane (the tab may be at its pane limit)"` | The tab already has 4 panes (`Limits.maxPanesPerTab = 4`), or the split failed internally. |
+| `"Window closed before split completed"` | The window closed during the worktree step. |
+| `"Not a git repository — worktree commands need a directory inside one"` | Worktree step (the dash is U+2014). |
+| `"git worktree failed: <git stderr, trimmed, or 'git worktree add failed'>"` | Worktree step. The service's own branch check (§3.21) also reports through this message, as `invalid branch name: <b>`. |
+| `"Worktree operation failed: <description>"` | Any other worktree error. |
+
+CLI: `cortland-ctl pane split <pane-id> [--direction right|down] [--cwd dir] [--worktree branch] [--no-focus] [--exec argv...]`.
+It always sends `"direction":"right"` and `"focus":true` unless overridden.
+`--exec` takes every argument after it.
+
+```json
+{"action":"pane_split","pane_id":"0b6f3c1e-…","direction":"right","focus":false,"worktree":"feat/x","command":["claude","-p","review tests"]}
+{"ok":true,"result":{"pane":{"pane_id":"5e1c…","tab_id":"7d2e…","type":"terminal","cwd":"/home/u/proj.worktrees/feat-x","focused":false,"agent_status":"idle","process_id":48990}}}
+```
+
+### 3.13 `pane_focus`
+
+`pane_id` (UUID) is required. The server makes that pane the active pane
+**within its own tab**. **[ambiguous]** The code doesn't appear to switch the
+window's active tab. The MCP description says "Bring a pane to the
+foreground". Reply `{"ok":true,"result":{"pane":PaneInfo}}`.
+Error: `"Pane not found"`.
+
+### 3.14 `pane_close`
+
+`pane_id` (UUID) is required.
+
+Errors, checked in this order:
+
+1. `"Pane has unsaved changes; save or close it in Cortland first"`, for an
+   editor pane with unsaved edits.
+2. `"Pane not found or cannot close the last pane"`, for an unknown id, or
+   when this is the only pane in its tab.
+
+On success the pane closes and its process is killed. Every `wait_*` request
+waiting on that pane fails (§3.19). Reply `{"ok":true}`.
+
+### 3.15 `pane_send_text`
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | **yes** | UUID |
+| `text` | string | **yes** | At most 1,000,000 Characters. An empty string is allowed by the server. The MCP client rejects an empty string itself. |
+
+The UTF-8 bytes of `text` are written to the pane's pty **as-is**: no newline
+is added and no bracketed-paste wrapper is applied. Reply `{"ok":true}`.
+Error: `"Terminal pane not found"`.
+
+The CLI sends everything after the pane id joined with single spaces.
+
+### 3.16 `pane_run`
+
+The fields are the same as `pane_send_text`. Behavior:
+
+1. Write `text` to the pty.
+2. **After 150 ms**, write `"\r"` (the `enter` key) as a separate write. TUIs
+   such as Claude Code and Codex treat a burst of input as a paste and would
+   swallow a carriage return inside it.
+3. Reply `{"ok":true}`. The reply comes **after** the Enter is written.
+
+Error: `"Terminal pane not found"`. MCP `cortland_pane_run` maps its `command`
+argument onto `text`.
+
+### 3.17 `pane_send_key`
+
+`pane_id` (UUID) and `key` (non-empty string) are required. The key name is
+matched **case-insensitively** after lowercasing:
+
+| `key` | Bytes written |
+|---|---|
+| `enter`, `return` | `\r` (0x0D) |
+| `tab` | `\t` (0x09) |
+| `escape`, `esc` | `\x1b` |
+| `backspace` | `\x7f` |
+| `ctrl-c`, `control-c` | `\x03` |
+| `ctrl-d`, `control-d` | `\x04` |
+| `up` / `down` / `right` / `left` | `\x1bOA` / `\x1bOB` / `\x1bOC` / `\x1bOD` while application cursor-key mode (DECCKM, `?1`) is on; otherwise `\x1b[A` / `\x1b[B` / `\x1b[C` / `\x1b[D` |
+
+Errors: `"Terminal pane not found"`, and `"Unsupported key: <key as sent>"`.
+Reply `{"ok":true}`.
+
+### 3.18 `pane_read`
+
+| Field | Type | Req | Default | Valid |
+|---|---|---|---|---|
+| `pane_id` | string | **yes** | none | UUID |
+| `source` | string | no | `"visible"` | `"visible"` or `"recent"`, case-sensitive |
+| `format` | string | no | `"text"` | `"text"` or `"json"` |
+| `lines` | integer | no | no limit | `1...10000` |
+| `since` | string | no | none | at most 128 Characters |
+
+Any value outside these sets makes the request invalid. Error for a missing
+or non-terminal pane: `"Terminal pane not found"`.
+
+Which branch runs, in priority order:
+
+1. **`format:"json"`** (whatever `source` is; `since` is ignored): returns the
+   last `lines` finished shell commands, or all of them, oldest first. The
+   server keeps at most 100.
+   ```json
+   {"ok":true,"result":{"commands":[{"command":"swift build","exit_code":0,"duration":4.91,"output":"Build complete!"}]}}
+   ```
+   CommandRecord: `command` (string; `""` if the shell sent no command line),
+   `exit_code` (int), `duration` (seconds as a number, omitted if unknown),
+   and `output` (string, with ANSI and OSC removed and surrounding whitespace
+   trimmed). See §10.4 for how records are captured.
+2. **`source:"recent"`**: a transcript of the scrollback plus a cursor.
+   ```json
+   {"ok":true,"result":{"text":"…","cursor":"48213:91234"}}
+   {"ok":true,"result":{"text":"…","cursor":"48213:91234","truncated":true}}
+   ```
+   `truncated` appears only when it is `true`. The full semantics are in §10.2.
+3. **otherwise (`visible`)**: the screen text. `since` is ignored and no
+   cursor is returned. See §10.1.
+   ```json
+   {"ok":true,"result":{"text":"$ make\n…"}}
+   ```
+
+CLI output: the text goes to stdout. `truncated: cursor was stale or evicted; text is a full re-read`
+and `cursor: <cursor>` go to stderr. With `--json`, the CLI prints
+`result.commands`. MCP appends `[cursor: X]` to the text, or
+`[cursor: X — truncated: prior cursor was stale, this is a full re-read]`.
+
+### 3.19 `wait_agent_status`
+
+| Field | Type | Req | Default | Notes |
+|---|---|---|---|---|
+| `pane_id` | string | **yes** | none | UUID |
+| `status` | string | **yes** | none | **A pane state, not a hook token.** It must be exactly `idle`, `working`, `ready`, or `done` (case-sensitive). `busy` is **invalid** here. |
+| `timeout_ms` | integer | no | 30000 | `1...3600000` |
+
+Behavior:
+
+- If the pane doesn't exist: reply `{"ok":false,"error":"Pane not found"}`.
+- If the pane is already in `status`: reply `{"ok":true,"result":{"matched":true}}`
+  immediately.
+- Otherwise wait for a state *change* on that pane that lands on `status`:
+  - It does: `{"ok":true,"result":{"matched":true}}`.
+  - The deadline passes: `{"ok":true,"result":{"matched":false}}`. **A
+    timeout is still `ok:true`.**
+  - The pane closes: `{"ok":false,"error":"Pane closed while waiting"}`.
+- The server does not watch for the client disconnecting during a wait. The
+  wait runs until it resolves and the reply goes to a dead socket.
+
+`cortland-ctl wait agent-status <pane> <state> [--timeout ms]` exits 1 when
+`matched` is false. The CLI always sends `timeout_ms` (30000 by default).
+
+### 3.20 `wait_output`
+
+| Field | Type | Req | Default | Notes |
+|---|---|---|---|---|
+| `pane_id` | string | **yes** | none | UUID, terminal pane |
+| `match` | string | **yes** | none | Non-empty, at most 16384 Characters. Plain substring, case-sensitive. |
+| `timeout_ms` | integer | no | 30000 | `1...3600000` |
+
+The replies are the same as for `wait_agent_status`. The missing-pane error is
+`"Terminal pane not found"`. See §10.3 for the matching rules. **The match is
+satisfied immediately if `match` is already present in the retained output or
+on the visible screen.** It does not mean "new output only".
+
+### 3.21 `worktree_list`
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `cwd` | string | no | If present it must pass validatedDirectory, otherwise the request is invalid. |
+
+The directory is `cwd`, else the active pane's directory, else the app's
+current directory. The server finds the repo root (no repo gives the
+"Not a git repository — …" error), runs `git worktree list --porcelain`, and
+parses it. If git fails, the result is an empty list.
+
+WorktreeInfo:
+
+| Key | Type | Notes |
+|---|---|---|
+| `path` | string | |
+| `branch` | string, omitted if nil | The `refs/heads/` prefix is stripped. |
+| `head` | string, omitted if nil | Commit SHA. |
+| `detached` | bool | |
+| `locked` | bool | `locked` or `locked <reason>` |
+| `bare` | bool | |
+
+```json
+{"ok":true,"result":{"worktrees":[{"path":"/home/u/proj","branch":"main","head":"4cfa848…","detached":false,"locked":false,"bare":false}]}}
+```
+
+The worktree service checks branch names itself as well. These checks apply
+to `pane_split --worktree` and `worktree_remove` through that message: no
+leading or trailing `/`, no `//`, no `..`, and none of `~ ^ : ? * [ \`.
+
+### 3.22 `worktree_remove`
+
+| Field | Type | Req | Default |
+|---|---|---|---|
+| `worktree` | string (branch) | **yes** | none |
+| `cwd` | string | no | as in `worktree_list` |
+| `force` | bool | no | `false` |
+
+The server finds the worktree path registered for the branch and runs
+`git worktree remove [--force] <path>`. Reply `{"ok":true}`.
+
+Errors: `"No worktree registered for branch '<b>'"`, the not-a-repo message,
+and `"git worktree failed: <stderr or 'git worktree remove failed'>"`.
+MCP maps its `branch` argument onto `worktree`.
+
+### 3.23 `worktree_prune`
+
+Takes an optional `cwd`. Runs `git worktree prune -v` and replies with its
+stdout, trimmed:
+`{"ok":true,"result":{"text":"Removing worktrees/x: gitdir file points to non-existent location"}}`.
+**`text` is present even when it is empty (`""`).** Errors are as for
+`worktree_remove`.
+
+### 3.24 `report_telemetry`
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | **yes** | UUID. **The pane does not have to exist**, because it may still be starting up. |
+| `telemetry` | string | **yes** | A **JSON document encoded as a string**, containing a `TranscriptUsage` object. If it doesn't decode, the request is invalid. |
+
+`TranscriptUsage` uses Swift's default Codable form with **camelCase keys**.
+The `Int` keys are **required** when decoding, and the optional keys are
+omitted when nil:
+
+| Key | Type | Req |
+|---|---|---|
+| `model` | string | no |
+| `inputTokens` | int | **yes** |
+| `outputTokens` | int | **yes** |
+| `cacheReadTokens` | int | **yes** |
+| `cacheCreation5mTokens` | int | **yes** |
+| `cacheCreation1hTokens` | int | **yes** |
+| `assistantResponses` | int | **yes** |
+| `userPrompts` | int | **yes** |
+| `reportedCostUSD` | number | no |
+| `contextTokens` | int | **yes** |
+| `reportedContextWindow` | int | no |
+
+Side effects: the server stores this as the pane's latest usage and drops
+stored usage for panes that no longer exist (the reporting pane is always
+kept). It refreshes the owning tab's dashboard numbers and emits a `telemetry`
+event (§4.3). Reply `{"ok":true}`. The sender (`cortland-telemetry`) is
+fire-and-forget.
+
+Cost rule (`estimatedCostUSD`): if `reportedCostUSD` is present, use it.
+Otherwise find a rate for `model`: an exact key match, or else the **longest
+key that is a prefix of the model id**, with ties broken by the larger key.
+No rate means the cost is nil. With a rate, the cost is
+`in*inR + out*outR + cacheRead*0.1*inR + c5m*1.25*inR + c1h*2.0*inR`, where
+`R = $/MTok ÷ 1e6`. The default rates are below. `config.toml [telemetry]`
+values are layered on top ([app policy]).
+
+| Model key | Input $/MTok | Output $/MTok |
+|---|---|---|
+| `claude-opus-4-8` | 5 | 25 |
+| `claude-opus-4-7` | 5 | 25 |
+| `claude-opus-4-6` | 5 | 25 |
+| `claude-sonnet-4-6` | 3 | 15 |
+| `claude-haiku-4-5` | 1 | 5 |
+| `claude-fable-5` | 10 | 50 |
+
+```json
+{"action":"report_telemetry","pane_id":"0b6f3c1e-…","telemetry":"{\"model\":\"claude-opus-4-8\",\"inputTokens\":1200,\"outputTokens\":800,\"cacheReadTokens\":50000,\"cacheCreation5mTokens\":3000,\"cacheCreation1hTokens\":0,\"assistantResponses\":4,\"userPrompts\":2,\"contextTokens\":54200}"}
+```
+
+### 3.25 `reset_telemetry`
+
+`pane_id` (UUID) is required. The server clears the pane's stored usage,
+refreshes the tab, and emits a `telemetry` event with zero usage: no `model`,
+`input_tokens` 0, `output_tokens` 0, `turns` 0, and no `cost_usd`. Reply
+`{"ok":true}`.
+
+### 3.26 `extension_validate`
+
+`path` (string) is required and checked with validatedExtensionFolder. The
+server runs the extension's `panel` command once, off the main thread.
+
+```json
+{"ok":true,"result":{"validation":{"valid":false,"errors":["…"],"warnings":[],
+  "manifest":{"id":"x","name":"X","version":"1.0.0","api_version":1,"panel_title":"X","palette":["Do thing"]},
+  "panel":{"sections":1,"rows":3,"actions":1,"message":"…"}}}}
+```
+
+`manifest` and `panel` are omitted when nil, and so are `panel_title` and
+`panel.message`. This command always replies `ok:true` once the arguments are
+valid. `cortland-ctl extension validate` exits 1 when `valid` is not true.
+The extension format itself is out of scope here; see
+`~/Repos/cortland/docs/extensions.md`.
+
+### 3.27 `extension_install`
+
+`url` (string) is required. It is trimmed; it must not be empty, must not
+start with `-`, and must contain no scalar below `0x20` and no `0x7F`. The
+server runs `git clone --depth 1 -- <url> <staging>` and installs the result
+to `~/.config/cortland/extensions/<id>`, **disabled**.
+
+```json
+{"ok":true,"result":{"installation":{"id":"x","name":"X","version":"1.0.0","enabled":false}}}
+```
+
+Errors are human-readable descriptions of the failure, such as git missing,
+the clone failing, a missing or invalid manifest, or the extension already
+being installed. The exact wording is in `ExtensionInstaller.swift`.
+
+### 3.28 `extension_update`
+
+`id` (string) is required. It must be non-empty, must not contain `/`, and
+must not be `.` or `..`. The server runs a `git pull` in that extension. An
+enabled extension whose code changed is **disabled**.
+
+```json
+{"ok":true,"result":{"text":"x was updated and has been disabled. Re-enable it in Cortland (Settings > Extensions) to run the new version.",
+  "update":{"id":"x","updated":true,"version_before":"1.0.0","version_after":"1.1.0","disabled":true}}}
+```
+
+`text` is present only when `disabled` is `true`. `version_before`,
+`version_after`, `invalid`, and `disabled` are each omitted when nil.
+
+---
+
+## 4. Event stream (`events`)
+
+### 4.1 Subscribing
+
+Request, sent as one line with **the write side left open**:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `pane_id` | string | none | Deliver only events whose `pane_id` equals this value **lowercased**. An empty string counts as absent. The value isn't checked as a UUID. |
+| `type` | string | none | Deliver only events of this `type`. The value is truncated to 64 Characters, and an empty string counts as absent. |
+| `backlog` | bool | `true` | Whether to replay the current per-pane `agent_state` events on connect. |
+
+```json
+{"action":"events","pane_id":"0b6f3c1e-…","type":"agent_state","backlog":false}
+```
+
+There is **no `{"ok":…}` reply** on success. The server:
+
+1. Checks the subscriber cap (**64**). If it is reached, the server replies
+   `{"ok":false,"error":"Too many event subscribers"}` and closes.
+2. Clears the 10 s receive timeout on the fd, so it can stay idle forever.
+3. Makes the fd non-blocking. Then, as one atomic step with respect to live
+   events: registers the subscriber, writes the **`hello`** line, and writes
+   the backlog if `backlog` is true. The backlog is the latest `agent_state`
+   event for every pane ever seen, **sorted by `pane_id`**, passed through the
+   filter. A live event never arrives before or in the middle of the backlog.
+4. Streams matching events as one JSON object plus `\n` each.
+5. Reads from the socket and throws the bytes away. **EOF or a read error
+   ends the subscription** and the server closes the fd. A client that
+   half-closes its write side is therefore unsubscribed right away. The
+   clients don't half-close here.
+6. A slow subscriber is dropped: the socket is `shutdown(SHUT_RDWR)` if a
+   zero-timeout `poll(POLLOUT)` says it isn't writable, or if any write fails
+   or is partial. The client then sees EOF.
+
+Filter rules:
+
+- `hello` is **always** delivered, whatever the filter.
+- A `pane_id` filter excludes every event that has no `pane_id`. That means
+  **`diff` events never reach a pane-filtered subscriber.**
+- A filter that matches nothing (an unknown type or unknown pane) produces
+  only the `hello` line.
+
+Clients:
+
+- `cortland-ctl events [--follow] [--pane id] [--type t]` copies every line
+  to stdout. `--follow` is accepted and does nothing.
+- `cortland-ctl wait event [--pane id] [--type t] [--timeout ms]` and MCP
+  `cortland_wait_event` both send `backlog:false`, skip `hello`, and return
+  the first event after it. On timeout the CLI exits 1. The default timeout is
+  30000 ms.
+
+### 4.2 Event object (`CortlandEvent`)
+
+Each event is a flat object. Keys that don't apply to the event's type are
+omitted.
+
+| Key | Type | Events |
+|---|---|---|
+| `type` | string | all |
+| `at` | string | all. ISO 8601 in UTC with milliseconds, e.g. `2026-11-24T15:04:05.123Z` (`ISO8601DateFormatter` with `.withInternetDateTime, .withFractionalSeconds`). |
+| `pane_id` | string | `agent_state`, `command`, `telemetry` |
+| `tab_id` | string | `agent_state`, `command`, and `telemetry` (omitted if the pane isn't in a tab) |
+| `state` | string | `agent_state` |
+| `command` | string | `command` (omitted if no record exists) |
+| `exit_code` | int | `command` |
+| `duration` | number | `command` (seconds, omitted if unknown) |
+| `path` | string | `diff` |
+| `decision` | string | `diff` |
+| `model` | string | `telemetry` (omitted if nil) |
+| `input_tokens` | int | `telemetry` |
+| `output_tokens` | int | `telemetry` |
+| `cost_usd` | number | `telemetry` (omitted if no rate) |
+| `turns` | int | `telemetry` |
+
+### 4.3 Event types
+
+| `type` | When emitted | Fields | Notes |
+|---|---|---|---|
+| `hello` | Once, first, on subscribe. | `type`, `at` | |
+| `agent_state` | A pane's detector changes state (§5). The legacy `agent_*` verbs never emit it. | `pane_id`, `tab_id`, `state` (`idle`, `working`, `ready`, or `done`), `at` | `at` is **the time the state changed**, not the time of sending. The server records this event per pane **even with no subscribers**, so the backlog is available. Backlog events keep their original `at`. The event isn't emitted for a pane that isn't in any tab. |
+| `command` | A shell command finishes (OSC 133 `D`). | `pane_id`, `tab_id`, `command`, `exit_code`, `duration`, `at` | Emitted only when there are subscribers. `command` comes from the pane's newest command record (§11, item 6). |
+| `diff` | A `show_diff` approval moves to a new stage. | `path`, `decision` (`pending`, `accepted`, `rejected`, or `withdrawn`), `at` | No `pane_id`. Emitted only when there are subscribers. Files opened with `old`/`new` both empty emit nothing. |
+| `telemetry` | `report_telemetry` or `reset_telemetry` arrives. | `pane_id`, `tab_id`, `model`, `input_tokens` (= `inputTokens + cacheCreation5mTokens + cacheCreation1hTokens + cacheReadTokens`), `output_tokens`, `cost_usd`, `turns` (= `userPrompts`), `at` | Emitted only when there are subscribers. |
+
+Examples:
+
+```json
+{"type":"hello","at":"2026-11-24T15:04:05.123Z"}
+{"type":"agent_state","pane_id":"0b6f3c1e-…","tab_id":"7d2e4f60-…","state":"ready","at":"2026-11-24T15:04:01.020Z"}
+{"type":"command","pane_id":"0b6f3c1e-…","tab_id":"7d2e4f60-…","command":"swift build","exit_code":0,"duration":4.9,"at":"…"}
+{"type":"diff","path":"/home/u/proj/a.txt","decision":"pending","at":"…"}
+{"type":"telemetry","pane_id":"…","tab_id":"…","model":"claude-opus-4-8","input_tokens":54200,"output_tokens":800,"cost_usd":0.0485,"turns":2,"at":"…"}
+```
+
+---
+
+## 5. Agent status model
+
+### 5.1 States
+
+A pane has exactly one of four states. These raw strings appear in the wire
+format as `agent_status`, `state`, and the `wait_agent_status` target.
+
+| State | Meaning | UI label |
+|---|---|---|
+| `idle` | No agent activity. | none |
+| `working` | The agent is processing. | Working |
+| `ready` | Waiting on the user (a permission prompt or question). | Needs input |
+| `done` | The last run finished. | Done |
+
+`gated` is a **report token, not a state**. It maps to `working` and also
+starts the escalation watch (§5.5).
+
+### 5.2 Report tokens
+
+Tokens are matched after trimming whitespace and lowercasing. Two parsers
+must agree:
+
+- `AgentStatusReport.status(fromArgument:)`, used by the helper's command-line
+  argument
+- `AgentStateDetector.state(fromStatus:)`, used by the server
+
+| Tokens | Helper status sent | State |
+|---|---|---|
+| `busy`, `working`, `running` | `busy` | `working` |
+| `ready`, `prompt`, `waiting`, `needs-user`, `needs_user` | `ready` | `ready` |
+| `done`, `finished`, `complete` | `done` | `done` |
+| `idle`, `clear`, `reset` | `idle` | `idle` |
+| `gated` | `gated` | `working`, plus the escalation watch |
+
+The helper always puts the *canonical* token (`busy`, `ready`, `done`, `idle`,
+or `gated`) on the wire. The server accepts every alias.
+
+### 5.3 Two transports, one destination
+
+Both transports deliver the raw token to the same handler, the pane's
+`AgentStateDetector.handleStatusToken`. Both make the pane
+**hook-authoritative** (§5.5).
+
+**(a) OSC 666, in band.** The hook writes the sequence to its controlling
+terminal (`/dev/tty`). The bytes go through the pane's pty and appear in its
+output stream.
+
+```
+ESC ] 6 6 6 ; v t e . e x t . c o r t l a n d . a g e n t = <token> ( ESC \  |  BEL )
+"\x1b]666;vte.ext.cortland.agent=busy\x1b\\"
+```
+
+- The termprop is exactly `vte.ext.cortland.agent`.
+- Parser regex: `\x1b\]666;vte\.ext\.cortland\.agent=([A-Za-z_-]+)(?:\x1b\\|\x07)`.
+  The token may contain only ASCII letters, `_`, and `-`.
+- The helpers always end the sequence with ST (`ESC \`). The parser also
+  accepts BEL.
+- The server scans the **raw output bytes** for this sequence, separately
+  from the terminal emulator. The emulator should ignore the OSC. The scanner
+  buffers a sequence split across reads, keeping only an unterminated trailing
+  `ESC ]…` partial, capped at 64,000 bytes.
+- A matched sequence whose token is unknown is ignored. It still stops the
+  text heuristics from running on that chunk, but it does not make the pane
+  hook-authoritative.
+- **[ambiguous] / Linux note:** `docs/engine-checklist.md` reports OSC 666
+  arriving as `666;state=busy;agent=pi`. Cortland's hooks never emit that
+  form. Every emitter (`cortland-agent-status`, both Pi extensions, and
+  `permission-gate.ts`) writes `666;vte.ext.cortland.agent=<token>`. Recheck
+  the prototype's test payload and use the form shown above.
+
+**(b) Socket, out of band.** `{"action":"agent_status","pane_id":…,"status":…,"protocol_version":2}`
+(§3.8). This route exists because **Claude Code spawns its hooks without a
+controlling terminal**: `open("/dev/tty")` fails with `ENXIO`. That is the
+same on Linux.
+
+**Helper transport order** (`cortland-agent-status <status>`):
+
+1. Try the tty: `FileHandle(forWritingAtPath: "/dev/tty")`. If the open and
+   the write both succeed, stop. The socket is **not** used.
+2. Otherwise, if `$CORTLAND_PANE_ID` is non-empty, send the socket report
+   fire-and-forget.
+3. Every failure exits 0 silently.
+
+**Pane identity.** Neither transport uses a pid or tty lookup on the server.
+
+- OSC 666 is attributed to whichever pane's pty carried the bytes.
+- The socket report is attributed to `$CORTLAND_PANE_ID`, which the hook
+  inherits from the pane's environment.
+
+A hook running outside any Cortland pane, with no tty and no env var, reports
+nothing.
+
+### 5.4 Protocol version handshake and stale-helper warning
+
+- `AgentStatusReport.protocolVersion = 2`. Version 1 added the
+  pane-addressed socket transport with a version number. Version 2 added the
+  `gated` token. A report without `protocol_version` counts as **0**: those
+  are pre-handshake helpers, up to commit `316e143`.
+- A report is **stale** when `(protocol_version ?? 0) < 2`. A higher version
+  is **never** stale and is **never rejected**, because the vocabulary only
+  ever grows.
+- A stale report is still delivered in full. The server additionally flags the
+  pane, **once per pane lifetime**:
+  - It logs (category `ipc`):
+    `Pane <UUID>: agent-status hook reported wire protocol v<N>, but this build speaks v2. The installed cortland-agent-status is stale — relaunch Cortland to refresh ~/.local/bin, or re-run scripts/install-agent-status-hooks.`
+  - It shows a banner in the pane:
+    `Agent status helper is out of date — relaunch Cortland or re-run the installer`.
+- The check happens only for `action == "agent_status"` with a UUID `pane_id`
+  and only after the request parses successfully, so after the status token
+  has been validated. A stale report for an unknown pane is dropped quietly.
+  OSC 666 has no version and is never flagged.
+
+### 5.5 Detector behavior a compatible server should reproduce
+
+This is [app policy] with effects you can see on the wire, in `agent_state`
+events, `pane_list`, and waits.
+
+- **Hook-authoritative mode.** The first explicit report, by either transport,
+  sets `hasExplicitStatus`. From then on, text heuristics are switched off for
+  the pane. Each report sets the state directly; repeating the same state is a
+  no-op and emits no event.
+- **Reset to `idle`.** This happens when an OSC 133 `D` (command finished)
+  arrives, and when the pane's shell process exits for a pane *without* an
+  initial `command`. The reset clears hook-authoritative mode and the
+  escalation watch.
+- **Worker exit.** When the process exits in a pane started with `command`,
+  the state becomes **`done`**. It does not reset.
+- **Leaving `ready` after an answer.** While a pane is hook-authoritative and
+  `ready`, a user keystroke flips it to `working` only if it looks like an
+  answer to the prompt: the last input byte is CR or LF, or the input is a
+  single `1`–`9`. No hook fires when a permission prompt is answered.
+- **`gated`.** The state becomes `working`, and the server starts polling the
+  bottom of the screen every 1.5 s for prompt markers. The markers must start
+  a line once leading spaces and box-drawing borders are removed. A hit means
+  the machine reviewer handed the question to the human, so the state becomes
+  `ready`. The watch stops at the next report that *changes* the state.
+- **Heuristics for panes with no hooks.** Prompt-marker phrases such as
+  `do you want to proceed?`, `allow command?`, or `do you want to` together
+  with `1. yes` set the state to `ready`. Working cues (`esc to interrupt`,
+  `thinking…`, `running...`, and so on) set it to `working`. After 2.5 s of
+  quiet the state goes from `working` to `done`. User input while `ready` or
+  `done` sets it to `working`. Marker lists are in `AgentStateDetector.swift`.
+- **Parked edits** (§6). When a pane's first parked `show_diff` arrives, the
+  server applies `ready`. When the last one resolves or is withdrawn, it
+  applies `working`. Both go through the same authoritative path as a report.
+
+### 5.6 `agent_status` and the two state stores
+
+- **Pane state** is the detector's state. It drives `pane_list.agent_status`,
+  `agent_list`, `agent_state` events, and `wait_agent_status`.
+- **Tab state** is the badge the legacy `agent_*` verbs set. It is not
+  visible anywhere in the wire format.
+
+---
+
+## 6. Edit gate (approval desk) protocol
+
+### 6.1 Claude Code: `cortland-agent-status edit-gate`
+
+This is a PreToolUse hook with matcher `Edit|Write` and `timeout: 600`
+seconds (§7.1). It is the **only** command that waits on a person.
+
+1. If stdin is a TTY, exit 0 with no output. A person ran it by hand.
+2. Read all of stdin and parse the PreToolUse payload. Fields used:
+   `tool_name`, `tool_input.file_path`, `tool_input.content` (Write),
+   `tool_input.old_string`, `tool_input.new_string`, `tool_input.replace_all`
+   (Edit), and `cwd`.
+3. Build the proposal. Returning nil means exit 0 silently:
+   - `tool_name` must be `Write` or `Edit`. Anything else returns nil, so
+     `MultiEdit` and `NotebookEdit` aren't gated.
+   - `file_path` must be non-empty. `~` is expanded. A relative path is joined
+     onto the payload's `cwd`, if that is absolute. The result must be absolute.
+   - The current file, if it exists, must be **at most 4 MiB** (4,194,304
+     bytes) and **valid UTF-8**. A file that doesn't exist counts as `old = ""`.
+   - **Write:** `new = content`.
+   - **Edit:** `old_string` must be non-empty and must occur in `old`. With
+     `replace_all == true`, every occurrence is replaced. Otherwise only the
+     **first** one is.
+   - Return nil if `old == new`, if both are empty, or if `new` is over 4 MiB.
+4. Send, blocking with **no client timeout**:
+   `{"action":"show_diff","path":<abs path>,"old":…,"new":…,"pane_id":$CORTLAND_PANE_ID}`.
+   `pane_id` is sent only if the variable is non-empty.
+5. If the response is missing, not `ok:true`, or has no boolean `accepted`,
+   exit 0 silently. Claude Code then shows its own permission prompt. This is
+   the fail-open path.
+6. Otherwise print one line to stdout and exit 0:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"Approved in Cortland"}}
+{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The user rejected this edit to a.txt in Cortland's review panel. Ask the user how to proceed instead of retrying the same edit."}}
+```
+
+The hook never outputs `"ask"`. Claude Code's 600 s hook timeout is the outer
+bound. When it expires, Claude kills the hook and falls back to its own prompt.
+
+### 6.2 Pi: `cortlandGateEdit` (both Pi extensions)
+
+- Runs on the `tool_call` event for `toolName` `edit` or `write`, reading
+  `input.path` (any non-empty string; **not made absolute**).
+- The body is reviewable only if it is at most 4 MiB, contains no NUL byte,
+  and round-trips as UTF-8. Anything else fails open. A missing file counts as
+  `""` for `write`, and fails open for `edit`.
+- `edit` input is either `{edits:[{oldText,newText},…]}` or
+  `{oldText,newText}`. Every `oldText` must be non-empty and is matched with
+  `indexOf` against the **original** body (first occurrence). The matches must
+  not overlap, and they are applied in position order. Any problem fails open.
+- Pi skips the request when nothing changes (no-op) or `new` is over 4 MiB.
+- The request is the same `show_diff`. The connection uses `socket.end(line)`
+  (a half-close) and a 600 s idle timeout. The client reads the first line.
+- `ok === true` with a boolean `accepted`:
+  - `false` blocks the tool with reason
+    `The user rejected this edit to <basename> in Cortland's review panel. Ask the user how to proceed instead of retrying the same edit.`
+  - `true` lets it run.
+- Anything else (an error, a timeout, malformed JSON) lets the tool run. This
+  is the fail-open path.
+- **[ambiguous]** Pi tool paths can be relative. The server requires an
+  absolute `path` (§2.4), so a relative Pi path gets
+  `Invalid arguments for command: show_diff`, and Pi fails open without
+  asking anyone.
+
+### 6.3 Server side: parking, hang-up detection, fail-open and fail-closed
+
+- A request needs a person only if policy doesn't allow it silently and a
+  window exists (§3.3). When it is parked, the server **holds the client fd**
+  with no reply and registers a "disconnect handler".
+- **Hang-up detection.** A watcher polls the parked fd for `POLLIN` once per
+  second. It treats `POLLHUP`, `POLLERR`, or a `recv(MSG_PEEK)` returning 0 or
+  less as a hang-up, and then withdraws the entry (`diff` `withdrawn`, pane
+  back to `working`) and closes the fd. Exactly one of completion and
+  withdrawal wins, using a lock-protected latch.
+- **[ambiguous]**, and this one matters: **both** edit-gate clients
+  half-close their write side right after sending (Swift `SHUT_WR`, Node
+  `socket.end`). After a half-close the parked fd is readable and
+  `recv(MSG_PEEK)` returns 0. As written, the reference watcher therefore
+  looks like it would treat every parked request as a hang-up within about a
+  second. The client would then read EOF and fall back to the agent's own
+  prompt. The intent, stated in the comments, is to withdraw only when the
+  hook *process* dies. **On Linux, detect a real disconnect with `POLLHUP`
+  (or `EPOLLHUP`), which is set only when the peer has closed fully. Do not
+  treat `POLLIN`/`POLLRDHUP` or EOF alone as a hang-up**, because a
+  half-close only produces `EPOLLRDHUP | EPOLLIN`. That way half-closing
+  clients keep their requests parked.
+- **The window closes while requests are queued.** Normal paths resolve
+  `accepted:true` (fail open). `always_ask` paths resolve `accepted:false`
+  (fail closed).
+- **Cortland isn't running, or the socket isn't reachable.** The client gets
+  no response and both clients fail open.
+- **Timeouts.** The server has none. Claude's hook timeout is 600 s and Pi's
+  socket timeout is 600 s.
+
+---
+
+## 7. Hook contract (Claude Code, Codex, Pi)
+
+There are two installers, and they are supposed to write the same entries:
+
+- `AgentIntegrationInstaller.swift` (Preferences → Agents, plus a reconcile
+  at launch). Its hook commands point at the helpers **inside the app bundle**
+  **[mac]** (`Bundle.main.executableURL`'s directory, `Contents/MacOS`).
+- `scripts/install-agent-status-hooks`, which points at
+  `~/.local/bin/cortland-agent-status`.
+
+Duplicate entries are detected by **binary basename plus arguments**, so paths
+from both installers can sit side by side without duplicates. If a helper path
+contains anything outside `[A-Za-z0-9/._+\-@%:,=]`, it is single-quoted, with
+`'` written as `'\''`.
+
+**Linux:** point the hooks at the installed helpers, such as
+`~/.local/bin/cortland-agent-status` or `/usr/bin/...`. The command lines and
+arguments must be byte-for-byte the same apart from the path.
+
+### 7.1 Claude Code (`~/.claude/settings.json`, key `hooks`)
+
+Each entry is `{"hooks":[{"type":"command","command":"<cmd>"[,"timeout":N]}][,"matcher":"…"]}`.
+
+| Event | Command | Matcher | Timeout | What reaches the socket |
+|---|---|---|---|---|
+| `UserPromptSubmit` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` (or OSC) |
+| `Stop` | `<bin>/cortland-agent-status done` | none | none | `agent_status done` |
+| `PreToolUse` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` |
+| `PermissionRequest` | `<bin>/cortland-agent-status ready` | none | none | `agent_status ready` (or `gated`, §7.4) |
+| `Notification` | `<bin>/cortland-agent-status ready` | none | none | `agent_status ready`. **Dropped** if stdin's `message` contains `waiting for your input`, case-insensitive (the idle reminder). |
+| `PostToolUse` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` |
+| `PostToolUseFailure` | `<bin>/cortland-agent-status busy` | none | none | `agent_status busy` |
+| `SessionEnd` | `<bin>/cortland-agent-status idle` | none | none | `agent_status idle` |
+| `PreToolUse` | `<bin>/cortland-agent-status edit-gate` | `Edit\|Write` | `600` | `show_diff` (blocking, §6.1) |
+| `Stop` | `<bin>/cortland-telemetry` | none | none | `report_telemetry` |
+| `SessionStart` | `<bin>/cortland-telemetry` | none | none | `report_telemetry` if the transcript has billed turns, else `reset_telemetry` |
+
+The two `cortland-telemetry` rows are written only by the app installer, and
+only when the telemetry helper is bundled. **The script installer writes
+neither of them.**
+
+Claude Code hook processes have **no controlling tty**, so their reports always
+take the socket route. That route needs `CORTLAND_PANE_ID` to be inherited,
+which it is.
+
+### 7.2 Codex (`~/.codex/config.toml`)
+
+The installer ensures `[features]` contains `hooks = true` and removes any
+`codex_hooks = …` line. Each hook is appended as:
+
+```toml
+[[hooks.<Event>]]
+[[hooks.<Event>.hooks]]
+type = "command"
+command = "<cmd>"
+```
+
+| Event | Command | What reaches the socket |
+|---|---|---|
+| `UserPromptSubmit` | `<bin>/cortland-agent-status busy` | OSC 666 if the hook has a tty, else `agent_status` |
+| `Stop` | `<bin>/cortland-agent-status done` | same |
+| `PreToolUse` | `<bin>/cortland-agent-status busy` | same |
+| `PermissionRequest` | `<bin>/cortland-agent-status ready` | same. Sent as `gated` when `CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review`. |
+| `Stop` | `<bin>/cortland-telemetry codex` | `report_telemetry`. App installer only. |
+
+Codex deliberately has **no edit gate**: its PreToolUse hook can veto an edit
+but can't allow one. Codex also has no Notification or SessionEnd hook. A
+Codex pane returns to `idle` when its process exits (§5.5).
+
+### 7.3 Pi (`~/.pi/agent/extensions/cortland-status.ts`)
+
+Pi reports **through OSC 666 on `/dev/tty` only**. It has no socket fallback
+for status, so in print or RPC mode it reports nothing. The two shipped
+variants **behave differently**:
+
+| Pi event | App-installed (embedded in `AgentIntegrationInstaller.swift`) | Script-installed (`scripts/pi-cortland-status.ts`) |
+|---|---|---|
+| `session_start` | nothing | `done` |
+| `agent_start` | `busy` | `busy` |
+| `tool_call` | edit gate (§6.2) | `busy`, then the edit gate |
+| `project_trust` | nothing | `ready` (returns `{trusted:"undecided"}`) |
+| `agent_end` | `done`, then telemetry: spawns `<telemetry-bin> pi` with stdin `{"transcript_path":"<session file>"}`. Only if the bin path is non-empty and `CORTLAND_PANE_ID` is set. | `done` |
+| `session_shutdown` (reason `quit`) | `idle` | `idle` |
+
+`scripts/permission-gate.ts` is a separate Pi extension, and neither
+installer installs it. Before its own confirmation dialog for a dangerous
+`bash` command it writes OSC 666 `ready`, and after the dialog it writes
+`busy`.
+
+### 7.4 Helper command-line contracts
+
+**`cortland-agent-status <status|edit-gate>`**
+
+- **argv[1]:**
+  - `edit-gate` runs §6.1.
+  - Any token from §5.2 is accepted, matched case-insensitively.
+  - Anything else prints `usage: cortland-agent-status busy|ready|done|idle|edit-gate`
+    to stderr and exits 2.
+- **stdin:** read only if it isn't a TTY. Parsed as JSON for `message`, which
+  is used to drop the idle reminder.
+- **env:**
+  - `CORTLAND_PANE_ID`: the socket address.
+  - `CORTLAND_SOCKET_PATH`: the socket path.
+  - `CORTLAND_ACTIVE_APPROVAL_REVIEWER`: if it is exactly `auto_review`, a
+    requested `ready` is sent as `gated`. No other status is changed.
+- **Exit:** always 0, except for the usage error.
+
+**`cortland-telemetry [claude|codex|pi]`**
+
+- Exits silently unless `CORTLAND_PANE_ID` is non-empty.
+- argv[1] selects the transcript parser (default `claude`).
+- stdin (read only if it isn't a TTY) is the hook payload JSON. The transcript
+  path is `transcript_path`, else `agent_transcript_path`, with `~` expanded.
+  If `hook_event_name == "SessionStart"`, the session counts as new.
+- If the parsed usage has `assistantResponses > 0`, it sends
+  `{"action":"report_telemetry","pane_id":…,"telemetry":"<TranscriptUsage JSON>"}`.
+  Otherwise, at SessionStart, it sends
+  `{"action":"reset_telemetry","pane_id":…}`. Both are fire-and-forget.
+
+---
+
+## 8. Environment exported into panes
+
+### 8.1 Variables set by the app on every pane process
+
+Set in `TerminalViewController.startConfiguredProcess`, and added to the
+terminal library's default environment:
+
+| Variable | Value | Consumers |
+|---|---|---|
+| `TERM_PROGRAM` | `Cortland` | Shell-integration scripts activate only when this is set. |
+| `TERM_PROGRAM_VERSION` | The app version (`CFBundleShortVersionString`) **[mac]**. Omitted if unknown. | informational |
+| `CORTLAND_ENV` | `1` | Marks a process running inside Cortland. |
+| `CORTLAND_PANE_ID` | The pane's id as a lowercase UUID, e.g. `0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b` | All hooks, `cortland-ctl pane current`, telemetry, edit gate |
+| `CORTLAND_SOCKET_PATH` | `$HOME/.config/cortland/cortland.sock` | All clients |
+| `CORTLAND_APPROVAL_MODE` | Always `ask`. This is the fail-closed fallback. | Shell wrappers and shims |
+| `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`, or the legacy `claude-auto`, which means `review`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
+| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude` and `codex` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
+| `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
+
+Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's
+`Terminal.getEnvironmentVariables()`, which isn't in this repo; check it
+against SwiftTerm before copying): `TERM=xterm-256color`,
+`COLORTERM=truecolor`, `LANG=en_US.UTF-8`, and pass-through of
+`LOGNAME`, `USER`, `DISPLAY`, `LC_TYPE`, `HOME`, and `PATH`. **This is from
+memory of SwiftTerm, so treat it as unverified.** The Linux port should export
+a sensible `TERM` for libghostty-vt and pass through the user environment.
+
+Variables the shell integration and shims set themselves (not the app):
+
+- `CORTLAND_SHELL_INTEGRATION_ACTIVE=1`, a guard against sourcing twice
+- `__CORTLAND_COMMAND_RAN`, internal
+- `CORTLAND_ACTIVE_APPROVAL_REVIEWER`, set by the `codex()` wrapper or shim
+  for each launch: `user` normally, `auto_review` in `review` mode
+
+### 8.2 How the pane process is started
+
+- Shell: the user's login shell from `getpwuid_r(getuid())->pw_shell`, or
+  `/bin/bash` if that fails. argv[0] is `-<basename>`, which makes it a login
+  shell.
+- Working directory: the requested initial directory if it exists, else
+  `$HOME`.
+- Plain pane: just the shell.
+- Worker pane (`pane_split` with `command`):
+  `<shell> -i -c '[ -n "$CORTLAND_SHIM_DIR" ] && PATH="$CORTLAND_SHIM_DIR:$PATH"; exec "$@"' -<shellname> <argv...>`.
+- `process_id` in PaneInfo is this root process's pid. **The recent-read
+  cursor generation is the same pid** (§10.2).
+- All IPC fds are `FD_CLOEXEC`, so the shell inherits none of them.
+
+### 8.3 Approval flag injection for `command` workers ([app policy])
+
+- When argv[0]'s basename is `claude`, a non-ask mode is active, and argv
+  doesn't already contain `--permission-mode`: insert
+  `--permission-mode <acceptEdits|auto|bypassPermissions>` after the program
+  name.
+- When argv[0]'s basename is `codex` and argv has no approval or sandbox
+  flags or reviewer override of its own: insert the mode's flags, such as
+  `--sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user`,
+  and set `CORTLAND_ACTIVE_APPROVAL_REVIEWER`.
+
+For the exact mode-to-flags tables, see `ShellIntegration.swift` (the wrappers
+and shims) and `AgentIntegrationInstaller.codexApprovalFlags`.
+
+### 8.4 Shell integration (what the server parses from pane output)
+
+These are emitted by `~/.config/cortland/shell-integration/cortland.{zsh,bash}`:
+
+| Sequence | When | Server use |
+|---|---|---|
+| `ESC ]7;file://<host><path> ESC \` | Each prompt and each `cd` | The pane's directory, shown as `cwd` |
+| `ESC ]133;A ESC \` | Prompt drawn | Prompt navigation |
+| `ESC ]133;C;<base64 of command line> ESC \` | Command starts (preexec) | Starts a command record. The base64 is decoded as UTF-8 and trimmed. |
+| `ESC ]133;D;<exit code> ESC \` | Command ends (precmd, only when a command ran) | Finishes the record. Emits a `command` event. **Resets the agent detector to `idle`.** |
+
+The regex for 133 is `\x1b\]133;([A-Za-z])(?:;([^\x1b\x07]*))?(?:\x1b\\|\x07)`.
+A `D` without a numeric parameter means exit code 0.
+
+---
+
+## 9. Pane ids and pane records
+
+### 9.1 Ids
+
+- Pane and tab ids are UUIDv4 values. They are **always emitted in lowercase,
+  hyphenated, 36 characters**, for example
+  `0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b`. This applies to `pane_list`,
+  `CORTLAND_PANE_ID`, and events.
+- Input ids are accepted in either case (Swift `UUID(uuidString:)`). The
+  `events` pane filter is lowercased before it is compared.
+- A pane id stays the same for the pane's whole life, including when its
+  process restarts. A new pane gets a new id. Ids are not kept across app
+  relaunches.
+- The MCP schema describes ids as "Opaque pane ID". Clients never build them.
+
+### 9.2 PaneInfo (in `pane_list`, `pane_current`, `pane_split`, `pane_focus`)
+
+| Key | Type | Presence | Meaning |
+|---|---|---|---|
+| `pane_id` | string | always | lowercase UUID |
+| `tab_id` | string | always | lowercase UUID of the tab holding the pane |
+| `type` | string | always | `terminal`, `editor`, or `uncommitted_changes` |
+| `cwd` | string | omitted if unknown | The pane's resolved directory: the pane model's `currentDirectory`, else the terminal's OSC 7 or polled directory, unless that is empty or `~`. |
+| `focused` | bool | always | True only when this is the active pane of its tab **and** its tab is the active tab. |
+| `agent_status` | string | always | `idle`, `working`, `ready`, or `done` (§5.1). Non-terminal panes report their model default, `idle`. |
+| `process_id` | int | omitted when the pid is 0 or unknown (for example non-terminal panes) | The pid of the pane's root process (shell or worker) |
+
+```json
+{"pane_id":"0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b","tab_id":"7d2e4f60-1a3b-4c5d-8e9f-0a1b2c3d4e5f","type":"terminal","cwd":"/home/u/proj","focused":true,"agent_status":"ready","process_id":48213}
+```
+
+Limits: at most **20 tabs** and **4 panes per tab**.
+
+---
+
+## 10. Pane text semantics (`pane_read`, `wait_output`)
+
+### 10.1 `source: "visible"`
+
+- The text is the **bottom 12 rows of the screen** (rows `max(0, rows-12)` to
+  `rows-1` of the current viewport). It is not the whole screen.
+- Each row has trailing spaces trimmed. Rows are joined with `\n`. Blank rows
+  are **kept**.
+- On the cursor's row, dim or faint "ghost" suggestion text after the cursor
+  (an autosuggestion) is wrapped as `⟦suggested, not typed: <text>⟧`. The
+  rules for spotting a ghost run are in `Terminal/GhostText.swift`.
+- `lines`, if given, keeps the last N of those `\n`-separated rows.
+
+### 10.2 `source: "recent"` and the `since` cursor
+
+The server keeps a rolling **raw output buffer** for each terminal pane. Each
+output chunk, decoded to a string, is appended exactly as it arrived, with
+every escape sequence still in it. The pane tracks:
+
+- `total`: a running count of UTF-8 bytes ever appended. It only increases.
+- `dropped`: how many leading bytes have been removed by trimming.
+- The rule `dropped + buffer.utf8.count == total` always holds.
+- Trimming: when the buffer grows past 80,000 UTF-8 bytes, keep its last
+  64,000 Characters.
+- `generation`: the pid of the pane's root process.
+
+**Cursor format:** `"<generation>:<total>"`, two decimal integers such as
+`"48213:91234"`. The reply carries the cursor as of read time.
+
+**Parsing a `since` value:** split it once on `:`. Both halves must be
+integers, `generation` must equal the current one, and the offset must be at
+least 0. If any of that fails, the cursor is stale. It is also stale if
+`offset < dropped` or `offset > total`.
+
+Reads:
+
+| Situation | `text` | `truncated` |
+|---|---|---|
+| No `since`, main screen | A dump of the emulator's **main-screen buffer** (scrollback plus screen, already interpreted, with no escape sequences), trailing blank rows dropped, then capped at the last `lines` rows | absent |
+| Stale `since`, main screen | Same as above | `true` |
+| Valid `since`, main screen | The raw buffer from `offset` to the end. CSI sequences (`\x1b\[[0-9;?]*[ -/]*[@-~]`) are removed first, then OSC sequences (`\x1b\][^\x07\x1b]*(?:\x07\|\x1b\\)`). Each `\r` run is collapsed: per line, keep the last non-empty part written after a `\r`. Then keep the last `lines` lines. | absent |
+| No `since` or stale `since`, **alternate screen active** (a full-screen TUI) | The main-screen buffer dump (the history from before the TUI started) followed by the current alternate-screen frame. Both have trailing blank rows dropped. The cap is applied after joining, so a small `lines` keeps the frame. | `true` only if the cursor was stale |
+| Valid `since`, alternate screen active | If `offset >= total` (nothing new): `""`. Otherwise the **whole current alternate-screen frame**, trailing blank rows dropped, capped. This is not a delta. | absent |
+
+A stale cursor is **never an error**. The cursor still moves forward with the
+raw stream while a TUI is running, so callers can tell *that* output arrived
+even though they can't tell *what* changed.
+
+### 10.3 `wait_output` matching
+
+1. **Already present?** If `match` is a substring of the CSI-stripped raw
+   buffer (OSC sequences **not** removed, `\r` not collapsed) or of the
+   visible text (§10.1), reply `matched:true` right away.
+2. Otherwise register a streaming matcher seeded with the last
+   `match.count - 1` Characters of the CSI-stripped buffer. Each new output
+   chunk is CSI-stripped and fed through as `carry + chunk`, where `carry`
+   holds the last `match.count - 1` Characters. So a match that spans two
+   chunks is still found.
+3. The comparison is a case-sensitive Swift `String.contains`, which compares
+   by grapheme cluster.
+
+### 10.4 Command records (`format: "json"`)
+
+- A record starts at OSC 133 `C`, which carries the command line, and ends at
+  `D`, which carries the exit code. Duration is the time from `C` to `D`.
+- The output collected between them is capped at 256,000 Characters. Chunks
+  that arrive while the **alternate screen** is active are dropped.
+- When the record finishes, its output has OSC and then CSI sequences removed
+  and surrounding whitespace trimmed.
+- At most 100 records are kept per pane, and at most 2,000,000 output
+  Characters in total. Past that total, the oldest records except the newest
+  are cut down to their last 8,000 Characters.
+- A `D` without a preceding `C` produces a status (and a `command` event) but
+  no record.
+- Output framing is accurate only to within about 100 ms, because detection
+  output is coalesced on that interval.
+
+---
+
+## 11. Ambiguities and suspected bugs
+
+1. **Edit-gate hang-up detection after a half-close** (§6.3). The reference
+   server appears to treat the client's `SHUT_WR` as a hang-up and withdraw
+   the parked request at once. On Linux, use `POLLHUP` only.
+2. **OSC 666 payload in `engine-checklist.md`** (`666;state=busy;agent=pi`)
+   doesn't match what any emitter writes (`666;vte.ext.cortland.agent=<token>`).
+   §5.3.
+3. **Bytes after the first newline** in a request make the JSON fail to
+   parse in the reference server. Parse up to the first `\n` instead. §1.4.
+4. **Integer keys sent with a fractional part** (`10.0`): whether they are
+   accepted depends on the Foundation version. §2.1.
+5. **`pane_focus`** doesn't appear to switch the active tab. Check what the
+   UI does. §3.13.
+6. **`command` event's `command` field.** It is read from the pane's newest
+   record. A `D` with no `C` makes no new record, so the event would carry the
+   *previous* command's text.
+7. **Relative paths from Pi** make `show_diff` fail with invalid arguments,
+   so Pi fails open without asking anyone. §6.2.
+8. **Pi extension drift.** The script-installed and app-installed Pi
+   extensions handle different events (§7.3). The script installer also skips
+   the telemetry hooks for Claude Code and Codex (§7.1).
+9. **SwiftTerm's default environment** (`TERM`, `LANG`, and so on) wasn't
+   verified, because the library source isn't in the repo. §8.1.
+10. **`new_tab` with an invalid `cwd`** is accepted silently, while
+    `pane_split` and `worktree_*` reject one. This is deliberate in the code,
+    but inconsistent. Keep it as is for compatibility.
+11. **Socket takeover.** On startup the server unlinks any socket already at
+    the path without checking it, so two instances fight over it. §1.2.
+12. **Length limits are counted in Characters** (grapheme clusters), not
+    bytes: `text` ≤ 1,000,000, `match` ≤ 16,384, `since` ≤ 128, argv elements
+    ≤ 32,768, branch ≤ 255, events `type` truncated to 64. A C++ server
+    counting code points or bytes will differ only for unusual input. If in
+    doubt, count code points, which is less strict for combining sequences.
+13. **The two installers can disagree** on which hook events are present
+    (§7.1). Any hook entry that runs `cortland-agent-status` counts as
+    installed. The app's reconcile at launch is meant to align them.
+
+---
+
+## 12. Minimum compatible server checklist
+
+To get `cortland-ctl`'s pane commands, `cortland-mcp`, the agent-status hooks,
+telemetry, and the edit gate working without changes:
+
+**Transport**
+
+- [ ] Listen on `AF_UNIX SOCK_STREAM` at `$HOME/.config/cortland/cortland.sock`. The directory is `0700` and the socket `0600`. Remove a stale socket on start and remove the socket on exit.
+- [ ] Reject peers with a different uid (`SO_PEERCRED`) by closing silently. Set `FD_CLOEXEC` on all IPC fds.
+- [ ] Ignore `SIGPIPE`, or use `MSG_NOSIGNAL`. Fire-and-forget clients close before the reply is written.
+- [ ] Read one request line: stop at `\n` or EOF, allow 10 s for it, cap at 16 MiB (then drain the remainder and send the size error). Accept a client that half-closes without a newline.
+- [ ] Reply with one JSON line and close. Omit nil keys. Use the exact error strings in §2.3.
+- [ ] Handle connections concurrently, so a blocked `wait_*` or `show_diff` doesn't stall anything else.
+
+**Pane commands** (`cortland-ctl pane …`, `wait …`, and MCP)
+
+- [ ] `ping`
+- [ ] `pane_list` and `pane_current` (`pane_id` optional, defaulting to the focused pane), returning PaneInfo exactly as in §9.2 with lowercase UUIDs and the `{"ok":true,"result":{…}}` envelope.
+- [ ] `pane_split` with `direction` required (`right`/`horizontal`/`down`/`vertical`), `cwd`, `command` argv, `focus` (default true), and `worktree` (§3.12). Enforce the pane limit and return the new PaneInfo.
+- [ ] `pane_focus` and `pane_close`, including the refusal to close the last pane.
+- [ ] `pane_send_text` (raw), `pane_run` (text, then 150 ms, then `\r`, then reply), and `pane_send_key` (the key table in §3.17, which depends on DECCKM).
+- [ ] `pane_read`: `visible` is the bottom 12 rows; `recent` uses the `generation:total` cursor and `truncated`; `format:"json"` returns command records (§10).
+- [ ] `wait_agent_status` (targets are `idle`/`working`/`ready`/`done`; resolve right away if already there) and `wait_output` (resolve right away if already present). A timeout gives `ok:true, matched:false`; a closed pane gives `ok:false "Pane closed while waiting"`. `timeout_ms` defaults to 30000 within `1…3600000`.
+- [ ] `new_tab` (drop an invalid `cwd` silently; tab cap of 20).
+- [ ] `events` (§4): send `hello` first, then the sorted `agent_state` backlog unless `backlog:false`, then live `agent_state`/`command`/`diff`/`telemetry` events. Apply the `pane_id` (lowercased) and `type` filters. Treat EOF as unsubscribe and drop slow consumers. This is required by `cortland-ctl events`, `cortland-ctl wait event`, and MCP `cortland_wait_event`.
+- [ ] `agent_list` (rows for panes that aren't idle).
+- [ ] `worktree_list`, `worktree_remove`, and `worktree_prune`. MCP exposes these, and `pane split --worktree` relies on the same git logic.
+
+**Agent-status hooks**
+
+- [ ] Export `CORTLAND_PANE_ID` (lowercase UUID), `CORTLAND_SOCKET_PATH`, `TERM_PROGRAM=Cortland`, and `CORTLAND_ENV=1` into every pane (§8.1).
+- [ ] Scan each pane's **raw pty output** for `ESC]666;vte.ext.cortland.agent=<token>(ESC\|BEL)`, buffering sequences split across reads. Map tokens with §5.2 and apply them to that pane.
+- [ ] Implement `agent_status` (pane-addressed, the same mapping, reply `{"ok":true}`), accepting any `protocol_version` and treating `< 2` (including a missing field) as stale: warn once per pane and never reject.
+- [ ] Detector essentials (§5.5): hook-authoritative mode after the first report; reset to `idle` on OSC 133 `D` and on shell exit; `done` when a worker exits; Enter or a digit moves `ready` to `working`; `gated` means `working`. Emit `agent_state` on every change, with `at` set to the time of the change.
+- [ ] Parse OSC 133 `A`/`C;<b64>`/`D;<code>` and OSC 7 from the raw stream, for command records, `command` events, and `cwd`.
+
+**Telemetry**
+
+- [ ] `report_telemetry` (decode the `telemetry` string as camelCase `TranscriptUsage`; all `Int` keys are required) and `reset_telemetry`. Both reply `{"ok":true}` even for an unknown pane and emit a `telemetry` event.
+
+**Edit gate**
+
+- [ ] `show_diff`: absolute `path`, `old` and `new` required. Both empty means open the file and reply `{"ok":true}`. Otherwise park the request and reply `{"ok":true,"accepted":bool}` when the user decides. Emit `diff` events with `pending`/`accepted`/`rejected`/`withdrawn`. Set the pane to `ready` while its request is parked and back to `working` afterwards.
+- [ ] Withdraw a parked request only on a real peer close (`POLLHUP`), **not** on half-close EOF (§6.3).
+- [ ] On window or app close, resolve queued requests: accept everything except `always_ask` paths, which are rejected.
+- [ ] A server without an approval UI yet has two compatible options. Reply `{"ok":true,"accepted":true}` at once, which approves silently. Or reply `{"ok":false,"error":…}` at once, which makes both clients fall back to the agent's own permission prompt. Never leave the request unanswered: the hook would block for up to 600 s.
+
+**Optional** (only `cortland-ctl` subcommands use these)
+
+- [ ] `show_diff` open-file mode, the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`), and `extension_validate`/`extension_install`/`extension_update`.

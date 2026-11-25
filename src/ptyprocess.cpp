@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <pty.h>
+#include <sys/syscall.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -15,7 +16,12 @@
 Pty::Pty(QObject* parent) : QObject(parent) {}
 
 Pty::~Pty() {
-    if (m_pid > 0) kill(m_pid, SIGHUP);
+    if (m_pid > 0 && !m_exited) {
+        kill(m_pid, SIGHUP);
+        // Reap it so it doesn't linger as a zombie for the app's lifetime.
+        waitpid(m_pid, nullptr, WNOHANG);
+    }
+    if (m_pidfd >= 0) close(m_pidfd);
     if (m_fd >= 0) close(m_fd);
 }
 
@@ -63,6 +69,15 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     fcntl(m_fd, F_SETFL, fcntl(m_fd, F_GETFL) | O_NONBLOCK);
     m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
     connect(m_notifier, &QSocketNotifier::activated, this, &Pty::onReadable);
+
+    // Exit is detected from the process, not from end-of-file on the pty: a
+    // background job the shell left behind can hold the pty open long after
+    // the shell itself has exited. A pidfd becomes readable when it exits.
+    m_pidfd = int(syscall(SYS_pidfd_open, m_pid, 0));
+    if (m_pidfd >= 0) {
+        m_exitNotifier = new QSocketNotifier(m_pidfd, QSocketNotifier::Read, this);
+        connect(m_exitNotifier, &QSocketNotifier::activated, this, &Pty::onExited);
+    }
     return true;
 }
 
@@ -75,15 +90,25 @@ void Pty::onReadable() {
         ssize_t n = ::read(m_fd, buf, sizeof buf);
         if (n > 0) { chunk.append(buf, n); continue; }
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-        // EOF or EIO: the child closed its side.
+        // EOF or EIO: every process closed its side.
         m_notifier->setEnabled(false);
-        int status = 0;
-        waitpid(m_pid, &status, 0);
         if (!chunk.isEmpty()) emit output(chunk);
-        emit finished(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        if (m_pidfd < 0) onExited();  // no pidfd: EOF is the only signal
         return;
     }
     if (!chunk.isEmpty()) emit output(chunk);
+}
+
+void Pty::onExited() {
+    if (m_exited) return;
+    int status = 0;
+    if (waitpid(m_pid, &status, WNOHANG) <= 0 && m_pidfd >= 0) return;
+    m_exited = true;
+    if (m_exitNotifier) m_exitNotifier->setEnabled(false);
+    // Whatever the shell printed last is still in the pty; show it.
+    if (m_notifier && m_notifier->isEnabled()) onReadable();
+    if (m_notifier) m_notifier->setEnabled(false);
+    emit finished(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 }
 
 void Pty::write(const QByteArray& data) { write(data.constData(), size_t(data.size())); }
