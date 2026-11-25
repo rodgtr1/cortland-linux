@@ -44,6 +44,11 @@ Rectangle {
             id: "worktrees", tip: qsTr("Worktrees"),
             svg: '<circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/>'
                  + '<path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/>'
+        },
+        {
+            id: "hosts", tip: qsTr("Hosts (Ctrl+Shift+H)"),
+            svg: '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/>'
+                 + '<path d="M7 7.5h.01M7 16.5h.01"/>'
         }
     ]
 

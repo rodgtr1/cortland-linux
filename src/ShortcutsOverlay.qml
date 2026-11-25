@@ -43,6 +43,7 @@ Popup {
             ["Ctrl+Shift+G", qsTr("Git panel")],
             ["Ctrl+Shift+Alt+F", qsTr("Search in files")],
             ["Ctrl+Shift+A", qsTr("Agents panel")],
+            ["Ctrl+Shift+H", qsTr("SSH hosts panel")],
             ["Ctrl+Shift+.", qsTr("Show or hide hidden files in the Files panel")]]],
         [qsTr("Agents"), [
             ["Ctrl+Shift+J", qsTr("Jump to the next agent needing you")],

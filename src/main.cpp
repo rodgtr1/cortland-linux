@@ -30,6 +30,7 @@
 #include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
+#include "sshhosts.h"
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
@@ -265,6 +266,7 @@ int main(int argc, char* argv[]) {
     SearchModel searchModel;
     Desktop desktop;
     Palette paletteHelper;
+    SshHosts sshHosts;
     QuickOpenModel quickOpenModel;
     // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
     auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
@@ -292,6 +294,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("searchModel", &searchModel);
     engine.rootContext()->setContextProperty("desktop", &desktop);
     engine.rootContext()->setContextProperty("paletteHelper", &paletteHelper);
+    engine.rootContext()->setContextProperty("sshHosts", &sshHosts);
     engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);

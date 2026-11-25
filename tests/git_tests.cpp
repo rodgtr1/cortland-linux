@@ -34,6 +34,7 @@
 #include "palette.h"
 #include "reviewcomments.h"
 #include "searchmodel.h"
+#include "sshhosts.h"
 #include "turnsnapshots.h"
 #include "turncoordinator.h"
 
@@ -3460,6 +3461,57 @@ private slots:
         QVERIFY(!links::targetAt("plain words here", 3, "/repo", isFile));
         QVERIFY(links::isRegularFile(QCoreApplication::applicationFilePath()));
         QVERIFY(!links::isRegularFile(QDir::tempPath()));
+    }
+
+    // --- the Hosts panel -------------------------------------------------------------------
+
+    void sshHostsParseConfigBlocks() {
+        const QString text =
+            "# comment\n"
+            "Host web web-alias\n"
+            "    HostName 10.0.0.5\n"
+            "    User deploy\n"
+            "Host *.internal !bad ?x\n"
+            "    User nobody\n"
+            "host=box\n"
+            "  hostname=box.example.com\n"
+            "Match host foo\n"
+            "    User ignored\n"
+            "Include conf.d/*\n";
+        const auto readInclude = [](const QString& pattern) {
+            return pattern == "conf.d/*" ? QStringList{"Host extra\n  HostName extra.dev\n"} : QStringList{};
+        };
+        const auto hosts = sshhosts::parse(text, readInclude);
+        QCOMPARE(hosts.size(), 4);
+        QCOMPARE(hosts[0], (sshhosts::Host{"web", "10.0.0.5", "deploy"}));
+        QCOMPARE(hosts[1], (sshhosts::Host{"web-alias", "10.0.0.5", "deploy"}));
+        QCOMPARE(hosts[2], (sshhosts::Host{"box", "box.example.com", {}}));
+        QCOMPARE(hosts[3], (sshhosts::Host{"extra", "extra.dev", {}}));
+        QCOMPARE(sshhosts::parse("Include self\n", [](const QString&) { return QStringList{"Include self\nHost h\n"}; }).size(), 8);
+        QVERIFY(sshhosts::isPlausibleHost("my-host.example_1"));
+        QVERIFY(!sshhosts::isPlausibleHost("-oProxyCommand=x"));
+        QVERIFY(!sshhosts::isPlausibleHost("a;rm"));
+        QVERIFY(!sshhosts::isPlausibleHost(""));
+    }
+
+    void sshHostsLoadFollowsIncludesInDotSsh() {
+        QTemporaryDir home;
+        const QString h = home.path();
+        QDir().mkpath(h + "/.ssh/config.d");
+        const auto write = [](const QString& path, const QByteArray& text) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        write(h + "/.ssh/config", "Include config.d/*.conf\nHost main\n  User me\nHost dup\n");
+        write(h + "/.ssh/config.d/a.conf", "Host alpha\nHost dup\n  User first\n");
+        write(h + "/.ssh/config.d/skip.txt", "Host skipped\n");
+        const auto hosts = sshhosts::load(h);
+        QStringList aliases;
+        for (const auto& x : hosts) aliases << x.alias;
+        QCOMPARE(aliases, (QStringList{"alpha", "dup", "main"}));
+        QCOMPARE(hosts[1].user, QString("first"));  // the first definition wins
+        QVERIFY(sshhosts::load(h + "/nowhere").isEmpty());
     }
 };
 

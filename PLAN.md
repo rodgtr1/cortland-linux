@@ -15,9 +15,10 @@ Phases 1 and 2 are done and the UI matches the Mac app's layout. The Git
 panel, turn snapshots, and the changes pane landed on 2026-11-25, and Phase 3
 has started: the Files and Search panels, the full Preferences window,
 quick open, the command palette, Ctrl+click on file paths, and image paste
-and file drops are in. Next is item 7, the keyboard shortcuts overlay. Build
+and file drops, the shortcuts overlay, and the Hosts panel are in. Next is
+item 9, the built-in editor. Build
 with `bin/build`, run `build/cortland`, test with `bin/test` (four suites,
-341 tests), install
+343 tests), install
 to the launcher with `bin/install`. The installed `/usr/bin/cortland` is
 still the 2026-11-24 build, so the launcher has none of the Git panel,
 changes pane, Files and Search, Preferences, palette, path-click, or drop work until
@@ -127,6 +128,7 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⇧⌥F` | `Ctrl+Shift+Alt+I` | Format Document |
 | `⌘,` | `Ctrl+,` | Preferences |
 | `⌘K` | `Ctrl+Shift+K` | Keyboard shortcuts |
+| `⇧⌘H` | `Ctrl+Shift+H` | Hosts panel |
 
 All of these are configurable in `config.toml`.
 
@@ -249,7 +251,8 @@ selectable text view as on the Mac; Ctrl+Enter sends.
 ### Phase 3: Files, editor, and the rest
 
 **Status (2026-11-25):** items 1–6 are built and tested (each is described
-under its item below); 8–10 remain (item 7, the shortcuts overlay, is done too). Item 1 in more detail: the Files panel
+under its item below); 9 and 10 remain (items 7 and 8, the shortcuts overlay and the Hosts panel,
+are done too). Item 1 in more detail: the Files panel
 (`src/filetreemodel`, `FilesPanel.qml`, `Ctrl+Shift+E`) shows the focused
 pane's repository, or its folder outside one. Folders load as they open,
 gitignored and hidden entries are dimmed when hidden files are on
@@ -314,7 +317,13 @@ is several here: Open Terminal Here, Show in File Manager (through
    (the Mac's ⌘K; a bare `?` would be typed into the terminal) and the
    palette's "Keyboard Shortcuts": `ShortcutsOverlay.qml`, every binding by
    category with the changes pane's keys, and a filter field.
-8. Hosts in the sidebar (from `~/.ssh/config`, opening an `ssh` session).
+8. ~~Hosts in the sidebar (from `~/.ssh/config`, opening an `ssh` session).~~
+   `src/sshhosts`, `HostsPanel.qml`, a rail icon and `Ctrl+Shift+H` (the
+   Mac's ⇧⌘H). Wildcard and negated patterns and aliases that aren't safe
+   shell tokens are left out, as on the Mac; double-click or Enter opens a
+   tab running `ssh <alias>`. Linux additions: `Include` lines are followed
+   (relative to `~/.ssh`, globs allowed), and each host shows the
+   user@hostname it reaches.
 9. Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
    Mine, Format Document, send a selection to an agent, Markdown read mode
    with wikilinks.

@@ -14,6 +14,7 @@ HEADERS += \
     ../src/searchmodel.h \
     ../src/palette.h \
     ../src/links.h \
+    ../src/sshhosts.h \
     ../src/gitservice.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
@@ -31,6 +32,7 @@ SOURCES += \
     ../src/searchmodel.cpp \
     ../src/palette.cpp \
     ../src/links.cpp \
+    ../src/sshhosts.cpp \
     ../src/gitservice.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \
