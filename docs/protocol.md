@@ -1644,3 +1644,139 @@ CLI: `cortland-ctl pane rename <pane> [name]` (no name clears it) and
 `cortland_pane_split` takes `name`, and every `pane_id` argument accepts a
 name or tab title.
 
+
+### 13.2 Workers that report back, and messages between panes
+
+**The calling pane.** The server finds which pane a request comes from by
+its process: the peer's pid from `SO_PEERCRED`, followed up the process tree
+(`/proc/<pid>/stat`) until it reaches a pane's own process. It isn't taken
+from the request, so it can't be claimed. A request from outside every pane
+has no calling pane.
+
+**`pane_split` with `report: true`** (bool, default `false`): the new pane
+*reports to* the calling pane, and the request fails with
+`"report needs the request to come from inside a Cortland pane"` when there
+is none. PaneInfo then carries `parent` (the pane it reports to). When the new
+pane's program ends, the server types into the parent, as a message (below):
+
+```
+<cortland from="tests">exited 0. Last lines: 95 pass · 0 fail · Ran 95 tests across 5 files. Read more: cortland-ctl pane read tests --source recent</cortland>
+```
+
+The last lines are the last three non-blank lines of its screen, at most 300
+characters. A program that couldn't start or was ended by Cortland reads
+`ended without an exit code …`.
+
+**`pane_message`** types a message into a pane, then Enter:
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | **yes** | The receiving pane (an id, name, or tab title, §13.1). |
+| `text` | string | **yes** | 1 to 100000 characters, not only whitespace. |
+
+The server writes the envelope `<cortland from="LABEL">TEXT</cortland>`,
+where LABEL is the calling pane's name, else `pane ` and the first 8
+characters of its id, else `outside Cortland`. In TEXT, control and format
+characters other than newline and tab are removed (CR becomes newline),
+`<cortland` and `</cortland` (any case) lose their `<` to `‹`, and it is cut at
+16000 characters with a marker. Reply `{"ok":true,"result":{"from":LABEL}}`.
+
+Errors: `"Pane not found"`, `"A pane can't send a message to itself"`, and
+`"That pane is at a shell prompt; messages go only to a running program,
+such as an agent"` (the pane must be a worker started with `command`, or have
+a foreground program other than its shell).
+
+**Delivery.** Messages to a pane are queued and typed in one at a time, as a
+paste followed 150 ms later by Enter, at least 800 ms apart. A message waits
+while the person has pressed a key in that pane within the last 1.5 s, or has
+unsent input there (they typed or pasted since their last Enter, Ctrl+C,
+Ctrl+U, or Esc; Shift+Enter doesn't count as sending). While it waits for
+unsent input, the pane shows a notice saying so. Messages for a pane that
+closes, or whose program ends, are dropped.
+
+**`wait_children`** blocks until a pane's workers have news:
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | no | The lead; defaults to the calling pane. |
+| `timeout_ms` | integer | no | As in §2.4. |
+
+Events: `{"type":"exit","exit_code":N}` when a worker's program ends,
+`{"type":"message"}` when a worker sends its lead a message, and
+`{"type":"agent_state","state":"done"|"ready"}` when a running worker
+finishes a turn or stops for input. Each carries the worker's `pane_id`,
+`name` (its label), and `at`. Events that arrive while nothing is waiting are
+kept (the latest 100 per lead) and returned at once by the next wait. Reply
+`{"ok":true,"result":{"matched":true,"events":[…]}}`, or `matched:false` with
+no events on timeout. Errors: no lead pane, `"No workers report to that pane;
+start them with report (cortland-ctl run)"`, and `"Pane closed while
+waiting"`.
+
+CLI: `cortland-ctl run [--name n] [--direction right|down] [--cwd dir]
+[--worktree branch] [--focus] -- command args...` sends `pane_split` with
+`pane_id` = `$CORTLAND_PANE_ID`, `focus:false`, `report:true`, and the
+command, and prints `{"name","pane_id","state":"running"}` (`--bg` is
+accepted and ignored). `cortland-ctl send <pane> <message>` sends
+`pane_message`. `cortland-ctl wait children [--timeout ms] [--pane pane]`
+sends `wait_children` and prints the events, exiting 1 on timeout.
+
+### 13.3 Tasks
+
+A task is a lead pane's job split among worker panes. Tasks live in the
+running app (they don't survive a restart) and each keeps a Markdown file,
+written by Cortland after every change, at `<repo>/.cortland/tasks/<id>.md`
+(the lead's repository root, else its directory). The folder gets a
+`.gitignore` of `*` when it's created.
+
+**Ids.** A task id is `t` and four characters from
+`abcdefghjkmnpqrstuvwxyz23456789` (no 0/1/i/l/o), drawn at random until one
+is neither a live task nor an existing file; the file is then created with
+`O_EXCL`, so no task ever overwrites another's file. Workers are numbered
+`<task>.1`, `<task>.2`, … in the order they're started; numbers are never
+reused. A worker id resolves like a pane name (§13.1), ahead of names.
+
+**Who may do what.** The *calling pane* (§13.2) decides. Only a task's lead
+starts its workers. Only a worker can `ask` or `report`, and only to its own
+lead. A worker's `pane_message` may go only to its lead and the other
+workers on its task (`"A worker can message only its lead and the other
+workers on task tk3f9"`). Accept, close, and done come from the lead or from
+any pane that isn't some task's worker (the person).
+
+| Action | Fields | Does |
+|---|---|---|
+| `task_new` | `text` (the request, verbatim, required), `name` (title) | Makes the calling pane the lead; replies `{task, file}`. |
+| `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree` | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. |
+| `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. |
+| `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
+| `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
+| `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
+| `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). |
+| `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane. Worktrees stay. |
+
+**The brief.** When the command's program is an agent CLI (`claude`, `codex`,
+`pi`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or
+`brief:true`, Cortland appends one argument: a prompt naming the worker and
+task, the request verbatim between `<<<` and `>>>` (cut at 20000 characters,
+the rest being in the file), its part and "done when", the task file's
+path, how to `ask` and `report`, and that `<cortland …>` messages don't come
+from the person. `brief:false` leaves the command as given. An agent worker
+must have a part.
+
+**Statuses.** `starting`, `working`, `waiting on lead` (after `ask`, until the
+lead sends it a message), `reported`, `accepted`, `exited N` / `ended`
+(unless accepted), and `closed` / `accepted, closed`.
+
+**Messages within a task** carry `task="<id>"`; the lead signs as
+`<id> lead`, a worker as `<worker id> <role>`. Every message, question,
+report, exit, acceptance, and note between a task's panes is logged in its
+file. PaneInfo gains `task`, `worker`, `role`, and `task_status` for a
+worker, and `leads` for a lead of an open task; `wait_children` events gain
+`task` and `worker`.
+
+CLI: `task new <request | -> [--title t]`, `task spawn <task> [--role r]
+[--part text] [--done-when text] [--name n] [--direction d] [--cwd dir]
+[--worktree branch] [--brief | --no-brief] -- command…`, `task status
+[task]`, `task note <task> <text | ->`, `task accept <worker> [message]`,
+`task close <worker> [--force]`, `task done <task> [--summary text]
+[--force]`, `ask <text | ->`, `report <text | ->` (`-` reads the text from
+stdin).

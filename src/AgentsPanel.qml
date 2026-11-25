@@ -127,6 +127,60 @@ Rectangle {
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     elide: Text.ElideRight
                 }
+                // The tab's task and its workers; a worker opens its pane.
+                Text {
+                    visible: row.modelData.task !== undefined
+                    width: parent.width
+                    topPadding: 2
+                    text: row.modelData.task || ""
+                    color: appTheme.foreground
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.weight: Font.Medium
+                    elide: Text.ElideRight
+                }
+                Repeater {
+                    model: row.modelData.workers || []
+                    delegate: Item {
+                        id: workerRow
+                        required property var modelData
+                        width: column.width
+                        height: workerText.implicitHeight + 2
+                        readonly property color tone: {
+                            const t = modelData.tone
+                            if (t === "attention" || t === "bad") return appTheme.error
+                            if (t === "active") return appTheme.warning
+                            if (t === "waiting") return appTheme.palette(4)
+                            if (t === "good") return appTheme.success
+                            return appTheme.overlay0
+                        }
+                        Text {
+                            id: workerDot
+                            x: 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: "●"
+                            color: workerRow.tone
+                            font.pixelSize: Math.round(7 * config.sidebarTextScale)
+                        }
+                        Text {
+                            id: workerText
+                            anchors.left: workerDot.right
+                            anchors.leftMargin: 5
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: workerRow.modelData.label + "  \u00b7  " + workerRow.modelData.status
+                            color: workerHover.hovered ? appTheme.foreground : appTheme.subtext0
+                            font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                            elide: Text.ElideRight
+                        }
+                        HoverHandler { id: workerHover; cursorShape: Qt.PointingHandCursor }
+                        // Takes the tap for itself, so the row's own handler
+                        // (which opens the lead) doesn't fire too.
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onTapped: panel.activated(workerRow.modelData.paneId)
+                        }
+                    }
+                }
                 Repeater {
                     model: row.lines
                     delegate: Text {

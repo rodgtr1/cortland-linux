@@ -710,6 +710,17 @@ bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
 }
 
 void TerminalView::keyPressEvent(QKeyEvent* e) {
+    m_lastKey.start();
+    {
+        // Track unsent input, so messages from other agents wait for it.
+        const auto m = e->modifiers() & ~Qt::KeypadModifier;
+        const int k = e->key();
+        if ((k == Qt::Key_Return || k == Qt::Key_Enter) && !(m & Qt::ShiftModifier)) m_unsent = false;  // Shift+Enter: a newline
+        else if (k == Qt::Key_Escape) m_unsent = false;
+        else if (m == Qt::ControlModifier && (k == Qt::Key_C || k == Qt::Key_U)) m_unsent = false;
+        else if (!(m & (Qt::ControlModifier | Qt::AltModifier)) && !e->text().isEmpty() && e->text().at(0).isPrint())
+            m_unsent = true;
+    }
     const auto mods = e->modifiers() & ~Qt::KeypadModifier;
     const auto ctrlShift = Qt::ControlModifier | Qt::ShiftModifier;
     if (mods == ctrlShift) {
@@ -996,6 +1007,7 @@ void TerminalView::paste(const QString& text) {
 void TerminalView::pasteClipboard() {
     const QMimeData* md = QGuiApplication::clipboard()->mimeData();
     if (!md) return;
+    m_unsent = true;
     const QString text = md->text();
     if (!text.isEmpty()) {
         paste(text);

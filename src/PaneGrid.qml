@@ -179,11 +179,15 @@ Item {
             required property string startArgv
             required property string startName
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            // A task's lead and workers, and named panes in a split tab, get a
+            // one-line header: id, role, status.
+            readonly property var tag: automation.paneTags[entryId] || null
+            readonly property int headerHeight: tag ? Math.round(20 * config.sidebarTextScale) : 0
 
             x: rect.x
-            y: rect.y
+            y: rect.y + headerHeight
             width: rect.width
-            height: rect.height
+            height: Math.max(0, rect.height - headerHeight)
             visible: width > 0 && height > 0
             dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
             paneId: entryId
@@ -255,6 +259,72 @@ Item {
                     event.accepted = true
                     grid.paneFinished(entryId)
                 }
+            }
+
+            Rectangle {
+                id: header
+                visible: view.headerHeight > 0
+                y: -view.headerHeight
+                width: parent.width
+                height: view.headerHeight
+                color: appTheme.mantle
+                readonly property var tag: view.tag || ({})
+                readonly property color toneColor: {
+                    const tone = tag.tone
+                    if (tone === "attention") return appTheme.error
+                    if (tone === "active") return appTheme.warning
+                    if (tone === "waiting") return appTheme.palette(4)
+                    if (tone === "good") return appTheme.success
+                    if (tone === "bad") return appTheme.error
+                    return appTheme.overlay0
+                }
+                Row {
+                    x: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 6
+                    width: parent.width - status.width - 24
+                    clip: true
+                    Text {
+                        text: header.tag.title || ""
+                        color: grid.activePane === entryId ? appTheme.foreground : appTheme.subtext0
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        font.weight: Font.DemiBold
+                        font.features: { "tnum": 1 }
+                    }
+                    Text {
+                        text: header.tag.role || ""
+                        color: appTheme.overlay0
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        elide: Text.ElideRight
+                    }
+                }
+                Row {
+                    id: status
+                    visible: (header.tag.status || "").length > 0
+                    anchors.right: parent.right
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 5
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "●"
+                        color: header.toneColor
+                        font.pixelSize: Math.round(8 * config.sidebarTextScale)
+                    }
+                    Text {
+                        text: header.tag.status || ""
+                        color: header.tag.tone === "quiet" ? appTheme.overlay0 : header.toneColor
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    }
+                }
+                Rectangle {
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: 1
+                    color: appTheme.surface1
+                    opacity: 0.6
+                }
+                TapHandler { onTapped: grid.focusPane(entryId) }
             }
 
             // A notice from Cortland about this pane (a stale hook helper).

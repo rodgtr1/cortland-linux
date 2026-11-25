@@ -5,10 +5,13 @@
 #include <QList>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
+#include <QTimer>
 #include <QStringList>
 #include <QVariantMap>
 
 #include "panenames.h"
+#include "taskboard.h"
 #include "telemetrycore.h"
 
 class ApprovalDesk;
@@ -34,6 +37,10 @@ class Automation : public QObject {
     Q_PROPERTY(QVariantMap sessionTotals READ sessionTotals NOTIFY agentRowsChanged)
     // Tab ids in strip order, kept current by QML; ties in agentTabs follow it.
     Q_PROPERTY(QStringList tabOrder READ tabOrder WRITE setTabOrder NOTIFY agentRowsChanged)
+    // A header for panes that take part in a task, and for named panes in a
+    // split tab: {paneId: {title, role, status, tone}}. tone is one of
+    // attention (needs the person), active, waiting, good, bad, quiet.
+    Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
 
 public:
     explicit Automation(QObject* parent = nullptr);
@@ -68,6 +75,11 @@ public:
     // the name was refused (too long, control characters, or another pane
     // already has it).
     Q_INVOKABLE QString renamePane(const QString& paneId, const QString& name);
+    // The pane a request's process runs in, found by walking up from the
+    // connecting process to a pane's own process. Empty from outside Cortland.
+    QString callerPane(IpcConnection* connection) const;
+    // The pane a worker reports to (it was started with `report`), or empty.
+    Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
@@ -75,6 +87,7 @@ public:
     QVariantList agentRows() const;
     QVariantList agentTabs() const;
     QVariantMap sessionTotals() const;
+    QVariantMap paneTags() const;
     QStringList tabOrder() const { return m_tabOrder; }
     void setTabOrder(const QStringList& order);
     // A failed command marks its pane until the person visits it or the
@@ -122,6 +135,40 @@ private:
     QJsonObject paneInfo(TerminalView* view) const;
     // Every pane with its name and tab title, for finding one by name.
     QList<panenames::Pane> paneDirectory() const;
+    // Whether a pane can take a message: it runs a program (a worker, or
+    // something in the foreground), not a bare shell prompt that would run
+    // the text as a command.
+    bool acceptsMessages(TerminalView* view) const;
+    // Queues an envelope for a pane; it's typed in, then Enter, once nobody
+    // has typed there for a moment, one message at a time.
+    void deliver(const QString& paneId, const QString& envelope);
+    void flushOutbox(const QString& paneId);
+    // Something happened to a worker that its lead may be waiting on.
+    void childEvent(const QString& childId, QJsonObject event);
+    void onPaneFinished(TerminalView* view, int exitCode);
+    void waitChildren(IpcConnection* c, const QString& lead, int timeoutMs);
+    // pane_split's work, shared with task_spawn (`worker`: "task worker-id"
+    // to register the new pane as that worker, or empty).
+    void splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker);
+    // The task a pane works on, and its worker record; null when it's not a
+    // worker.
+    taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);
+    // How a pane signs its messages: "tk3f9.2 reviewer" for a worker, its
+    // name, or "pane 1a2b3c4d".
+    QString senderLabel(const QString& paneId) const;
+    void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
+                   const QString& text);
+    void saveTask(const taskboard::Task& task);
+    QJsonObject taskJson(const taskboard::Task& task) const;
+    // A worker's status as its header and the Agents panel show it:
+    // {status, tone}. "needs you" when its agent stopped for the person.
+    QVariantMap workerBadge(const taskboard::Worker& worker) const;
+    // The open task a tab's lead runs, or null.
+    const taskboard::Task* taskOfTab(const QString& tabId) const;
+    // Why a worker's pane can't be closed yet (still working, or a worktree
+    // with uncommitted changes), or empty.
+    QString closeBlocker(const taskboard::Worker& worker) const;
+    void handleTask(IpcConnection* c, const QString& action, const QJsonObject& r, const QString& paneId);
     int tabPaneCount(const QString& tabId) const;
     void broadcast(const QJsonObject& event);
     void onAgentState(TerminalView* view);
@@ -146,6 +193,19 @@ private:
     QHash<QString, QString> m_tabTitles;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
+    QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
+    QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to
+    QHash<QString, QStringList> m_outbox;   // pane -> envelopes waiting to be typed in
+    QSet<QString> m_flushing;               // panes with a delivery scheduled
+    QHash<QString, QList<QJsonObject>> m_childEvents;  // lead -> events no wait has returned yet
+    struct ChildWaiter {
+        QPointer<IpcConnection> connection;
+        QString lead;
+        QPointer<QTimer> timer;
+    };
+    QList<ChildWaiter> m_childWaiters;
+    QHash<QString, taskboard::Task> m_tasks;  // by task id
+    QHash<int, QString> m_pendingWorkers;     // pane_split request -> "task worker-id"
     int m_nextRequest = 1;
     QString m_currentPaneId;
     ApprovalDesk* m_desk = nullptr;

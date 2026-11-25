@@ -64,6 +64,9 @@ QString resolve(const QString& target, const QList<Pane>& panes, QString* error)
         return failWith(QStringLiteral("Pane not found"));
     }
 
+    for (const Pane& p : panes)
+        if (!p.alias.isEmpty() && same(p.alias, t)) return p.id;
+
     // Names are unique, but check anyway rather than pick one silently.
     QList<Pane> named;
     for (const Pane& p : panes)

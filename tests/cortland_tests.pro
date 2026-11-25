@@ -18,6 +18,8 @@ HEADERS += \
     ../src/handoff.h \
     ../src/panelayout.h \
     ../src/panenames.h \
+    ../src/agentmail.h \
+    ../src/taskboard.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
     ../src/terminalcore.h \
@@ -38,6 +40,8 @@ SOURCES += \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \
     ../src/panenames.cpp \
+    ../src/agentmail.cpp \
+    ../src/taskboard.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \

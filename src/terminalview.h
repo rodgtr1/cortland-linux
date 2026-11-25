@@ -141,6 +141,19 @@ public:
     // The pid of the pane's root process (shell or worker); 0 before start.
     qint64 processId() const;
     bool isWorker() const { return !m_argv.isEmpty(); }
+    // Milliseconds since the person last pressed a key in this pane; -1 if
+    // never. Messages from other agents wait while someone is typing.
+    qint64 msSinceKey() const { return m_lastKey.isValid() ? m_lastKey.elapsed() : -1; }
+    // Whether the person has typed or pasted something here that they
+    // haven't sent yet (no Enter, Ctrl+C, Ctrl+U, or Esc since). A message
+    // typed in now would be glued onto their text and sent with it.
+    bool hasUnsentInput() const { return m_unsent; }
+    // A notice shown across the top of the pane (empty hides it).
+    void setNotice(const QString& notice) {
+        if (notice == m_notice) return;
+        m_notice = notice;
+        emit noticeChanged();
+    }
 
     // --- automation (docs/protocol.md §10) ---
     // The bottom 12 rows of the screen, optionally the last `lines` of them.
@@ -319,6 +332,8 @@ private:
     QString m_paneId;
     QString m_tabId;
     QString m_paneName;
+    QElapsedTimer m_lastKey;
+    bool m_unsent = false;
     QStringList m_argv;
     QString m_notice;
     bool m_staleWarned = false;
