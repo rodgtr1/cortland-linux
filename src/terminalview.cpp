@@ -5,6 +5,7 @@
 #include "automation.h"
 #include "boxdrawing.h"
 #include "keymap.h"
+#include "sessionrecall.h"
 #include "ptyprocess.h"
 #include "shellintegration.h"
 #include "theme.h"
@@ -348,6 +349,9 @@ void TerminalView::start() {
     emit runningChanged();
     emit gridChanged();
     if (!m_running) emit finished(-1);
+    // Session Recall trusts a launch it saw over a log that never recorded
+    // its directory; a no-op for anything but claude or codex.
+    if (m_running && !m_argv.isEmpty()) sessionrecall::ledger::record(m_argv, dir.isEmpty() ? QDir::homePath() : dir);
 }
 
 void TerminalView::componentComplete() {

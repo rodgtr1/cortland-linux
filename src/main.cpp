@@ -20,6 +20,7 @@
 #include "automation.h"
 #include "config.h"
 #include "handoffcoordinator.h"
+#include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
 #include "panelayout.h"
@@ -165,6 +166,8 @@ int main(int argc, char* argv[]) {
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &desk, &ApprovalDesk::drainAll);
     Notifier notifier(&automation, &config);
     HandoffCoordinator handoffs(&automation);
+    // CORTLAND_RECALL_HOME points Session Recall at another home's logs (tests).
+    SessionRecallModel recall(qEnvironmentVariable("CORTLAND_RECALL_HOME"));
     auto applyHandoff = [&] { handoffs.setConfiguredPrompt(config.value("handoff", "prompt").toString()); };
     QObject::connect(&config, &Config::changed, &handoffs, applyHandoff);
     applyHandoff();
@@ -192,6 +195,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("agentInstaller", &agentInstaller);
     engine.rootContext()->setContextProperty("approvals", &desk);
     engine.rootContext()->setContextProperty("handoffs", &handoffs);
+    engine.rootContext()->setContextProperty("recall", &recall);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));

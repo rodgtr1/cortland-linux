@@ -9,3 +9,6 @@ moc_*
 /pkgbuild/pkg/
 /pkgbuild/src/
 *.pkg.tar.*
+
+# Session Recall caches written beside an injected test home
+tests/fixtures/sessionrecall/home/.cache/

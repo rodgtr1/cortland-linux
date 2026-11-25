@@ -19,6 +19,9 @@ HEADERS += \
     src/automation.h \
     src/boxdrawing.h \
     src/handoff.h \
+    src/sessionrecall.h \
+    src/sessionrecall_p.h \
+    src/sessionrecallmodel.h \
     src/handoffcoordinator.h \
     src/ipcserver.h \
     src/streamscanner.h \
@@ -46,6 +49,10 @@ SOURCES += \
     src/automation.cpp \
     src/boxdrawing.cpp \
     src/handoff.cpp \
+    src/sessionrecall.cpp \
+    src/sessionrecall_scan.cpp \
+    src/sessionrecall_search.cpp \
+    src/sessionrecallmodel.cpp \
     src/handoffcoordinator.cpp \
     src/ipcserver.cpp \
     src/streamscanner.cpp \

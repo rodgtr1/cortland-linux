@@ -1,0 +1,278 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+// Session Recall: every past Claude Code and Codex session on this machine,
+// newest first. Type to filter, Enter resumes the selected one in a new tab,
+// Ctrl+Enter previews its transcript, Esc closes. Deep searches inside the
+// transcripts too.
+Popup {
+    id: panel
+    // Where a session that never recorded its directory resumes.
+    property string fallbackCwd: ""
+
+    modal: true
+    focus: true
+    anchors.centerIn: Overlay.overlay
+    width: Math.min(720, (parent ? parent.width : 720) - 80)
+    height: Math.min(520, (parent ? parent.height : 520) - 80)
+    padding: 0
+    Material.roundedScale: appTheme.radius
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.45) }
+    background: Rectangle {
+        color: appTheme.surface
+        radius: appTheme.radius
+        border.color: Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.12)
+    }
+
+    onOpened: {
+        recall.reload()
+        list.currentIndex = 0
+        field.forceActiveFocus()
+        field.selectAll()
+    }
+
+    function resumeCurrent() {
+        if (list.currentIndex < 0 || list.count === 0) return
+        recall.resume(list.currentIndex, fallbackCwd)
+        close()
+    }
+
+    function previewCurrent() {
+        if (list.currentIndex < 0 || list.count === 0) return
+        recall.preview(list.currentIndex)
+        preview.open()
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: 12
+        spacing: 8
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            TextField {
+                id: field
+                Layout.fillWidth: true
+                placeholderText: qsTr("Search past sessions…    Ctrl+Enter to preview")
+                text: recall.query
+                onTextEdited: { recall.query = text; list.currentIndex = 0 }
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Down) {
+                        list.incrementCurrentIndex()
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_Up) {
+                        list.decrementCurrentIndex()
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        if (event.modifiers & Qt.ControlModifier) panel.previewCurrent()
+                        else panel.resumeCurrent()
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_Escape) {
+                        panel.close()
+                        event.accepted = true
+                    }
+                }
+            }
+
+            // All | Claude | Codex
+            Row {
+                spacing: 2
+                Repeater {
+                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }]
+                    delegate: Rectangle {
+                        required property var modelData
+                        readonly property bool on: recall.agentFilter === modelData.key
+                        width: filterLabel.implicitWidth + 16
+                        height: 26
+                        radius: Math.min(4, appTheme.radius)
+                        color: on ? Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.22) : "transparent"
+                        Label {
+                            id: filterLabel
+                            anchors.centerIn: parent
+                            text: modelData.label
+                            color: parent.on ? appTheme.accent : appTheme.foreground
+                            opacity: parent.on ? 1 : 0.7
+                            font.pixelSize: 12
+                        }
+                        TapHandler { onTapped: { recall.agentFilter = modelData.key; field.forceActiveFocus() } }
+                    }
+                }
+            }
+
+            CheckBox {
+                text: qsTr("Deep")
+                font.pixelSize: 12
+                checked: recall.deep
+                onToggled: { recall.deep = checked; field.forceActiveFocus() }
+                ToolTip.visible: hovered
+                ToolTip.delay: 600
+                ToolTip.text: qsTr("Also search inside transcripts: prompts, replies, and commands the agent ran")
+            }
+        }
+
+        ListView {
+            id: list
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            model: recall.rows
+            currentIndex: 0
+            highlightMoveDuration: 0
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar {}
+
+            delegate: Rectangle {
+                id: row
+                required property var modelData
+                required property int index
+                width: ListView.view.width
+                height: 48
+                radius: Math.min(4, appTheme.radius)
+                color: ListView.isCurrentItem ? Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.18)
+                                              : rowHover.hovered ? Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.05)
+                                                                 : "transparent"
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 10
+                    spacing: 2
+                    Label {
+                        width: parent.width
+                        text: row.modelData.title
+                        color: appTheme.foreground
+                        font.pixelSize: 13
+                        elide: Text.ElideRight
+                    }
+                    Label {
+                        width: parent.width
+                        text: row.modelData.subtitle
+                        color: appTheme.foreground
+                        opacity: 0.55
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+                }
+                HoverHandler { id: rowHover }
+                TapHandler {
+                    onTapped: list.currentIndex = row.index
+                    onDoubleTapped: { list.currentIndex = row.index; panel.resumeCurrent() }
+                }
+            }
+
+            Label {
+                anchors.centerIn: parent
+                visible: list.count === 0
+                text: recall.loading ? qsTr("Reading sessions…")
+                                     : recall.query.length > 0 ? "" : qsTr("No Claude Code or Codex sessions on this machine yet.")
+                color: appTheme.foreground
+                opacity: 0.55
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: recall.footer
+            color: appTheme.foreground
+            opacity: 0.55
+            font.pixelSize: 11
+            horizontalAlignment: Text.AlignRight
+        }
+    }
+
+    // The read-only transcript. Esc goes back to the list.
+    Popup {
+        id: preview
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(820, (panel.parent ? panel.parent.width : 820) - 60)
+        height: Math.min(640, (panel.parent ? panel.parent.height : 640) - 60)
+        padding: 0
+        background: Rectangle {
+            color: appTheme.background
+            radius: appTheme.radius
+            border.color: Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.15)
+        }
+        Material.roundedScale: appTheme.radius
+        // The list's dimming is already behind it.
+        Overlay.modal: Rectangle { color: "transparent" }
+        onClosed: field.forceActiveFocus()
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 16
+            spacing: 10
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    text: recall.previewTitle
+                    color: appTheme.foreground
+                    font.pixelSize: 15
+                    font.bold: true
+                    elide: Text.ElideRight
+                }
+                Button {
+                    text: qsTr("Resume")
+                    highlighted: true
+                    Material.roundedScale: appTheme.radius
+                    onClicked: { preview.close(); panel.resumeCurrent() }
+                }
+            }
+
+            ListView {
+                id: turns
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 14
+                model: recall.previewTurns
+                focus: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                Keys.onEscapePressed: preview.close()
+                Keys.onReturnPressed: { preview.close(); panel.resumeCurrent() }
+
+                delegate: Column {
+                    required property var modelData
+                    width: ListView.view.width - 12
+                    spacing: 3
+                    Label {
+                        text: modelData.label
+                        color: modelData.user ? appTheme.accent : appTheme.foreground
+                        opacity: modelData.tool ? 0.55 : 0.85
+                        font.pixelSize: 11
+                        font.bold: true
+                    }
+                    TextEdit {
+                        width: parent.width
+                        text: modelData.text
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: Text.Wrap
+                        color: appTheme.foreground
+                        opacity: modelData.tool ? 0.7 : 1
+                        font.family: modelData.tool ? "monospace" : Qt.application.font.family
+                        font.pixelSize: modelData.tool ? 12 : 13
+                    }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: turns.count === 0
+                    text: recall.previewLoading ? qsTr("Loading transcript…") : qsTr("Nothing in this session to show.")
+                    color: appTheme.foreground
+                    opacity: 0.55
+                }
+            }
+        }
+    }
+}

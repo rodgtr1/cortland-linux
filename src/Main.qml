@@ -193,6 +193,14 @@ ApplicationWindow {
     // The oldest waiting edit: accept or reject from the keyboard.
     Shortcut { sequence: "Ctrl+Shift+Return"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(true) }
     Shortcut { sequence: "Ctrl+Shift+Backspace"; context: Qt.ApplicationShortcut; enabled: approvals.count > 0; onActivated: approvals.resolveFirst(false) }
+    Shortcut {
+        sequence: "Ctrl+Shift+S"
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            sessions.fallbackCwd = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
+            sessions.open()
+        }
+    }
     Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
@@ -407,6 +415,16 @@ ApplicationWindow {
         const panes = {}
         panes[id] = { cwd: cwd, command: "", argv: argv }
         openTab({ tree: paneLayout.leaf(id), activePane: id, title: title, panes: panes }, "", "")
+    }
+
+    SessionsPanel {
+        id: sessions
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+    }
+
+    Connections {
+        target: recall
+        function onResumeRequested(cwd, argv, title) { win.openWorkerTab(cwd, argv, title) }
     }
 
     Connections {

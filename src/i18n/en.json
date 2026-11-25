@@ -1,4 +1,10 @@
 {
   "%n edit(s) to review": { "one": "%n edit to review", "other": "%n edits to review" },
-  "%n turn(s)": { "one": "%n turn", "other": "%n turns" }
+  "%n turn(s)": { "one": "%n turn", "other": "%n turns" },
+  "%n minute(s) ago": { "one": "%n minute ago", "other": "%n minutes ago" },
+  "%n hour(s) ago": { "one": "%n hour ago", "other": "%n hours ago" },
+  "%n day(s) ago": { "one": "%n day ago", "other": "%n days ago" },
+  "%n week(s) ago": { "one": "%n week ago", "other": "%n weeks ago" },
+  "%n month(s) ago": { "one": "%n month ago", "other": "%n months ago" },
+  "%n year(s) ago": { "one": "%n year ago", "other": "%n years ago" }
 }
