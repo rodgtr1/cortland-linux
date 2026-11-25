@@ -253,8 +253,8 @@ selectable text view as on the Mac; Ctrl+Enter sends.
 ### Phase 3: Files, editor, and the rest
 
 **Status (2026-11-25):** items 1–6 are built and tested (each is described
-under its item below); 9 and 10 remain (items 7 and 8, the shortcuts overlay and the Hosts panel,
-are done too). Item 1 in more detail: the Files panel
+under its item below); only item 9, the built-in editor, remains (items 7 and 8 are done too, and
+item 10, extensions, is dropped). Item 1 in more detail: the Files panel
 (`src/filetreemodel`, `FilesPanel.qml`, `Ctrl+Shift+E`) shows the focused
 pane's repository, or its folder outside one. Folders load as they open,
 gitignored and hidden entries are dimmed when hidden files are on
@@ -329,8 +329,9 @@ is several here: Open Terminal Here, Show in File Manager (through
 9. Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
    Mine, Format Document, send a selection to an agent, Markdown read mode
    with wikilinks.
-10. Extensions: the same `extension.toml` manifest and JSON protocol, so
-    extensions work on both platforms; install, enable, update, remove.
+10. ~~Extensions~~: dropped (2026-11-25). `cortland-ctl extension …` still
+    parses, so scripts shared with the Mac get a clear "not supported" reply
+    instead of an unknown command.
 
 ### Phase 4: Extras and release
 
@@ -361,6 +362,9 @@ Things the Mac app can't do, all optional and off without Omarchy:
 - Sparkle updates (pacman updates the package).
 - Code signing and notarization scripts.
 - Dock bounce (replaced by window urgency and notifications).
+- Extensions (`extension.toml` panels, palette entries, install/update):
+  not wanted on Linux. The control socket answers `extension_*` with
+  "not supported".
 - macOS paths. Logs go to `~/.local/state/cortland/`; config stays in
   `~/.config/cortland/`.
 - `[window] enable_blur`: Hyprland owns blur.

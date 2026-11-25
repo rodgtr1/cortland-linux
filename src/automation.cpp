@@ -905,7 +905,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
     }
 
     if (action == "extension_validate" || action == "extension_install" || action == "extension_update")
-        return c->reply(fail("Extensions are not available in this build yet"));
+        return c->reply(fail("Extensions aren't supported in Cortland for Linux"));
 
     c->reply(fail("Unknown command: " + action));
 }
