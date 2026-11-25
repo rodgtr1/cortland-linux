@@ -14,6 +14,7 @@ Rectangle {
     signal activated(int index)
     signal closeRequested(int index)
     signal newTabRequested()
+    signal menuRequested(int index, real x, real y)
 
     implicitHeight: 32
     color: appTheme.surface
@@ -96,6 +97,13 @@ Rectangle {
                 TapHandler {
                     acceptedButtons: Qt.MiddleButton
                     onTapped: strip.closeRequested(tab.index)
+                }
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: (point) => {
+                        const p = tab.mapToItem(strip, point.position.x, point.position.y)
+                        strip.menuRequested(tab.index, p.x, p.y)
+                    }
                 }
                 Text {
                     visible: hover.hovered

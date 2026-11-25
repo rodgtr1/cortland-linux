@@ -16,6 +16,7 @@
 #include "boxdrawing.h"
 #include "streamscanner.h"
 #include "config.h"
+#include "handoff.h"
 #include "panelayout.h"
 #include "sessionstore.h"
 #include "keymap.h"
@@ -730,6 +731,44 @@ private slots:
             threw = e.message == "Missing required string argument: pane_id";
         }
         QVERIFY(threw);
+    }
+
+
+    // --- handoff --------------------------------------------------------------------------------
+
+    void handoffDecisions() {
+        const QDateTime t(QDate(2026, 11, 24), QTime(9, 5, 7));
+        QCOMPARE(handoff::path("/p", t), QString("/p/.cortland/handoffs/handoff-20261124-090507.md"));
+        QCOMPARE(handoff::startCheck("idle"), handoff::StartCheck::NoAgent);
+        QCOMPARE(handoff::startCheck("working"), handoff::StartCheck::AgentBusy);
+        QCOMPARE(handoff::startCheck("done"), handoff::StartCheck::Ok);
+        QCOMPARE(handoff::agentFor(""), QString("claude"));
+        QCOMPARE(handoff::agentFor("gpt-5.4-codex"), QString("codex"));
+        QVERIFY(handoff::prompt("/x.md", "").startsWith("Write a handoff document to /x.md"));
+        QCOMPARE(handoff::prompt("/x.md", "Dump to {path} now."), QString("Dump to /x.md now."));
+        QCOMPARE(handoff::prompt("/x.md", "Summarize."), QString("Summarize. Write the handoff document to /x.md."));
+        QCOMPARE(handoff::continuationArgv("codex", "/x.md").first(), QString("codex"));
+    }
+
+    void handoffWaitMachine() {
+        using A = handoff::WaitMachine::Action;
+        const QDateTime t0 = QDateTime::currentDateTime();
+        handoff::WaitMachine m(t0);
+        QCOMPARE(m.onState("done", t0.addSecs(1)), A::KeepWaiting);  // still the old state
+        QCOMPARE(m.onState("working", t0.addSecs(2)), A::KeepWaiting);
+        QCOMPARE(m.onTick(t0.addSecs(100)), A::KeepWaiting);           // within 10 minutes of working
+        QCOMPARE(m.onState("done", t0.addSecs(120)), A::CheckFile);
+        QVERIFY(m.finished());
+
+        handoff::WaitMachine asks(t0);
+        asks.onState("working", t0);
+        QCOMPARE(asks.onState("ready", t0.addSecs(5)), A::FocusPane);  // it asked the person something
+
+        handoff::WaitMachine never(t0);
+        QCOMPARE(never.onTick(t0.addSecs(31)), A::TimedOutBeforeWorking);
+
+        handoff::WaitMachine closed(t0);
+        QCOMPARE(closed.onPaneClosed(), A::Cancel);
     }
 
 private:

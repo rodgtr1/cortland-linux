@@ -18,6 +18,8 @@ HEADERS += \
     src/approvals.h \
     src/automation.h \
     src/boxdrawing.h \
+    src/handoff.h \
+    src/handoffcoordinator.h \
     src/ipcserver.h \
     src/streamscanner.h \
     src/config.h \
@@ -43,6 +45,8 @@ SOURCES += \
     src/approvals.cpp \
     src/automation.cpp \
     src/boxdrawing.cpp \
+    src/handoff.cpp \
+    src/handoffcoordinator.cpp \
     src/ipcserver.cpp \
     src/streamscanner.cpp \
     src/config.cpp \

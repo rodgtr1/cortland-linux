@@ -1,0 +1,104 @@
+#include "handoffcoordinator.h"
+
+#include "automation.h"
+#include "terminalview.h"
+
+#include <QFileInfo>
+
+HandoffCoordinator::HandoffCoordinator(Automation* automation, QObject* parent)
+    : QObject(parent), m_automation(automation) {}
+
+void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
+    if (m_running.contains(paneId)) return;  // one at a time per pane
+    TerminalView* view = m_automation->pane(paneId);
+    if (!view) return;
+    switch (handoff::startCheck(view->agentState())) {
+    case handoff::StartCheck::NoAgent:
+        return emit alert(tr("No agent is running in this pane"),
+                          tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code or "
+                             "Codex in the pane first."));
+    case handoff::StartCheck::AgentBusy:
+        return emit alert(tr("The agent is still working"),
+                          tr("Wait for the agent to finish its current turn, then try again. The original session is "
+                             "untouched."));
+    case handoff::StartCheck::Ok:
+        break;
+    }
+    const QString cwd = view->workingDirectory();
+    if (cwd.isEmpty() || !QFileInfo(cwd).isDir())
+        return emit alert(tr("Could not find the pane's working directory"),
+                          tr("The handoff file is written inside the working directory, so Cortland needs to know "
+                             "where the pane is."));
+
+    const QDateTime now = QDateTime::currentDateTime();
+    auto* r = new Running{paneId,
+                          handoff::path(cwd, now),
+                          cwd,
+                          handoff::agentFor(m_automation->telemetry(paneId).value("model").toString()),
+                          tabTitle,
+                          handoff::WaitMachine(now),
+                          new QTimer(this)};
+    m_running.insert(paneId, r);
+
+    // Agent CLIs treat a burst of input as a paste and would swallow an Enter
+    // inside it, so Enter goes separately.
+    view->sendText(handoff::prompt(r->path, m_prompt));
+    QTimer::singleShot(150, view, [view] { view->sendText("\r"); });
+
+    connect(view, &TerminalView::agentStateChanged, r->timer, [this, paneId, view] {
+        if (auto* run = m_running.value(paneId))
+            act(paneId, run->machine.onState(view->agentState(), QDateTime::currentDateTime()));
+    });
+    connect(view, &QObject::destroyed, r->timer, [this, paneId] {
+        if (auto* run = m_running.value(paneId)) act(paneId, run->machine.onPaneClosed());
+    });
+    // Timeouts only advance on events, so a quiet pane needs a clock.
+    connect(r->timer, &QTimer::timeout, this, [this, paneId] {
+        if (auto* run = m_running.value(paneId)) act(paneId, run->machine.onTick(QDateTime::currentDateTime()));
+    });
+    r->timer->start(1000);
+}
+
+void HandoffCoordinator::act(const QString& paneId, handoff::WaitMachine::Action action) {
+    Running* r = m_running.value(paneId);
+    if (!r) return;
+    const bool done = r->machine.finished();
+    const Running copy = *r;
+    if (done) {
+        m_running.remove(paneId);
+        r->timer->deleteLater();
+        delete r;
+    }
+    using A = handoff::WaitMachine::Action;
+    switch (action) {
+    case A::KeepWaiting:
+    case A::Cancel:
+        break;
+    case A::FocusPane:
+        emit focusPane(paneId);
+        break;
+    case A::TimedOutBeforeWorking:
+        emit alert(tr("The agent did not start the handoff"),
+                   tr("Cortland sent the handoff prompt, but the agent did not report working within %1 seconds. The "
+                      "original session is untouched.")
+                       .arg(handoff::WaitMachine::kStartTimeoutSecs));
+        break;
+    case A::TimedOutWhileWorking:
+        emit alert(tr("The handoff took too long"),
+                   tr("The agent was still working after %1 minutes, so Cortland stopped waiting. The original session "
+                      "is untouched.")
+                       .arg(handoff::WaitMachine::kWorkingTimeoutSecs / 60));
+        break;
+    case A::CheckFile:
+        if (!QFileInfo::exists(copy.path)) {
+            emit alert(tr("No handoff file was written"),
+                       tr("The agent finished without writing %1, so no fresh session was opened. The original session "
+                          "is untouched.")
+                           .arg(copy.path));
+            break;
+        }
+        emit openSession(copy.cwd, handoff::continuationArgv(copy.agent, copy.path),
+                         copy.tabTitle.isEmpty() ? QString() : tr("Continuing: %1").arg(copy.tabTitle));
+        break;
+    }
+}

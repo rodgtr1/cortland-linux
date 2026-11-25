@@ -205,6 +205,13 @@ worktree_auto_approve = false
 #   output = 20.0
 #   cache_read = 0.20
 
+[handoff]
+# "Continue in Fresh Session" (right-click a tab) asks the agent to write a
+# handoff file to .cortland/handoffs/ in the pane's directory, then opens a
+# fresh session of the same CLI that reads it. prompt replaces the request;
+# {path} in it becomes the file's path.
+# prompt = "Summarize where we are into {path}."
+
 [notifications]
 # Desktop notifications when an agent needs you or finishes. Off by default.
 enabled = false

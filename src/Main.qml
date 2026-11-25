@@ -242,6 +242,21 @@ ApplicationWindow {
             onActivated: (i) => win.selectTab(i)
             onCloseRequested: (i) => win.closeTab(i)
             onNewTabRequested: win.newTab()
+            onMenuRequested: (i, x, y) => { tabMenu.tabIndex = i; tabMenu.popup(x, y) }
+
+            Menu {
+                id: tabMenu
+                property int tabIndex: 0
+                Material.roundedScale: appTheme.radius
+                MenuItem {
+                    text: qsTr("Continue in Fresh Session")
+                    onTriggered: win.continueInFreshSession(tabMenu.tabIndex)
+                }
+                MenuItem {
+                    text: qsTr("Close Tab")
+                    onTriggered: win.closeTab(tabMenu.tabIndex)
+                }
+            }
         }
 
         StackLayout {
@@ -278,6 +293,22 @@ ApplicationWindow {
         }
         }
         }
+    }
+
+    Dialog {
+        id: alertDialog
+        property string text: ""
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Ok
+        implicitWidth: Math.min(460, win.width - 80)
+        Material.roundedScale: appTheme.radius
+        Label {
+            text: alertDialog.text
+            wrapMode: Text.WordWrap
+            width: alertDialog.availableWidth
+        }
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
     PreferencesDialog {
@@ -343,6 +374,28 @@ ApplicationWindow {
     Connections {
         target: worktreeModel
         function onOpenRequested(path, command) { win.openWorktree(path, command) }
+    }
+
+    // Asks the tab's active agent to write a handoff, then opens a fresh
+    // session that reads it.
+    function continueInFreshSession(i) {
+        const g = grids.itemAt(i)
+        if (g) handoffs.start(g.activePane, g.customTitle)
+    }
+
+    // A tab running `argv` as a worker in `cwd`.
+    function openWorkerTab(cwd, argv, title) {
+        const id = newPaneId()
+        const panes = {}
+        panes[id] = { cwd: cwd, command: "", argv: argv }
+        openTab({ tree: paneLayout.leaf(id), activePane: id, title: title, panes: panes }, "", "")
+    }
+
+    Connections {
+        target: handoffs
+        function onAlert(title, text) { alertDialog.title = title; alertDialog.text = text; alertDialog.open() }
+        function onFocusPane(paneId) { win.focusPaneAnywhere(paneId) }
+        function onOpenSession(cwd, argv, title) { win.openWorkerTab(cwd, argv, title) }
     }
 
     function gridIndexFor(paneId) {

@@ -15,6 +15,7 @@ HEADERS += \
     ../src/boxdrawing.h \
     ../src/streamscanner.h \
     ../src/config.h \
+    ../src/handoff.h \
     ../src/panelayout.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
@@ -32,6 +33,7 @@ SOURCES += \
     ../src/boxdrawing.cpp \
     ../src/streamscanner.cpp \
     ../src/config.cpp \
+    ../src/handoff.cpp \
     ../src/panelayout.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \

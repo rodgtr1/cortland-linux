@@ -19,6 +19,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "config.h"
+#include "handoffcoordinator.h"
 #include "ipcserver.h"
 #include "notifier.h"
 #include "panelayout.h"
@@ -163,6 +164,10 @@ int main(int argc, char* argv[]) {
     // paths, which are rejected.
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &desk, &ApprovalDesk::drainAll);
     Notifier notifier(&automation, &config);
+    HandoffCoordinator handoffs(&automation);
+    auto applyHandoff = [&] { handoffs.setConfiguredPrompt(config.value("handoff", "prompt").toString()); };
+    QObject::connect(&config, &Config::changed, &handoffs, applyHandoff);
+    applyHandoff();
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
@@ -186,6 +191,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("notifier", &notifier);
     engine.rootContext()->setContextProperty("agentInstaller", &agentInstaller);
     engine.rootContext()->setContextProperty("approvals", &desk);
+    engine.rootContext()->setContextProperty("handoffs", &handoffs);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
