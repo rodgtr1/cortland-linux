@@ -194,6 +194,16 @@ auto_allow = []
 always_ask = []
 worktree_auto_approve = false
 
+[telemetry]
+# Prices (USD per million tokens) for the Agents panel's cost column. The
+# built-in card covers current Claude models; add an entry only to override a
+# price or add a model. Keys match a model id or its prefix. cache_read is
+# optional (otherwise 0.1x input); cache writes are 1.25x/2x input. Example:
+#   [telemetry.rates."claude-opus-5-5"]
+#   input = 4.0
+#   output = 20.0
+#   cache_read = 0.20
+
 [notifications]
 # Desktop notifications when an agent needs you or finishes. Off by default.
 enabled = false

@@ -483,13 +483,29 @@ private slots:
 
     void defaultRateCard() {
         const RateCard rates = defaultRates();
-        QCOMPARE(rates.size(), 6);
+        QCOMPARE(rates.size(), 15);
+        QCOMPARE(rates.value("claude-opus-5-5"), (Rate{4, 20, 0.20}));
+        QCOMPARE(rates.value("claude-sonnet-5-5"), (Rate{2, 10, 0.10}));
+        QCOMPARE(rates.value("claude-fable-5-2"), (Rate{8, 40, 0.20}));
+        QCOMPARE(rates.value("claude-haiku-5-5"), (Rate{0.10, 0.50}));
+        // A point release gets its own price, not the family prefix's.
+        QCOMPARE(rateForModel(QString("claude-fable-5-2"), rates), std::optional(Rate{8, 40, 0.20}));
         QCOMPARE(rates.value("claude-opus-4-8"), (Rate{5, 25}));
         QCOMPARE(rates.value("claude-opus-4-7"), (Rate{5, 25}));
         QCOMPARE(rates.value("claude-opus-4-6"), (Rate{5, 25}));
         QCOMPARE(rates.value("claude-sonnet-4-6"), (Rate{3, 15}));
         QCOMPARE(rates.value("claude-haiku-4-5"), (Rate{1, 5}));
         QCOMPARE(rates.value("claude-fable-5"), (Rate{10, 50}));
+    }
+
+    void publishedCacheReadPriceWins() {
+        TranscriptUsage u;
+        u.model = QString("claude-opus-5-5");
+        u.cacheReadTokens = 1'000'000;
+        // $0.20 per million, not 0.1 x $4.
+        QCOMPARE(*estimatedCostUSD(u), 0.20);
+        u.model = QString("claude-opus-4-8");
+        QCOMPARE(*estimatedCostUSD(u), 0.5);
     }
 
     // ---- JSON -----------------------------------------------------------------

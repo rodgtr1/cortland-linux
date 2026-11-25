@@ -392,12 +392,25 @@ RateCard defaultRates() {
     // Claude API prices, which drift between releases; config.toml layers over
     // them so a price change doesn't need a rebuild.
     return {
-        {"claude-opus-4-8", {5, 25}},
-        {"claude-opus-4-7", {5, 25}},
-        {"claude-opus-4-6", {5, 25}},
-        {"claude-sonnet-4-6", {3, 15}},
-        {"claude-haiku-4-5", {1, 5}},
-        {"claude-fable-5", {10, 50}},
+        // First-party API prices as of November 2026. Keys are prefixes, so
+        // each point release is listed: "claude-fable-5" alone would also
+        // price claude-fable-5-2 at the older rate. Haiku 5.5's rate is for
+        // prompts up to 100K tokens; longer prompts bill higher.
+        {"claude-fable-5-2", {8, 40, 0.20}},
+        {"claude-mythos-5-2", {8, 40, 0.20}},
+        {"claude-fable-5-1", {10, 50, std::nullopt}},
+        {"claude-mythos-5-1", {10, 50, std::nullopt}},
+        {"claude-fable-5", {10, 50, std::nullopt}},
+        {"claude-opus-5-5", {4, 20, 0.20}},
+        {"claude-opus-5", {5, 25, std::nullopt}},
+        {"claude-opus-4-8", {5, 25, std::nullopt}},
+        {"claude-opus-4-7", {5, 25, std::nullopt}},
+        {"claude-opus-4-6", {5, 25, std::nullopt}},
+        {"claude-sonnet-5-5", {2, 10, 0.10}},
+        {"claude-sonnet-5", {2, 10, std::nullopt}},
+        {"claude-sonnet-4-6", {3, 15, std::nullopt}},
+        {"claude-haiku-5-5", {0.10, 0.50, std::nullopt}},
+        {"claude-haiku-4-5", {1, 5, std::nullopt}},
     };
 }
 
@@ -430,8 +443,9 @@ std::optional<double> estimatedCostUSD(const TranscriptUsage& usage, const RateC
     if (!rate) return std::nullopt;
     const double inRate = rate->inputPerMTok / 1'000'000;
     const double outRate = rate->outputPerMTok / 1'000'000;
+    const double readRate = rate->cacheReadPerMTok ? *rate->cacheReadPerMTok / 1'000'000 : 0.1 * inRate;
     return double(usage.inputTokens) * inRate + double(usage.outputTokens) * outRate +
-           double(usage.cacheReadTokens) * 0.1 * inRate + double(usage.cacheCreation5mTokens) * 1.25 * inRate +
+           double(usage.cacheReadTokens) * readRate + double(usage.cacheCreation5mTokens) * 1.25 * inRate +
            double(usage.cacheCreation1hTokens) * 2.0 * inRate;
 }
 

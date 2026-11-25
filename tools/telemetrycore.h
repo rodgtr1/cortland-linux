@@ -129,11 +129,14 @@ bool forEachLine(const QString& path, const LineHandler& handle,
 
 // ---- Cost ---------------------------------------------------------------------
 
-// USD per million tokens. Cache prices derive from the input rate (reads 0.1x,
-// 5-minute writes 1.25x, 1-hour writes 2x), so only the base rates are kept.
+// USD per million tokens. Cache writes derive from the input rate (5-minute
+// writes 1.25x, 1-hour writes 2x). Cache reads are 0.1x the input rate unless
+// the model has its own published read price: newer models price reads lower
+// than that (Claude Opus 5.5 reads at $0.20 against $4 input).
 struct Rate {
     double inputPerMTok = 0;
     double outputPerMTok = 0;
+    std::optional<double> cacheReadPerMTok;
     bool operator==(const Rate&) const = default;
 };
 

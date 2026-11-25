@@ -604,8 +604,10 @@ void Automation::setRateOverrides(const QVariantMap& overrides) {
     telemetry::RateCard extra;
     for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
         const QVariantMap r = it.value().toMap();
-        if (r.contains("input") && r.contains("output"))
-            extra.insert(it.key(), telemetry::Rate{r.value("input").toDouble(), r.value("output").toDouble()});
+        if (!r.contains("input") || !r.contains("output")) continue;
+        telemetry::Rate rate{r.value("input").toDouble(), r.value("output").toDouble(), std::nullopt};
+        if (r.contains("cache_read")) rate.cacheReadPerMTok = r.value("cache_read").toDouble();
+        extra.insert(it.key(), rate);
     }
     m_rates = telemetry::withOverrides(telemetry::defaultRates(), extra);
     emit agentRowsChanged();
