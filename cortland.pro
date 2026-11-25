@@ -20,6 +20,7 @@ HEADERS += \
     src/boxdrawing.h \
     src/gitbranch.h \
     src/gitwatch.h \
+    src/gitpanelmodel.h \
     src/gitservice.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
@@ -58,6 +59,7 @@ SOURCES += \
     src/boxdrawing.cpp \
     src/gitbranch.cpp \
     src/gitwatch.cpp \
+    src/gitpanelmodel.cpp \
     src/gitservice.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \

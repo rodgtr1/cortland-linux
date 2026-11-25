@@ -6,6 +6,7 @@
         <file alias="PaneGrid.qml">PaneGrid.qml</file>
         <file alias="Sidebar.qml">Sidebar.qml</file>
         <file alias="WorktreesPanel.qml">WorktreesPanel.qml</file>
+        <file alias="GitPanel.qml">GitPanel.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="agents/cortland-panes/SKILL.md">agents/cortland-panes/SKILL.md</file>

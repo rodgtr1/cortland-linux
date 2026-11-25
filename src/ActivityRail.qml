@@ -25,6 +25,11 @@ Rectangle {
                  + '<path d="M18 2.5c.2 1.3.7 1.8 2 2-1.3.2-1.8.7-2 2-.2-1.3-.7-1.8-2-2 1.3-.2 1.8-.7 2-2z"/>'
         },
         {
+            id: "git", tip: qsTr("Git (Ctrl+Shift+G)"),
+            svg: '<circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="9" r="2.2"/>'
+                 + '<path d="M6 8.2v7.6M18 11.2c0 3.5-3 4.3-9.8 5.6"/>'
+        },
+        {
             id: "worktrees", tip: qsTr("Worktrees"),
             svg: '<circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/>'
                  + '<path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/>'

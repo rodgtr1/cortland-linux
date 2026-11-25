@@ -1,7 +1,7 @@
 // Tests for the git engine behind the Git panel and the changes pane, ported
 // from the Mac app's GitServiceTests, GitDiscardChangesTests, GitFileItemTests,
 // GitOptimisticStagingTests, MergeConflictParserTests, InlineDiffRendererTests,
-// ChangesReviewCommentsTests, GitWatchFilterTests, TurnSnapshot*Tests,
+// ChangesReviewCommentsTests, GitWatchFilterTests, GitStatusModelTests, TurnSnapshot*Tests,
 // ChangesOnAgentDoneTests, and AgentDashboardTurnFilesTests. Repository tests
 // run real git in throwaway repositories under QTemporaryDir, with the user's
 // global and system git config hidden so a signing or alias setting cannot
@@ -19,6 +19,7 @@
 
 #include "changes.h"
 #include "gitdiff.h"
+#include "gitpanelmodel.h"
 #include "gitservice.h"
 #include "gitwatch.h"
 #include "mergeconflicts.h"
@@ -789,6 +790,188 @@ private slots:
         QVERIFY(t.elapsed() < 4000);
         QCOMPARE(git::failureOf(args, result).kind, git::Error::TimedOut);
         QCOMPARE(git::kUserOperationTimeoutMs, 30 * 60 * 1000);
+    }
+
+    // MARK: - Git panel model
+
+    // The row the model shows for `path`, or an empty map.
+    static QVariantMap rowFor(const GitPanelModel& m, const QString& path) {
+        for (const QVariant& v : m.files())
+            if (v.toMap().value("path") == path) return v.toMap();
+        return {};
+    }
+
+    static void identify(const Repo& r) {
+        r.git({"config", "user.name", "Test"});
+        r.git({"config", "user.email", "t@example.com"});
+    }
+
+    void panelModelKeepsTheLastStateOfProgressLines() {
+        QCOMPARE(GitPanelModel::displayOutput("Rebasing (1/1)\rSuccessfully rebased.\n"),
+                 QString("Successfully rebased.\n"));
+        QCOMPARE(GitPanelModel::displayOutput("a\r\nb 10%\rb 100%\r\nc"), QString("a\nb 100%\nc"));
+        QCOMPARE(GitPanelModel::displayOutput(""), QString());
+    }
+
+    void panelModelFollowsTheRepositoryOfADirectory() {
+        Repo r;
+        identify(r);
+        r.write("src/a.txt", "1\n");
+        r.commitAll("first");
+        r.write("src/a.txt", "2\n");
+        r.write("new file.txt", "x\n");
+
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(r.file("src"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), r.path, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 2, 5000);
+        QCOMPARE(m.branch(), QString("main"));
+        QVERIFY(!m.clean());
+        QCOMPARE(m.upstream(), QString());
+
+        const QVariantMap a = rowFor(m, "src/a.txt");
+        QCOMPARE(a.value("status").toString(), QString("M"));
+        QCOMPARE(a.value("fileName").toString(), QString("a.txt"));
+        QCOMPARE(a.value("directory").toString(), QString("src"));
+        QCOMPARE(a.value("staged").toBool(), false);
+        const QVariantMap n = rowFor(m, "new file.txt");
+        QCOMPARE(n.value("status").toString(), QString("?"));
+        QCOMPARE(n.value("untracked").toBool(), true);
+        QCOMPARE(n.value("directory").toString(), QString());
+        QCOMPARE(m.absolutePath("src/a.txt"), r.file("src/a.txt"));
+
+        // Out of any repository, the panel empties.
+        QTemporaryDir plain;
+        m.setDirectory(plain.path());
+        QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), QString(), 5000);
+        QCOMPARE(m.files().size(), 0);
+    }
+
+    void panelModelStagesUnstagesAndDiscards() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "1\n");
+        r.commitAll("first");
+        r.write("a.txt", "2\n");
+        r.write("junk.txt", "x\n");
+
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 2, 5000);
+
+        m.stage("a.txt");
+        QTRY_VERIFY_WITH_TIMEOUT(rowFor(m, "a.txt").value("staged").toBool(), 5000);
+        QCOMPARE(m.stagedCount(), 1);
+        QCOMPARE(r.status(), QString("M  a.txt\n?? junk.txt\n"));
+        m.unstage("a.txt");
+        QTRY_VERIFY_WITH_TIMEOUT(!rowFor(m, "a.txt").value("staged").toBool(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.status(), QString(" M a.txt\n?? junk.txt\n"), 5000);
+
+        m.stageAll();
+        QTRY_COMPARE_WITH_TIMEOUT(m.stagedCount(), 2, 5000);
+        m.unstageAll();
+        QTRY_COMPARE_WITH_TIMEOUT(m.stagedCount(), 0, 5000);
+
+        m.discard("junk.txt");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.exists("junk.txt"), 5000);
+        m.discard("a.txt");
+        QTRY_VERIFY_WITH_TIMEOUT(m.clean(), 5000);
+        QCOMPARE(r.read("a.txt"), QByteArray("1\n"));
+    }
+
+    void panelModelCommitsAndReportsFailures() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "1\n");
+        r.commitAll("first");
+        r.write("a.txt", "2\n");
+
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 1, 5000);
+        QSignalSpy committed(&m, &GitPanelModel::committed);
+        QSignalSpy finished(&m, &GitPanelModel::operationFinished);
+
+        // An empty message never reaches git.
+        m.commit("  \n");
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+        QCOMPARE(finished.at(0).at(1).toBool(), false);
+        QCOMPARE(committed.size(), 0);
+
+        m.stage("a.txt");
+        QTRY_COMPARE_WITH_TIMEOUT(m.stagedCount(), 1, 5000);
+        m.commit("  second  ");
+        QCOMPARE(m.operation(), QString("commit"));
+        QTRY_COMPARE_WITH_TIMEOUT(committed.size(), 1, 10000);
+        QCOMPARE(m.operation(), QString());
+        QCOMPARE(finished.last().at(1).toBool(), true);
+        QCOMPARE(r.git({"log", "-1", "--format=%s"}).trimmed(), QString("second"));
+        QTRY_VERIFY_WITH_TIMEOUT(m.clean(), 5000);
+
+        // No remote: the push fails with git's reason.
+        m.push();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 3, 10000);
+        QCOMPARE(finished.last().at(1).toBool(), false);
+        QVERIFY(!finished.last().at(2).toString().isEmpty());
+    }
+
+    void panelModelCountsAheadAndShowsTheBranchDiff() {
+        Repo origin;
+        identify(origin);
+        origin.write("a.txt", "1\n");
+        origin.commitAll("first");
+        Repo r(false);
+        r.git({"clone", "-q", origin.path, r.path});
+        identify(r);
+        r.git({"switch", "-q", "-c", "feature"});
+        r.git({"push", "-q", "-u", "origin", "feature"});
+        r.write("b.txt", "b\n");
+        r.commitAll("second");
+
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(r.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.branch(), QString("feature"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(m.ahead(), 1, 5000);
+        QCOMPARE(m.behind(), 0);
+        QCOMPARE(m.upstream(), QString("origin/feature"));
+        QCOMPARE(m.branchDiffBase(), QString("main"));
+        QCOMPARE(m.branchDiffFiles().size(), 1);
+        QCOMPARE(m.branchDiffFiles().at(0).toMap().value("path").toString(), QString("b.txt"));
+        QCOMPARE(m.branchDiffFiles().at(0).toMap().value("status").toString(), QString("A"));
+
+        QSignalSpy finished(&m, &GitPanelModel::operationFinished);
+        m.push();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(finished.at(0).at(1).toBool(), true);
+        QTRY_COMPARE_WITH_TIMEOUT(m.ahead(), 0, 5000);
+    }
+
+    void panelModelOnlyMarksItselfStaleWhileHidden() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "1\n");
+        r.commitAll("first");
+
+        GitPanelModel m;
+        m.setPanelVisible(true);
+        m.setDirectory(r.path);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading() && m.repositoryRoot() == r.path, 5000);
+        QVERIFY(m.clean());
+        // Let the watcher's initial ignore load finish before hiding.
+        QTest::qWait(500);
+
+        m.setPanelVisible(false);
+        r.write("a.txt", "2\n");
+        QTRY_VERIFY_WITH_TIMEOUT(m.isStale(), 5000);
+        QVERIFY(m.clean());
+
+        m.setPanelVisible(true);
+        QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 1, 5000);
+        QVERIFY(!m.isStale());
     }
 
     // MARK: - Diff parsing

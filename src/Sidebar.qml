@@ -8,9 +8,12 @@ Rectangle {
     color: appTheme.mantle
     property string panel: "agents"
     property string directory: ""
+    // Whether the sidebar itself is shown, so a hidden Git panel stops refreshing.
+    property bool shown: visible
     signal activated(string paneId)
+    signal openFile(string path)
 
-    readonly property var titles: ({ agents: qsTr("Agents"), worktrees: qsTr("Worktrees") })
+    readonly property var titles: ({ agents: qsTr("Agents"), git: qsTr("Git"), worktrees: qsTr("Worktrees") })
 
     Rectangle {
         id: header
@@ -33,10 +36,15 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        currentIndex: sidebar.panel === "worktrees" ? 1 : 0
+        currentIndex: sidebar.panel === "git" ? 1 : sidebar.panel === "worktrees" ? 2 : 0
 
         AgentsPanel {
             onActivated: (paneId) => sidebar.activated(paneId)
+        }
+        GitPanel {
+            directory: sidebar.directory
+            shown: sidebar.shown && sidebar.panel === "git"
+            onOpenFile: (path) => sidebar.openFile(path)
         }
         WorktreesPanel {
             directory: sidebar.directory

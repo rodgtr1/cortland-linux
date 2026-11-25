@@ -1,0 +1,571 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import QtQuick.Layouts
+
+// The Git panel, laid out as on the Mac: the branch with ahead/behind counts,
+// Stage All / Unstage All and Pull / Push, the uncommitted files with a
+// Stage or Unstage button each, a read-only "Changes vs <default>" list when
+// the branch has committed work, and the commit box at the bottom.
+Item {
+    id: panel
+    // The directory whose repository is shown: the focused pane's.
+    property string directory: ""
+    // Whether the panel is on screen; hidden, the model only marks itself stale.
+    property bool shown: false
+    // A file path to open in the person's editor.
+    signal openFile(string path)
+
+    onDirectoryChanged: gitModel.setDirectory(directory)
+    onShownChanged: gitModel.panelVisible = shown
+    Component.onCompleted: { gitModel.setDirectory(directory); gitModel.panelVisible = shown }
+
+    readonly property bool hasRepository: gitModel.repositoryRoot.length > 0
+
+    function statusColor(letter) {
+        switch (letter) {
+        case "M": return appTheme.warning
+        case "A": return appTheme.success
+        case "D": return appTheme.error
+        case "R": case "C": return appTheme.accent
+        case "U": return appTheme.palette(5)
+        default: return appTheme.foreground
+        }
+    }
+    function commitNow() {
+        if (commitField.text.trim().length > 0 && gitModel.operation.length === 0)
+            gitModel.commit(commitField.text)
+    }
+    function confirmDiscard(file) {
+        discardDialog.file = file
+        discardDialog.open()
+    }
+
+    Connections {
+        target: gitModel
+        function onCommitted() { commitField.text = "" }
+        function onOperationFinished(title, success, output) {
+            // A successful commit needs no sheet: the list empties and the box clears.
+            if (success && title === qsTr("Commit")) return
+            resultDialog.show(title, success, output)
+        }
+    }
+
+    component SmallButton: Rectangle {
+        id: sb
+        property string label
+        property bool primary: false
+        signal clicked()
+        implicitWidth: sbText.implicitWidth + 16
+        implicitHeight: 24
+        radius: Math.min(4, appTheme.radius)
+        color: primary ? appTheme.accent : sbHover.hovered && enabled ? Qt.lighter(appTheme.background, 1.4) : appTheme.background
+        border.color: primary ? "transparent" : appTheme.surface0
+        opacity: enabled ? 1 : 0.5
+        Text {
+            id: sbText
+            anchors.centerIn: parent
+            text: sb.label
+            color: sb.primary ? appTheme.accentForeground : appTheme.foreground
+            font.pixelSize: 11
+        }
+        HoverHandler { id: sbHover; cursorShape: sb.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        TapHandler { onTapped: if (sb.enabled) sb.clicked() }
+    }
+
+    // Status letter, file name, and its directory in muted text.
+    component FileRow: Rectangle {
+        id: fr
+        required property var file
+        property bool selected: false
+        default property alias trailing: trailingSlot.data
+        signal clicked()
+        signal menuRequested(real x, real y)
+        height: 24
+        color: selected ? appTheme.surface0 : frHover.hovered ? Qt.lighter(appTheme.mantle, 1.25) : "transparent"
+        HoverHandler { id: frHover }
+        TapHandler { acceptedButtons: Qt.LeftButton; onTapped: fr.clicked() }
+        TapHandler {
+            acceptedButtons: Qt.RightButton
+            onTapped: (point) => fr.menuRequested(point.position.x, point.position.y)
+        }
+        ToolTip.visible: frHover.hovered
+        ToolTip.delay: 800
+        ToolTip.text: fr.file.statusName + ": " + fr.file.path
+                      + (fr.file.originalPath ? "\n" + qsTr("from %1").arg(fr.file.originalPath) : "")
+
+        Text {
+            id: letter
+            x: 0
+            width: 30
+            anchors.verticalCenter: parent.verticalCenter
+            horizontalAlignment: Text.AlignHCenter
+            text: fr.file.status
+            color: panel.statusColor(fr.file.status)
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
+        }
+        Text {
+            anchors.left: letter.right
+            anchors.leftMargin: 2
+            anchors.right: trailingSlot.left
+            anchors.rightMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.StyledText
+            elide: Text.ElideRight
+            // The directory truncates first; the name is never cut while it fits.
+            text: fr.file.fileName.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                  + (fr.file.directory.length > 0
+                     ? "&nbsp;&nbsp;<font color='" + appTheme.overlay0 + "' size='1'>"
+                       + fr.file.directory.replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
+                     : "")
+            color: appTheme.foreground
+            font.pixelSize: 13
+        }
+        Row {
+            id: trailingSlot
+            anchors.right: parent.right
+            anchors.rightMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+        }
+    }
+
+    // --- header: branch, ahead/behind, status, refresh ---------------------------------
+    Rectangle {
+        id: header
+        width: parent.width
+        height: 50
+        color: appTheme.crust
+
+        Column {
+            x: 12
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - 48
+            spacing: 2
+            Row {
+                spacing: 6
+                width: parent.width
+                Text {
+                    id: branchText
+                    width: Math.min(implicitWidth, parent.width - syncText.implicitWidth - 6)
+                    text: panel.hasRepository ? (gitModel.branch.length > 0 ? gitModel.branch : qsTr("unknown"))
+                                              : qsTr("No repository")
+                    color: panel.hasRepository ? appTheme.accent : appTheme.overlay0
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideMiddle
+                }
+                Text {
+                    id: syncText
+                    anchors.verticalCenter: branchText.verticalCenter
+                    text: (gitModel.ahead > 0 ? "↑" + gitModel.ahead : "")
+                          + (gitModel.ahead > 0 && gitModel.behind > 0 ? " " : "")
+                          + (gitModel.behind > 0 ? "↓" + gitModel.behind : "")
+                    color: appTheme.warning
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                    HoverHandler { id: syncHover }
+                    ToolTip.visible: syncHover.hovered && text.length > 0
+                    ToolTip.text: qsTr("%1 to push, %2 to pull from %3")
+                                  .arg(gitModel.ahead).arg(gitModel.behind).arg(gitModel.upstream)
+                }
+            }
+            Text {
+                width: parent.width
+                elide: Text.ElideRight
+                text: !panel.hasRepository ? qsTr("The focused pane isn't in a git repository.")
+                      : gitModel.error.length > 0 ? gitModel.error
+                      : gitModel.clean ? qsTr("Working tree clean")
+                      : gitModel.files.length === 1 ? qsTr("1 change")
+                      : qsTr("%1 changes").arg(gitModel.files.length)
+                color: !panel.hasRepository ? appTheme.overlay0
+                       : gitModel.error.length > 0 ? appTheme.error
+                       : gitModel.clean ? appTheme.success : appTheme.warning
+                font.pixelSize: 11
+            }
+        }
+
+        // Refresh; spins while a refresh runs.
+        Item {
+            visible: panel.hasRepository
+            anchors.right: parent.right
+            anchors.rightMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            width: 24
+            height: 24
+            Image {
+                id: refreshIcon
+                anchors.centerIn: parent
+                width: 16
+                height: 16
+                sourceSize: Qt.size(32, 32)
+                source: "data:image/svg+xml;utf8," + encodeURIComponent(
+                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="'
+                    + (refreshHover.hovered ? appTheme.foreground : appTheme.overlay0)
+                    + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+                    + '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>')
+                RotationAnimation on rotation {
+                    running: gitModel.loading
+                    from: 0; to: 360; duration: 900; loops: Animation.Infinite
+                    onRunningChanged: if (!running) refreshIcon.rotation = 0
+                }
+            }
+            HoverHandler { id: refreshHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler { onTapped: gitModel.refresh() }
+            ToolTip.visible: refreshHover.hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("Refresh")
+        }
+    }
+
+    // --- Stage All / Unstage All, Pull / Push ------------------------------------------
+    GridLayout {
+        id: buttons
+        visible: panel.hasRepository
+        anchors.top: header.bottom
+        anchors.topMargin: 8
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        columns: 2
+        rowSpacing: 4
+        columnSpacing: 8
+        uniformCellWidths: true
+
+        SmallButton {
+            Layout.fillWidth: true
+            label: qsTr("Stage All")
+            enabled: !gitModel.clean
+            onClicked: gitModel.stageAll()
+        }
+        SmallButton {
+            Layout.fillWidth: true
+            label: qsTr("Unstage All")
+            enabled: gitModel.stagedCount > 0
+            onClicked: gitModel.unstageAll()
+        }
+        SmallButton {
+            Layout.fillWidth: true
+            label: gitModel.operation === "pull" ? qsTr("Pulling…")
+                   : gitModel.behind > 0 ? qsTr("Pull (%1)").arg(gitModel.behind) : qsTr("Pull")
+            enabled: gitModel.operation.length === 0
+            onClicked: gitModel.pull()
+        }
+        SmallButton {
+            Layout.fillWidth: true
+            label: gitModel.operation === "push" ? qsTr("Pushing…")
+                   : gitModel.ahead > 0 ? qsTr("Push (%1)").arg(gitModel.ahead) : qsTr("Push")
+            enabled: gitModel.operation.length === 0
+            onClicked: gitModel.push()
+        }
+    }
+
+    // --- uncommitted files ---------------------------------------------------------------
+    ListView {
+        id: fileList
+        visible: panel.hasRepository
+        anchors.top: buttons.bottom
+        anchors.topMargin: 8
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: branchDiff.top
+        clip: true
+        model: gitModel.files
+        boundsBehavior: Flickable.StopAtBounds
+        // By path, not index: a refresh resets the list and its currentIndex.
+        property string selectedPath: ""
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        delegate: FileRow {
+            id: row
+            required property var modelData
+            required property int index
+            file: modelData
+            width: ListView.view.width
+            selected: fileList.selectedPath === modelData.path
+            onClicked: fileList.selectedPath = modelData.path
+            onMenuRequested: (x, y) => {
+                fileList.selectedPath = modelData.path
+                fileMenu.file = modelData
+                fileMenu.popup(row, x, y)
+            }
+            SmallButton {
+                implicitWidth: 60
+                implicitHeight: 20
+                label: row.modelData.staged ? qsTr("Unstage") : qsTr("Stage")
+                onClicked: row.modelData.staged ? gitModel.unstage(row.modelData.path)
+                                                : gitModel.stage(row.modelData.path)
+            }
+        }
+
+        Text {
+            anchors.centerIn: parent
+            visible: panel.hasRepository && gitModel.clean && !gitModel.loading
+            text: qsTr("Nothing to commit")
+            color: appTheme.overlay0
+            font.pixelSize: 12
+        }
+    }
+
+    Menu {
+        id: fileMenu
+        property var file: null
+        Material.roundedScale: appTheme.radius
+        MenuItem {
+            text: qsTr("Open in Editor")
+            enabled: fileMenu.file !== null && !fileMenu.file.isDirectory && fileMenu.file.status !== "D"
+            onTriggered: panel.openFile(gitModel.absolutePath(fileMenu.file.path))
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: qsTr("Stage")
+            enabled: fileMenu.file !== null && !fileMenu.file.staged
+            onTriggered: gitModel.stage(fileMenu.file.path)
+        }
+        MenuItem {
+            text: qsTr("Unstage")
+            enabled: fileMenu.file !== null && fileMenu.file.staged
+            onTriggered: gitModel.unstage(fileMenu.file.path)
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: fileMenu.file && fileMenu.file.untracked ? qsTr("Delete…") : qsTr("Discard Changes…")
+            onTriggered: panel.confirmDiscard(fileMenu.file)
+        }
+    }
+
+    // --- Changes vs <default branch> ----------------------------------------------------
+    Item {
+        id: branchDiff
+        readonly property bool shown: panel.hasRepository && gitModel.branchDiffBase.length > 0
+                                      && gitModel.branchDiffFiles.length > 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: commitArea.top
+        // A long list scrolls inside 220px rather than crowding out the files above.
+        height: shown ? Math.min(28 + gitModel.branchDiffFiles.length * 24, 220) : 0
+        visible: shown
+        clip: true
+
+        Rectangle { width: parent.width; height: 1; color: appTheme.surface0 }
+        Text {
+            id: branchDiffTitle
+            x: 12
+            y: 8
+            text: qsTr("Changes vs %1").arg(gitModel.branchDiffBase).toLocaleUpperCase(Qt.locale())
+            color: appTheme.overlay0
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
+        }
+        ListView {
+            anchors.top: branchDiffTitle.bottom
+            anchors.topMargin: 4
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            clip: true
+            model: gitModel.branchDiffFiles
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            delegate: FileRow {
+                required property var modelData
+                file: modelData
+                width: ListView.view.width
+            }
+        }
+    }
+
+    // --- commit box ---------------------------------------------------------------------
+    Rectangle {
+        id: commitArea
+        visible: panel.hasRepository
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        height: panel.hasRepository ? 128 : 0
+        color: appTheme.crust
+
+        Text {
+            id: commitLabel
+            x: 12
+            y: 8
+            text: qsTr("Commit Message")
+            color: appTheme.foreground
+            font.pixelSize: 11
+            font.weight: Font.DemiBold
+        }
+        Text {
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: commitLabel.verticalCenter
+            text: qsTr("%1 staged").arg(gitModel.stagedCount)
+            color: appTheme.overlay0
+            font.pixelSize: 11
+        }
+        Rectangle {
+            id: commitBox
+            anchors.top: commitLabel.bottom
+            anchors.topMargin: 4
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
+            height: 60
+            radius: Math.min(4, appTheme.radius)
+            color: appTheme.background
+            border.color: commitField.activeFocus ? appTheme.accent : appTheme.surface0
+
+            ScrollView {
+                anchors.fill: parent
+                anchors.margins: 1
+                TextArea {
+                    id: commitField
+                    wrapMode: TextEdit.Wrap
+                    color: appTheme.foreground
+                    selectionColor: appTheme.accent
+                    selectedTextColor: appTheme.accentForeground
+                    font.family: config.fontFamily
+                    font.pixelSize: 12
+                    leftPadding: 6
+                    rightPadding: 6
+                    topPadding: 4
+                    bottomPadding: 4
+                    background: null
+                    Text {
+                        x: commitField.leftPadding
+                        y: commitField.topPadding
+                        visible: commitField.text.length === 0 && !commitField.preeditText
+                        text: qsTr("Ctrl+Enter to commit")
+                        color: appTheme.overlay0
+                        font: commitField.font
+                    }
+                    // Only while the box has focus, so the shortcut never
+                    // commits a draft from a terminal pane.
+                    Keys.onPressed: (event) => {
+                        if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                && (event.modifiers & Qt.ControlModifier)) {
+                            panel.commitNow()
+                            event.accepted = true
+                        }
+                    }
+                }
+            }
+        }
+        SmallButton {
+            anchors.top: commitBox.bottom
+            anchors.topMargin: 8
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            implicitWidth: 80
+            primary: true
+            label: gitModel.operation === "commit" ? qsTr("Committing…") : qsTr("Commit")
+            enabled: commitField.text.trim().length > 0 && gitModel.operation.length === 0
+            onClicked: panel.commitNow()
+        }
+    }
+
+    // --- dialogs ------------------------------------------------------------------------
+    Dialog {
+        id: discardDialog
+        property var file: null
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        implicitWidth: Math.min(420, (parent ? parent.width : 500) - 80)
+        Material.roundedScale: appTheme.radius
+        title: !file ? "" : file.isDirectory ? qsTr("Delete untracked directory?")
+               : file.untracked ? qsTr("Delete untracked file?") : qsTr("Discard changes?")
+        Label {
+            width: discardDialog.availableWidth
+            wrapMode: Text.WordWrap
+            text: !discardDialog.file ? ""
+                  : discardDialog.file.isDirectory
+                    ? qsTr("This permanently deletes the directory “%1” and everything in it. This cannot be undone.").arg(discardDialog.file.path)
+                  : discardDialog.file.untracked
+                    ? qsTr("This permanently deletes the untracked file “%1”. This cannot be undone.").arg(discardDialog.file.path)
+                    : qsTr("All changes to “%1”, staged and unstaged, will be lost. This cannot be undone.").arg(discardDialog.file.path)
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                flat: true
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            Button {
+                text: discardDialog.file && discardDialog.file.untracked ? qsTr("Delete") : qsTr("Discard")
+                flat: true
+                Material.foreground: appTheme.error
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+        }
+        onAccepted: if (file) gitModel.discard(file.path)
+    }
+
+    // The result of a pull, push, or failed operation. Long output (a pull's
+    // diffstat) scrolls in a capped box under a one-line summary.
+    Dialog {
+        id: resultDialog
+        property string output: ""
+        property string summary: ""
+        property bool long: false
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: Dialog.Ok
+        implicitWidth: Math.min(520, (parent ? parent.width : 600) - 80)
+        Material.roundedScale: appTheme.radius
+
+        function show(title, success, text) {
+            const trimmed = text.trim()
+            const lines = trimmed.length > 0 ? trimmed.split("\n") : []
+            resultDialog.title = success ? qsTr("%1 succeeded").arg(title) : qsTr("%1 failed").arg(title)
+            output = trimmed
+            long = lines.length > 4
+            if (lines.length === 0) {
+                summary = success ? qsTr("Done.") : qsTr("git gave no reason.")
+            } else if (!long) {
+                summary = trimmed
+            } else {
+                // The first line, plus git's "N files changed" tally when there is one.
+                const first = lines.find(l => l.trim().length > 0) || ""
+                const tally = [...lines].reverse().find(l => /files? changed/.test(l))
+                summary = tally && tally.trim() !== first ? first + "\n" + tally.trim() : first
+            }
+            open()
+        }
+
+        Column {
+            width: resultDialog.availableWidth
+            spacing: 10
+            Label {
+                width: parent.width
+                text: resultDialog.summary
+                wrapMode: Text.WordWrap
+            }
+            Rectangle {
+                visible: resultDialog.long
+                width: parent.width
+                height: Math.min(outputText.implicitHeight + 12, 240)
+                radius: Math.min(4, appTheme.radius)
+                color: appTheme.background
+                border.color: appTheme.surface0
+                ScrollView {
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    clip: true
+                    TextEdit {
+                        id: outputText
+                        text: resultDialog.output
+                        readOnly: true
+                        selectByMouse: true
+                        color: appTheme.foreground
+                        selectionColor: appTheme.accent
+                        font.family: config.fontFamily
+                        font.pixelSize: 11
+                    }
+                }
+            }
+        }
+    }
+}

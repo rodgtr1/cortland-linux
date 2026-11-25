@@ -1,0 +1,370 @@
+#include "gitpanelmodel.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QtConcurrent>
+
+namespace {
+
+// Runs `work` on the thread pool and hands its result to `done` on the
+// receiver's thread; dropped if the receiver is gone by then.
+template <typename Work, typename Done>
+void inBackground(QObject* receiver, Work work, Done done) {
+    using R = decltype(work());
+    auto* watcher = new QFutureWatcher<R>(receiver);
+    QObject::connect(watcher, &QFutureWatcher<R>::finished, receiver, [watcher, done] {
+        done(watcher->result());
+        watcher->deleteLater();
+    });
+    watcher->setFuture(QtConcurrent::run(std::move(work)));
+}
+
+QString directoryOf(const QString& path) {
+    QString p = path;
+    if (p.endsWith('/')) p.chop(1);
+    const int slash = p.lastIndexOf('/');
+    return slash < 0 ? QString() : p.left(slash);
+}
+
+QString fileNameOf(const QString& path) {
+    QString p = path;
+    if (p.endsWith('/')) p.chop(1);
+    return p.mid(p.lastIndexOf('/') + 1) + (path.endsWith('/') ? "/" : "");
+}
+
+} // namespace
+
+GitPanelModel::GitPanelModel(QObject* parent, git::Service service)
+    : QObject(parent), m_service(std::move(service)), m_watcher(this) {
+    m_unsuppress.setSingleShot(true);
+    m_unsuppress.setInterval(kWatcherSettleMs);
+    connect(&m_unsuppress, &QTimer::timeout, this, [this] { m_watcherSuppressed = false; });
+    m_fallback.setInterval(kFallbackRefreshMs);
+    connect(&m_fallback, &QTimer::timeout, this, &GitPanelModel::watcherFired);
+    connect(&m_watcher, &gitwatch::RepositoryWatcher::changed, this, [this] {
+        if (!m_watcherSuppressed) watcherFired();
+    });
+}
+
+// --- properties ----------------------------------------------------------------------------
+
+QVariantList GitPanelModel::files() const {
+    QVariantList out;
+    out.reserve(m_state.files.size());
+    for (const git::StatusEntry& e : m_state.files) {
+        const git::FileStatus s = e.displayStatus();
+        out << QVariantMap{{"path", e.path},
+                           {"fileName", fileNameOf(e.path)},
+                           {"directory", directoryOf(e.path)},
+                           {"status", QString(git::statusChar(s))},
+                           {"statusName", git::displayName(s)},
+                           {"staged", e.isStaged()},
+                           {"conflicted", e.isConflicted()},
+                           {"untracked", e.isUntracked()},
+                           {"isDirectory", e.isDirectory()},
+                           {"originalPath", e.originalPath}};
+    }
+    return out;
+}
+
+QVariantList GitPanelModel::branchDiffFiles() const {
+    QVariantList out;
+    out.reserve(m_state.branchDiffFiles.size());
+    for (const git::BranchDiffEntry& e : m_state.branchDiffFiles) {
+        out << QVariantMap{{"path", e.path},
+                           {"fileName", fileNameOf(e.path)},
+                           {"directory", directoryOf(e.path)},
+                           {"status", QString(git::statusChar(e.fileStatus()))},
+                           {"statusName", git::displayName(e.fileStatus())}};
+    }
+    return out;
+}
+
+int GitPanelModel::stagedCount() const {
+    int n = 0;
+    for (const git::StatusEntry& e : m_state.files)
+        if (e.isStaged()) ++n;
+    return n;
+}
+
+QString GitPanelModel::displayOutput(const QString& output) {
+    QStringList lines = output.split('\n');
+    for (QString& line : lines) {
+        if (line.endsWith('\r')) line.chop(1);  // a CRLF line ending
+        line = line.mid(line.lastIndexOf('\r') + 1);
+    }
+    return lines.join('\n');
+}
+
+QString GitPanelModel::absolutePath(const QString& path) const {
+    if (m_root.isEmpty()) return {};
+    QString p = path;
+    if (p.endsWith('/')) p.chop(1);
+    return QDir(m_root).filePath(p);
+}
+
+void GitPanelModel::setLoading(bool loading) {
+    if (loading == m_loading) return;
+    m_loading = loading;
+    emit loadingChanged();
+}
+
+void GitPanelModel::setOperation(const QString& op) {
+    if (op == m_operation) return;
+    m_operation = op;
+    emit operationChanged();
+}
+
+void GitPanelModel::setPanelVisible(bool visible) {
+    if (visible == m_panelVisible) return;
+    m_panelVisible = visible;
+    emit panelVisibleChanged();
+    if (visible && m_stale) requestRefresh();
+}
+
+// --- following the focused pane ------------------------------------------------------------
+
+void GitPanelModel::setDirectory(const QString& directory) {
+    if (directory.isEmpty() || directory == m_directory) return;
+    m_directory = directory;
+    const int generation = ++m_resolveGeneration;
+    // Every prompt re-reports the working directory, so a known directory
+    // never forks another `git rev-parse`.
+    const auto cached = m_rootCache.constFind(directory);
+    if (cached != m_rootCache.constEnd()) {
+        rootResolved(directory, *cached);
+        return;
+    }
+    const git::Service service = m_service;
+    inBackground(
+        this, [service, directory] { return service.repositoryRoot(directory); },
+        [this, generation, directory](const QString& root) {
+            // Only a repository is remembered: a directory that becomes one
+            // later (`git init`) is found by the next refresh.
+            if (!root.isEmpty()) m_rootCache.insert(directory, root);
+            if (generation == m_resolveGeneration) rootResolved(directory, root);
+        });
+}
+
+void GitPanelModel::rootResolved(const QString& directory, const QString& root) {
+    Q_UNUSED(directory);
+    if (root == m_root) return;
+    m_root = root;
+    ++m_generation;  // a refresh of the old repository is dropped when it lands
+    m_state = git::RepositoryState{};
+    m_error.clear();
+    m_stale = false;
+    m_watcher.stop();
+    m_fallback.stop();
+    if (!root.isEmpty()) {
+        m_watcher.watchStatus(root);
+        m_fallback.start();
+        requestRefresh();
+    } else {
+        setLoading(false);
+    }
+    emit changed();
+}
+
+// --- refreshing ----------------------------------------------------------------------------
+
+void GitPanelModel::refresh() {
+    if (m_root.isEmpty()) {
+        // The directory may have become a repository since it was checked.
+        const QString dir = m_directory;
+        m_directory.clear();
+        setDirectory(dir);
+        return;
+    }
+    requestRefresh();
+}
+
+void GitPanelModel::watcherFired() {
+    if (!m_panelVisible) {
+        m_stale = true;
+        return;
+    }
+    requestRefresh();
+}
+
+void GitPanelModel::requestRefresh() {
+    if (m_root.isEmpty()) return;
+    m_stale = false;
+    if (m_inFlight) {
+        m_againWhenDone = true;
+        return;
+    }
+    m_inFlight = true;
+    setLoading(true);
+    const int generation = ++m_generation;
+    const QString root = m_root;
+    const git::Service service = m_service;
+    inBackground(
+        this, [service, root] { return service.repositoryState(root); },
+        [this, generation, root](const git::Result<git::RepositoryState>& result) {
+            m_inFlight = false;
+            if (generation == m_generation && root == m_root) applyState(result);
+            if (m_againWhenDone) {
+                m_againWhenDone = false;
+                requestRefresh();
+            } else {
+                setLoading(false);
+            }
+        });
+}
+
+void GitPanelModel::applyState(const git::Result<git::RepositoryState>& result) {
+    if (result.ok()) {
+        m_state = *result;
+        m_error.clear();
+    } else if (result.error.kind == git::Error::GitFailed) {
+        // git ran and refused (the repository was just deleted): show it as
+        // empty, as the Mac app does, rather than an error.
+        m_state = git::RepositoryState{};
+        m_state.repositoryRoot = m_root;
+        m_error.clear();
+    } else {
+        // A timeout or a git that would not start: keep the last good list
+        // rather than flashing "clean".
+        m_error = tr("Failed to get git status: %1").arg(result.error.message());
+    }
+    emit changed();
+}
+
+// --- changing the repository ---------------------------------------------------------------
+
+void GitPanelModel::beginMutation() {
+    ++m_pendingMutations;
+    m_watcherSuppressed = true;
+    m_unsuppress.stop();
+}
+
+void GitPanelModel::endMutation() {
+    m_pendingMutations = std::max(0, m_pendingMutations - 1);
+    // The mutation's own trailing inotify events are swallowed for a moment;
+    // the explicit refresh after it covers the change.
+    if (m_pendingMutations == 0) m_unsuppress.start();
+}
+
+const git::StatusEntry* GitPanelModel::entry(const QString& path) const {
+    for (const git::StatusEntry& e : m_state.files)
+        if (e.path == path) return &e;
+    return nullptr;
+}
+
+void GitPanelModel::runMutation(const QString& title, std::function<git::VoidResult()> work,
+                                std::function<void()> onSuccess) {
+    if (m_root.isEmpty()) return;
+    beginMutation();
+    const QString root = m_root;
+    inBackground(this, std::move(work), [this, title, root, onSuccess](const git::VoidResult& r) {
+        endMutation();
+        if (root != m_root) return;
+        if (r.ok()) {
+            if (onSuccess) onSuccess();
+        } else {
+            emit operationFinished(title, false, r.error.message());
+        }
+        requestRefresh();
+    });
+}
+
+void GitPanelModel::stage(const QString& path) {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runMutation(tr("Stage"), [service, root, path] { return service.stage(root, path); },
+                [this, path] {
+                    // Flip the row now; the confirming refresh may queue behind
+                    // another and is the source of truth when it lands.
+                    for (git::StatusEntry& e : m_state.files) {
+                        if (e.path != path) continue;
+                        if (const auto chars = git::optimisticStatusChars(e, true)) {
+                            e.staged = chars->first;
+                            e.unstaged = chars->second;
+                            emit changed();
+                        }
+                        break;
+                    }
+                });
+}
+
+void GitPanelModel::unstage(const QString& path) {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runMutation(tr("Unstage"), [service, root, path] { return service.unstage(root, path); },
+                [this, path] {
+                    for (git::StatusEntry& e : m_state.files) {
+                        if (e.path != path) continue;
+                        if (const auto chars = git::optimisticStatusChars(e, false)) {
+                            e.staged = chars->first;
+                            e.unstaged = chars->second;
+                            emit changed();
+                        }
+                        break;
+                    }
+                });
+}
+
+void GitPanelModel::stageAll() {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runMutation(tr("Stage"), [service, root] { return service.stageAll(root); });
+}
+
+void GitPanelModel::unstageAll() {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runMutation(tr("Unstage"), [service, root] { return service.unstageAll(root); });
+}
+
+void GitPanelModel::discard(const QString& path) {
+    const git::StatusEntry* e = entry(path);
+    if (!e) return;
+    const git::Service service = m_service;
+    const QString root = m_root;
+    const git::StatusEntry copy = *e;
+    runMutation(tr("Discard"), [service, root, copy] { return service.discard(root, copy); });
+}
+
+void GitPanelModel::runUserOperation(const QString& name, const QString& title,
+                                     std::function<git::Result<QString>()> work, std::function<void()> onSuccess) {
+    if (m_root.isEmpty() || !m_operation.isEmpty()) return;
+    setOperation(name);
+    beginMutation();
+    const QString root = m_root;
+    inBackground(this, std::move(work), [this, title, root, onSuccess](const git::Result<QString>& r) {
+        endMutation();
+        setOperation({});
+        if (r.ok() && onSuccess) onSuccess();
+        emit operationFinished(title, r.ok(), displayOutput(r.ok() ? *r : r.error.message()));
+        if (root == m_root) requestRefresh();
+    });
+}
+
+void GitPanelModel::commit(const QString& message) {
+    // The service refuses a message that is empty after trimming.
+    const QString trimmed = message.trimmed();
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runUserOperation("commit", tr("Commit"), [service, root, trimmed] { return service.commit(root, trimmed); },
+                     [this] { emit committed(); });
+}
+
+void GitPanelModel::pull() {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runUserOperation("pull", tr("Pull"), [service, root] { return service.pull(root); });
+}
+
+void GitPanelModel::push() {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runUserOperation("push", tr("Push"), [service, root] { return service.push(root); });
+}
+
+void GitPanelModel::fetch() {
+    const git::Service service = m_service;
+    const QString root = m_root;
+    runUserOperation("fetch", tr("Fetch"), [service, root] { return service.fetch(root); });
+}

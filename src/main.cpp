@@ -19,6 +19,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "config.h"
+#include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
@@ -183,6 +184,7 @@ int main(int argc, char* argv[]) {
 
     // Declared before the engine so it outlives every binding that reads it.
     WorktreeModel worktreeModel;
+    GitPanelModel gitModel;
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
@@ -197,6 +199,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("handoffs", &handoffs);
     engine.rootContext()->setContextProperty("recall", &recall);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
+    engine.rootContext()->setContextProperty("gitModel", &gitModel);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

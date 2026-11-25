@@ -1,4 +1,4 @@
-QT = core testlib
+QT = core testlib concurrent
 CONFIG += c++20 testcase
 TARGET = git_tests
 TEMPLATE = app
@@ -8,6 +8,7 @@ INCLUDEPATH += ../src
 HEADERS += \
     ../src/changes.h \
     ../src/gitdiff.h \
+    ../src/gitpanelmodel.h \
     ../src/gitservice.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
@@ -18,6 +19,7 @@ SOURCES += \
     git_tests.cpp \
     ../src/changes.cpp \
     ../src/gitdiff.cpp \
+    ../src/gitpanelmodel.cpp \
     ../src/gitservice.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \

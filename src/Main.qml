@@ -258,6 +258,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("agents") }
+    Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("git") }
     // Jump to the next agent that needs you: waiting for input first, then done.
     Shortcut {
         sequence: "Ctrl+Shift+J"
@@ -356,6 +357,7 @@ ApplicationWindow {
                 panel: win.sidebarPanel
                 directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
+                onOpenFile: (path) => win.openInEditor(path)
 
                 // Drag the sidebar's right edge to resize it.
                 Item {
@@ -410,6 +412,13 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    // A file in the person's $EDITOR (nvim when unset), in a new tab beside it.
+    function openInEditor(path) {
+        const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
+        const dir = path.substring(0, path.lastIndexOf("/")) || "/"
+        win.openTab(null, dir, "${EDITOR:-nvim} " + quoted)
     }
 
     // Rename Tab: an empty name goes back to the automatic title.
@@ -607,12 +616,8 @@ ApplicationWindow {
             const i = win.gridIndexFor(paneId)
             if (i >= 0) grids.itemAt(i).removePane(paneId)
         }
-        function onOpenFileRequested(path) {
-            // cortland-ctl open-diff: read the file in the person's editor.
-            const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
-            const dir = path.substring(0, path.lastIndexOf("/")) || "/"
-            win.openTab(null, dir, "${EDITOR:-nvim} " + quoted)
-        }
+        // cortland-ctl open-diff: read the file in the person's editor.
+        function onOpenFileRequested(path) { win.openInEditor(path) }
         function onNewTabRequested(cwd) {
             win.openTab(null, cwd || win.expandHome(config.defaultCwd), "")
         }

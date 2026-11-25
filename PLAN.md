@@ -9,12 +9,13 @@ there. Hence `cortland-linux`, not `cortland-omarchy`.
 The Mac app lives in `~/Repos/cortland` (Swift/AppKit, about 58k lines). It is
 the reference for behavior; none of its UI code ports directly.
 
-## Where we left off (2026-11-24)
+## Where we left off (2026-11-25)
 
-Phase 1 and Phase 2 items 1–5 are done and the UI matches the Mac app's
-layout. The next session starts with the Git panel (Phase 2, "Next" list).
-Build with `bin/build`, run `build/cortland`, test with `bin/test` (four
-suites, 305 tests), install to the launcher with `bin/install`.
+Phase 1 and Phase 2 items 1–6 are done and the UI matches the Mac app's
+layout. The Git panel landed on 2026-11-25; the next session starts with
+turn snapshots and the changes pane (Phase 2, "Next" list). Build with
+`bin/build`, run `build/cortland`, test with `bin/test` (four suites, 311
+tests), install to the launcher with `bin/install`.
 
 Notes from testing on the real machine:
 
@@ -187,18 +188,19 @@ Still open:
 
 ### Phase 2: Agent features
 
-**Status (2026-11-24):** items 1–5 are built, tested, and committed. The git
-engine behind items 6 and 7 is ported and committed with 109 tests
-(`src/gitservice`, `gitdiff`, `turnsnapshots`, `reviewcomments`, `gitwatch`,
-`mergeconflicts`, `changes`), but nothing in the UI uses it yet. Next:
+**Status (2026-11-25):** items 1–6 are built and tested. The Git panel
+(`src/gitpanelmodel`, `GitPanel.qml`) is a rail icon with `Ctrl+Shift+G`
+and follows the focused pane's repository. The git engine behind item 7 is
+ported with its tests (`src/gitdiff`, `turnsnapshots`, `reviewcomments`,
+`mergeconflicts`, `changes`), but no UI uses it yet. Next:
 
-1. Git panel (item 6) as a rail icon with `Ctrl+Shift+G`, on
-   `git::Service::repositoryState` and the repository watcher.
-2. Take turn snapshots when an agent starts a turn (`turns::startsTurn` on
+1. Take turn snapshots when an agent starts a turn (`turns::startsTurn` on
    each pane's agent-state change, `snapshotTurn` on a worker thread).
-3. Changes pane (item 7) on `changes::load` and `gitdiff::rows`, then Rewind,
+2. Changes pane (item 7) on `changes::load` and `gitdiff::rows`, then Rewind,
    keyboard review, comments, auto-open, and "N files changed" in the
-   Agents rows.
+   Agents rows. Clicking a row in the Git panel (uncommitted or "Changes
+   vs main") opens it there, as on the Mac; today a click only selects the
+   row, and the right-click menu has Open in Editor.
 
 1. ~~Approval desk: Claude and Pi edits routed to inline diff cards; accept,
    reject, or remember for file, folder, or session. The four approval modes
@@ -209,7 +211,10 @@ engine behind items 6 and 7 is ported and committed with 109 tests
    preview, resume in the right directory. Local titles for Codex sessions via
    Ollama when installed.~~
 5. ~~Continue in Fresh Session (handoff files in `.cortland/handoffs/`).~~
-6. Git panel: status, stage, unstage, discard, commit, push, pull.
+6. ~~Git panel: status, stage, unstage, discard, commit, push, pull.~~
+   Also Stage All / Unstage All, ahead/behind counts, the read-only
+   "Changes vs main" list, `Ctrl+Enter` to commit, and a refresh that
+   pauses while the panel is hidden.
 7. Changes pane:
    - Uncommitted, This turn, and This session scopes from turn snapshots
      under `refs/worktree/cortland/turns/`, and Rewind with Undo.
@@ -316,7 +321,11 @@ them up between phases.
 - [ ] Links that aren't http, https, or mailto ask before opening.
 - [ ] Session cost history: one line per session snapshot in
       `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
-- [ ] Git panel: long pull and push output in a height-capped scroller.
+- [x] ~~Git panel: long pull and push output in a height-capped scroller.~~
 - [ ] Git panel: preview changed images.
+- [ ] Dialogs show a lighter band between title and buttons in offscreen
+      screenshots (every Material `Dialog`, not just the Git panel's).
+      Check on the real display; if it shows there, give the dialogs an
+      explicit background.
 - [ ] Session Recall: confirm the Ollama model tag for Codex titles
       (`gemma4:12b` is a guess; the Mac app's is Apple-only).
