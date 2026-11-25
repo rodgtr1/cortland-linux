@@ -1,0 +1,1194 @@
+// Session Recall core tests, ported from the Mac app's SessionRecall*Tests,
+// SessionTranscriptTests and SessionLaunchLedgerTests. Every test builds its
+// own temp tree; the golden fixtures under fixtures/sessionrecall are read only.
+
+#include "sessionrecall.h"
+
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTest>
+#include <atomic>
+
+using namespace sessionrecall;
+
+namespace {
+
+QString fixtures() { return QStringLiteral(SESSIONRECALL_FIXTURES); }
+
+bool writeFile(const QString& path, const QByteArray& data) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    return f.write(data) == data.size();
+}
+
+QByteArray jsonl(const QList<QJsonObject>& objects) {
+    QByteArray out;
+    for (const QJsonObject& o : objects) out += QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n';
+    return out;
+}
+
+QByteArray userLine(const QString& text) {
+    return QJsonDocument(QJsonObject{
+                             {"type", "user"},
+                             {"message", QJsonObject{{"role", "user"},
+                                                     {"content", QJsonArray{QJsonObject{{"type", "text"},
+                                                                                        {"text", text}}}}}}})
+               .toJson(QJsonDocument::Compact) +
+           '\n';
+}
+
+Record makeRecord(Agent agent, const QString& cwd, const QString& title, const QDateTime& ts,
+                  const QString& resumeId, const QString& aiTitle = {}) {
+    Record r;
+    r.agent = agent;
+    r.cwd = cwd;
+    r.repo = scanner::repoFromCwd(cwd);
+    r.sessionId = resumeId;
+    r.resumeId = resumeId;
+    r.timestamp = ts;
+    r.title = title;
+    r.aiTitle = aiTitle;
+    r.resumeCommand = "cmd " + resumeId;
+    r.logPath = "/tmp/" + resumeId + ".jsonl";
+    return r;
+}
+
+Record codex(const QString& sessionId, const QString& resumeId, bool root, const QDateTime& ts = {}) {
+    Record r = makeRecord(Agent::Codex, "/Users/travis/Repos/x", "t", ts, resumeId);
+    r.sessionId = sessionId;
+    r.isRootThread = root;
+    return r;
+}
+
+QDateTime epoch(qint64 secs) { return QDateTime::fromSecsSinceEpoch(secs, QTimeZone::UTC); }
+
+QStringList resumeIds(const QList<Record>& records) {
+    QStringList ids;
+    for (const Record& r : records) ids << r.resumeId;
+    return ids;
+}
+
+QString blob(const QStringList& lines) { return lines.join('\n'); }
+
+} // namespace
+
+class SessionRecallTests : public QObject {
+    Q_OBJECT
+
+    QTemporaryDir* m_tmp = nullptr;
+    QString tmp(const QString& rel) const { return m_tmp->filePath(rel); }
+
+    QString writeLog(const QByteArray& data, const QString& name = "log.jsonl") {
+        const QString path = tmp(name);
+        if (!writeFile(path, data)) qFatal("could not write %s", qPrintable(path));
+        return path;
+    }
+
+    // A minimal real Claude log under <tmp>/home/.claude/projects/<project>.
+    QString writeClaudeLog(const QString& project, const QString& sessionId, const QString& cwd, const QString& title,
+                           const QString& ts = "2026-07-01T10:00:00.000Z") {
+        const QString path = tmp("home/.claude/projects/" + project + "/" + sessionId + ".jsonl");
+        writeFile(path, jsonl({QJsonObject{{"type", "user"},
+                                           {"cwd", cwd},
+                                           {"timestamp", ts},
+                                           {"message", QJsonObject{{"role", "user"}, {"content", title}}}}}));
+        return path;
+    }
+
+    QString writeCodexLog(const QString& rolloutId, const QString& cwd, const QString& title,
+                          const QString& ts = "2026-07-05T12:00:00.000Z", const QString& threadSource = {}) {
+        QJsonObject payload{{"cwd", cwd}, {"session_id", "sess-" + rolloutId}, {"id", rolloutId}, {"timestamp", ts}};
+        if (!threadSource.isEmpty()) payload.insert("thread_source", threadSource);
+        const QString path = tmp("home/.codex/sessions/2026/07/rollout-2026-07-05-" + rolloutId + ".jsonl");
+        writeFile(path, jsonl({QJsonObject{{"type", "session_meta"}, {"payload", payload}},
+                               QJsonObject{{"type", "event_msg"},
+                                           {"payload", QJsonObject{{"type", "user_message"}, {"message", title}}}}}));
+        return path;
+    }
+
+    Roots roots() const { return Roots::forHome(tmp("home")); }
+    QString cachePath() const { return tmp("cache/session-recall-cache.json"); }
+    QList<Record> refresh() const { return cache::refresh(roots(), cachePath()); }
+
+private slots:
+    void init() {
+        m_tmp = new QTemporaryDir;
+        QVERIFY(m_tmp->isValid());
+    }
+    void cleanup() {
+        delete m_tmp;
+        m_tmp = nullptr;
+    }
+
+    // MARK: - Parser: golden contract
+
+    void allFixturesMatchGoldenContract() {
+        const QList<Record> records = scanner::scan(Roots::forHome(fixtures() + "/home"));
+        QFile f(fixtures() + "/expected.json");
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonArray expected = QJsonDocument::fromJson(f.readAll()).object().value("records").toArray();
+        QCOMPARE(records.size(), expected.size());
+
+        QHash<QString, Record> produced;
+        for (const Record& r : records) produced.insert(agentName(r.agent) + "|" + r.resumeId, r);
+
+        for (const QJsonValue& v : expected) {
+            const QJsonObject want = v.toObject();
+            const QString key = want["agent"].toString() + "|" + want["resume_id"].toString();
+            QVERIFY2(produced.contains(key), qPrintable("no parsed record for " + key));
+            const Record got = produced.value(key);
+            QCOMPARE(agentName(got.agent), want["agent"].toString());
+            QCOMPARE(got.sessionId, want["session_id"].toString());
+            QCOMPARE(got.resumeId, want["resume_id"].toString());
+            QCOMPARE(got.title, want["title"].toString());
+            QCOMPARE(got.aiTitle, want["ai_title"].toString());  // null reads as ""
+            QCOMPARE(got.timestamp, QDateTime::fromString(want["timestamp"].toString(), Qt::ISODate));
+            if (want["cwd_recovery"].toString() == "in-record") {
+                QCOMPARE(got.cwd, want["cwd"].toString());
+                QCOMPARE(got.repo, want["repo"].toString());
+                QCOMPARE(got.resumeCommand, QStringLiteral("cd %1 && %2 %3")
+                                                .arg(got.cwd, got.agent == Agent::Claude ? "claude --resume"
+                                                                                         : "codex resume",
+                                                     got.resumeId));
+            } else {
+                // The encoded directory name is lossy, so no cwd is guessed.
+                QVERIFY(got.cwd.isEmpty());
+                QVERIFY(got.repo.isEmpty());
+                QCOMPARE(got.resumeCommand, "claude --resume " + got.resumeId);
+            }
+        }
+    }
+
+    // MARK: - Parser: streamed reads and caps
+
+    void scannerStopsAtTheLineCap() {
+        QByteArray data;
+        for (int i = 0; i < 2400; ++i)
+            data += "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\","
+                    "\"text\":\"filler " +
+                    QByteArray::number(i) + "\"}]}}\n";
+        data += userLine("PAST THE CAP");
+        const auto r = scanner::parseClaudeSession(writeLog(data, "capped.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("(no prompt found)"));
+    }
+
+    void scannerReadsUpToTheLineCap() {
+        QByteArray data;
+        for (int i = 0; i < 1900; ++i)
+            data += "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\","
+                    "\"text\":\"filler\"}]}}\n";
+        data += "{\"type\":\"user\",\"cwd\":\"/repo\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\","
+                "\"text\":\"INSIDE THE CAP\"}]}}\n";
+        const auto r = scanner::parseClaudeSession(writeLog(data, "within-cap.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("INSIDE THE CAP"));
+        QCOMPARE(r->cwd, QStringLiteral("/repo"));
+    }
+
+    void scannerSkipsBlankAndMalformedLines() {
+        const QByteArray data = "\r\n   \nnot json at all\n  {\"type\":\"user\",\"cwd\":\"/repo\",\"message\":{\"role\":"
+                                "\"user\",\"content\":[{\"type\":\"text\",\"text\":\"still parsed\"}]}}  \r\n";
+        const auto r = scanner::parseClaudeSession(writeLog(data, "messy.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("still parsed"));
+        QCOMPARE(r->cwd, QStringLiteral("/repo"));
+    }
+
+    void scannerSkipsAGiantRecordAndKeepsScanning() {
+        const QByteArray giant(scanner::kMaxBytesPerLine + 1024, 'x');
+        QByteArray data = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\","
+                          "\"text\":\"" +
+                          giant + "\"}]}}\n";
+        data += "{\"type\":\"user\",\"cwd\":\"/repo\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\","
+                "\"text\":\"THE REAL PROMPT\"}]}}\n";
+        const auto r = scanner::parseClaudeSession(writeLog(data, "giant-record.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("THE REAL PROMPT"));
+        QCOMPARE(r->cwd, QStringLiteral("/repo"));
+    }
+
+    void scannerBoundsALogWithNoNewlines() {
+        const auto r =
+            scanner::parseClaudeSession(writeLog(QByteArray(scanner::kMaxBytesPerLine + 512, 'y'), "no-newline.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("(no prompt found)"));
+        QVERIFY(r->cwd.isEmpty());
+    }
+
+    void scannerStillPicksUpAnAITitleAfterThePrompt() {
+        const QByteArray data =
+            "{\"type\":\"user\",\"cwd\":\"/repo\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\","
+            "\"text\":\"first prompt\"}]}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":"
+            "\"working\"}]}}\n"
+            "{\"type\":\"ai-title\",\"aiTitle\":\"Fixing the flaky test\"}";
+        const auto r = scanner::parseClaudeSession(writeLog(data, "late-ai-title.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("first prompt"));
+        QCOMPARE(r->aiTitle, QStringLiteral("Fixing the flaky test"));
+        QCOMPARE(r->displayTitle(), QStringLiteral("Fixing the flaky test"));
+    }
+
+    void codexScanStopsOnceEverythingIsFound() {
+        const QByteArray data =
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/repo\",\"session_id\":\"abc\",\"id\":\"abc\","
+            "\"thread_source\":\"user\",\"timestamp\":\"2026-07-24T10:00:00Z\"}}\n"
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"the codex prompt\"}}\n"
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"a later prompt\"}}\n";
+        const auto r = scanner::parseCodexRollout(writeLog(data, "rollout-2026-abc.jsonl"));
+        QVERIFY(r);
+        QCOMPARE(r->title, QStringLiteral("the codex prompt"));
+        QCOMPARE(r->cwd, QStringLiteral("/repo"));
+        QVERIFY(r->isRootThread);
+    }
+
+    void codexSubagentIsNotRootAndIdFallsBackToFilename() {
+        const QByteArray sub =
+            "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/repo\",\"session_id\":\"S\",\"id\":\"child\","
+            "\"thread_source\":\"subagent\"}}\n";
+        const auto child = scanner::parseCodexRollout(writeLog(sub, "rollout-x-child.jsonl"));
+        QVERIFY(child);
+        QVERIFY(!child->isRootThread);
+        QCOMPARE(child->sessionId, QStringLiteral("S"));
+        QCOMPARE(child->resumeId, QStringLiteral("child"));
+
+        // No session_meta: the uuid is the filename's last five parts, and the
+        // orphan keeps a unique sessionId of its own.
+        const auto orphan = scanner::parseCodexRollout(writeLog(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi\"}}\n",
+            "rollout-2026-07-18T10-00-00-019f8000-0000-7000-8000-0000000000d9.jsonl"));
+        QVERIFY(orphan);
+        QCOMPARE(orphan->resumeId, QStringLiteral("019f8000-0000-7000-8000-0000000000d9"));
+        QCOMPARE(orphan->sessionId, orphan->resumeId);
+        QVERIFY(!orphan->isRootThread);
+        QVERIFY(orphan->timestamp.isValid());  // the file's mtime
+    }
+
+    void titleIsCollapsedAndCutTo100Characters() {
+        const auto r = scanner::parseClaudeSession(writeLog(userLine("  two\n\nlines  " + QString(200, 'z'))));
+        QVERIFY(r);
+        QCOMPARE(r->title.size(), 100);
+        QVERIFY(r->title.startsWith("two lines z"));
+    }
+
+    void trimmingAsciiWhitespaceStripsBothEnds() {
+        QCOMPARE(scanner::trimmedAsciiWhitespace(" \t{\"a\":1}\r\n"), QByteArray("{\"a\":1}"));
+        QCOMPARE(scanner::trimmedAsciiWhitespace("  \t\r\n"), QByteArray());
+        QCOMPARE(scanner::trimmedAsciiWhitespace(QByteArray()), QByteArray());
+    }
+
+    void timestampsNeedAZone() {
+        QCOMPARE(scanner::parseTimestamp("2026-07-18T10:00:00.000Z"), epoch(1784368800));
+        QCOMPARE(scanner::parseTimestamp("2026-07-18T10:00:00Z"), epoch(1784368800));
+        QCOMPARE(scanner::parseTimestamp("2026-07-18T12:00:00+02:00"), epoch(1784368800));
+        QVERIFY(!scanner::parseTimestamp("2026-07-18").isValid());
+        QVERIFY(!scanner::parseTimestamp("2026-07-18T10:00:00").isValid());
+        QVERIFY(!scanner::parseTimestamp("garbage").isValid());
+    }
+
+    void unreadableLogParsesToNothing() {
+        QVERIFY(!scanner::parseClaudeSession(tmp("definitely-not-here.jsonl")));
+        QVERIFY(!scanner::parseCodexRollout(tmp("definitely-not-here.jsonl")));
+    }
+
+    // MARK: - Cache
+
+    void refreshPersistsAndReloadsEqualRecords() {
+        writeClaudeLog("alpha", "alpha-session", "/Users/travis/Repos/alpha", "Build the alpha feature");
+        writeCodexLog("11111111-2222-3333-4444-555555555555", "/Users/travis/Repos/beta", "Fix the beta bug");
+
+        auto byId = [](QList<Record> l) {
+            std::sort(l.begin(), l.end(), [](const Record& a, const Record& b) { return a.resumeId < b.resumeId; });
+            return l;
+        };
+        const QList<Record> first = byId(refresh());
+        QCOMPARE(first.size(), 2);
+        QVERIFY(QFile::exists(cachePath()));
+
+        QList<Record> reloaded;
+        for (const cache::Entry& e : cache::load(cachePath())) reloaded << e.record;
+        QCOMPARE(byId(reloaded), first);
+        QCOMPARE(byId(refresh()), first);
+    }
+
+    void unchangedFileIsNotReparsedThenIsWhenMtimeBumps() {
+        const QString log = writeClaudeLog("alpha", "alpha-session", "/Users/travis/Repos/alpha", "Build the alpha feature");
+        refresh();
+
+        // A sentinel title in the cache survives only if the file isn't re-parsed.
+        QList<cache::Entry> entries = cache::load(cachePath());
+        QCOMPARE(entries.size(), 1);
+        entries[0].record.title = "STALE CACHED TITLE";
+        QVERIFY(cache::save(entries, cachePath()));
+        QCOMPARE(refresh().value(0).title, QStringLiteral("STALE CACHED TITLE"));
+
+        QFile f(log);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(QFileInfo(log).lastModified().addSecs(120), QFileDevice::FileModificationTime));
+        f.close();
+        QCOMPARE(refresh().value(0).title, QStringLiteral("Build the alpha feature"));
+    }
+
+    void mtimeIsKeptToTheNanosecond() {
+        const QString log = writeClaudeLog("alpha", "s", "/a", "t");
+        refresh();
+        const auto ns = cache::modificationTimeNs(log);
+        QVERIFY(ns);
+        QCOMPARE(cache::load(cachePath()).value(0).mtimeNs, *ns);
+    }
+
+    void deletedFileIsDroppedOnNextRefresh() {
+        writeClaudeLog("alpha", "alpha-session", "/Users/travis/Repos/alpha", "Build the alpha feature");
+        const QString codexLog = writeCodexLog("11111111-2222-3333-4444-555555555555", "/Users/travis/Repos/beta", "Fix");
+        QCOMPARE(refresh().size(), 2);
+        QVERIFY(QFile::remove(codexLog));
+        const QList<Record> after = refresh();
+        QCOMPARE(after.size(), 1);
+        QCOMPARE(after.first().agent, Agent::Claude);
+        QCOMPARE(cache::load(cachePath()).size(), 1);
+    }
+
+    void newFileIsAddedOnNextRefresh() {
+        writeClaudeLog("alpha", "alpha-session", "/Users/travis/Repos/alpha", "Build the alpha feature");
+        QCOMPARE(refresh().size(), 1);
+        writeCodexLog("11111111-2222-3333-4444-555555555555", "/Users/travis/Repos/beta", "Fix the beta bug");
+        const QList<Record> after = refresh();
+        QCOMPARE(after.size(), 2);
+        QVERIFY(std::any_of(after.begin(), after.end(), [](const Record& r) {
+            return r.agent == Agent::Codex && r.title == "Fix the beta bug";
+        }));
+    }
+
+    void corruptCacheDegradesToAFullParse() {
+        writeClaudeLog("alpha", "s", "/a", "real title");
+        QVERIFY(writeFile(cachePath(), "{ not json"));
+        QCOMPARE(refresh().value(0).title, QStringLiteral("real title"));
+    }
+
+    void defaultCachePathFollowsXdgOnlyForTheRealHome() {
+        const QByteArray saved = qgetenv("XDG_CACHE_HOME");
+        qputenv("XDG_CACHE_HOME", "/xdg/cache");
+        QCOMPARE(defaultCachePath(), QStringLiteral("/xdg/cache/cortland/session-recall-cache.json"));
+        QCOMPARE(defaultLedgerPath(), QStringLiteral("/xdg/cache/cortland/session-launch-ledger.jsonl"));
+        QCOMPARE(defaultCachePath("/h"), QStringLiteral("/h/.cache/cortland/session-recall-cache.json"));
+        qputenv("XDG_CACHE_HOME", "relative/is/ignored");
+        QCOMPARE(defaultCachePath(), QDir::homePath() + "/.cache/cortland/session-recall-cache.json");
+        qunsetenv("XDG_CACHE_HOME");
+        QCOMPARE(defaultCachePath(), QDir::homePath() + "/.cache/cortland/session-recall-cache.json");
+        if (!saved.isNull()) qputenv("XDG_CACHE_HOME", saved);
+    }
+
+    // MARK: - Query
+
+    void queryFiltersSortsAndLimits() {
+        const auto claudeAlpha = makeRecord(Agent::Claude, "/Users/travis/Repos/Alpha", "Ship the login screen", epoch(2000), "c1");
+        const auto codexBeta = makeRecord(Agent::Codex, "/Users/travis/Repos/beta", "Rewrite the parser", epoch(3000), "x1");
+        const auto claudeGamma = makeRecord(Agent::Claude, "/Users/travis/Repos/gamma", "Add gamma tests", epoch(1000), "c2",
+                                            "Login flow polish");
+        const auto noStamp = makeRecord(Agent::Codex, "/Users/travis/Repos/delta", "No timestamp here", {}, "x2");
+        const QList<Record> all{claudeAlpha, codexBeta, claudeGamma, noStamp};
+
+        QStringList claudeIds = resumeIds(query::run(all, Agent::Claude));
+        claudeIds.sort();
+        QCOMPARE(claudeIds, QStringList({"c1", "c2"}));
+        QCOMPARE(resumeIds(query::run(all, std::nullopt, "alpha")), QStringList{"c1"});
+        QCOMPARE(resumeIds(query::run(all, std::nullopt, {}, "PARSER")), QStringList{"x1"});
+        QCOMPARE(resumeIds(query::run(all, std::nullopt, {}, "login flow")), QStringList{"c2"});
+        QCOMPARE(resumeIds(query::run(all)), QStringList({"x1", "c1", "c2", "x2"}));
+        QCOMPARE(resumeIds(query::run(all, std::nullopt, {}, {}, 2)), QStringList({"x1", "c1"}));
+    }
+
+    void codexRootAndSubagentCollapseToRootRegardlessOfOrder() {
+        const Record root = codex("S1", "root", true);
+        const Record sub = codex("S1", "sub", false);
+        for (const auto& input : {QList<Record>{root, sub}, QList<Record>{sub, root}}) {
+            const QList<Record> d = query::dedupeSessions(input);
+            QCOMPARE(d.size(), 1);
+            QCOMPARE(d.first().resumeId, QStringLiteral("root"));
+        }
+    }
+
+    void codexWithoutRootKeepsNewest() {
+        const Record older = codex("S1", "old", false, epoch(1000));
+        const Record newer = codex("S1", "new", false, epoch(2000));
+        for (const auto& input : {QList<Record>{older, newer}, QList<Record>{newer, older}}) {
+            const QList<Record> d = query::dedupeSessions(input);
+            QCOMPARE(d.size(), 1);
+            QCOMPARE(d.first().resumeId, QStringLiteral("new"));
+        }
+    }
+
+    void claudeRecordsNeverCollapse() {
+        const QList<Record> d = query::dedupeSessions({makeRecord(Agent::Claude, "/x", "t", {}, "c-a"),
+                                                       makeRecord(Agent::Claude, "/x", "t", {}, "c-b")});
+        QCOMPARE(resumeIds(d), QStringList({"c-a", "c-b"}));
+    }
+
+    void dedupeMixedAgentsAndDistinctSessionsPassThrough() {
+        const QList<Record> d = query::dedupeSessions({makeRecord(Agent::Claude, "/x", "t", {}, "c1"),
+                                                       codex("S1", "sub", false), codex("S1", "root", true),
+                                                       codex("S2", "o", true)});
+        QCOMPARE(resumeIds(d), QStringList({"c1", "root", "o"}));
+    }
+
+    // MARK: - Resume
+
+    void claudeResumeArgv() {
+        QCOMPARE(makeRecord(Agent::Claude, "/Users/dev/repo", "t", {}, "abc-123").resumeArgv(),
+                 QStringList({"claude", "--resume", "abc-123"}));
+    }
+
+    void codexResumeArgv() {
+        QCOMPARE(makeRecord(Agent::Codex, "/Users/dev/repo", "t", {}, "def-456").resumeArgv(),
+                 QStringList({"codex", "resume", "def-456"}));
+    }
+
+    void resumeArgvCarriesNoCdPrefixAndCwdTravelsSeparately() {
+        const Record r = makeRecord(Agent::Claude, "/Users/dev/repo", "t", {}, "x");
+        for (const QString& arg : r.resumeArgv()) QVERIFY(!arg.contains("cd "));
+        const ResumeCommand c = SessionIndex::resumeCommand(r);
+        QCOMPARE(c.argv, r.resumeArgv());
+        QCOMPARE(c.workingDirectory, QStringLiteral("/Users/dev/repo"));
+        QVERIFY(SessionIndex::resumeCommand(makeRecord(Agent::Codex, {}, "t", {}, "y")).workingDirectory.isEmpty());
+    }
+
+    // MARK: - Body text
+
+    void extractorIncludesProseAndCommands() {
+        const QString path = writeLog(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Please "
+            "investigate the FLYINGSQUIRREL bug\"}]}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":"
+            "\"Sure, running the PORCUPINE diagnostics now\"}]}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\","
+            "\"input\":{\"command\":\"npm install ARMADILLO --save\"}}]}}");
+        const QString text = blob(body::extract(path).lines);
+        QVERIFY(text.contains("flyingsquirrel"));
+        QVERIFY(text.contains("porcupine"));
+        QVERIFY(text.contains("armadillo"));
+    }
+
+    void extractorExcludesBulkToolOutput() {
+        const QString path = writeLog(
+            userLine("run the tests KEEPTHIS") +
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":[{"
+            "\"type\":\"text\",\"text\":\"lots of stdout DROPTHIS lines\"}]}]}}");
+        const QString text = blob(body::extract(path).lines);
+        QVERIFY(text.contains("keepthis"));
+        QVERIFY(!text.contains("dropthis"));
+    }
+
+    void extractorExcludesCodexFunctionCallOutput() {
+        const QString path = writeLog(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":"
+            "\"{\\\"command\\\":[\\\"bash\\\",\\\"-lc\\\",\\\"grep KEEPCMD src\\\"]}\"}}\n"
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"matched DROPOUT\"}}");
+        const QString text = blob(body::extract(path).lines);
+        QVERIFY(text.contains("keepcmd"));
+        QVERIFY(!text.contains("dropout"));
+    }
+
+    void bothAgentsExtract() {
+        const QString claude = writeLog(userLine("claude side WOMBAT"), "claude.jsonl");
+        const QString codexLog = writeLog(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"codex side NARWHAL\"}}\n"
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"reply OKAPI\"}}\n"
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":"
+            "\"input_text\",\"text\":\"more QUOKKA\"}]}}",
+            "codex.jsonl");
+        QVERIFY(blob(body::extract(claude).lines).contains("wombat"));
+        const QString text = blob(body::extract(codexLog).lines);
+        QVERIFY(text.contains("narwhal"));
+        QVERIFY(text.contains("okapi"));
+        QVERIFY(text.contains("quokka"));
+    }
+
+    void extractionIsNotCappedForLongTranscripts() {
+        QByteArray data;
+        for (int i = 0; i < 2500; ++i) data += userLine("filler line " + QString::number(i));
+        data += userLine("the buried needle is PANGOLIN_AT_LINE_2501");
+        const QString path = writeLog(data, "long.jsonl");
+        const body::Extraction ex = body::extract(path);
+        QVERIFY(!ex.truncated);
+        QVERIFY(blob(ex.lines).contains("pangolin_at_line_2501"));
+
+        const Record r = makeRecord(Agent::Claude, "/repo", "t", {}, "rid");
+        Record rec = r;
+        rec.logPath = path;
+        const deep::Index index = deep::buildIndex({rec});
+        QCOMPARE(deep::search("pangolin_at_line_2501", {rec}, index).matches.size(), 1);
+    }
+
+    void extractionTruncatesAtTheByteBudget() {
+        QByteArray data = userLine("early AARDVARK");
+        for (int i = 0; i < 400; ++i) data += userLine("filler " + QString::number(i));
+        data += userLine("late ZEBRA");
+        const body::Extraction ex = body::extract(writeLog(data, "budgeted.jsonl"), 500);
+        QVERIFY(ex.truncated);
+        QVERIFY(ex.bytesRead < 1000);
+        QVERIFY(blob(ex.lines).contains("aardvark"));
+        QVERIFY(!blob(ex.lines).contains("zebra"));
+        qint64 chars = 0;
+        for (const QString& l : ex.lines) chars += l.size();
+        QCOMPARE(ex.characters, chars);
+    }
+
+    void extractionBoundsASingleLineLargerThanTheBudget() {
+        const QByteArray data = userLine(QString(400'000, 'A')) + userLine("after the giant WALLABY");
+        const body::Extraction ex = body::extract(writeLog(data, "one-giant-line.jsonl"), 4096);
+        QVERIFY(ex.truncated);
+        QVERIFY(ex.lines.isEmpty());
+        QVERIFY(ex.bytesRead > 4096);  // the cut line's full size is counted
+    }
+
+    void extractionBoundsAFileWithNoNewlines() {
+        const body::Extraction ex = body::extract(writeLog(QByteArray(200'000, 'x'), "no-newlines.jsonl"), 1024);
+        QVERIFY(ex.truncated);
+        QVERIFY(ex.lines.isEmpty());
+        QCOMPARE(ex.bytesRead, qint64(200'000));
+    }
+
+    void extractionOfAWholeFileIsNotTruncated() {
+        const body::Extraction ex = body::extract(writeLog(userLine("short and complete"), "short.jsonl"));
+        QVERIFY(!ex.truncated);
+        QCOMPARE(ex.lines, QStringList{"short and complete"});
+    }
+
+    void extractionOfAMissingFileIsEmpty() { QCOMPARE(body::extract(tmp("nope.jsonl")), body::Extraction()); }
+
+    // MARK: - Deep search
+
+    Record recordAt(const QString& path) {
+        Record r = makeRecord(Agent::Claude, "/repo", "title", epoch(1'700'000'000), "rid");
+        r.logPath = path;
+        return r;
+    }
+
+    void searchReturnsSessionWithSnippet() {
+        const Record rec = recordAt(writeLog(userLine("the fix was to bump the pnpm lockfile version manually")));
+        const auto matches = deep::search("bump the pnpm lockfile", {rec}, deep::buildIndex({rec})).matches;
+        QCOMPARE(matches.size(), 1);
+        QCOMPARE(matches.first().record, rec);
+        QVERIFY(matches.first().snippet.contains("bump the pnpm lockfile"));
+    }
+
+    void snippetIsAWindowAroundTheMatch() {
+        const QString line = QString(200, 'a') + " NEEDLE " + QString(200, 'b');
+        const Record rec = recordAt(writeLog(userLine(line)));
+        const QString s = deep::search("needle", {rec}, deep::buildIndex({rec})).matches.value(0).snippet;
+        QVERIFY(s.startsWith(QChar(0x2026)));
+        QVERIFY(s.endsWith(QChar(0x2026)));
+        QVERIFY(s.contains("needle"));
+        QCOMPARE(s.size(), 82);
+    }
+
+    void phraseMatchesContiguousButNotScattered() {
+        const Record a = recordAt(writeLog(userLine("I ran npm install pnpm to switch package managers"), "a.jsonl"));
+        const Record b = recordAt(writeLog(userLine("npm was slow so I install things with pnpm"), "b.jsonl"));
+        const auto matches = deep::search("npm install pnpm", {a, b}, deep::buildIndex({a, b})).matches;
+        QCOMPARE(matches.size(), 1);
+        QCOMPARE(matches.first().record, a);
+    }
+
+    void absentPhraseReturnsNoMatches() {
+        const Record rec = recordAt(writeLog(userLine("nothing relevant here at all")));
+        QVERIFY(deep::search("kangaroo migration plan", {rec}, deep::buildIndex({rec})).matches.isEmpty());
+    }
+
+    void indexStopsAtItsCharacterBudgetAndReportsSkips() {
+        QList<Record> records;
+        for (int i = 0; i < 5; ++i)
+            records << recordAt(writeLog(userLine(QStringLiteral("session %1 MARMOT_%1 with a reasonable amount of prose").arg(i)),
+                                         QStringLiteral("budget-%1.jsonl").arg(i)));
+        const deep::Index index = deep::buildIndex(records, 100);
+        QVERIFY(index.isPartial());
+        QVERIFY(index.skippedSessions > 0);
+        QCOMPARE(index.linesByPath.size() + index.skippedSessions, records.size());
+        QVERIFY(!deep::search("marmot_0", records, index).matches.isEmpty());
+    }
+
+    static qint64 stored(const deep::Index& index) {
+        qint64 n = 0;
+        for (const QStringList& lines : index.linesByPath)
+            for (const QString& l : lines) n += l.size();
+        return n;
+    }
+
+    void indexNeverStoresMoreThanTheBudgetEvenForTheFirstTranscript() {
+        QString prose;
+        for (int i = 0; i < 200; ++i) prose += "long winded prose about the build ";
+        const QString path = writeLog(userLine(prose), "one-big.jsonl");
+        const deep::Index index = deep::buildIndex({recordAt(path)}, 500);
+        QVERIFY(stored(index) <= 500);
+        QVERIFY(index.truncatedPaths.contains(path));
+        QVERIFY(index.isPartial());
+    }
+
+    void indexBudgetHoldsAcrossManyTranscripts() {
+        QList<Record> records;
+        for (int i = 0; i < 8; ++i)
+            records << recordAt(writeLog(userLine(QStringLiteral("session %1 prose ").arg(i).repeated(40)),
+                                         QStringLiteral("many-%1.jsonl").arg(i)));
+        const deep::Index index = deep::buildIndex(records, 1000);
+        QVERIFY(stored(index) <= 1000);
+        QCOMPARE(index.linesByPath.size() + index.skippedSessions, records.size());
+        QVERIFY(index.isPartial());
+    }
+
+    void indexTruncationDoesNotSplitCharacters() {
+        const QString path = writeLog(userLine(QString::fromUtf8("日本語のテキストがここにたくさんあります")), "unicode.jsonl");
+        const deep::Index index = deep::buildIndex({recordAt(path)}, 5);
+        QCOMPARE(index.linesByPath.value(path).join(QString()), QString::fromUtf8("日本語のテ"));
+
+        // An emoji is two UTF-16 units; a budget that lands between them must
+        // drop it rather than keep half.
+        const QString emoji = writeLog(userLine(QString::fromUtf8("ab\U0001F600cd")), "emoji.jsonl");
+        const deep::Index cut = deep::buildIndex({recordAt(emoji)}, 3);
+        QCOMPARE(cut.linesByPath.value(emoji).join(QString()), QStringLiteral("ab"));
+    }
+
+    void completeIndexIsNotPartial() {
+        const deep::Index index = deep::buildIndex({recordAt(writeLog(userLine("all of it fits")))});
+        QVERIFY(!index.isPartial());
+        QCOMPARE(index.skippedSessions, 0);
+        QVERIFY(index.truncatedPaths.isEmpty());
+    }
+
+    void searchReportsCappedWhenTheLimitStopsItEarly() {
+        QList<Record> records;
+        for (int i = 0; i < 6; ++i)
+            records << recordAt(writeLog(userLine("every session mentions OTTER here"), QStringLiteral("otter-%1.jsonl").arg(i)));
+        const deep::Index index = deep::buildIndex(records);
+        const deep::Results capped = deep::search("otter", records, index, 3);
+        QCOMPARE(capped.matches.size(), 3);
+        QCOMPARE(capped.scanned, 3);
+        QVERIFY(capped.capped);
+        const deep::Results complete = deep::search("otter", records, index, 100);
+        QCOMPARE(complete.matches.size(), 6);
+        QCOMPARE(complete.scanned, 6);
+        QVERIFY(!complete.capped);
+    }
+
+    void searchIsNotCappedWhenTheLimitLandsOnTheLastSession() {
+        QList<Record> records;
+        for (int i = 0; i < 2; ++i)
+            records << recordAt(writeLog(userLine(QStringLiteral("BADGER sighting %1").arg(i)), QStringLiteral("badger-%1.jsonl").arg(i)));
+        const deep::Results r = deep::search("badger", records, deep::buildIndex(records), 2);
+        QCOMPARE(r.matches.size(), 2);
+        QVERIFY(!r.capped);
+    }
+
+    void searchStopsAtTheSessionLimit() {
+        QList<Record> records;
+        for (int i = 0; i < 10; ++i)
+            records << recordAt(writeLog(userLine(QStringLiteral("no hit here %1").arg(i)), QStringLiteral("scan-%1.jsonl").arg(i)));
+        const deep::Results r = deep::search("nothing", records, deep::buildIndex(records), -1, 4);
+        QCOMPARE(r.scanned, 4);
+        QVERIFY(r.capped);
+        QVERIFY(r.matches.isEmpty());
+    }
+
+    void emptyPhraseSearchesNothing() {
+        const Record rec = recordAt(writeLog(userLine("anything at all")));
+        const deep::Results r = deep::search("   ", {rec}, deep::buildIndex({rec}));
+        QVERIFY(r.matches.isEmpty());
+        QCOMPARE(r.scanned, 0);
+        QVERIFY(!r.capped);
+    }
+
+    // MARK: - Deep footer
+
+    void footerDistinguishesACompleteCountFromACappedOne() {
+        deep::Index whole;
+        whole.linesByPath.insert("/a", {"x"});
+        QCOMPARE(deep::footer(4, 4, false, whole), QString());
+        QCOMPARE(deep::footer(50, 312, false, whole), QStringLiteral("50 of 312 · keep typing to narrow"));
+        QCOMPARE(deep::footer(50, 51, true, whole), QStringLiteral("50 of 51+ · keep typing to narrow"));
+        QCOMPARE(deep::footer(0, 0, false, whole), QStringLiteral("no matches"));
+    }
+
+    void footerReportsWhatTheIndexLeftOut() {
+        deep::Index skipped;
+        skipped.linesByPath.insert("/a", {"x"});
+        skipped.skippedSessions = 12;
+        QCOMPARE(deep::footer(0, 0, false, skipped), QStringLiteral("no matches · searched all but 12 sessions not indexed"));
+
+        deep::Index truncated;
+        truncated.linesByPath.insert("/a", {"x"});
+        truncated.truncatedPaths.insert("/a");
+        QCOMPARE(deep::footer(3, 3, false, truncated), QStringLiteral("searched all but 1 transcript truncated"));
+
+        deep::Index both = truncated;
+        both.skippedSessions = 2;
+        QCOMPARE(deep::indexNote(both), QStringLiteral("searched all but 2 sessions not indexed and 1 transcript truncated"));
+        deep::Index complete;
+        complete.linesByPath.insert("/a", {"x"});
+        QCOMPARE(deep::indexNote(complete), QString());
+    }
+
+    void footerUsesSingularAndPluralCorrectly() {
+        deep::Index one;
+        one.linesByPath.insert("/a", {"x"});
+        one.truncatedPaths = {"/a", "/b"};
+        one.skippedSessions = 1;
+        QCOMPARE(deep::indexNote(one), QStringLiteral("searched all but 1 session not indexed and 2 transcripts truncated"));
+    }
+
+    // MARK: - Transcript
+
+    void claudeUserAssistantAndToolCommandInOrder() {
+        const QString path = writeLog(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Investigate "
+            "the CamelCase\\nBug please\"}]}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"On "
+            "it.\"}]}}\n"
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"input\":{"
+            "\"command\":\"npm install ARMADILLO\"}}]}}\n"
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":[{"
+            "\"type\":\"text\",\"text\":\"stdout DROPTHIS dump\"}]}]}}");
+        const auto t = transcript::turns(path);
+        QCOMPARE(t.size(), 3);
+        QCOMPARE(t[0].role, transcript::Role::User);
+        QCOMPARE(t[1].role, transcript::Role::Assistant);
+        QCOMPARE(t[2].role, transcript::Role::Tool);
+        QCOMPARE(t[0].text, QStringLiteral("Investigate the CamelCase\nBug please"));
+        QCOMPARE(t[2].text, QStringLiteral("npm install ARMADILLO"));
+        for (const auto& turn : t) QVERIFY(!turn.text.contains("DROPTHIS"));
+    }
+
+    void codexUserAgentAndFunctionCall() {
+        const QString path = writeLog(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Codex Side NARWHAL\"}}\n"
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Reply OKAPI\"}}\n"
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":"
+            "\"{\\\"command\\\":[\\\"bash\\\",\\\"-lc\\\",\\\"grep KEEPCMD src\\\"]}\"}}\n"
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"output\":\"matched DROPOUT\"}}",
+            "codex.jsonl");
+        const auto t = transcript::turns(path);
+        QCOMPARE(t.size(), 3);
+        QCOMPARE(t[0].role, transcript::Role::User);
+        QCOMPARE(t[1].role, transcript::Role::Assistant);
+        QCOMPARE(t[2].role, transcript::Role::Tool);
+        QCOMPARE(t[0].text, QStringLiteral("Codex Side NARWHAL"));
+        QCOMPARE(t[1].text, QStringLiteral("Reply OKAPI"));
+        QVERIFY(t[2].text.contains("shell"));
+        QVERIFY(t[2].text.contains("KEEPCMD"));
+        for (const auto& turn : t) QVERIFY(!turn.text.contains("DROPOUT"));
+        QCOMPARE(transcript::roleLabel(t[1].role, Agent::Codex), QStringLiteral("Codex"));
+    }
+
+    void wrapperFirstUserTurnIsSkipped() {
+        const QString path = writeLog(userLine("<command-message>injected wrapper</command-message>") +
+                                      userLine("the REAL prompt") +
+                                      "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{"
+                                      "\"type\":\"text\",\"text\":\"ok\"}]}}",
+                                      "wrapper.jsonl");
+        const auto t = transcript::turns(path);
+        QCOMPARE(t.size(), 2);
+        QCOMPARE(t[0].role, transcript::Role::User);
+        QCOMPARE(t[0].text, QStringLiteral("the REAL prompt"));
+    }
+
+    void malformedLineSkippedAndValidKept() {
+        const QString path = writeLog(userLine("kept one") + "{this is not valid json at all\n" +
+                                      "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{"
+                                      "\"type\":\"text\",\"text\":\"kept two\"}]}}",
+                                      "malformed.jsonl");
+        const auto t = transcript::turns(path);
+        QCOMPARE(t.size(), 2);
+        QCOMPARE(t[0].text, QStringLiteral("kept one"));
+        QCOMPARE(t[1].text, QStringLiteral("kept two"));
+    }
+
+    void invalidUtf8IsReadLossily() {
+        QByteArray line = userLine("before X after");
+        line.replace("X", "\xff");
+        const auto t = transcript::turns(writeLog(line, "bad-utf8.jsonl"));
+        QCOMPARE(t.size(), 1);
+        QVERIFY(t[0].text.startsWith("before "));
+        QVERIFY(t[0].text.endsWith(" after"));
+    }
+
+    void emptyAndUnreadableFilesYieldNoTurns() {
+        QVERIFY(transcript::turns(writeLog("", "empty.jsonl")).isEmpty());
+        QVERIFY(transcript::turns(tmp("does-not-exist.jsonl")).isEmpty());
+    }
+
+    // MARK: - Titler
+
+    void titlerCleansQuotesAndTrailingPeriod() {
+        const Titler t([](const QString&) { return std::optional<QString>("  \"Fix Login Bug.\"  \n"); });
+        QCOMPARE(t.title("please fix the login bug"), std::optional<QString>("Fix Login Bug"));
+    }
+
+    void titlerRejectsEmptyOutput() {
+        const Titler t([](const QString&) { return std::optional<QString>("   \n"); });
+        QVERIFY(!t.title("some request"));
+    }
+
+    void titlerRejectsEchoOfPrompt() {
+        const Titler t([](const QString&) { return std::optional<QString>("Refactor the parser"); });
+        QVERIFY(!t.title("Refactor the parser"));
+    }
+
+    void titlerStripsThinkingTraceAndTakesTitle() {
+        const Titler t([](const QString&) {
+            return std::optional<QString>("Thinking...\nThe user wants to fix the login bug, so a good title is "
+                                          "short.\n...done thinking.\n\nFix Login Bug");
+        });
+        QCOMPARE(t.title("please fix the login bug"), std::optional<QString>("Fix Login Bug"));
+    }
+
+    void titlerStripsAnsiEscapeSequences() {
+        const Titler t([](const QString&) {
+            return std::optional<QString>("\x1b[3D\x1b[KFix \x1b[KLogin Bug\x1b[K\n");
+        });
+        QCOMPARE(t.title("fix the login flow"), std::optional<QString>("Fix Login Bug"));
+    }
+
+    void titlerCapsLength() {
+        const Titler t([](const QString&) { return std::optional<QString>(QString("word ").repeated(30)); });
+        const auto title = t.title("anything");
+        QVERIFY(title);
+        QVERIFY(title->size() <= Titler::kMaxTitleChars);
+        QVERIFY(!title->endsWith(' '));
+    }
+
+    void titlerReturnsNothingWhenRunnerFails() {
+        const Titler t([](const QString&) { return std::optional<QString>(); });
+        QVERIFY(!t.title("anything"));
+    }
+
+    void titlerSkipsBlankInputWithoutCallingRunner() {
+        bool hit = false;
+        const Titler t([&hit](const QString&) {
+            hit = true;
+            return std::optional<QString>("X");
+        });
+        QVERIFY(!t.title("   \n  "));
+        QVERIFY(!hit);
+    }
+
+    void promptBuilderTruncatesLongInput() {
+        const QString prompt = Titler::buildPrompt(QString(5000, 'a'));
+        QVERIFY(prompt.contains(QString(Titler::kMaxPromptChars, 'a')));
+        QVERIFY(!prompt.contains(QString(Titler::kMaxPromptChars + 1, 'a')));
+        QVERIFY(prompt.endsWith("\n\nTitle:"));
+    }
+
+    void ollamaRunnerFailsQuietlyWithoutTheBinary() {
+        QVERIFY(!Titler::runOllama("prompt", tmp("no-such-ollama"), Titler::defaultModel(), 1000));
+    }
+
+    void ollamaRunnerPassesThePromptAsOneArgument() {
+        // A stand-in binary that echoes its argv proves the call shape without Ollama.
+        const QString fake = tmp("ollama");
+        QVERIFY(writeFile(fake, "#!/bin/sh\nprintf '%s|' \"$@\"\n"));
+        QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const auto out = Titler::runOllama("a b; rm -rf x", fake, "m", 5000);
+        QCOMPARE(out, std::optional<QString>("run|m|--think=false|a b; rm -rf x|"));
+    }
+
+    // MARK: - Generated titles in the cache
+
+    void storeGeneratedTitleRoundTrips() {
+        const QString log = writeCodexLog("sess-1", "/Users/travis/Repos/beta", "Fix the beta bug",
+                                          "2026-07-05T12:00:00.000Z", "user");
+        const QList<Record> first = refresh();
+        QCOMPARE(first.size(), 1);
+        QVERIFY(first.first().generatedTitle.isEmpty());
+        cache::storeGeneratedTitle("Beta Bug Fix", cache::load(cachePath()).value(0).path, cachePath());
+        QCOMPARE(refresh().value(0).generatedTitle, QStringLiteral("Beta Bug Fix"));
+        QCOMPARE(refresh().value(0).displayTitle(), QStringLiteral("Beta Bug Fix"));
+
+        // A session that grows keeps its title: the first prompt didn't change.
+        QFile f(log);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"more\"}}\n");
+        QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(60), QFileDevice::FileModificationTime));
+        f.close();
+        QCOMPARE(refresh().value(0).generatedTitle, QStringLiteral("Beta Bug Fix"));
+    }
+
+    void cacheEntryLoadsWithoutNewerFields() {
+        // A cache written before isRootThread and generatedTitle existed.
+        QVERIFY(writeFile(cachePath(), R"({"entries":[{"path":"/tmp/S1.jsonl","mtimeNs":"0","record":{
+            "agent":"codex","sessionID":"S1","resumeID":"S1","title":"old",
+            "resumeCommand":"codex resume S1","logPath":"/tmp/S1.jsonl"}},
+            {"path":"/tmp/bad.jsonl","record":{"agent":"nope"}}]})"));
+        const QList<cache::Entry> entries = cache::load(cachePath());
+        QCOMPARE(entries.size(), 1);  // the bad entry alone is dropped
+        QVERIFY(entries.first().generatedTitle.isEmpty());
+        QVERIFY(entries.first().record.isRootThread);
+        QCOMPARE(entries.first().record.title, QStringLiteral("old"));
+        QVERIFY(!entries.first().record.timestamp.isValid());
+    }
+
+    // MARK: - Launch ledger
+
+    QString ledgerPath() const { return tmp("ledger/session-launch-ledger.jsonl"); }
+    static QString noBranch(const QString&) { return {}; }
+
+    void recordSyncWritesOneEntryForClaudeArgv() {
+        const QDateTime now = epoch(1'700'000'000);
+        const auto e = ledger::recordSync({"claude", "--resume", "abc"}, "/Users/travis/Repos/x", ledgerPath(), now, noBranch);
+        QVERIFY(e);
+        QCOMPARE(e->agent, QStringLiteral("claude"));
+        QCOMPARE(e->cwd, QStringLiteral("/Users/travis/Repos/x"));
+        QVERIFY(e->branch.isEmpty());
+        QCOMPARE(e->timestamp, now);
+        const auto entries = ledger::entries(ledgerPath());
+        QCOMPARE(entries.size(), 1);
+        QCOMPARE(entries.first(), *e);
+    }
+
+    void recordSyncResolvesAgentBasenameFromAbsolutePath() {
+        const auto e = ledger::recordSync({"/usr/local/bin/codex", "resume", "id"}, "/tmp", ledgerPath(),
+                                          QDateTime::currentDateTimeUtc(), [](const QString&) { return QString("main"); });
+        QVERIFY(e);
+        QCOMPARE(e->agent, QStringLiteral("codex"));
+        QCOMPARE(e->branch, QStringLiteral("main"));
+        QCOMPARE(ledger::entries(ledgerPath()).value(0).branch, QStringLiteral("main"));
+    }
+
+    void recordSyncIgnoresNonAgentAndEmptyCommands() {
+        QVERIFY(!ledger::recordSync({"htop"}, "/tmp", ledgerPath(), QDateTime::currentDateTimeUtc(), noBranch));
+        QVERIFY(!ledger::recordSync({}, "/tmp", ledgerPath(), QDateTime::currentDateTimeUtc(), noBranch));
+        QVERIFY(ledger::entries(ledgerPath()).isEmpty());
+        QVERIFY(!QFile::exists(ledgerPath()));
+    }
+
+    void multipleRecordsAppend() {
+        for (int i = 0; i < 3; ++i)
+            ledger::recordSync({"claude"}, QStringLiteral("/repo/%1").arg(i), ledgerPath(), epoch(i), noBranch);
+        QStringList cwds;
+        for (const auto& e : ledger::entries(ledgerPath())) cwds << e.cwd;
+        QCOMPARE(cwds, QStringList({"/repo/0", "/repo/1", "/repo/2"}));
+    }
+
+    void asyncRecordLandsInOrder() {
+        ledger::record({"claude"}, "/first", ledgerPath());
+        ledger::record({"ls"}, "/ignored", ledgerPath());
+        ledger::record({"codex"}, "/second", ledgerPath());
+        ledger::waitForPendingWrites();
+        QStringList cwds;
+        for (const auto& e : ledger::entries(ledgerPath())) cwds << e.cwd;
+        QCOMPARE(cwds, QStringList({"/first", "/second"}));
+    }
+
+    void entriesSkipMalformedLines() {
+        ledger::recordSync({"claude"}, "/a", ledgerPath(), epoch(1), noBranch);
+        QFile f(ledgerPath());
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("not json\n\n");
+        f.close();
+        ledger::recordSync({"codex"}, "/b", ledgerPath(), epoch(2), noBranch);
+        const auto entries = ledger::entries(ledgerPath());
+        QCOMPARE(entries.size(), 2);
+        QCOMPARE(entries[0].cwd, QStringLiteral("/a"));
+        QCOMPARE(entries[1].cwd, QStringLiteral("/b"));
+    }
+
+    void entriesForMissingFileIsEmpty() { QVERIFY(ledger::entries(ledgerPath()).isEmpty()); }
+
+    void entriesTrimWhenOverMax() {
+        const int total = ledger::kMaxEntries + 5;
+        QByteArray data;
+        for (int i = 0; i < total; ++i)
+            data += QStringLiteral("{\"agent\":\"claude\",\"cwd\":\"/repo/%1\",\"timestamp\":\"%2\"}\n")
+                        .arg(i)
+                        .arg(epoch(i).toString(Qt::ISODate))
+                        .toUtf8();
+        QVERIFY(writeFile(ledgerPath(), data));
+        const auto entries = ledger::entries(ledgerPath());
+        QCOMPARE(entries.size(), ledger::kTrimTo);
+        QCOMPARE(entries.first().cwd, QStringLiteral("/repo/%1").arg(total - ledger::kTrimTo));
+        QCOMPARE(entries.last().cwd, QStringLiteral("/repo/%1").arg(total - 1));
+        QCOMPARE(ledger::entries(ledgerPath()).size(), ledger::kTrimTo);
+    }
+
+    Record noCwd(Agent agent, const QDateTime& ts, const QString& id = "r1") {
+        Record r = makeRecord(agent, {}, "t", ts, id);
+        r.resumeCommand = scanner::buildResumeCommand(agent, id, {});
+        return r;
+    }
+
+    void backfillFillsNilCwdFromSingleInWindowEntry() {
+        const QDateTime ts = epoch(1000);
+        const auto out = ledger::backfillCwds({noCwd(Agent::Claude, ts, "abc")},
+                                              {{"claude", "/Users/travis/Repos/proj", "main", ts.addSecs(30)}});
+        QCOMPARE(out.size(), 1);
+        QCOMPARE(out[0].cwd, QStringLiteral("/Users/travis/Repos/proj"));
+        QCOMPARE(out[0].repo, QStringLiteral("proj"));
+        QCOMPARE(out[0].resumeCommand, QStringLiteral("cd /Users/travis/Repos/proj && claude --resume abc"));
+    }
+
+    void backfillLeavesNilWhenTwoCandidatesInWindow() {
+        const QDateTime ts = epoch(1000);
+        const auto out = ledger::backfillCwds({noCwd(Agent::Claude, ts)},
+                                              {{"claude", "/a", {}, ts.addSecs(10)}, {"claude", "/b", {}, ts.addSecs(-10)}});
+        QVERIFY(out[0].cwd.isEmpty());
+    }
+
+    void backfillLeavesNilWhenMatchOutOfWindow() {
+        const QDateTime ts = epoch(1000);
+        QVERIFY(ledger::backfillCwds({noCwd(Agent::Claude, ts)}, {{"claude", "/a", {}, ts.addSecs(200)}})[0].cwd.isEmpty());
+    }
+
+    void backfillIgnoresDifferentAgent() {
+        const QDateTime ts = epoch(1000);
+        QVERIFY(ledger::backfillCwds({noCwd(Agent::Claude, ts)}, {{"codex", "/a", {}, ts.addSecs(5)}})[0].cwd.isEmpty());
+    }
+
+    void backfillLeavesRecordsWithKnownCwdUntouched() {
+        const QDateTime ts = epoch(1000);
+        Record r = makeRecord(Agent::Claude, "/existing", "t", ts, "r1");
+        r.resumeCommand = "cmd";
+        const auto out = ledger::backfillCwds({r}, {{"claude", "/other", {}, ts.addSecs(5)}});
+        QCOMPARE(out[0].cwd, QStringLiteral("/existing"));
+        QCOMPARE(out[0].resumeCommand, QStringLiteral("cmd"));
+    }
+
+    void backfillLeavesNilWhenRecordHasNoTimestamp() {
+        QVERIFY(ledger::backfillCwds({noCwd(Agent::Claude, {})}, {{"claude", "/a", {}, epoch(1000)}})[0].cwd.isEmpty());
+    }
+
+    void backfillWithEmptyLedgerIsIdentity() {
+        QVERIFY(ledger::backfillCwds({noCwd(Agent::Claude, epoch(1))}, {})[0].cwd.isEmpty());
+    }
+
+    // MARK: - SessionIndex facade
+
+    void indexScanOfFixturesIsNewestFirst() {
+        // A copy, so the cache written under the injected home stays out of the fixtures.
+        const QString home = tmp("fixture-home");
+        QVERIFY(QProcess::execute("cp", {"-a", fixtures() + "/home", home}) == 0);
+        const SessionIndex index(home);
+        QCOMPARE(index.cachePath(), home + "/.cache/cortland/session-recall-cache.json");
+        const QList<Record> records = index.scan();
+        QCOMPARE(records.size(), 6);
+        for (qsizetype i = 1; i < records.size(); ++i) QVERIFY(records[i - 1].timestamp >= records[i].timestamp);
+        QCOMPARE(records.first().resumeId, QStringLiteral("019f8000-0000-7000-8000-0000000000f3"));
+        QVERIFY(QFile::exists(index.cachePath()));
+        QCOMPARE(index.scan(), records);  // the cached pass agrees
+    }
+
+    void indexScanBackfillsFromTheLedgerAndDedupes() {
+        const QString home = tmp("home");
+        // A Claude log with no cwd, and a Codex root plus its subagent.
+        writeFile(home + "/.claude/projects/p/nocwd.jsonl",
+                  "{\"type\":\"user\",\"timestamp\":\"2026-07-01T10:00:00Z\",\"message\":{\"role\":\"user\","
+                  "\"content\":\"hello\"}}\n");
+        writeFile(home + "/.codex/sessions/rollout-1-root.jsonl",
+                  "{\"type\":\"session_meta\",\"payload\":{\"id\":\"S\",\"session_id\":\"S\",\"cwd\":\"/r\","
+                  "\"timestamp\":\"2026-07-02T10:00:00Z\"}}\n");
+        writeFile(home + "/.codex/sessions/rollout-2-child.jsonl",
+                  "{\"type\":\"session_meta\",\"payload\":{\"id\":\"C\",\"session_id\":\"S\",\"cwd\":\"/r\","
+                  "\"thread_source\":\"subagent\",\"timestamp\":\"2026-07-02T10:05:00Z\"}}\n");
+        const SessionIndex index(home);
+        ledger::recordSync({"claude"}, "/launched/here", index.ledgerPath(),
+                           QDateTime::fromString("2026-07-01T10:01:00Z", Qt::ISODate), noBranch);
+        const QList<Record> records = index.scan();
+        QCOMPARE(resumeIds(records), QStringList({"S", "nocwd"}));
+        QCOMPARE(records[1].cwd, QStringLiteral("/launched/here"));
+        QCOMPARE(SessionIndex::resumeCommand(records[1]).workingDirectory, QStringLiteral("/launched/here"));
+    }
+
+    void shallowFilterRanksTitleHitsAbovePathHits() {
+        const QList<Record> all{
+            makeRecord(Agent::Claude, "/r/cortland-mac", "unrelated newest", epoch(3000), "path1"),
+            makeRecord(Agent::Claude, "/r/other", "fix the mac build", epoch(1000), "title1"),
+            makeRecord(Agent::Codex, "/r/other", "nothing", epoch(2000), "none"),
+        };
+        auto ids = [](const SessionIndex::Filtered& f) {
+            QStringList l;
+            for (const auto& row : f.rows) l << row.record.resumeId;
+            return l;
+        };
+        const auto f = SessionIndex::filter(all, "MAC", false);
+        QCOMPARE(ids(f), QStringList({"title1", "path1"}));
+        QCOMPARE(f.total, 2);
+        QCOMPARE(f.footer, QString());
+
+        const auto limited = SessionIndex::filter(all, {}, false, nullptr, std::nullopt, 2);
+        QCOMPARE(ids(limited), QStringList({"path1", "none"}));
+        QCOMPARE(limited.footer, QStringLiteral("2 of 3 · keep typing to narrow"));
+
+        QCOMPARE(SessionIndex::filter(all, "zzz", false).footer, QStringLiteral("no matches"));
+        QCOMPARE(ids(SessionIndex::filter(all, {}, false, nullptr, Agent::Codex)), QStringList{"none"});
+    }
+
+    void deepFilterNeedsAnIndexThenSearchesBodies() {
+        Record a = recordAt(writeLog(userLine("we ran the HEDGEHOG migration"), "a.jsonl"));
+        a.resumeId = "a";
+        a.timestamp = epoch(2000);
+        Record b = recordAt(writeLog(userLine("nothing here"), "b.jsonl"));
+        b.resumeId = "b";
+        const QList<Record> all{a, b};
+
+        const auto loading = SessionIndex::filter(all, "hedgehog", true);
+        QVERIFY(loading.needsDeepIndex);
+        QCOMPARE(loading.footer, QStringLiteral("loading deep search…"));
+
+        const deep::Index index = SessionIndex::buildDeepIndex(all);
+        const auto hit = SessionIndex::filter(all, "hedgehog migration", true, &index);
+        QVERIFY(!hit.needsDeepIndex);
+        QCOMPARE(hit.rows.size(), 1);
+        QCOMPARE(hit.rows.first().record.resumeId, QStringLiteral("a"));
+        QVERIFY(hit.rows.first().snippet.contains("hedgehog migration"));
+        QCOMPARE(hit.footer, QString());
+
+        const auto capped = SessionIndex::filter({a, a, a}, "hedgehog", true, &index, std::nullopt, 2);
+        QCOMPARE(capped.rows.size(), 2);
+        QCOMPARE(capped.footer, QStringLiteral("2 of 3 · keep typing to narrow"));
+
+        QCOMPARE(SessionIndex::filter(all, {}, true, &index).rows.size(), 2);
+    }
+
+    void titleQueueTitlesCodexRowsOnceAndPersists() {
+        const QString log = writeCodexLog("sess-1", "/r", "Fix the beta bug", "2026-07-05T12:00:00.000Z", "user");
+        Q_UNUSED(log);
+        const SessionIndex index(tmp("home"));
+        const QList<Record> records = index.scan();
+        QCOMPARE(records.size(), 1);
+
+        std::atomic<int> calls{0};
+        SessionTitleQueue queue(index, Titler([&calls](const QString&) {
+            ++calls;
+            return std::optional<QString>("Beta Bug Fix");
+        }));
+        QSignalSpy spy(&queue, &SessionTitleQueue::titled);
+        Record claude = records.first();
+        claude.agent = Agent::Claude;  // never titled
+        queue.enqueue(records + QList<Record>{claude});
+        queue.enqueue(records);  // already attempted
+        QVERIFY(spy.wait(5000));
+        QVERIFY(queue.waitForDone(5000));
+        QCOMPARE(calls.load(), 1);
+        QCOMPARE(spy.first().at(0).toString(), records.first().logPath);
+        QCOMPARE(spy.first().at(1).toString(), QStringLiteral("Beta Bug Fix"));
+        QCOMPARE(index.scan().first().generatedTitle, QStringLiteral("Beta Bug Fix"));
+    }
+
+    void toVariantMapCarriesTheRowFields() {
+        const Record r = makeRecord(Agent::Codex, "/r/repo", "prompt", epoch(10), "id");
+        const QVariantMap m = r.toVariantMap();
+        QCOMPARE(m["agent"].toString(), QStringLiteral("codex"));
+        QCOMPARE(m["repo"].toString(), QStringLiteral("repo"));
+        QCOMPARE(m["displayTitle"].toString(), QStringLiteral("prompt"));
+        QCOMPARE(m["resumeArgv"].toStringList(), QStringList({"codex", "resume", "id"}));
+        QCOMPARE(m["timestamp"].toDateTime(), epoch(10));
+        QVERIFY(!makeRecord(Agent::Codex, "/r", "p", {}, "x").toVariantMap().contains("timestamp"));
+    }
+};
+
+QTEST_GUILESS_MAIN(SessionRecallTests)
+#include "sessionrecall_tests.moc"

@@ -14,3 +14,9 @@ cd "$ROOT/build/telemetry-tests"
 qmake6 "$ROOT/tests/telemetry_tests.pro"
 make -j"$(nproc)"
 ./telemetry_tests
+
+mkdir -p "$ROOT/build/sessionrecall-tests"
+cd "$ROOT/build/sessionrecall-tests"
+qmake6 "$ROOT/tests/sessionrecall_tests.pro"
+make -j"$(nproc)"
+./sessionrecall_tests

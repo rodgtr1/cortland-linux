@@ -1,0 +1,742 @@
+// Reading the agents' logs into records, the mtime-keyed cache over that scan,
+// and the launch ledger that fills in what the logs leave out.
+
+#include "sessionrecall.h"
+#include "sessionrecall_p.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QTextBoundaryFinder>
+#include <QThreadPool>
+#include <QTimeZone>
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+#include <sys/stat.h>
+
+namespace sessionrecall {
+
+// MARK: - Shared helpers
+
+namespace detail {
+
+std::optional<QJsonObject> jsonObject(const QByteArray& line) {
+    const QByteArray trimmed = scanner::trimmedAsciiWhitespace(line);
+    if (trimmed.isEmpty()) return std::nullopt;
+    QJsonParseError error;
+    const QJsonDocument doc = QJsonDocument::fromJson(trimmed, &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) return std::nullopt;
+    return doc.object();
+}
+
+bool isWrapper(const QString& text) {
+    static const QStringList prefixes = {
+        QStringLiteral("The following is the Codex agent history"),
+        QStringLiteral("Caveat:"),
+        QStringLiteral("[Request interrupted"),
+        QStringLiteral("This session is being continued from a previous"),
+    };
+    if (text.isEmpty() || text.startsWith(QLatin1Char('<'))) return true;
+    return std::any_of(prefixes.begin(), prefixes.end(), [&](const QString& p) { return text.startsWith(p); });
+}
+
+QString leftGraphemes(const QString& text, qsizetype n) {
+    if (n <= 0) return {};
+    if (text.size() <= n) return text;
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+    finder.setPosition(n);
+    if (!finder.isAtBoundary()) finder.toPreviousBoundary();
+    return text.left(std::max<qsizetype>(0, finder.position()));
+}
+
+} // namespace detail
+
+using detail::collapse;
+using detail::isWrapper;
+
+// MARK: - Record
+
+QString agentName(Agent agent) {
+    return agent == Agent::Claude ? QStringLiteral("claude") : QStringLiteral("codex");
+}
+
+std::optional<Agent> agentFromName(const QString& name) {
+    if (name == QLatin1String("claude")) return Agent::Claude;
+    if (name == QLatin1String("codex")) return Agent::Codex;
+    return std::nullopt;
+}
+
+QString Record::displayTitle() const {
+    if (!aiTitle.isEmpty()) return aiTitle;
+    if (!generatedTitle.isEmpty()) return generatedTitle;
+    return title;
+}
+
+QStringList Record::resumeArgv() const {
+    // The verbs differ: Claude takes a flag, Codex a subcommand.
+    if (agent == Agent::Claude) return {QStringLiteral("claude"), QStringLiteral("--resume"), resumeId};
+    return {QStringLiteral("codex"), QStringLiteral("resume"), resumeId};
+}
+
+QVariantMap Record::toVariantMap() const {
+    QVariantMap m{
+        {QStringLiteral("agent"), agentName(agent)},
+        {QStringLiteral("agentName"), agent == Agent::Claude ? QStringLiteral("Claude") : QStringLiteral("Codex")},
+        {QStringLiteral("cwd"), cwd},
+        {QStringLiteral("repo"), repo},
+        {QStringLiteral("sessionId"), sessionId},
+        {QStringLiteral("resumeId"), resumeId},
+        {QStringLiteral("title"), title},
+        {QStringLiteral("aiTitle"), aiTitle},
+        {QStringLiteral("generatedTitle"), generatedTitle},
+        {QStringLiteral("displayTitle"), displayTitle()},
+        {QStringLiteral("resumeCommand"), resumeCommand},
+        {QStringLiteral("resumeArgv"), resumeArgv()},
+        {QStringLiteral("logPath"), logPath},
+        {QStringLiteral("isRootThread"), isRootThread},
+    };
+    if (timestamp.isValid()) m.insert(QStringLiteral("timestamp"), timestamp);
+    return m;
+}
+
+Roots Roots::forHome(const QString& home) {
+    return {home + QStringLiteral("/.claude/projects"), home + QStringLiteral("/.codex/sessions")};
+}
+
+QString defaultCacheDirectory(const QString& home) {
+    // XDG_CACHE_HOME is honoured only for the real home: a test that injects a
+    // home must not write into the person's own cache because the variable is
+    // set in their environment.
+    if (home.isEmpty()) {
+        const QString xdg = QString::fromLocal8Bit(qgetenv("XDG_CACHE_HOME"));
+        // The spec says a relative value is invalid and must be ignored.
+        if (!xdg.isEmpty() && QDir::isAbsolutePath(xdg)) return xdg + QStringLiteral("/cortland");
+        return QDir::homePath() + QStringLiteral("/.cache/cortland");
+    }
+    return home + QStringLiteral("/.cache/cortland");
+}
+
+QString defaultCachePath(const QString& home) {
+    return defaultCacheDirectory(home) + QStringLiteral("/session-recall-cache.json");
+}
+
+QString defaultLedgerPath(const QString& home) {
+    return defaultCacheDirectory(home) + QStringLiteral("/session-launch-ledger.jsonl");
+}
+
+// MARK: - Line reader
+
+bool forEachLine(const QString& path, qint64 maxLineBytes,
+                 const std::function<bool(const QByteArray&, qint64, bool)>& handle) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+
+    constexpr qint64 kChunk = 1 << 16;
+    QByteArray chunk(kChunk, Qt::Uninitialized);
+    // The line being assembled: `buffer` holds at most maxLineBytes of it,
+    // `consumed` counts every byte of it read from disk.
+    QByteArray buffer;
+    qint64 consumed = 0;
+    bool truncated = false;
+
+    auto append = [&](const char* data, qint64 size) {
+        const qint64 room = maxLineBytes - buffer.size();
+        if (size <= room) {
+            buffer.append(data, size);
+            return;
+        }
+        truncated = true;
+        if (room > 0) buffer.append(data, room);
+    };
+
+    for (;;) {
+        const qint64 got = file.read(chunk.data(), kChunk);
+        if (got <= 0) break;
+        const char* data = chunk.constData();
+        qint64 start = 0;
+        while (start < got) {
+            const char* nl = static_cast<const char*>(memchr(data + start, '\n', size_t(got - start)));
+            if (!nl) {
+                append(data + start, got - start);
+                consumed += got - start;
+                break;
+            }
+            const qint64 end = nl - data;
+            append(data + start, end - start);
+            consumed += end - start + 1;  // and the newline
+            const bool keepGoing = handle(buffer, consumed, truncated);
+            buffer.clear();
+            consumed = 0;
+            truncated = false;
+            if (!keepGoing) return true;
+            start = end + 1;
+        }
+    }
+    // A last line with no newline (a live log mid-append) is still a record.
+    if (consumed > 0) handle(buffer, consumed, truncated);
+    return true;
+}
+
+// MARK: - Scanner
+
+namespace scanner {
+namespace {
+
+// Text from a message's `content`: a bare string, or the text-bearing parts of
+// a list (`text` for Claude, `input_text` for Codex), so tool results, tool
+// calls and images never become a title.
+QString textFromContent(const QJsonValue& content) {
+    if (content.isString()) return content.toString();
+    if (!content.isArray()) return {};
+    QStringList pieces;
+    for (const QJsonValue& v : content.toArray()) {
+        const QJsonObject part = v.toObject();
+        const QString type = part.value(QLatin1String("type")).toString();
+        const QJsonValue text = part.value(QLatin1String("text"));
+        if ((type == QLatin1String("text") || type == QLatin1String("input_text")) && text.isString())
+            pieces << text.toString();
+    }
+    return pieces.join(QLatin1Char('\n'));
+}
+
+QDateTime timestampFrom(const QJsonValue& v) {
+    return v.isString() ? parseTimestamp(v.toString()) : QDateTime();
+}
+
+QDateTime fileModificationDate(const QString& path) {
+    const auto ns = cache::modificationTimeNs(path);
+    if (!ns) return {};
+    return QDateTime::fromMSecsSinceEpoch(*ns / 1'000'000, QTimeZone::UTC);
+}
+
+// Streams a log's objects to `handle` until it returns false or the line cap
+// is reached; the cap counts every line, blank and malformed included, so it
+// bounds the read. Records past kMaxBytesPerLine are skipped unparsed.
+bool forEachRecord(const QString& path, const std::function<bool(const QJsonObject&)>& handle) {
+    int seen = 0;
+    return forEachLine(path, kMaxBytesPerLine, [&](const QByteArray& line, qint64, bool truncated) {
+        ++seen;
+        if (!truncated) {
+            if (const auto object = detail::jsonObject(line); object && !handle(*object)) return false;
+        }
+        return seen < kMaxLinesPerFile;
+    });
+}
+
+Record makeRecord(Agent agent, const QString& cwd, const QString& sessionId, const QString& resumeId,
+                  const QDateTime& timestamp, const std::optional<QString>& title, const QString& aiTitle,
+                  const QString& logPath, bool isRootThread = true) {
+    Record r;
+    r.agent = agent;
+    r.cwd = cwd;
+    r.repo = repoFromCwd(cwd);
+    r.sessionId = sessionId;
+    r.resumeId = resumeId;
+    r.timestamp = timestamp;
+    r.title = detail::leftGraphemes(title.value_or(QStringLiteral("(no prompt found)")), 100);
+    r.aiTitle = aiTitle;
+    r.resumeCommand = buildResumeCommand(agent, resumeId, cwd);
+    r.logPath = logPath;
+    r.isRootThread = isRootThread;
+    return r;
+}
+
+QStringList visibleEntries(const QString& dir, QDir::Filters filters) {
+    // Hidden entries are skipped, as the agents never write logs there.
+    return QDir(dir).entryList(filters | QDir::NoDotAndDotDot, QDir::Name);
+}
+
+void collectCodexLogs(const QString& dir, QStringList& out) {
+    for (const QString& name : visibleEntries(dir, QDir::Files)) {
+        if (name.startsWith(QLatin1String("rollout-")) && name.endsWith(QLatin1String(".jsonl")))
+            out << dir + QLatin1Char('/') + name;
+    }
+    for (const QString& sub : visibleEntries(dir, QDir::Dirs)) collectCodexLogs(dir + QLatin1Char('/') + sub, out);
+}
+
+} // namespace
+
+QByteArray trimmedAsciiWhitespace(const QByteArray& line) {
+    // A CRLF file leaves a '\r' behind after the newline split.
+    auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    qsizetype first = 0, last = line.size();
+    while (first < last && isSpace(line[first])) ++first;
+    while (last > first && isSpace(line[last - 1])) --last;
+    return line.mid(first, last - first);
+}
+
+QDateTime parseTimestamp(const QString& raw) {
+    const QString s = raw.trimmed();
+    if (s.isEmpty()) return {};
+    // RFC 3339 only, with an explicit zone, as ISO8601DateFormatter's
+    // internet-date-time does; Qt alone would also take bare dates and
+    // zone-less local times, which would be read in this machine's zone.
+    static const QRegularExpression shape(
+        QStringLiteral("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (!shape.match(s).hasMatch()) return {};
+    QDateTime dt = QDateTime::fromString(s, Qt::ISODateWithMs);
+    if (!dt.isValid()) return {};
+    return dt.toUTC();
+}
+
+QString repoFromCwd(const QString& cwd) {
+    QString trimmed = cwd;
+    while (trimmed.size() > 1 && trimmed.endsWith(QLatin1Char('/'))) trimmed.chop(1);
+    const QStringList parts = trimmed.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    return parts.isEmpty() ? QString() : parts.last();
+}
+
+QString buildResumeCommand(Agent agent, const QString& resumeId, const QString& cwd) {
+    const QString verb = agent == Agent::Claude ? QStringLiteral("claude --resume") : QStringLiteral("codex resume");
+    // With no known cwd the person has to cd there themselves.
+    if (cwd.isEmpty()) return verb + QLatin1Char(' ') + resumeId;
+    return QStringLiteral("cd %1 && %2 %3").arg(cwd, verb, resumeId);
+}
+
+std::optional<Record> parseClaudeSession(const QString& path) {
+    const QString sessionId = QFileInfo(path).completeBaseName();
+    std::optional<QString> cwd, title;
+    QDateTime timestamp;
+    QString aiTitle;
+
+    const bool opened = forEachRecord(path, [&](const QJsonObject& record) {
+        const QString type = record.value(QLatin1String("type")).toString();
+        if (!cwd) {
+            if (const QJsonValue v = record.value(QLatin1String("cwd")); v.isString()) cwd = v.toString();
+        }
+        if (!timestamp.isValid()) timestamp = timestampFrom(record.value(QLatin1String("timestamp")));
+        // Claude writes its own title on an `ai-title` line, which can come after
+        // the first prompt, so the whole window is read.
+        if (aiTitle.isEmpty() && type == QLatin1String("ai-title")) {
+            if (const QJsonValue v = record.value(QLatin1String("aiTitle")); v.isString())
+                aiTitle = collapse(v.toString());
+        }
+        if (!title && type == QLatin1String("user")) {
+            const QJsonObject message = record.value(QLatin1String("message")).toObject();
+            if (message.value(QLatin1String("role")).toString() == QLatin1String("user")) {
+                const QString candidate = collapse(textFromContent(message.value(QLatin1String("content"))));
+                if (!isWrapper(candidate)) title = candidate;
+            }
+        }
+        return true;
+    });
+    if (!opened) return std::nullopt;
+
+    // The cwd comes from the record field alone; see Record::cwd.
+    if (!timestamp.isValid()) timestamp = fileModificationDate(path);
+    return makeRecord(Agent::Claude, cwd.value_or(QString()), sessionId, sessionId, timestamp, title, aiTitle,
+                      path);
+}
+
+std::optional<Record> parseCodexRollout(const QString& path) {
+    std::optional<QString> cwd, title, sessionId, rolloutId, threadSource;
+    QDateTime timestamp;
+
+    const bool opened = forEachRecord(path, [&](const QJsonObject& record) {
+        const QString type = record.value(QLatin1String("type")).toString();
+        const QJsonValue payloadValue = record.value(QLatin1String("payload"));
+        const QJsonObject payload = payloadValue.toObject();
+
+        if (type == QLatin1String("session_meta") && payloadValue.isObject()) {
+            auto take = [&](const char* key, std::optional<QString>& into) {
+                if (const QJsonValue v = payload.value(QLatin1String(key)); v.isString()) into = v.toString();
+            };
+            take("cwd", cwd);
+            take("session_id", sessionId);
+            take("id", rolloutId);
+            take("thread_source", threadSource);
+            if (!timestamp.isValid()) {
+                timestamp = timestampFrom(payload.value(QLatin1String("timestamp")));
+                if (!timestamp.isValid()) timestamp = timestampFrom(record.value(QLatin1String("timestamp")));
+            }
+        }
+        if (!timestamp.isValid()) timestamp = timestampFrom(record.value(QLatin1String("timestamp")));
+
+        // Codex carries the human prompt on two channels, response_item/message
+        // with content parts and event_msg/user_message with a plain string;
+        // reading only one mislabels real sessions.
+        if (!title && (type == QLatin1String("response_item") || type == QLatin1String("event_msg")) &&
+            payloadValue.isObject()) {
+            const QString payloadType = payload.value(QLatin1String("type")).toString();
+            QString candidate;
+            if (payloadType == QLatin1String("message") &&
+                payload.value(QLatin1String("role")).toString() == QLatin1String("user")) {
+                candidate = collapse(textFromContent(payload.value(QLatin1String("content"))));
+            } else if (payloadType == QLatin1String("user_message")) {
+                if (const QJsonValue m = payload.value(QLatin1String("message")); m.isString())
+                    candidate = collapse(m.toString());
+            }
+            if (!isWrapper(candidate)) title = candidate;
+        }
+        // Codex has no ai-title, so once all three are in hand the rest of the
+        // file can go unread.
+        return !(cwd && timestamp.isValid() && title);
+    });
+    if (!opened) return std::nullopt;
+
+    // Codex writes one rollout per thread. The root has thread_source "user",
+    // or equivalently an id equal to its session_id; subagent threads don't.
+    // Decided from the raw session_meta values, before the fallbacks below, so a
+    // subagent is never mistaken for a root.
+    const bool isRootThread = threadSource == QStringLiteral("user") || (rolloutId && sessionId && *rolloutId == *sessionId);
+
+    const QString stem = QFileInfo(path).completeBaseName();
+    if (!rolloutId) {
+        // rollout-<timestamp>-<uuid>: the uuid is the last five dash-separated parts.
+        const QStringList parts = stem.split(QLatin1Char('-'), Qt::SkipEmptyParts);
+        rolloutId = parts.size() >= 5 ? parts.mid(parts.size() - 5).join(QLatin1Char('-')) : stem;
+    }
+    const QString resumeId = *rolloutId;
+    if (!timestamp.isValid()) timestamp = fileModificationDate(path);
+
+    return makeRecord(Agent::Codex, cwd.value_or(QString()), sessionId.value_or(resumeId), resumeId, timestamp,
+                      title, QString(), path, isRootThread);
+}
+
+std::optional<Record> parse(const DiscoveredLog& log) {
+    return log.agent == Agent::Claude ? parseClaudeSession(log.path) : parseCodexRollout(log.path);
+}
+
+QList<DiscoveredLog> discoverLogs(const Roots& roots) {
+    QList<DiscoveredLog> logs;
+    for (const QString& project : visibleEntries(roots.claudeProjects, QDir::Dirs)) {
+        const QString dir = roots.claudeProjects + QLatin1Char('/') + project;
+        for (const QString& name : visibleEntries(dir, QDir::Files)) {
+            if (name.endsWith(QLatin1String(".jsonl"))) logs.append({dir + QLatin1Char('/') + name, Agent::Claude});
+        }
+    }
+    QStringList codex;
+    collectCodexLogs(roots.codexSessions, codex);
+    for (const QString& p : codex) logs.append({p, Agent::Codex});
+    return logs;
+}
+
+QList<Record> scan(const Roots& roots) {
+    QList<Record> records;
+    for (const DiscoveredLog& log : discoverLogs(roots)) {
+        if (auto r = parse(log)) records.append(std::move(*r));
+    }
+    return records;
+}
+
+} // namespace scanner
+
+// MARK: - Cache
+
+namespace cache {
+namespace {
+
+// One process may refresh on a worker while the titler stores a title on
+// another; both rewrite the whole file, so they take turns.
+QMutex& cacheLock() {
+    static QMutex m;
+    return m;
+}
+
+QString isoMs(const QDateTime& dt) { return dt.toUTC().toString(Qt::ISODateWithMs); }
+
+QJsonObject recordToJson(const Record& r) {
+    QJsonObject o{
+        {QStringLiteral("agent"), agentName(r.agent)},
+        {QStringLiteral("sessionID"), r.sessionId},
+        {QStringLiteral("resumeID"), r.resumeId},
+        {QStringLiteral("title"), r.title},
+        {QStringLiteral("resumeCommand"), r.resumeCommand},
+        {QStringLiteral("logPath"), r.logPath},
+        {QStringLiteral("isRootThread"), r.isRootThread},
+    };
+    if (!r.cwd.isEmpty()) o.insert(QStringLiteral("cwd"), r.cwd);
+    if (!r.repo.isEmpty()) o.insert(QStringLiteral("repo"), r.repo);
+    if (r.timestamp.isValid()) o.insert(QStringLiteral("timestamp"), isoMs(r.timestamp));
+    if (!r.aiTitle.isEmpty()) o.insert(QStringLiteral("aiTitle"), r.aiTitle);
+    if (!r.generatedTitle.isEmpty()) o.insert(QStringLiteral("generatedTitle"), r.generatedTitle);
+    return o;
+}
+
+// Fields added after the first release are optional, so an older cache still
+// loads: isRootThread defaults to true, generatedTitle to none.
+std::optional<Record> recordFromJson(const QJsonObject& o) {
+    const auto agent = agentFromName(o.value(QLatin1String("agent")).toString());
+    for (const char* key : {"sessionID", "resumeID", "title", "resumeCommand", "logPath"})
+        if (!o.value(QLatin1String(key)).isString()) return std::nullopt;
+    if (!agent) return std::nullopt;
+    Record r;
+    r.agent = *agent;
+    r.cwd = o.value(QLatin1String("cwd")).toString();
+    r.repo = o.value(QLatin1String("repo")).toString();
+    r.sessionId = o.value(QLatin1String("sessionID")).toString();
+    r.resumeId = o.value(QLatin1String("resumeID")).toString();
+    if (const QJsonValue ts = o.value(QLatin1String("timestamp")); ts.isString())
+        r.timestamp = QDateTime::fromString(ts.toString(), Qt::ISODateWithMs).toUTC();
+    r.title = o.value(QLatin1String("title")).toString();
+    r.aiTitle = o.value(QLatin1String("aiTitle")).toString();
+    r.generatedTitle = o.value(QLatin1String("generatedTitle")).toString();
+    r.resumeCommand = o.value(QLatin1String("resumeCommand")).toString();
+    r.logPath = o.value(QLatin1String("logPath")).toString();
+    r.isRootThread = o.value(QLatin1String("isRootThread")).toBool(true);
+    return r;
+}
+
+QList<Entry> loadUnlocked(const QString& cachePath) {
+    QFile f(cachePath);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    QList<Entry> entries;
+    for (const QJsonValue& v : doc.object().value(QLatin1String("entries")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QJsonValue path = o.value(QLatin1String("path"));
+        const auto record = recordFromJson(o.value(QLatin1String("record")).toObject());
+        // A bad entry costs only its own re-parse, not the whole cache's.
+        if (!path.isString() || !record) continue;
+        Entry e;
+        e.path = path.toString();
+        // Nanoseconds as a string: a JSON number is a double to most readers,
+        // and a double can't hold a nanosecond timestamp exactly.
+        e.mtimeNs = o.value(QLatin1String("mtimeNs")).toString().toLongLong();
+        e.record = *record;
+        e.generatedTitle = o.value(QLatin1String("generatedTitle")).toString();
+        entries.append(std::move(e));
+    }
+    return entries;
+}
+
+bool saveUnlocked(const QList<Entry>& entries, const QString& cachePath) {
+    QJsonArray array;
+    for (const Entry& e : entries) {
+        QJsonObject o{
+            {QStringLiteral("path"), e.path},
+            {QStringLiteral("mtimeNs"), QString::number(e.mtimeNs)},
+            {QStringLiteral("record"), recordToJson(e.record)},
+        };
+        if (!e.generatedTitle.isEmpty()) o.insert(QStringLiteral("generatedTitle"), e.generatedTitle);
+        array.append(o);
+    }
+    QDir().mkpath(QFileInfo(cachePath).absolutePath());
+    QSaveFile f(cachePath);
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    f.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), 1}, {QStringLiteral("entries"), array}})
+                .toJson(QJsonDocument::Compact));
+    return f.commit();
+}
+
+Record withGeneratedTitle(const Entry& e) {
+    Record r = e.record;
+    r.generatedTitle = e.generatedTitle;
+    return r;
+}
+
+} // namespace
+
+std::optional<qint64> modificationTimeNs(const QString& path) {
+    // stat(2) rather than QFileInfo, whose times stop at milliseconds: a live
+    // log appended to twice within one millisecond would otherwise look
+    // unchanged to the cache.
+    struct stat st;
+    if (::stat(QFile::encodeName(path).constData(), &st) != 0) return std::nullopt;
+    return qint64(st.st_mtim.tv_sec) * 1'000'000'000 + st.st_mtim.tv_nsec;
+}
+
+QList<Entry> load(const QString& cachePath) {
+    QMutexLocker lock(&cacheLock());
+    return loadUnlocked(cachePath);
+}
+
+bool save(const QList<Entry>& entries, const QString& cachePath) {
+    QMutexLocker lock(&cacheLock());
+    return saveUnlocked(entries, cachePath);
+}
+
+QList<Record> refresh(const Roots& roots, const QString& cachePath) {
+    QMutexLocker lock(&cacheLock());
+    QHash<QString, Entry> byPath;
+    for (Entry& e : loadUnlocked(cachePath)) byPath.insert(e.path, std::move(e));
+
+    QList<Entry> entries;
+    for (const scanner::DiscoveredLog& log : scanner::discoverLogs(roots)) {
+        const auto mtime = modificationTimeNs(log.path);
+        if (mtime) {
+            const auto cached = byPath.constFind(log.path);
+            if (cached != byPath.constEnd() && cached->mtimeNs == *mtime) {
+                entries.append(*cached);  // unchanged since the last scan
+                continue;
+            }
+        }
+        // New, modified, or un-stat'able: parse it. An unreadable log drops out.
+        auto record = scanner::parse(log);
+        if (!record) continue;
+        Entry e;
+        e.path = log.path;
+        e.mtimeNs = mtime.value_or(0);
+        e.record = std::move(*record);
+        // A modified log keeps its generated title: the first prompt that was
+        // titled doesn't change when a session grows.
+        if (const auto old = byPath.constFind(log.path); old != byPath.constEnd())
+            e.generatedTitle = old->generatedTitle;
+        entries.append(std::move(e));
+    }
+
+    saveUnlocked(entries, cachePath);
+    QList<Record> records;
+    records.reserve(entries.size());
+    for (const Entry& e : entries) records.append(withGeneratedTitle(e));
+    return records;
+}
+
+void storeGeneratedTitle(const QString& title, const QString& logPath, const QString& cachePath) {
+    QMutexLocker lock(&cacheLock());
+    QList<Entry> entries = loadUnlocked(cachePath);
+    for (Entry& e : entries) {
+        if (e.path != logPath) continue;
+        e.generatedTitle = title;
+        saveUnlocked(entries, cachePath);
+        return;
+    }
+}
+
+} // namespace cache
+
+// MARK: - Launch ledger
+
+namespace ledger {
+namespace {
+
+QThreadPool& writer() {
+    // One thread, so appends land in the order the launches happened.
+    static QThreadPool* pool = [] {
+        auto* p = new QThreadPool;
+        p->setMaxThreadCount(1);
+        p->setExpiryTimeout(5000);
+        return p;
+    }();
+    return *pool;
+}
+
+QByteArray encode(const Entry& e) {
+    QJsonObject o{
+        {QStringLiteral("agent"), e.agent},
+        {QStringLiteral("cwd"), e.cwd},
+        // Whole seconds, as the Mac app writes them; matching uses a ±3 minute window.
+        {QStringLiteral("timestamp"), e.timestamp.toUTC().toString(Qt::ISODate)},
+    };
+    if (!e.branch.isEmpty()) o.insert(QStringLiteral("branch"), e.branch);
+    return QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n';
+}
+
+std::optional<Entry> decode(const QByteArray& line) {
+    const auto o = detail::jsonObject(line);
+    if (!o) return std::nullopt;
+    const QJsonValue agent = o->value(QLatin1String("agent"));
+    const QJsonValue cwd = o->value(QLatin1String("cwd"));
+    const QDateTime ts = QDateTime::fromString(o->value(QLatin1String("timestamp")).toString(), Qt::ISODateWithMs);
+    if (!agent.isString() || !cwd.isString() || !ts.isValid()) return std::nullopt;
+    return Entry{agent.toString(), cwd.toString(), o->value(QLatin1String("branch")).toString(), ts.toUTC()};
+}
+
+void append(const Entry& e, const QString& path) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    // O_APPEND makes the one write land whole at the end.
+    if (f.open(QIODevice::WriteOnly | QIODevice::Append)) f.write(encode(e));
+}
+
+} // namespace
+
+QString agentNameForCommand(const QStringList& argv) {
+    if (argv.isEmpty() || argv.first().isEmpty()) return {};
+    const QString base = argv.first().section(QLatin1Char('/'), -1);
+    return base == QLatin1String("claude") || base == QLatin1String("codex") ? base : QString();
+}
+
+std::optional<Entry> recordSync(const QStringList& argv, const QString& cwd, const QString& ledgerPath,
+                                const QDateTime& now, const std::function<QString(const QString&)>& resolveBranch) {
+    const QString agent = agentNameForCommand(argv);
+    if (agent.isEmpty()) return std::nullopt;
+    Entry e{agent, cwd, resolveBranch ? resolveBranch(cwd) : gitBranch(cwd), now.toUTC()};
+    append(e, ledgerPath.isEmpty() ? defaultLedgerPath() : ledgerPath);
+    return e;
+}
+
+void record(const QStringList& argv, const QString& cwd, const QString& ledgerPath) {
+    // Checked here too, so a non-agent launch doesn't even reach the thread.
+    if (agentNameForCommand(argv).isEmpty()) return;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    writer().start([argv, cwd, ledgerPath, now] { recordSync(argv, cwd, ledgerPath, now); });
+}
+
+void waitForPendingWrites() { writer().waitForDone(); }
+
+QList<Entry> entries(const QString& ledgerPath) {
+    const QString path = ledgerPath.isEmpty() ? defaultLedgerPath() : ledgerPath;
+    QList<Entry> result;
+    forEachLine(path, std::numeric_limits<qint64>::max(), [&](const QByteArray& line, qint64, bool) {
+        if (auto e = decode(line)) result.append(std::move(*e));
+        return true;
+    });
+    if (result.size() > kMaxEntries) {
+        // Bound an always-appended file without rotation or an index.
+        result = result.mid(result.size() - kTrimTo);
+        QByteArray data;
+        for (const Entry& e : result) data += encode(e);
+        QSaveFile f(path);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(data);
+            f.commit();
+        }
+    }
+    return result;
+}
+
+QList<Record> backfillCwds(const QList<Record>& records, const QList<Entry>& entries, qint64 windowSecs) {
+    if (entries.isEmpty()) return records;
+    QList<Record> out = records;
+    for (Record& r : out) {
+        if (!r.cwd.isEmpty() || !r.timestamp.isValid()) continue;
+        const QString agent = agentName(r.agent);
+        const Entry* match = nullptr;
+        int count = 0;
+        for (const Entry& e : entries) {
+            if (e.agent == agent && qAbs(e.timestamp.msecsTo(r.timestamp)) <= windowSecs * 1000) {
+                match = &e;
+                ++count;
+            }
+        }
+        // Two launches in the window could be either session; guessing would
+        // resume in the wrong directory.
+        if (count != 1) continue;
+        r.cwd = match->cwd;
+        r.repo = scanner::repoFromCwd(r.cwd);
+        r.resumeCommand = scanner::buildResumeCommand(r.agent, r.resumeId, r.cwd);
+    }
+    return out;
+}
+
+QString gitBranch(const QString& cwd) {
+    QProcess p;
+    p.setStandardInputFile(QProcess::nullDevice());
+    p.setStandardErrorFile(QProcess::nullDevice());
+    p.start(QStringLiteral("git"), {QStringLiteral("-C"), cwd, QStringLiteral("rev-parse"),
+                                    QStringLiteral("--abbrev-ref"), QStringLiteral("HEAD")});
+    if (!p.waitForFinished(2000)) {
+        p.kill();
+        p.waitForFinished(1000);
+        return {};
+    }
+    if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return {};
+    const QString branch = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+    return branch == QLatin1String("HEAD") ? QString() : branch;  // HEAD means detached
+}
+
+} // namespace ledger
+
+} // namespace sessionrecall

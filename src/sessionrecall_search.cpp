@@ -1,0 +1,403 @@
+// Querying the records, the opt-in deep search over transcript bodies, and the
+// transcript the read-only preview shows.
+
+#include "sessionrecall.h"
+#include "sessionrecall_p.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <algorithm>
+#include <limits>
+
+namespace sessionrecall {
+
+// MARK: - Query
+
+namespace query {
+
+QList<Record> run(const QList<Record>& records, std::optional<Agent> agent, const QString& repo,
+                  const QString& search, int limit) {
+    QList<Record> results;
+    for (const Record& r : records) {
+        if (agent && r.agent != *agent) continue;
+        if (!repo.isEmpty() && !r.repo.contains(repo, Qt::CaseInsensitive) &&
+            !r.cwd.contains(repo, Qt::CaseInsensitive))
+            continue;
+        if (!search.isEmpty() && !r.title.contains(search, Qt::CaseInsensitive) &&
+            !r.aiTitle.contains(search, Qt::CaseInsensitive) && !r.cwd.contains(search, Qt::CaseInsensitive))
+            continue;
+        results.append(r);
+    }
+    // Newest first; sessions with no timestamp sink to the bottom.
+    std::stable_sort(results.begin(), results.end(), [](const Record& a, const Record& b) {
+        if (a.timestamp.isValid() != b.timestamp.isValid()) return a.timestamp.isValid();
+        return a.timestamp.isValid() && a.timestamp > b.timestamp;
+    });
+    if (limit >= 0 && results.size() > limit) results.resize(limit);
+    return results;
+}
+
+QList<Record> dedupeSessions(const QList<Record>& records) {
+    QHash<QString, QList<qsizetype>> groups;
+    QStringList order;
+    for (qsizetype i = 0; i < records.size(); ++i) {
+        const QString key = agentName(records[i].agent) + QChar(1) + records[i].sessionId;
+        auto it = groups.find(key);
+        if (it == groups.end()) {
+            order << key;
+            it = groups.insert(key, {});
+        }
+        it->append(i);
+    }
+    QList<Record> out;
+    out.reserve(order.size());
+    for (const QString& key : order) {
+        const QList<qsizetype>& group = groups[key];
+        const auto root = std::find_if(group.begin(), group.end(), [&](qsizetype i) { return records[i].isRootThread; });
+        if (group.size() == 1 || root != group.end()) {
+            out.append(records[group.size() == 1 ? group.first() : *root]);
+            continue;
+        }
+        // No root among them: the newest wins, the first of equals.
+        qsizetype best = group.first();
+        for (qsizetype i : group) {
+            const QDateTime& b = records[best].timestamp;
+            const QDateTime& c = records[i].timestamp;
+            if (c.isValid() && (!b.isValid() || c > b)) best = i;
+        }
+        out.append(records[best]);
+    }
+    return out;
+}
+
+} // namespace query
+
+// MARK: - Body text
+
+namespace body {
+namespace {
+
+void add(const QString& text, QStringList& lines) {
+    // Lowercased once here, so a search is a plain substring test.
+    const QString collapsed = detail::collapse(text);
+    if (!collapsed.isEmpty()) lines << collapsed.toLower();
+}
+
+// The command a tool call ran and its description, never its output.
+void addToolInput(const QJsonObject& input, QStringList& lines) {
+    const QJsonValue command = input.value(QLatin1String("command"));
+    if (command.isString()) {
+        add(command.toString(), lines);
+    } else if (command.isArray()) {
+        QStringList argv;
+        for (const QJsonValue& v : command.toArray())
+            if (v.isString()) argv << v.toString();
+        add(argv.join(QLatin1Char(' ')), lines);
+    }
+    if (const QJsonValue d = input.value(QLatin1String("description")); d.isString()) add(d.toString(), lines);
+}
+
+// Prose parts and tool-call inputs; tool results, images and thinking are
+// skipped so command output never bloats the index.
+void collectContent(const QJsonValue& content, QStringList& lines) {
+    if (content.isString()) {
+        add(content.toString(), lines);
+        return;
+    }
+    for (const QJsonValue& v : content.toArray()) {
+        const QJsonObject part = v.toObject();
+        const QString type = part.value(QLatin1String("type")).toString();
+        if (type == QLatin1String("text") || type == QLatin1String("input_text") ||
+            type == QLatin1String("output_text")) {
+            if (const QJsonValue t = part.value(QLatin1String("text")); t.isString()) add(t.toString(), lines);
+        } else if (type == QLatin1String("tool_use")) {
+            if (const QJsonValue in = part.value(QLatin1String("input")); in.isObject())
+                addToolInput(in.toObject(), lines);
+        }
+    }
+}
+
+void appendText(const QJsonObject& object, QStringList& lines) {
+    const QString type = object.value(QLatin1String("type")).toString();
+    // Claude: user and assistant turns carry a `message` with `content`.
+    if (type == QLatin1String("user") || type == QLatin1String("assistant")) {
+        if (const QJsonValue m = object.value(QLatin1String("message")); m.isObject()) {
+            collectContent(m.toObject().value(QLatin1String("content")), lines);
+            return;
+        }
+    }
+    // Codex: everything hangs off a `payload` keyed by its own type.
+    const QJsonValue pv = object.value(QLatin1String("payload"));
+    if (!pv.isObject()) return;
+    const QJsonObject payload = pv.toObject();
+    const QString ptype = payload.value(QLatin1String("type")).toString();
+    if (ptype == QLatin1String("user_message") || ptype == QLatin1String("agent_message")) {
+        if (const QJsonValue m = payload.value(QLatin1String("message")); m.isString()) add(m.toString(), lines);
+    } else if (ptype == QLatin1String("message")) {
+        collectContent(payload.value(QLatin1String("content")), lines);
+    } else if (ptype == QLatin1String("function_call")) {
+        // The command lives in the call's arguments; its output is a separate
+        // function_call_output record, which is skipped.
+        if (const QJsonValue n = payload.value(QLatin1String("name")); n.isString()) add(n.toString(), lines);
+        if (const QJsonValue a = payload.value(QLatin1String("arguments")); a.isString()) add(a.toString(), lines);
+    }
+}
+
+} // namespace
+
+Extraction extract(const QString& path, qint64 byteBudget) {
+    Extraction ex;
+    // The budget doubles as the per-line ceiling, so a log written as one giant
+    // record is dropped past the budget instead of assembled and then parsed.
+    const bool opened = forEachLine(path, std::max<qint64>(byteBudget, 1),
+                                    [&](const QByteArray& line, qint64 consumed, bool cut) {
+        ex.bytesRead += consumed;
+        if (cut) {
+            ex.truncated = true;
+        } else if (const auto object = detail::jsonObject(line)) {
+            appendText(*object, ex.lines);
+        }
+        if (ex.bytesRead >= byteBudget || cut) {
+            ex.truncated = true;
+            return false;
+        }
+        return true;
+    });
+    if (!opened) return {};
+    for (const QString& l : ex.lines) ex.characters += l.size();
+    return ex;
+}
+
+} // namespace body
+
+// MARK: - Deep search
+
+namespace deep {
+namespace {
+
+// The longest prefix of `lines` that fits `budget`, and whether that was all
+// of them. A line that only partly fits is cut on a character boundary.
+std::pair<QStringList, bool> fitting(const QStringList& lines, qint64 budget) {
+    if (budget <= 0) return {{}, lines.isEmpty()};
+    QStringList kept;
+    qint64 remaining = budget;
+    for (const QString& line : lines) {
+        if (line.size() > remaining) {
+            const QString part = detail::leftGraphemes(line, remaining);
+            if (!part.isEmpty()) kept << part;
+            return {kept, false};
+        }
+        kept << line;
+        remaining -= line.size();
+    }
+    return {kept, true};
+}
+
+// About `window` characters centred on the match, with ellipses where the line
+// goes on.
+QString snippet(const QString& line, qsizetype matchStart, qsizetype matchLength, qsizetype window = 80) {
+    const qsizetype total = line.size();
+    if (total <= window) return line;
+    qsizetype start = std::max<qsizetype>(0, matchStart - (window - std::min(matchLength, window)) / 2);
+    qsizetype end = std::min(total, start + window);
+    start = std::max<qsizetype>(0, end - window);
+    end = std::min(total, start + window);
+    // Never start or end between the halves of a surrogate pair.
+    if (start > 0 && line[start].isLowSurrogate()) ++start;
+    if (end < total && line[end].isLowSurrogate()) --end;
+    QString out = line.mid(start, end - start);
+    if (start > 0) out.prepend(QChar(0x2026));
+    if (end < total) out.append(QChar(0x2026));
+    return out;
+}
+
+QString count(int value, const char* singular, const char* plural) {
+    return QStringLiteral("%1 %2").arg(value).arg(QLatin1String(value == 1 ? singular : plural));
+}
+
+} // namespace
+
+Index buildIndex(const QList<Record>& records, qint64 characterBudget) {
+    Index index;
+    qint64 spent = 0;
+    for (const Record& r : records) {
+        if (index.linesByPath.contains(r.logPath)) continue;
+        if (spent >= characterBudget) {
+            ++index.skippedSessions;
+            continue;
+        }
+        const body::Extraction ex = body::extract(r.logPath);
+        // Trim to the budget before storing, so the budget bounds the index
+        // itself; trimming afterwards would let the first transcript overshoot
+        // it by its whole length.
+        auto [lines, keptAll] = fitting(ex.lines, characterBudget - spent);
+        for (const QString& l : lines) spent += l.size();
+        if (ex.truncated || !keptAll) index.truncatedPaths.insert(r.logPath);
+        index.linesByPath.insert(r.logPath, std::move(lines));
+    }
+    return index;
+}
+
+Results search(const QString& phrase, const QList<Record>& records, const Index& index, int limit,
+               int sessionLimit) {
+    const QString needle = detail::collapse(phrase).toLower();
+    Results results;
+    if (needle.isEmpty()) return results;
+    for (const Record& r : records) {
+        if (results.scanned >= sessionLimit) {
+            results.capped = true;
+            break;
+        }
+        ++results.scanned;
+        const auto it = index.linesByPath.constFind(r.logPath);
+        if (it != index.linesByPath.constEnd()) {
+            for (const QString& line : *it) {
+                const qsizetype at = line.indexOf(needle);
+                if (at < 0) continue;
+                results.matches.append({r, snippet(line, at, needle.size())});
+                break;  // the first hit is enough for a row
+            }
+        }
+        if (limit >= 0 && results.matches.size() >= limit) {
+            // Capped only if something was left unexamined.
+            results.capped = results.scanned < records.size();
+            break;
+        }
+    }
+    return results;
+}
+
+QString indexNote(const Index& index) {
+    if (!index.isPartial()) return {};
+    QStringList parts;
+    if (index.skippedSessions > 0) parts << count(index.skippedSessions, "session", "sessions") + " not indexed";
+    if (!index.truncatedPaths.isEmpty())
+        parts << count(int(index.truncatedPaths.size()), "transcript", "transcripts") + " truncated";
+    return QStringLiteral("searched all but ") + parts.join(QStringLiteral(" and "));
+}
+
+QString footer(int shown, int total, bool capped, const Index& index) {
+    // A capped search knows only a floor, so "50 of 51+"; and "no matches"
+    // means less when some sessions were never read, so the note says so.
+    QStringList parts;
+    if (capped)
+        parts << QStringLiteral("%1 of %2+ · keep typing to narrow").arg(shown).arg(total);
+    else if (shown < total)
+        parts << QStringLiteral("%1 of %2 · keep typing to narrow").arg(shown).arg(total);
+    else if (total == 0)
+        parts << QStringLiteral("no matches");
+    if (const QString note = indexNote(index); !note.isEmpty()) parts << note;
+    return parts.join(QStringLiteral(" · "));
+}
+
+} // namespace deep
+
+// MARK: - Transcript
+
+namespace transcript {
+namespace {
+
+void addProse(const QString& raw, Role role, QList<Turn>& turns) {
+    // An injected wrapper or resumed-session banner is dropped so the preview
+    // opens on the real conversation.
+    if (role == Role::User && detail::isWrapper(detail::collapse(raw))) return;
+    const QString text = raw.trimmed();
+    if (!text.isEmpty()) turns.append({role, text});
+}
+
+void addTool(const QString& raw, QList<Turn>& turns) {
+    const QString text = raw.trimmed();
+    if (!text.isEmpty()) turns.append({Role::Tool, text});
+}
+
+void addToolUse(const QJsonObject& input, QList<Turn>& turns) {
+    QStringList pieces;
+    const QJsonValue command = input.value(QLatin1String("command"));
+    if (command.isString()) {
+        pieces << command.toString();
+    } else if (command.isArray()) {
+        QStringList argv;
+        for (const QJsonValue& v : command.toArray())
+            if (v.isString()) argv << v.toString();
+        pieces << argv.join(QLatin1Char(' '));
+    }
+    if (const QJsonValue d = input.value(QLatin1String("description")); d.isString()) pieces << d.toString();
+    addTool(pieces.join(QLatin1Char('\n')), turns);
+}
+
+// Only `text`/`input_text` prose and tool-call inputs. Codex's assistant
+// `output_text` is left out because the same reply arrives as agent_message.
+void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns) {
+    if (content.isString()) {
+        addProse(content.toString(), role, turns);
+        return;
+    }
+    for (const QJsonValue& v : content.toArray()) {
+        const QJsonObject part = v.toObject();
+        const QString type = part.value(QLatin1String("type")).toString();
+        if (type == QLatin1String("text") || type == QLatin1String("input_text")) {
+            if (const QJsonValue t = part.value(QLatin1String("text")); t.isString())
+                addProse(t.toString(), role, turns);
+        } else if (type == QLatin1String("tool_use")) {
+            if (const QJsonValue in = part.value(QLatin1String("input")); in.isObject())
+                addToolUse(in.toObject(), turns);
+        }
+    }
+}
+
+void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
+    const QString type = object.value(QLatin1String("type")).toString();
+    if (type == QLatin1String("user") || type == QLatin1String("assistant")) {
+        if (const QJsonValue m = object.value(QLatin1String("message")); m.isObject()) {
+            collectContent(m.toObject().value(QLatin1String("content")),
+                           type == QLatin1String("user") ? Role::User : Role::Assistant, turns);
+            return;
+        }
+    }
+    const QJsonValue pv = object.value(QLatin1String("payload"));
+    if (!pv.isObject()) return;
+    const QJsonObject payload = pv.toObject();
+    const QString ptype = payload.value(QLatin1String("type")).toString();
+    if (ptype == QLatin1String("user_message") || ptype == QLatin1String("agent_message")) {
+        if (const QJsonValue m = payload.value(QLatin1String("message")); m.isString())
+            addProse(m.toString(), ptype == QLatin1String("user_message") ? Role::User : Role::Assistant, turns);
+    } else if (ptype == QLatin1String("message")) {
+        const bool assistant = payload.value(QLatin1String("role")).toString() == QLatin1String("assistant");
+        collectContent(payload.value(QLatin1String("content")), assistant ? Role::Assistant : Role::User, turns);
+    } else if (ptype == QLatin1String("function_call")) {
+        QStringList pieces;
+        if (const QJsonValue n = payload.value(QLatin1String("name")); n.isString()) pieces << n.toString();
+        if (const QJsonValue a = payload.value(QLatin1String("arguments")); a.isString()) pieces << a.toString();
+        addTool(pieces.join(QLatin1Char(' ')), turns);
+    }
+}
+
+} // namespace
+
+QList<Turn> turns(const QString& logPath) {
+    QList<Turn> out;
+    // No caps: the preview exists to read the whole session.
+    forEachLine(logPath, std::numeric_limits<qint64>::max(), [&](const QByteArray& line, qint64, bool) {
+        auto object = detail::jsonObject(line);
+        // Invalid UTF-8 fails a strict parse; decoding lossily first (bad bytes
+        // become U+FFFD) keeps the rest of the turn readable.
+        if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
+        if (object) appendTurns(*object, out);
+        return true;
+    });
+    return out;
+}
+
+QString roleLabel(Role role, Agent agent) {
+    switch (role) {
+    case Role::User: return QStringLiteral("You");
+    case Role::Assistant: return agent == Agent::Claude ? QStringLiteral("Claude") : QStringLiteral("Codex");
+    case Role::Tool: return QStringLiteral("› tool");
+    }
+    return {};
+}
+
+} // namespace transcript
+
+} // namespace sessionrecall
