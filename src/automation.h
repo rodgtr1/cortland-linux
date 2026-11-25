@@ -8,6 +8,8 @@
 #include <QStringList>
 #include <QVariantMap>
 
+#include "telemetrycore.h"
+
 class IpcConnection;
 class TerminalView;
 
@@ -20,6 +22,8 @@ class Automation : public QObject {
     Q_OBJECT
     // The focused pane of the active tab, kept current by QML.
     Q_PROPERTY(QString currentPaneId MEMBER m_currentPaneId NOTIFY currentPaneIdChanged)
+    // One row per pane with an agent, for the Agents panel.
+    Q_PROPERTY(QVariantList agentRows READ agentRows NOTIFY agentRowsChanged)
 
 public:
     explicit Automation(QObject* parent = nullptr);
@@ -42,6 +46,17 @@ public:
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
 
+    QVariantList agentRows() const;
+    // The next pane needing attention after `fromPaneId`: one waiting for
+    // input first, then one that finished. Empty when there is none.
+    Q_INVOKABLE QString nextAttentionPane(const QString& fromPaneId) const;
+    // A tab's aggregate state for its badge: ready > working > done > idle.
+    Q_INVOKABLE QString tabState(const QString& tabId) const;
+
+    // Prices from config.toml's [telemetry.rates."<model>"] tables, layered
+    // over the built-in rate card.
+    void setRateOverrides(const QVariantMap& overrides);
+
     // Emits a `diff` event (used by the approval desk).
     void emitDiffEvent(const QString& path, const QString& decision);
 
@@ -54,6 +69,7 @@ signals:
     void newTabRequested(const QString& cwd);
     void telemetryChanged(const QString& paneId);
     void agentStatesChanged();
+    void agentRowsChanged();
 
 private:
     QJsonObject paneInfo(TerminalView* view) const;
@@ -74,6 +90,7 @@ private:
     QStringList m_order;  // registration order, for stable listings
     QHash<QString, QJsonObject> m_lastAgentEvent;
     QHash<QString, QVariantMap> m_telemetry;
+    telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     int m_nextRequest = 1;

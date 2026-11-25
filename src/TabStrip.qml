@@ -8,6 +8,7 @@ Rectangle {
     id: strip
 
     property var titles: []
+    property var states: []
     property int currentIndex: 0
 
     signal activated(int index)
@@ -52,6 +53,26 @@ Rectangle {
                     width: 1
                     height: parent.height * 0.45
                     color: appTheme.muted
+                }
+                // The tab's agent state: pulsing while working, solid when it
+                // needs you or finished.
+                Rectangle {
+                    readonly property string agentState: strip.states[tab.index] || "idle"
+                    visible: agentState !== "idle"
+                    anchors.left: parent.left
+                    anchors.leftMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 7
+                    height: 7
+                    radius: 3.5
+                    color: agentState === "ready" ? appTheme.palette(3) : agentState === "done" ? appTheme.palette(2) : appTheme.accent
+                    SequentialAnimation on opacity {
+                        running: parent.agentState === "working"
+                        loops: Animation.Infinite
+                        alwaysRunToEnd: true
+                        NumberAnimation { from: 1; to: 0.35; duration: 700; easing.type: Easing.InOutSine }
+                        NumberAnimation { from: 0.35; to: 1; duration: 700; easing.type: Easing.InOutSine }
+                    }
                 }
                 Text {
                     anchors.fill: parent

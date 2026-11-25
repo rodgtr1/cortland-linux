@@ -1,1 +1,3 @@
-{}
+{
+  "%n turn(s)": { "one": "%n turn", "other": "%n turns" }
+}

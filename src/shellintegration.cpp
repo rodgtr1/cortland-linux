@@ -84,8 +84,10 @@ __cortland_report_cwd() {
 
 # Command start goes through PS0 (bash 4.4+), which bash expands after reading
 # a command line and before running it. Unlike a DEBUG trap it can't clobber
-# one a prompt framework such as Starship already installed. PS0 runs in a
-# subshell, so whether a command ran is read back from the history number.
+# one a prompt framework such as Starship already installed. The arithmetic
+# in the array subscript runs in the shell itself (only the $(...) part runs
+# in a subshell), so it records that a command ran, whatever the history
+# settings keep; it expands to nothing.
 __cortland_ps0() {
     local line
     line="$(HISTTIMEFORMAT= builtin history 1)"
@@ -93,21 +95,12 @@ __cortland_ps0() {
     printf '\e]133;C;%s\e\\' "$(printf '%s' "$line" | base64 | tr -d '\n')"
 }
 
-__cortland_history_number() {
-    local line
-    line="$(HISTTIMEFORMAT= builtin history 1)"
-    line="${line#"${line%%[![:space:]]*}"}"
-    printf '%s' "${line%% *}"
-}
-
 __cortland_precmd() {
     local exit_code=$?
-    local number
-    number="$(__cortland_history_number)"
-    if [[ -n "$__cortland_last_history" && "$number" != "$__cortland_last_history" ]]; then
+    if [[ -n "$__cortland_ran" ]]; then
+        unset __cortland_ran
         printf '\e]133;D;%s\e\\' "$exit_code"
     fi
-    __cortland_last_history="$number"
     __cortland_report_cwd
     # Reset kitty keyboard-protocol flags at every prompt. A TUI that dies
     # without popping its flags (dropped SSH session, crashed agent CLI)
@@ -117,7 +110,7 @@ __cortland_precmd() {
     return $exit_code
 }
 
-PS0="${PS0}\$(__cortland_ps0)"
+PS0="${PS0}\${__cortland_noop[__cortland_ran=1]}\$(__cortland_ps0)"
 # Run first, so it sees the command's exit status, and keep whatever the
 # prompt framework already registered, whether PROMPT_COMMAND is a string or
 # (bash 5.1+) an array.

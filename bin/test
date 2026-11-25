@@ -8,3 +8,9 @@ cd "$ROOT/build/tests"
 qmake6 "$ROOT/tests/cortland_tests.pro"
 make -j"$(nproc)"
 QT_QPA_PLATFORM=offscreen ./cortland_tests
+
+mkdir -p "$ROOT/build/telemetry-tests"
+cd "$ROOT/build/telemetry-tests"
+qmake6 "$ROOT/tests/telemetry_tests.pro"
+make -j"$(nproc)"
+./telemetry_tests

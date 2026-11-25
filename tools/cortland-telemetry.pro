@@ -1,0 +1,10 @@
+QT = core
+CONFIG += c++20 console release
+CONFIG -= app_bundle
+TARGET = cortland-telemetry
+TEMPLATE = app
+DESTDIR = $$OUT_PWD
+OBJECTS_DIR = obj/telemetry
+MOC_DIR = moc/telemetry
+HEADERS += ipcclient.h telemetrycore.h
+SOURCES += cortland-telemetry.cpp telemetrycore.cpp ipcclient.cpp

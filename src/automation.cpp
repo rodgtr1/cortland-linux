@@ -1,6 +1,7 @@
 #include "automation.h"
 
 #include "ipcserver.h"
+#include "telemetrycore.h"
 #include "terminalview.h"
 
 #include <QDateTime>
@@ -66,38 +67,24 @@ QString validatedDirectory(const QString& path) {
     return resolved;
 }
 
-// $ per million tokens, from the Mac app's rate card.
-struct Rate { double input, output; };
-const QList<QPair<QString, Rate>>& rates() {
-    static const QList<QPair<QString, Rate>> r = {
-        {"claude-opus-4-8", {5, 25}}, {"claude-opus-4-7", {5, 25}}, {"claude-opus-4-6", {5, 25}},
-        {"claude-sonnet-4-6", {3, 15}}, {"claude-haiku-4-5", {1, 5}}, {"claude-fable-5", {10, 50}}};
-    return r;
-}
-
-QJsonValue estimatedCost(const QVariantMap& u) {
-    if (u.contains("reportedCostUSD")) return u.value("reportedCostUSD").toDouble();
-    const QString model = u.value("model").toString();
-    const Rate* best = nullptr;
-    QString bestKey;
-    for (const auto& [key, rate] : rates()) {
-        if (key == model) { best = &rate; break; }
-        if (model.startsWith(key) && (key.size() > bestKey.size() || (key.size() == bestKey.size() && key > bestKey))) {
-            best = &rate;
-            bestKey = key;
-        }
-    }
-    if (!best) return QJsonValue();
-    const double inR = best->input / 1e6, outR = best->output / 1e6;
-    return u.value("inputTokens").toDouble() * inR + u.value("outputTokens").toDouble() * outR +
-           u.value("cacheReadTokens").toDouble() * 0.1 * inR +
-           u.value("cacheCreation5mTokens").toDouble() * 1.25 * inR +
-           u.value("cacheCreation1hTokens").toDouble() * 2.0 * inR;
+std::optional<telemetry::TranscriptUsage> usageFrom(const QVariantMap& u) {
+    if (u.isEmpty()) return std::nullopt;
+    return telemetry::TranscriptUsage::fromJson(QJsonObject::fromVariantMap(u));
 }
 
 } // namespace
 
-Automation::Automation(QObject* parent) : QObject(parent) { g_instance = this; }
+Automation::Automation(QObject* parent) : QObject(parent), m_rates(telemetry::defaultRates()) {
+    g_instance = this;
+    // The panel's rows change with states, usage, and panes coming and going;
+    // the elapsed times change on their own, so refresh them every few seconds.
+    connect(this, &Automation::agentStatesChanged, this, &Automation::agentRowsChanged);
+    connect(this, &Automation::telemetryChanged, this, &Automation::agentRowsChanged);
+    auto* tick = new QTimer(this);
+    tick->setInterval(5000);
+    connect(tick, &QTimer::timeout, this, &Automation::agentRowsChanged);
+    tick->start();
+}
 
 Automation* Automation::instance() { return g_instance; }
 
@@ -127,7 +114,12 @@ void Automation::registerPane(TerminalView* view) {
     connect(view, &QObject::destroyed, this, [this, id] {
         m_panes.remove(id);
         m_order.removeAll(id);
+        m_lastAgentEvent.remove(id);
+        emit agentRowsChanged();
     });
+    connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
+    connect(view, &TerminalView::workingDirectoryChanged, this, &Automation::agentRowsChanged);
+    emit agentRowsChanged();
 }
 
 TerminalView* Automation::pane(const QString& id) const { return m_panes.value(id.toLower()).data(); }
@@ -155,7 +147,69 @@ QJsonObject Automation::paneInfo(TerminalView* v) const {
     return o;
 }
 
-void Automation::tabTitleChanged(const QString& tabId, const QString& title) { m_tabTitles[tabId] = title; }
+void Automation::tabTitleChanged(const QString& tabId, const QString& title) {
+    if (m_tabTitles.value(tabId) == title) return;
+    m_tabTitles[tabId] = title;
+    emit agentRowsChanged();
+}
+
+namespace {
+
+int attentionRank(const QString& state) {
+    if (state == "ready") return 3;
+    if (state == "working") return 2;
+    if (state == "done") return 1;
+    return 0;
+}
+
+} // namespace
+
+QVariantList Automation::agentRows() const {
+    QVariantList rows;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    for (TerminalView* v : panes()) {
+        const QVariantMap usage = m_telemetry.value(v->paneId());
+        const QString state = v->agentState();
+        // A pane belongs in the panel once an agent has shown up in it: it
+        // reported a state, or it reported usage.
+        if (state == "idle" && usage.isEmpty() && !m_lastAgentEvent.contains(v->paneId())) continue;
+        QVariantMap row{{"paneId", v->paneId()}, {"tabId", v->tabId()}, {"state", state},
+                        {"tab", m_tabTitles.value(v->tabId())},
+                        {"directory", QFileInfo(v->workingDirectory()).fileName()},
+                        {"sinceSeconds", qMax<qint64>(0, v->agent()->changedAt().secsTo(now))}};
+        if (const auto u = usageFrom(usage)) {
+            if (u->model) row["model"] = telemetry::shortModel(*u->model);
+            if (const auto fraction = u->contextFraction()) {
+                row["contextFraction"] = *fraction;
+                row["contextTokens"] = u->contextTokens;
+                row["contextWindow"] = u->contextWindow();
+            }
+            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) row["costUsd"] = *cost;
+            row["turns"] = u->userPrompts;
+        }
+        rows << row;
+    }
+    return rows;
+}
+
+QString Automation::nextAttentionPane(const QString& fromPaneId) const {
+    const QList<TerminalView*> all = panes();
+    const int start = int(m_order.indexOf(fromPaneId));
+    for (const QString wanted : {QStringLiteral("ready"), QStringLiteral("done")}) {
+        for (int i = 1; i <= all.size(); ++i) {
+            TerminalView* v = all[(std::max(start, 0) + i) % all.size()];
+            if (v->agentState() == wanted && v->paneId() != fromPaneId) return v->paneId();
+        }
+    }
+    return {};
+}
+
+QString Automation::tabState(const QString& tabId) const {
+    QString best = "idle";
+    for (TerminalView* v : panes())
+        if (v->tabId() == tabId && attentionRank(v->agentState()) > attentionRank(best)) best = v->agentState();
+    return best;
+}
 
 // --- events -------------------------------------------------------------------------
 
@@ -356,15 +410,10 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             QJsonObject a{{"pane_id", v->paneId()}, {"tab_id", v->tabId()},
                           {"tab", m_tabTitles.value(v->tabId())}, {"state", v->agentState()},
                           {"since_s", qMax<qint64>(0, v->agent()->changedAt().secsTo(QDateTime::currentDateTimeUtc()))}};
-            const QVariantMap t = m_telemetry.value(v->paneId());
-            QString model = t.value("model").toString();
-            if (!model.isEmpty()) {
-                model.remove(QRegularExpression("^claude-")).remove(QRegularExpression("-\\d{8}$"));
-                model.replace(QRegularExpression("(\\d)-(\\d)"), "\\1.\\2");
-                a["agent"] = model;
+            if (const auto u = usageFrom(m_telemetry.value(v->paneId()))) {
+                if (u->model) a["agent"] = telemetry::shortModel(*u->model);
+                if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) a["cost_usd"] = *cost;
             }
-            const QJsonValue cost = t.isEmpty() ? QJsonValue() : estimatedCost(t);
-            if (!cost.isNull() && !cost.isUndefined()) a["cost_usd"] = cost;
             list << a;
         }
         return c->reply(ok({{"agents", list}}));
@@ -506,12 +555,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (!isUuid(paneId)) return invalid();
         QVariantMap usage;
         if (action == "report_telemetry") {
-            const QJsonDocument t = QJsonDocument::fromJson(r.value("telemetry").toString().toUtf8());
-            if (!t.isObject()) return invalid();
-            for (const char* k : {"inputTokens", "outputTokens", "cacheReadTokens", "cacheCreation5mTokens",
-                                  "cacheCreation1hTokens", "assistantResponses", "userPrompts", "contextTokens"})
-                if (!t.object().value(k).isDouble()) return invalid();
-            usage = t.object().toVariantMap();
+            const auto parsed = telemetry::TranscriptUsage::fromJsonString(r.value("telemetry").toString().toUtf8());
+            if (!parsed) return invalid();
+            usage = parsed->toJson().toVariantMap();
             m_telemetry.insert(paneId, usage);
         } else {
             m_telemetry.remove(paneId);
@@ -529,8 +575,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                       {"turns", qint64(usage.value("userPrompts").toLongLong())}};
         if (v && !v->tabId().isEmpty()) e["tab_id"] = v->tabId();
         if (usage.contains("model")) e["model"] = usage.value("model").toString();
-        const QJsonValue cost = usage.isEmpty() ? QJsonValue() : estimatedCost(usage);
-        if (cost.isDouble()) e["cost_usd"] = cost;
+        if (const auto u = usageFrom(usage))
+            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) e["cost_usd"] = *cost;
         emit telemetryChanged(paneId);
         broadcast(e);
         return c->reply(ok());
@@ -552,4 +598,15 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return c->reply(fail("Extensions are not available in this build yet"));
 
     c->reply(fail("Unknown command: " + action));
+}
+
+void Automation::setRateOverrides(const QVariantMap& overrides) {
+    telemetry::RateCard extra;
+    for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
+        const QVariantMap r = it.value().toMap();
+        if (r.contains("input") && r.contains("output"))
+            extra.insert(it.key(), telemetry::Rate{r.value("input").toDouble(), r.value("output").toDouble()});
+    }
+    m_rates = telemetry::withOverrides(telemetry::defaultRates(), extra);
+    emit agentRowsChanged();
 }

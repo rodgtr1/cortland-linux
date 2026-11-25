@@ -22,6 +22,7 @@ class TerminalView;
 //   shot PATH         save a screenshot
 //   dump PATH         write the focused pane's visible text
 //   print TEXT        log TEXT
+//   appstate active|inactive   as if Cortland gained or lost focus
 //   eval JS           evaluate a QML expression against the root window
 //   quit
 class ScriptRunner : public QObject {

@@ -1,6 +1,7 @@
 <RCC>
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
+        <file alias="AgentsPanel.qml">AgentsPanel.qml</file>
         <file alias="PaneGrid.qml">PaneGrid.qml</file>
         <file alias="TabStrip.qml">TabStrip.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>

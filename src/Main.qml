@@ -23,7 +23,18 @@ ApplicationWindow {
     // Tab state handed to a PaneGrid when its delegate is created.
     property var pendingTabs: ({})
     property bool closingConfirmed: false
+    property bool sidebarVisible: false
     readonly property var currentGrid: grids.count > 0 ? grids.itemAt(stack.currentIndex) : null
+    // Re-read whenever agent states change (agentRows notifies on that).
+    readonly property var tabStates: {
+        automation.agentRows
+        const out = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            out.push(g ? automation.tabState(g.tabId) : "idle")
+        }
+        return out
+    }
     readonly property var tabTitles: {
         const out = []
         for (let i = 0; i < grids.count; ++i) {
@@ -159,6 +170,17 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Alt+Right"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("right") }
     Shortcut { sequence: "Ctrl+Alt+Up"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("up") }
     Shortcut { sequence: "Ctrl+Alt+Down"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.moveFocus("down") }
+    Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
+    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = true }
+    // Jump to the next agent that needs you: waiting for input first, then done.
+    Shortcut {
+        sequence: "Ctrl+Shift+J"
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            const next = automation.nextAttentionPane(automation.currentPaneId)
+            if (next.length > 0) win.focusPaneAnywhere(next)
+        }
+    }
     Instantiator {
         model: 9
         delegate: Shortcut {
@@ -181,10 +203,29 @@ ApplicationWindow {
             Layout.fillWidth: true
             visible: tabs.count > 1
             titles: win.tabTitles
+            states: win.tabStates
             currentIndex: stack.currentIndex
             onActivated: (i) => win.selectTab(i)
             onCloseRequested: (i) => win.closeTab(i)
             onNewTabRequested: win.newTab()
+        }
+
+        RowLayout {
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        spacing: 0
+
+        AgentsPanel {
+            visible: win.sidebarVisible
+            Layout.preferredWidth: 300
+            Layout.fillHeight: true
+            onActivated: (paneId) => win.focusPaneAnywhere(paneId)
+        }
+        Rectangle {
+            visible: win.sidebarVisible
+            Layout.preferredWidth: 1
+            Layout.fillHeight: true
+            color: appTheme.muted
         }
 
         StackLayout {
@@ -219,6 +260,7 @@ ApplicationWindow {
                 }
             }
         }
+        }
     }
 
     Dialog {
@@ -250,10 +292,26 @@ ApplicationWindow {
         value: win.currentGrid ? win.currentGrid.activePane : ""
     }
 
+    function focusPaneAnywhere(paneId) {
+        const i = gridIndexFor(paneId)
+        if (i < 0) return
+        selectTab(i)
+        grids.itemAt(i).focusPane(paneId)
+    }
+
     function gridIndexFor(paneId) {
         for (let i = 0; i < grids.count; ++i)
             if (grids.itemAt(i) && grids.itemAt(i).hasPane(paneId)) return i
         return -1
+    }
+
+    Connections {
+        target: notifier
+        function onActivatePane(paneId, token) {
+            win.requestActivate()
+            win.focusPaneAnywhere(paneId)
+        }
+        function onWantAttention() { win.alert(0) }
     }
 
     Connections {
@@ -269,12 +327,7 @@ ApplicationWindow {
             automation.splitDone(requestId, done ? newId : "",
                                  done ? "" : "Unable to split pane (the tab may be at its pane limit)")
         }
-        function onFocusRequested(paneId) {
-            const i = win.gridIndexFor(paneId)
-            if (i < 0) return
-            win.selectTab(i)
-            grids.itemAt(i).focusPane(paneId)
-        }
+        function onFocusRequested(paneId) { win.focusPaneAnywhere(paneId) }
         function onCloseRequested(paneId) {
             const i = win.gridIndexFor(paneId)
             if (i >= 0) grids.itemAt(i).removePane(paneId)

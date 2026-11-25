@@ -14,6 +14,7 @@
 #include "automation.h"
 #include "config.h"
 #include "ipcserver.h"
+#include "notifier.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
@@ -84,6 +85,10 @@ int main(int argc, char* argv[]) {
     Automation::setSocketPath(server.path());
     QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
     server.listen();
+    auto applyRates = [&] { automation.setRateOverrides(config.value("telemetry", "rates").toMap()); };
+    QObject::connect(&config, &Config::changed, &automation, applyRates);
+    applyRates();
+    Notifier notifier(&automation, &config);
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
@@ -102,6 +107,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("paneLayout", &paneLayout);
     engine.rootContext()->setContextProperty("session", &session);
     engine.rootContext()->setContextProperty("automation", &automation);
+    engine.rootContext()->setContextProperty("notifier", &notifier);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())

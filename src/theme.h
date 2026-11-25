@@ -50,6 +50,9 @@ public:
     QColor surface() const { return m_surface; }
     bool dark() const { return m_dark; }
     const TerminalPalette& palette() const { return m_palette; }
+    // ANSI color `index` (0-15) of the terminal palette, for UI accents that
+    // should match the theme's red, green, yellow, and so on.
+    Q_INVOKABLE QColor palette(int index) const { return m_palette.ansi.value(index, m_palette.foreground); }
 
     static QString readAccent(const QString& path);
     // Reads colors.toml into a palette, keeping `fallback` for missing keys.
