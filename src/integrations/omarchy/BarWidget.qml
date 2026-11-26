@@ -87,10 +87,16 @@ BarWidget {
     labelText: root.status.attention > 0 ? String(root.status.attention)
              : root.status.working > 0 ? String(root.status.working) : ""
     active: root.status.attention > 0
-    // Room for the count beside the icon, as the battery widget makes for its percentage.
-    slotSize: Style.bar.iconSlot * (labelText !== "" && !root.vertical ? 2 : 1)
+    // The icon's slot, plus just enough for the count beside it.
+    slotSize: Style.bar.iconSlot + (labelText !== "" && !root.vertical ? countWidth.width + Style.space(4) : 0)
     foreground: root.iconColor
     tooltipText: root.status.tooltip || "Cortland"
+    TextMetrics {
+      id: countWidth
+      font.family: button.fontFamily
+      font.pixelSize: button.fontSize
+      text: button.labelText
+    }
     onPressed: function(b) {
       if (b === Qt.LeftButton) Quickshell.execDetached([root.ctl, "attention"])
     }
