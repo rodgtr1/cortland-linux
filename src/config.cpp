@@ -184,6 +184,16 @@ restore_session = true
 # confirm_close: true | false. Asks before closing a tab or pane that is
 #   running something other than the shell.
 confirm_close = true
+# scroll_on_output: true | false. Jumps to the bottom when new output
+#   arrives while you're scrolled back.
+scroll_on_output = false
+# scroll_on_keystroke: true | false. Jumps to the bottom when you type.
+scroll_on_keystroke = true
+# mouse_autohide: true | false. Hides the pointer while typing in a pane.
+mouse_autohide = true
+# audible_bell: true | false. Plays the sound theme's bell on the terminal
+#   bell (through libcanberra, else PipeWire or PulseAudio).
+audible_bell = false
 
 [shell]
 # program: shell path; "" uses $SHELL.

@@ -254,6 +254,10 @@ Item {
             scrollbackLines: config.scrollbackLines
             clipboardWrite: config.clipboardWrite
             allowHyperlinks: config.allowHyperlinks
+            scrollOnOutput: config.scrollOnOutput
+            scrollOnKeystroke: config.scrollOnKeystroke
+            mouseAutohide: config.mouseAutohide
+            audibleBell: config.audibleBell
             shellProgram: config.shellProgram
             shellArgs: config.shellArgs
             shellIntegration: config.shellIntegration

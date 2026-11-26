@@ -1,5 +1,9 @@
 #include "terminalview.h"
 
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QMetaMethod>
 
 #include "automation.h"
@@ -189,6 +193,7 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
         if (m_clipboardWrite) QGuiApplication::clipboard()->setText(t);
     });
     connect(m_core, &TerminalCore::bell, this, &TerminalView::bell);
+    connect(m_core, &TerminalCore::bell, this, &TerminalView::ringBell);
     connect(m_core, &TerminalCore::unknownOsc, this,
             [this](const QByteArray& c) { emit unknownOsc(QString::fromUtf8(c)); });
     connect(m_core, &TerminalCore::semanticPrompt, this, &TerminalView::semanticPrompt);
@@ -701,7 +706,8 @@ bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
         qInfo() << "key" << e->key() << e->modifiers() << "action" << int(action) << "->" << bytes;
     if (bytes.isEmpty()) return action == GHOSTTY_KEY_ACTION_RELEASE || key != GHOSTTY_KEY_UNIDENTIFIED;
     if (action != GHOSTTY_KEY_ACTION_RELEASE) {
-        if (!m_scroll.atBottom()) m_core->scrollToBottom();
+        if (m_scrollOnKeystroke && !m_scroll.atBottom()) m_core->scrollToBottom();
+        hidePointerWhileTyping();
         resetBlink();
         userInput(bytes);
     }
@@ -767,7 +773,8 @@ void TerminalView::inputMethodEvent(QInputMethodEvent* e) {
         QByteArray bytes = m_core->encodeKey(GHOSTTY_KEY_UNIDENTIFIED, 0, GHOSTTY_KEY_ACTION_PRESS,
                                              e->commitString(), 0);
         if (bytes.isEmpty()) bytes = e->commitString().toUtf8();
-        if (!m_scroll.atBottom()) m_core->scrollToBottom();
+        if (m_scrollOnKeystroke && !m_scroll.atBottom()) m_core->scrollToBottom();
+        hidePointerWhileTyping();
         userInput(bytes);
         m_pty->write(bytes);
         resetBlink();
@@ -922,8 +929,19 @@ void TerminalView::mouseReleaseEvent(QMouseEvent* e) {
     }
 }
 
+void TerminalView::hidePointerWhileTyping() {
+    if (!m_mouseAutohide || m_pointerHidden || !isUnderMouse()) return;
+    m_pointerHidden = true;
+    m_pointerHiddenAt = mapFromGlobal(QCursor::pos());
+    setCursor(Qt::BlankCursor);
+}
+
 void TerminalView::hoverMoveEvent(QHoverEvent* e) {
     // Hover motion is never reported (see reportMouse).
+    if (m_pointerHidden) {
+        if ((e->position() - m_pointerHiddenAt).manhattanLength() < 2) return;
+        m_pointerHidden = false;
+    }
     bool overLink = false;
     if ((e->modifiers() & Qt::ControlModifier) && m_allowHyperlinks) {
         const QPoint cell = cellAt(e->position());
@@ -1155,6 +1173,7 @@ void TerminalView::handleOutput(const QByteArray& data) {
     } else {
         m_core->feed(data);
     }
+    if (m_scrollOnOutput && !m_scroll.atBottom()) m_core->scrollToBottom();
 
     const QString text = m_decoder(data);
     m_raw += text;
@@ -1336,4 +1355,21 @@ void TerminalView::reportAgentStatus(const QString& token, int protocolVersion) 
 void TerminalView::dismissNotice() {
     m_notice.clear();
     emit noticeChanged();
+}
+
+// `[behavior] audible_bell`: the sound theme's bell through libcanberra,
+// else the freedesktop bell file through PipeWire or PulseAudio. At most a
+// few a second, so a runaway program can't machine-gun it.
+void TerminalView::ringBell() {
+    if (!m_audibleBell) return;
+    static QElapsedTimer last;
+    if (last.isValid() && last.elapsed() < 250) return;
+    last.start();
+    static const QString file = QStringLiteral("/usr/share/sounds/freedesktop/stereo/bell.oga");
+    if (!QStandardPaths::findExecutable("canberra-gtk-play").isEmpty())
+        QProcess::startDetached("canberra-gtk-play", {"-i", "bell", "-d", "Cortland"});
+    else if (QFileInfo::exists(file) && !QStandardPaths::findExecutable("pw-play").isEmpty())
+        QProcess::startDetached("pw-play", {file});
+    else if (QFileInfo::exists(file) && !QStandardPaths::findExecutable("paplay").isEmpty())
+        QProcess::startDetached("paplay", {file});
 }

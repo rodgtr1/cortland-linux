@@ -371,6 +371,24 @@ Dialog {
                             Label { text: qsTr("lines (-1 for unlimited)"); opacity: 0.6 }
                         }
 
+                        Heading { text: qsTr("Scrolling, pointer, and bell") }
+                        Check {
+                            section: "behavior"; key: "scroll_on_keystroke"; fallback: true
+                            text: qsTr("Jump to the bottom when typing")
+                        }
+                        Check {
+                            section: "behavior"; key: "scroll_on_output"; fallback: false
+                            text: qsTr("Jump to the bottom when new output arrives")
+                        }
+                        Check {
+                            section: "behavior"; key: "mouse_autohide"; fallback: true
+                            text: qsTr("Hide the pointer while typing")
+                        }
+                        Check {
+                            section: "behavior"; key: "audible_bell"; fallback: false
+                            text: qsTr("Play a sound on the terminal bell")
+                        }
+
                         Heading { text: qsTr("Links and clipboard") }
                         Check {
                             section: "behavior"; key: "allow_hyperlinks"; fallback: true

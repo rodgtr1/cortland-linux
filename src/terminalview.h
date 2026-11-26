@@ -62,6 +62,11 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString cursorShape READ cursorShape WRITE setCursorShape)
     Q_PROPERTY(qreal backgroundOpacity READ backgroundOpacity WRITE setBackgroundOpacity)
     Q_PROPERTY(bool clipboardWrite MEMBER m_clipboardWrite)
+    // [behavior] keys, as on the Mac.
+    Q_PROPERTY(bool scrollOnOutput MEMBER m_scrollOnOutput)
+    Q_PROPERTY(bool scrollOnKeystroke MEMBER m_scrollOnKeystroke)
+    Q_PROPERTY(bool mouseAutohide MEMBER m_mouseAutohide)
+    Q_PROPERTY(bool audibleBell MEMBER m_audibleBell)
     Q_PROPERTY(bool allowHyperlinks MEMBER m_allowHyperlinks)
     Q_PROPERTY(bool boldIsBright READ boldIsBright WRITE setBoldIsBright)
     Q_PROPERTY(QString shellProgram MEMBER m_shellProgram)
@@ -323,6 +328,16 @@ private:
     qreal m_opacity = 1.0;
     bool m_dimmed = false;
     bool m_clipboardWrite = true;
+    bool m_scrollOnOutput = false;
+    bool m_scrollOnKeystroke = true;
+    bool m_mouseAutohide = true;
+    bool m_audibleBell = false;
+    // The pointer is hidden while typing, until the mouse really moves (Qt
+    // re-sends hover events at the same spot when the scene changes).
+    bool m_pointerHidden = false;
+    QPointF m_pointerHiddenAt;
+    void hidePointerWhileTyping();
+    void ringBell();
     bool m_allowHyperlinks = true;
     bool m_boldIsBright = false;
     QString m_shellProgram;
