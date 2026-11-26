@@ -9,6 +9,7 @@
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QThread>
 
 static const QStringList kPluginFiles{"manifest.json", "BarWidget.qml"};
 
@@ -97,11 +98,14 @@ bool Integrations::writePlugin() {
     return wrote;
 }
 
-void Integrations::runOmarchy(const QStringList& args) {
-    if (!m_omarchyShell) return;
+int Integrations::runOmarchy(const QStringList& args, QString* output) {
+    if (!m_omarchyShell) return 0;
     QProcess p;
+    p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(args.first(), args.mid(1));
-    p.waitForFinished(8000);
+    if (!p.waitForFinished(8000)) return -1;
+    if (output) *output = QString::fromUtf8(p.readAll()).trimmed();
+    return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
 }
 
 bool Integrations::installBarWidget() {
@@ -112,7 +116,20 @@ bool Integrations::installBarWidget() {
         return false;
     }
     runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
-    runOmarchy({"omarchy", "plugin", "enable", kPluginId, "right"});
+    // The shell rescans in the background, so the new plugin isn't known
+    // for a moment; keep asking until it is.
+    QString output;
+    int code = -1;
+    for (int attempt = 0; attempt < 20 && code != 0; ++attempt) {
+        if (attempt > 0) QThread::msleep(250);
+        code = runOmarchy({"omarchy", "plugin", "enable", kPluginId, "right"}, &output);
+    }
+    if (code != 0) {
+        setResult(tr("The widget is installed but Omarchy didn't enable it (%1). Run: omarchy plugin enable %2")
+                      .arg(output.isEmpty() ? tr("no answer") : output, kPluginId),
+                  {});
+        return false;
+    }
     setResult({}, tr("Added to the right side of your bar."));
     return true;
 }
@@ -184,7 +201,7 @@ QString Integrations::waybarModule() const {
                "\"custom/cortland\": {\n"
                "    \"exec\": \"%1 status --follow\",\n"
                "    \"return-type\": \"json\",\n"
-               "    \"format\": \"\U000F06A9 {}\",\n"
+               "    \"format\": \"\U000F018D {}\",\n"
                "    \"on-click\": \"%1 attention\",\n"
                "    \"tooltip\": true\n"
                "}")

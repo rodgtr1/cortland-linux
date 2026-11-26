@@ -47,12 +47,11 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    // nf-md-robot
-    text: "󰚩"
+    // nf-md-console: Cortland is a terminal (Omarchy's Agents widget has the robot)
+    text: "\udb80\udd8d"
     labelText: root.status.attention > 0 ? String(root.status.attention)
              : root.status.working > 0 ? String(root.status.working) : ""
     active: root.status.attention > 0
-    dimmed: !root.busy
     slotSize: Style.bar.statusSlot
     tooltipText: root.status.tooltip || "Cortland"
     onPressed: function(b) {

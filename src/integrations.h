@@ -83,7 +83,9 @@ signals:
 
 private:
     bool writePlugin();
-    void runOmarchy(const QStringList& args);
+    // Runs an Omarchy command (when Omarchy is here): its exit code, -1 when
+    // it didn't finish, 0 when there's no Omarchy; `output` gets what it said.
+    int runOmarchy(const QStringList& args, QString* output = nullptr);
     void setResult(const QString& error, const QString& message);
 
     QString m_home;
