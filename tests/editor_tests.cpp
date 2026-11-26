@@ -210,6 +210,26 @@ private slots:
         QCOMPARE(colorAt(2, 4), QColor(Qt::cyan));
     }
 
+    // A long file is colored down to its last line, from one query over the
+    // whole document.
+    void longFilesAreColoredThroughout() {
+        QString text = "package main\n";
+        for (int i = 0; i < 3000; ++i) text += QString("func f%1() int { return %1 }\n").arg(i);
+        QTextDocument doc;
+        SyntaxHighlighter h;
+        h.setColors({Qt::white, Qt::gray, Qt::magenta, Qt::green, Qt::cyan, Qt::blue, Qt::yellow, {}});
+        h.setExtension("go");
+        h.attach(&doc);
+        doc.setPlainText(text);
+        const auto colored = [&](int blockNumber) {
+            const QTextBlock b = doc.findBlockByNumber(blockNumber);
+            return !b.layout()->formats().isEmpty();
+        };
+        QVERIFY(colored(doc.blockCount() - 2));
+        QVERIFY(colored(1));
+        QVERIFY(colored(1500));
+    }
+
     void highlighterKeepsTheMirrorThroughBlockEdits() {
         QTextDocument doc;
         SyntaxHighlighter h;

@@ -582,9 +582,14 @@ them up between phases.
       explicit background.
 - [ ] Built-in editor: search results don't yet carry the search term
       into the editor to highlight it, as the Mac does; the find bar does.
-- [ ] Built-in editor: opening a very large file is slow (about 0.9 s for
-      24,000 lines, most of it Qt laying out and coloring every line up
-      front); editing it is fine (about 15 ms an edit).
+- [ ] Built-in editor: opening a very large file takes about 0.8 s for
+      24,000 lines (was 0.9; one tree-sitter query now serves the whole
+      document). What's left is Qt's own: about 0.3 s laying out the text
+      and the rest QSyntaxHighlighter applying formats line by line.
+      Coloring in slices after opening was tried and doesn't help: the
+      TextEdit's cost per recolored line grows with the document (about
+      3 ms a line here). Going further means a custom text view. Editing
+      is fine (about 15 ms an edit).
 - [ ] Rebindable shortcuts (`[keybindings]` in `config.toml`); neither app
       has them yet.
 - [x] ~~Audit of finished items against the Mac (2026-11-25)~~, all fixed:

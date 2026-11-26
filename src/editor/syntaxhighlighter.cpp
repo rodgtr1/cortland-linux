@@ -108,6 +108,16 @@ void SyntaxHighlighter::onContentsChange(int position, int removed, int added) {
         return;
     }
     const QList<syntax::Range> changed = m_tree->edit(position, removedClamped, text);
+    // QSyntaxHighlighter recolors the inserted lines right after this; for a
+    // big insertion, one query over the document serves them all.
+    if (text.size() > 20000) {
+        m_bulkSpans = m_tree->spans(0, int(m_tree->text().size()));
+        m_bulkValid = true;
+        QTimer::singleShot(0, this, [this] {
+            m_bulkValid = false;
+            m_bulkSpans.clear();
+        });
+    }
     // QSyntaxHighlighter recolors the edited lines itself; the rest of what
     // the parse changed is recolored once this edit is through.
     for (const syntax::Range& r : changed)
@@ -148,7 +158,14 @@ void SyntaxHighlighter::highlightBlock(const QString& text) {
     if (m_tooLarge) return;
     const int base = currentBlock().position();
     QList<Span> spans;
-    if (m_tree && m_tree->parsed()) {
+    if (m_bulkValid) {
+        // The spans touching this line, clipped to it.
+        const int end = base + int(text.size());
+        auto it = std::lower_bound(m_bulkSpans.cbegin(), m_bulkSpans.cend(), base,
+                                   [](const Span& s, int pos) { return s.end <= pos; });
+        for (; it != m_bulkSpans.cend() && it->start < end; ++it)
+            spans << Span{std::max(it->start, base) - base, std::min(it->end, end) - base, it->role};
+    } else if (m_tree && m_tree->parsed()) {
         spans = m_tree->spans(base, base + int(text.size()));
         for (Span& s : spans) {
             s.start -= base;

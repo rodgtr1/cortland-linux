@@ -65,4 +65,9 @@ private:
     QList<syntax::Range> m_pendingChanged;
     bool m_flushQueued = false;
     bool m_tooLarge = false;
+    // After a big change (a file opening), the whole document's spans from
+    // one query, which the recoloring that follows reads line by line rather
+    // than querying each of thousands of lines. Dropped once it has run.
+    QList<syntax::Span> m_bulkSpans;
+    bool m_bulkValid = false;
 };
