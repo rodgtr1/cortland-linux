@@ -51,7 +51,7 @@ Rectangle {
             // A stem forking into two straight arms, each ending in a
             // corner arrowhead lined up with it.
             d: "M12 21v-7L5.5 7.5M12 14l6.5-6.5"
-               + "M5 11.5V7h4.5M19 11.5V7h-4.5"
+               + "M5 10.5V7h3.5M19 10.5V7h-3.5"
         },
         {
             id: "hosts", tip: qsTr("Hosts (Ctrl+Shift+H)"), box: 24,
