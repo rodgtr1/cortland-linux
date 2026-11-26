@@ -30,6 +30,7 @@ HEADERS += \
     ../src/translator.h \
     ../src/worktrees.h \
     ../src/integrations.h \
+    ../src/sessioncosts.h \
     ../src/editor/editortext.h \
     ../src/reviewcomments.h \
     ../src/gitdiff.h \
@@ -59,6 +60,7 @@ SOURCES += \
     ../tools/ipcclient.cpp \
     ../tools/mcpcatalog.cpp \
     ../src/integrations.cpp \
+    ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \
     ../src/reviewcomments.cpp \
     ../src/gitdiff.cpp \

@@ -31,6 +31,7 @@
 #include "worktrees.h"
 #include "mcpcatalog.h"
 #include "integrations.h"
+#include "sessioncosts.h"
 #include "barstatus.h"
 
 class CortlandTests : public QObject {
@@ -1218,6 +1219,33 @@ private slots:
         QVERIFY(f.open(QIODevice::ReadOnly));
         const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
         QCOMPARE(lines.mid(lines.size() - 2), (QStringList{"cortland.desktop", "foot.desktop"}));
+    }
+
+    // The Mac's SessionCostRecord line: sorted keys, ISO-8601 time, costUSD
+    // left out for a model with no known rate, totals summed.
+    void sessionCostLine() {
+        const QDateTime when = QDateTime::fromString("2026-11-25T23:01:02Z", Qt::ISODate);
+        const QByteArray line = sessioncosts::recordLine(
+            when, {{"api", QString("claude-opus-5-5"), 1200, 0.25}, {"web · pane 2", std::nullopt, 300, std::nullopt}});
+        QCOMPARE(line, QByteArray("{\"tabs\":[{\"costUSD\":0.25,\"model\":\"claude-opus-5-5\",\"title\":\"api\",\"tokens\":1200},"
+                                  "{\"title\":\"web · pane 2\",\"tokens\":300}],\"timestamp\":\"2026-11-25T23:01:02Z\","
+                                  "\"totalCostUSD\":0.25,\"totalTokens\":1500}"));
+    }
+
+    void sessionCostHistoryKeepsTheNewest() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/sub/session-costs.jsonl";
+        const QDateTime t0 = QDateTime::currentDateTimeUtc();
+        QCOMPARE(sessioncosts::append(path, t0, {}), QString());
+        QVERIFY(!QFileInfo::exists(path));  // nothing billed, nothing written
+        for (int i = 0; i < 5; ++i)
+            QCOMPARE(sessioncosts::append(path, t0, {{QString("tab %1").arg(i), std::nullopt, i, std::nullopt}}, 3), QString());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QList<QByteArray> lines = f.readAll().trimmed().split('\n');
+        QCOMPARE(lines.size(), 3);
+        QVERIFY(lines.first().contains("tab 2"));
+        QVERIFY(lines.last().contains("tab 4"));
     }
 
     void integrationsAreOfferedOnce() {

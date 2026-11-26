@@ -150,6 +150,10 @@ ApplicationWindow {
 
     function removeTab(i) {
         if (i < 0 || i >= tabs.count) return
+        // Its agents' spending goes in the cost history before it's gone
+        // (the last tab's at quit, which follows).
+        const closing = grids.itemAt(i)
+        if (closing && win.recordsCosts && tabs.count > 1) automation.recordTabCosts(closing.tabId)
         tabs.remove(i)
         if (tabs.count === 0) {
             saveSession()
@@ -954,9 +958,14 @@ ApplicationWindow {
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
+    // Test runs keep their hands off the real cost history.
+    readonly property bool recordsCosts: !launch.scripted || launch.sessionTest
     Connections {
         target: Qt.application
-        function onAboutToQuit() { win.saveSession() }
+        function onAboutToQuit() {
+            win.saveSession()
+            if (win.recordsCosts) automation.recordAllCosts()
+        }
     }
 
     // --- control socket -----------------------------------------------------------

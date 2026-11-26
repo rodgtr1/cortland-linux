@@ -93,6 +93,10 @@ public:
     // A failed command marks its pane until the person visits it or the
     // pane's next command succeeds.
     Q_INVOKABLE void acknowledgeFailure(const QString& paneId);
+    // Session cost history (sessioncosts.h): the agent spending of one
+    // tab's panes, before the tab closes, or of every open tab, at quit.
+    Q_INVOKABLE void recordTabCosts(const QString& tabId);
+    Q_INVOKABLE void recordAllCosts();
     // Whether the pane's most recent command exited non-zero, for the tab's ✗.
     Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastExit.value(paneId, 0) != 0; }
     // The next pane needing attention after `fromPaneId`: waiting for input

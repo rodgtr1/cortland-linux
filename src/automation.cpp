@@ -6,6 +6,7 @@
 #include "ipcserver.h"
 #include "agentmail.h"
 #include "panenames.h"
+#include "sessioncosts.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 #include "worktrees.h"
@@ -326,6 +327,50 @@ void Automation::setTabOrder(const QStringList& order) {
     if (order == m_tabOrder) return;
     m_tabOrder = order;
     emit agentRowsChanged();
+}
+
+// The billed panes of the tabs in `tabIds` (all tabs when empty), one entry
+// each, titled by their tab ("api · pane 2" when a tab has several).
+static QList<sessioncosts::TabCost> costsOf(const QList<TerminalView*>& all, const QStringList& tabIds,
+                                            const QHash<QString, QVariantMap>& telemetryByPane,
+                                            const QHash<QString, QString>& tabTitles,
+                                            const telemetry::RateCard& rates) {
+    QList<sessioncosts::TabCost> out;
+    QStringList tabs = tabIds;
+    if (tabs.isEmpty())
+        for (TerminalView* v : all)
+            if (!tabs.contains(v->tabId())) tabs << v->tabId();
+    for (const QString& tab : tabs) {
+        QList<TerminalView*> panes;
+        for (TerminalView* v : all)
+            if (v->tabId() == tab) panes << v;
+        QList<std::pair<int, telemetry::TranscriptUsage>> billed;
+        for (int i = 0; i < panes.size(); ++i)
+            if (const auto u = usageFrom(telemetryByPane.value(panes[i]->paneId())); u && u->assistantResponses > 0)
+                billed << std::pair{i, *u};
+        for (const auto& [index, u] : billed) {
+            sessioncosts::TabCost c;
+            c.title = tabTitles.value(tab);
+            if (billed.size() > 1) c.title += QStringLiteral(" · pane %1").arg(index + 1);
+            if (u.model) c.model = *u.model;
+            c.tokens = u.totalTokens();
+            c.costUSD = telemetry::estimatedCostUSD(u, rates);
+            out << c;
+        }
+    }
+    return out;
+}
+
+void Automation::recordTabCosts(const QString& tabId) {
+    const auto costs = costsOf(panes(), {tabId}, m_telemetry, m_tabTitles, m_rates);
+    const QString error = sessioncosts::append(sessioncosts::defaultPath(), QDateTime::currentDateTimeUtc(), costs);
+    if (!error.isEmpty()) qWarning() << "Couldn't record session costs:" << error;
+}
+
+void Automation::recordAllCosts() {
+    const auto costs = costsOf(panes(), {}, m_telemetry, m_tabTitles, m_rates);
+    const QString error = sessioncosts::append(sessioncosts::defaultPath(), QDateTime::currentDateTimeUtc(), costs);
+    if (!error.isEmpty()) qWarning() << "Couldn't record session costs:" << error;
 }
 
 void Automation::acknowledgeFailure(const QString& paneId) {
