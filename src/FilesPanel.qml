@@ -20,11 +20,6 @@ Item {
 
     function focusTree() { list.forceActiveFocus() }
 
-    function svg(body, color, width) {
-        return "data:image/svg+xml;utf8," + encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + color
-            + '" stroke-width="' + (width || 1.8) + '" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
-    }
     readonly property string folderIcon: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
     readonly property string folderOpenIcon: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v1"/><path d="M3 7v10a2 2 0 0 0 2 2h12.5a2 2 0 0 0 1.9-1.4l1.8-5.6a1 1 0 0 0-1-1.3H7.4a2 2 0 0 0-1.9 1.4L3 19"/>'
     readonly property string fileIcon: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>'
@@ -67,13 +62,14 @@ Item {
         signal clicked()
         width: 24
         height: 24
-        Image {
+        VectorIcon {
             id: ibImage
             anchors.centerIn: parent
             width: 16
             height: 16
-            sourceSize: Qt.size(32, 32)
-            source: panel.svg(ib.body, ib.on || ibHover.hovered ? appTheme.foreground : appTheme.overlay0, 2)
+            svg: ib.body
+            color: ib.on || ibHover.hovered ? appTheme.foreground : appTheme.overlay0
+            strokeWidth: 2
             RotationAnimation on rotation {
                 running: ib.spinning
                 from: 0; to: 360; duration: 900; loops: Animation.Infinite
@@ -191,27 +187,27 @@ Item {
                 }
             }
 
-            Image {
+            VectorIcon {
                 id: chevron
                 x: 6 + row.depth * Math.round(14 * config.sidebarTextScale)
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.round(12 * config.sidebarTextScale)
                 height: Math.round(12 * config.sidebarTextScale)
                 visible: row.isDirectory
-                sourceSize: Qt.size(24, 24)
-                source: panel.svg('<path d="M9 6l6 6-6 6"/>', appTheme.overlay0, 2.4)
+                svg: '<path d="M9 6l6 6-6 6"/>'
+                color: appTheme.overlay0
+                strokeWidth: 2.4
                 rotation: row.expanded ? 90 : 0
             }
-            Image {
+            VectorIcon {
                 id: icon
                 x: chevron.x + Math.round(15 * config.sidebarTextScale)
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.round(15 * config.sidebarTextScale)
                 height: Math.round(15 * config.sidebarTextScale)
-                sourceSize: Qt.size(30, 30)
                 opacity: row.ignored ? 0.4 : row.hidden ? 0.55 : 1
-                source: panel.svg(row.isDirectory ? (row.expanded ? panel.folderOpenIcon : panel.folderIcon) : panel.fileIcon,
-                                  row.isDirectory ? appTheme.accent : appTheme.subtext0)
+                svg: row.isDirectory ? (row.expanded ? panel.folderOpenIcon : panel.folderIcon) : panel.fileIcon
+                color: row.isDirectory ? appTheme.accent : appTheme.subtext0
             }
             Text {
                 anchors.left: icon.right

@@ -195,17 +195,14 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             width: 24
             height: Math.round(24 * config.sidebarTextScale)
-            Image {
+            VectorIcon {
                 id: refreshIcon
                 anchors.centerIn: parent
                 width: 16
                 height: 16
-                sourceSize: Qt.size(32, 32)
-                source: "data:image/svg+xml;utf8," + encodeURIComponent(
-                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="'
-                    + (refreshHover.hovered ? appTheme.foreground : appTheme.overlay0)
-                    + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
-                    + '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>')
+                svg: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'
+                color: refreshHover.hovered ? appTheme.foreground : appTheme.overlay0
+                strokeWidth: 2
                 RotationAnimation on rotation {
                     running: gitModel.loading
                     from: 0; to: 360; duration: 900; loops: Animation.Infinite

@@ -73,11 +73,6 @@ Dialog {
         }
     }
 
-    function svg(body, color) {
-        return "data:image/svg+xml;utf8," + encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + color
-            + '" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
-    }
     function num(section, key, fallback) {
         const v = Number(config.value(section, key, fallback))
         return isNaN(v) ? fallback : v
@@ -243,13 +238,13 @@ Dialog {
                         height: 34
                         radius: Math.min(6, appTheme.radius)
                         color: current ? appTheme.surface0 : navHover.hovered ? Qt.lighter(appTheme.mantle, 1.3) : "transparent"
-                        Image {
+                        VectorIcon {
                             x: 12
                             anchors.verticalCenter: parent.verticalCenter
                             width: 18
                             height: 18
-                            sourceSize: Qt.size(36, 36)
-                            source: dialog.svg(navItem.modelData.icon, navItem.current ? appTheme.accent : appTheme.overlay0)
+                            svg: navItem.modelData.icon
+                            color: navItem.current ? appTheme.accent : appTheme.overlay0
                         }
                         Label {
                             x: 42

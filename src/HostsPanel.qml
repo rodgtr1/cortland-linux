@@ -14,11 +14,6 @@ Item {
     onShownChanged: if (shown) refresh()
     Component.onCompleted: refresh()
 
-    function svg(body, color) {
-        return "data:image/svg+xml;utf8," + encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + color
-            + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
-    }
     readonly property real ts: config.sidebarTextScale
 
     Item {
@@ -39,13 +34,13 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             width: 24
             height: 24
-            Image {
+            VectorIcon {
                 anchors.centerIn: parent
                 width: 16
                 height: 16
-                sourceSize: Qt.size(32, 32)
-                source: panel.svg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
-                                  refreshHover.hovered ? appTheme.foreground : appTheme.overlay0)
+                svg: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'
+                color: refreshHover.hovered ? appTheme.foreground : appTheme.overlay0
+                strokeWidth: 2
             }
             HoverHandler { id: refreshHover; cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: panel.refresh() }
@@ -84,14 +79,15 @@ Item {
             ToolTip.delay: 800
             ToolTip.text: qsTr("Double-click to connect to %1").arg(row.modelData.alias)
 
-            Image {
+            VectorIcon {
                 id: icon
                 x: 12
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.round(14 * panel.ts)
                 height: width
-                sourceSize: Qt.size(28, 28)
-                source: panel.svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>', appTheme.accent)
+                svg: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>'
+                color: appTheme.accent
+                strokeWidth: 2
             }
             Column {
                 anchors.left: icon.right

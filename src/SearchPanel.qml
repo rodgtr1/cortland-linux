@@ -36,15 +36,14 @@ Item {
             radius: Math.min(5, appTheme.radius)
             color: appTheme.background
             border.color: field.activeFocus ? appTheme.accent : appTheme.surface0
-            Image {
+            VectorIcon {
                 x: 8
                 anchors.verticalCenter: parent.verticalCenter
                 width: 14
                 height: 14
-                sourceSize: Qt.size(28, 28)
-                source: "data:image/svg+xml;utf8," + encodeURIComponent(
-                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + appTheme.overlay0
-                    + '" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>')
+                svg: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>'
+                color: appTheme.overlay0
+                strokeWidth: 2
             }
             Text {
                 x: field.leftPadding

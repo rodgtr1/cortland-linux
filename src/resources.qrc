@@ -24,6 +24,7 @@
         <file alias="SessionsPanel.qml">SessionsPanel.qml</file>
         <file alias="EditorPane.qml">EditorPane.qml</file>
         <file alias="ThemedDialog.qml">ThemedDialog.qml</file>
+        <file alias="VectorIcon.qml">VectorIcon.qml</file>
         <file alias="editor/queries/swift.scm">editor/queries/swift.scm</file>
         <file alias="editor/queries/go.scm">editor/queries/go.scm</file>
         <file alias="editor/queries/rust.scm">editor/queries/rust.scm</file>

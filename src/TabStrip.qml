@@ -100,17 +100,15 @@ Rectangle {
                         font.pixelSize: 10
                         font.bold: true
                     }
-                    Image {
+                    VectorIcon {
                         visible: tab.info.worktree === true
                         anchors.verticalCenter: parent.verticalCenter
                         width: 9
                         height: 9
-                        sourceSize: Qt.size(18, 18)
-                        source: "data:image/svg+xml;utf8," + encodeURIComponent(
-                            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="'
-                            + appTheme.overlay0 + '" stroke-width="2.4" stroke-linecap="round"><circle cx="6" cy="5" r="2.2"/>'
-                            + '<circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/>'
-                            + '<path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/></svg>')
+                        svg: '<circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/>'
+                             + '<path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/>'
+                        color: appTheme.overlay0
+                        strokeWidth: 2.4
                     }
                     Text {
                         id: title

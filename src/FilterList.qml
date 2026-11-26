@@ -46,11 +46,6 @@ Popup {
         close()
         activated(i)
     }
-    function svg(body, color) {
-        return "data:image/svg+xml;utf8," + encodeURIComponent(
-            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="' + color
-            + '" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' + body + '</svg>')
-    }
 
     Connections {
         target: list
@@ -76,13 +71,13 @@ Popup {
             radius: Math.min(6, appTheme.radius)
             color: appTheme.background
             border.color: field.activeFocus ? appTheme.accent : appTheme.surface0
-            Image {
+            VectorIcon {
                 x: 11
                 anchors.verticalCenter: parent.verticalCenter
                 width: 16
                 height: 16
-                sourceSize: Qt.size(32, 32)
-                source: popup.svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>', appTheme.overlay0)
+                svg: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>'
+                color: appTheme.overlay0
             }
             Text {
                 id: placeholderText
@@ -148,15 +143,15 @@ Popup {
                 onTapped: { list.currentIndex = row.index; popup.activateCurrent() }
             }
 
-            Image {
+            VectorIcon {
                 id: rowIcon
                 visible: row.icon.length > 0
                 x: 10
                 anchors.verticalCenter: parent.verticalCenter
                 width: visible ? 18 : 0
                 height: 18
-                sourceSize: Qt.size(36, 36)
-                source: visible ? popup.svg(row.icon, row.current ? appTheme.accent : appTheme.subtext0) : ""
+                svg: row.icon
+                color: row.current ? appTheme.accent : appTheme.subtext0
             }
             Text {
                 id: titleText
