@@ -113,7 +113,7 @@ bool Integrations::installBarWidget() {
     }
     runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
     runOmarchy({"omarchy", "plugin", "enable", kPluginId, "right"});
-    setResult({}, tr("The Cortland widget is in the bar. Drag it to move it; remove it here."));
+    setResult({}, tr("Added to the right side of your bar."));
     return true;
 }
 

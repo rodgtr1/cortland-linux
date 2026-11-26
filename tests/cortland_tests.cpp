@@ -1131,7 +1131,7 @@ private slots:
     void strippersMatchTheirPatterns() {
         static const QRegularExpression csi(QStringLiteral("\x1b\\[[0-9;?]*[ -/]*[@-~]"));
         static const QRegularExpression osc(QStringLiteral("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)"));
-        const QString alphabet = QStringLiteral("\x1b\x1b\x1b[[]]\x07\;?0 9/@~mAaé\n");
+        const QString alphabet = QStringLiteral("\x1b\x1b\x1b[[]]\x07\\;?0 9/@~mAaé\n");
         QRandomGenerator rng(42);
         for (int round = 0; round < 20000; ++round) {
             QString s;

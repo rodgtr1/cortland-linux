@@ -149,7 +149,7 @@ private:
     void deliver(const QString& paneId, const QString& envelope);
     void flushOutbox(const QString& paneId);
     // Something happened to a worker that its lead may be waiting on.
-    void childEvent(const QString& childId, QJsonObject event);
+    void workerEvent(const QString& childId, QJsonObject event);
     void onPaneFinished(TerminalView* view, int exitCode);
     void waitChildren(IpcConnection* c, const QString& lead, int timeoutMs);
     // pane_split's work, shared with task_spawn (`worker`: "task worker-id"

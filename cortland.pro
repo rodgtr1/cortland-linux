@@ -2,6 +2,7 @@
 QT += core gui qml quick quickcontrols2 dbus concurrent
 # The test driver delivers keys through the window-system path (QPA).
 QT += gui-private
+CONFIG += no_private_qt_headers_warning
 CONFIG += c++20 release
 TARGET = cortland
 TEMPLATE = app

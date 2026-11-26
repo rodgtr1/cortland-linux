@@ -123,7 +123,7 @@ int main(int argc, char* argv[]) {
     AgentInstaller agentInstaller;
     if (parser.isSet(hooksOpt)) {
         int failures = 0;
-        for (const QString agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")}) {
+        for (const QString& agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")}) {
             if (!agentInstaller.detected(agent)) {
                 printf("%s: not detected, skipped\n", qPrintable(agent));
                 continue;

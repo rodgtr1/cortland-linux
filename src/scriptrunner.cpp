@@ -76,9 +76,9 @@ void ScriptRunner::next() {
             const QString what = arg.section(' ', 2);
             if (what.startsWith("image:")) md.setImageData(QImage(what.mid(6)));
             else md.setUrls({QUrl::fromLocalFile(what)});
-            QDragEnterEvent enter(p.toPoint(), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QDragEnterEvent enter(p, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &enter);
-            QDragMoveEvent move(p.toPoint(), Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
+            QDragMoveEvent move(p, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &move);
             QDropEvent drop(p, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &drop);

@@ -56,7 +56,8 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
         for (QByteArray& e : envStorage) putenv(e.data());
         if (!cwd.isEmpty() && chdir(cwd.constData()) != 0) {
             const char* home = getenv("HOME");
-            if (home) chdir(home);
+            // Where the shell starts if even home is gone doesn't matter.
+            if (home) [[maybe_unused]] const int ignored = chdir(home);
         }
         // Children start with default signal handling, whatever Qt set up.
         signal(SIGPIPE, SIG_DFL);

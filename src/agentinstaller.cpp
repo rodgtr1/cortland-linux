@@ -284,7 +284,7 @@ void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
     if (QFileInfo(dir).isSymLink()) return;
     // A refresh is not an install: only maintain a copy an install put there.
     if (refreshOnly && !QFileInfo(dir).isDir()) return;
-    for (const QString file : {QStringLiteral("SKILL.md"), QStringLiteral("agents/openai.yaml")}) {
+    for (const QString& file : {QStringLiteral("SKILL.md"), QStringLiteral("agents/openai.yaml")}) {
         QFile res(":/agents/cortland-panes/" + file);
         if (!res.open(QIODevice::ReadOnly)) continue;
         // Best effort: the hooks are what the install promises, and a skill
@@ -319,7 +319,7 @@ bool AgentInstaller::install(const QString& agent) {
 void AgentInstaller::refresh() {
     // Only for integrations that already exist: a launch never creates one.
     bool any = false;
-    for (const QString agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
+    for (const QString& agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
         if (installed(agent)) any = true;
     if (!any) return;
     if (!installHelpers()) {
@@ -329,7 +329,7 @@ void AgentInstaller::refresh() {
     if (installed("claude")) installClaude();
     if (installed("codex")) installCodex();
     if (installed("pi")) installPi();
-    for (const QString agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
+    for (const QString& agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
         if (installed(agent)) installSkill(agent, true);
     emit changed();
 }

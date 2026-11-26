@@ -509,7 +509,7 @@ void Automation::onAgentState(TerminalView* view) {
     // wait. (A worker whose program ended reports that as its exit instead.)
     if (m_parentOf.contains(view->paneId()) && view->running() &&
         (view->agentState() == "done" || view->agentState() == "ready"))
-        childEvent(view->paneId(), {{"type", "agent_state"}, {"state", view->agentState()}});
+        workerEvent(view->paneId(), {{"type", "agent_state"}, {"state", view->agentState()}});
 }
 
 // --- messages between panes ----------------------------------------------------------
@@ -566,7 +566,7 @@ void Automation::flushOutbox(const QString& paneId) {
     });
 }
 
-void Automation::childEvent(const QString& childId, QJsonObject event) {
+void Automation::workerEvent(const QString& childId, QJsonObject event) {
     const QString lead = m_parentOf.value(childId);
     if (lead.isEmpty()) return;
     event["pane_id"] = childId;
@@ -608,7 +608,7 @@ void Automation::onPaneFinished(TerminalView* view, int exitCode) {
             worker->status = exitCode < 0 ? QStringLiteral("ended") : QStringLiteral("exited %1").arg(exitCode);
         logToTask(*task, taskboard::label(*worker), "lead", "exit", report);
     }
-    childEvent(id, {{"type", "exit"}, {"exit_code", exitCode}});
+    workerEvent(id, {{"type", "exit"}, {"exit_code", exitCode}});
 }
 
 void Automation::waitChildren(IpcConnection* c, const QString& lead, int timeoutMs) {
@@ -1010,7 +1010,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         if (delivered)
             deliver(t->leadPane, agentmail::wrap(taskboard::label(*w), text, {{"task", t->id}, {"kind", kind}}));
         logToTask(*t, taskboard::label(*w), "lead", kind, text);
-        childEvent(caller, {{"type", kind}});
+        workerEvent(caller, {{"type", kind}});
         return c->reply(ok({{"task", t->id}, {"delivered", delivered}}));
     }
 
@@ -1326,7 +1326,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             logToTask(*task, who, to, "message", text);
         }
         // A worker writing to its lead wakes the lead's wait.
-        if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) childEvent(sender, {{"type", "message"}});
+        if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) workerEvent(sender, {{"type", "message"}});
         return c->reply(ok({{"from", label}}));
     }
 

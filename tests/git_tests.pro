@@ -1,5 +1,7 @@
 QT = core gui testlib concurrent
 CONFIG += c++20 testcase
+# Tests build structs from just the fields a case is about.
+QMAKE_CXXFLAGS += -Wno-missing-field-initializers
 TARGET = git_tests
 TEMPLATE = app
 

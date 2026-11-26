@@ -1,5 +1,5 @@
 QT = core
-CONFIG += c++20 console release
+CONFIG += c++20 console release force_debug_info
 CONFIG -= app_bundle
 TARGET = cortland-telemetry
 TEMPLATE = app

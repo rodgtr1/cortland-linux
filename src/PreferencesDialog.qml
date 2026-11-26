@@ -628,7 +628,7 @@ Dialog {
                             Layout.fillWidth: true
                             Label {
                                 Layout.fillWidth: true
-                                text: integrations.barWidgetInstalled ? qsTr("Installed. Drag it in the bar to move it.") : qsTr("Not installed.")
+                                text: integrations.barWidgetInstalled ? qsTr("In your bar, on the right.") : qsTr("Not installed.")
                                 opacity: 0.8
                             }
                             Button {
