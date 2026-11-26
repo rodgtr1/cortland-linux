@@ -66,10 +66,10 @@ Next, in order:
    The README needs the Codicons notice (the rail's Git icon is
    microsoft/vscode-codicons, CC BY 4.0; credited only in
    `ActivityRail.qml` so far) and an Omarchy section.
-5. The open nits at the bottom of this file. The other SVG icons drawn as
-   bitmaps (palette, Preferences pages, tab strip) may blur at a
-   fractional Interface size as the rail's did; the rail's vector approach
-   fixes them.
+5. The open nits at the bottom of this file. (Every icon is now a vector
+   shape, `VectorIcon.qml`, sharp at any Interface size; terminal
+   selections clear on a plain click and when the text under them is
+   redrawn.)
 
 Skills for this machine: `~/.claude/skills/delegate` (the person's own
 `/delegate`, unchanged from the Mac) and `cortland-panes` are installed;
@@ -558,13 +558,16 @@ README, CHANGELOG, and default `config.toml`. None blocks daily use; pick
 them up between phases.
 
 - [x] ~~New tabs open next to the current tab, not at the end.~~
-- [ ] `[behavior]` keys that are accepted but do nothing yet:
+- [x] ~~`[behavior]` keys that were accepted but did nothing:
       `scroll_on_output`, `scroll_on_keystroke`, `mouse_autohide`,
-      `audible_bell`.
+      `audible_bell`.~~ All four work, in Preferences → Terminal too. The
+      bell plays the sound theme's bell (libcanberra, else pw-play or
+      paplay); it and the pointer hiding are unchecked on the real display.
 - [x] ~~Links that aren't http, https, or mailto ask before opening.~~
       (With Ctrl+click on paths, Phase 3 item 4.)
-- [ ] Session cost history: one line per session snapshot in
-      `~/.config/cortland/session-costs.jsonl`, as the Mac app writes.
+- [x] ~~Session cost history~~ in `~/.config/cortland/session-costs.jsonl`,
+      in the Mac's format: a line when a tab whose agents billed closes,
+      one at quit, newest 500 kept.
 - [x] ~~Git panel: long pull and push output in a height-capped scroller.~~
 - [x] ~~Git panel and changes pane: preview changed images.~~ As on the
       Mac: the working-tree picture (at most 360 px tall, never wider than
@@ -574,14 +577,16 @@ them up between phases.
       (optdepends).
 - [x] ~~Changes pane: long lines are clipped.~~ They soft-wrap, as on the
       Mac, with the line numbers and comment icon on the first line.
-- [ ] Changes pane: select diff text with the mouse and copy it, and start
-      a comment from a selection (today: gutter click and Shift+click).
-- [ ] Dialogs show a lighter band between title and buttons in offscreen
-      screenshots (every Material `Dialog`, not just the Git panel's).
-      Check on the real display; if it shows there, give the dialogs an
-      explicit background.
-- [ ] Built-in editor: search results don't yet carry the search term
-      into the editor to highlight it, as the Mac does; the find bar does.
+- [x] ~~Changes pane: select diff text and copy it, and comment from a
+      selection.~~ By whole lines: drag over the code (Shift+click
+      extends), Ctrl+C or Ctrl+Shift+C copies their code, `c` or the
+      right-click menu comments on them, Esc or a click clears.
+      Within-line selection isn't there (rows are separate Text items).
+- [x] ~~The see-through band in dialogs.~~ Material's dialog background
+      blends wrongly in a translucent window (`[window] opacity` below 1);
+      every dialog is now a `ThemedDialog` with a plain background.
+- [x] ~~Built-in editor: search results carry the search term~~ into the
+      editor, which highlights it (Esc clears).
 - [ ] Built-in editor: opening a very large file takes about 0.8 s for
       24,000 lines (was 0.9; one tree-sitter query now serves the whole
       document). What's left is Qt's own: about 0.3 s laying out the text

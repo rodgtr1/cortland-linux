@@ -736,6 +736,21 @@ std::pair<int, int> ChangesModel::lineAt(int row) const {
     return {m_items[row].section, m_items[row].row};
 }
 
+QString ChangesModel::linesText(int from, int to) const {
+    if (from > to) std::swap(from, to);
+    QStringList out;
+    for (int i = from; i <= to; ++i) {
+        const auto [section, r] = lineAt(i);
+        if (section < 0) continue;
+        const auto rows = m_rows.constFind(m_sections[section].path);
+        if (rows == m_rows.cend() || r < 0 || r >= rows->rows.size()) continue;
+        const gitdiff::Row& row = rows->rows[r];
+        if (row.kind == gitdiff::Row::HunkHeader || row.kind == gitdiff::Row::Separator) continue;
+        out << row.text;
+    }
+    return out.join('\n');
+}
+
 QVariantMap ChangesModel::blockAt(int row) const {
     auto isChange = [this](int i) {
         const auto [section, r] = lineAt(i);

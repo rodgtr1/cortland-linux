@@ -206,6 +206,10 @@ public:
     // The change block holding display row `row` (or starting after it, when
     // `row` is a file header): {from, to} display rows, or {} for none.
     Q_INVOKABLE QVariantMap blockAt(int row) const;
+    // The code of display rows from..to (either order), one line each,
+    // leaving out hunk headers and separators: what Copy copies from a
+    // selection of lines.
+    Q_INVOKABLE QString linesText(int from, int to) const;
 
     // Review comments. A comment covers display rows `from..to` of one file,
     // trimmed to its diff lines; prepareComment says whether that works and

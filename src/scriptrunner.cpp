@@ -36,6 +36,13 @@ static QString unescape(QString s) {
     return s;
 }
 
+// A point in a terminal pane's coordinates, or the window's when no
+// terminal pane is found (another kind of pane has focus).
+static QPointF at(QQuickItem* view, const QString& x, const QString& y) {
+    const QPointF p(x.toDouble(), y.toDouble());
+    return view ? view->mapToScene(p) : p;
+}
+
 void ScriptRunner::next() {
     while (m_pos < m_lines.size()) {
         const QString line = m_lines[m_pos++].trimmed();
@@ -52,15 +59,15 @@ void ScriptRunner::next() {
         else if (cmd == "run" && view) view->sendText(arg + "\r");
         else if (cmd == "raw" && view) view->sendText(unescape(arg));
         else if (cmd == "key") sendKey(arg);
-        else if (cmd == "click" && view && nums.size() >= 2) {
-            const QPointF p = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
+        else if (cmd == "click" && nums.size() >= 2) {
+            const QPointF p = at(view, nums[0], nums[1]);
             const int n = nums.size() > 2 ? nums[2].toInt() : 1;
             for (int i = 0; i < n; ++i) {
                 mouse(i == 0 ? QEvent::MouseButtonPress : QEvent::MouseButtonDblClick, p, Qt::LeftButton, Qt::LeftButton);
                 mouse(QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton);
             }
-        } else if (cmd == "ctrlclick" && view && nums.size() >= 2) {
-            const QPointF p = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
+        } else if (cmd == "ctrlclick" && nums.size() >= 2) {
+            const QPointF p = at(view, nums[0], nums[1]);
             mouse(QEvent::MouseButtonPress, p, Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
             mouse(QEvent::MouseButtonRelease, p, Qt::LeftButton, Qt::NoButton, Qt::ControlModifier);
         } else if (cmd == "clipimage") {
@@ -82,12 +89,12 @@ void ScriptRunner::next() {
             QCoreApplication::sendEvent(m_window, &move);
             QDropEvent drop(p, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &drop);
-        } else if ((cmd == "drag" || cmd == "shiftdrag") && view && nums.size() >= 4) {
+        } else if ((cmd == "drag" || cmd == "shiftdrag") && nums.size() >= 4) {
             // shiftdrag: the Shift+drag that selects inside a program
             // tracking the mouse.
             const Qt::KeyboardModifiers mods = cmd == "shiftdrag" ? Qt::ShiftModifier : Qt::NoModifier;
-            const QPointF a = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
-            const QPointF b = view->mapToScene(QPointF(nums[2].toDouble(), nums[3].toDouble()));
+            const QPointF a = at(view, nums[0], nums[1]);
+            const QPointF b = at(view, nums[2], nums[3]);
             mouse(QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton, mods);
             for (int i = 1; i <= 8; ++i)
                 mouse(QEvent::MouseMove, a + (b - a) * (i / 8.0), Qt::NoButton, Qt::LeftButton, mods);
@@ -113,9 +120,11 @@ void ScriptRunner::next() {
 
 void ScriptRunner::mouse(QEvent::Type type, QPointF pos, Qt::MouseButton button, Qt::MouseButtons buttons,
                          Qt::KeyboardModifiers mods) {
-    QMouseEvent e(type, pos, pos, m_window->mapToGlobal(pos), button, buttons, mods);
-    e.setTimestamp(ulong(m_clock.elapsed()));
-    QCoreApplication::sendEvent(m_window, &e);
+    // Through the window-system input path, like real input (and the keys),
+    // so pointer grabs and Qt Quick's MouseAreas see it as they would.
+    const QEvent::Type t = type == QEvent::MouseButtonDblClick ? QEvent::MouseButtonPress : type;
+    QWindowSystemInterface::handleMouseEvent<QWindowSystemInterface::SynchronousDelivery>(
+        m_window, ulong(m_clock.elapsed()), pos, m_window->mapToGlobal(pos), buttons, button, t, mods);
 }
 
 void ScriptRunner::sendKey(const QString& spec) {

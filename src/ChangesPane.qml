@@ -38,6 +38,27 @@ FocusScope {
     property int cursor: -1
     // The last line whose gutter was clicked, where Shift+click extends from.
     property int commentAnchor: -1
+    // Lines selected by dragging over the code (display rows, -1 for none):
+    // Ctrl+C copies them, c comments on them.
+    property int selFrom: -1
+    property int selTo: -1
+    readonly property bool hasSelection: selFrom >= 0 && selTo >= 0
+    function isSelected(row) {
+        return hasSelection && row >= Math.min(selFrom, selTo) && row <= Math.max(selFrom, selTo)
+    }
+    function clearSelection() { selFrom = -1; selTo = -1 }
+    function copySelection() {
+        if (hasSelection) desktop.copyText(changes.linesText(selFrom, selTo))
+    }
+    function commentOnSelection() {
+        if (!hasSelection) return false
+        const a = Math.min(selFrom, selTo), b = Math.max(selFrom, selTo)
+        cursor = b
+        // The comment marks those lines from here on.
+        clearSelection()
+        openComment(a, b)
+        return true
+    }
     // `[diff] font_size` (unset follows `[editor] font_size`), as on the Mac.
     readonly property int diffSize: Math.round(config.diffFontSize)
     readonly property int lineHeight: Math.round(diffSize * 1.45)
@@ -115,6 +136,15 @@ FocusScope {
             sendComments()
             return true
         }
+        // Ctrl+C (or the terminal's Ctrl+Shift+C) copies the selected lines.
+        if (event.key === Qt.Key_C && (event.modifiers & Qt.ControlModifier) && hasSelection) {
+            copySelection()
+            return true
+        }
+        if (event.key === Qt.Key_Escape && hasSelection) {
+            clearSelection()
+            return true
+        }
         if (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return false
         const shift = event.modifiers & Qt.ShiftModifier
         const page = list.height - lineHeight
@@ -148,7 +178,9 @@ FocusScope {
             return true
         }
         case Qt.Key_C: {
-            // The change block at the cursor, or the next one below it.
+            // The selected lines; else the change block at the cursor, or
+            // the next one below it.
+            if (commentOnSelection()) return true
             const block = changes.blockAt(anchorRow())
             if (block.from !== undefined) { cursor = block.from; openComment(block.from, block.to) }
             return true
@@ -174,7 +206,7 @@ FocusScope {
         anchors.fill: parent
         color: appTheme.background
     }
-    TapHandler { onTapped: pane.forceActiveFocus() }
+    TapHandler { onTapped: { pane.forceActiveFocus(); pane.clearSelection() } }
 
     // --- the bar ---------------------------------------------------------------------
     component BarButton: Rectangle {
@@ -335,6 +367,8 @@ FocusScope {
         boundsBehavior: Flickable.StopAtBounds
         reuseItems: true
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        // A click anywhere in the diff, even below its last line, clears a selection.
+        TapHandler { onTapped: pane.clearSelection() }
 
         // A refresh rebuilds the rows; keep the reader where they were,
         // unless the model asked to show a file, which wins.
@@ -593,6 +627,49 @@ FocusScope {
                         visible: ln.commented
                         anchors.fill: parent
                         color: Qt.alpha(Qt.color(appTheme.accent), 0.10)
+                    }
+                    // Selected lines.
+                    Rectangle {
+                        visible: pane.isSelected(ln.index) && !ln.isHeader
+                        anchors.fill: parent
+                        color: Qt.alpha(Qt.color(appTheme.accent), 0.28)
+                    }
+                    // Drag over the code to select lines; a click clears the
+                    // selection; right-click for Copy and Comment.
+                    MouseArea {
+                        x: lineText.x
+                        width: parent.width - x
+                        height: parent.height
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+                        preventStealing: true
+                        cursorShape: Qt.IBeamCursor
+                        property bool dragged: false
+                        onPressed: (mouse) => {
+                            pane.forceActiveFocus()
+                            if (mouse.button === Qt.RightButton) {
+                                if (!pane.isSelected(ln.index)) { pane.selFrom = ln.index; pane.selTo = ln.index }
+                                selectionMenu.popup()
+                                return
+                            }
+                            dragged = false
+                            if (mouse.modifiers & Qt.ShiftModifier && pane.hasSelection) pane.selTo = ln.index
+                            else { pane.selFrom = ln.index; pane.selTo = ln.index }
+                        }
+                        onPositionChanged: (mouse) => {
+                            if (!(mouse.buttons & Qt.LeftButton)) return
+                            const p = mapToItem(list.contentItem, mouse.x, mouse.y)
+                            const row = list.indexAt(10, p.y)
+                            if (row >= 0 && row !== pane.selTo) { pane.selTo = row; dragged = true }
+                            // Near an edge, keep scrolling.
+                            const inView = mapToItem(list, mouse.x, mouse.y)
+                            if (inView.y < 0) pane.scrollBy(-pane.lineHeight)
+                            else if (inView.y > list.height) pane.scrollBy(pane.lineHeight)
+                        }
+                        onReleased: (mouse) => {
+                            // A plain click (no drag) on a single line clears it.
+                            if (mouse.button === Qt.LeftButton && !dragged && !(mouse.modifiers & Qt.ShiftModifier))
+                                pane.clearSelection()
+                        }
                     }
                     // The gutter: click to comment on this line, Shift+click
                     // to extend from the last one clicked.
@@ -882,6 +959,12 @@ FocusScope {
         visible: pane.dimmed
         color: appTheme.background
         opacity: 0.25
+    }
+
+    Menu {
+        id: selectionMenu
+        MenuItem { text: qsTr("Copy (Ctrl+C)"); enabled: pane.hasSelection; onTriggered: pane.copySelection() }
+        MenuItem { text: qsTr("Comment on Lines (c)"); enabled: pane.hasSelection; onTriggered: pane.commentOnSelection() }
     }
 
     // --- review comments -------------------------------------------------------------
