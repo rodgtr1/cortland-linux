@@ -19,14 +19,14 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "hideWhenIdle": false
+      "hideWhenIdle": true
     },
     "schema": [
       {
         "key": "hideWhenIdle",
         "type": "boolean",
         "label": "Hide while no agent is working or waiting",
-        "defaultValue": false
+        "defaultValue": true
       }
     ]
   }

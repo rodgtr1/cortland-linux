@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -19,7 +20,10 @@ BarWidget {
   property var status: ({ alt: "off", attention: 0, working: 0, tooltip: "" })
   readonly property bool running: status.alt !== "off"
   readonly property bool busy: status.attention > 0 || status.working > 0
-  readonly property bool hideWhenIdle: setting("hideWhenIdle", false) === true
+  // Only there when there's something to see, unless the person asks.
+  readonly property bool hideWhenIdle: setting("hideWhenIdle", true) !== false
+  readonly property color iconColor: status.attention > 0 && bar ? bar.urgent
+                                   : bar ? bar.barForeground : "white"
 
   visible: running && (busy || !hideWhenIdle)
   implicitWidth: visible ? button.implicitWidth : 0
@@ -47,12 +51,45 @@ BarWidget {
     id: button
     anchors.fill: parent
     bar: root.bar
-    // nf-md-console: Cortland is a terminal (Omarchy's Agents widget has the robot)
-    text: "\udb80\udd8d"
+    // Cortland's logo in one color: a rounded tile with its >_ cut out, so
+    // the bar shows through, drawn like Omarchy's own shape icons.
+    iconComponent: Component {
+      Item {
+        id: logo
+        // The logo is drawn on a 64-unit square.
+        readonly property real u: width / 64
+        width: button.iconSize
+        height: button.iconSize
+        implicitWidth: button.iconSize
+        implicitHeight: button.iconSize
+        Shape {
+          anchors.fill: parent
+          antialiasing: true
+          layer.enabled: true
+          layer.samples: 4
+          ShapePath {
+            fillColor: root.iconColor
+            fillRule: ShapePath.OddEvenFill
+            strokeWidth: -1
+            PathRectangle { x: 0; y: 0; width: 64 * logo.u; height: 64 * logo.u; radius: 14 * logo.u }
+            PathMove { x: 13 * logo.u; y: 23.5 * logo.u }
+            PathLine { x: 17.5 * logo.u; y: 19 * logo.u }
+            PathLine { x: 31.5 * logo.u; y: 32 * logo.u }
+            PathLine { x: 17.5 * logo.u; y: 45 * logo.u }
+            PathLine { x: 13 * logo.u; y: 40.5 * logo.u }
+            PathLine { x: 22.5 * logo.u; y: 32 * logo.u }
+            PathLine { x: 13 * logo.u; y: 23.5 * logo.u }
+            PathRectangle { x: 34 * logo.u; y: 38 * logo.u; width: 17 * logo.u; height: 7 * logo.u; radius: 3 * logo.u }
+          }
+        }
+      }
+    }
     labelText: root.status.attention > 0 ? String(root.status.attention)
              : root.status.working > 0 ? String(root.status.working) : ""
     active: root.status.attention > 0
-    slotSize: Style.bar.statusSlot
+    // Room for the count beside the icon, as the battery widget makes for its percentage.
+    slotSize: Style.bar.iconSlot * (labelText !== "" && !root.vertical ? 2 : 1)
+    foreground: root.iconColor
     tooltipText: root.status.tooltip || "Cortland"
     onPressed: function(b) {
       if (b === Qt.LeftButton) Quickshell.execDetached([root.ctl, "attention"])
