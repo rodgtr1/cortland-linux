@@ -577,6 +577,10 @@ ApplicationWindow {
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) }
         ]
+        // Linux addition: the desktop integrations, where any apply.
+        if (integrations.anyAvailable)
+            list.push({ title: qsTr("Set Up Desktop Integrations"), shortcut: "", icon: icon.gear,
+                        run: () => win.showIntegrations() })
         // The focused editor's commands.
         const editor = v && v.isEditorPane ? v : null
         if (editor) {
@@ -864,6 +868,64 @@ ApplicationWindow {
     CommandPalette {
         id: commandPalette
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+    }
+
+    function showIntegrations() {
+        preferences.page = preferences.pages.length - 1
+        preferences.open()
+    }
+
+    // Once, on Omarchy: what Cortland can do for the desktop. Either answer
+    // puts it away for good; nothing is set up from here.
+    Rectangle {
+        id: integrationsCard
+        property bool due: false
+        visible: due && integrations.offerPending && !launch.scripted
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 16
+        z: 50
+        width: Math.min(380, win.width - 32)
+        height: cardColumn.implicitHeight + 28
+        radius: Math.min(8, appTheme.radius)
+        color: appTheme.mantle
+        border.color: appTheme.surface1
+        Timer { running: true; interval: 2500; onTriggered: integrationsCard.due = true }
+        Column {
+            id: cardColumn
+            x: 16
+            y: 14
+            width: parent.width - 32
+            spacing: 8
+            Label {
+                width: parent.width
+                text: qsTr("Cortland works with your Omarchy desktop")
+                font.pixelSize: 14
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+            Label {
+                width: parent.width
+                text: qsTr("Show agents that need you in the bar, jump to them from any workspace with Super+Shift+J, and make Cortland your default terminal. Each is optional, and nothing changes until you choose it.")
+                opacity: 0.75
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+            Row {
+                anchors.right: parent.right
+                spacing: 4
+                Button {
+                    flat: true
+                    text: qsTr("Not now")
+                    onClicked: integrations.dismissOffer()
+                }
+                Button {
+                    highlighted: true
+                    text: qsTr("Set Up…")
+                    onClicked: { integrations.dismissOffer(); win.showIntegrations() }
+                }
+            }
+        }
     }
 
     PreferencesDialog {

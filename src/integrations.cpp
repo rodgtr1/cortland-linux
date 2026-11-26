@@ -30,6 +30,21 @@ Integrations::Integrations(const QString& home, const QString& ctlPath, QObject*
 QString Integrations::pluginDirectory() const { return m_home + "/.config/omarchy/plugins/cortland"; }
 QString Integrations::terminalListPath() const { return m_home + "/.config/xdg-terminals.list"; }
 
+QString Integrations::offeredMarkerPath() const { return m_home + "/.local/state/cortland/integrations-offered"; }
+
+bool Integrations::offerPending() const {
+    if (!m_omarchyShell || QFileInfo::exists(offeredMarkerPath())) return false;
+    const bool terminalLeft = m_terminalChooser && m_desktopFile && !isDefaultTerminal();
+    return !barWidgetInstalled() || terminalLeft;
+}
+
+void Integrations::dismissOffer() {
+    QDir().mkpath(QFileInfo(offeredMarkerPath()).absolutePath());
+    QFile f(offeredMarkerPath());
+    if (f.open(QIODevice::WriteOnly)) f.write("Preferences → Integrations was offered once.\n");
+    emit changed();
+}
+
 bool Integrations::barWidgetInstalled() const { return QFileInfo::exists(pluginDirectory() + "/manifest.json"); }
 
 void Integrations::refresh() {

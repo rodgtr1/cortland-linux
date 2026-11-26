@@ -24,7 +24,7 @@ Editor → Files open in → Built-in editor (`[editor] file_open_mode =
 
 Build with `bin/build` (it fetches the editor's tree-sitter grammars on
 first run, like libghostty-vt), run `build/cortland`, test with `bin/test`
-(five suites, 404 tests), install to the launcher with `bin/install` (it
+(five suites, 405 tests), install to the launcher with `bin/install` (it
 asks for sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
 the launcher has none of today's work until `bin/install` runs. Installing
 while Cortland is open is safe; quit and reopen it to switch, and never
@@ -460,6 +460,13 @@ installed or changed until its button is pressed (built 2026-11-25):
   entries and writing a stowed file through its link. The file is one
   line, so keeping it in dotfiles works just as well. `omarchy default
   terminal` only knows four terminals and overwrites it.
+- **Finding them:** on Omarchy, a card shows once at first launch (bottom
+  right, a few seconds in) with Set Up… (opens the page) and Not now;
+  either answer is remembered in `~/.local/state/cortland/integrations-offered`,
+  and it isn't shown when everything is already set up. The palette has
+  "Set Up Desktop Integrations" wherever any applies, and the package's
+  post-install message points at the page. The README's Omarchy section
+  comes with Phase 4.
 - **Live theme:** `omarchy-theme-set` recolors every open pane immediately.
 - ~~**Interface size and sidebar text size:**~~ `[window] ui_scale` and
   `[sidebar] font_size`, in Preferences → General, since Linux has no

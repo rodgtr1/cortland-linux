@@ -9,6 +9,7 @@ optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'qt6-imageformats: preview changed WebP, HEIC, TIFF, and ICNS images'
             'prettier: Format Document for JavaScript, TypeScript, CSS, HTML, JSON, YAML, and Markdown'
             'ruff: Format Document for Python')
+install=cortland.install
 makedepends=('gcc' 'make' 'zig' 'minisign' 'curl')
 source=()
 sha256sums=()

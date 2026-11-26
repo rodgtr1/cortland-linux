@@ -29,6 +29,11 @@ class Integrations : public QObject {
     Q_PROPERTY(QString defaultTerminal READ defaultTerminal NOTIFY changed)
     Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
     Q_PROPERTY(QString message READ message NOTIFY changed)
+    // The one-time first-launch card: on Omarchy, with something not yet set
+    // up, until the person picks Set Up or Not now.
+    Q_PROPERTY(bool offerPending READ offerPending NOTIFY changed)
+    // Whether any integration applies here (for the palette entry).
+    Q_PROPERTY(bool anyAvailable READ anyAvailable NOTIFY changed)
 
 public:
     // `home` and `ctlPath` are for tests; by default the real home and the
@@ -45,6 +50,8 @@ public:
     QString defaultTerminal() const { return m_defaultTerminal; }
     QString lastError() const { return m_lastError; }
     QString message() const { return m_message; }
+    bool offerPending() const;
+    bool anyAvailable() const { return m_omarchyShell || m_waybar || m_hyprland || m_terminalChooser; }
 
     static inline const QString kDesktopId = QStringLiteral("cortland.desktop");
     static inline const QString kPluginId = QStringLiteral("cortland.agents");
@@ -60,6 +67,9 @@ public:
     // returns whether anything changed. Called at launch.
     bool refreshBarWidget();
     Q_INVOKABLE bool makeDefaultTerminal();
+    // Remembers that the card was answered, so it never comes back.
+    Q_INVOKABLE void dismissOffer();
+    QString offeredMarkerPath() const;
     // The Waybar module and the Hyprland keybinding, to copy.
     Q_INVOKABLE QString waybarModule() const;
     Q_INVOKABLE QString keybinding() const;

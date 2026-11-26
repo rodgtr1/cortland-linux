@@ -1220,6 +1220,16 @@ private slots:
         QCOMPARE(lines.mid(lines.size() - 2), (QStringList{"cortland.desktop", "foot.desktop"}));
     }
 
+    void integrationsAreOfferedOnce() {
+        QTemporaryDir home;
+        Integrations i(home.path(), "cortland-ctl");
+        // Only on Omarchy (its shell on PATH), and only until answered.
+        QCOMPARE(i.offerPending(), i.omarchyShell());
+        i.dismissOffer();
+        QVERIFY(!i.offerPending());
+        QVERIFY(!Integrations(home.path(), "cortland-ctl").offerPending());
+    }
+
     void snippetsForWaybarAndHyprland() {
         QTemporaryDir home;
         Integrations i(home.path(), "/opt/x/cortland-ctl");
