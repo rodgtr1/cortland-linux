@@ -9,7 +9,7 @@ there. Hence `cortland-linux`, not `cortland-omarchy`.
 The Mac app lives in `~/Repos/cortland` (Swift/AppKit, about 58k lines). It is
 the reference for behavior; none of its UI code ports directly.
 
-## Where we left off (2026-11-25, end of day)
+## Where we left off (2026-11-25, late)
 
 Phases 1, 2, and 3 are done; extensions (Phase 3 item 10) are deferred
 for now. Landed on 2026-11-25: the Git panel, turn snapshots, the changes
@@ -17,34 +17,59 @@ pane, the Files, Search, and Hosts panels, the full Preferences window
 (with Interface size and Sidebar text size), quick open, the command
 palette (with tagged skills), the shortcuts overlay, Ctrl+click on file
 paths, image paste and file drops, every gap the audit against the Mac
-found, and last, the built-in editor (Phase 3 item 9, described there).
-The built-in editor is off by default, as on the Mac: Preferences →
-Editor → Files open in → Built-in editor (`[editor] file_open_mode =
-"builtin"`).
+found, the built-in editor (Phase 3 item 9, described there), and the
+Linux and Omarchy integrations (Preferences → Integrations, described
+under "Linux and Omarchy additions"). The built-in editor is off by
+default, as on the Mac: Preferences → Editor → Files open in → Built-in
+editor (`[editor] file_open_mode = "builtin"`). Late in the day: the rail
+icons became vector shapes (sharp at any Interface size, with the Mac's
+Git and Worktrees icons), and the build and package compile with no
+warnings.
 
-Build with `bin/build` (it fetches the editor's tree-sitter grammars on
-first run, like libghostty-vt), run `build/cortland`, test with `bin/test`
-(five suites, 405 tests), install to the launcher with `bin/install` (it
-asks for sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
-the launcher has none of today's work until `bin/install` runs. Installing
-while Cortland is open is safe; quit and reopen it to switch, and never
-run the old and new builds side by side (the newer takes over the control
-socket, cutting the older window's panes off from hooks and cortland-ctl).
+The code is on GitHub, private: https://github.com/rodgtr1/cortland-linux
+(`main`). Build with `bin/build` (it fetches the editor's tree-sitter
+grammars on first run, like libghostty-vt), run `build/cortland`, test
+with `bin/test` (six suites, 405 tests; they never touch the real Omarchy
+bar), install to the launcher with `bin/install` (it asks for sudo).
+Installing while Cortland is open is safe; quit and reopen it to switch,
+and never run the old and new builds side by side (the newer takes over
+the control socket, cutting the older window's panes off from hooks,
+cortland-ctl, and the bar widget). A scripted test run on the real
+display needs a short `CORTLAND_SOCKET_PATH` (under `$XDG_RUNTIME_DIR`):
+past 107 bytes the socket can't be created and the run has none.
 
 Next, in order:
 
-1. **Use it on the real display** after `bin/install`, and note what's off:
-   typing latency, a side-by-side with foot, the dialog band (nit below),
-   whether the Git panel keeps refreshing while minimized, and the
-   built-in editor with `file_open_mode = "builtin"` (fonts next to the
-   terminal's, scrolling a long file, IME input, Format Document with a
-   real Prettier or gofmt, which this machine doesn't have).
-2. **Try the integrations** (Preferences → Integrations, after
-   `bin/install` and a restart, since the bar widget needs this build's
-   `status_summary`): Add to Bar, the copied Super+Shift+J binding, and
-   Make Cortland the Default Terminal. The live theme check is still open.
-3. **Phase 4:** themes beyond Omarchy, translations, README and release.
-4. The open nits at the bottom of this file.
+1. **Use it on the real display** and note what's off: typing latency, a
+   side-by-side with foot, whether the Git panel keeps refreshing while
+   minimized, and the built-in editor with `file_open_mode = "builtin"`
+   (fonts next to the terminal's, scrolling a long file, IME input, Format
+   Document with a real Prettier or gofmt, which this machine doesn't
+   have).
+2. **The double prompt at start** (reported 2026-11-25): a new pane
+   sometimes shows starship's two-line prompt twice, as if Enter were
+   pressed. The shape is bash redrawing a multi-line prompt after a
+   resize; a resize right after the shell starts reproduces it offscreen.
+   It did not reproduce on the real display (fresh window, new tab with
+   the sidebar open, the person's config, session, and launch
+   environment), so no change was kept. Needed: when it happens (launcher,
+   Super+Return, new tab, split) and whether foot does it too. A candidate
+   fix, starting the shell only after the window's first frame at its
+   tiled size, was tried and reverted for lack of a repro.
+3. **Integrations follow-ups:** the live theme check; and an update that
+   changes the bar widget's QML isn't picked up until omarchy-shell
+   restarts (its hot reload keeps the component it first loaded; `omarchy-
+   restart-shell` loads the new one), so a refreshed widget should ask the
+   shell to load it fresh, or say a restart is needed. Hide-while-idle is
+   the widget's default; check it reads well over a day of use.
+4. **Phase 4:** themes beyond Omarchy, translations, README and release.
+   The README needs the Codicons notice (the rail's Git icon is
+   microsoft/vscode-codicons, CC BY 4.0; credited only in
+   `ActivityRail.qml` so far) and an Omarchy section.
+5. The open nits at the bottom of this file. The other SVG icons drawn as
+   bitmaps (palette, Preferences pages, tab strip) may blur at a
+   fractional Interface size as the rail's did; the rail's vector approach
+   fixes them.
 
 Skills for this machine: `~/.claude/skills/delegate` (the person's own
 `/delegate`, unchanged from the Mac) and `cortland-panes` are installed;
@@ -467,7 +492,15 @@ installed or changed until its button is pressed (built 2026-11-25):
   "Set Up Desktop Integrations" wherever any applies, and the package's
   post-install message points at the page. The README's Omarchy section
   comes with Phase 4.
-- **Live theme:** `omarchy-theme-set` recolors every open pane immediately.
+- **Bar widget details (2026-11-25, on the real bar):** the icon is
+  Cortland's logo drawn as a shape (a tile with `>_` cut out, the bar's
+  color, the urgent color when an agent needs you), sized to the icon and
+  count so it spaces like its neighbours, hidden while nothing is working
+  or waiting (`hideWhenIdle`, default on). Add to Bar retries the enable
+  while Omarchy's background rescan finishes, since enabling at once
+  failed with "unknown plugin".
+- **Live theme:** `omarchy-theme-set` recolors every open pane immediately
+  (not yet checked).
 - ~~**Interface size and sidebar text size:**~~ `[window] ui_scale` and
   `[sidebar] font_size`, in Preferences → General, since Linux has no
   system-wide text size setting the way macOS does.
