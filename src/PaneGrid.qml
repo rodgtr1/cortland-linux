@@ -43,7 +43,7 @@ Item {
     ListModel { id: panes }
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath}
     ListModel { id: changePanes }
-    // Editor panes: {entryId, path, line, column}
+    // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
 
     function addPane(paneId, cwd, command, argv, name) {
@@ -70,14 +70,14 @@ Item {
     }
 
     // A built-in editor pane on `path`, at `line`:`column` when above 0.
-    function addEditorPane(paneId, path, line, column) {
-        editorPanes.append({ entryId: paneId, path: path, line: line || 0, column: column || 0 })
+    function addEditorPane(paneId, path, line, column, term) {
+        editorPanes.append({ entryId: paneId, path: path, line: line || 0, column: column || 0, term: term || "" })
     }
 
     // Splits `target` with an editor beside it; false at the pane limit.
-    function splitWithEditor(target, direction, newId, path, line, column, focus) {
+    function splitWithEditor(target, direction, newId, path, line, column, focus, term) {
         if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
-        addEditorPane(newId, path, line, column)
+        addEditorPane(newId, path, line, column, term)
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
         return true
@@ -502,6 +502,7 @@ Item {
             required property string path
             required property int line
             required property int column
+            required property string term
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             x: rect.x
             y: rect.y
@@ -513,6 +514,7 @@ Item {
 
             Component.onCompleted: {
                 openPath(path, line, column)
+                if (term.length > 0) document.searchTerm = term
                 grid.views[entryId] = editorView
                 if (grid.activePane.length === 0) grid.activePane = entryId
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)

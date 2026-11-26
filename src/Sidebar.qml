@@ -11,7 +11,8 @@ Rectangle {
     // Whether the sidebar itself is shown, so a hidden Git panel stops refreshing.
     property bool shown: visible
     signal activated(string paneId)
-    signal openFile(string path, int line)
+    // `term`: a search result's query, highlighted in the built-in editor.
+    signal openFile(string path, int line, string term)
     signal openTerminal(string directory)
     signal connectHost(string command, string title)
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
@@ -55,7 +56,7 @@ Rectangle {
         GitPanel {
             directory: sidebar.directory
             shown: sidebar.shown && sidebar.panel === "git"
-            onOpenFile: (path) => sidebar.openFile(path, 0)
+            onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onShowChanges: (root, sourceKind, defaultBranch, path) =>
                 sidebar.showChanges(root, sourceKind, defaultBranch, path)
         }
@@ -66,12 +67,12 @@ Rectangle {
             id: filesPanel
             directory: sidebar.directory
             shown: sidebar.shown && sidebar.panel === "files"
-            onOpenFile: (path) => sidebar.openFile(path, 0)
+            onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onOpenTerminal: (directory) => sidebar.openTerminal(directory)
         }
         SearchPanel {
             id: searchPanel
-            onOpenFile: (path, line) => sidebar.openFile(path, line)
+            onOpenFile: (path, line, term) => sidebar.openFile(path, line, term)
         }
         HostsPanel {
             shown: sidebar.shown && sidebar.panel === "hosts"

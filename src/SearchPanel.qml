@@ -7,7 +7,8 @@ import QtQuick.Controls.Material
 // that line. The status line says when a search was cut short.
 Item {
     id: panel
-    signal openFile(string path, int line)
+    // `term`: what was searched for, for the editor to highlight.
+    signal openFile(string path, int line, string term)
 
     function focusField() {
         field.forceActiveFocus()
@@ -110,7 +111,7 @@ Item {
             TapHandler {
                 onTapped: {
                     results.currentIndex = result.index
-                    panel.openFile(result.path, result.line)
+                    panel.openFile(result.path, result.line, searchModel.query)
                 }
             }
             TapHandler {
@@ -183,8 +184,8 @@ Item {
             else currentIndex = currentIndex - 1
         }
         Keys.onDownPressed: currentIndex = Math.min(count - 1, currentIndex + 1)
-        Keys.onReturnPressed: if (currentItem) panel.openFile(currentItem.path, currentItem.line)
-        Keys.onEnterPressed: if (currentItem) panel.openFile(currentItem.path, currentItem.line)
+        Keys.onReturnPressed: if (currentItem) panel.openFile(currentItem.path, currentItem.line, searchModel.query)
+        Keys.onEnterPressed: if (currentItem) panel.openFile(currentItem.path, currentItem.line, searchModel.query)
     }
 
     Menu {
@@ -192,7 +193,7 @@ Item {
         property string path
         property int line
         Material.roundedScale: appTheme.radius
-        MenuItem { text: qsTr("Open in Editor"); onTriggered: panel.openFile(menu.path, menu.line) }
+        MenuItem { text: qsTr("Open in Editor"); onTriggered: panel.openFile(menu.path, menu.line, searchModel.query) }
         MenuItem { text: qsTr("Copy Path"); onTriggered: desktop.copyText(menu.path) }
         MenuItem { text: qsTr("Show in File Manager"); onTriggered: desktop.showInFileManager(menu.path) }
     }

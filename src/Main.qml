@@ -402,7 +402,7 @@ ApplicationWindow {
                 panel: win.sidebarPanel
                 directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
-                onOpenFile: (path, line) => win.openInEditor(path, line, 0)
+                onOpenFile: (path, line, term) => win.openInEditor(path, line, 0, term)
                 onOpenTerminal: (directory) => win.openTab(null, directory, "")
                 onConnectHost: (command, title) => win.openTab(null, "", command)
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
@@ -450,7 +450,7 @@ ApplicationWindow {
                             for (const id of ids) {
                                 const p = (state.panes || {})[id] || {}
                                 if (p.changes) addChangesPane(id, p.changes.root, p.changes)
-                                else if (p.editor) addEditorPane(id, p.editor.path, p.editor.line || 0, p.editor.column || 0)
+                                else if (p.editor) addEditorPane(id, p.editor.path, p.editor.line || 0, p.editor.column || 0, p.editor.term || "")
                                 else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "")
                             }
                             customTitle = state.title || ""
@@ -615,9 +615,9 @@ ApplicationWindow {
     // (builtin), or the person's $EDITOR (nvim when unset) in a new tab
     // beside the current one, at `line` with the `+N` that vi, nano, emacs
     // and helix all take. The built-in editor also takes the column.
-    function openInEditor(path, line, column) {
+    function openInEditor(path, line, column, term) {
         if (config.editorBuiltin) {
-            openInBuiltinEditor(path, line || 0, column || 0)
+            openInBuiltinEditor(path, line || 0, column || 0, term || "")
             return
         }
         const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
@@ -628,7 +628,8 @@ ApplicationWindow {
     // The built-in editor: the pane already showing the file, wherever it
     // is, else a new one beside the focused pane (a new tab when the tab is
     // at its pane limit), as on the Mac.
-    function openInBuiltinEditor(path, line, column) {
+    // `term`, from a search result, is highlighted throughout the file.
+    function openInBuiltinEditor(path, line, column, term) {
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
             if (!g) continue
@@ -637,15 +638,16 @@ ApplicationWindow {
                 win.selectTab(i)
                 g.focusPane(v.paneId)
                 if (line > 0) v.navigate(line, column || 1)
+                if (term) v.document.searchTerm = term
                 return
             }
         }
         const g = currentGrid
-        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true))
+        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true, term))
             return
         const paneId = newPaneId()
         const panes = {}
-        panes[paneId] = { editor: { path: path, line: line, column: column } }
+        panes[paneId] = { editor: { path: path, line: line, column: column, term: term } }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
     }
 
