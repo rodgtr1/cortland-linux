@@ -90,6 +90,9 @@ private:
 
     QString m_home;
     QString m_ctl;
+    // Omarchy's commands act on the desktop of whoever runs them, so only
+    // the real home (not a test's) ever calls them.
+    bool m_runsCommands = true;
     bool m_omarchyShell = false;
     bool m_waybar = false;
     bool m_hyprland = false;

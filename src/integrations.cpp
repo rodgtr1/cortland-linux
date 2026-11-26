@@ -14,7 +14,8 @@
 static const QStringList kPluginFiles{"manifest.json", "BarWidget.qml"};
 
 Integrations::Integrations(const QString& home, const QString& ctlPath, QObject* parent)
-    : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_ctl(ctlPath) {
+    : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_ctl(ctlPath),
+      m_runsCommands(home.isEmpty()) {
     if (m_ctl.isEmpty()) {
         // Installed beside the app; in a development build, in build/tools.
         const QString dir = QCoreApplication::applicationDirPath();
@@ -99,7 +100,7 @@ bool Integrations::writePlugin() {
 }
 
 int Integrations::runOmarchy(const QStringList& args, QString* output) {
-    if (!m_omarchyShell) return 0;
+    if (!m_omarchyShell || !m_runsCommands) return 0;
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.start(args.first(), args.mid(1));
