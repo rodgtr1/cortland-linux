@@ -756,7 +756,7 @@ ApplicationWindow {
         paneRenameDialog.open()
     }
 
-    Dialog {
+    ThemedDialog {
         id: paneRenameDialog
         property string paneId: ""
         property string error: ""
@@ -805,7 +805,7 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    ThemedDialog {
         id: renameDialog
         property var grid: null
         title: qsTr("Rename Tab")
@@ -834,7 +834,7 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
+    ThemedDialog {
         id: alertDialog
         property string text: ""
         anchors.centerIn: parent
@@ -939,7 +939,7 @@ ApplicationWindow {
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
-    Dialog {
+    ThemedDialog {
         id: confirm
         property string message: ""
         property var action: null

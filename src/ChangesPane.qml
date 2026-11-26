@@ -1080,7 +1080,7 @@ FocusScope {
     }
 
     // --- dialogs ---------------------------------------------------------------------
-    Dialog {
+    ThemedDialog {
         id: rewindDialog
         parent: Overlay.overlay
         anchors.centerIn: parent
@@ -1122,7 +1122,7 @@ FocusScope {
         onClosed: pane.forceActiveFocus()
     }
 
-    Dialog {
+    ThemedDialog {
         id: failure
         property string text: ""
         parent: Overlay.overlay

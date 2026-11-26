@@ -297,7 +297,7 @@ Item {
     }
 
     // Merge asks first, saying what it runs and when it refuses, as on the Mac.
-    Dialog {
+    ThemedDialog {
         id: mergeDialog
         property string branch: ""
         readonly property string target: {
@@ -325,7 +325,7 @@ Item {
     // Remove re-reads the worktree's status first (the row's is from the last
     // refresh) and names what would be lost; only a warned-about worktree is
     // forced, so git still refuses if files changed since.
-    Dialog {
+    ThemedDialog {
         id: removeDialog
         property var row: null
         property string message: ""

@@ -514,7 +514,7 @@ Item {
     }
 
     // --- dialogs ------------------------------------------------------------------------
-    Dialog {
+    ThemedDialog {
         id: discardDialog
         property var file: null
         parent: Overlay.overlay
@@ -552,7 +552,7 @@ Item {
 
     // The result of a pull, push, or failed operation. Long output (a pull's
     // diffstat) scrolls in a capped box under a one-line summary.
-    Dialog {
+    ThemedDialog {
         id: resultDialog
         property string output: ""
         property string summary: ""

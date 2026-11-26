@@ -734,7 +734,7 @@ FocusScope {
         }
     }
 
-    Dialog {
+    ThemedDialog {
         id: askDialog
         property string text: ""
         property string okText: ""
