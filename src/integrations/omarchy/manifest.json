@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "cortland.agents",
+  "name": "Cortland",
+  "version": "1.0.0",
+  "author": "Cortland",
+  "license": "MIT",
+  "description": "Cortland's agents in the bar: how many need you and how many are working. Click to jump to the next one needing you.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Cortland agents",
+    "description": "Agents needing you and working in Cortland; click to jump to the next one needing you.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "hideWhenIdle": false
+    },
+    "schema": [
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide while no agent is working or waiting",
+        "defaultValue": false
+      }
+    ]
+  }
+}

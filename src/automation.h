@@ -119,6 +119,11 @@ signals:
     void splitRequested(int requestId, const QString& paneId, const QString& direction, const QString& cwd,
                         const QStringList& argv, bool focus);
     void focusRequested(const QString& paneId);
+    // cortland-ctl attention (the bar widget, a global keybinding): raise
+    // the window and go to `paneId`, the next pane needing attention, or
+    // nowhere in particular when it is empty; `approvals` says edits are
+    // waiting for review.
+    void attentionRequested(const QString& paneId, bool approvals);
     void closeRequested(const QString& paneId);
     void newTabRequested(const QString& cwd);
     // show_diff with empty old and new: open the file for reading.

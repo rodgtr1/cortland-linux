@@ -26,7 +26,12 @@ HEADERS += \
     ../src/droppaths.h \
     ../src/theme.h \
     ../src/translator.h \
-    ../src/worktrees.h
+    ../src/worktrees.h \
+    ../src/integrations.h \
+    ../src/editor/editortext.h \
+    ../src/reviewcomments.h \
+    ../src/gitdiff.h \
+    ../tools/barstatus.h
 
 SOURCES += \
     cortland_tests.cpp \
@@ -50,5 +55,11 @@ SOURCES += \
     ../src/translator.cpp \
     ../src/worktrees.cpp \
     ../tools/ipcclient.cpp \
-    ../tools/mcpcatalog.cpp
+    ../tools/mcpcatalog.cpp \
+    ../src/integrations.cpp \
+    ../src/editor/editortext.cpp \
+    ../src/reviewcomments.cpp \
+    ../src/gitdiff.cpp \
+    ../src/gitservice.cpp \
+    ../tools/barstatus.cpp
 RESOURCES += ../src/resources.qrc

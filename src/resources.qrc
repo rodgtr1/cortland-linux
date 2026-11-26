@@ -29,6 +29,8 @@
         <file alias="editor/queries/python.scm">editor/queries/python.scm</file>
         <file alias="editor/queries/tsx.scm">editor/queries/tsx.scm</file>
         <file alias="editor/queries/markdown.scm">editor/queries/markdown.scm</file>
+        <file alias="integrations/omarchy/manifest.json">integrations/omarchy/manifest.json</file>
+        <file alias="integrations/omarchy/BarWidget.qml">integrations/omarchy/BarWidget.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>
     </qresource>
 </RCC>

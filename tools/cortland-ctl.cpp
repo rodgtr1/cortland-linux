@@ -2,6 +2,7 @@
 // socket. Same commands, arguments, output, and exit codes as the macOS
 // helper (docs/protocol.md).
 
+#include "barstatus.h"
 #include "ipcclient.h"
 
 #include <QDir>
@@ -12,6 +13,7 @@
 #include <QStringList>
 #include <cstdio>
 #include <cstdlib>
+#include <unistd.h>
 
 namespace {
 
@@ -354,6 +356,7 @@ QJsonObject makeRequest(const QStringList& args) {
         return {{"action", "show_diff"}, {"path", expandTilde(args[1])}, {"old", ""}, {"new", ""}};
     }
     if (cmd == "agent-list") return {{"action", "agent_list"}};
+    if (cmd == "attention") return {{"action", "focus_attention"}};
     if (cmd == "agent-ready") return {{"action", "agent_ready"}};
     if (cmd == "agent-busy") return {{"action", "agent_busy"}};
     if (cmd == "agent-done") return {{"action", "agent_done"}};
@@ -380,6 +383,9 @@ QJsonObject makeRequest(const QStringList& args) {
   ping | new-tab [cwd] | open-diff <file>
   agent-ready | agent-busy | agent-done | agent-idle
   agent-list                                       fleet status for every agent pane as JSON
+  status [--follow]                                agents working and needing you, as Waybar-style JSON
+                                                   (one line; --follow prints a line per change)
+  attention                                        raise Cortland on the next agent needing you
   <pane> is a pane id, a pane's name, or the title of a tab with one pane
   run [--name name] [--direction right|down] [--cwd dir] [--worktree branch] [--focus] -- command args...
                       start a worker beside this pane that reports back to it:
@@ -448,6 +454,45 @@ int runEvents(const QStringList& args) {
     return 0;
 }
 
+// One status line now; with --follow, another whenever it changes (woken by
+// Cortland's events, and every few seconds for edits waiting for review).
+// While Cortland isn't running it says so and keeps trying, so a bar's
+// long-running module never has to be restarted.
+int runStatus(const QStringList& args) {
+    bool follow = false;
+    for (const QString& a : args) {
+        if (a == "--follow") follow = true;
+        else fail("Unknown status option: " + a);
+    }
+    QByteArray last;
+    const auto report = [&last] {
+        const auto r = ipc::send({{"action", "status_summary"}});
+        const bool running = r && r->value("ok").toBool();
+        const QJsonObject line = barstatus::render(running ? r->value("result").toObject() : QJsonObject{}, running);
+        const QByteArray out = QJsonDocument(line).toJson(QJsonDocument::Compact) + "\n";
+        if (out != last) {
+            fwrite(out.constData(), 1, size_t(out.size()), stdout);
+            fflush(stdout);
+            last = out;
+        }
+        return running;
+    };
+    if (!follow) {
+        report();
+        return 0;
+    }
+    while (true) {
+        if (!report()) {
+            ::sleep(3);
+            continue;
+        }
+        ipc::waitForLine({{"action", "events"}, {"backlog", false}}, 3000, [](const QByteArray& line) {
+            const QJsonObject e = QJsonDocument::fromJson(line).object();
+            return !e.isEmpty() && e.value("type").toString() != "hello";
+        });
+    }
+}
+
 int runWaitEvent(const QStringList& args) {
     QJsonObject r{{"action", "events"}, {"backlog", false}};
     int timeout = 30000;
@@ -484,6 +529,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) args << QString::fromLocal8Bit(argv[i]);
     if (args.isEmpty()) usage();
     if (args[0] == "events") return runEvents(args.mid(1));
+    if (args[0] == "status") return runStatus(args.mid(1));
     if (args.size() >= 2 && args[0] == "wait" && args[1] == "event") return runWaitEvent(args.mid(2));
 
     QJsonObject request;

@@ -30,6 +30,7 @@
 #include "editor/editordocument.h"
 #include "editor/linegutter.h"
 #include "filetreemodel.h"
+#include "integrations.h"
 #include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
@@ -301,6 +302,10 @@ int main(int argc, char* argv[]) {
     Palette paletteHelper;
     SshHosts sshHosts;
     QuickOpenModel quickOpenModel;
+    // Preferences → Integrations. An installed Omarchy bar widget follows
+    // this build, as the agent hooks do (never installed from here).
+    Integrations integrations;
+    if (!parser.isSet(scriptOpt)) integrations.refreshBarWidget();
     // `[editor] show_hidden_files`, as on the Mac; the palette toggles it.
     auto applyEditor = [&] { fileTree.setShowHidden(config.value("editor", "show_hidden_files", false).toBool()); };
     QObject::connect(&config, &Config::changed, &fileTree, applyEditor);
@@ -329,6 +334,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("paletteHelper", &paletteHelper);
     engine.rootContext()->setContextProperty("sshHosts", &sshHosts);
     engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
+    engine.rootContext()->setContextProperty("integrations", &integrations);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));

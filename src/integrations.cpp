@@ -1,0 +1,183 @@
+#include "integrations.h"
+
+#include "editor/editortext.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QSaveFile>
+#include <QStandardPaths>
+
+static const QStringList kPluginFiles{"manifest.json", "BarWidget.qml"};
+
+Integrations::Integrations(const QString& home, const QString& ctlPath, QObject* parent)
+    : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_ctl(ctlPath) {
+    if (m_ctl.isEmpty()) {
+        // Installed beside the app; in a development build, in build/tools.
+        const QString dir = QCoreApplication::applicationDirPath();
+        for (const QString& c : {dir + "/cortland-ctl", dir + "/tools/cortland-ctl"})
+            if (QFileInfo(c).isExecutable()) {
+                m_ctl = c;
+                break;
+            }
+        if (m_ctl.isEmpty()) m_ctl = "cortland-ctl";
+    }
+    refresh();
+}
+
+QString Integrations::pluginDirectory() const { return m_home + "/.config/omarchy/plugins/cortland"; }
+QString Integrations::terminalListPath() const { return m_home + "/.config/xdg-terminals.list"; }
+
+bool Integrations::barWidgetInstalled() const { return QFileInfo::exists(pluginDirectory() + "/manifest.json"); }
+
+void Integrations::refresh() {
+    m_omarchyShell = !QStandardPaths::findExecutable("omarchy-shell").isEmpty();
+    m_waybar = !QStandardPaths::findExecutable("waybar").isEmpty();
+    m_hyprland = qEnvironmentVariableIsSet("HYPRLAND_INSTANCE_SIGNATURE") ||
+                 !QStandardPaths::findExecutable("Hyprland").isEmpty();
+    m_terminalChooser = !QStandardPaths::findExecutable("xdg-terminal-exec").isEmpty();
+    m_desktopFile = !QStandardPaths::locate(QStandardPaths::ApplicationsLocation, kDesktopId).isEmpty();
+    m_defaultTerminal.clear();
+    if (m_terminalChooser) {
+        QProcess p;
+        p.start("xdg-terminal-exec", {"--print-id"});
+        if (p.waitForFinished(3000)) m_defaultTerminal = QString::fromUtf8(p.readAllStandardOutput()).trimmed().section(':', 0, 0);
+    }
+    emit changed();
+}
+
+void Integrations::setResult(const QString& error, const QString& message) {
+    m_lastError = error;
+    m_message = message;
+    emit changed();
+}
+
+// Writes the plugin's files where they differ; true when any did.
+bool Integrations::writePlugin() {
+    if (!QDir().mkpath(pluginDirectory())) {
+        m_lastError = tr("Couldn't create %1").arg(pluginDirectory());
+        return false;
+    }
+    QString ctl = m_ctl;
+    ctl.replace('\\', "\\\\").replace('"', "\\\"");
+    bool wrote = false;
+    for (const QString& name : kPluginFiles) {
+        QFile src(":/integrations/omarchy/" + name);
+        if (!src.open(QIODevice::ReadOnly)) continue;
+        QByteArray bytes = src.readAll();
+        bytes.replace("@CORTLAND_CTL@", ctl.toUtf8());
+        const QString path = pluginDirectory() + "/" + name;
+        QFile existing(path);
+        if (existing.open(QIODevice::ReadOnly) && existing.readAll() == bytes) continue;
+        existing.close();
+        QSaveFile out(path);
+        if (!out.open(QIODevice::WriteOnly) || out.write(bytes) != bytes.size() || !out.commit()) {
+            m_lastError = tr("Couldn't write %1").arg(path);
+            return false;
+        }
+        wrote = true;
+    }
+    return wrote;
+}
+
+void Integrations::runOmarchy(const QStringList& args) {
+    if (!m_omarchyShell) return;
+    QProcess p;
+    p.start(args.first(), args.mid(1));
+    p.waitForFinished(8000);
+}
+
+bool Integrations::installBarWidget() {
+    m_lastError.clear();
+    writePlugin();
+    if (!m_lastError.isEmpty()) {
+        setResult(m_lastError, {});
+        return false;
+    }
+    runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
+    runOmarchy({"omarchy", "plugin", "enable", kPluginId, "right"});
+    setResult({}, tr("The Cortland widget is in the bar. Drag it to move it; remove it here."));
+    return true;
+}
+
+bool Integrations::removeBarWidget() {
+    runOmarchy({"omarchy", "plugin", "disable", kPluginId});
+    if (!QDir(pluginDirectory()).removeRecursively()) {
+        setResult(tr("Couldn't remove %1").arg(pluginDirectory()), {});
+        return false;
+    }
+    runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
+    setResult({}, tr("The Cortland widget is removed from the bar."));
+    return true;
+}
+
+bool Integrations::refreshBarWidget() {
+    if (!barWidgetInstalled()) return false;
+    m_lastError.clear();
+    return writePlugin();
+}
+
+QStringList Integrations::withFirst(const QStringList& lines, const QString& id) {
+    QStringList comments, entries;
+    for (const QString& l : lines) {
+        const QString t = l.trimmed();
+        if (t.isEmpty()) continue;
+        if (t.startsWith('#')) {
+            // Only the comments above the first entry stay on top.
+            if (entries.isEmpty()) comments << l;
+            else entries << l;
+            continue;
+        }
+        if (t != id) entries << l;
+    }
+    if (comments.isEmpty()) {
+        comments << "# Terminal emulator preference order for xdg-terminal-exec"
+                 << "# The first found and valid terminal will be used";
+    }
+    return comments + QStringList{id} + entries;
+}
+
+bool Integrations::makeDefaultTerminal() {
+    const QString path = terminalListPath();
+    QStringList lines;
+    QFile in(path);
+    if (in.open(QIODevice::ReadOnly)) lines = QString::fromUtf8(in.readAll()).split('\n');
+    in.close();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    const QByteArray bytes = (withFirst(lines, kDesktopId).join('\n') + "\n").toUtf8();
+    // Through a symlink to its target, so a stowed list stays a link.
+    const QString error = editorfile::write(path, bytes);
+    if (!error.isEmpty()) {
+        setResult(tr("Couldn't write %1: %2").arg(path, error), {});
+        return false;
+    }
+    refresh();
+    setResult({}, tr("Cortland is the default terminal. Omarchy's Super+Return now opens it."));
+    return true;
+}
+
+// The command for a snippet: plain `cortland-ctl` when that is the one on
+// PATH, so a pasted line survives reinstalls.
+static QString snippetCtl(const QString& ctl) {
+    return QStandardPaths::findExecutable("cortland-ctl") == ctl ? QStringLiteral("cortland-ctl") : ctl;
+}
+
+QString Integrations::waybarModule() const {
+    return QStringLiteral(
+               "\"custom/cortland\": {\n"
+               "    \"exec\": \"%1 status --follow\",\n"
+               "    \"return-type\": \"json\",\n"
+               "    \"format\": \"\U000F06A9 {}\",\n"
+               "    \"on-click\": \"%1 attention\",\n"
+               "    \"tooltip\": true\n"
+               "}")
+        .arg(snippetCtl(m_ctl));
+}
+
+QString Integrations::keybinding() const {
+    if (QFileInfo::exists(m_home + "/.config/hypr/bindings.lua"))
+        return QStringLiteral("o.bind(\"SUPER + SHIFT + J\", \"Cortland: agent needing you\", \"%1 attention\")").arg(snippetCtl(m_ctl));
+    return QStringLiteral("bind = SUPER SHIFT, J, exec, %1 attention").arg(snippetCtl(m_ctl));
+}

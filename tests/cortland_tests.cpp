@@ -30,6 +30,8 @@
 #include "translator.h"
 #include "worktrees.h"
 #include "mcpcatalog.h"
+#include "integrations.h"
+#include "barstatus.h"
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -1146,6 +1148,89 @@ private:
         QFile file(path);
         QVERIFY(file.open(QIODevice::WriteOnly));
         file.write(contents);
+    }
+
+private slots:
+    // --- Integrations (Linux additions) ------------------------------------------------
+    void barStatusLine() {
+        const QJsonObject off = barstatus::render({}, false);
+        QCOMPARE(off.value("alt").toString(), QString("off"));
+        QCOMPARE(off.value("text").toString(), QString());
+        QJsonObject summary{{"working", 2}, {"ready", 1}, {"done", 1}, {"failed", 0}, {"approvals", 1}};
+        QJsonArray agents;
+        agents << QJsonObject{{"state", "working"}, {"tab", "api"}, {"agent", "Opus"}, {"since_s", 75}}
+               << QJsonObject{{"state", "ready"}, {"tab", "web"}, {"name", "reviewer"}, {"since_s", 5}}
+               << QJsonObject{{"state", "done"}, {"tab", "docs"}, {"since_s", 4000}};
+        summary["agents"] = agents;
+        const QJsonObject line = barstatus::render(summary, true);
+        QCOMPARE(line.value("text").toString(), QString("●2 ◐2"));
+        QCOMPARE(line.value("class").toString(), QString("attention"));
+        QCOMPARE(line.value("attention").toInt(), 2);
+        QCOMPARE(line.value("tooltip").toString(),
+                 QString("1 edit waiting for review\nNeeds you: reviewer · 5s\nWorking: api (Opus) · 1m\nFinished: docs · 1h 6m"));
+        QCOMPARE(barstatus::render({{"working", 1}}, true).value("class").toString(), QString("working"));
+        QCOMPARE(barstatus::render({{"done", 1}}, true).value("text").toString(), QString());
+        QCOMPARE(barstatus::render({}, true).value("tooltip").toString(), QString("No agents running"));
+    }
+
+    void terminalListOrder() {
+        QCOMPARE(Integrations::withFirst({}, "cortland.desktop").last(), QString("cortland.desktop"));
+        const QStringList kept = Integrations::withFirst(
+            {"# mine", "foot.desktop", "cortland.desktop", "# later", "kitty.desktop", ""}, "cortland.desktop");
+        QCOMPARE(kept, (QStringList{"# mine", "cortland.desktop", "foot.desktop", "# later", "kitty.desktop"}));
+    }
+
+    void barWidgetInstallsAndFollowsTheBuild() {
+        QTemporaryDir home;
+        Integrations i(home.path(), "/opt/x/cortland-ctl");
+        QVERIFY(!i.barWidgetInstalled());
+        QVERIFY(!i.refreshBarWidget());  // never installs by itself
+        QVERIFY(!QFileInfo::exists(i.pluginDirectory()));
+        QVERIFY(i.installBarWidget());
+        QVERIFY(i.barWidgetInstalled());
+        QFile qml(i.pluginDirectory() + "/BarWidget.qml");
+        QVERIFY(qml.open(QIODevice::ReadOnly));
+        const QByteArray body = qml.readAll();
+        QVERIFY(body.contains("\"/opt/x/cortland-ctl\""));
+        QVERIFY(!body.contains("@CORTLAND_CTL@"));
+        // A later build with cortland-ctl elsewhere rewrites it; the same build doesn't.
+        Integrations same(home.path(), "/opt/x/cortland-ctl");
+        QVERIFY(!same.refreshBarWidget());
+        Integrations moved(home.path(), "/usr/bin/cortland-ctl");
+        QVERIFY(moved.refreshBarWidget());
+        QVERIFY(i.removeBarWidget());
+        QVERIFY(!QFileInfo::exists(i.pluginDirectory()));
+    }
+
+    void defaultTerminalWritesThroughAStowedList() {
+        QTemporaryDir home;
+        QDir().mkpath(home.path() + "/dotfiles/xdg");
+        QDir().mkpath(home.path() + "/.config");
+        const QString real = home.path() + "/dotfiles/xdg/xdg-terminals.list";
+        QFile f(real);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("foot.desktop\n");
+        f.close();
+        QVERIFY(QFile::link(real, home.path() + "/.config/xdg-terminals.list"));
+        Integrations i(home.path(), "cortland-ctl");
+        QVERIFY(i.makeDefaultTerminal());
+        QVERIFY(QFileInfo(home.path() + "/.config/xdg-terminals.list").isSymLink());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(lines.mid(lines.size() - 2), (QStringList{"cortland.desktop", "foot.desktop"}));
+    }
+
+    void snippetsForWaybarAndHyprland() {
+        QTemporaryDir home;
+        Integrations i(home.path(), "/opt/x/cortland-ctl");
+        QVERIFY(i.waybarModule().contains("\"exec\": \"/opt/x/cortland-ctl status --follow\""));
+        QVERIFY(i.waybarModule().contains("\"on-click\": \"/opt/x/cortland-ctl attention\""));
+        QCOMPARE(i.keybinding(), QString("bind = SUPER SHIFT, J, exec, /opt/x/cortland-ctl attention"));
+        QDir().mkpath(home.path() + "/.config/hypr");
+        QFile b(home.path() + "/.config/hypr/bindings.lua");
+        QVERIFY(b.open(QIODevice::WriteOnly));
+        b.close();
+        QVERIFY(i.keybinding().startsWith("o.bind(\"SUPER + SHIFT + J\""));
     }
 };
 

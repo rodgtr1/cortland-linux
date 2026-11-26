@@ -24,7 +24,7 @@ Editor → Files open in → Built-in editor (`[editor] file_open_mode =
 
 Build with `bin/build` (it fetches the editor's tree-sitter grammars on
 first run, like libghostty-vt), run `build/cortland`, test with `bin/test`
-(five suites, 399 tests), install to the launcher with `bin/install` (it
+(five suites, 404 tests), install to the launcher with `bin/install` (it
 asks for sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
 the launcher has none of today's work until `bin/install` runs. Installing
 while Cortland is open is safe; quit and reopen it to switch, and never
@@ -39,8 +39,10 @@ Next, in order:
    built-in editor with `file_open_mode = "builtin"` (fonts next to the
    terminal's, scrolling a long file, IME input, Format Document with a
    real Prettier or gofmt, which this machine doesn't have).
-2. **The Linux and Omarchy additions** (Waybar module, Hyprland focus,
-   default terminal, live theme check): smaller, good for quick wins.
+2. **Try the integrations** (Preferences → Integrations, after
+   `bin/install` and a restart, since the bar widget needs this build's
+   `status_summary`): Add to Bar, the copied Super+Shift+J binding, and
+   Make Cortland the Default Terminal. The live theme check is still open.
 3. **Phase 4:** themes beyond Omarchy, translations, README and release.
 4. The open nits at the bottom of this file.
 
@@ -429,14 +431,35 @@ is several here: Open Terminal Here, Show in File Manager (through
 
 ## Linux and Omarchy additions
 
-Things the Mac app can't do, all optional and off without Omarchy:
+Things the Mac app can't do, all optional. Preferences → Integrations
+(`src/integrations`) offers each only where it applies, and nothing is
+installed or changed until its button is pressed (built 2026-11-25):
 
-- **Waybar module:** a count of agents working and needing you, fed by
-  `cortland-ctl events --follow`, visible from any workspace.
-- **Hyprland focus:** jump to the Cortland window and pane that needs you,
-  from a notification or a global keybinding.
-- **Default terminal:** register with `xdg-terminal-exec` so Cortland can
-  replace foot as the Omarchy terminal.
+- ~~**Bar widget:**~~ Omarchy's bar is now omarchy-shell (Quickshell), not
+  Waybar, so the widget is an omarchy-shell plugin
+  (`src/integrations/omarchy/`, id `cortland.agents`): "Add to Bar" copies
+  it to `~/.config/omarchy/plugins/cortland/` and runs `omarchy plugin
+  enable`; Remove undoes both. It shows agents needing you (an agent
+  waiting for input or an edit waiting for review) and working, each
+  agent in the tooltip, hides while Cortland isn't running, and a click
+  runs `cortland-ctl attention`. An installed widget is refreshed at
+  launch, like the agent hooks. Its feed, `cortland-ctl status
+  [--follow]`, prints Waybar-style JSON (`tools/barstatus`) from a new
+  `status_summary` request, so Waybar users get a module to copy instead.
+- ~~**Hyprland focus:**~~ `cortland-ctl attention` (`focus_attention`)
+  raises the window on the next pane needing you (the Agents panel too
+  when edits wait). Raising also asks Hyprland directly (`hl.dsp.focus`,
+  then the classic `focuswindow`), since a request from the bar or a
+  global key has no activation token; notification clicks use it too.
+  Nothing changes off Hyprland. The global key is a line to copy, not an
+  edit to the person's config: `o.bind("SUPER + SHIFT + J", ...)` for
+  Omarchy's bindings.lua, else a hyprland.conf `bind`.
+- ~~**Default terminal:**~~ "Make Cortland the Default Terminal" puts
+  `cortland.desktop` first in `~/.config/xdg-terminals.list` (which
+  `xdg-terminal-exec`, Omarchy's Super+Return, reads), keeping other
+  entries and writing a stowed file through its link. The file is one
+  line, so keeping it in dotfiles works just as well. `omarchy default
+  terminal` only knows four terminals and overwrites it.
 - **Live theme:** `omarchy-theme-set` recolors every open pane immediately.
 - ~~**Interface size and sidebar text size:**~~ `[window] ui_scale` and
   `[sidebar] font_size`, in Preferences → General, since Linux has no

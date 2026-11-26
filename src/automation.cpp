@@ -1200,6 +1200,41 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
 
     if (action == "ping") return c->reply(ok());
 
+    // Linux addition, for the Omarchy bar widget and Waybar: how many agents
+    // are working and how many need the person, with each agent's row.
+    if (action == "status_summary") {
+        int working = 0, ready = 0, done = 0;
+        QJsonArray agents;
+        for (TerminalView* v : panes()) {
+            const QString state = v->agentState();
+            if (state == "idle") continue;
+            if (state == "working") ++working;
+            else if (state == "ready") ++ready;
+            else if (state == "done") ++done;
+            QJsonObject a{{"pane_id", v->paneId()}, {"tab", m_tabTitles.value(v->tabId())}, {"state", state},
+                          {"since_s", qMax<qint64>(0, v->agent()->changedAt().secsTo(QDateTime::currentDateTimeUtc()))}};
+            if (const auto u = usageFrom(m_telemetry.value(v->paneId())); u && u->model)
+                a["agent"] = telemetry::shortModel(*u->model);
+            if (!v->paneName().isEmpty()) a["name"] = v->paneName();
+            agents << a;
+        }
+        const int approvals = m_desk ? m_desk->count() : 0;
+        return c->reply(ok({{"working", working}, {"ready", ready}, {"done", done},
+                            {"failed", int(m_failedAt.size())}, {"approvals", approvals},
+                            {"attention", ready + approvals}, {"agents", agents}}));
+    }
+
+    if (action == "focus_attention") {
+        const int approvals = m_desk ? m_desk->count() : 0;
+        // From outside the window, the focused pane counts when it is the
+        // one waiting for input.
+        const TerminalView* current = pane(m_currentPaneId);
+        const QString next = current && current->agentState() == "ready" ? m_currentPaneId
+                                                                         : nextAttentionPane(m_currentPaneId);
+        emit attentionRequested(next, approvals > 0);
+        return c->reply(ok({{"pane_id", next}}));
+    }
+
     if (action == "events") return subscribe(c, r);
 
     if (action == "new_tab") {

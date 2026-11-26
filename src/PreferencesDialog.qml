@@ -36,8 +36,42 @@ Dialog {
         { title: qsTr("Editor"), icon: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>' },
         { title: qsTr("Agents"), icon: '<path d="M10 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z"/><path d="M18.5 14.5c.3 1.9 1 2.6 2.9 2.9-1.9.3-2.6 1-2.9 2.9-.3-1.9-1-2.6-2.9-2.9 1.9-.3 2.6-1 2.9-2.9z"/>' },
         { title: qsTr("Approvals"), icon: '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>' },
-        { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' }
+        { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' },
+        { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' }
     ]
+    onAboutToShow: integrations.refresh()
+
+    // A command or snippet to copy into the person's own config.
+    component Snippet: RowLayout {
+        id: snippet
+        property string text
+        Layout.fillWidth: true
+        Layout.topMargin: 4
+        spacing: 8
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: snippetText.implicitHeight + 16
+            radius: Math.min(4, appTheme.radius)
+            color: appTheme.mantle
+            border.color: appTheme.surface0
+            Text {
+                id: snippetText
+                x: 8
+                y: 8
+                width: parent.width - 16
+                text: snippet.text
+                color: appTheme.foreground
+                font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                font.pixelSize: 12
+                wrapMode: Text.WrapAnywhere
+            }
+        }
+        Button {
+            text: qsTr("Copy")
+            flat: true
+            onClicked: { desktop.copyText(snippet.text); text = qsTr("Copied") }
+        }
+    }
 
     function svg(body, color) {
         return "data:image/svg+xml;utf8," + encodeURIComponent(
@@ -570,6 +604,82 @@ Dialog {
                             Label { text: qsTr("seconds"); opacity: 0.6 }
                         }
                         Help { text: qsTr("How long Cortland must be in the background before finished and failed notifications fire, so a quick look away doesn't ping. \"Needs input\" ignores this.") }
+                    }
+
+                    // --- Integrations ----------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        Help {
+                            Layout.topMargin: 14
+                            text: qsTr("Optional pieces for your desktop, shown only where they apply. Nothing here is installed or changed until you press its button.")
+                        }
+                        Help {
+                            visible: !integrations.omarchyShell && !integrations.waybar && !integrations.hyprland && !integrations.terminalChooser
+                            text: qsTr("No Omarchy bar, Waybar, Hyprland, or xdg-terminal-exec was found on this machine.")
+                        }
+
+                        Heading { visible: integrations.omarchyShell; text: qsTr("Omarchy bar") }
+                        Help {
+                            visible: integrations.omarchyShell
+                            text: qsTr("A widget showing how many agents need you and how many are working, with each one in its tooltip. Click it to jump to the next agent needing you. It hides while Cortland isn't running.")
+                        }
+                        RowLayout {
+                            visible: integrations.omarchyShell
+                            Layout.fillWidth: true
+                            Label {
+                                Layout.fillWidth: true
+                                text: integrations.barWidgetInstalled ? qsTr("Installed. Drag it in the bar to move it.") : qsTr("Not installed.")
+                                opacity: 0.8
+                            }
+                            Button {
+                                text: integrations.barWidgetInstalled ? qsTr("Remove") : qsTr("Add to Bar")
+                                flat: integrations.barWidgetInstalled
+                                onClicked: integrations.barWidgetInstalled ? integrations.removeBarWidget() : integrations.installBarWidget()
+                            }
+                        }
+
+                        Heading { visible: integrations.waybar; text: qsTr("Waybar") }
+                        Help {
+                            visible: integrations.waybar
+                            text: qsTr("Add this module to your Waybar config, and \"custom/cortland\" to one of its modules lists. It shows the same counts and hides while nothing is running.")
+                        }
+                        Snippet { visible: integrations.waybar; text: integrations.waybarModule() }
+
+                        Heading { visible: integrations.hyprland; text: qsTr("Keyboard shortcut") }
+                        Help {
+                            visible: integrations.hyprland
+                            text: qsTr("Jump to the agent needing you from any workspace, the way Ctrl+Shift+J does inside Cortland. Add this line to %1; Super+Shift+J is free in Omarchy's defaults.")
+                                  .arg(integrations.keybinding().startsWith("o.bind") ? "~/.config/hypr/bindings.lua" : "~/.config/hypr/hyprland.conf")
+                        }
+                        Snippet { visible: integrations.hyprland; text: integrations.keybinding() }
+
+                        Heading { visible: integrations.terminalChooser; text: qsTr("Default terminal") }
+                        Help {
+                            visible: integrations.terminalChooser
+                            text: integrations.isDefaultTerminal
+                                ? qsTr("Cortland is the default terminal: Super+Return and anything else that asks xdg-terminal-exec opens it.")
+                                : qsTr("The default terminal is %1. Making Cortland the default puts it first in ~/.config/xdg-terminals.list (keeping the others below it; a stowed file is written through its link). Running \"omarchy default terminal\" later switches it back.")
+                                      .arg(integrations.defaultTerminal.length > 0 ? integrations.defaultTerminal.replace(/\.desktop$/, "") : qsTr("not set"))
+                        }
+                        Help {
+                            visible: integrations.terminalChooser && !integrations.desktopFileInstalled
+                            text: qsTr("Install Cortland first (bin/install, or the package): xdg-terminal-exec needs its cortland.desktop.")
+                        }
+                        Button {
+                            visible: integrations.terminalChooser && !integrations.isDefaultTerminal
+                            enabled: integrations.desktopFileInstalled
+                            text: qsTr("Make Cortland the Default Terminal")
+                            onClicked: integrations.makeDefaultTerminal()
+                        }
+
+                        Label {
+                            visible: integrations.lastError.length > 0 || integrations.message.length > 0
+                            Layout.fillWidth: true
+                            Layout.topMargin: 10
+                            wrapMode: Text.WordWrap
+                            color: integrations.lastError.length > 0 ? appTheme.error : appTheme.foreground
+                            text: integrations.lastError.length > 0 ? integrations.lastError : integrations.message
+                        }
                     }
                 }
             }

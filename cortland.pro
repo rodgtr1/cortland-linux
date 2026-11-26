@@ -64,6 +64,7 @@ HEADERS += \
     src/theme.h \
     src/translator.h \
     src/worktrees.h \
+    src/integrations.h \
     src/editor/treesitter.h \
     src/editor/syntaxhighlighter.h \
     src/editor/editortext.h \
@@ -123,6 +124,7 @@ SOURCES += \
     src/theme.cpp \
     src/translator.cpp \
     src/worktrees.cpp \
+    src/integrations.cpp \
     src/editor/treesitter.cpp \
     src/editor/syntaxhighlighter.cpp \
     src/editor/editortext.cpp \

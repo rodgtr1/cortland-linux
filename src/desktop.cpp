@@ -2,6 +2,9 @@
 
 #include <QClipboard>
 #include <QDir>
+#include <QWindow>
+#include <QProcess>
+#include <QCoreApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDesktopServices>
@@ -34,3 +37,14 @@ QStringList Desktop::monospaceFamilies() const {
 }
 
 QString Desktop::homePath() const { return QDir::homePath(); }
+
+void Desktop::raise(QWindow* window) const {
+    if (!window) return;
+    window->requestActivate();
+    if (!qEnvironmentVariableIsSet("HYPRLAND_INSTANCE_SIGNATURE")) return;
+    // Hyprland 0.55+ takes Lua dispatches; older ones the classic dispatcher.
+    const QString pid = QString::number(QCoreApplication::applicationPid());
+    const QString lua = QStringLiteral("hl.dsp.focus({ window = \"pid:%1\" })").arg(pid);
+    QProcess::startDetached("sh", {"-c", "hyprctl dispatch \"$1\" >/dev/null 2>&1 || hyprctl dispatch focuswindow \"pid:$2\" >/dev/null 2>&1",
+                                   "sh", lua, pid});
+}

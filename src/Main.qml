@@ -1000,7 +1000,7 @@ ApplicationWindow {
     Connections {
         target: notifier
         function onActivatePane(paneId, token) {
-            win.requestActivate()
+            desktop.raise(win)
             win.focusPaneAnywhere(paneId)
         }
         function onWantAttention() { win.alert(0) }
@@ -1020,6 +1020,12 @@ ApplicationWindow {
                                  done ? "" : "Unable to split pane (the tab may be at its pane limit)")
         }
         function onFocusRequested(paneId) { win.focusPaneAnywhere(paneId) }
+        // cortland-ctl attention, from the bar widget or a global keybinding.
+        function onAttentionRequested(paneId, approvals) {
+            desktop.raise(win)
+            if (paneId.length > 0) win.focusPaneAnywhere(paneId)
+            if (approvals) win.showPanel("agents")
+        }
         function onCloseRequested(paneId) {
             const i = win.gridIndexFor(paneId)
             if (i >= 0) grids.itemAt(i).removePane(paneId)
