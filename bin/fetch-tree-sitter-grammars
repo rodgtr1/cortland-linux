@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Downloads, verifies, and builds the editor's tree-sitter grammars into
+# third_party/tree-sitter-grammars/libgrammars.a. They are the Mac app's
+# grammars at the revisions its Package.resolved pins (Swift, Go, Rust,
+# Python, TSX, and Markdown's block grammar), compiled from the generated
+# parser.c each revision ships. The tree-sitter runtime itself is the
+# system's (the `tree-sitter` package).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TP="$ROOT/third_party"
+DL="$TP/download"
+OUT="$TP/tree-sitter-grammars"
+
+# repository, revision, sha256 of GitHub's archive of that revision, and the
+# directories (inside the archive) holding each grammar's src/.
+GRAMMARS=(
+  "tree-sitter/tree-sitter-go 1547678a9da59885853f5f5cc8a99cc203fa2e2c a71543d63f82b917457f47a3f6dbecd8087592fabc49a757da82c3e00c0e93de ."
+  "tree-sitter-grammars/tree-sitter-markdown c3570720f7f7bbad22fe96603f106276618e0cf5 6cced46ca19907c5d255a21540686e83720a8fa6218e25e9c7d8c6d5a2b18915 tree-sitter-markdown"
+  "tree-sitter/tree-sitter-python 293fdc02038ee2bf0e2e206711b69c90ac0d413f b74d8ba6730535354175436208fe1452fd464f235263959ca40b8bf32cb23dc6 ."
+  "tree-sitter/tree-sitter-rust 77a3747266f4d621d0757825e6b11edcbf991ca5 dee82ddfd01bfc3a8ed201cc03b56448107d3217a4b3a7a8fc7fa6bc32b2405b ."
+  "alex-pinkus/tree-sitter-swift 31d17fe7e818a2048c808b5c6fdc2dc792f4f5b5 6be61819aca68710dce8a83dae147474d6c2cba37c48a84daa9f442de96f0be8 ."
+  "tree-sitter/tree-sitter-typescript f975a621f4e7f532fe322e13c4f79495e0a7b2e7 4de2e82e557810eecb93cb3b31fbb3bd28ba4c91ba9a6c6164bcaa074125b7b5 tsx"
+)
+
+CC="${CC:-cc}"
+mkdir -p "$DL"
+rm -rf "$OUT"
+mkdir -p "$OUT/src" "$OUT/obj"
+
+for entry in "${GRAMMARS[@]}"; do
+  read -r repo rev sum dirs <<<"$entry"
+  name="$(basename "$repo")"
+  archive="$DL/$name-$rev.tar.gz"
+  [ -f "$archive" ] || curl -fsSL -o "$archive" "https://github.com/$repo/archive/$rev.tar.gz"
+  echo "$sum  $archive" | sha256sum -c --quiet
+  tar -xzf "$archive" -C "$OUT/src"
+  for dir in ${dirs//,/ }; do
+    src="$OUT/src/$name-$rev/$dir/src"
+    tag="$name-$(basename "$(cd "$src/.." && pwd)")"
+    for c in parser.c scanner.c; do
+      [ -f "$src/$c" ] || continue
+      "$CC" -O2 -fPIC -std=c11 -w -I"$src" -c "$src/$c" -o "$OUT/obj/$tag-${c%.c}.o"
+    done
+  done
+done
+
+ar rcs "$OUT/libgrammars.a" "$OUT"/obj/*.o
+rm -rf "$OUT/src" "$OUT/obj"
+echo "tree-sitter grammars built into $OUT/libgrammars.a"

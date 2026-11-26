@@ -358,8 +358,46 @@ Dialog {
                     // --- Editor ---------------------------------------------------------------
                     ColumnLayout {
                         spacing: 6
-                        Heading { text: qsTr("Opening files") }
-                        Help { text: qsTr("Files open in $EDITOR (nvim when unset) in a new tab. The built-in editor is still to come.") }
+                        Heading { text: qsTr("Files open in") }
+                        Choice {
+                            section: "editor"; key: "file_open_mode"; fallback: "terminal"
+                            options: [{ value: "terminal", text: qsTr("Terminal editor ($EDITOR)") },
+                                      { value: "builtin", text: qsTr("Built-in editor") }]
+                        }
+                        Help { text: config.editorBuiltin
+                            ? qsTr("Files from the Files, Search, and Git panels, quick open, and Ctrl+click open in Cortland's editor, in a split beside the current pane.")
+                            : qsTr("Files open in $EDITOR (nvim when unset) in a new tab.") }
+
+                        Heading { text: qsTr("Font family") }
+                        ComboBox {
+                            Layout.preferredWidth: 300
+                            implicitHeight: 38
+                            topInset: 0
+                            bottomInset: 0
+                            readonly property var families: [qsTr("Same as the terminal")].concat(desktop.monospaceFamilies())
+                            model: families
+                            currentIndex: config.editorFontFamily.length === 0 ? 0 : Math.max(0, families.indexOf(config.editorFontFamily))
+                            onActivated: (i) => config.setString("editor", "font_family", i === 0 ? "" : families[i])
+                        }
+                        Heading { text: qsTr("Text size") }
+                        SliderRow {
+                            section: "editor"; key: "font_size"; fallback: 13
+                            from: 8; to: 32; suffix: " pt"
+                        }
+                        Check {
+                            Layout.topMargin: 4
+                            section: "editor"; key: "word_wrap"; fallback: true
+                            text: qsTr("Wrap long lines")
+                        }
+                        Check {
+                            section: "editor"; key: "live_reload"; fallback: true
+                            text: qsTr("Reload open files when they change on disk")
+                        }
+                        Help { text: qsTr("A file with unsaved edits is never replaced without asking: Reload, or Keep Mine.") }
+                        Check {
+                            section: "editor"; key: "markdown_read_mode"; fallback: false
+                            text: qsTr("Open Markdown files in read mode (Ctrl+Shift+M switches)")
+                        }
 
                         Heading { text: qsTr("Diff font size") }
                         SliderRow {

@@ -26,3 +26,9 @@ cd "$ROOT/build/git-tests"
 qmake6 "$ROOT/tests/git_tests.pro"
 make -j"$(nproc)"
 ./git_tests
+
+mkdir -p "$ROOT/build/editor-tests"
+cd "$ROOT/build/editor-tests"
+qmake6 "$ROOT/tests/editor_tests.pro"
+make -j"$(nproc)"
+QT_QPA_PLATFORM=offscreen ./editor_tests

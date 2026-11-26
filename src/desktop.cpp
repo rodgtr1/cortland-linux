@@ -1,6 +1,7 @@
 #include "desktop.h"
 
 #include <QClipboard>
+#include <QDir>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDesktopServices>
@@ -31,3 +32,5 @@ QStringList Desktop::monospaceFamilies() const {
     std::sort(out.begin(), out.end(), [](const QString& a, const QString& b) { return a.compare(b, Qt::CaseInsensitive) < 0; });
     return out;
 }
+
+QString Desktop::homePath() const { return QDir::homePath(); }

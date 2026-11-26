@@ -22,7 +22,7 @@ Item {
         if (customTitle.length > 0) return customTitle
         const v = activeView
         if (!v) return ""
-        if (v.isChangesPane) return v.paneTitle
+        if (!v.isTerminal) return v.paneTitle
         // "dotfiles (main)": the directory's name, and the branch when it is
         // in a git repository, as on the Mac. The root shows as "~".
         const dir = v.workingDirectory
@@ -33,15 +33,18 @@ Item {
 
     signal emptied()
     signal paneFinished(string paneId)
-    // A changes pane asked to open a file in the editor.
-    // A file to open in the editor, at `line` when it's above 0.
-    signal openFile(string path, int line)
+    // A file to open in the editor, at `line` (and `column`) when above 0.
+    signal openFile(string path, int line, int column)
+    // A pane's own close button (an editor's): the window asks first.
+    signal closePaneRequested(string paneId)
     // A link from a pane that isn't a web or mail link: the window asks first.
     signal confirmLink(string url)
 
     ListModel { id: panes }
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath}
     ListModel { id: changePanes }
+    // Editor panes: {entryId, path, line, column}
+    ListModel { id: editorPanes }
 
     function addPane(paneId, cwd, command, argv, name) {
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
@@ -64,6 +67,35 @@ Item {
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
         return true
+    }
+
+    // A built-in editor pane on `path`, at `line`:`column` when above 0.
+    function addEditorPane(paneId, path, line, column) {
+        editorPanes.append({ entryId: paneId, path: path, line: line || 0, column: column || 0 })
+    }
+
+    // Splits `target` with an editor beside it; false at the pane limit.
+    function splitWithEditor(target, direction, newId, path, line, column, focus) {
+        if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
+        addEditorPane(newId, path, line, column)
+        tree = paneLayout.split(tree, target, direction, newId)
+        if (focus !== false) Qt.callLater(focusPane, newId)
+        return true
+    }
+
+    // The editor panes of this tab.
+    function editors() {
+        const out = []
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isEditorPane) out.push(v)
+        }
+        return out
+    }
+
+    // The names of files with unsaved edits in this tab's editors.
+    function unsavedFiles() {
+        return editors().filter(v => v.modified).map(v => v.document.fileName)
     }
 
     // The changes panes of this tab, for reuse.
@@ -115,6 +147,12 @@ Item {
                 break
             }
         }
+        for (let i = 0; i < editorPanes.count; ++i) {
+            if (editorPanes.get(i).entryId === paneId) {
+                editorPanes.remove(i)
+                break
+            }
+        }
         const next = paneLayout.remove(tree, paneId)
         const ids = paneLayout.panes(tree)
         const fallback = paneLayout.cycle(tree, paneId, -1)
@@ -146,13 +184,18 @@ Item {
     }
 
     // Changes panes are not restored: they are left out of the saved tree.
+    // Editors are, by the file they show.
     function sessionState() {
         const paneStates = {}
         let saved = tree
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
-            if (v && v.isChangesPane) {
+            if (v && (v.isChangesPane || (v.isEditorPane && v.filePath.length === 0))) {
                 saved = paneLayout.remove(saved, id)
+                continue
+            }
+            if (v && v.isEditorPane) {
+                paneStates[id] = { editor: { path: v.filePath } }
                 continue
             }
             paneStates[id] = { cwd: v ? v.workingDirectory : "" }
@@ -179,6 +222,7 @@ Item {
             required property string startArgv
             required property string startName
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            readonly property bool isTerminal: true
             // A task's lead and workers, and named panes in a split tab, get a
             // one-line header: id, role, status.
             readonly property var tag: automation.paneTags[entryId] || null
@@ -235,7 +279,7 @@ Item {
                 if (/^(https?|mailto):/i.test(url)) Qt.openUrlExternally(url)
                 else grid.confirmLink(url)
             }
-            onFileActivated: (path, line, column) => grid.openFile(path, line)
+            onFileActivated: (path, line, column) => grid.openFile(path, line, column)
 
             Rectangle {
                 visible: view.isWorkerPane && !view.running
@@ -437,12 +481,41 @@ Item {
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
-            onOpenFile: (path) => grid.openFile(path, 0)
+            onOpenFile: (path) => grid.openFile(path, 0, 0)
             onCloseRequested: Qt.callLater(grid.removePane, entryId)
             Connections {
                 target: grid
                 function onTreeChanged() { changesView.model.tabPanes = paneLayout.panes(grid.tree) }
             }
+        }
+    }
+
+    Repeater {
+        model: editorPanes
+        delegate: EditorPane {
+            id: editorView
+            required property string entryId
+            required property string path
+            required property int line
+            required property int column
+            readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            x: rect.x
+            y: rect.y
+            width: rect.width
+            height: rect.height
+            visible: grid.current && width > 0 && height > 0
+            dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
+            paneId: entryId
+
+            Component.onCompleted: {
+                openPath(path, line, column)
+                grid.views[entryId] = editorView
+                if (grid.activePane.length === 0) grid.activePane = entryId
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
+            }
+            onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
+            onCloseRequested: grid.closePaneRequested(entryId)
+            onConfirmLink: (url) => grid.confirmLink(url)
         }
     }
 

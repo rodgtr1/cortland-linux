@@ -1,0 +1,179 @@
+#pragma once
+
+#include "editortext.h"
+#include "../reviewcomments.h"
+
+#include <QColor>
+#include <QFileSystemWatcher>
+#include <QObject>
+#include <QPointer>
+#include <QQuickTextDocument>
+#include <QTimer>
+#include <QVariantMap>
+#include <functional>
+
+class SyntaxHighlighter;
+class QTextDocument;
+
+// One file open in the built-in editor, as the Mac's EditorViewController
+// holds it: reading and writing with the file's own encoding, the check
+// that a save won't silently revert an edit made behind our back (an agent
+// rewriting the open file is routine here), live reload (a clean buffer
+// follows the file; a dirty one is offered Reload / Keep Mine), syntax
+// colors, line editing, Format Document, Send Selection to Agent, and
+// Markdown read mode. The text lives in the QML TextEdit's document.
+class EditorDocument : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QQuickTextDocument* textDocument READ textDocument WRITE setTextDocument NOTIFY textDocumentChanged)
+    Q_PROPERTY(QString path READ path NOTIFY pathChanged)
+    Q_PROPERTY(QString fileName READ fileName NOTIFY pathChanged)
+    Q_PROPERTY(QString directory READ directory NOTIFY pathChanged)
+    Q_PROPERTY(QString extension READ extension NOTIFY pathChanged)
+    Q_PROPERTY(bool isMarkdown READ isMarkdown NOTIFY pathChanged)
+    Q_PROPERTY(bool canFormat READ canFormat NOTIFY pathChanged)
+    Q_PROPERTY(bool modified READ modified NOTIFY modifiedChanged)
+    Q_PROPERTY(bool formatting READ formatting NOTIFY formattingChanged)
+    Q_PROPERTY(bool externalChange READ externalChange NOTIFY externalChangeChanged)
+    Q_PROPERTY(bool liveReload READ liveReload WRITE setLiveReload NOTIFY liveReloadChanged)
+    Q_PROPERTY(QString searchTerm READ searchTerm WRITE setSearchTerm NOTIFY searchTermChanged)
+    Q_PROPERTY(QString encodingName READ encodingName NOTIFY pathChanged)
+    Q_PROPERTY(QString loadError READ loadError NOTIFY loadErrorChanged)
+    Q_PROPERTY(int lineCount READ lineCount NOTIFY lineCountChanged)
+
+public:
+    // What the window provides: delivering a prompt to an agent pane, the
+    // panes that may take one, and the clipboard. Set once in main.cpp.
+    struct Environment {
+        std::function<bool(const QString& paneId, const QString& text)> sendToAgent;
+        std::function<QList<reviewcomments::AgentPane>()> agentPanes;
+        std::function<void(const QString&)> copyToClipboard;
+    };
+    static void setEnvironment(Environment env);
+
+    explicit EditorDocument(QObject* parent = nullptr);
+    ~EditorDocument() override;
+
+    QQuickTextDocument* textDocument() const { return m_quickDocument; }
+    void setTextDocument(QQuickTextDocument* document);
+    QString path() const { return m_path; }
+    QString fileName() const;
+    QString directory() const;
+    QString extension() const;
+    bool isMarkdown() const;
+    bool canFormat() const;
+    bool modified() const;
+    bool formatting() const { return m_formatting; }
+    bool externalChange() const { return m_externalChange; }
+    bool liveReload() const { return m_liveReload; }
+    void setLiveReload(bool on);
+    QString searchTerm() const;
+    void setSearchTerm(const QString& term);
+    QString encodingName() const { return editorfile::encodingName(m_contents.encoding); }
+    QString loadError() const { return m_loadError; }
+    int lineCount() const;
+
+    // Opens `path`; false (with loadError set) for a missing, binary, or
+    // too-large file.
+    Q_INVOKABLE bool open(const QString& path);
+    // Saves. Returns "" when saved; "external" when the file changed on disk
+    // since it was read (call again with overwrite); "encoding" when the
+    // buffer holds characters the file's encoding can't (call again with
+    // toUtf8); otherwise "error:" and the reason.
+    Q_INVOKABLE QString save(bool overwrite = false, bool toUtf8 = false);
+    // Replaces the buffer with the file as it is now; unsaved edits go.
+    Q_INVOKABLE bool reload();
+    // Keep Mine: the bar goes until the file changes again.
+    Q_INVOKABLE void keepMine();
+    Q_INVOKABLE QString text() const;
+
+    // Line editing on the selection [start, end); each returns the new
+    // selection {start, end}, or an empty map when nothing changed. Each is
+    // one undo step.
+    Q_INVOKABLE QVariantMap toggleComment(int start, int end);
+    Q_INVOKABLE QVariantMap reindent(int start, int end, bool add);
+    Q_INVOKABLE QVariantMap tab(int start, int end, bool shift);
+    Q_INVOKABLE QVariantMap newline(int start, int end);
+
+    // The character offset of 1-based `line` and `column` (column clamped
+    // to the line), or -1 when the line doesn't exist.
+    Q_INVOKABLE int positionOf(int line, int column = 1) const;
+    // The 1-based line and column of an offset: {line, column}.
+    Q_INVOKABLE QVariantMap lineColumn(int position) const;
+    // The next (or previous) occurrence of `term` from `from`, wrapping, case
+    // insensitive: {start, end}, or an empty map.
+    Q_INVOKABLE QVariantMap find(const QString& term, int from, bool backward) const;
+    Q_INVOKABLE int countOf(const QString& term) const;
+
+    // Format Document: runs the project's formatter off the main thread and
+    // applies the result as one undoable edit (not saved). formatFinished
+    // reports the caret to restore, or a failure.
+    Q_INVOKABLE void format(int caret);
+
+    // Send Selection to Agent. prepareSelection reads the selected lines and
+    // the reference: {reference, lines, dirty, root}. sendMode is the
+    // primary button: {kind: copy|send|choose, label, agents: [{id, label}]}.
+    // deliverSelection sends to `agentId` (copies when empty); false when it
+    // couldn't.
+    Q_INVOKABLE QVariantMap prepareSelection(int start, int end) const;
+    Q_INVOKABLE QVariantMap sendMode(const QString& root) const;
+    Q_INVOKABLE bool deliverSelection(const QString& agentId, const QString& instruction, const QVariantMap& prepared);
+
+    // Markdown read mode: renders the buffer into `target` (a read-only
+    // TextEdit's document). `style`: {fontFamily, codeFamily, fontSize,
+    // text, secondary, muted, link, codeBackground}.
+    Q_INVOKABLE void renderReader(QQuickTextDocument* target, const QVariantMap& style) const;
+    // The fills behind the reader's code blocks: [{y, height}].
+    Q_INVOKABLE QVariantList readerFills(QQuickTextDocument* target) const;
+    // The local file a reader link points at, or "".
+    Q_INVOKABLE QString linkTarget(const QString& link) const;
+
+    // Syntax colors: {text, comment, keyword, string, number, function, type, search}.
+    Q_INVOKABLE void setColors(const QVariantMap& colors);
+
+    // Test hook.
+    SyntaxHighlighter* highlighter() const { return m_highlighter; }
+
+signals:
+    void textDocumentChanged();
+    void pathChanged();
+    void modifiedChanged();
+    void formattingChanged();
+    void externalChangeChanged();
+    void liveReloadChanged();
+    void searchTermChanged();
+    void loadErrorChanged();
+    void lineCountChanged();
+    // Around a reload from disk (live or Reload), so the view can keep its
+    // place, or stay at the bottom when it was there.
+    void aboutToReload();
+    void reloaded();
+    // Format Document is done: `error` empty and `caret` where the caret
+    // goes, or a title and message to show.
+    void formatFinished(const QString& errorTitle, const QString& error, int caret);
+    // Prettier ran with only its defaults; said once per launch.
+    void notice(const QString& title, const QString& text);
+
+private:
+    QTextDocument* document() const;
+    void setLoadError(const QString& e);
+    void applyEdit(const lineops::Edit& edit);
+    QVariantMap applyLineEdit(const std::optional<lineops::Edit>& edit);
+    void watch();
+    void checkExternal();
+    void setExternalChange(bool on);
+    void replaceAll(const QString& text);
+
+    QPointer<QQuickTextDocument> m_quickDocument;
+    SyntaxHighlighter* m_highlighter = nullptr;
+    QString m_path;
+    editorfile::Contents m_contents;
+    editorfile::Stamp m_stamp;
+    editorfile::Stamp m_dismissed;
+    bool m_externalChange = false;
+    bool m_liveReload = true;
+    bool m_formatting = false;
+    QString m_loadError;
+    QString m_pendingPath;
+    QFileSystemWatcher m_watcher;
+    QTimer m_watchDebounce;
+};

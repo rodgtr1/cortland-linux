@@ -5,6 +5,9 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
     "$ROOT/bin/fetch-ghostty-vt"
 fi
+if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
+    "$ROOT/bin/fetch-tree-sitter-grammars"
+fi
 mkdir -p "$ROOT/build"
 cd "$ROOT/build"
 

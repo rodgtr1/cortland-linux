@@ -27,6 +27,8 @@
 #include "config.h"
 #include "desktop.h"
 #include "droppaths.h"
+#include "editor/editordocument.h"
+#include "editor/linegutter.h"
 #include "filetreemodel.h"
 #include "gitpanelmodel.h"
 #include "handoffcoordinator.h"
@@ -258,6 +260,22 @@ int main(int argc, char* argv[]) {
         [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
     });
     QObject::connect(&automation, &Automation::agentStatesChanged, [] { ChangesModel::agentStatesChanged(); });
+    // The built-in editor: Send Selection to Agent reaches the same panes.
+    qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
+    qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
+    EditorDocument::setEnvironment({
+        [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+        [&automation] {
+            QList<reviewcomments::AgentPane> out;
+            for (const QVariant& v : automation.reviewAgentPanes()) {
+                const QVariantMap m = v.toMap();
+                out << reviewcomments::AgentPane{m.value("id").toString(), m.value("label").toString(),
+                                                 m.value("directory").toString(), m.value("runsAgent").toBool()};
+            }
+            return out;
+        },
+        [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
+    });
     auto applyChanges = [&] {
         turnCoordinator.setShowsFinishedTurns(
             changes::showOnAgentDone(config.value("changes", "show_on_agent_done", "split").toString()) !=

@@ -20,6 +20,8 @@ FocusScope {
     property alias model: changes
     // What the grid and window read from a pane.
     readonly property bool isChangesPane: true
+    readonly property bool isEditorPane: false
+    readonly property bool isTerminal: false
     readonly property string workingDirectory: changes.repositoryRoot
     readonly property string branch: ""
     readonly property bool inWorktree: false
@@ -582,7 +584,7 @@ FocusScope {
                     // Long lines soft-wrap, as on the Mac; each row stays at
                     // least one line tall, with the gutter on its first line.
                     height: Math.max(pane.lineHeight, lineText.contentHeight + pane.lineHeight - pane.textHeight)
-                    color: isHeader ? Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.08)
+                    color: isHeader ? Qt.alpha(Qt.color(appTheme.accent), 0.08)
                            : tint.a > 0 ? Qt.rgba(tint.r, tint.g, tint.b, 0.12) : "transparent"
                     // A thin bar beside the change block the cursor is on.
                     Rectangle { visible: pane.cursor === ln.index; width: 3; height: parent.height; color: appTheme.accent }
@@ -590,7 +592,7 @@ FocusScope {
                     Rectangle {
                         visible: ln.commented
                         anchors.fill: parent
-                        color: Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.10)
+                        color: Qt.alpha(Qt.color(appTheme.accent), 0.10)
                     }
                     // The gutter: click to comment on this line, Shift+click
                     // to extend from the last one clicked.

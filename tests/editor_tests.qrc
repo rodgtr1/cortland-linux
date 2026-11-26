@@ -1,0 +1,10 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="editor/queries/swift.scm">../src/editor/queries/swift.scm</file>
+        <file alias="editor/queries/go.scm">../src/editor/queries/go.scm</file>
+        <file alias="editor/queries/rust.scm">../src/editor/queries/rust.scm</file>
+        <file alias="editor/queries/python.scm">../src/editor/queries/python.scm</file>
+        <file alias="editor/queries/tsx.scm">../src/editor/queries/tsx.scm</file>
+        <file alias="editor/queries/markdown.scm">../src/editor/queries/markdown.scm</file>
+    </qresource>
+</RCC>

@@ -12,6 +12,10 @@ GHOSTTY = $$PWD/third_party/ghostty-vt
 INCLUDEPATH += $$GHOSTTY/include $$PWD/tools
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
+# The built-in editor's tree-sitter grammars, fetched and built by
+# bin/fetch-tree-sitter-grammars; the tree-sitter runtime is the system's.
+LIBS += $$PWD/third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
+
 HEADERS += \
     src/agentinstaller.h \
     src/agentstate.h \
@@ -60,6 +64,13 @@ HEADERS += \
     src/theme.h \
     src/translator.h \
     src/worktrees.h \
+    src/editor/treesitter.h \
+    src/editor/syntaxhighlighter.h \
+    src/editor/editortext.h \
+    src/editor/formatter.h \
+    src/editor/markdownreader.h \
+    src/editor/editordocument.h \
+    src/editor/linegutter.h \
     tools/telemetrycore.h
 
 SOURCES += \
@@ -112,6 +123,13 @@ SOURCES += \
     src/theme.cpp \
     src/translator.cpp \
     src/worktrees.cpp \
+    src/editor/treesitter.cpp \
+    src/editor/syntaxhighlighter.cpp \
+    src/editor/editortext.cpp \
+    src/editor/formatter.cpp \
+    src/editor/markdownreader.cpp \
+    src/editor/editordocument.cpp \
+    src/editor/linegutter.cpp \
     tools/telemetrycore.cpp
 
 RESOURCES += src/resources.qrc

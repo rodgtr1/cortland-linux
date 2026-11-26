@@ -1,0 +1,32 @@
+QT += core gui qml quick testlib concurrent
+CONFIG += c++20 testcase
+TARGET = editor_tests
+TEMPLATE = app
+
+INCLUDEPATH += ../src
+LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
+
+HEADERS += \
+    ../src/editor/treesitter.h \
+    ../src/editor/syntaxhighlighter.h \
+    ../src/editor/editortext.h \
+    ../src/editor/formatter.h \
+    ../src/editor/markdownreader.h \
+    ../src/editor/editordocument.h \
+    ../src/gitdiff.h \
+    ../src/gitservice.h \
+    ../src/reviewcomments.h
+
+SOURCES += \
+    editor_tests.cpp \
+    ../src/editor/treesitter.cpp \
+    ../src/editor/syntaxhighlighter.cpp \
+    ../src/editor/editortext.cpp \
+    ../src/editor/formatter.cpp \
+    ../src/editor/markdownreader.cpp \
+    ../src/editor/editordocument.cpp \
+    ../src/gitdiff.cpp \
+    ../src/gitservice.cpp \
+    ../src/reviewcomments.cpp
+
+RESOURCES += editor_tests.qrc

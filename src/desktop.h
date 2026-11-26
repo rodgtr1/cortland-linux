@@ -13,4 +13,6 @@ public:
     Q_INVOKABLE void showInFileManager(const QString& path) const;
     // Installed fixed-pitch font families, sorted, for the font pickers.
     Q_INVOKABLE QStringList monospaceFamilies() const;
+    // The home folder, for showing paths as ~/...
+    Q_INVOKABLE QString homePath() const;
 };

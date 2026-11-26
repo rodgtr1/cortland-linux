@@ -1,0 +1,428 @@
+#include "editordocument.h"
+
+#include "formatter.h"
+#include "markdownreader.h"
+#include "syntaxhighlighter.h"
+#include "../gitservice.h"
+
+#include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QtConcurrent>
+
+namespace {
+EditorDocument::Environment g_env;
+bool g_suggestedPrettierConfig = false;
+}
+
+void EditorDocument::setEnvironment(Environment env) { g_env = std::move(env); }
+
+EditorDocument::EditorDocument(QObject* parent) : QObject(parent), m_highlighter(new SyntaxHighlighter(this)) {
+    m_watchDebounce.setSingleShot(true);
+    m_watchDebounce.setInterval(150);
+    connect(&m_watchDebounce, &QTimer::timeout, this, &EditorDocument::checkExternal);
+    const auto changed = [this](const QString&) {
+        // An atomic replace drops the file from the watch; take it back.
+        if (!m_path.isEmpty() && !m_watcher.files().contains(editorfile::writeTarget(m_path)) &&
+            QFileInfo::exists(m_path))
+            m_watcher.addPath(editorfile::writeTarget(m_path));
+        m_watchDebounce.start();
+    };
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, changed);
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, changed);
+}
+
+EditorDocument::~EditorDocument() = default;
+
+QTextDocument* EditorDocument::document() const {
+    return m_quickDocument ? m_quickDocument->textDocument() : nullptr;
+}
+
+void EditorDocument::setTextDocument(QQuickTextDocument* quick) {
+    if (m_quickDocument == quick) return;
+    if (QTextDocument* old = document()) disconnect(old, nullptr, this, nullptr);
+    m_quickDocument = quick;
+    QTextDocument* doc = document();
+    m_highlighter->attach(doc);
+    if (doc) {
+        connect(doc, &QTextDocument::modificationChanged, this, &EditorDocument::modifiedChanged);
+        connect(doc, &QTextDocument::blockCountChanged, this, &EditorDocument::lineCountChanged);
+    }
+    emit textDocumentChanged();
+    if (doc && !m_pendingPath.isEmpty()) open(std::exchange(m_pendingPath, {}));
+}
+
+QString EditorDocument::fileName() const { return m_path.isEmpty() ? tr("Untitled") : QFileInfo(m_path).fileName(); }
+QString EditorDocument::directory() const { return m_path.isEmpty() ? QString() : QFileInfo(m_path).absolutePath(); }
+QString EditorDocument::extension() const { return QFileInfo(m_path).suffix().toLower(); }
+bool EditorDocument::isMarkdown() const { return markdownreader::isMarkdown(extension()); }
+bool EditorDocument::canFormat() const { return !m_path.isEmpty() && !formatter::tools(extension()).isEmpty(); }
+bool EditorDocument::modified() const { return document() && document()->isModified(); }
+int EditorDocument::lineCount() const { return document() ? document()->blockCount() : 0; }
+QString EditorDocument::searchTerm() const { return m_highlighter->searchTerm(); }
+
+void EditorDocument::setSearchTerm(const QString& term) {
+    if (term.trimmed() == m_highlighter->searchTerm()) return;
+    m_highlighter->setSearchTerm(term);
+    emit searchTermChanged();
+}
+
+void EditorDocument::setLiveReload(bool on) {
+    if (on == m_liveReload) return;
+    m_liveReload = on;
+    watch();
+    if (!on) setExternalChange(false);
+    emit liveReloadChanged();
+}
+
+void EditorDocument::setLoadError(const QString& e) {
+    if (e == m_loadError) return;
+    m_loadError = e;
+    emit loadErrorChanged();
+}
+
+QString EditorDocument::text() const { return document() ? SyntaxHighlighter::plainText(document()) : QString(); }
+
+bool EditorDocument::open(const QString& path) {
+    QTextDocument* doc = document();
+    if (!doc) {
+        m_pendingPath = path;
+        return true;
+    }
+    const QFileInfo info(path);
+    if (!info.isFile()) {
+        setLoadError(tr("%1 doesn't exist or isn't a file.").arg(path));
+        return false;
+    }
+    if (info.size() > editorfile::kMaxFileSize) {
+        setLoadError(tr("%1 is too large to open here (over %2 MB).").arg(info.fileName()).arg(editorfile::kMaxFileSize >> 20));
+        return false;
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        setLoadError(tr("Couldn't open %1: %2").arg(info.fileName(), f.errorString()));
+        return false;
+    }
+    const QByteArray bytes = f.readAll();
+    if (editorfile::looksBinary(bytes)) {
+        setLoadError(tr("%1 is a binary file.").arg(info.fileName()));
+        return false;
+    }
+    setLoadError({});
+    m_contents = editorfile::decode(bytes);
+    m_path = info.absoluteFilePath();
+    m_stamp = editorfile::stamp(m_path);
+    m_dismissed = {};
+    setExternalChange(false);
+    m_highlighter->setExtension(extension());
+    doc->setPlainText(m_contents.text);
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    emit pathChanged();
+    emit modifiedChanged();
+    watch();
+    return true;
+}
+
+QString EditorDocument::save(bool overwrite, bool toUtf8) {
+    QTextDocument* doc = document();
+    if (!doc || m_path.isEmpty()) return QStringLiteral("error:") + tr("Nothing to save.");
+    if (!overwrite && editorfile::changedSince(m_stamp, editorfile::stamp(m_path))) return QStringLiteral("external");
+    const QString t = text();
+    editorfile::Encoding encoding = m_contents.encoding;
+    if (!editorfile::canEncode(t, encoding)) {
+        if (!toUtf8) return QStringLiteral("encoding");
+        encoding = editorfile::Encoding::Utf8;
+    }
+    const QString error = editorfile::write(m_path, editorfile::encode(t, encoding, m_contents.crlf));
+    if (!error.isEmpty()) return QStringLiteral("error:") + error;
+    if (encoding != m_contents.encoding) {
+        m_contents.encoding = encoding;
+        emit pathChanged();
+    }
+    m_stamp = editorfile::stamp(m_path);
+    m_dismissed = {};
+    setExternalChange(false);
+    doc->setModified(false);
+    return {};
+}
+
+// Swaps in `newText` as one minimal edit, so the caret and the view stay
+// where they were and the parse is updated incrementally.
+void EditorDocument::replaceAll(const QString& newText) {
+    QTextDocument* doc = document();
+    const formatter::MinimalEdit e = formatter::minimalEdit(text(), newText);
+    if (e.length == 0 && e.replacement.isEmpty()) return;
+    QTextCursor c(doc);
+    c.beginEditBlock();
+    c.setPosition(e.start);
+    c.setPosition(e.start + e.length, QTextCursor::KeepAnchor);
+    c.insertText(e.replacement);
+    c.endEditBlock();
+}
+
+bool EditorDocument::reload() {
+    QTextDocument* doc = document();
+    if (!doc || m_path.isEmpty()) return false;
+    QFile f(m_path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray bytes = f.readAll();
+    if (editorfile::looksBinary(bytes)) return false;
+    m_contents = editorfile::decode(bytes);
+    m_stamp = editorfile::stamp(m_path);
+    m_dismissed = {};
+    emit aboutToReload();
+    replaceAll(m_contents.text);
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    setExternalChange(false);
+    emit reloaded();
+    return true;
+}
+
+void EditorDocument::keepMine() {
+    m_dismissed = editorfile::stamp(m_path);
+    setExternalChange(false);
+}
+
+void EditorDocument::setExternalChange(bool on) {
+    if (on == m_externalChange) return;
+    m_externalChange = on;
+    emit externalChangeChanged();
+}
+
+void EditorDocument::watch() {
+    if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
+    if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
+    if (!m_liveReload || m_path.isEmpty()) return;
+    const QString target = editorfile::writeTarget(m_path);
+    m_watcher.addPath(QFileInfo(target).absolutePath());
+    if (QFileInfo::exists(target)) m_watcher.addPath(target);
+}
+
+// Something in the file's folder changed. Only this file's stamp decides,
+// so an agent writing its neighbours costs a stat per burst.
+void EditorDocument::checkExternal() {
+    if (m_path.isEmpty() || !m_liveReload) return;
+    const editorfile::Stamp current = editorfile::stamp(m_path);
+    if (!editorfile::changedSince(m_stamp, current)) return;
+    if (modified()) {
+        if (m_dismissed.valid() && !editorfile::changedSince(m_dismissed, current)) return;
+        setExternalChange(true);
+    } else {
+        reload();
+    }
+}
+
+// --- line editing ---------------------------------------------------------------------
+
+void EditorDocument::applyEdit(const lineops::Edit& edit) {
+    QTextCursor c(document());
+    c.beginEditBlock();
+    c.setPosition(edit.start);
+    c.setPosition(edit.end, QTextCursor::KeepAnchor);
+    c.insertText(edit.text);
+    c.endEditBlock();
+}
+
+QVariantMap EditorDocument::applyLineEdit(const std::optional<lineops::Edit>& edit) {
+    if (!edit || !document()) return {};
+    applyEdit(*edit);
+    return {{"start", edit->selectionStart}, {"end", edit->selectionEnd}};
+}
+
+QVariantMap EditorDocument::toggleComment(int start, int end) {
+    return applyLineEdit(lineops::toggleComment(text(), start, end, lineops::commentPrefix(extension())));
+}
+QVariantMap EditorDocument::reindent(int start, int end, bool add) {
+    return applyLineEdit(lineops::reindent(text(), start, end, add));
+}
+QVariantMap EditorDocument::tab(int start, int end, bool shift) {
+    return applyLineEdit(lineops::tab(text(), start, end, shift));
+}
+QVariantMap EditorDocument::newline(int start, int end) {
+    return applyLineEdit(lineops::newline(text(), start, end));
+}
+
+int EditorDocument::positionOf(int line, int column) const {
+    if (!document() || line < 1) return -1;
+    const QTextBlock block = document()->findBlockByNumber(line - 1);
+    if (!block.isValid()) return -1;
+    return block.position() + std::clamp(column - 1, 0, block.length() - 1);
+}
+
+QVariantMap EditorDocument::lineColumn(int position) const {
+    if (!document()) return {};
+    const QTextBlock block = document()->findBlock(position);
+    return {{"line", block.blockNumber() + 1}, {"column", position - block.position() + 1}};
+}
+
+QVariantMap EditorDocument::find(const QString& term, int from, bool backward) const {
+    if (term.isEmpty()) return {};
+    const QString t = text();
+    qsizetype at = -1;
+    if (backward) {
+        at = from > 0 ? t.lastIndexOf(term, from - 1, Qt::CaseInsensitive) : -1;
+        if (at < 0) at = t.lastIndexOf(term, -1, Qt::CaseInsensitive);
+    } else {
+        at = t.indexOf(term, std::max(0, from), Qt::CaseInsensitive);
+        if (at < 0) at = t.indexOf(term, 0, Qt::CaseInsensitive);
+    }
+    if (at < 0) return {};
+    return {{"start", int(at)}, {"end", int(at + term.size())}};
+}
+
+int EditorDocument::countOf(const QString& term) const {
+    return term.isEmpty() ? 0 : int(text().count(term, Qt::CaseInsensitive));
+}
+
+// --- Format Document ------------------------------------------------------------------
+
+void EditorDocument::format(int caret) {
+    if (m_formatting || !canFormat() || !document()) return;
+    const QString original = text();
+    const QString path = m_path;
+    m_formatting = true;
+    emit formattingChanged();
+    struct Result {
+        formatter::Outcome outcome;
+        bool configMissing = false;
+    };
+    auto* watcher = new QFutureWatcher<Result>(this);
+    connect(watcher, &QFutureWatcher<Result>::finished, this, [=, this] {
+        const Result r = watcher->result();
+        watcher->deleteLater();
+        m_formatting = false;
+        emit formattingChanged();
+        switch (r.outcome.kind) {
+        case formatter::Outcome::NoFormatter:
+            emit formatFinished(tr("No formatter found"),
+                                tr("No formatter found for .%1 files. Install %2 in the project or on your PATH.")
+                                    .arg(QFileInfo(path).suffix(), r.outcome.tools.join(tr(" or "))),
+                                caret);
+            return;
+        case formatter::Outcome::Failed:
+            emit formatFinished(tr("Formatting failed"), r.outcome.text, caret);
+            return;
+        case formatter::Outcome::Formatted: break;
+        }
+        // The result describes the text that was sent; if the buffer moved
+        // on meanwhile, applying it would discard those changes.
+        if (m_path != path || text() != original || r.outcome.text == original) {
+            emit formatFinished({}, {}, caret);
+            return;
+        }
+        const formatter::MinimalEdit e = formatter::minimalEdit(original, r.outcome.text);
+        QTextCursor c(document());
+        c.beginEditBlock();
+        c.setPosition(e.start);
+        c.setPosition(e.start + e.length, QTextCursor::KeepAnchor);
+        c.insertText(e.replacement);
+        c.endEditBlock();
+        emit formatFinished({}, {}, formatter::caretAfter(e, caret));
+        if (r.configMissing && !g_suggestedPrettierConfig) {
+            g_suggestedPrettierConfig = true;
+            emit notice(tr("No Prettier config found"),
+                        tr("%1 was formatted with Prettier's built-in defaults. To set your own style, add a "
+                           ".prettierrc file to the project root, or to your home folder to cover every project "
+                           "that has none.")
+                            .arg(QFileInfo(path).fileName()));
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([original, path] {
+        const QString searchPath = formatter::shellSearchPath();
+        Result r{formatter::format(original, path, searchPath)};
+        if (r.outcome.kind == formatter::Outcome::Formatted)
+            r.configMissing = formatter::prettierConfigMissing(path, searchPath);
+        return r;
+    }));
+}
+
+// --- Send Selection to Agent ---------------------------------------------------------
+
+QVariantMap EditorDocument::prepareSelection(int start, int end) const {
+    if (m_path.isEmpty()) return {};
+    const QString t = text();
+    const auto range = selectionprompt::lineRange(t, start, end);
+    const QString root = git::Service().repositoryRoot(directory());
+    return {{"reference", selectionprompt::reference(m_path, root, range)},
+            {"lines", selectionprompt::lines(t, range)},
+            {"dirty", modified()},
+            {"root", root}};
+}
+
+QVariantMap EditorDocument::sendMode(const QString& root) const {
+    QList<reviewcomments::Agent> candidates;
+    if (!root.isEmpty() && g_env.agentPanes) candidates = reviewcomments::candidates(g_env.agentPanes(), root);
+    const auto mode = reviewcomments::SendMode::forAgents(candidates);
+    QVariantList agents;
+    for (const reviewcomments::Agent& a : mode.agents) agents << QVariantMap{{"id", a.id}, {"label", a.label}};
+    QString label;
+    switch (mode.kind) {
+    case reviewcomments::SendMode::Copy: label = tr("Copy"); break;
+    case reviewcomments::SendMode::Send: label = tr("Send to %1").arg(mode.agents.first().label); break;
+    case reviewcomments::SendMode::Choose: label = tr("Send to Agent"); break;
+    }
+    static const char* kinds[] = {"copy", "send", "choose"};
+    return {{"kind", QString::fromLatin1(kinds[mode.kind])}, {"label", label}, {"agents", agents}};
+}
+
+bool EditorDocument::deliverSelection(const QString& agentId, const QString& instruction, const QVariantMap& prepared) {
+    if (instruction.trimmed().isEmpty()) return false;
+    const QString message = selectionprompt::message(instruction, prepared.value("reference").toString(),
+                                                     prepared.value("lines").toStringList(),
+                                                     prepared.value("dirty").toBool());
+    if (agentId.isEmpty()) {
+        if (!g_env.copyToClipboard) return false;
+        g_env.copyToClipboard(message);
+        return true;
+    }
+    return g_env.sendToAgent && g_env.sendToAgent(agentId, message);
+}
+
+// --- Markdown read mode ---------------------------------------------------------------
+
+void EditorDocument::renderReader(QQuickTextDocument* target, const QVariantMap& style) const {
+    if (!target || !target->textDocument()) return;
+    markdownreader::Style s;
+    const qreal size = style.value("fontSize", 15).toReal();
+    s.body = QFont(style.value("fontFamily").toString());
+    s.body.setPointSizeF(size);
+    s.code = QFont(style.value("codeFamily", "monospace").toString());
+    s.code.setPointSizeF(size - 1);
+    s.code.setStyleHint(QFont::Monospace);
+    s.text = style.value("text").value<QColor>();
+    s.secondary = style.value("secondary").value<QColor>();
+    s.muted = style.value("muted").value<QColor>();
+    s.link = style.value("link").value<QColor>();
+    s.codeBackground = style.value("codeBackground").value<QColor>();
+    markdownreader::render(target->textDocument(), text(), directory(), s);
+}
+
+QVariantList EditorDocument::readerFills(QQuickTextDocument* target) const {
+    QVariantList out;
+    if (!target || !target->textDocument()) return out;
+    for (const QRectF& r : markdownreader::fills(target->textDocument()))
+        out << QVariantMap{{"y", r.y()}, {"height", r.height()}};
+    return out;
+}
+
+QString EditorDocument::linkTarget(const QString& link) const {
+    return markdownreader::localTarget(link, directory());
+}
+
+void EditorDocument::setColors(const QVariantMap& c) {
+    SyntaxHighlighter::Colors colors;
+    colors.text = c.value("text").value<QColor>();
+    colors.comment = c.value("comment").value<QColor>();
+    colors.keyword = c.value("keyword").value<QColor>();
+    colors.string = c.value("string").value<QColor>();
+    colors.number = c.value("number").value<QColor>();
+    colors.function = c.value("function").value<QColor>();
+    colors.type = c.value("type").value<QColor>();
+    colors.search = c.value("search").value<QColor>();
+    m_highlighter->setColors(colors);
+}

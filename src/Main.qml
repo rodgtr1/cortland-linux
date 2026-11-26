@@ -159,14 +159,22 @@ ApplicationWindow {
         stack.currentIndex = Math.min(i, tabs.count - 1)
     }
 
-    // Asks first when closing would interrupt something running.
-    function confirmThen(processes, message, action) {
-        if (!config.confirmClose || processes.length === 0) {
+    // Asks first when closing would interrupt something running, or lose
+    // an editor's unsaved edits (asked whatever confirm_close says).
+    // `message` names the processes (%1); `unsavedMessage` the files when
+    // nothing is running.
+    function confirmThen(processes, message, action, unsaved, unsavedMessage) {
+        unsaved = unsaved || []
+        const running = config.confirmClose && processes.length > 0
+        if (!running && unsaved.length === 0) {
             action()
             return
         }
-        confirm.title = qsTr("Still running")
-        confirm.message = message.arg(processes.join(", "))
+        const files = unsaved.join(", ")
+        confirm.title = unsaved.length > 0 ? qsTr("Unsaved changes") : qsTr("Still running")
+        confirm.message = running && unsaved.length > 0
+            ? message.arg(processes.join(", ")) + " " + qsTr("Unsaved changes to %1 will be lost.").arg(files)
+            : running ? message.arg(processes.join(", ")) : unsavedMessage.arg(files)
         confirm.action = action
         confirm.open()
     }
@@ -181,16 +189,22 @@ ApplicationWindow {
     function closeTab(i) {
         const g = grids.itemAt(i)
         if (!g) return
-        confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."), () => removeTab(i))
+        confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."), () => removeTab(i),
+                    g.unsavedFiles(), qsTr("Close this tab? Unsaved changes to %1 will be lost."))
     }
 
     function closePane() {
         const g = currentGrid
-        if (!g || !g.activeView) return
-        const v = g.activeView
-        const id = g.activePane
+        if (g) closePaneIn(g, g.activePane)
+    }
+
+    function closePaneIn(g, id) {
+        const v = g.views[id]
+        if (!v) return
         confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
-                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id))
+                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id),
+                    v.isEditorPane && v.modified ? [v.document.fileName] : [],
+                    qsTr("Close this pane? Unsaved changes to %1 will be lost."))
     }
 
     function sessionState() {
@@ -229,12 +243,16 @@ ApplicationWindow {
             return
         }
         let running = []
-        for (let i = 0; i < grids.count; ++i) running = running.concat(grids.itemAt(i).runningProcesses())
-        if (config.confirmClose && running.length > 0) {
+        let unsaved = []
+        for (let i = 0; i < grids.count; ++i) {
+            running = running.concat(grids.itemAt(i).runningProcesses())
+            unsaved = unsaved.concat(grids.itemAt(i).unsavedFiles())
+        }
+        if ((config.confirmClose && running.length > 0) || unsaved.length > 0) {
             close.accepted = false
-            confirm.message = qsTr("Quit Cortland? It is still running %1.").arg(running.join(", "))
-            confirm.action = () => { win.closingConfirmed = true; win.close() }
-            confirm.open()
+            confirmThen(running, qsTr("Quit Cortland? It is still running %1."),
+                        () => { win.closingConfirmed = true; win.close() },
+                        unsaved, qsTr("Quit Cortland? Unsaved changes to %1 will be lost."))
             return
         }
         saveSession()
@@ -380,7 +398,7 @@ ApplicationWindow {
                 panel: win.sidebarPanel
                 directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
-                onOpenFile: (path, line) => win.openInEditor(path, line)
+                onOpenFile: (path, line) => win.openInEditor(path, line, 0)
                 onOpenTerminal: (directory) => win.openTab(null, directory, "")
                 onConnectHost: (command, title) => win.openTab(null, "", command)
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
@@ -428,6 +446,7 @@ ApplicationWindow {
                             for (const id of ids) {
                                 const p = (state.panes || {})[id] || {}
                                 if (p.changes) addChangesPane(id, p.changes.root, p.changes)
+                                else if (p.editor) addEditorPane(id, p.editor.path, p.editor.line || 0, p.editor.column || 0)
                                 else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "")
                             }
                             customTitle = state.title || ""
@@ -435,7 +454,8 @@ ApplicationWindow {
                             tree = state.tree
                         }
                         onEmptied: win.removeTab(index)
-                        onOpenFile: (path, line) => win.openInEditor(path, line)
+                        onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
+                        onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),
                             qsTr("A program in this pane printed a link to %1, which isn't a web page.").arg(url),
                             () => Qt.openUrlExternally(url))
@@ -476,7 +496,7 @@ ApplicationWindow {
     function runSkill(skill) {
         const g = win.currentGrid
         const v = g ? g.activeView : null
-        if (!v || v.isChangesPane) return
+        if (!v || !v.isTerminal) return
         if (skill.submit) automation.sendToAgent(g.activePane, "/" + skill.name)
         else v.sendText("/" + skill.name + " ")
         g.focusPane(g.activePane)
@@ -487,7 +507,7 @@ ApplicationWindow {
     function paletteCommands() {
         const g = win.currentGrid
         const v = g ? g.activeView : null
-        const term = v && !v.isChangesPane ? v : null
+        const term = v && v.isTerminal ? v : null
         const icon = {
             plus: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 9v6M9 12h6"/>',
             close: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/>',
@@ -557,6 +577,21 @@ ApplicationWindow {
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) }
         ]
+        // The focused editor's commands.
+        const editor = v && v.isEditorPane ? v : null
+        if (editor) {
+            const editorIcon = '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'
+            list.push({ title: qsTr("Save File"), shortcut: "Ctrl+S", icon: icon.file, run: () => editor.save(false, false) })
+            if (editor.document.canFormat && !editor.readMode)
+                list.push({ title: qsTr("Format Document"), shortcut: "Ctrl+Shift+Alt+I", icon: editorIcon,
+                            run: () => editor.formatDocument() })
+            if (!editor.readMode)
+                list.push({ title: qsTr("Send Selection to Agent"), shortcut: "Ctrl+Shift+L", icon: icon.handoff,
+                            run: () => editor.sendSelection() })
+            if (editor.document.isMarkdown)
+                list.push({ title: qsTr("Toggle Markdown Read Mode"), shortcut: "Ctrl+Shift+M", icon: icon.eye,
+                            run: () => editor.toggleReadMode() })
+        }
         // Skills tagged for the palette, for the focused pane's project.
         if (term) {
             for (const skill of paletteHelper.skills(term.workingDirectory)) {
@@ -568,13 +603,42 @@ ApplicationWindow {
         return list
     }
 
-    // A file in the person's $EDITOR (nvim when unset), in a new tab beside
-    // it; at `line` when given, with the `+N` that vi, nano, emacs and
-    // helix all take.
-    function openInEditor(path, line) {
+    // A file in the editor `[editor] file_open_mode` picks: Cortland's own
+    // (builtin), or the person's $EDITOR (nvim when unset) in a new tab
+    // beside the current one, at `line` with the `+N` that vi, nano, emacs
+    // and helix all take. The built-in editor also takes the column.
+    function openInEditor(path, line, column) {
+        if (config.editorBuiltin) {
+            openInBuiltinEditor(path, line || 0, column || 0)
+            return
+        }
         const quoted = "'" + path.replace(/'/g, "'\\''") + "'"
         const dir = path.substring(0, path.lastIndexOf("/")) || "/"
         win.openTab(null, dir, "${EDITOR:-nvim} " + (line > 0 ? "+" + line + " " : "") + quoted)
+    }
+
+    // The built-in editor: the pane already showing the file, wherever it
+    // is, else a new one beside the focused pane (a new tab when the tab is
+    // at its pane limit), as on the Mac.
+    function openInBuiltinEditor(path, line, column) {
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const v of g.editors()) {
+                if (v.filePath !== path) continue
+                win.selectTab(i)
+                g.focusPane(v.paneId)
+                if (line > 0) v.navigate(line, column || 1)
+                return
+            }
+        }
+        const g = currentGrid
+        if (g && g.activePane.length > 0 && g.splitWithEditor(g.activePane, "row", newPaneId(), path, line, column, true))
+            return
+        const paneId = newPaneId()
+        const panes = {}
+        panes[paneId] = { editor: { path: path, line: line, column: column } }
+        openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
     }
 
     // A changes pane on `root` ({sourceKind, defaultBranch, focusPath,
@@ -677,7 +741,7 @@ ApplicationWindow {
     function renamePane(i) {
         const g = grids.itemAt(i)
         const v = g ? g.activeView : null
-        if (!v || v.isChangesPane) return
+        if (!v || !v.isTerminal) return
         paneRenameDialog.paneId = v.paneId
         paneRenameField.text = v.paneName
         paneRenameDialog.error = ""
@@ -857,7 +921,7 @@ ApplicationWindow {
             if (!g) continue
             for (const id of paneLayout.panes(g.tree)) {
                 const v = g.views[id]
-                if (v && !v.isChangesPane && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/")))
+                if (v && v.isTerminal && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/")))
                     out.push(v.agentState)
             }
         }
@@ -870,7 +934,7 @@ ApplicationWindow {
             for (const id of paneLayout.panes(g.tree)) {
                 const v = g.views[id]
                 // A pane anywhere inside the worktree counts, as on the Mac.
-                if (v && !v.isChangesPane && command.length === 0
+                if (v && v.isTerminal && command.length === 0
                         && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/"))) {
                     win.focusPaneAnywhere(id)
                     return

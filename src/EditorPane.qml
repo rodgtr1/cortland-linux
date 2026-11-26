@@ -1,0 +1,757 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Controls.Material
+import Cortland
+
+// The built-in editor, a pane in the grid beside terminals, as on the Mac:
+// line numbers, syntax colors (tree-sitter for Swift, Go, Rust, Python,
+// JS/TS, and Markdown), live reload with Reload / Keep Mine, Format
+// Document, Send Selection to Agent, and Markdown read mode with wikilinks.
+//
+// Keys: Ctrl+S save, Ctrl+/ comment, Ctrl+] and Ctrl+[ indent and outdent,
+// Tab and Shift+Tab, Ctrl+Shift+L send the selection to an agent,
+// Ctrl+Shift+M read mode, Ctrl+Shift+Alt+I format, Ctrl+Shift+F find.
+FocusScope {
+    id: pane
+
+    property string paneId: ""
+    property bool dimmed: false
+    property alias document: doc
+    // What the grid and window read from a pane.
+    readonly property bool isChangesPane: false
+    readonly property bool isEditorPane: true
+    readonly property bool isTerminal: false
+    readonly property string workingDirectory: doc.directory
+    readonly property string branch: ""
+    readonly property bool inWorktree: false
+    readonly property string paneTitle: (doc.modified ? "● " : "") + doc.fileName
+    readonly property bool modified: doc.modified
+    readonly property string filePath: doc.path
+    property bool readMode: false
+    function hasRunningProcess() { return false }
+    function foregroundProcess() { return "" }
+    function openFind() {
+        if (readMode) setReadMode(false)
+        findBar.open()
+    }
+
+    // The header's close button: the window asks first about unsaved edits.
+    signal closeRequested()
+    // A reader link that isn't a web, mail, or local file link.
+    signal confirmLink(string url)
+
+    readonly property string mono: config.editorFontFamily.length > 0 ? config.editorFontFamily
+                                   : config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+    // Points, like the terminal's [font] size, with the interface scale
+    // taken back out so equal settings give equal text.
+    readonly property real textSize: config.editorFontSize / config.uiScale
+    readonly property color selection: Qt.alpha(Qt.color(appTheme.accent), 0.35)
+
+    EditorDocument {
+        id: doc
+        textDocument: edit.textDocument
+        liveReload: config.editorLiveReload
+        property bool wasAtBottom: false
+        onAboutToReload: wasAtBottom = flick.atYEnd && flick.contentHeight > flick.height
+        onReloaded: {
+            if (wasAtBottom) Qt.callLater(() => { flick.contentY = Math.max(0, flick.contentHeight - flick.height) })
+            if (pane.readMode) pane.renderReader()
+        }
+        onFormatFinished: (title, error, caret) => {
+            if (title.length > 0) pane.alert(title, error)
+            else edit.cursorPosition = Math.min(caret, edit.length)
+        }
+        onNotice: (title, text) => pane.alert(title, text)
+    }
+
+    // Opens `path`, at `line` (and `column`) when above 0.
+    function openPath(path, line, column) {
+        if (!doc.open(path)) return false
+        setReadMode(config.editorMarkdownReadMode && doc.isMarkdown && !(line > 0))
+        if (line > 0) Qt.callLater(navigate, line, column || 1)
+        return true
+    }
+
+    // The caret on `line`:`column`, scrolled to a third of the way down.
+    function navigate(line, column) {
+        if (readMode) setReadMode(false)
+        const pos = doc.positionOf(line, column || 1)
+        if (pos < 0) return
+        edit.cursorPosition = pos
+        const r = edit.positionToRectangle(pos)
+        flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, r.y - flick.height / 3))
+        edit.forceActiveFocus()
+    }
+
+    function applyColors() {
+        doc.setColors({
+            text: appTheme.foreground,
+            comment: appTheme.overlay0,
+            keyword: appTheme.palette(5),
+            string: appTheme.palette(2),
+            number: appTheme.palette(6),
+            function: appTheme.palette(4),
+            type: appTheme.palette(3),
+            search: Qt.rgba(appTheme.warning.r, appTheme.warning.g, appTheme.warning.b, 0.35)
+        })
+        if (readMode) renderReader()
+    }
+    Connections {
+        target: appTheme
+        function onChanged() { pane.applyColors() }
+    }
+    Component.onCompleted: applyColors()
+
+    onActiveFocusChanged: if (activeFocus && !edit.activeFocus && !findBar.visible) {
+        if (readMode) reader.forceActiveFocus()
+        else edit.forceActiveFocus()
+    }
+
+    // --- saving -----------------------------------------------------------------------------
+    function save(overwrite, toUtf8) {
+        const r = doc.save(!!overwrite, !!toUtf8)
+        if (r === "external") {
+            ask(qsTr("%1 changed on disk").arg(doc.fileName),
+                qsTr("Something else modified this file after you opened it. Saving replaces those changes with what's in the editor. Cancel to keep them, then reload the file to see them."),
+                qsTr("Overwrite"), () => pane.save(true, toUtf8))
+        } else if (r === "encoding") {
+            ask(qsTr("Save %1 as UTF-8?").arg(doc.fileName),
+                qsTr("This file was opened as %1, and some of the text in it can't be written in that encoding. Saving converts the file to UTF-8.").arg(doc.encodingName),
+                qsTr("Save as UTF-8"), () => pane.save(true, true))
+        } else if (r.startsWith("error:")) {
+            alert(qsTr("Couldn't save %1").arg(doc.fileName), r.substring(6))
+        }
+        return r === ""
+    }
+
+    // --- read mode ----------------------------------------------------------------------------
+    function setReadMode(on) {
+        const next = on && doc.isMarkdown
+        if (next) renderReader()
+        readMode = next
+        Qt.callLater(() => { if (pane.readMode) reader.forceActiveFocus(); else edit.forceActiveFocus() })
+    }
+    function toggleReadMode() { if (doc.isMarkdown) setReadMode(!readMode) }
+    // Send Selection to Agent, after whatever had focus (the palette) lets go.
+    function sendSelection() { selectionTimer.restart() }
+    Timer { id: selectionTimer; interval: 150; onTriggered: selectionPrompt.show() }
+    function renderReader() {
+        const y = readerFlick.contentY
+        doc.renderReader(reader.textDocument, {
+            fontFamily: Qt.application.font.family,
+            codeFamily: pane.mono,
+            fontSize: pane.textSize + 2,
+            text: appTheme.foreground,
+            secondary: appTheme.subtext0,
+            muted: appTheme.overlay0,
+            link: appTheme.accent,
+            codeBackground: appTheme.surface0
+        })
+        reader.updateFills()
+        Qt.callLater(() => { readerFlick.contentY = Math.min(y, Math.max(0, readerFlick.contentHeight - readerFlick.height)) })
+    }
+    function followLink(link) {
+        const local = doc.linkTarget(link)
+        if (local.length > 0) {
+            // Opening replaces the buffer, so not over unsaved edits.
+            if (doc.modified) {
+                pane.alert(qsTr("Unsaved changes"), qsTr("Save %1 before following a link from it.").arg(doc.fileName))
+                return
+            }
+            // Following links is reading: the next note opens rendered too.
+            if (pane.openPath(local, 0, 0)) pane.setReadMode(true)
+        } else if (/^(https?|mailto):/i.test(link)) {
+            Qt.openUrlExternally(link)
+        } else {
+            pane.confirmLink(link)
+        }
+    }
+
+    // --- line editing -------------------------------------------------------------------------
+    function selectionStart() { return Math.min(edit.selectionStart, edit.selectionEnd) }
+    function selectionEnd() { return Math.max(edit.selectionStart, edit.selectionEnd) }
+    function applySelection(sel) {
+        if (!sel || sel.start === undefined) return
+        if (sel.start === sel.end) edit.cursorPosition = sel.start
+        else edit.select(sel.start, sel.end)
+    }
+    function formatDocument() { if (doc.canFormat && !readMode) doc.format(edit.cursorPosition) }
+
+    function handleKey(event) {
+        const ctrl = event.modifiers & Qt.ControlModifier
+        const shift = event.modifiers & Qt.ShiftModifier
+        const alt = event.modifiers & Qt.AltModifier
+        if (ctrl && !shift && !alt && event.key === Qt.Key_S) { save(false, false); return true }
+        if (ctrl && !alt && event.key === Qt.Key_Slash) {
+            applySelection(doc.toggleComment(selectionStart(), selectionEnd()))
+            return true
+        }
+        if (ctrl && !shift && !alt && (event.key === Qt.Key_BracketRight || event.key === Qt.Key_BracketLeft)) {
+            applySelection(doc.reindent(selectionStart(), selectionEnd(), event.key === Qt.Key_BracketRight))
+            return true
+        }
+        if (ctrl && shift && !alt && event.key === Qt.Key_L) { selectionPrompt.show(); return true }
+        if (ctrl && shift && !alt && event.key === Qt.Key_M) { toggleReadMode(); return true }
+        if (ctrl && shift && alt && event.key === Qt.Key_I) { formatDocument(); return true }
+        if (!ctrl && !alt && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+            applySelection(doc.tab(selectionStart(), selectionEnd(), event.key === Qt.Key_Backtab || shift))
+            return true
+        }
+        if (!ctrl && !alt && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+            applySelection(doc.newline(selectionStart(), selectionEnd()))
+            return true
+        }
+        if (event.key === Qt.Key_Escape && doc.searchTerm.length > 0) { doc.searchTerm = ""; return true }
+        return false
+    }
+
+    // --- dialogs ------------------------------------------------------------------------------
+    function alert(title, text) {
+        askDialog.title = title
+        askDialog.text = text
+        askDialog.okText = ""
+        askDialog.action = null
+        askDialog.open()
+    }
+    function ask(title, text, okText, action) {
+        askDialog.title = title
+        askDialog.text = text
+        askDialog.okText = okText
+        askDialog.action = action
+        askDialog.open()
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: appTheme.background
+    }
+
+    // --- the bar ----------------------------------------------------------------------------
+    component BarButton: Rectangle {
+        id: bb
+        property string label
+        property string tip
+        signal clicked()
+        implicitWidth: bbText.implicitWidth + 16
+        implicitHeight: 22
+        radius: Math.min(4, appTheme.radius)
+        color: bbHover.hovered && enabled ? Qt.lighter(appTheme.mantle, 1.4) : appTheme.mantle
+        border.color: appTheme.surface0
+        opacity: enabled ? 1 : 0.5
+        Text {
+            id: bbText
+            anchors.centerIn: parent
+            text: bb.label
+            color: appTheme.foreground
+            font.pixelSize: 11
+        }
+        HoverHandler { id: bbHover }
+        TapHandler { onTapped: if (bb.enabled) bb.clicked() }
+        ToolTip.visible: bbHover.hovered && tip.length > 0
+        ToolTip.delay: 600
+        ToolTip.text: tip
+    }
+
+    Rectangle {
+        id: bar
+        width: parent.width
+        height: 34
+        color: appTheme.mantle
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: appTheme.surface0 }
+
+        Row {
+            x: 12
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - buttons.width - 36
+            spacing: 6
+            clip: true
+            Text {
+                text: "●"
+                visible: doc.modified
+                color: appTheme.warning
+                font.pixelSize: 9
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Text {
+                id: nameText
+                text: doc.fileName
+                color: appTheme.foreground
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Text {
+                width: Math.max(0, parent.width - nameText.width - 20)
+                text: {
+                    const home = desktop.homePath()
+                    const d = doc.directory
+                    return d.startsWith(home) ? "~" + d.substring(home.length) : d
+                }
+                color: appTheme.overlay0
+                font.pixelSize: 11
+                elide: Text.ElideMiddle
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+
+        Row {
+            id: buttons
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 8
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !pane.readMode && doc.loadError.length === 0 && pane.width > 420
+                text: {
+                    const lc = doc.lineColumn(edit.cursorPosition)
+                    return qsTr("Ln %1, Col %2").arg(lc.line).arg(lc.column)
+                }
+                color: appTheme.overlay0
+                font.pixelSize: 11
+                font.features: { "tnum": 1 }
+            }
+            BarButton {
+                visible: doc.isMarkdown
+                label: pane.readMode ? qsTr("Edit") : qsTr("Read")
+                tip: pane.readMode ? qsTr("Switch to the editor (Ctrl+Shift+M)") : qsTr("Read the rendered Markdown (Ctrl+Shift+M)")
+                onClicked: pane.toggleReadMode()
+            }
+            BarButton {
+                visible: doc.canFormat && !pane.readMode
+                enabled: !doc.formatting
+                label: doc.formatting ? qsTr("Formatting…") : qsTr("Format")
+                tip: qsTr("Format Document (Ctrl+Shift+Alt+I)")
+                onClicked: pane.formatDocument()
+            }
+            BarButton {
+                label: "✕"
+                tip: qsTr("Close Pane (Ctrl+Shift+Alt+W)")
+                onClicked: pane.closeRequested()
+            }
+        }
+    }
+
+    // Changed on disk while there are unsaved edits.
+    Rectangle {
+        id: changeBar
+        anchors.top: bar.bottom
+        width: parent.width
+        height: doc.externalChange ? 34 : 0
+        visible: height > 0
+        color: appTheme.surface0
+        Text {
+            x: 12
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - changeButtons.width - 36
+            text: qsTr("%1 changed on disk. Reload it, or keep your unsaved edits?").arg(doc.fileName)
+            color: appTheme.foreground
+            font.pixelSize: 12
+            elide: Text.ElideMiddle
+        }
+        Row {
+            id: changeButtons
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
+            BarButton { label: qsTr("Reload"); onClicked: doc.reload() }
+            BarButton { label: qsTr("Keep Mine"); onClicked: doc.keepMine() }
+        }
+    }
+
+    // --- the editor ---------------------------------------------------------------------------
+    Item {
+        id: body
+        anchors.top: changeBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: !pane.readMode && doc.loadError.length === 0
+
+        LineGutter {
+            id: gutter
+            width: neededWidth
+            height: parent.height
+            document: edit.textDocument
+            contentY: flick.contentY
+            textTop: edit.topPadding
+            font: edit.font
+            color: appTheme.overlay0
+            currentColor: appTheme.subtext0
+            currentLine: doc.lineColumn(edit.cursorPosition).line - 1
+        }
+
+        Flickable {
+            id: flick
+            anchors.left: gutter.right
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { }
+            ScrollBar.horizontal: ScrollBar { visible: !config.editorWordWrap }
+
+            TextArea.flickable: TextArea {
+                id: edit
+                textFormat: TextEdit.PlainText
+                wrapMode: config.editorWordWrap ? TextEdit.Wrap : TextEdit.NoWrap
+                font.family: pane.mono
+                font.pointSize: pane.textSize
+                color: appTheme.foreground
+                selectionColor: pane.selection
+                selectedTextColor: appTheme.foreground
+                selectByMouse: true
+                persistentSelection: true
+                tabStopDistance: fm.advanceWidth("    ")
+                leftPadding: 4
+                rightPadding: 16
+                topPadding: 8
+                bottomPadding: 8
+                background: null
+                Material.accent: appTheme.accent
+                Keys.onPressed: (event) => { if (pane.handleKey(event)) event.accepted = true }
+                onActiveFocusChanged: if (activeFocus) pane.forceActiveFocus()
+
+                FontMetrics { id: fm; font: edit.font }
+
+                TapHandler {
+                    acceptedButtons: Qt.RightButton
+                    onTapped: (point) => contextMenu.popup(edit, point.position.x, point.position.y)
+                }
+            }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            visible: pane.dimmed
+            color: appTheme.background
+            opacity: 0.25
+        }
+    }
+
+    Menu {
+        id: contextMenu
+        MenuItem { text: qsTr("Send Selection to Agent…"); onTriggered: selectionPrompt.show() }
+        MenuSeparator { }
+        MenuItem { text: qsTr("Cut"); enabled: edit.selectedText.length > 0; onTriggered: edit.cut() }
+        MenuItem { text: qsTr("Copy"); enabled: edit.selectedText.length > 0; onTriggered: edit.copy() }
+        MenuItem { text: qsTr("Paste"); enabled: edit.canPaste; onTriggered: edit.paste() }
+        MenuItem { text: qsTr("Select All"); onTriggered: edit.selectAll() }
+        MenuSeparator { }
+        MenuItem {
+            text: qsTr("Toggle Comment")
+            onTriggered: pane.applySelection(doc.toggleComment(pane.selectionStart(), pane.selectionEnd()))
+        }
+        MenuItem { text: qsTr("Format Document"); enabled: doc.canFormat && !doc.formatting; onTriggered: pane.formatDocument() }
+        MenuItem { text: qsTr("Save"); enabled: doc.modified; onTriggered: pane.save(false, false) }
+    }
+
+    // A file that couldn't be opened.
+    Text {
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 40, 460)
+        visible: doc.loadError.length > 0
+        text: doc.loadError
+        color: appTheme.subtext0
+        font.pixelSize: 13
+        wrapMode: Text.WordWrap
+        horizontalAlignment: Text.AlignHCenter
+    }
+
+    // --- find ---------------------------------------------------------------------------------
+    Rectangle {
+        id: findBar
+        visible: false
+        anchors.top: changeBar.bottom
+        anchors.right: parent.right
+        anchors.margins: 8
+        width: Math.min(pane.width - 16, findRow.implicitWidth + 16)
+        height: 40
+        radius: Math.min(6, appTheme.radius)
+        color: appTheme.surface
+        border.color: Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.12)
+        z: 5
+        property int total: 0
+
+        function open() {
+            visible = true
+            if (edit.selectedText.length > 0 && edit.selectedText.indexOf(" ") < 0) findField.text = edit.selectedText
+            findField.forceActiveFocus()
+            findField.selectAll()
+            update()
+        }
+        function close() {
+            visible = false
+            doc.searchTerm = ""
+            edit.forceActiveFocus()
+        }
+        function update() {
+            doc.searchTerm = findField.text
+            total = doc.countOf(findField.text)
+        }
+        function step(backward) {
+            const from = backward ? pane.selectionStart() : pane.selectionEnd()
+            const hit = doc.find(findField.text, from, backward)
+            if (hit.start === undefined) return
+            edit.select(hit.start, hit.end)
+            const r = edit.positionToRectangle(hit.start)
+            if (r.y < flick.contentY || r.y + r.height > flick.contentY + flick.height)
+                flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, r.y - flick.height / 3))
+        }
+
+        Row {
+            id: findRow
+            anchors.verticalCenter: parent.verticalCenter
+            x: 8
+            spacing: 4
+            TextField {
+                id: findField
+                width: 220
+                height: 32
+                topPadding: 4
+                bottomPadding: 4
+                font.pixelSize: 13
+                placeholderText: qsTr("Find in file")
+                onTextEdited: { findBar.update(); if (text.length > 0) findBar.step(false) }
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Escape) {
+                        findBar.close()
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        if (text.length > 0) findBar.step(event.modifiers & Qt.ShiftModifier)
+                        event.accepted = true
+                    }
+                }
+            }
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                leftPadding: 6
+                rightPadding: 6
+                visible: findField.text.length > 0
+                text: findBar.total === 0 ? qsTr("No matches")
+                      : findBar.total === 1 ? qsTr("1 match") : qsTr("%1 matches").arg(findBar.total)
+                color: appTheme.foreground
+                opacity: 0.7
+                font.pixelSize: 12
+            }
+            Repeater {
+                model: [{ t: "↓", tip: qsTr("Next (Enter)"), back: false },
+                        { t: "↑", tip: qsTr("Previous (Shift+Enter)"), back: true },
+                        { t: "×", tip: qsTr("Close (Esc)"), close: true }]
+                delegate: Label {
+                    required property var modelData
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 26
+                    height: 26
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    text: modelData.t
+                    color: appTheme.foreground
+                    opacity: fbHover.hovered ? 1 : 0.65
+                    font.pixelSize: 14
+                    HoverHandler { id: fbHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler {
+                        onTapped: {
+                            if (modelData.close) findBar.close()
+                            else if (findField.text.length > 0) findBar.step(modelData.back)
+                        }
+                    }
+                    ToolTip.visible: fbHover.hovered
+                    ToolTip.text: modelData.tip
+                    ToolTip.delay: 600
+                }
+            }
+        }
+    }
+
+    // --- Markdown read mode ----------------------------------------------------------------
+    Flickable {
+        id: readerFlick
+        anchors.top: changeBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: pane.readMode
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: width
+        contentHeight: reader.implicitHeight + 64
+        ScrollBar.vertical: ScrollBar { }
+
+        // Code blocks and front matter: full-width fills under the text.
+        Repeater {
+            model: reader.fills
+            delegate: Rectangle {
+                required property var modelData
+                x: reader.x - 12
+                y: reader.y + modelData.y - 6
+                width: reader.width + 24
+                height: modelData.height + 12
+                radius: Math.min(6, appTheme.radius)
+                color: appTheme.surface0
+            }
+        }
+
+        TextEdit {
+            id: reader
+            // A reading column: past 760 the margins grow instead.
+            width: Math.min(760, readerFlick.width - 56)
+            x: Math.max(28, (readerFlick.width - width) / 2)
+            y: 32
+            readOnly: true
+            selectByMouse: true
+            persistentSelection: true
+            textFormat: TextEdit.RichText
+            wrapMode: TextEdit.Wrap
+            color: appTheme.foreground
+            selectionColor: pane.selection
+            selectedTextColor: appTheme.foreground
+            font.pointSize: pane.textSize + 2
+            onLinkActivated: (link) => pane.followLink(link)
+            property var fills: []
+            // Measured once the layout has settled after a render or resize.
+            function updateFills() { fillTimer.restart() }
+            Timer { id: fillTimer; interval: 60; onTriggered: reader.fills = doc.readerFills(reader.textDocument) }
+            onContentHeightChanged: updateFills()
+            onWidthChanged: updateFills()
+            Keys.onPressed: (event) => {
+                const ctrl = event.modifiers & Qt.ControlModifier, shift = event.modifiers & Qt.ShiftModifier
+                if (ctrl && shift && event.key === Qt.Key_M) { pane.toggleReadMode(); event.accepted = true }
+                else if (event.key === Qt.Key_PageDown || event.key === Qt.Key_Space) {
+                    readerFlick.contentY = Math.min(readerFlick.contentHeight - readerFlick.height, readerFlick.contentY + readerFlick.height * 0.9)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_PageUp) {
+                    readerFlick.contentY = Math.max(0, readerFlick.contentY - readerFlick.height * 0.9)
+                    event.accepted = true
+                }
+            }
+            HoverHandler { cursorShape: reader.hoveredLink.length > 0 ? Qt.PointingHandCursor : Qt.IBeamCursor }
+        }
+    }
+
+    // --- Send Selection to Agent ----------------------------------------------------------
+    Popup {
+        id: selectionPrompt
+        property var prepared: ({})
+        property var mode: ({ kind: "copy", label: qsTr("Copy"), agents: [] })
+        property int selStart: 0
+        property int selEnd: 0
+        x: Math.max(8, Math.min(pane.width - width - 8, gutter.width + 24))
+        width: Math.min(420, pane.width - 16)
+        padding: 10
+        modal: false
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Material.roundedScale: appTheme.radius
+        background: Rectangle {
+            color: appTheme.mantle
+            border.color: appTheme.accent
+            radius: Math.min(6, appTheme.radius)
+        }
+
+        function show() {
+            if (pane.readMode || doc.path.length === 0) return
+            selStart = pane.selectionStart()
+            selEnd = pane.selectionEnd()
+            prepared = doc.prepareSelection(selStart, selEnd)
+            mode = doc.sendMode(prepared.root || "")
+            instruction.text = ""
+            // Below the selection when it is on screen, else near the top.
+            const r = edit.positionToRectangle(selEnd)
+            const below = edit.mapToItem(pane, 0, r.y + r.height).y
+            y = below > body.y && below < pane.height - 140 ? below + 4 : body.y + 8
+            open()
+            instruction.forceActiveFocus()
+        }
+        // The agents are asked again; a single agent or the clipboard is used
+        // only if it is what the button showed, else the button catches up.
+        function primary() {
+            if (instruction.text.trim().length === 0) return
+            const now = doc.sendMode(prepared.root || "")
+            const changed = JSON.stringify(now) !== JSON.stringify(mode)
+            mode = now
+            if (now.kind === "choose") { agentMenu.popup(primaryButton, 0, primaryButton.height + 4); return }
+            if (changed) return
+            deliver(now.kind === "send" ? now.agents[0].id : "")
+        }
+        function deliver(agentId) {
+            if (doc.deliverSelection(agentId, instruction.text, prepared)) close()
+            else mode = doc.sendMode(prepared.root || "")
+        }
+        onClosed: {
+            if (selStart === selEnd) edit.cursorPosition = selStart
+            else edit.select(selStart, selEnd)
+            edit.forceActiveFocus()
+        }
+
+        contentItem: Column {
+            spacing: 8
+            Text {
+                width: parent.width
+                text: selectionPrompt.prepared.reference || ""
+                color: appTheme.overlay0
+                font.family: pane.mono
+                font.pixelSize: 11
+                elide: Text.ElideMiddle
+            }
+            TextField {
+                id: instruction
+                width: parent.width
+                placeholderText: qsTr("Instruction for the agent")
+                font.pixelSize: 13
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        selectionPrompt.primary()
+                        event.accepted = true
+                    }
+                }
+            }
+            Row {
+                anchors.right: parent.right
+                spacing: 8
+                BarButton { label: qsTr("Cancel"); onClicked: selectionPrompt.close() }
+                BarButton {
+                    id: primaryButton
+                    label: selectionPrompt.mode.label
+                    enabled: instruction.text.trim().length > 0
+                    onClicked: selectionPrompt.primary()
+                }
+            }
+        }
+
+        Menu {
+            id: agentMenu
+            Repeater {
+                model: selectionPrompt.mode.agents
+                delegate: MenuItem {
+                    required property var modelData
+                    text: modelData.label
+                    onTriggered: selectionPrompt.deliver(modelData.id)
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: askDialog
+        property string text: ""
+        property string okText: ""
+        property var action: null
+        anchors.centerIn: parent
+        parent: Overlay.overlay
+        modal: true
+        Material.roundedScale: appTheme.radius
+        implicitWidth: Math.min(460, (parent ? parent.width : 500) - 80)
+        standardButtons: okText.length > 0 ? Dialog.Ok | Dialog.Cancel : Dialog.Ok
+        onOpened: if (okText.length > 0 && standardButton(Dialog.Ok)) standardButton(Dialog.Ok).text = okText
+        Label {
+            text: askDialog.text
+            wrapMode: Text.WordWrap
+            width: askDialog.availableWidth
+        }
+        onAccepted: if (action) Qt.callLater(action)
+        onClosed: edit.forceActiveFocus()
+    }
+}

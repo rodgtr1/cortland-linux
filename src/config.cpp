@@ -210,6 +210,21 @@ font_size = 13
 # show_hidden_files: true | false. Shows hidden and gitignored files, dimmed,
 #   in the Files panel.
 show_hidden_files = false
+# file_open_mode: "terminal" | "builtin". Where files from the Files, Search,
+#   and Git panels, quick open, and Ctrl+click open: $EDITOR in a new tab, or
+#   Cortland's own editor in a split beside the current pane.
+file_open_mode = "terminal"
+# font_family: the built-in editor's font. Empty uses the terminal's font.
+font_family = ""
+# word_wrap: true | false. Wraps long lines in the built-in editor.
+word_wrap = true
+# live_reload: true | false. Reloads an open file when something else (an
+#   agent, git, another editor) changes it. A file with unsaved edits asks
+#   first: Reload, or Keep Mine.
+live_reload = true
+# markdown_read_mode: true | false. Opens Markdown files rendered for reading.
+#   Either way, Ctrl+Shift+M switches between reading and editing.
+markdown_read_mode = false
 
 [changes]
 # show_on_agent_done: "split" | "tab" | "off". What happens when an agent

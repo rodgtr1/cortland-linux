@@ -1,0 +1,718 @@
+// The built-in editor: tree-sitter highlighting, the regex fallback, line
+// editing, Send Selection to Agent's prompt, files (encodings, symlinks,
+// external changes, live reload), Format Document, and Markdown read mode.
+
+#include <QtTest>
+
+#include <QDir>
+#include <QFile>
+#include <QProcess>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QQuickTextDocument>
+#include <QSignalSpy>
+#include <QTemporaryDir>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
+
+#include "editor/editordocument.h"
+#include "editor/editortext.h"
+#include "editor/formatter.h"
+#include "editor/markdownreader.h"
+#include "editor/syntaxhighlighter.h"
+#include "editor/treesitter.h"
+
+using syntax::Role;
+using syntax::Span;
+
+namespace {
+
+// The role at `offset` among `spans`, None when uncolored.
+Role roleAt(const QList<Span>& spans, int offset) {
+    for (const Span& s : spans)
+        if (offset >= s.start && offset < s.end) return s.role;
+    return Role::None;
+}
+
+Role roleOf(const syntax::TreeSitterDocument& doc, const QString& needle, int occurrence = 0) {
+    int at = -1;
+    for (int i = 0; i <= occurrence; ++i) at = int(doc.text().indexOf(needle, at + 1));
+    if (at < 0) return Role::None;
+    return roleAt(doc.spans(0, int(doc.text().size())), at);
+}
+
+void writeFile(const QString& path, const QByteArray& bytes) {
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(bytes);
+}
+
+QByteArray readFile(const QString& path) {
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+
+// A script named `name` on `dir` that runs `body` with sh.
+void writeTool(const QString& dir, const QString& name, const QByteArray& body) {
+    const QString path = dir + "/" + name;
+    writeFile(path, "#!/bin/sh\n" + body + "\n");
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+}
+
+} // namespace
+
+class EditorTests : public QObject {
+    Q_OBJECT
+
+    QQmlEngine m_engine;
+
+    // A TextEdit for an EditorDocument to own the text of.
+    QQuickItem* makeTextEdit() {
+        QQmlComponent c(&m_engine);
+        c.setData("import QtQuick\nTextEdit { textFormat: TextEdit.PlainText }", QUrl());
+        auto* item = qobject_cast<QQuickItem*>(c.create());
+        if (!item) qWarning() << c.errors();
+        return item;
+    }
+    static QQuickTextDocument* textDocumentOf(QQuickItem* edit) {
+        return edit->property("textDocument").value<QQuickTextDocument*>();
+    }
+
+private slots:
+    // --- tree-sitter ---------------------------------------------------------------------
+    void everyGrammarAndQueryLoads() {
+        for (const char* ext : {"swift", "go", "py", "pyi", "rs", "js", "jsx", "mjs", "ts", "tsx", "md", "markdown"})
+            QVERIFY2(syntax::hasGrammar(ext), ext);
+        QVERIFY(syntax::hasGrammar("GO"));
+        for (const char* ext : {"c", "txt", "json", ""}) QVERIFY2(!syntax::hasGrammar(ext), ext);
+    }
+
+    void eachLanguageColorsItsTokens() {
+        struct Sample {
+            const char* ext;
+            const char* source;
+        };
+        const Sample samples[] = {
+            {"swift", "import Foundation\n// note\nlet x: Int = 42\nfunc f() -> String { return \"hi\" }\n"},
+            {"go", "package main\n// note\nfunc main() { x := 42; s := \"hi\"; println(x, s) }\n"},
+            {"py", "import os\n# note\ndef f(x: int):\n    return \"hi\" + str(42)\n"},
+            {"rs", "// note\nfn main() { let x: i32 = 42; let s = \"hi\"; }\n"},
+            {"tsx", "// note\nconst x: number = 42;\nfunction f(): string { return \"hi\"; }\n"},
+        };
+        for (const Sample& s : samples) {
+            syntax::TreeSitterDocument doc(syntax::grammarFor(s.ext));
+            doc.reset(QString::fromUtf8(s.source));
+            const QList<QString> kinds = doc.captureKinds();
+            for (const char* k : {"keyword", "string", "comment"}) QVERIFY2(kinds.contains(k), qPrintable(QString(s.ext) + ": " + k));
+            // Rust's query calls numbers constant.builtin.
+            QVERIFY2(kinds.contains("number") || kinds.contains("constant"), s.ext);
+        }
+    }
+
+    void spansFollowTheParse() {
+        syntax::TreeSitterDocument doc(syntax::grammarFor("go"));
+        doc.reset("package main\n\nfunc main() {\n\ts := \"x // not a comment\" // a comment\n}\n");
+        QCOMPARE(roleOf(doc, "package"), Role::Keyword);
+        QCOMPARE(roleOf(doc, "func"), Role::Keyword);
+        QCOMPARE(roleOf(doc, "not a comment"), Role::String);
+        QCOMPARE(roleOf(doc, "a comment", 1), Role::Comment);
+        QCOMPARE(roleOf(doc, "main()"), Role::Function);
+    }
+
+    void predicatesFilterCaptures() {
+        // `((identifier) @constant (#match? @constant "^[A-Z][A-Z_]*$"))`:
+        // only an all-caps name is a constant.
+        syntax::TreeSitterDocument doc(syntax::grammarFor("py"));
+        doc.reset("lower = 1\nUPPER = 2\n");
+        QCOMPARE(roleOf(doc, "lower"), Role::None);
+        QVERIFY(roleOf(doc, "UPPER") != Role::None);
+        // Go's builtins by #match?.
+        syntax::TreeSitterDocument go(syntax::grammarFor("go"));
+        go.reset("package p\nfunc f() { len(x); mine(x) }\n");
+        QCOMPARE(roleOf(go, "len"), Role::Function);
+        QCOMPARE(roleOf(go, "mine"), Role::Function);
+    }
+
+    void spansAreClippedToTheRange() {
+        syntax::TreeSitterDocument doc(syntax::grammarFor("go"));
+        doc.reset("package main\n/* one\ntwo */\n");
+        const int two = int(doc.text().indexOf("two"));
+        const QList<Span> spans = doc.spans(two, two + 3);
+        QCOMPARE(spans.size(), 1);
+        QCOMPARE(spans.first(), (Span{two, two + 3, Role::Comment}));
+    }
+
+    void anEditReportsWhatItRestructured() {
+        syntax::TreeSitterDocument doc(syntax::grammarFor("ts"));
+        doc.reset("let a = 1;\nlet b = 2;\n// */\n");
+        const QList<syntax::Range> changed = doc.edit(0, 0, "/*");
+        int furthest = 0;
+        for (const syntax::Range& r : changed) furthest = std::max(furthest, r.end);
+        // The block comment now runs to the `*/` below: those lines reparsed.
+        QVERIFY(furthest >= int(doc.text().indexOf("let b")));
+        QCOMPARE(roleOf(doc, "let b"), Role::Comment);
+        QCOMPARE(doc.text(), QString("/*let a = 1;\nlet b = 2;\n// */\n"));
+        // And back.
+        doc.edit(0, 2, "");
+        QCOMPARE(roleOf(doc, "let b"), Role::Keyword);
+    }
+
+    void editsAcrossNonAsciiTextKeepOffsets() {
+        syntax::TreeSitterDocument doc(syntax::grammarFor("go"));
+        doc.reset("package main\n// 🎉 héllo\nvar s = \"x\"\n");
+        const int at = int(doc.text().indexOf("var"));
+        doc.edit(at, 0, "// ✓ \n");
+        QCOMPARE(roleOf(doc, "var"), Role::Keyword);
+        QCOMPARE(roleOf(doc, "\"x\""), Role::String);
+        QCOMPARE(roleOf(doc, "✓"), Role::Comment);
+    }
+
+    void markdownBlocks() {
+        syntax::TreeSitterDocument doc(syntax::grammarFor("md"));
+        doc.reset("# Title\n\nSome text.\n\n```\ncode\n```\n");
+        QCOMPARE(roleOf(doc, "Title"), Role::Keyword);
+        QCOMPARE(roleOf(doc, "code"), Role::Function);
+        QCOMPARE(roleOf(doc, "Some"), Role::None);
+    }
+
+    // --- the highlighter on a document ------------------------------------------------------
+    void highlighterRecolorsLinesBelowAStructuralEdit() {
+        QTextDocument doc;
+        // The comment's quotes close a string opened above them.
+        doc.setPlainText("x = 1\ny = 2\nz = 3  # \"\"\"\n");
+        SyntaxHighlighter h;
+        SyntaxHighlighter::Colors colors{Qt::white, Qt::gray, Qt::magenta, Qt::green, Qt::cyan, Qt::blue, Qt::yellow, {}};
+        h.setColors(colors);
+        h.setExtension("py");
+        h.attach(&doc);
+        QTest::qWait(20);
+        QVERIFY(h.usesTreeSitter());
+        const auto colorAt = [&](int blockNumber, int column) {
+            const QTextBlock b = doc.findBlockByNumber(blockNumber);
+            for (const QTextLayout::FormatRange& r : b.layout()->formats())
+                if (column >= r.start && column < r.start + r.length) return r.format.foreground().color();
+            return QColor();
+        };
+        QCOMPARE(colorAt(0, 4), QColor(Qt::cyan));  // 1
+        QTextCursor c(&doc);
+        c.setPosition(0);
+        c.insertText("\"\"\"");
+        QTest::qWait(20);
+        // A triple-quoted string now runs over the lines below.
+        QCOMPARE(h.tree()->text(), SyntaxHighlighter::plainText(&doc));
+        QCOMPARE(colorAt(2, 0), QColor(Qt::green));
+        c.setPosition(0);
+        c.setPosition(3, QTextCursor::KeepAnchor);
+        c.removeSelectedText();
+        QTest::qWait(20);
+        QCOMPARE(colorAt(2, 4), QColor(Qt::cyan));
+    }
+
+    void highlighterKeepsTheMirrorThroughBlockEdits() {
+        QTextDocument doc;
+        SyntaxHighlighter h;
+        h.setExtension("rs");
+        h.attach(&doc);
+        doc.setPlainText("fn a() {}\n");
+        QTextCursor c(&doc);
+        c.movePosition(QTextCursor::End);
+        c.insertText("\nfn b() {}\nfn c() {}");
+        c.setPosition(3);
+        c.setPosition(12, QTextCursor::KeepAnchor);
+        c.insertText("x");
+        doc.undo();
+        doc.redo();
+        QCOMPARE(h.tree()->text(), SyntaxHighlighter::plainText(&doc));
+        doc.setPlainText("");
+        QCOMPARE(h.tree()->text(), QString());
+    }
+
+    void regexRulesForOtherLanguages() {
+        const QString line = "int main() { return 42; } // \"done\"";
+        const QList<Span> spans = SyntaxHighlighter::regexSpans(line, "c");
+        // Later spans override earlier ones, as setFormat does.
+        const auto last = [&](int offset) {
+            Role r = Role::None;
+            for (const Span& s : spans)
+                if (offset >= s.start && offset < s.end) r = s.role;
+            return r;
+        };
+        // `int` is a keyword and a type; types are applied later, as on the Mac.
+        QCOMPARE(last(int(line.indexOf("int"))), Role::Type);
+        QCOMPARE(last(int(line.indexOf("return"))), Role::Keyword);
+        QCOMPARE(last(int(line.indexOf("42"))), Role::Number);
+        QCOMPARE(last(int(line.indexOf("//"))), Role::Comment);
+        QCOMPARE(last(int(line.indexOf("done"))), Role::String);
+        QVERIFY(SyntaxHighlighter::regexSpans("{\"a\": true}", "json").size() >= 2);
+    }
+
+    // --- line editing ----------------------------------------------------------------------
+    void commentPrefixes() {
+        QCOMPARE(lineops::commentPrefix("py"), QString("# "));
+        QCOMPARE(lineops::commentPrefix("lua"), QString("-- "));
+        QCOMPARE(lineops::commentPrefix("vim"), QString("\" "));
+        QCOMPARE(lineops::commentPrefix("swift"), QString("// "));
+    }
+
+    void toggleCommentRoundTrips() {
+        const QString text = "a\n  b\n\nc\n";
+        const auto on = lineops::toggleComment(text, 0, int(text.size()), "// ");
+        QVERIFY(on);
+        QCOMPARE(on->text, QString("// a\n  // b\n\n// c\n"));
+        QString commented = text;
+        commented.replace(on->start, on->end - on->start, on->text);
+        const auto off = lineops::toggleComment(commented, 0, int(commented.size()), "// ");
+        QVERIFY(off);
+        QCOMPARE(off->text, text);
+        // A mixed block is commented, not uncommented.
+        const auto mixed = lineops::toggleComment("// a\nb\n", 0, 6, "// ");
+        QCOMPARE(mixed->text, QString("// // a\n// b\n"));
+        // The bare marker also uncomments ("//x").
+        QCOMPARE(lineops::toggleComment("//x\n", 0, 0, "// ")->text, QString("x\n"));
+        QVERIFY(!lineops::toggleComment("\n\n", 0, 1, "// "));
+    }
+
+    void caretOnlyTogglesItsLine() {
+        const QString text = "one\ntwo\nthree";
+        const auto e = lineops::toggleComment(text, 5, 5, "# ");
+        QCOMPARE(e->start, 4);
+        QCOMPARE(e->end, 8);
+        QCOMPARE(e->text, QString("# two\n"));
+        // The caret stays on the same character.
+        QCOMPARE(e->selectionStart, 7);
+        QCOMPARE(e->selectionEnd, 7);
+        QCOMPARE(lineops::toggleComment("# two", 3, 3, "# ")->selectionStart, 1);
+        // A selection ending at column 0 leaves that line out.
+        const auto two = lineops::toggleComment(text, 0, 8, "# ");
+        QCOMPARE(two->text, QString("# one\n# two\n"));
+    }
+
+    void indentAndOutdent() {
+        const QString text = "a\n\tb\n  c";
+        const auto in = lineops::reindent(text, 0, int(text.size()), true);
+        QCOMPARE(in.text, QString("    a\n    \tb\n      c"));
+        QCOMPARE(in.selectionStart, 4);
+        const auto out = lineops::reindent(text, 0, int(text.size()), false);
+        QCOMPARE(out.text, QString("a\nb\nc"));
+        // Tab inserts at the caret; across lines it indents them.
+        const auto t = lineops::tab("ab", 1, 1, false);
+        QCOMPARE(t.text, QString("    "));
+        QCOMPARE(t.selectionStart, 5);
+        QCOMPARE(lineops::tab("a\nb", 0, 3, false).text, QString("    a\n    b"));
+        QCOMPARE(lineops::tab("    a", 5, 5, true).text, QString("a"));
+    }
+
+    void newlineKeepsIndentation() {
+        const auto e = lineops::newline("    if x:\n", 9, 9);
+        QCOMPARE(e.text, QString("\n    "));
+        QCOMPARE(e.selectionStart, 14);
+        QCOMPARE(lineops::newline("x", 1, 1).text, QString("\n"));
+    }
+
+    // --- Send Selection to Agent (the Mac's EditorSelectionPromptTests) ----------------------
+    void selectionLineRanges() {
+        using selectionprompt::LineRange;
+        const auto range = [](const QString& t, int loc, int len) { return selectionprompt::lineRange(t, loc, loc + len); };
+        QCOMPARE(range("one\ntwo\nthree\n", 5, 2), (LineRange{2, 2}));
+        QCOMPARE(range("one\ntwo\nthree\n", 1, 8), (LineRange{1, 3}));
+        QCOMPARE(range("one\ntwo\nthree\n", 0, 8), (LineRange{1, 2}));
+        QCOMPARE(range("one\ntwo\nthree\n", 6, 0), (LineRange{2, 2}));
+        QCOMPARE(range("one\ntwo\nthree\n", 4, 0), (LineRange{2, 2}));
+        QCOMPARE(range("one\ntwo", 7, 0), (LineRange{2, 2}));
+        QCOMPARE(range("one\ntwo", 5, 0), (LineRange{2, 2}));
+        QCOMPARE(range("one\ntwo\n", 6, 0), (LineRange{2, 2}));
+        QCOMPARE(range("one\ntwo\n", 8, 0), (LineRange{3, 3}));
+        QCOMPARE(range("one\ntwo\nthree\n", 0, 14), (LineRange{1, 3}));
+        QCOMPARE(range("one\ntwo\nthree", 0, 13), (LineRange{1, 3}));
+        QCOMPARE(range("", 0, 0), (LineRange{1, 1}));
+    }
+
+    void selectionLines() {
+        QCOMPARE(selectionprompt::lines("one\ntwo\nthree\n", {2, 3}), (QStringList{"two", "three"}));
+        QCOMPARE(selectionprompt::lines("one\ntwo\n", {3, 3}), (QStringList{""}));
+    }
+
+    void selectionReference() {
+        QTemporaryDir dir;
+        QDir().mkpath(dir.path() + "/repo/src");
+        QCOMPARE(selectionprompt::reference(dir.path() + "/repo/src/a.swift", dir.path() + "/repo", {2, 3}),
+                 QString("src/a.swift:2-3"));
+        QCOMPARE(selectionprompt::reference(dir.path() + "/repo/src/a.swift", dir.path() + "/repo", {4, 4}),
+                 QString("src/a.swift:4"));
+        QCOMPARE(selectionprompt::reference("/tmp/x/a.swift", "", {1, 1}), QString("/tmp/x/a.swift:1"));
+        QCOMPARE(selectionprompt::reference("/tmp/xy/a.swift", "/tmp/x", {1, 1}), QString("/tmp/xy/a.swift:1"));
+    }
+
+    void selectionMessage() {
+        QCOMPARE(selectionprompt::message("  Rename this.\n", "Foo.swift:2-3", {"let a = 1", "let b = 2"}, false),
+                 QString("Rename this.\n\nFoo.swift:2-3\n\n```\nlet a = 1\nlet b = 2\n```"));
+        QStringList many;
+        for (int i = 1; i <= 55; ++i) many << QString("line %1").arg(i);
+        const QString m = selectionprompt::message("x", "a:1-55", many, false);
+        QVERIFY(m.contains("line 40\n```"));
+        QVERIFY(!m.contains("line 41"));
+        QVERIFY(m.contains("15 more lines"));
+        QVERIFY(selectionprompt::message("x", "a", many.mid(0, 41), false).contains("1 more line not quoted"));
+        QVERIFY(!selectionprompt::message("x", "a", many.mid(0, 40), false).contains("more line"));
+        QVERIFY(selectionprompt::message("x", "a", {"y"}, true).endsWith("\n\n" + selectionprompt::kUnsavedNote));
+        QVERIFY(!selectionprompt::message("x", "a", {"y"}, false).contains(selectionprompt::kUnsavedNote));
+        QCOMPARE(selectionprompt::fence({"a ````` b"}), QString("``````"));
+        QCOMPARE(selectionprompt::fence({"`x`"}), QString("```"));
+        for (const QString& t : {selectionprompt::message("x", "a", many, true), selectionprompt::kUnsavedNote}) {
+            QVERIFY(!t.contains(QChar(0x2014)));
+            QVERIFY(!t.contains(QChar(0x2013)));
+        }
+    }
+
+    // --- files -------------------------------------------------------------------------------
+    void decodingAndEncoding() {
+        const auto utf8 = editorfile::decode("h\xC3\xA9llo\n");
+        QCOMPARE(utf8.encoding, editorfile::Encoding::Utf8);
+        QCOMPARE(utf8.text, QString("héllo\n"));
+        // Not valid UTF-8: Latin-1, lossless.
+        const auto latin = editorfile::decode("caf\xE9\n");
+        QCOMPARE(latin.encoding, editorfile::Encoding::Latin1);
+        QCOMPARE(latin.text, QString("café\n"));
+        QCOMPARE(editorfile::encode(latin.text, latin.encoding, false), QByteArray("caf\xE9\n"));
+        QVERIFY(!editorfile::canEncode("café ✓", editorfile::Encoding::Latin1));
+        // BOMs and CRLF survive a round trip.
+        const auto bom = editorfile::decode("\xEF\xBB\xBF" "a\r\nb\r\n");
+        QCOMPARE(bom.encoding, editorfile::Encoding::Utf8Bom);
+        QVERIFY(bom.crlf);
+        QCOMPARE(bom.text, QString("a\nb\n"));
+        QCOMPARE(editorfile::encode(bom.text, bom.encoding, bom.crlf), QByteArray("\xEF\xBB\xBF" "a\r\nb\r\n"));
+        const QByteArray utf16 = editorfile::encode("hi\n", editorfile::Encoding::Utf16LE, false);
+        QCOMPARE(editorfile::decode(utf16).text, QString("hi\n"));
+        QVERIFY(!editorfile::looksBinary(utf16));
+        QVERIFY(editorfile::looksBinary(QByteArray("ab\0cd", 5)));
+        // Mixed endings are kept as they are.
+        QVERIFY(!editorfile::decode("a\r\nb\n").crlf);
+    }
+
+    void writesLandOnTheSymlinkTarget() {
+        QTemporaryDir dir;
+        const QString real = dir.path() + "/real.txt";
+        const QString link = dir.path() + "/link.txt";
+        writeFile(real, "old\n");
+        QFile::setPermissions(real, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY(QFile::link(real, link));
+        QCOMPARE(editorfile::write(link, "new\n"), QString());
+        QVERIFY(QFileInfo(link).isSymLink());
+        QCOMPARE(readFile(real), QByteArray("new\n"));
+        QVERIFY(QFileInfo(real).permissions() & QFile::ExeOwner);
+    }
+
+    void stampsNoticeChanges() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "one");
+        const auto first = editorfile::stamp(path);
+        QVERIFY(first.valid());
+        QVERIFY(!editorfile::changedSince(first, editorfile::stamp(path)));
+        writeFile(path, "three");
+        QVERIFY(editorfile::changedSince(first, editorfile::stamp(path)));
+        QVERIFY(!editorfile::changedSince(first, editorfile::stamp(dir.path() + "/missing")));
+    }
+
+    // --- the document -----------------------------------------------------------------------
+    void openEditSave() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/main.go";
+        writeFile(path, "package main\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        QVERIFY(edit);
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QCOMPARE(doc.fileName(), QString("main.go"));
+        QCOMPARE(doc.text(), QString("package main\n"));
+        QVERIFY(!doc.modified());
+        QCOMPARE(doc.positionOf(2, 1), 13);
+        QCOMPARE(doc.positionOf(3, 1), -1);
+        QTextCursor c(textDocumentOf(edit.get())->textDocument());
+        c.movePosition(QTextCursor::End);
+        c.insertText("\nfunc main() {}\n");
+        QVERIFY(doc.modified());
+        QCOMPARE(doc.save(), QString());
+        QVERIFY(!doc.modified());
+        QCOMPARE(readFile(path), QByteArray("package main\n\nfunc main() {}\n"));
+    }
+
+    void saveRefusesToRevertAnExternalEdit() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "mine\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setLiveReload(false);
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QTest::qWait(20);
+        writeFile(path, "theirs, longer\n");
+        QTextCursor(textDocumentOf(edit.get())->textDocument()).insertText("x");
+        QCOMPARE(doc.save(), QString("external"));
+        QCOMPARE(readFile(path), QByteArray("theirs, longer\n"));
+        QCOMPARE(doc.save(true), QString());
+        QCOMPARE(readFile(path), QByteArray("xmine\n"));
+    }
+
+    void saveAsksBeforeLeavingLatin1() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "caf\xE9\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QCOMPARE(doc.encodingName(), QString("Latin-1"));
+        QTextCursor(textDocumentOf(edit.get())->textDocument()).insertText("✓");
+        QCOMPARE(doc.save(), QString("encoding"));
+        QCOMPARE(doc.save(false, true), QString());
+        QCOMPARE(readFile(path), QByteArray("\xE2\x9C\x93" "caf\xC3\xA9\n"));
+        QCOMPARE(doc.encodingName(), QString("UTF-8"));
+    }
+
+    void binaryAndMissingFilesDontOpen() {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/b.bin", QByteArray("a\0b", 3));
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(!doc.open(dir.path() + "/b.bin"));
+        QVERIFY(doc.loadError().contains("binary"));
+        QVERIFY(!doc.open(dir.path() + "/missing.txt"));
+    }
+
+    void liveReloadFollowsACleanBuffer() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/notes.md";
+        writeFile(path, "one\ntwo\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QSignalSpy reloaded(&doc, &EditorDocument::reloaded);
+        QTest::qWait(20);
+        // An agent replaces the file atomically (a new inode).
+        writeFile(path + ".tmp", "one\ntwo\nthree\n");
+        QVERIFY(QFile::remove(path));
+        QVERIFY(QFile::rename(path + ".tmp", path));
+        QTRY_COMPARE(reloaded.count(), 1);
+        QCOMPARE(doc.text(), QString("one\ntwo\nthree\n"));
+        QVERIFY(!doc.modified());
+        // Still watched after the replace.
+        QTest::qWait(20);
+        writeFile(path, "four\n");
+        QTRY_COMPARE(reloaded.count(), 2);
+        QCOMPARE(doc.text(), QString("four\n"));
+    }
+
+    void liveReloadAfterASave() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.go";
+        writeFile(path, "package a\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QTextCursor(textDocumentOf(edit.get())->textDocument()).insertText("// x\n");
+        QCOMPARE(doc.save(), QString());
+        QSignalSpy reloaded(&doc, &EditorDocument::reloaded);
+        QTest::qWait(50);
+        QProcess::execute("sed", {"-i", "1s/^/\\/\\/ agent\\n/", path});
+        QTRY_COMPARE(reloaded.count(), 1);
+        QCOMPARE(doc.text(), QString("// agent\n// x\npackage a\n"));
+    }
+
+    void liveReloadAsksAboutADirtyBuffer() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "one\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QTextCursor(textDocumentOf(edit.get())->textDocument()).insertText("mine ");
+        QTest::qWait(20);
+        writeFile(path, "theirs\n");
+        QTRY_VERIFY(doc.externalChange());
+        QCOMPARE(doc.text(), QString("mine one\n"));
+        // Keep Mine: the bar goes, and stays gone for that change.
+        doc.keepMine();
+        QVERIFY(!doc.externalChange());
+        QTest::qWait(300);
+        QVERIFY(!doc.externalChange());
+        // A newer change brings it back; Reload takes the file.
+        writeFile(path, "theirs again\n");
+        QTRY_VERIFY(doc.externalChange());
+        QVERIFY(doc.reload());
+        QCOMPARE(doc.text(), QString("theirs again\n"));
+        QVERIFY(!doc.modified());
+        QVERIFY(!doc.externalChange());
+    }
+
+    void lineEditsAreOneUndoStep() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.py";
+        writeFile(path, "a\nb\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        const QVariantMap sel = doc.toggleComment(0, 3);
+        QCOMPARE(doc.text(), QString("# a\n# b\n"));
+        QCOMPARE(sel.value("start").toInt(), 0);
+        QCOMPARE(sel.value("end").toInt(), 8);
+        textDocumentOf(edit.get())->textDocument()->undo();
+        QCOMPARE(doc.text(), QString("a\nb\n"));
+        QVERIFY(!doc.modified());
+    }
+
+    void selectionPromptAndDelivery() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "one\ntwo\nthree\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        const QVariantMap prepared = doc.prepareSelection(4, 9);
+        QCOMPARE(prepared.value("lines").toStringList(), (QStringList{"two", "three"}));
+        QVERIFY(prepared.value("reference").toString().endsWith("a.txt:2-3"));
+        QString sent, to, copied;
+        EditorDocument::setEnvironment({
+            [&](const QString& id, const QString& text) { to = id; sent = text; return true; },
+            [&] { return QList<reviewcomments::AgentPane>{{"p1", "Claude", dir.path(), true}}; },
+            [&](const QString& text) { copied = text; },
+        });
+        // Outside a repository there is nothing to send to: copy.
+        QCOMPARE(doc.sendMode("").value("kind").toString(), QString("copy"));
+        const QVariantMap one = doc.sendMode(dir.path());
+        QCOMPARE(one.value("kind").toString(), QString("send"));
+        QCOMPARE(one.value("label").toString(), QString("Send to Claude"));
+        QVERIFY(!doc.deliverSelection("p1", "  ", prepared));
+        QVERIFY(doc.deliverSelection("p1", "Explain", prepared));
+        QCOMPARE(to, QString("p1"));
+        QVERIFY(sent.startsWith("Explain\n\n"));
+        QVERIFY(doc.deliverSelection("", "Explain", prepared));
+        QCOMPARE(copied, sent);
+        EditorDocument::setEnvironment({});
+    }
+
+    // --- Format Document -----------------------------------------------------------------
+    void formatterTools() {
+        QCOMPARE(formatter::tools("ts").first().name, QString("prettier"));
+        QCOMPARE(formatter::tools("go").first().name, QString("gofmt"));
+        QCOMPARE(formatter::tools("py").size(), 2);
+        QCOMPARE(formatter::tools("swift").first().name, QString("swift-format"));
+        QVERIFY(formatter::tools("c").isEmpty());
+    }
+
+    void projectPrettierWins() {
+        QTemporaryDir dir;
+        QDir().mkpath(dir.path() + "/proj/node_modules/.bin");
+        QDir().mkpath(dir.path() + "/proj/src");
+        QDir().mkpath(dir.path() + "/bin");
+        writeTool(dir.path() + "/proj/node_modules/.bin", "prettier", "cat");
+        writeTool(dir.path() + "/bin", "prettier", "cat");
+        writeTool(dir.path() + "/proj/node_modules/.bin", "gofmt", "cat");
+        const QString file = dir.path() + "/proj/src/a.ts";
+        QCOMPARE(formatter::executable(formatter::tools("ts").first(), file, dir.path() + "/bin"),
+                 dir.path() + "/proj/node_modules/.bin/prettier");
+        // Only Prettier is looked up in the project.
+        QCOMPARE(formatter::executable(formatter::tools("go").first(), dir.path() + "/proj/a.go", dir.path() + "/bin"),
+                 QString());
+    }
+
+    void formatRunsTheTool() {
+        QTemporaryDir dir;
+        writeTool(dir.path(), "gofmt", "tr a-z A-Z");
+        const QString file = dir.path() + "/a.go";
+        const auto ok = formatter::format("package x\n", file, dir.path() + ":/usr/bin:/bin");
+        QCOMPARE(ok.kind, formatter::Outcome::Formatted);
+        QCOMPARE(ok.text, QString("PACKAGE X\n"));
+        writeTool(dir.path(), "gofmt", "echo 'syntax error' >&2; exit 2");
+        const auto failed = formatter::format("x", file, dir.path() + ":/usr/bin:/bin");
+        QCOMPARE(failed.kind, formatter::Outcome::Failed);
+        QCOMPARE(failed.text, QString("syntax error"));
+        writeTool(dir.path(), "gofmt", "cat >/dev/null");
+        QCOMPARE(formatter::format("x", file, dir.path() + ":/usr/bin:/bin").kind, formatter::Outcome::Failed);
+        const auto none = formatter::format("x", dir.path() + "/a.rs", dir.path());
+        QCOMPARE(none.kind, formatter::Outcome::NoFormatter);
+        QCOMPARE(none.tools, QStringList{"rustfmt"});
+    }
+
+    void minimalEdits() {
+        const auto e = formatter::minimalEdit("let a=1\nlet b=2\n", "let a = 1\nlet b=2\n");
+        QCOMPARE(e.start, 5);
+        QCOMPARE(e.length, 1);
+        QCOMPARE(e.replacement, QString(" = "));
+        QCOMPARE(formatter::caretAfter(e, 2), 2);
+        QCOMPARE(formatter::caretAfter(e, 10), 12);
+        QCOMPARE(formatter::caretAfter(e, 6), 8);
+        // A caret inside the replaced text is clamped into the replacement.
+        const auto inside = formatter::minimalEdit("abcdef", "aXf");
+        QCOMPARE(inside.start, 1);
+        QCOMPARE(inside.length, 4);
+        QCOMPARE(formatter::caretAfter(inside, 4), 2);
+        // No cut through a surrogate pair.
+        const auto emoji = formatter::minimalEdit("a😀", "a😃");
+        QCOMPARE(emoji.start, 1);
+        QCOMPARE(emoji.replacement, QString("😃"));
+        QCOMPARE(formatter::minimalEdit("same", "same").length, 0);
+    }
+
+    // --- Markdown read mode ------------------------------------------------------------------
+    void frontMatter() {
+        QString fm, body;
+        markdownreader::splitFrontMatter("---\ntitle: x\n---\n# Hi\n", fm, body);
+        QCOMPARE(fm, QString("title: x"));
+        QCOMPARE(body, QString("# Hi\n"));
+        markdownreader::splitFrontMatter("# No\n---\n", fm, body);
+        QVERIFY(fm.isEmpty());
+        markdownreader::splitFrontMatter("---\nunclosed\n", fm, body);
+        QVERIFY(fm.isEmpty());
+    }
+
+    void wikilinks() {
+        QCOMPARE(markdownreader::expandWikilinks("See [[Note Name]] and [[Other|that one]]."),
+                 QString("See [Note Name](Note%20Name.md) and [that one](Other.md)."));
+        QCOMPARE(markdownreader::expandWikilinks("[[a#Heading]] [[b.txt]]"), QString("[a](a.md) [b.txt](b.txt)"));
+        QCOMPARE(markdownreader::expandWikilinks("```\n[[kept]]\n```\n[[x]]"), QString("```\n[[kept]]\n```\n[x](x.md)"));
+    }
+
+    void readerRendersAndResolvesLinks() {
+        QTemporaryDir dir;
+        writeFile(dir.path() + "/Other Note.md", "# Other\n");
+        QTextDocument doc;
+        markdownreader::Style style;
+        style.body.setPixelSize(15);
+        style.code = QFont("monospace");
+        style.link = Qt::blue;
+        style.codeBackground = Qt::lightGray;
+        markdownreader::render(&doc, "---\ntags: a\n---\n# Title\n\nSee [[Other Note]].\n\n```\ncode\n```\n", dir.path(),
+                               style);
+        QCOMPARE(doc.firstBlock().text(), QString("tags: a"));
+        bool heading = false, link = false, code = false;
+        for (QTextBlock b = doc.begin(); b.isValid(); b = b.next()) {
+            heading = heading || (b.blockFormat().headingLevel() == 1 && b.text() == "Title");
+            code = code || (b.text() == "code" && b.blockFormat().background().color() == QColor(Qt::lightGray));
+            for (auto it = b.begin(); !it.atEnd(); ++it)
+                if (it.fragment().charFormat().isAnchor()) {
+                    link = it.fragment().charFormat().foreground().color() == QColor(Qt::blue);
+                    QCOMPARE(markdownreader::localTarget(it.fragment().charFormat().anchorHref(), dir.path()),
+                             dir.path() + "/Other Note.md");
+                }
+        }
+        QVERIFY(heading);
+        QVERIFY(link);
+        QVERIFY(code);
+        QCOMPARE(markdownreader::localTarget("https://example.com", dir.path()), QString());
+        QCOMPARE(markdownreader::localTarget("missing.md", dir.path()), QString());
+    }
+};
+
+QTEST_MAIN(EditorTests)
+#include "editor_tests.moc"

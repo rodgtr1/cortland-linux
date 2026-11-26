@@ -63,6 +63,15 @@ Popup {
             ["Shift+drag", qsTr("Select text even in full-screen programs")],
             ["Shift+PgUp  ·  Shift+PgDown", qsTr("Scroll a page")],
             ["Ctrl+=  ·  Ctrl+-  ·  Ctrl+0", qsTr("Zoom in / out / reset")]]],
+        [qsTr("Editor"), [
+            ["Ctrl+S", qsTr("Save the file")],
+            ["Ctrl+Shift+Alt+I", qsTr("Format the document with the project's formatter (Prettier, rustfmt, gofmt, ...)")],
+            ["Ctrl+Shift+M", qsTr("Markdown: switch between reader and editor")],
+            ["Ctrl+Shift+L", qsTr("Send the selected lines to the agent working in the file's repository")],
+            ["Ctrl+Shift+F", qsTr("Find in the file")],
+            ["Ctrl+/", qsTr("Comment or uncomment the selected lines")],
+            ["Ctrl+]  ·  Ctrl+[", qsTr("Indent / outdent the selected lines")],
+            ["Tab  ·  Shift+Tab", qsTr("Indent, or outdent the selected lines")]]],
         [qsTr("Git panel"), [
             ["Up  ·  Down", qsTr("Select a changed file")],
             ["Enter", qsTr("Show the selected file's changes")],

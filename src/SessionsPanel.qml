@@ -94,7 +94,7 @@ Popup {
                         width: filterLabel.implicitWidth + 16
                         height: 26
                         radius: Math.min(4, appTheme.radius)
-                        color: on ? Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.22) : "transparent"
+                        color: on ? Qt.alpha(Qt.color(appTheme.accent), 0.22) : "transparent"
                         Label {
                             id: filterLabel
                             anchors.centerIn: parent
@@ -137,7 +137,7 @@ Popup {
                 width: ListView.view.width
                 height: 48
                 radius: Math.min(4, appTheme.radius)
-                color: ListView.isCurrentItem ? Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.18)
+                color: ListView.isCurrentItem ? Qt.alpha(Qt.color(appTheme.accent), 0.18)
                                               : rowHover.hovered ? Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.05)
                                                                  : "transparent"
                 Column {

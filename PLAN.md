@@ -11,17 +11,21 @@ the reference for behavior; none of its UI code ports directly.
 
 ## Where we left off (2026-11-25, end of day)
 
-Phases 1 and 2 are done, and Phase 3 is done except the built-in editor.
-Landed on 2026-11-25: the Git panel, turn snapshots, the changes pane, the
-Files, Search, and Hosts panels, the full Preferences window (with
-Interface size and Sidebar text size), quick open, the command palette
-(with tagged skills), the shortcuts overlay, Ctrl+click on file paths,
-image paste and file drops, and every gap the audit against the Mac found.
-Extensions (Phase 3 item 10) are deferred for now.
+Phases 1, 2, and 3 are done; extensions (Phase 3 item 10) are deferred
+for now. Landed on 2026-11-25: the Git panel, turn snapshots, the changes
+pane, the Files, Search, and Hosts panels, the full Preferences window
+(with Interface size and Sidebar text size), quick open, the command
+palette (with tagged skills), the shortcuts overlay, Ctrl+click on file
+paths, image paste and file drops, every gap the audit against the Mac
+found, and last, the built-in editor (Phase 3 item 9, described there).
+The built-in editor is off by default, as on the Mac: Preferences →
+Editor → Files open in → Built-in editor (`[editor] file_open_mode =
+"builtin"`).
 
-Build with `bin/build`, run `build/cortland`, test with `bin/test` (four
-suites, 350 tests), install to the launcher with `bin/install` (it asks for
-sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
+Build with `bin/build` (it fetches the editor's tree-sitter grammars on
+first run, like libghostty-vt), run `build/cortland`, test with `bin/test`
+(five suites, 399 tests), install to the launcher with `bin/install` (it
+asks for sudo). The installed `/usr/bin/cortland` is still the 2026-11-24 build, so
 the launcher has none of today's work until `bin/install` runs. Installing
 while Cortland is open is safe; quit and reopen it to switch, and never
 run the old and new builds side by side (the newer takes over the control
@@ -31,12 +35,14 @@ Next, in order:
 
 1. **Use it on the real display** after `bin/install`, and note what's off:
    typing latency, a side-by-side with foot, the dialog band (nit below),
-   and whether the Git panel keeps refreshing while minimized.
-2. **Phase 3 item 9, the built-in editor:** the largest piece left.
-3. **The Linux and Omarchy additions** (Waybar module, Hyprland focus,
+   whether the Git panel keeps refreshing while minimized, and the
+   built-in editor with `file_open_mode = "builtin"` (fonts next to the
+   terminal's, scrolling a long file, IME input, Format Document with a
+   real Prettier or gofmt, which this machine doesn't have).
+2. **The Linux and Omarchy additions** (Waybar module, Hyprland focus,
    default terminal, live theme check): smaller, good for quick wins.
-4. **Phase 4:** themes beyond Omarchy, translations, README and release.
-5. The open nits at the bottom of this file.
+3. **Phase 4:** themes beyond Omarchy, translations, README and release.
+4. The open nits at the bottom of this file.
 
 Skills for this machine: `~/.claude/skills/delegate` (the person's own
 `/delegate`, unchanged from the Mac) and `cortland-panes` are installed;
@@ -144,6 +150,8 @@ and is checked against Omarchy's default Hyprland bindings for conflicts.
 | `⇧⌘.` | `Ctrl+Shift+.` | Show / hide hidden files |
 | `⇧⌘M` | `Ctrl+Shift+M` | Markdown: reader / editor |
 | `⇧⌥F` | `Ctrl+Shift+Alt+I` | Format Document |
+| `⌘L` | `Ctrl+Shift+L` | Send Selection to Agent (editor) |
+| `⌘S` | `Ctrl+S` | Save (editor) |
 | `⌘,` | `Ctrl+,` | Preferences |
 | `⌘K` | `Ctrl+Shift+K` | Keyboard shortcuts |
 | `⇧⌘H` | `Ctrl+Shift+H` | Hosts panel |
@@ -156,7 +164,11 @@ Inside the Git panel's commit box, `Ctrl+Enter` commits. Inside a changes
 pane, single keys review: `j`/`k` next/previous change block, `J`/`K`
 next/previous file, `v` Viewed, `x` collapse, `s` stage or unstage, `o`
 open in the editor, `c` comment; `Ctrl+Enter` sends the review comments.
-These match the Mac app, with `Ctrl` in place of `⌘`.
+These match the Mac app, with `Ctrl` in place of `⌘`. Inside the built-in
+editor: `Ctrl+/` comments or uncomments the lines, `Ctrl+]` / `Ctrl+[`
+indent and outdent, `Tab` / `Shift+Tab` indent or outdent a multi-line
+selection, and `Ctrl+Shift+F` finds in the file; all editor-only, since
+the terminal never sees them.
 
 ## Phases
 
@@ -276,9 +288,8 @@ selectable text view as on the Mac; Ctrl+Enter sends.
 
 ### Phase 3: Files, editor, and the rest
 
-**Status (2026-11-25):** items 1–6 are built and tested (each is described
-under its item below); item 9, the built-in editor, is next (items 7 and 8 are done too; item 10,
-extensions, is deferred for now). Item 1 in more detail: the Files panel
+**Status (2026-11-25):** items 1–9 are built and tested (each is described
+under its item below); item 10, extensions, is deferred for now. Item 1 in more detail: the Files panel
 (`src/filetreemodel`, `FilesPanel.qml`, `Ctrl+Shift+E`) shows the focused
 pane's repository, or its folder outside one. Folders load as they open,
 gitignored and hidden entries are dimmed when hidden files are on
@@ -350,9 +361,57 @@ is several here: Open Terminal Here, Show in File Manager (through
    tab running `ssh <alias>`. Linux additions: `Include` lines are followed
    (relative to `~/.ssh`, globs allowed), and each host shows the
    user@hostname it reaches.
-9. Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
+9. ~~Built-in editor: tree-sitter highlighting, live reload with Reload/Keep
    Mine, Format Document, send a selection to an agent, Markdown read mode
-   with wikilinks.
+   with wikilinks.~~ A pane type beside terminals and changes panes
+   (`EditorPane.qml`, `src/editor/`), used when `[editor] file_open_mode`
+   is `"builtin"`: files from the Files, Search, and Git panels, quick
+   open, the changes pane's `o`, Edit Config File, `cortland-ctl
+   open-diff`, and Ctrl+click (now with the column) open in a split
+   beside the focused pane, or a new tab at the pane limit; a file already
+   open anywhere is focused instead. Editor panes are restored with the
+   session. Closing a pane or tab, or quitting, with unsaved edits asks
+   first, whatever `confirm_close` says.
+   - Highlighting: the Mac's grammars at its pinned revisions (Swift, Go,
+     Rust, Python, TSX for all of JS/TS, Markdown's block grammar), built
+     by `bin/fetch-tree-sitter-grammars` into a static library against the
+     system's `tree-sitter`; the Mac's queries as `src/editor/queries/`.
+     The parse is kept between edits: each edit reparses incrementally and
+     recolors the lines below whose parse changed. Unlike the Mac, query
+     predicates (`#match?`, `#eq?`, `#any-of?`) are evaluated, so Python's
+     all-caps-only constant rule no longer colors every name. Other files
+     get the Mac's regex rules (C/C++, Java, HTML, CSS, JSON, generic).
+   - Files: the file's encoding is kept (UTF-8, BOMs, UTF-16, Latin-1
+     fallback, with a question before a save turns Latin-1 into UTF-8) and
+     CRLF line endings too; writes go through symlinks to their target and
+     keep permissions; binary and over-10 MB files show a message instead.
+     A save that would overwrite a change made on disk asks first.
+   - Live reload (`[editor] live_reload`): inotify on the file's folder,
+     so an agent's atomic replace is seen. A clean buffer follows the file
+     in place (caret and scroll kept, the bottom followed); a dirty one
+     shows the Reload / Keep Mine bar.
+   - Format Document (`Ctrl+Shift+Alt+I`, the Format button, the context
+     menu, the palette): the Mac's formatters (Prettier, preferring the
+     project's own; rustfmt; gofmt; ruff or black), with `swift-format`
+     straight from PATH in place of `xcrun`, the login shell's PATH, one
+     undo step, caret kept.
+   - Send Selection to Agent (`Ctrl+Shift+L`, the Mac's ⌘L; context menu;
+     palette): a prompt with the `path:first-last` reference and an
+     instruction field; Copy, Send to the one agent in the repository, or
+     a menu of several, with the Mac's message format.
+   - Markdown read mode (`Ctrl+Shift+M`, the Read/Edit button,
+     `[editor] markdown_read_mode`): Qt's GitHub-dialect Markdown reader,
+     styled from the theme in a 760 px reading column, with front matter
+     dimmed on top, wikilinks to neighbouring notes, local images scaled to
+     fit, and filled code blocks. A local link opens in the same pane and,
+     as a Linux change, stays in read mode.
+   - Linux additions: a find bar (`Ctrl+Shift+F`, matches highlighted), a
+     line and column readout, Enter keeps the line's indentation, and
+     `Ctrl+/` on a bare caret keeps the caret where it was.
+   - Preferences → Editor: Files open in, font family, text size, wrap,
+     live reload, and Markdown read mode. The palette lists Save File,
+     Format Document, Send Selection to Agent, and Toggle Markdown Read
+     Mode while an editor has focus.
 10. Extensions: **deferred for now** (2026-11-25), not dropped. When it's
     picked up: the same `extension.toml` manifest and JSON protocol as the
     Mac, so extensions work on both; install, enable, update, remove.
@@ -399,7 +458,9 @@ Things the Mac app can't do, all optional and off without Omarchy:
 
 - `bin/test`: Qt Test, run offscreen, for the backend: protocol encoding,
   hook installer, telemetry parsers, session log scanning, approval policy,
-  git parsing.
+  git parsing, and the editor (`tests/editor_tests.cpp`: grammars and
+  queries, incremental highlighting, line editing, encodings, live
+  reload, formatting, the selection prompt, Markdown rendering).
 - Reuse the Mac repo's fixtures (`Tests/Fixtures/SessionRecall`) and port the
   tests that check contracts (IPC messages, hook entries, transcript parsing).
 - A protocol compatibility test: the Mac app's `cortland-ctl` and the Linux
@@ -456,6 +517,11 @@ them up between phases.
       screenshots (every Material `Dialog`, not just the Git panel's).
       Check on the real display; if it shows there, give the dialogs an
       explicit background.
+- [ ] Built-in editor: search results don't yet carry the search term
+      into the editor to highlight it, as the Mac does; the find bar does.
+- [ ] Built-in editor: opening a very large file is slow (about 0.9 s for
+      24,000 lines, most of it Qt laying out and coloring every line up
+      front); editing it is fine (about 15 ms an edit).
 - [ ] Rebindable shortcuts (`[keybindings]` in `config.toml`); neither app
       has them yet.
 - [x] ~~Audit of finished items against the Mac (2026-11-25)~~, all fixed:

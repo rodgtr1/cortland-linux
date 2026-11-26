@@ -32,6 +32,11 @@ class Config : public QObject {
     Q_PROPERTY(qreal sidebarFontSize READ sidebarFontSize NOTIFY changed)
     Q_PROPERTY(qreal sidebarTextScale READ sidebarTextScale NOTIFY changed)
     Q_PROPERTY(qreal diffFontSize READ diffFontSize NOTIFY changed)
+    Q_PROPERTY(bool editorBuiltin READ editorBuiltin NOTIFY changed)
+    Q_PROPERTY(QString editorFontFamily READ editorFontFamily NOTIFY changed)
+    Q_PROPERTY(bool editorWordWrap READ editorWordWrap NOTIFY changed)
+    Q_PROPERTY(bool editorLiveReload READ editorLiveReload NOTIFY changed)
+    Q_PROPERTY(bool editorMarkdownReadMode READ editorMarkdownReadMode NOTIFY changed)
     Q_PROPERTY(bool boldIsBright READ boldIsBright NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
@@ -54,6 +59,14 @@ public:
     qreal sidebarFontSize() const { return std::clamp(num("sidebar", "font_size", 13), 10.0, 24.0); }
     qreal sidebarTextScale() const { return sidebarFontSize() / 13.0; }
     qreal editorFontSize() const { return std::clamp(num("editor", "font_size", 13), 8.0, 32.0); }
+    // `[editor] file_open_mode`: "builtin" opens files in Cortland's own
+    // editor; anything else (the default, "terminal") in $EDITOR.
+    bool editorBuiltin() const { return str("editor", "file_open_mode", "terminal") == "builtin"; }
+    // Empty: the terminal's font.
+    QString editorFontFamily() const { return str("editor", "font_family", ""); }
+    bool editorWordWrap() const { return flag("editor", "word_wrap", true); }
+    bool editorLiveReload() const { return flag("editor", "live_reload", true); }
+    bool editorMarkdownReadMode() const { return flag("editor", "markdown_read_mode", false); }
     // `[diff] font_size`; unset follows the editor's size, as on the Mac.
     qreal diffFontSize() const { return std::clamp(num("diff", "font_size", editorFontSize()), 8.0, 32.0); }
     bool boldIsBright() const { return flag("font", "bold_is_bright", false); }
