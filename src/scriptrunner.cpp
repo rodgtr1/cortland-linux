@@ -82,13 +82,16 @@ void ScriptRunner::next() {
             QCoreApplication::sendEvent(m_window, &move);
             QDropEvent drop(p, Qt::CopyAction, &md, Qt::LeftButton, Qt::NoModifier);
             QCoreApplication::sendEvent(m_window, &drop);
-        } else if (cmd == "drag" && view && nums.size() >= 4) {
+        } else if ((cmd == "drag" || cmd == "shiftdrag") && view && nums.size() >= 4) {
+            // shiftdrag: the Shift+drag that selects inside a program
+            // tracking the mouse.
+            const Qt::KeyboardModifiers mods = cmd == "shiftdrag" ? Qt::ShiftModifier : Qt::NoModifier;
             const QPointF a = view->mapToScene(QPointF(nums[0].toDouble(), nums[1].toDouble()));
             const QPointF b = view->mapToScene(QPointF(nums[2].toDouble(), nums[3].toDouble()));
-            mouse(QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton);
+            mouse(QEvent::MouseButtonPress, a, Qt::LeftButton, Qt::LeftButton, mods);
             for (int i = 1; i <= 8; ++i)
-                mouse(QEvent::MouseMove, a + (b - a) * (i / 8.0), Qt::NoButton, Qt::LeftButton);
-            mouse(QEvent::MouseButtonRelease, b, Qt::LeftButton, Qt::NoButton);
+                mouse(QEvent::MouseMove, a + (b - a) * (i / 8.0), Qt::NoButton, Qt::LeftButton, mods);
+            mouse(QEvent::MouseButtonRelease, b, Qt::LeftButton, Qt::NoButton, mods);
         } else if (cmd == "resize" && nums.size() >= 2) m_window->resize(nums[0].toInt(), nums[1].toInt());
         else if (cmd == "shot") m_window->grabWindow().save(arg);
         else if (cmd == "dump" && view) {

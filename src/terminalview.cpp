@@ -881,6 +881,14 @@ void TerminalView::mousePressEvent(QMouseEvent* e) {
             return;
         }
     }
+    // A plain click clears a selection even when the click itself goes to
+    // the program (a full-screen one tracking the mouse, where selecting
+    // took Shift): otherwise only another Shift+click could clear it.
+    if (e->button() == Qt::LeftButton && !(e->modifiers() & Qt::ShiftModifier) && m_core->hasSelection()) {
+        m_core->selectionClear();
+        m_frameDirty = true;
+        requestFrame();
+    }
     if (reportMouse(GHOSTTY_MOUSE_ACTION_PRESS, e->button(), e->modifiers(), e->position(), e->buttons()))
         return;
     if (e->button() == Qt::MiddleButton) {
@@ -1159,6 +1167,12 @@ void TerminalView::setTabId(const QString& id) {
 qint64 TerminalView::processId() const { return m_pty && m_pty->pid() > 0 ? m_pty->pid() : 0; }
 
 void TerminalView::handleOutput(const QByteArray& data) {
+    // A selection is anchored to its text, so scrollback moving keeps it;
+    // a program redrawing those cells in place (an agent's TUI) leaves it
+    // over text it no longer matches, and it goes. It was copied to the
+    // primary selection when the mouse let go.
+    const bool hadSelection = !m_selecting && m_core->hasSelection();
+    const QString selectedBefore = hadSelection ? m_core->selectionText() : QString();
     // A switch to the alternate screen hides the main screen from the
     // engine's formatter, so its text is saved at the switch.
     qsizetype cut = -1;
@@ -1174,6 +1188,10 @@ void TerminalView::handleOutput(const QByteArray& data) {
         m_core->feed(data);
     }
     if (m_scrollOnOutput && !m_scroll.atBottom()) m_core->scrollToBottom();
+    if (hadSelection && (!m_core->hasSelection() || m_core->selectionText() != selectedBefore)) {
+        m_core->selectionClear();
+        m_frameDirty = true;
+    }
 
     const QString text = m_decoder(data);
     m_raw += text;
