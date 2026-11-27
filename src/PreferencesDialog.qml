@@ -625,11 +625,11 @@ Dialog {
                             options: [{ value: "auto", text: qsTr("Automatic (Ollama first, then agent CLIs)") },
                                       { value: "ollama", text: qsTr("Ollama only (stays on this computer)") },
                                       { value: "claude", text: qsTr("Claude CLI") },
-                                      { value: "gemini", text: qsTr("Gemini CLI") },
+                                      { value: "gemini", text: qsTr("Gemini CLI (can read files)") },
                                       { value: "codex", text: qsTr("Codex CLI") },
                                       { value: "off", text: qsTr("Off") }]
                         }
-                        Help { text: qsTr("The Generate button in the Git panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The CLIs run with their tools turned off. Pick an Ollama model with ollama_model under [commit_message] in config.toml.") }
+                        Help { text: qsTr("The Generate button in the Git panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The Claude and Codex CLIs run with their tools turned off; Gemini's file-reading tools can't be, so Automatic skips it. Pick an Ollama model with ollama_model under [commit_message] in config.toml.") }
                     }
 
                     // --- Notifications ---------------------------------------------------------

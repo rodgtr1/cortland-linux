@@ -341,22 +341,29 @@ void TerminalView::setSandboxAllowNetwork(bool on) {
     emit sandboxedChanged();
 }
 
-void TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, const QString& dir) {
-    if (!m_sandboxed) return;
+QVariantMap TerminalView::sandboxScope() const {
+    if (!m_sandboxed || !m_started) return {};
+    return {{QStringLiteral("root"), m_sandboxRoot}, {QStringLiteral("gitCommonDir"), m_sandboxGitCommonDir}};
+}
+
+bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir) {
+    if (!m_sandboxed) return true;
     if (!Sandbox::available()) {
-        // Never run unsandboxed without saying so.
-        m_sandboxed = false;
-        emit sandboxedChanged();
-        setNotice(tr("This pane is not sandboxed: sandboxing needs bubblewrap. Install the bubblewrap package "
+        // Never run unsandboxed: a worker asked to be sandboxed (an agent in
+        // its bypass mode, say) would otherwise run on the host.
+        setNotice(tr("This pane didn't start: sandboxing needs bubblewrap. Install the bubblewrap package "
                      "(it provides bwrap), then open a new sandboxed pane."));
-        return;
+        return false;
     }
     const QString home = QDir::homePath();
-    const QString cwd = dir.isEmpty() ? home : dir;
+    // The workspace comes from the confinement when there is one, never from
+    // a start directory a sandboxed program could have chosen (Sandbox::place).
+    const Sandbox::Placement placement = Sandbox::place(dir, m_sandboxConfine);
     Sandbox::Options opts;
-    opts.workspaceRoot = Sandbox::workspaceRootFor(cwd);
-    opts.gitCommonDir = Sandbox::resolveGitCommonDir(opts.workspaceRoot);
-    opts.workingDirectory = QFileInfo(cwd).canonicalFilePath().isEmpty() ? cwd : QFileInfo(cwd).canonicalFilePath();
+    opts.workspaceRoot = placement.workspaceRoot;
+    opts.gitCommonDir = placement.gitCommonDir;
+    opts.workingDirectory = placement.workingDirectory;
+    dir = placement.workingDirectory;
     opts.socketPath = Automation::socketPath();
     opts.sandboxSocketPath = Automation::sandboxSocketPath();
 
@@ -409,6 +416,7 @@ void TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     struct stat st {};
     if (::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID)) m_pty->setScopedToSelf(true);
     m_sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
+    m_sandboxGitCommonDir = m_sandboxRoot.isEmpty() ? QString() : opts.gitCommonDir;
     const QString config = home + QStringLiteral("/.config/cortland");
     env << QStringLiteral("CORTLAND_SANDBOX=1") << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + m_sandboxRoot
         << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
@@ -416,6 +424,7 @@ void TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     if (m_sandboxRoot.isEmpty())
         setNotice(tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
                      "pane in a project folder to work on its files."));
+    return true;
 }
 
 QString TerminalView::foregroundProcess() const { return m_running ? m_pty->foregroundProcessName() : QString(); }
@@ -504,7 +513,15 @@ void TerminalView::start() {
         shellintegration::prepare(program, args, env);
     QString dir = m_startDirectory;
     if (dir.startsWith(QLatin1Char('~'))) dir = QDir::homePath() + dir.mid(1);
-    applySandbox(program, args, env, dir);
+    if (!applySandbox(program, args, env, dir)) {
+        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(m_notice).toUtf8());
+        emit gridChanged();
+        requestFrame();
+        // A worker's lead hears that it never ran; a shell pane stays open
+        // with the message.
+        if (!m_argv.isEmpty()) emit finished(127);
+        return;
+    }
     m_running = m_pty->start(program, args, dir, env, m_cols, m_rows,
                              int(m_cols * m_cellW * m_dpr), int(m_rows * m_cellH * m_dpr));
     emit runningChanged();

@@ -73,14 +73,21 @@ const Placeholder kAgentPlaceholders[] = {
     {".codex/config.toml", ""},        {".codex/AGENTS.md", ""},      {".codex/prompts", nullptr},
     {".codex/skills", nullptr},        {".codex/rules", nullptr},     {".gemini/settings.json", "{}\n"},
     {".gemini/GEMINI.md", ""},         {".gemini/commands", nullptr},
+    // Hooks and MCP servers that an agent outside would run.
+    {".claude/settings.local.json", "{}\n"}, {".codex/hooks.json", "{\"hooks\": {}}\n"},
+    {".gemini/config/hooks.json", "{}\n"},   {".gemini/config/mcp_config.json", ""},
+    {".gemini/config/skills", nullptr},      {".pi/agent/settings.json", "{}\n"},
+    {".pi/agent/extensions", nullptr},       {".pi/agent/skills", nullptr},
 };
 
 // In the workspace: a project's agent settings and hooks, which an agent
 // started there outside the sandbox would load. Read-only when present.
-const char* const kWorkspaceConfig[] = {
-    ".claude/settings.json", ".claude/settings.local.json", ".mcp.json", ".envrc",
-    ".codex/config.toml", ".gemini/settings.json", ".agents/hooks.json",
-};
+const char* const kWorkspaceConfig[] = {".mcp.json", ".envrc"};
+// Whole folders of a project's agent configuration (settings, hooks, skills,
+// commands), read-only. A missing one is created empty first
+// (ensureProtectedPlaceholders; git doesn't see empty folders), or the
+// sandbox could create it with hooks in it.
+const char* const kWorkspaceConfigDirs[] = {".claude", ".codex", ".gemini", ".agents", ".pi"};
 
 // The environment kept inside (envToUnset).
 const char* const kEnvKeep[] = {
@@ -145,17 +152,64 @@ bool isScript(const QFileInfo& f) {
     return f.isFile() && (f.isExecutable() || suffixes.contains(f.suffix().toLower()));
 }
 
+// The git directories of a repository's submodules (.git/modules/..., nested
+// for submodules of submodules): each has its own config and hooks.
+QStringList submoduleGitDirs(const QString& gitDir) {
+    QStringList out;
+    QStringList pending{gitDir + "/modules"};
+    int visited = 0;
+    while (!pending.isEmpty() && visited < 2000) {
+        const QDir dir(pending.takeFirst());
+        for (const QFileInfo& f : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks)) {
+            ++visited;
+            if (QFileInfo(f.filePath() + "/HEAD").isFile()) {
+                out << f.filePath();
+                pending << f.filePath() + "/modules";
+            } else {
+                pending << f.filePath();  // a submodule name with slashes
+            }
+        }
+    }
+    return out;
+}
+
 // A git directory mounted read-write, as its own mount (so it can't be
 // renamed away and replaced), with what git reads as configuration or runs
-// read-only: config, hooks, and each linked worktree's pointers.
+// read-only: config, hooks, the list of linked worktrees, and the same in
+// each submodule's git directory.
 void addGitDir(Mounts& m, const QString& gitDir) {
     if (!QFileInfo(gitDir).isDir()) return;
     m.add(gitDir, true);
-    for (const char* rel : {"config", "config.worktree", "hooks"}) m.protect(gitDir + '/' + QLatin1String(rel));
-    const QDir worktrees(gitDir + "/worktrees");
-    for (const QString& name : worktrees.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden))
-        for (const char* rel : {"commondir", "gitdir", "config.worktree"})
-            m.protect(worktrees.filePath(name) + '/' + QLatin1String(rel));
+    for (const QString& dir : QStringList{gitDir} + submoduleGitDirs(gitDir)) {
+        for (const char* rel : {"config", "config.worktree", "hooks", "worktrees"})
+            m.protect(dir + '/' + QLatin1String(rel));
+        const QDir worktrees(dir + "/worktrees");
+        for (const QString& name : worktrees.entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden))
+            for (const char* rel : {"commondir", "gitdir", "config.worktree"})
+                m.protect(worktrees.filePath(name) + '/' + QLatin1String(rel));
+    }
+}
+
+// Other repositories inside a workspace (vendored checkouts, a folder of
+// repositories, submodule checkouts): their .git, a few levels down, skipping
+// folders that only hold dependencies or build output.
+QStringList nestedDotGits(const QString& workspace) {
+    static const QSet<QString> skip = {"node_modules", ".git", "target", "dist", "build", ".venv", "venv",
+                                       ".cache", "__pycache__", ".next", ".gradle"};
+    QStringList out;
+    QList<std::pair<QString, int>> pending{{workspace, 0}};
+    int visited = 0;
+    while (!pending.isEmpty() && visited < 5000) {
+        const auto [path, depth] = pending.takeFirst();
+        const QDir dir(path);
+        for (const QFileInfo& f : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks)) {
+            ++visited;
+            if (skip.contains(f.fileName())) continue;
+            if (QFileInfo::exists(f.filePath() + "/.git")) out << f.filePath() + "/.git";
+            if (depth < 3) pending.append({f.filePath(), depth + 1});
+        }
+    }
+    return out;
 }
 
 QString gitDirFromFile(const QString& workspace) {
@@ -202,7 +256,11 @@ QString resolveGitCommonDir(const QString& workspaceRoot) {
         if (!rel.isEmpty()) common = QDir::isRelativePath(rel) ? QDir(gitDir).filePath(rel) : rel;
     }
     const QString resolved = QFileInfo(common).canonicalFilePath();
-    return resolved.isEmpty() ? QString() : resolved;
+    // Only something that looks like a git directory: a .git file pointing
+    // at, say, ~/.ssh would otherwise have it mounted read-write.
+    if (resolved.isEmpty() || !QFileInfo(resolved + "/HEAD").isFile() || !QFileInfo(resolved + "/objects").isDir())
+        return {};
+    return resolved;
 }
 
 QString workspaceRootFor(const QString& directory) {
@@ -213,6 +271,34 @@ QString workspaceRootFor(const QString& directory) {
         if (QFileInfo::exists(dir.filePath(".git"))) return dir.absolutePath();
         if (!dir.cdUp()) return start;
     }
+}
+
+Placement place(const QString& startDirectory, const QVariantMap& confine, const QString& homeDir) {
+    const QString home = QDir::cleanPath(homeDir.isEmpty() ? QDir::homePath() : homeDir);
+    const QString start = startDirectory.isEmpty() ? home : startDirectory;
+    const QString canonicalStart = QFileInfo(start).canonicalFilePath();
+    Placement p;
+    if (!confine.contains(QStringLiteral("root"))) {
+        p.workspaceRoot = workspaceRootFor(start);
+        p.gitCommonDir = resolveGitCommonDir(p.workspaceRoot);
+        p.workingDirectory = canonicalStart.isEmpty() ? QDir::cleanPath(start) : canonicalStart;
+        return p;
+    }
+    const QString root = confine.value(QStringLiteral("root")).toString();
+    QString canonicalRoot = root.isEmpty() ? QString() : QFileInfo(root).canonicalFilePath();
+    if (!canonicalRoot.isEmpty() && !mountsWorkspace(canonicalRoot, home)) canonicalRoot.clear();
+    if (canonicalRoot.isEmpty()) {
+        // No workspace: an empty home, starting there.
+        p.workspaceRoot = home;
+        p.workingDirectory = home;
+        return p;
+    }
+    p.workspaceRoot = canonicalRoot;
+    p.gitCommonDir = confine.contains(QStringLiteral("gitCommonDir"))
+                         ? confine.value(QStringLiteral("gitCommonDir")).toString()
+                         : resolveGitCommonDir(canonicalRoot);
+    p.workingDirectory = within(canonicalStart, canonicalRoot) ? canonicalStart : canonicalRoot;
+    return p;
 }
 
 bool mountsWorkspace(const QString& workspaceRoot, const QString& homeDir) {
@@ -264,14 +350,21 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         const QFileInfo dotGit(workspace + "/.git");
         if (dotGit.isDir()) addGitDir(m, dotGit.absoluteFilePath());
         else if (dotGit.isFile()) m.protect(dotGit.absoluteFilePath());  // where git finds the repository
+        // Cortland's panels run git in nested repositories too.
+        for (const QString& nested : nestedDotGits(workspace)) {
+            if (QFileInfo(nested).isDir()) addGitDir(m, nested);
+            else m.protect(nested);
+        }
         for (const char* rel : kWorkspaceConfig) m.protect(workspace + '/' + QLatin1String(rel));
+        for (const char* rel : kWorkspaceConfigDirs) m.protect(workspace + '/' + QLatin1String(rel));
     }
     if (mounted && !opts.gitCommonDir.isEmpty() && !within(home, QDir::cleanPath(opts.gitCommonDir))) {
         const QString common = QDir::cleanPath(opts.gitCommonDir);
         addGitDir(m, common);
-        // The worktree's own gitdir normally sits inside the common dir.
         const QString gitDir = gitDirFromFile(workspace);
-        if (!gitDir.isEmpty() && !within(gitDir, common) && !within(home, gitDir)) {
+        // The worktree's own gitdir, usually inside the common dir's
+        // worktrees/ (read-only above): writable again, but not its pointers.
+        if (!gitDir.isEmpty() && QFileInfo(gitDir).isDir() && !within(home, gitDir)) {
             m.add(gitDir, true);
             for (const char* rel : {"commondir", "gitdir", "config.worktree"})
                 m.protect(gitDir + '/' + QLatin1String(rel));
@@ -327,11 +420,24 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
         }
     };
     for (const Placeholder& p : kAgentPlaceholders) make(home + '/' + QLatin1String(p.path), p.content);
-    // Git's hooks folder, so a hook can't be added by creating it.
     const QString workspace = QDir::cleanPath(opts.workspaceRoot);
     if (mountsWorkspace(workspace, home)) {
-        if (QFileInfo(workspace + "/.git").isDir()) make(workspace + "/.git/hooks", nullptr);
-        if (!opts.gitCommonDir.isEmpty()) make(QDir::cleanPath(opts.gitCommonDir) + "/hooks", nullptr);
+        for (const char* rel : kWorkspaceConfigDirs) make(workspace + '/' + QLatin1String(rel), nullptr);
+        // Git's hooks folder, so a hook can't be added by creating it, and its
+        // worktree list, so a worktree can't be registered somewhere else.
+        for (const QString& gitDir : {QFileInfo(workspace + "/.git").isDir() ? workspace + "/.git" : QString(),
+                                      QDir::cleanPath(opts.gitCommonDir)}) {
+            if (gitDir.isEmpty() || gitDir == ".") continue;
+            for (const QString& dir : QStringList{gitDir} + submoduleGitDirs(gitDir)) {
+                make(dir + "/hooks", nullptr);
+                make(dir + "/worktrees", nullptr);
+            }
+        }
+        for (const QString& nested : nestedDotGits(workspace))
+            if (QFileInfo(nested).isDir()) {
+                make(nested + "/hooks", nullptr);
+                make(nested + "/worktrees", nullptr);
+            }
     }
     return created;
 }

@@ -1347,6 +1347,77 @@ private slots:
         qunsetenv("SANDBOX_TEST_SECRET");
     }
 
+    // Real git under bwrap: commits work in the main checkout and in a linked
+    // worktree, while hooks, the worktree list and a project's agent settings
+    // can't be added to, even where they didn't exist.
+    void sandboxLiveGitStillWorks() {
+        Sandbox::setBwrapPathOverride({});
+        if (!Sandbox::available()) QSKIP("bwrap not installed");
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        {
+            QProcess probe;
+            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
+            probe.waitForFinished(10000);
+            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
+                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
+        }
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString repo = base + "/proj";
+        QDir().mkpath(home);
+        QDir().mkpath(repo);
+        auto git = [&](const QStringList& a) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", a);
+            p.waitForFinished();
+            return p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        git({"config", "user.email", "t@example.com"});
+        git({"config", "user.name", "Test"});
+        write(repo + "/a.txt", "one\n");
+        QVERIFY(git({"add", "a.txt"}));
+        QVERIFY(git({"commit", "-qm", "init"}));
+        QDir(repo + "/.git/hooks").removeRecursively();
+        const QString wt = base + "/proj.worktrees/feat";
+        QVERIFY(git({"worktree", "add", "-q", "-b", "feat", wt}));
+
+        auto run = [&](const QString& workspace, const QString& script) {
+            Sandbox::Options o;
+            o.homeDir = home;
+            o.workspaceRoot = workspace;
+            o.gitCommonDir = Sandbox::resolveGitCommonDir(workspace);
+            Sandbox::ensureProtectedPlaceholders(o);
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("GIT_AUTHOR_NAME", "T");
+            env.insert("GIT_AUTHOR_EMAIL", "t@example.com");
+            env.insert("GIT_COMMITTER_NAME", "T");
+            env.insert("GIT_COMMITTER_EMAIL", "t@example.com");
+            p.setProcessEnvironment(env);
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            p.waitForFinished(20000);
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        // Ordinary work in both.
+        QCOMPARE(run(repo, "echo two >> a.txt && git commit -qam two && git status --short"), 0);
+        QCOMPARE(run(wt, "echo three >> a.txt && git commit -qam three && git log --oneline -1"), 0);
+        // Hooks (a folder that was missing), new worktree entries, and a
+        // project's agent settings stay out of reach.
+        for (const QString& ws : {repo, wt}) {
+            QVERIFY(run(ws, "echo x > " + repo + "/.git/hooks/post-checkout") != 0);
+            QVERIFY(run(ws, "mkdir " + repo + "/.git/worktrees/evil") != 0);
+            QVERIFY(run(ws, "mkdir -p .claude && echo '{}' > .claude/settings.local.json") != 0);
+            QVERIFY(run(ws, "echo '{}' > .agents/hooks.json") != 0);
+        }
+        QVERIFY(!QFileInfo::exists(repo + "/.git/hooks/post-checkout"));
+        QVERIFY(!QFileInfo::exists(repo + "/.git/worktrees/evil"));
+        QVERIFY(!QFileInfo::exists(repo + "/.claude/settings.local.json"));
+        QVERIFY(!QFileInfo::exists(wt + "/.claude/settings.local.json"));
+    }
+
     void sandboxProtectsWhatRunsLater() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home";
@@ -1396,9 +1467,11 @@ private slots:
         QVERIFY(ro(ws + "/.git/config") > rw(ws + "/.git"));
         QVERIFY(ro(ws + "/.git/hooks") > rw(ws + "/.git"));
         QVERIFY(ro(ws + "/.git/worktrees/feat/commondir") > 0);
-        // The project's agent settings read-only.
-        QVERIFY(ro(ws + "/.claude/settings.json") > rw(ws));
+        // The project's agent settings read-only: the whole folder.
+        QVERIFY(ro(ws + "/.claude") > rw(ws));
         QVERIFY(ro(ws + "/.mcp.json") > rw(ws));
+        // The worktree list, so one can't be registered pointing elsewhere.
+        QVERIFY(ro(ws + "/.git/worktrees") > rw(ws + "/.git"));
         // The restricted socket where the real one is.
         QVERIFY(index("--ro-bind", o.sandboxSocketPath, o.socketPath) > ro(home + "/.config/cortland"));
         // Environment names, never values.
@@ -1446,6 +1519,127 @@ private slots:
         QVERIFY(joined.contains("--ro-bind " + repo + "/.git/config " + repo + "/.git/config"));
         QVERIFY(joined.contains("--ro-bind " + repo + "/.git/hooks " + repo + "/.git/hooks"));
         QVERIFY(joined.contains("--ro-bind " + repo + "/.git/worktrees/feat/commondir"));
+        // The worktree list is read-only, but the worktree's own gitdir in it
+        // (HEAD, index) is writable again, its pointers not.
+        const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+        auto index = [&](const QString& flag, const QString& path) {
+            for (int i = 0; i + 2 < args.size(); ++i)
+                if (args[i] == flag && args[i + 1] == path && args[i + 2] == path) return i;
+            return -1;
+        };
+        const QString own = repo + "/.git/worktrees/feat";
+        QVERIFY(index("--ro-bind", repo + "/.git/worktrees") > 0);
+        QVERIFY(index("--bind", own) > index("--ro-bind", repo + "/.git/worktrees"));
+        QVERIFY(index("--ro-bind", own + "/gitdir") > index("--bind", own));
+    }
+
+    // A new sandboxed pane's workspace comes from its confinement, never from
+    // a start directory a program in another sandbox chose (OSC 7).
+    void sandboxPlacementConfines() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString ws = base + "/proj";
+        const QString outside = base + "/secrets";
+        for (const QString& d : {home, ws + "/.git", ws + "/src", outside}) QDir().mkpath(d);
+        write(ws + "/.git/HEAD", "ref: refs/heads/main\n");
+        QDir().mkpath(ws + "/.git/objects");
+        QFile::link(outside, ws + "/escape");
+
+        // Unconfined: the repository holding the start directory.
+        Sandbox::Placement p = Sandbox::place(ws + "/src", {}, home);
+        QCOMPARE(p.workspaceRoot, ws);
+        QCOMPARE(p.workingDirectory, ws + "/src");
+
+        const QVariantMap confine{{"root", ws}, {"gitCommonDir", QString()}};
+        p = Sandbox::place(ws + "/src", confine, home);
+        QCOMPARE(p.workspaceRoot, ws);
+        QCOMPARE(p.workingDirectory, ws + "/src");
+        QCOMPARE(p.gitCommonDir, QString());  // as given, not re-read
+        // A directory outside, directly or through a link inside, starts at
+        // the root instead, and the workspace stays the root.
+        for (const QString& start : {outside, ws + "/escape", QString("/run"), QString()}) {
+            p = Sandbox::place(start, confine, home);
+            QCOMPARE(p.workspaceRoot, ws);
+            QCOMPARE(p.workingDirectory, ws);
+        }
+        // A planted repository inside doesn't narrow or move it either.
+        QDir().mkpath(ws + "/src/.git");
+        QCOMPARE(Sandbox::place(ws + "/src", confine, home).workspaceRoot, ws);
+        // No workspace: an empty home, whatever the directory.
+        for (const QVariantMap& none : {QVariantMap{{"root", QString()}}, QVariantMap{{"root", base + "/gone"}},
+                                        QVariantMap{{"root", home}}}) {
+            p = Sandbox::place(ws, none, home);
+            QCOMPARE(p.workspaceRoot, home);
+            QCOMPARE(p.workingDirectory, home);
+            QVERIFY(!Sandbox::mountsWorkspace(p.workspaceRoot, home));
+        }
+    }
+
+    void sandboxGitDirMustLookLikeOne() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        QDir().mkpath(base + "/ws");
+        QDir().mkpath(base + "/ssh");
+        write(base + "/ws/.git", ("gitdir: " + base + "/ssh\n").toUtf8());
+        QCOMPARE(Sandbox::resolveGitCommonDir(base + "/ws"), QString());
+        write(base + "/ssh/HEAD", "ref: refs/heads/main\n");
+        QDir().mkpath(base + "/ssh/objects");
+        QCOMPARE(Sandbox::resolveGitCommonDir(base + "/ws"), base + "/ssh");
+    }
+
+    // Configuration that doesn't exist yet gets a stand-in, so the sandbox
+    // can't create it for an agent outside to load.
+    void sandboxPlaceholdersCoverMissingConfig() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = dir.path() + "/proj";
+        for (const char* d : {"/.codex", "/.gemini/config", "/.pi/agent"}) QDir().mkpath(home + d);
+        QDir().mkpath(ws + "/.git");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        const QStringList created = Sandbox::ensureProtectedPlaceholders(o);
+        for (const QString& p : {home + "/.codex/hooks.json", home + "/.gemini/config/hooks.json",
+                                 home + "/.gemini/config/mcp_config.json", home + "/.pi/agent/extensions",
+                                 ws + "/.claude", ws + "/.codex", ws + "/.agents", ws + "/.git/hooks",
+                                 ws + "/.git/worktrees"})
+            QVERIFY2(created.contains(p), qPrintable(p));
+        QFile hooks(home + "/.codex/hooks.json");
+        QVERIFY(hooks.open(QIODevice::ReadOnly));
+        QVERIFY(QJsonDocument::fromJson(hooks.readAll()).isObject());
+        // Nothing made where the parent folder is missing (no ~/.claude here).
+        QVERIFY(!QFileInfo::exists(home + "/.claude"));
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        for (const QString& p : {home + "/.codex/hooks.json", home + "/.pi/agent/extensions", ws + "/.claude",
+                                 ws + "/.agents", ws + "/.git/worktrees"})
+            QVERIFY2(joined.contains("--ro-bind " + p + " " + p), qPrintable(p));
+        // Done once: a second run creates nothing.
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).isEmpty());
+    }
+
+    // Nested repositories and submodules keep their config and hooks
+    // read-only too: Cortland runs git in them.
+    void sandboxProtectsNestedGitDirs() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = dir.path() + "/proj";
+        QDir().mkpath(home);
+        for (const char* d : {"/.git/modules/lib/hooks", "/.git/modules/a/b/hooks", "/vendor/dep/.git/hooks",
+                              "/node_modules/x/.git/hooks", "/lib"})
+            QDir().mkpath(ws + d);
+        for (const char* f : {"/.git/modules/lib/HEAD", "/.git/modules/lib/config", "/.git/modules/a/b/HEAD",
+                              "/.git/modules/a/b/config", "/vendor/dep/.git/config", "/node_modules/x/.git/config"})
+            write(ws + f, "");
+        write(ws + "/lib/.git", "gitdir: ../.git/modules/lib\n");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        for (const char* p : {"/.git/modules/lib/config", "/.git/modules/lib/hooks", "/.git/modules/a/b/config",
+                              "/vendor/dep/.git/config", "/vendor/dep/.git/hooks", "/lib/.git"})
+            QVERIFY2(joined.contains("--ro-bind " + ws + p + " " + ws + p), p);
+        QVERIFY(!joined.contains(ws + "/node_modules"));  // dependency folders aren't walked
     }
 
     void sandboxEnvironmentAllowlist() {

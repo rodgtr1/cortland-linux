@@ -78,9 +78,15 @@ Every request on the sandbox socket is **restricted**, whatever it claims:
 | Caller | Found from `SO_PEERCRED`'s pid, walking up to a pane's root process. If no sandboxed pane is found, every action that touches a pane fails. |
 | Driving (`pane_focus`, `pane_close`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_read`, `pane_rename`, `wait_output`, `agent_status`, `report_telemetry`, `reset_telemetry`, `task_accept`, `task_close`, `show_diff` with a `pane_id`) | Only its own pane, or a sandboxed pane whose workspace is the caller's or inside it and that is offline if the caller is. Otherwise `"Not allowed from a sandboxed pane: ..."`. |
 | Seeing (`pane_list`, `agent_list`, `status_summary`, `pane_current`, `wait_agent_status`, `pane_message`, `pane_sandbox_info`, `events`) | What it may drive, plus its lead (the pane it reports to, or its task's lead). Lists and event streams leave the rest out. |
-| New panes (`pane_split`, `new_tab`, `task_spawn`) | Always sandboxed, offline if the caller is. `cwd` must be inside the caller's workspace; without one, the new pane opens in the source pane's directory if that is inside it, else the workspace. `worktree` creates or reuses a worktree of the caller's own repository. |
+| New panes (`pane_split`, `new_tab`, `task_spawn`) | Always sandboxed, offline if the caller is. `cwd` must be inside the caller's workspace; without one, the new pane opens in the source pane's directory if that is inside it, else the workspace. The new pane's workspace is the source pane's (for `new_tab`, the caller's), never one worked out from the directory, which is re-checked when the pane starts. `worktree` creates or reuses a worktree of the caller's own repository, only when that repository's git config is mounted read-only in the caller, and only at the path Cortland gives the branch (`<repo>.worktrees/<branch>`); a branch checked out anywhere else fails. That worktree is the new pane's workspace. |
 | Worktrees | `worktree_list` only for its own repository; `worktree_remove` and `worktree_prune` always fail. |
-| Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. |
+| Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. Tasks it neither leads nor works on don't exist for it (`task_note`, `task_status` say `No task ...`). |
+| Other | `focus_attention` fails. `show_diff` with empty `old` and `new` (open a file to read) works only for a file inside the caller's workspace. |
+
+The same rule holds in the window: a split of a sandboxed pane, a sandboxed
+tab opened from one, and a restored sandboxed pane all keep that pane's
+workspace, whatever directory its program last reported (OSC 7). Without
+bwrap a sandboxed pane doesn't start; a sandboxed worker exits with 127.
 
 ### 1.2 Socket file setup (server)
 

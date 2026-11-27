@@ -201,12 +201,9 @@ QString Automation::paneLabel(const QString& paneId) const {
     if (!view) return tr("Unknown pane");
     QString title = m_tabTitles.value(view->tabId());
     if (title.isEmpty()) title = view->title();
-    int index = 0, count = 0;
-    for (TerminalView* v : panes()) {
-        if (v->tabId() != view->tabId()) continue;
-        ++count;
-        if (v == view) index = count;
-    }
+    int count = 0;
+    for (TerminalView* v : panes())
+        if (v->tabId() == view->tabId()) ++count;
     if (!view->paneName().isEmpty()) return tr("%1 · %2").arg(title, view->paneName());
     return count > 1 ? tr("%1 · #%2").arg(title, shortIdOf(paneId)) : title;
 }
@@ -1021,6 +1018,9 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
     if (text.size() > 100000) return invalid();
     const QString taskId = r.value("task").toString().trimmed().toLower();
     taskboard::Task* task = m_tasks.contains(taskId) ? &m_tasks[taskId] : nullptr;
+    // From a sandboxed pane, only tasks it leads or works on exist: it can't
+    // read or write notes into anyone else's (ids are short enough to guess).
+    if (task && c->restricted() && task->leadPane != caller && !task->workerForPane(caller)) task = nullptr;
     // Other workers can't steer a task's workers; its lead and the person can.
     // A sandboxed pane is never "the person".
     auto mayManage = [&](const taskboard::Task& t) {
@@ -1244,6 +1244,23 @@ bool Automation::maySee(IpcConnection* c, const TerminalView* target) const {
     return maySeeFrom(sandboxCaller(c), target);
 }
 
+bool Automation::gitConfigProtected(const TerminalView* caller) const {
+    if (!caller || caller->sandboxRoot().isEmpty()) return false;
+    const QVariantMap scope = caller->sandboxScope();
+    const QString root = scope.value("root").toString();
+    const QString common = scope.value("gitCommonDir").toString();
+    const QString config = QFileInfo(root + "/.git").isDir() ? root + "/.git/config"
+                         : !common.isEmpty()                 ? common + "/config"
+                                                             : QString();
+    if (config.isEmpty()) return false;
+    // Mounted read-only into the pane: it existed when the pane started and
+    // nothing inside could have changed it.
+    const QStringList args = caller->sandboxArgs();
+    for (int i = 0; i + 2 < args.size() && args[i] != "--"; ++i)
+        if (args[i] == "--ro-bind" && args[i + 1] == config && args[i + 2] == config) return true;
+    return false;
+}
+
 QString Automation::confinedDirectory(const TerminalView* caller, const QString& requested, const QString& fallback,
                                       QString* error) const {
     const QString root = caller ? caller->sandboxRoot() : QString();
@@ -1315,6 +1332,11 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
         if (r.contains("worktree")) {
             if (caller->sandboxRoot().isEmpty())
                 return c->reply(fail("A sandboxed pane without a workspace can't open a worktree"));
+            // Only of a repository whose git config the sandbox couldn't
+            // write: Cortland runs git there itself (worktree add runs hooks).
+            if (!gitConfigProtected(caller))
+                return c->reply(fail("A worktree can be opened from a sandboxed pane only in the repository it was "
+                                     "started in"));
             worktreeRepo = caller->sandboxRoot();
         }
     }
@@ -1329,18 +1351,43 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                               : !sourceDir.isEmpty()   ? sourceDir
                               : !cwd.isEmpty()         ? cwd
                                                        : QDir::currentPath();
+        const bool confine = !worktreeRepo.isEmpty();
         QPointer<IpcConnection> conn(c);
-        inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
-                     [this, conn, paneId, direction, argv, focus, options, name, parent, worker](const worktree::Result<QString>& res) {
+        inBackground(this,
+                     [branch, repoDir, confine]() -> worktree::Result<QString> {
+                         // From a sandbox, the worktree must be the one Cortland makes for the
+                         // branch, beside the repository: `git worktree list` reads entries the
+                         // sandbox can write, so a reused path is only trusted when it's that one.
+                         QString expected;
+                         if (confine) {
+                             const QString root = worktree::repositoryRoot(repoDir);
+                             if (root.isEmpty()) return worktree::Result<QString>::fail("Not a git repository");
+                             expected = worktree::pathForBranch(branch, root);
+                         }
+                         worktree::Result<QString> res = worktree::ensure(branch, repoDir);
+                         if (confine && res.value) {
+                             const QString got = QFileInfo(*res.value).canonicalFilePath();
+                             if (got.isEmpty() || got != QFileInfo(expected).canonicalFilePath())
+                                 return worktree::Result<QString>::fail(
+                                     QStringLiteral("Branch '%1' is checked out at %2, outside where a sandboxed pane "
+                                                    "may open a worktree (%3)")
+                                         .arg(branch, *res.value, expected));
+                             res.value = got;
+                         }
+                         return res;
+                     },
+                     [this, conn, paneId, direction, argv, focus, options, name, parent, worker, confine](const worktree::Result<QString>& res) {
                          if (!conn) return;
                          if (!res.value) return conn->reply(fail(res.error));
+                         QVariantMap opts = options;
+                         if (confine) opts["confine"] = QVariantMap{{"root", *res.value}};
                          if (!pane(paneId)) return conn->reply(fail("Pane not found"));
                          const int id = m_nextRequest++;
                          m_pendingSplits.insert(id, conn);
                          if (!name.isEmpty()) m_pendingNames.insert(id, name);
                          if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
                          if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
-                         emit splitRequested(id, paneId, direction, *res.value, argv, focus, options);
+                         emit splitRequested(id, paneId, direction, *res.value, argv, focus, opts);
                      });
         return;
     }
@@ -1414,6 +1461,13 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (action == "wait_children" && r.contains("pane_id") && isUuid(paneId) && !mayDrive(c, pane(paneId)))
             return refuse();
         if (action == "show_diff" && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
+        // Opening a file for the person to read: only one in its workspace.
+        if (action == "show_diff" && r.value("old").toString().isEmpty() && r.value("new").toString().isEmpty()) {
+            const QString root = sandboxed ? sandboxed->sandboxRoot() : QString();
+            const QString path = approval::canonical(r.value("path").toString());
+            if (root.isEmpty() || !(path == root || path.startsWith(root + '/'))) return refuse();
+        }
+        if (action == "focus_attention") return refuse();
         if (action == "worktree_remove" || action == "worktree_prune")
             return c->reply(fail("Worktrees can't be removed or pruned from a sandboxed pane"));
     }
@@ -1468,7 +1522,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QSet<QString> tabs;
         for (TerminalView* v : panes()) tabs.insert(v->tabId());
         if (tabs.size() >= 20) return c->reply(fail("Tab limit (20) reached; close a tab first"));
-        emit newTabRequested(cwd, sandboxOptions(c, r));
+        QVariantMap options = sandboxOptions(c, r);
+        if (sandboxed && sandboxed->sandboxScope().contains("root")) options["confine"] = sandboxed->sandboxScope();
+        emit newTabRequested(cwd, options);
         return c->reply(ok());
     }
 
