@@ -718,14 +718,16 @@ static bool passes(const QJsonObject& e, const QString& paneId, const QString& t
 }
 
 void Automation::broadcast(const QJsonObject& event) {
-    for (int i = m_subscribers.size() - 1; i >= 0; --i) {
-        Subscriber& s = m_subscribers[i];
-        if (!s.connection || s.connection->closed()) {
-            m_subscribers.removeAt(i);
-            continue;
-        }
-        if (passes(event, s.paneId, s.type) && !s.connection->streamLine(event)) m_subscribers.removeAt(i);
-    }
+    // A subscriber that can't take the line is dropped inside streamLine,
+    // which emits hungUp, and the hungUp handler removes it from
+    // m_subscribers there and then. So walk a copy, and sweep the closed
+    // ones afterwards: removing by index here as well removed an entry twice,
+    // past the end of the list, and corrupted the heap.
+    const QList<Subscriber> subscribers = m_subscribers;
+    for (const Subscriber& s : subscribers)
+        if (s.connection && !s.connection->closed() && passes(event, s.paneId, s.type))
+            s.connection->streamLine(event);
+    m_subscribers.removeIf([](const Subscriber& s) { return !s.connection || s.connection->closed(); });
 }
 
 void Automation::subscribe(IpcConnection* c, const QJsonObject& r) {
