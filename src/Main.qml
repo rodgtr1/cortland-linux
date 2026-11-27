@@ -144,7 +144,12 @@ ApplicationWindow {
 
     // `sandbox` as for openTab.
     function newTab(sandbox) {
-        const from = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
+        const view = currentGrid && currentGrid.activeView ? currentGrid.activeView : null
+        const from = view ? view.workingDirectory : ""
+        // From a sandboxed pane, a sandboxed tab keeps its workspace: the
+        // directory is whatever the program inside last reported (OSC 7).
+        if (view && view.isTerminal && view.sandboxed && view.sandboxScope.root !== undefined)
+            sandbox = Object.assign({ confine: view.sandboxScope }, sandbox || {})
         openTab(null, from || expandHome(config.defaultCwd), "", undefined, sandbox)
     }
 

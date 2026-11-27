@@ -175,6 +175,9 @@ private:
     // A request's sandbox and sandbox_network, as splitRequested's options;
     // a request from a sandboxed pane always gets a sandboxed pane.
     QVariantMap sandboxOptions(IpcConnection* c, const QJsonObject& r) const;
+    // Whether a sandboxed pane's repository config is mounted read-only into
+    // it, so git run there by Cortland reads nothing the sandbox wrote.
+    bool gitConfigProtected(const TerminalView* caller) const;
     // Requests on the sandbox socket (IpcConnection::restricted): the
     // sandboxed pane they come from, or null when it can't be found, and then
     // nothing that touches a pane is allowed.

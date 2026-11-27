@@ -10,6 +10,7 @@
 #include <QFutureWatcher>
 #include <QPointer>
 #include <QProcess>
+#include <QTemporaryDir>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
@@ -224,12 +225,15 @@ QString findTool(const QString& name) {
                QStringLiteral("/usr/bin")});
 }
 
-// Run from a neutral folder, so no project's agent settings, hooks or
-// instructions are loaded: the diff is untrusted text.
+// Run from an empty private folder, so no project's agent settings, hooks or
+// instructions are loaded (the diff is untrusted text). Not /tmp itself:
+// anyone on the machine can put a .claude/ there.
 std::optional<QString> runWithStdin(const QString& binary, const QStringList& args, const QByteArray& input,
                                     int timeoutMs) {
+    QTemporaryDir neutral(QDir::tempPath() + QStringLiteral("/cortland-commit-message-XXXXXX"));
+    if (!neutral.isValid()) return std::nullopt;
     QProcess p;
-    p.setWorkingDirectory(QDir::tempPath());
+    p.setWorkingDirectory(neutral.path());
     p.start(binary, args);
     if (!p.waitForStarted(5000)) return std::nullopt;
     p.write(input);
@@ -315,8 +319,8 @@ Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly)
                     return Result<QString>::ok(*msg);
         }
     }
-    // The agent CLIs run with their tools, MCP servers and plugins off: the
-    // diff can't make them do anything but answer.
+    // Claude and Codex run with their tools, MCP servers and plugins off (or
+    // read-only): the diff can't make them do anything but answer.
     if (wanted("claude")) {
         if (const QString claude = findTool(QStringLiteral("claude")); !claude.isEmpty()) {
             tried << QStringLiteral("Claude");
@@ -328,12 +332,16 @@ Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly)
             if (const auto msg = attempt(claude, QStringList{"-p"} + locked, prompt)) return Result<QString>::ok(*msg);
         }
     }
-    if (wanted("gemini")) {
+    // Gemini only when asked for by name: its read-only tools (reading files)
+    // can't be switched off from the command line, so a diff could steer it
+    // into quoting a file into the message.
+    if (provider == QStringLiteral("gemini")) {
         if (const QString gemini = findTool(QStringLiteral("gemini")); !gemini.isEmpty()) {
             tried << QStringLiteral("Gemini");
             // -p is the instruction; stdin is appended to it as the data.
             if (const auto msg = attempt(gemini, {QStringLiteral("-p"), instruction, QStringLiteral("--approval-mode"),
-                                                  QStringLiteral("default")},
+                                                  QStringLiteral("default"), QStringLiteral("--extensions"),
+                                                  QStringLiteral("none")},
                                          context))
                 return Result<QString>::ok(*msg);
         }
@@ -350,7 +358,7 @@ Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly)
     }
     if (tried.isEmpty())
         return Result<QString>::fail(provider == QStringLiteral("auto")
-                                         ? QStringLiteral("No commit message tool found: install Ollama, or the Claude, Gemini or Codex CLI.")
+                                         ? QStringLiteral("No commit message tool found: install Ollama, or the Claude or Codex CLI.")
                                          : QStringLiteral("%1 isn't installed ([commit_message] provider in config.toml).").arg(provider));
     return Result<QString>::fail(QStringLiteral("Could not generate a commit message (tried %1).").arg(tried.join(", ")));
 }

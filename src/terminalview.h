@@ -87,12 +87,22 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString branch READ branch NOTIFY branchChanged)
     Q_PROPERTY(bool inWorktree READ inWorktree NOTIFY branchChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
-    // Sandboxed panes (sandbox.h): set before the pane starts. `sandboxed`
-    // turns back off, with a notice, when bwrap isn't installed; sandboxRoot
-    // is the workspace mounted read-write once it has started.
+    // Sandboxed panes (sandbox.h): set before the pane starts. Without bwrap
+    // a sandboxed pane refuses to start rather than run unsandboxed;
+    // sandboxRoot is the workspace mounted read-write once it has started.
     Q_PROPERTY(bool sandboxed READ sandboxed WRITE setSandboxed NOTIFY sandboxedChanged)
     Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork WRITE setSandboxAllowNetwork NOTIFY sandboxedChanged)
     Q_PROPERTY(QString sandboxRoot READ sandboxRoot NOTIFY sandboxedChanged)
+    // What a started sandboxed pane can reach, {root, gitCommonDir} (root ""
+    // when no workspace is mounted); empty otherwise. Passed as another
+    // pane's sandboxConfine, it gives that pane the same workspace.
+    Q_PROPERTY(QVariantMap sandboxScope READ sandboxScope NOTIFY sandboxedChanged)
+    // Set before start: the new pane's workspace is exactly `root` (and its
+    // git directory `gitCommonDir`, resolved from root when the key is
+    // absent), never one worked out from its start directory, which a
+    // program in another sandbox may have chosen (OSC 7). A start directory
+    // outside root becomes root.
+    Q_PROPERTY(QVariantMap sandboxConfine READ sandboxConfine WRITE setSandboxConfine)
     // [sandbox] extra_rw / extra_ro / env, and [[sandbox.profile]].
     Q_PROPERTY(QStringList sandboxExtraRw MEMBER m_sandboxExtraRw)
     Q_PROPERTY(QStringList sandboxExtraRo MEMBER m_sandboxExtraRo)
@@ -164,6 +174,9 @@ public:
     // The workspace mounted read-write; empty when none is (an empty-home
     // sandbox) or the pane isn't sandboxed.
     QString sandboxRoot() const { return m_sandboxed ? m_sandboxRoot : QString(); }
+    QVariantMap sandboxScope() const;
+    QVariantMap sandboxConfine() const { return m_sandboxConfine; }
+    void setSandboxConfine(const QVariantMap& confine) { if (!m_started) m_sandboxConfine = confine; }
     // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
     QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
     bool isWorker() const { return !m_argv.isEmpty(); }
@@ -287,8 +300,9 @@ private:
     void userInput(const QByteArray& bytes);
     void finishRecord(int exitCode);
     QStringList paneEnvironment() const;
-    // Wraps the program in bwrap for a sandboxed pane.
-    void applySandbox(QString& program, QStringList& args, QStringList& env, const QString& dir);
+    // Wraps the program in bwrap for a sandboxed pane, and settles `dir`.
+    // False when the pane must not start (no bwrap).
+    bool applySandbox(QString& program, QStringList& args, QStringList& env, QString& dir);
     // The pane's shell: the root process, or the first one inside bwrap.
     pid_t shellPid() const;
     void updateMetrics();
@@ -381,6 +395,8 @@ private:
     bool m_sandboxed = false;
     bool m_sandboxAllowNetwork = true;
     QString m_sandboxRoot;
+    QString m_sandboxGitCommonDir;
+    QVariantMap m_sandboxConfine;
     QStringList m_sandboxExtraRw;
     QStringList m_sandboxExtraRo;
     QStringList m_sandboxEnv;

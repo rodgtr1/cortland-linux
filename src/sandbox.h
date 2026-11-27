@@ -4,6 +4,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <QVariantMap>
 
 // Sandboxed panes (Linux): a pane's program runs inside bubblewrap, in its own
 // mount namespace that holds the system read-only, the pane's workspace
@@ -62,6 +63,19 @@ QString resolveGitCommonDir(const QString& workspaceRoot);
 // The repository or worktree root containing `directory`, or `directory`
 // itself when it isn't in one.
 QString workspaceRootFor(const QString& directory);
+// Where a sandboxed pane starts and what it mounts. `confine` (a pane's
+// sandboxConfine) is {root, gitCommonDir}: when it has `root`, the workspace
+// is exactly that (none when it is empty or gone) and the start directory
+// stays inside it; `gitCommonDir`, when present, is used as given rather
+// than read from the workspace's .git, which a sandbox can write. Without
+// `root`, the workspace is the repository holding `startDirectory`.
+struct Placement {
+    QString workspaceRoot;
+    QString gitCommonDir;
+    QString workingDirectory;
+};
+Placement place(const QString& startDirectory, const QVariantMap& confine, const QString& homeDir = {});
+
 // Whether a workspace gets mounted: not home itself, nothing holding home,
 // and not "/" (any of those would hand the whole home back).
 bool mountsWorkspace(const QString& workspaceRoot, const QString& homeDir = {});

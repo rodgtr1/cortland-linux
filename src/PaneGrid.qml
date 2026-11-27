@@ -47,11 +47,15 @@ Item {
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
 
-    // `sandbox`: {sandbox, sandboxNetwork}; what's missing follows [sandbox].
+    // `sandbox`: {sandbox, sandboxNetwork, confine}; what's missing follows
+    // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
+    // pane gets exactly that workspace (TerminalView.sandboxConfine).
     function addPane(paneId, cwd, command, argv, name, sandbox) {
         sandbox = sandbox || {}
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
                        startArgv: JSON.stringify(argv || []), startName: name || "",
+                       startConfine: JSON.stringify(sandbox.confine && sandbox.confine.root !== undefined
+                                                    ? sandbox.confine : {}),
                        startSandbox: sandbox.sandbox !== undefined ? !!sandbox.sandbox : config.sandboxEnabled,
                        startSandboxNetwork: sandbox.sandboxNetwork !== undefined ? !!sandbox.sandboxNetwork
                                                                                  : config.sandboxAllowNetwork })
@@ -135,6 +139,9 @@ Item {
         if (from && from.isTerminal && from.sandboxed) {
             sandbox.sandbox = true
             if (!from.sandboxAllowNetwork) sandbox.sandboxNetwork = false
+            // Its workspace, not one worked out from its directory, which
+            // the program inside sets (OSC 7).
+            if (!sandbox.confine) sandbox.confine = from.sandboxScope
         }
         addPane(newId, cwd || (from ? from.workingDirectory : ""), "", argv, "", sandbox)
         tree = paneLayout.split(tree, target, direction, newId)
@@ -212,7 +219,11 @@ Item {
             }
             paneStates[id] = { cwd: v ? v.workingDirectory : "" }
             if (v && v.paneName.length > 0) paneStates[id].name = v.paneName
-            if (v && v.sandboxed) paneStates[id].sandbox = { sandbox: true, sandboxNetwork: v.sandboxAllowNetwork }
+            if (v && v.sandboxed) {
+                paneStates[id].sandbox = { sandbox: true, sandboxNetwork: v.sandboxAllowNetwork }
+                // Restored into the same workspace, whatever its directory says.
+                if (v.sandboxScope.root !== undefined) paneStates[id].sandbox.confine = v.sandboxScope
+            }
         }
         const ids = paneLayout.panes(saved)
         return { tree: saved, activePane: ids.indexOf(activePane) >= 0 ? activePane : (ids[0] || ""),
@@ -236,6 +247,7 @@ Item {
             required property string startName
             required property bool startSandbox
             required property bool startSandboxNetwork
+            required property string startConfine
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             readonly property bool isTerminal: true
             // A task's lead and workers, and every pane in a split tab, get a
@@ -255,6 +267,7 @@ Item {
             argv: JSON.parse(startArgv)
             sandboxed: startSandbox
             sandboxAllowNetwork: startSandboxNetwork
+            sandboxConfine: JSON.parse(startConfine)
             sandboxExtraRw: config.sandboxExtraRw
             sandboxExtraRo: config.sandboxExtraRo
             sandboxEnv: config.sandboxEnv
