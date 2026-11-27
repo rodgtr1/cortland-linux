@@ -112,13 +112,39 @@ Rectangle {
                 y: 5
                 spacing: 2
 
-                Text {
+                Item {
                     width: parent.width
-                    text: row.modelData.title || qsTr("Terminal")
-                    color: appTheme.foreground
-                    font.pixelSize: Math.round(13 * config.sidebarTextScale)
-                    font.weight: Font.Medium
-                    elide: Text.ElideRight
+                    height: titleText.implicitHeight
+                    Text {
+                        id: titleText
+                        width: parent.width - (sandboxPill.visible ? sandboxPill.width + 6 : 0)
+                        text: row.modelData.title || qsTr("Terminal")
+                        color: appTheme.foreground
+                        font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                        font.weight: Font.Medium
+                        elide: Text.ElideRight
+                    }
+                    // The tab has a sandboxed pane (sandbox.h).
+                    Rectangle {
+                        id: sandboxPill
+                        visible: row.modelData.sandboxed === true
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: sandboxLabel.implicitWidth + 12
+                        height: sandboxLabel.implicitHeight + 2
+                        radius: height / 2
+                        color: "transparent"
+                        border.width: 1
+                        border.color: Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.45)
+                        Text {
+                            id: sandboxLabel
+                            anchors.centerIn: parent
+                            text: qsTr("Sandboxed")
+                            color: appTheme.accent
+                            font.pixelSize: Math.round(9 * config.sidebarTextScale)
+                            font.weight: Font.Medium
+                        }
+                    }
                 }
                 Text {
                     width: parent.width

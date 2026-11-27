@@ -47,6 +47,14 @@ Result<QString> prune(const QString& directory);
 // Merges `branch` into the primary checkout, which must be clean; a failed
 // merge is aborted so the primary checkout is left as it was.
 Result<QString> merge(const QString& branch, const QString& directory);
+// Stages all changes in `path` (`git add -A`) and commits with `message`.
+Result<QString> commitAll(const QString& path, const QString& message);
+// Generates a concise single-line commit message from the diff in `directory`
+// (staged changes when `stagedOnly` is true, else all uncommitted changes).
+// Tries local Ollama, then Claude, Gemini, and Codex CLIs in turn.
+Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly = false);
+// Commits on `branch` not yet reachable from `target` (0 on error or equal).
+int commitsAhead(const QString& directory, const QString& target, const QString& branch);
 // True when the checkout at `path` has uncommitted changes.
 bool isDirty(const QString& path);
 // Changed and conflicted file counts from `git status`; nothing when git
@@ -77,6 +85,7 @@ class WorktreeModel : public QObject {
     Q_PROPERTY(QString messageKind READ messageKind NOTIFY messageChanged)
     // What the running command is doing, e.g. "Merging 'x' into 'main'…".
     Q_PROPERTY(QString activity READ activity NOTIFY busyChanged)
+    Q_PROPERTY(bool generatingMessage READ generatingMessage NOTIFY generatingMessageChanged)
 
 public:
     using QObject::QObject;
@@ -88,25 +97,32 @@ public:
     QString messageDetail() const { return m_messageDetail; }
     QString messageKind() const { return m_messageKind; }
     QString activity() const { return m_activity; }
+    bool generatingMessage() const { return m_generatingMessage; }
 
     // Lists the worktrees of the repository containing `directory`.
     Q_INVOKABLE void refresh(const QString& directory);
     // `agent` is "", "claude", or "codex": the command the new tab runs.
-    Q_INVOKABLE void create(const QString& branch, const QString& agent);
+    Q_INVOKABLE void create(const QString& branch, const QString& agent, bool sandbox = false);
     Q_INVOKABLE void remove(const QString& branch, bool force);
     Q_INVOKABLE void merge(const QString& branch);
+    Q_INVOKABLE void commitAndMerge(const QString& path, const QString& branch, const QString& message);
+    Q_INVOKABLE void generateCommitMessage(const QString& path);
     Q_INVOKABLE void prune();
     // A fresh status read for the Remove dialog (the row's is from the
     // last refresh): {message, force}.
     Q_INVOKABLE QVariantMap removeCheck(const QString& path, const QString& name, bool hasPane) const;
+    // A fresh status read for the Merge dialog: {canMerge, message, ahead, uncommitted}.
+    Q_INVOKABLE QVariantMap mergeCheck(const QString& path, const QString& branch, const QString& target) const;
     Q_INVOKABLE void clearMessage();
 
 signals:
     void changed();
     void busyChanged();
     void messageChanged();
+    void generatingMessageChanged();
+    void commitMessageGenerated(const QString& message, const QString& error);
     // A worktree to open in a tab, running `command` when it isn't empty.
-    void openRequested(const QString& path, const QString& command);
+    void openRequested(const QString& path, const QString& command, bool sandbox);
 
 private:
     template <typename Work, typename Done>
@@ -124,4 +140,5 @@ private:
     QString m_messageDetail;
     QString m_messageKind;
     QString m_activity;
+    bool m_generatingMessage = false;
 };

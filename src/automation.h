@@ -41,6 +41,8 @@ class Automation : public QObject {
     // split tab: {paneId: {title, role, status, tone}}. tone is one of
     // attention (needs the person), active, waiting, good, bad, quiet.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
+    // Whether bwrap is installed, for sandboxed panes (sandbox.h).
+    Q_PROPERTY(bool sandboxAvailable READ sandboxAvailable CONSTANT)
 
 public:
     explicit Automation(QObject* parent = nullptr);
@@ -111,6 +113,7 @@ public:
     void setRateOverrides(const QVariantMap& overrides);
 
     void setApprovalDesk(ApprovalDesk* desk);
+    bool sandboxAvailable() const;
 
     // Emits a `diff` event (used by the approval desk).
     void emitDiffEvent(const QString& path, const QString& decision);
@@ -120,8 +123,10 @@ signals:
     // A pane joined (or rejoined under a new id), for listeners that follow
     // every pane's agent.
     void paneRegistered(TerminalView* view);
+    // `options`: "sandbox" and "sandboxNetwork" (bools) when the request
+    // set them; QML falls back to [sandbox] for whatever is missing.
     void splitRequested(int requestId, const QString& paneId, const QString& direction, const QString& cwd,
-                        const QStringList& argv, bool focus);
+                        const QStringList& argv, bool focus, const QVariantMap& options);
     void focusRequested(const QString& paneId);
     // cortland-ctl attention (the bar widget, a global keybinding): raise
     // the window and go to `paneId`, the next pane needing attention, or
@@ -129,7 +134,8 @@ signals:
     // waiting for review.
     void attentionRequested(const QString& paneId, bool approvals);
     void closeRequested(const QString& paneId);
-    void newTabRequested(const QString& cwd);
+    // `options` as for splitRequested.
+    void newTabRequested(const QString& cwd, const QVariantMap& options);
     // show_diff with empty old and new: open the file for reading.
     void openFileRequested(const QString& path);
     void telemetryChanged(const QString& paneId);
@@ -159,6 +165,9 @@ private:
     // pane_split's work, shared with task_spawn (`worker`: "task worker-id"
     // to register the new pane as that worker, or empty).
     void splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker);
+    // A request's sandbox and sandbox_network, as splitRequested's options;
+    // a request from a sandboxed pane always gets a sandboxed pane.
+    QVariantMap sandboxOptions(IpcConnection* c, const QJsonObject& r) const;
     // The task a pane works on, and its worker record; null when it's not a
     // worker.
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);

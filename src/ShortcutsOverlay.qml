@@ -27,6 +27,7 @@ Popup {
     readonly property var groups: [
         [qsTr("Tabs"), [
             ["Ctrl+Shift+T", qsTr("New tab")],
+            ["Ctrl+Shift+Alt+T", qsTr("New sandboxed tab (Linux)")],
             ["Ctrl+Shift+W", qsTr("Close the current tab")],
             ["Ctrl+Tab  ·  Ctrl+PgDown", qsTr("Next tab")],
             ["Ctrl+Shift+Tab  ·  Ctrl+PgUp", qsTr("Previous tab")],
@@ -34,6 +35,7 @@ Popup {
         [qsTr("Panes"), [
             ["Ctrl+Shift+D", qsTr("Split right")],
             ["Ctrl+Shift+Alt+D", qsTr("Split down")],
+            ["Ctrl+Shift+Alt+S", qsTr("New sandboxed pane (split right, Linux)")],
             ["Ctrl+Shift+Alt+W", qsTr("Close the current pane")],
             ["Ctrl+Shift+]  ·  Ctrl+Shift+[", qsTr("Focus next / previous pane")],
             ["Ctrl+Alt+Arrows", qsTr("Focus the pane in that direction")]]],

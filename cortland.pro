@@ -54,6 +54,7 @@ HEADERS += \
     src/agentmail.h \
     src/taskboard.h \
     src/sessionstore.h \
+    src/sandbox.h \
     src/shellintegration.h \
     src/keymap.h \
     src/notifier.h \
@@ -115,6 +116,7 @@ SOURCES += \
     src/agentmail.cpp \
     src/taskboard.cpp \
     src/sessionstore.cpp \
+    src/sandbox.cpp \
     src/shellintegration.cpp \
     src/keymap.cpp \
     src/notifier.cpp \

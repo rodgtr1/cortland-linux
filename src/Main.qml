@@ -104,13 +104,14 @@ ApplicationWindow {
     function expandHome(path) { return path }
 
     // Opens a tab. `state` is a saved tab ({tree, panes, activePane, title})
-    // or empty for a fresh one running `command` in `cwd`.
-    function openTab(state, cwd, command, select) {
+    // or empty for a fresh one running `command` in `cwd`; `sandbox`
+    // ({sandbox, sandboxNetwork}) overrides [sandbox] for the fresh one.
+    function openTab(state, cwd, command, select, sandbox) {
         const tabId = paneLayout.newId()
         if (!state || !state.tree) {
             const paneId = newPaneId()
             const panes = {}
-            panes[paneId] = { cwd: cwd || "", command: command || "" }
+            panes[paneId] = { cwd: cwd || "", command: command || "", sandbox: sandbox }
             state = { tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }
         }
         pendingTabs[tabId] = state
@@ -125,9 +126,10 @@ ApplicationWindow {
         }
     }
 
-    function newTab() {
+    // `sandbox` as for openTab.
+    function newTab(sandbox) {
         const from = currentGrid && currentGrid.activeView ? currentGrid.activeView.workingDirectory : ""
-        openTab(null, from || expandHome(config.defaultCwd), "")
+        openTab(null, from || expandHome(config.defaultCwd), "", undefined, sandbox)
     }
 
     // Bumped when tabs are reordered, so bindings that walk the tabs by
@@ -264,10 +266,18 @@ ApplicationWindow {
 
     // --- shortcuts ---------------------------------------------------------------
     Shortcut { sequence: "Ctrl+Shift+T"; context: Qt.ApplicationShortcut; onActivated: win.newTab() }
+    Shortcut { sequence: "Ctrl+Shift+Alt+T"; context: Qt.ApplicationShortcut; enabled: automation.sandboxAvailable; onActivated: win.newTab({ sandbox: true }) }
     Shortcut { sequence: "Ctrl+Shift+W"; context: Qt.ApplicationShortcut; onActivated: win.closeTab(stack.currentIndex) }
     Shortcut { sequence: "Ctrl+Shift+Alt+W"; context: Qt.ApplicationShortcut; onActivated: win.closePane() }
     Shortcut { sequence: "Ctrl+Shift+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) }
     Shortcut { sequence: "Ctrl+Shift+Alt+D"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) }
+    Shortcut {
+        sequence: "Ctrl+Shift+Alt+S"
+        context: Qt.ApplicationShortcut
+        enabled: automation.sandboxAvailable
+        onActivated: if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
+                                                                    win.newPaneId(), "", [], true, { sandbox: true })
+    }
     Shortcut { sequences: ["Ctrl+Tab", "Ctrl+PgDown"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex + 1) % tabs.count) }
     Shortcut { sequences: ["Ctrl+Shift+Tab", "Ctrl+Shift+Backtab", "Ctrl+PgUp"]; context: Qt.ApplicationShortcut; onActivated: win.selectTab((stack.currentIndex - 1 + tabs.count) % tabs.count) }
     Shortcut { sequences: ["Ctrl+Shift+]", "Ctrl+}"]; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.cycleFocus(1) }
@@ -350,6 +360,7 @@ ApplicationWindow {
                 onCloseRequested: (i) => win.closeTab(i)
                 onMoveRequested: (from, to) => win.moveTab(from, to)
                 onMenuRequested: (i, x, y) => { tabMenu.tabIndex = i; tabMenu.popup(x, y) }
+                onStripMenuRequested: (x, y) => stripMenu.popup(x, y)
 
                 Menu {
                     id: tabMenu
@@ -367,9 +378,43 @@ ApplicationWindow {
                         text: qsTr("Continue in Fresh Session\u2026")
                         onTriggered: win.continueInFreshSession(tabMenu.tabIndex)
                     }
+                    MenuSeparator { visible: automation.sandboxAvailable }
+                    MenuItem {
+                        visible: automation.sandboxAvailable
+                        height: visible ? implicitHeight : 0
+                        text: qsTr("New Sandboxed Tab")
+                        onTriggered: win.newTab({ sandbox: true })
+                    }
+                    MenuItem {
+                        visible: automation.sandboxAvailable
+                        height: visible ? implicitHeight : 0
+                        text: qsTr("Split Sandboxed Pane")
+                        onTriggered: {
+                            win.selectTab(tabMenu.tabIndex)
+                            if (win.currentGrid)
+                                win.currentGrid.splitPane(win.currentGrid.activePane, "row",
+                                                          win.newPaneId(), "", [], true, { sandbox: true })
+                        }
+                    }
+                    MenuSeparator {}
                     MenuItem {
                         text: qsTr("Close Tab")
                         onTriggered: win.closeTab(tabMenu.tabIndex)
+                    }
+                }
+
+                Menu {
+                    id: stripMenu
+                    Material.roundedScale: appTheme.radius
+                    MenuItem {
+                        text: qsTr("New Tab")
+                        onTriggered: win.newTab()
+                    }
+                    MenuItem {
+                        visible: automation.sandboxAvailable
+                        height: visible ? implicitHeight : 0
+                        text: qsTr("New Sandboxed Tab")
+                        onTriggered: win.newTab({ sandbox: true })
                     }
                 }
             }
@@ -451,7 +496,7 @@ ApplicationWindow {
                                 const p = (state.panes || {})[id] || {}
                                 if (p.changes) addChangesPane(id, p.changes.root, p.changes)
                                 else if (p.editor) addEditorPane(id, p.editor.path, p.editor.line || 0, p.editor.column || 0, p.editor.term || "")
-                                else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "")
+                                else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "", p.sandbox)
                             }
                             customTitle = state.title || ""
                             activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
@@ -545,6 +590,10 @@ ApplicationWindow {
               run: () => { if (win.currentGrid) win.currentGrid.split("row", win.newPaneId()) } },
             { title: qsTr("Split Pane Down"), shortcut: "Ctrl+Shift+Alt+D", icon: icon.splitDown,
               run: () => { if (win.currentGrid) win.currentGrid.split("column", win.newPaneId()) } },
+            { title: qsTr("New Sandboxed Pane"), shortcut: "Ctrl+Shift+Alt+S", icon: icon.splitRight,
+              run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
+                                                                         win.newPaneId(), "", [], true, { sandbox: true }) } },
+            { title: qsTr("New Sandboxed Tab"), shortcut: "Ctrl+Shift+Alt+T", icon: icon.plus, run: () => win.newTab({ sandbox: true }) },
             { title: qsTr("Close Pane"), shortcut: "Ctrl+Shift+Alt+W", icon: icon.close, run: () => win.closePane() },
             { title: qsTr("Rename Pane"), shortcut: "", icon: icon.config, run: () => win.renamePane(stack.currentIndex) },
             { title: qsTr("Find in Terminal"), shortcut: "Ctrl+Shift+F", icon: icon.find,
@@ -1001,13 +1050,20 @@ ApplicationWindow {
         return out
     }
 
-    function openWorktree(path, command) {
+    // `sandbox`: open it in a new sandboxed pane, even when one is already
+    // there.
+    function openWorktree(path, command, sandbox) {
+        if (sandbox) {
+            win.openTab(null, path, command, undefined, { sandbox: true })
+            return
+        }
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
             for (const id of paneLayout.panes(g.tree)) {
                 const v = g.views[id]
-                // A pane anywhere inside the worktree counts, as on the Mac.
-                if (v && v.isTerminal && command.length === 0
+                // A pane anywhere inside the worktree counts, as on the Mac,
+                // except worker panes (don't hijack an agent worker tab/split).
+                if (v && v.isTerminal && !v.isWorkerPane && command.length === 0
                         && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/"))) {
                     win.focusPaneAnywhere(id)
                     return
@@ -1019,7 +1075,7 @@ ApplicationWindow {
 
     Connections {
         target: worktreeModel
-        function onOpenRequested(path, command) { win.openWorktree(path, command) }
+        function onOpenRequested(path, command, sandbox) { win.openWorktree(path, command, sandbox) }
     }
 
     // Asks the tab's active agent to write a handoff, then opens a fresh
@@ -1081,14 +1137,14 @@ ApplicationWindow {
 
     Connections {
         target: automation
-        function onSplitRequested(requestId, paneId, direction, cwd, argv, focus) {
+        function onSplitRequested(requestId, paneId, direction, cwd, argv, focus, options) {
             const i = win.gridIndexFor(paneId)
             if (i < 0) {
                 automation.splitDone(requestId, "", qsTr("Pane not found"))
                 return
             }
             const newId = win.newPaneId()
-            const done = grids.itemAt(i).splitPane(paneId, direction, newId, cwd, argv, focus)
+            const done = grids.itemAt(i).splitPane(paneId, direction, newId, cwd, argv, focus, options)
             automation.splitDone(requestId, done ? newId : "",
                                  done ? "" : "Unable to split pane (the tab may be at its pane limit)")
         }
@@ -1105,8 +1161,8 @@ ApplicationWindow {
         }
         // cortland-ctl open-diff: read the file in the person's editor.
         function onOpenFileRequested(path) { win.openInEditor(path) }
-        function onNewTabRequested(cwd) {
-            win.openTab(null, cwd || win.expandHome(config.defaultCwd), "")
+        function onNewTabRequested(cwd, options) {
+            win.openTab(null, cwd || win.expandHome(config.defaultCwd), "", undefined, options)
         }
     }
 }

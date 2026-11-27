@@ -120,6 +120,13 @@ bool Config::flag(const char* section, const char* key, bool fallback) const {
     return v.typeId() == QMetaType::Bool ? v.toBool() : fallback;
 }
 
+QStringList Config::stringList(const char* section, const char* key) const {
+    QStringList out;
+    for (const QVariant& v : value(section, key).toList())
+        if (v.typeId() == QMetaType::QString) out << v.toString();
+    return out;
+}
+
 QStringList Config::shellArgs() const {
     QStringList out;
     for (const QVariant& v : value("shell", "args").toList()) out << v.toString();
@@ -248,6 +255,25 @@ mode = "ask"
 auto_allow = []
 always_ask = []
 worktree_auto_approve = false
+
+[sandbox]
+# Sandboxed panes (Linux only; needs bubblewrap, the `bwrap` command). A
+# sandboxed pane's shell and agents see the system read-only, the pane's
+# repository or worktree read-write, and an empty home holding only shell
+# startup files and agent state (~/.claude, ~/.codex, ...): never ~/.ssh,
+# ~/.aws, ~/.gnupg, or the rest of home.
+# enabled: true | false. New panes start sandboxed.
+enabled = false
+# auto_approve: true | false. Agent edits inside a sandboxed pane's workspace
+#   are approved without review (always_ask still asks), and agents started
+#   there begin in auto mode.
+auto_approve = true
+# allow_network: true | false. Sandboxed panes keep network access.
+allow_network = true
+# extra_rw, extra_ro: more paths to mount read-write or read-only, e.g.
+#   ["~/notes"]. ~ is your home; paths that don't exist are skipped.
+extra_rw = []
+extra_ro = []
 
 [telemetry]
 # Prices (USD per million tokens) for the Agents panel's cost column. The

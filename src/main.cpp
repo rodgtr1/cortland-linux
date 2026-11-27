@@ -50,8 +50,9 @@
 #include "worktrees.h"
 
 // One word, owner-only, replaced atomically; never through a symlink.
-static void writeApprovalModeFile(const QString& mode) {
-    const QString path = QDir::homePath() + "/.config/cortland/approval-mode";
+// `name` is approval-mode, or approval-mode-sandbox for sandboxed panes.
+static void writeApprovalModeFile(const QString& mode, const QString& name = QStringLiteral("approval-mode")) {
+    const QString path = QDir::homePath() + "/.config/cortland/" + name;
     QFile existing(path);
     if (!QFileInfo(path).isSymLink() && existing.open(QIODevice::ReadOnly) &&
         existing.readAll().trimmed() == mode.toUtf8())
@@ -223,11 +224,16 @@ int main(int argc, char* argv[]) {
         for (const QVariant& v : a.value("auto_allow").toList()) policy.autoAllow << v.toString();
         for (const QVariant& v : a.value("always_ask").toList()) policy.alwaysAsk << v.toString();
         policy.worktreeAutoApprove = a.value("worktree_auto_approve").toBool();
+        policy.sandboxAutoApprove = config.sandboxAutoApprove();
         desk.setPolicy(policy);
         desk.setContextLines(config.value("diff", "context_lines", 3).toInt());
         // The shell wrappers and worker shims read the mode from this file
-        // each time an agent starts (protocol §8.1).
+        // each time an agent starts (protocol §8.1). Sandboxed panes read
+        // their own, raised to auto by [sandbox] auto_approve.
         writeApprovalModeFile(mode);
+        writeApprovalModeFile(ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(),
+                                                          config.sandboxAutoApprove()),
+                              QStringLiteral("approval-mode-sandbox"));
     };
     QObject::connect(&config, &Config::changed, &desk, applyApproval);
     QObject::connect(&desk, &ApprovalDesk::sessionAutoApproveChanged, &desk, applyApproval);

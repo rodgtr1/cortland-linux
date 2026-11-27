@@ -42,6 +42,11 @@ class Config : public QObject {
     Q_PROPERTY(bool editorLiveReload READ editorLiveReload NOTIFY changed)
     Q_PROPERTY(bool editorMarkdownReadMode READ editorMarkdownReadMode NOTIFY changed)
     Q_PROPERTY(bool boldIsBright READ boldIsBright NOTIFY changed)
+    Q_PROPERTY(bool sandboxEnabled READ sandboxEnabled NOTIFY changed)
+    Q_PROPERTY(bool sandboxAutoApprove READ sandboxAutoApprove NOTIFY changed)
+    Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork NOTIFY changed)
+    Q_PROPERTY(QStringList sandboxExtraRw READ sandboxExtraRw NOTIFY changed)
+    Q_PROPERTY(QStringList sandboxExtraRo READ sandboxExtraRo NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -95,6 +100,15 @@ public:
         if (m == "claude-auto") return "review";
         return QStringList{"ask", "auto", "review", "bypass"}.contains(m) ? m : "ask";
     }
+    // [sandbox] (Linux only): panes run inside bwrap (sandbox.h).
+    // enabled: new panes start sandboxed. auto_approve: agent edits inside a
+    // sandboxed pane's workspace need no review. allow_network: sandboxed
+    // panes keep the network. extra_rw / extra_ro: more paths to mount.
+    bool sandboxEnabled() const { return flag("sandbox", "enabled", false); }
+    bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }
+    bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
+    QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }
+    QStringList sandboxExtraRo() const { return stringList("sandbox", "extra_ro"); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 
@@ -125,6 +139,7 @@ private:
     QString str(const char* section, const char* key, const QString& fallback) const;
     qreal num(const char* section, const char* key, qreal fallback) const;
     bool flag(const char* section, const char* key, bool fallback) const;
+    QStringList stringList(const char* section, const char* key) const;
 
     QString m_path;
     QVariantMap m_values;

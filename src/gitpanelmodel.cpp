@@ -1,4 +1,5 @@
 #include "gitpanelmodel.h"
+#include "worktrees.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -349,6 +350,19 @@ void GitPanelModel::commit(const QString& message) {
     const QString root = m_root;
     runUserOperation("commit", tr("Commit"), [service, root, trimmed] { return service.commit(root, trimmed); },
                      [this] { emit committed(); });
+}
+
+void GitPanelModel::generateCommitMessage() {
+    if (m_root.isEmpty() || !m_operation.isEmpty()) return;
+    setOperation("generate");
+    const QString root = m_root;
+    const bool staged = stagedCount() > 0;
+    inBackground(
+        this, [root, staged] { return worktree::generateCommitMessage(root, staged); },
+        [this](const worktree::Result<QString>& r) {
+            setOperation({});
+            emit commitMessageGenerated(r.value.value_or(QString()), r.error);
+        });
 }
 
 void GitPanelModel::pull() {

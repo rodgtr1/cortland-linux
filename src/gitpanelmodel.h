@@ -78,6 +78,7 @@ public:
     Q_INVOKABLE void discard(const QString& path);
     // Trimmed; one that is then empty fails with the service's message.
     Q_INVOKABLE void commit(const QString& message);
+    Q_INVOKABLE void generateCommitMessage();
     Q_INVOKABLE void pull();
     Q_INVOKABLE void push();
     Q_INVOKABLE void fetch();
@@ -105,6 +106,8 @@ signals:
     void operationFinished(const QString& title, bool success, const QString& output);
     // A commit succeeded, so the panel can clear its message box.
     void committed();
+    // Commit message generation finished (`message` empty on failure).
+    void commitMessageGenerated(const QString& message, const QString& error);
 
 private:
     void rootResolved(const QString& directory, const QString& root);

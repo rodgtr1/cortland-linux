@@ -13,6 +13,7 @@
 #include "agentinstaller.h"
 #include "agentstate.h"
 #include "approvals.h"
+#include "sandbox.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
@@ -979,6 +980,289 @@ private slots:
         QCOMPARE(approval::decide("/repo/a.cpp", w, none, "/wt/feat"), approval::Decision::Ask);
     }
 
+    void approvalSandboxAutoApprove() {
+        approval::Policy p;  // ask, with sandbox auto-approve on by default
+        approval::SessionApprovals none;
+        QTemporaryDir dir;
+        const QString ws = dir.path() + "/ws";
+        QDir().mkpath(ws);
+        // Inside the sandboxed pane's workspace: allowed, even a new file.
+        QCOMPARE(approval::decide(ws + "/src/new.cpp", p, none, {}, ws), approval::Decision::Allow);
+        // Outside it, or in a pane that isn't sandboxed: asks.
+        QCOMPARE(approval::decide(dir.path() + "/other/a.cpp", p, none, {}, ws), approval::Decision::Ask);
+        QCOMPARE(approval::decide(ws + "/src/new.cpp", p, none, {}, {}), approval::Decision::Ask);
+        // A sibling whose name starts the same isn't inside.
+        QCOMPARE(approval::decide(ws + "x/a.cpp", p, none, {}, ws), approval::Decision::Ask);
+        // always_ask still wins.
+        p.alwaysAsk = {".env"};
+        QCOMPARE(approval::decide(ws + "/.env", p, none, {}, ws), approval::Decision::Ask);
+        // Turned off, the workspace gets no special treatment.
+        p.sandboxAutoApprove = false;
+        QCOMPARE(approval::decide(ws + "/src/new.cpp", p, none, {}, ws), approval::Decision::Ask);
+    }
+
+    void approvalDeskAsksSandboxResolver() {
+        QTemporaryDir dir;
+        const QString ws = dir.path() + "/ws";
+        QDir().mkpath(ws);
+        ApprovalDesk desk;
+        approval::Policy p;
+        p.alwaysAsk = {"*.pem"};
+        desk.setPolicy(p);
+        desk.setSandboxResolver([&](const QString& paneId) { return paneId == "boxed" ? ws : QString(); });
+        int accepted = 0;
+        QCOMPARE(desk.request("boxed", ws + "/a.cpp", "", "x", [&](bool ok) { accepted += ok; }), 0);
+        QCOMPARE(accepted, 1);
+        QVERIFY(desk.request("plain", ws + "/a.cpp", "", "x", [](bool) {}) > 0);
+        QVERIFY(desk.request("boxed", ws + "/key.pem", "", "x", [](bool) {}) > 0);
+        QCOMPARE(desk.count(), 2);
+    }
+
+    void effectiveModeRaisesAskInSandbox() {
+        QCOMPARE(ApprovalDesk::effectiveMode("ask", false, true), QString("auto"));
+        QCOMPARE(ApprovalDesk::effectiveMode("ask", false, false), QString("ask"));
+        QCOMPARE(ApprovalDesk::effectiveMode("review", false, true), QString("review"));
+        QCOMPARE(ApprovalDesk::effectiveMode("bypass", true, true), QString("bypass"));
+    }
+
+    // --- sandbox --------------------------------------------------------------------------
+
+    void configSandboxDefaultsAndRoundTrip() {
+        QVERIFY(Config::defaultText().contains("\n[sandbox]\n"));
+        QVariantMap parsed;
+        QString error;
+        QVERIFY(Config::parse(Config::defaultText().toUtf8(), parsed, error));
+        const QVariantMap sandbox = parsed.value("sandbox").toMap();
+        QCOMPARE(sandbox.value("enabled").toBool(), false);
+        QCOMPARE(sandbox.value("auto_approve").toBool(), true);
+        QCOMPARE(sandbox.value("allow_network").toBool(), true);
+        QVERIFY(sandbox.value("extra_rw").toList().isEmpty());
+        QVERIFY(sandbox.value("extra_ro").toList().isEmpty());
+
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        Config config(path);  // written from defaultText
+        QVERIFY(!config.sandboxEnabled());
+        QVERIFY(config.sandboxAutoApprove());
+        QVERIFY(config.sandboxAllowNetwork());
+        QVERIFY(config.sandboxExtraRw().isEmpty());
+        QVERIFY(config.setBool("sandbox", "enabled", true));
+        QVERIFY(config.setBool("sandbox", "auto_approve", false));
+        QVERIFY(config.setBool("sandbox", "allow_network", false));
+        QVERIFY(config.setStringList("sandbox", "extra_rw", {"~/notes"}));
+        QVERIFY(config.setStringList("sandbox", "extra_ro", {"~/refs", "/srv/data"}));
+        QVERIFY(config.sandboxEnabled());
+        QVERIFY(!config.sandboxAutoApprove());
+        QVERIFY(!config.sandboxAllowNetwork());
+        QCOMPARE(config.sandboxExtraRw(), QStringList{"~/notes"});
+        QCOMPARE(config.sandboxExtraRo(), (QStringList{"~/refs", "/srv/data"}));
+        // Re-read from disk by a fresh instance.
+        Config again(path);
+        QVERIFY(again.sandboxEnabled());
+        QCOMPARE(again.sandboxExtraRo().size(), 2);
+        // Wrong types fall back to the defaults.
+        write(path, "[sandbox]\nenabled = \"yes\"\nextra_rw = \"~/x\"\n");
+        Config wrong(path);
+        QVERIFY(!wrong.sandboxEnabled());
+        QVERIFY(wrong.sandboxExtraRw().isEmpty());
+    }
+
+    void sandboxArgsKeepHomeEmpty() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = home + "/Repos/proj";
+        for (const char* d : {"/.ssh", "/.aws", "/.gnupg", "/.config/gh", "/.claude", "/.codex", "/.config/cortland",
+                              "/.local/bin", "/Documents", "/notes", "/Repos/proj"})
+            QDir().mkpath(home + d);
+        write(home + "/.ssh/id_ed25519", "secret");
+        write(home + "/.netrc", "secret");
+        write(home + "/.bashrc", "# rc");
+        write(home + "/.claude.json", "{}");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        o.socketPath = home + "/.config/cortland/cortland.sock";
+        const QStringList args = Sandbox::buildArgs("/bin/zsh", {"-i", "-c", "echo hi"}, o);
+        const QString joined = args.join('\n');
+
+        auto has = [&](const QString& flag, const QString& path) {
+            for (int i = 0; i + 2 < args.size(); ++i)
+                if (args[i] == flag && args[i + 1] == path && args[i + 2] == path) return true;
+            return false;
+        };
+        // Home is a fresh tmpfs, never the host's home mounted whole.
+        QVERIFY(args.join(' ').contains("--tmpfs " + home));
+        QVERIFY(!has("--bind", home) && !has("--ro-bind", home));
+        // The workspace is read-write; agent state too; shell files read-only.
+        QVERIFY(has("--bind", ws));
+        QVERIFY(has("--bind", home + "/.claude"));
+        QVERIFY(has("--bind", home + "/.claude.json"));
+        QVERIFY(has("--bind", home + "/.codex"));
+        QVERIFY(has("--ro-bind", home + "/.bashrc"));
+        QVERIFY(has("--ro-bind", home + "/.local/bin"));
+        // Cortland's folder is read-only (the socket in it is reachable anyway).
+        QVERIFY(has("--ro-bind", home + "/.config/cortland"));
+        QVERIFY(!has("--bind", home + "/.config/cortland"));
+        // Credentials and everything else in home stay out.
+        for (const QString& rel : Sandbox::sensitiveHomePaths())
+            QVERIFY2(!joined.contains(home + "/" + rel), qPrintable(rel));
+        QVERIFY(!joined.contains(home + "/Documents"));
+        QVERIFY(!joined.contains(home + "/notes"));
+        // Missing paths aren't mounted.
+        QVERIFY(!joined.contains(home + "/.pi"));
+        // Network on by default; pid namespace; the command comes last.
+        QVERIFY(!args.contains("--unshare-net"));
+        QVERIFY(args.contains("--unshare-pid"));
+        QVERIFY(args.contains("--die-with-parent"));
+        QVERIFY(has("--dev", "/dev") || args.join(' ').contains("--dev /dev"));
+        QVERIFY(args.join(' ').contains("--proc /proc"));
+        QVERIFY(args.join(' ').contains("--tmpfs /tmp"));
+        QVERIFY(args.join(' ').contains("--chdir " + ws));
+        const int dashes = int(args.lastIndexOf("--"));
+        QVERIFY(dashes > 0);
+        QCOMPARE(args.mid(dashes + 1), (QStringList{"/bin/zsh", "-i", "-c", "echo hi"}));
+        // Deterministic.
+        QCOMPARE(Sandbox::buildArgs("/bin/zsh", {"-i", "-c", "echo hi"}, o), args);
+
+        o.allowNetwork = false;
+        QVERIFY(Sandbox::buildArgs("/bin/sh", {}, o).contains("--unshare-net"));
+    }
+
+    void sandboxArgsExtrasAndOrder() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = home + "/proj";
+        for (const char* d : {"/.ssh", "/notes", "/refs", "/proj/sub"}) QDir().mkpath(home + d);
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        o.workingDirectory = ws + "/sub";
+        o.extraReadWrite = {"~/notes", "~/missing", ws};
+        o.extraReadOnly = {"~/.ssh", "~/refs", ws};  // listed explicitly, so mounted
+        const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+        auto index = [&](const QString& flag, const QString& path) {
+            for (int i = 0; i + 2 < args.size(); ++i)
+                if (args[i] == flag && args[i + 1] == path && args[i + 2] == path) return i;
+            return -1;
+        };
+        QVERIFY(index("--bind", home + "/notes") > 0);
+        QVERIFY(index("--ro-bind", home + "/.ssh") > 0);
+        QVERIFY(index("--ro-bind", home + "/refs") > 0);
+        QVERIFY(!args.join('\n').contains(home + "/missing"));
+        // The workspace once, read-write winning over read-only.
+        QCOMPARE(args.count(ws), 2);
+        QVERIFY(index("--bind", ws) > 0);
+        QVERIFY(args.join(' ').contains("--chdir " + ws + "/sub"));
+        // Mounts inside home come after home's tmpfs.
+        QVERIFY(args.indexOf(home) < index("--bind", ws));
+
+        // Home itself as the workspace would hand it all back: not mounted.
+        Sandbox::Options h;
+        h.homeDir = home;
+        h.workspaceRoot = home;
+        const QStringList homeArgs = Sandbox::buildArgs("/bin/sh", {}, h);
+        for (int i = 0; i + 1 < homeArgs.size(); ++i)
+            QVERIFY(!((homeArgs[i] == "--bind" || homeArgs[i] == "--ro-bind") && homeArgs[i + 1] == home));
+        Sandbox::Options root;
+        root.homeDir = home;
+        root.workspaceRoot = "/";
+        QVERIFY(!Sandbox::buildArgs("/bin/sh", {}, root).join(' ').contains("--bind / /"));
+    }
+
+    void sandboxFindsWorktreeGitDir() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString repo = base + "/proj";
+        QDir().mkpath(repo);
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", args);
+            p.waitForFinished();
+            return p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        git({"config", "user.email", "t@example.com"});
+        git({"config", "user.name", "Test"});
+        write(repo + "/a.txt", "one\n");
+        QVERIFY(git({"add", "a.txt"}));
+        QVERIFY(git({"commit", "-qm", "init"}));
+        const QString wt = base + "/wt-feat";
+        QVERIFY(git({"worktree", "add", "-q", "-b", "feat", wt}));
+
+        QCOMPARE(Sandbox::resolveGitCommonDir(repo), QString());  // a main checkout needs nothing more
+        QCOMPARE(Sandbox::resolveGitCommonDir(wt), repo + "/.git");
+        QDir().mkpath(wt + "/src/deep");
+        QCOMPARE(Sandbox::workspaceRootFor(wt + "/src/deep"), wt);
+        QCOMPARE(Sandbox::workspaceRootFor(repo), repo);
+        QDir().mkpath(base + "/loose/dir");
+        QCOMPARE(Sandbox::workspaceRootFor(base + "/loose/dir"), base + "/loose/dir");
+
+        Sandbox::Options o;
+        o.homeDir = base + "/home";
+        o.workspaceRoot = wt;
+        o.gitCommonDir = Sandbox::resolveGitCommonDir(wt);
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY(joined.contains("--bind " + wt + " " + wt));
+        QVERIFY(joined.contains("--bind " + repo + "/.git " + repo + "/.git"));
+        // Only .git, not the main checkout's files.
+        QVERIFY(!joined.contains("--bind " + repo + " "));
+    }
+
+    void sandboxLiveConfinesFiles() {
+        Sandbox::setBwrapPathOverride({});
+        if (!Sandbox::available()) QSKIP("bwrap not installed");
+        {
+            QProcess probe;
+            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--unshare-pid", "--", "/bin/true"});
+            probe.waitForFinished(10000);
+            if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
+                QSKIP("bwrap can't create namespaces here (user namespaces blocked)");
+        }
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString ws = home + "/proj";
+        QDir().mkpath(ws);
+        QDir().mkpath(home + "/.ssh");
+        QDir().mkpath(home + "/other");
+        write(home + "/.ssh/id_ed25519", "PRIVATE-KEY");
+        write(home + "/other/secret.txt", "SIBLING-SECRET");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        auto run = [&](const QString& script, QString* out = nullptr) {
+            QProcess p;
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            p.waitForFinished(20000);
+            if (out) *out = QString::fromUtf8(p.readAllStandardOutput());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        // The workspace is writable from inside.
+        QCOMPARE(run("echo inside > " + ws + "/out.txt && pwd"), 0);
+        QFile out(ws + "/out.txt");
+        QVERIFY(out.open(QIODevice::ReadOnly));
+        QCOMPARE(out.readAll().trimmed(), QByteArray("inside"));
+        // Nothing outside it can be read or written.
+        QString text;
+        QVERIFY(run("cat " + home + "/other/secret.txt", &text) != 0);
+        QVERIFY(!text.contains("SIBLING-SECRET"));
+        QVERIFY(run("cat " + home + "/.ssh/id_ed25519", &text) != 0);
+        QVERIFY(!text.contains("PRIVATE-KEY"));
+        QVERIFY(run("echo x > " + home + "/other/new.txt") != 0);
+        QVERIFY(!QFile::exists(home + "/other/new.txt"));
+        QVERIFY(run("echo x > " + home + "/other/secret.txt") != 0);
+        QFile secret(home + "/other/secret.txt");
+        QVERIFY(secret.open(QIODevice::ReadOnly));
+        QCOMPARE(secret.readAll(), QByteArray("SIBLING-SECRET"));
+        // Home exists inside (shells expect it), writable but discarded.
+        QCOMPARE(run("echo tmp > " + home + "/scratch && cat " + home + "/scratch", &text), 0);
+        QVERIFY(!QFile::exists(home + "/scratch"));
+        // The system is read-only.
+        QVERIFY(run("touch /usr/cortland-sandbox-test") != 0);
+    }
+
     void approvalDeskParksAndRemembers() {
         ApprovalDesk desk;
         QSignalSpy parked(&desk, &ApprovalDesk::parkedChanged);
@@ -1087,16 +1371,30 @@ private slots:
         restore.start("git", {"checkout", "--", "a.txt"});
         restore.waitForFinished();
 
-        // A commit on the branch merges into the clean main checkout.
+        // Merging before any commit is refused with a clear message instead
+        // of claiming success on "Already up to date."
         write(*made.value + "/a.txt", "two\n");
+        QCOMPARE(worktree::commitsAhead(repo, "main", "feat/x"), 0);
+        const auto mergeUncommitted = worktree::merge("feat/x", repo);
+        QVERIFY(!mergeUncommitted.value.has_value());
+        QVERIFY(mergeUncommitted.error.contains("uncommitted"));
+
+        // A commit on the branch merges into the clean main checkout.
         QProcess commit;
         commit.setWorkingDirectory(*made.value);
         commit.start("git", {"commit", "-qam", "change"});
         commit.waitForFinished();
+        QCOMPARE(worktree::commitsAhead(repo, "main", "feat/x"), 1);
         QVERIFY(worktree::merge("feat/x", repo).value.has_value());
         QFile merged(repo + "/a.txt");
         QVERIFY(merged.open(QIODevice::ReadOnly));
         QCOMPARE(merged.readAll(), QByteArray("two\n"));
+
+        // Merging again with 0 commits ahead is refused as already up to date.
+        QCOMPARE(worktree::commitsAhead(repo, "main", "feat/x"), 0);
+        const auto mergeAgain = worktree::merge("feat/x", repo);
+        QVERIFY(!mergeAgain.value.has_value());
+        QVERIFY(mergeAgain.error.contains("no new commits"));
 
         // Uncommitted work blocks removal until forced.
         write(*made.value + "/wip.txt", "x");

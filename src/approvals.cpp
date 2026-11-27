@@ -114,10 +114,14 @@ bool isAlwaysAsk(const QString& path, const Policy& policy) {
 }
 
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot) {
+                const QString& worktreeRoot, const QString& sandboxRoot) {
     const QString c = canonical(path);
     if (isAlwaysAsk(c, policy)) return Decision::Ask;
     if (session.allows(c)) return Decision::Allow;
+    // The sandbox already confines the agent to its workspace, so an edit
+    // there is one it could make anyway.
+    if (policy.sandboxAutoApprove && !sandboxRoot.isEmpty() && isWithin(c, canonical(sandboxRoot)))
+        return Decision::Allow;
     if (policy.worktreeAutoApprove && !worktreeRoot.isEmpty() && isWithin(c, canonical(worktreeRoot)))
         return Decision::Allow;
     // auto_allow grants silence, so it fails the other way: case-sensitive
@@ -140,7 +144,8 @@ ApprovalDesk::ApprovalDesk(QObject* parent) : QObject(parent) {}
 
 approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString& path) const {
     const QString root = m_policy.worktreeAutoApprove && m_worktreeRoot ? m_worktreeRoot(paneId) : QString();
-    return approval::decide(path, m_policy, m_session.value(paneId), root);
+    const QString sandbox = m_policy.sandboxAutoApprove && m_sandboxRoot ? m_sandboxRoot(paneId) : QString();
+    return approval::decide(path, m_policy, m_session.value(paneId), root, sandbox);
 }
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
