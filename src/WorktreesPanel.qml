@@ -390,7 +390,7 @@ Item {
         function syncOkButton() {
             const ok = standardButton(Dialog.Ok)
             if (!ok) return
-            ok.text = willCommitAndMerge ? qsTr("Stage All, Commit & Merge") : qsTr("Merge")
+            ok.text = willCommitAndMerge ? qsTr("Stage all, commit, merge") : qsTr("Merge")
             ok.enabled = canMerge || willCommitAndMerge
         }
         parent: Overlay.overlay
