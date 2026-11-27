@@ -1,5 +1,5 @@
 # Cortland: a terminal built for AI agents.
-QT += core gui qml quick quickcontrols2 dbus concurrent
+QT += core gui qml quick quickcontrols2 dbus concurrent sql
 # The test driver delivers keys through the window-system path (QPA).
 QT += gui-private
 CONFIG += no_private_qt_headers_warning

@@ -879,6 +879,11 @@ private slots:
             QCOMPARE(group.value("matcher").toString(), QString("*"));
             QCOMPARE(command(group.value("hooks").toArray()[0]), status + " busy");
         }
+        // File edits go through the approval desk.
+        const QJsonObject gate = ours.value("PreToolUse").toArray()[1].toObject();
+        QCOMPARE(gate.value("matcher").toString(), QString("write_file|edit_file"));
+        QCOMPARE(command(gate.value("hooks").toArray()[0]), status + " edit-gate");
+        QCOMPARE(gate.value("hooks").toArray()[0].toObject().value("timeout").toInt(), 600);
         QVERIFY(QFileInfo::exists(home + "/.gemini/config/skills/cortland-panes/SKILL.md"));
 
         // A second install, and a launch refresh, change nothing.
@@ -1153,6 +1158,12 @@ private slots:
         QCOMPARE(handoff::startCheck("done"), handoff::StartCheck::Ok);
         QCOMPARE(handoff::agentFor(""), QString("claude"));
         QCOMPARE(handoff::agentFor("gpt-5.4-codex"), QString("codex"));
+        QCOMPARE(handoff::agentFor("gemini-4-neon-high"), QString("agy")); // was sent to codex
+        // The foreground program wins: agy runs Claude models too.
+        QCOMPARE(handoff::agentFor("claude-opus-4-6-thinking", "agy"), QString("agy"));
+        QCOMPARE(handoff::agentFor("", "codex"), QString("codex"));
+        QCOMPARE(handoff::agentFor("gpt-5.5", "node"), QString("codex")); // not an agent: the model decides
+        QCOMPARE(handoff::continuationArgv("agy", "/x.md").first(), QString("agy"));
         QVERIFY(handoff::prompt("/x.md", "").startsWith("Write a handoff document to /x.md"));
         QCOMPARE(handoff::prompt("/x.md", "Dump to {path} now."), QString("Dump to /x.md now."));
         QCOMPARE(handoff::prompt("/x.md", "Summarize."), QString("Summarize. Write the handoff document to /x.md."));

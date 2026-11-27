@@ -7,7 +7,7 @@
 
 #include "sessionrecall.h"
 
-// What the Session Recall panel binds to: past Claude Code and Codex
+// What the Session Recall panel binds to: past Claude Code, Codex, and agy
 // sessions, filtered as the person types, with a read-only preview and a
 // resume that opens a new tab. All reading of logs happens off the GUI
 // thread; a result that arrives after the query moved on is dropped.
@@ -15,7 +15,7 @@ class SessionRecallModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
     Q_PROPERTY(bool deep READ deep WRITE setDeep NOTIFY deepChanged)
-    // "" for every agent, or "claude" / "codex".
+    // "" for every agent, or "claude" / "codex" / "agy".
     Q_PROPERTY(QString agentFilter READ agentFilter WRITE setAgentFilter NOTIFY agentFilterChanged)
     Q_PROPERTY(QVariantList rows READ rows NOTIFY rowsChanged)
     Q_PROPERTY(QString footer READ footer NOTIFY rowsChanged)

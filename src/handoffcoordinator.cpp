@@ -16,8 +16,8 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     switch (handoff::startCheck(view ? view->agentState() : QStringLiteral("idle"))) {
     case handoff::StartCheck::NoAgent:
         return emit alert(tr("No agent is running in this pane"),
-                          tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code or "
-                             "Codex in the pane first."));
+                          tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code, "
+                             "Codex, or agy in the pane first."));
     case handoff::StartCheck::AgentBusy:
         return emit alert(tr("The agent is still working"),
                           tr("Wait for the agent to finish its current turn, then try again. The original session is "
@@ -35,7 +35,8 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     auto* r = new Running{paneId,
                           handoff::path(cwd, now),
                           cwd,
-                          handoff::agentFor(m_automation->telemetry(paneId).value("model").toString()),
+                          handoff::agentFor(m_automation->telemetry(paneId).value("model").toString(),
+                                            view->foregroundProcess()),
                           tabTitle,
                           handoff::WaitMachine(now),
                           new QTimer(this)};

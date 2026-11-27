@@ -13,8 +13,8 @@
 
 class QThreadPool;
 
-// Session Recall (Ctrl+Shift+S): every past Claude Code and Codex session on
-// the machine, read straight from the agents' own logs behind an mtime-keyed
+// Session Recall (Ctrl+Shift+S): every past Claude Code, Codex, and agy
+// (Antigravity) session on the machine, read straight from the agents' own logs behind an mtime-keyed
 // cache. Nothing here touches the network except the optional local Ollama
 // titler, and nothing is kept but the cache and the launch ledger.
 //
@@ -24,9 +24,9 @@ class QThreadPool;
 // one QObject: it owns the background titling thread and reports back by signal.
 namespace sessionrecall {
 
-enum class Agent { Claude, Codex };
+enum class Agent { Claude, Codex, Agy };
 
-QString agentName(Agent agent);                 // "claude" / "codex"
+QString agentName(Agent agent);                 // "claude" / "codex" / "agy"
 std::optional<Agent> agentFromName(const QString& name);
 
 // One past agent session, unified across Claude Code and Codex CLI logs. An
@@ -40,17 +40,20 @@ struct Record {
     QString cwd;
     // Last path component of cwd; empty when cwd is.
     QString repo;
-    // The agent's own session id: the Claude file stem, Codex's session_id.
-    // Codex writes one rollout per thread, all sharing this id.
+    // The agent's own session id: the Claude file stem, Codex's session_id,
+    // agy's conversation id. Codex writes one rollout per thread, all sharing
+    // this id; an agy subagent conversation carries its parent's.
     QString sessionId;
-    // What resumes the session: the Claude file stem, the Codex rollout uuid.
+    // What resumes the session: the Claude file stem, the Codex rollout uuid,
+    // the agy conversation id.
     QString resumeId;
     // Session start, from the log, falling back to the file's mtime. UTC.
     QDateTime timestamp;
     // The first genuine human prompt (injected wrappers skipped), whitespace
     // collapsed and cut to 100 characters, or "(no prompt found)".
     QString title;
-    // Claude's own generated title (its `ai-title` line). Always empty for Codex.
+    // The agent's own generated title: Claude's `ai-title` line, agy's
+    // conversation summary title. Always empty for Codex.
     QString aiTitle;
     // A title made locally by Ollama for a Codex session; empty until titled.
     QString generatedTitle;
@@ -80,6 +83,7 @@ struct Record {
 struct Roots {
     QString claudeProjects;  // <home>/.claude/projects
     QString codexSessions;   // <home>/.codex/sessions
+    QString agyRoot;         // <home>/.gemini/antigravity-cli
     static Roots forHome(const QString& home);
 };
 
@@ -116,10 +120,15 @@ struct DiscoveredLog {
 
 std::optional<Record> parseClaudeSession(const QString& path);
 std::optional<Record> parseCodexRollout(const QString& path);
+// <agyRoot>/brain/<conversation>/.system_generated/logs/transcript_full.jsonl.
+// The transcript has no cwd, so it and agy's own title come from
+// <agyRoot>/conversation_summaries.db, read-only, when that is readable.
+std::optional<Record> parseAgyTranscript(const QString& path);
 std::optional<Record> parse(const DiscoveredLog& log);
 
 // Every Claude log (<projects>/<dir>/*.jsonl), then every Codex rollout
-// (rollout-*.jsonl anywhere under the sessions root). Missing roots add nothing.
+// (rollout-*.jsonl anywhere under the sessions root), then every agy
+// conversation's transcript. Missing roots add nothing.
 QList<DiscoveredLog> discoverLogs(const Roots& roots);
 // discoverLogs + parse, uncached.
 QList<Record> scan(const Roots& roots);
@@ -165,7 +174,7 @@ std::optional<qint64> modificationTimeNs(const QString& path);
 
 // MARK: - The launch ledger
 
-// An append-only record of every claude/codex process Cortland starts, with
+// An append-only record of every claude/codex/agy process Cortland starts, with
 // the directory it started in. It fills in the cwd of sessions whose log never
 // recorded one, which the scanner alone cannot recover.
 namespace ledger {
@@ -175,18 +184,18 @@ inline constexpr int kTrimTo = 1000;      // ...to this many newest entries
 inline constexpr qint64 kMatchWindowSecs = 180;
 
 struct Entry {
-    QString agent;  // "claude" or "codex"
+    QString agent;  // "claude", "codex", or "agy"
     QString cwd;
     QString branch;  // empty when unknown
     QDateTime timestamp;
     bool operator==(const Entry&) const = default;
 };
 
-// "claude"/"codex" from argv[0]'s basename, else empty.
+// "claude"/"codex"/"agy" from argv[0]'s basename, else empty.
 QString agentNameForCommand(const QStringList& argv);
 
 // Records a launch on a background thread (one at a time, in order) and returns
-// at once; a no-op for anything but claude/codex. Call it where a pane spawns
+// at once; a no-op for anything but claude/codex/agy. Call it where a pane spawns
 // its command.
 void record(const QStringList& argv, const QString& cwd, const QString& ledgerPath = {});
 // The synchronous core of record(), for tests: resolves the branch with
@@ -308,7 +317,8 @@ struct Turn {
 };
 
 QList<Turn> turns(const QString& logPath);
-// "You", "Claude"/"Codex", "› tool": the header the Mac preview puts on a turn.
+// "You", "Claude"/"Codex"/"Antigravity", "› tool": the header the Mac preview
+// puts on a turn.
 QString roleLabel(Role role, Agent agent);
 
 } // namespace transcript
@@ -349,7 +359,7 @@ private:
 // MARK: - Resuming
 
 struct ResumeCommand {
-    QStringList argv;          // ["claude", "--resume", id] or ["codex", "resume", id]
+    QStringList argv;          // ["claude", "--resume", id], ["codex", "resume", id], ["agy", "--conversation", id]
     QString workingDirectory;  // the session's cwd; empty means the caller picks
 };
 
@@ -421,7 +431,7 @@ public:
     explicit SessionTitleQueue(SessionIndex index, Titler titler = Titler(), QObject* parent = nullptr);
     ~SessionTitleQueue() override;
 
-    // Queues the records that want a title: Codex, no aiTitle, no
+    // Queues the records that want a title: Codex or agy, no aiTitle, no
     // generatedTitle, not yet attempted. Pass the visible rows.
     void enqueue(const QList<Record>& records);
     // Waits for queued work. For tests.

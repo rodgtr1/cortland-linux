@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Session Recall: every past Claude Code and Codex session on this machine,
+// Session Recall: every past Claude Code, Codex, and agy session on this machine,
 // newest first. Type to filter, Enter resumes the selected one in a new tab,
 // Ctrl+Enter previews its transcript, Esc closes. Deep searches inside the
 // transcripts too.
@@ -74,20 +74,20 @@ Popup {
                     } else if (event.key === Qt.Key_Escape) {
                         panel.close()
                         event.accepted = true
-                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_3) {
-                        // Ctrl+1/2/3 pick All / Claude / Codex, as ⌘1-3 on the Mac.
-                        recall.agentFilter = ["", "claude", "codex"][event.key - Qt.Key_1]
+                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_4) {
+                        // Ctrl+1/2/3 pick All / Claude / Codex, as ⌘1-3 on the Mac; Ctrl+4 agy.
+                        recall.agentFilter = ["", "claude", "codex", "agy"][event.key - Qt.Key_1]
                         list.currentIndex = 0
                         event.accepted = true
                     }
                 }
             }
 
-            // All | Claude | Codex
+            // All | Claude | Codex | Antigravity
             Row {
                 spacing: 2
                 Repeater {
-                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }]
+                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }, { key: "agy", label: "Antigravity" }]
                     delegate: Rectangle {
                         required property var modelData
                         readonly property bool on: recall.agentFilter === modelData.key
@@ -174,7 +174,7 @@ Popup {
                 anchors.centerIn: parent
                 visible: list.count === 0
                 text: recall.loading ? qsTr("Reading sessions…")
-                                     : recall.query.length > 0 ? "" : qsTr("No Claude Code or Codex sessions on this machine yet.")
+                                     : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, or agy sessions on this machine yet.")
                 color: appTheme.foreground
                 opacity: 0.55
             }

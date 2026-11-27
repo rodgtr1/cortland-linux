@@ -7,10 +7,54 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <algorithm>
 #include <limits>
 
 namespace sessionrecall {
+
+namespace {
+
+// What an agy step adds to search and the preview, by role: the typed prompt
+// (USER_EXPLICIT input only), the model's reply, and each tool call as its
+// name and command (or agy's one-line summary of it), never tool output.
+struct AgyStepText {
+    QString user, assistant;
+    QStringList tools;
+};
+
+AgyStepText agyStepText(const QJsonObject& step) {
+    AgyStepText out;
+    const QString type = step.value(QLatin1String("type")).toString();
+    if (type == QLatin1String("USER_INPUT")) {
+        if (step.value(QLatin1String("source")).toString() == QLatin1String("USER_EXPLICIT"))
+            out.user = detail::agyUserText(step.value(QLatin1String("content")).toString()).trimmed();
+    } else if (type == QLatin1String("PLANNER_RESPONSE")) {
+        out.assistant = step.value(QLatin1String("content")).toString();
+        for (const QJsonValue& v : step.value(QLatin1String("tool_calls")).toArray()) {
+            const QJsonObject call = v.toObject();
+            const QJsonObject args = call.value(QLatin1String("args")).toObject();
+            QStringList pieces{call.value(QLatin1String("name")).toString()};
+            if (const QJsonValue c = args.value(QLatin1String("CommandLine")); c.isString()) pieces << c.toString();
+            else if (const QJsonValue t = args.value(QLatin1String("toolSummary")); t.isString()) pieces << t.toString();
+            out.tools << pieces.join(QLatin1Char(' ')).trimmed();
+        }
+    }
+    return out;
+}
+
+// agy may write a step again as its status moves on; each step_index counts
+// once. False for a repeat.
+bool firstSighting(const QJsonObject& step, QSet<qint64>& seen) {
+    const QJsonValue index = step.value(QLatin1String("step_index"));
+    if (!index.isDouble()) return true;
+    const qint64 i = qint64(index.toDouble());
+    if (seen.contains(i)) return false;
+    seen.insert(i);
+    return true;
+}
+
+} // namespace
 
 // MARK: - Query
 
@@ -119,6 +163,13 @@ void collectContent(const QJsonValue& content, QStringList& lines) {
 }
 
 void appendText(const QJsonObject& object, QStringList& lines) {
+    if (detail::isAgyStep(object)) {
+        const AgyStepText t = agyStepText(object);
+        add(t.user, lines);
+        add(t.assistant, lines);
+        for (const QString& tool : t.tools) add(tool, lines);
+        return;
+    }
     const QString type = object.value(QLatin1String("type")).toString();
     // Claude: user and assistant turns carry a `message` with `content`.
     if (type == QLatin1String("user") || type == QLatin1String("assistant")) {
@@ -148,6 +199,7 @@ void appendText(const QJsonObject& object, QStringList& lines) {
 
 Extraction extract(const QString& path, qint64 byteBudget) {
     Extraction ex;
+    QSet<qint64> agySteps;
     // The budget doubles as the per-line ceiling, so a log written as one giant
     // record is dropped past the budget instead of assembled and then parsed.
     const bool opened = forEachLine(path, std::max<qint64>(byteBudget, 1),
@@ -156,7 +208,7 @@ Extraction extract(const QString& path, qint64 byteBudget) {
         if (cut) {
             ex.truncated = true;
         } else if (const auto object = detail::jsonObject(line)) {
-            appendText(*object, ex.lines);
+            if (!detail::isAgyStep(*object) || firstSighting(*object, agySteps)) appendText(*object, ex.lines);
         }
         if (ex.bytesRead >= byteBudget || cut) {
             ex.truncated = true;
@@ -347,6 +399,13 @@ void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns) {
 }
 
 void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
+    if (detail::isAgyStep(object)) {
+        const AgyStepText t = agyStepText(object);
+        addProse(t.user, Role::User, turns);
+        addProse(t.assistant, Role::Assistant, turns);
+        for (const QString& tool : t.tools) addTool(tool, turns);
+        return;
+    }
     const QString type = object.value(QLatin1String("type")).toString();
     if (type == QLatin1String("user") || type == QLatin1String("assistant")) {
         if (const QJsonValue m = object.value(QLatin1String("message")); m.isObject()) {
@@ -377,13 +436,14 @@ void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
 
 QList<Turn> turns(const QString& logPath) {
     QList<Turn> out;
+    QSet<qint64> agySteps;
     // No caps: the preview exists to read the whole session.
     forEachLine(logPath, std::numeric_limits<qint64>::max(), [&](const QByteArray& line, qint64, bool) {
         auto object = detail::jsonObject(line);
         // Invalid UTF-8 fails a strict parse; decoding lossily first (bad bytes
         // become U+FFFD) keeps the rest of the turn readable.
         if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
-        if (object) appendTurns(*object, out);
+        if (object && (!detail::isAgyStep(*object) || firstSighting(*object, agySteps))) appendTurns(*object, out);
         return true;
     });
     return out;
@@ -392,7 +452,10 @@ QList<Turn> turns(const QString& logPath) {
 QString roleLabel(Role role, Agent agent) {
     switch (role) {
     case Role::User: return QStringLiteral("You");
-    case Role::Assistant: return agent == Agent::Claude ? QStringLiteral("Claude") : QStringLiteral("Codex");
+    case Role::Assistant:
+        return agent == Agent::Claude  ? QStringLiteral("Claude")
+               : agent == Agent::Codex ? QStringLiteral("Codex")
+                                       : QStringLiteral("Antigravity");
     case Role::Tool: return QStringLiteral("› tool");
     }
     return {};

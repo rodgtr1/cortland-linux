@@ -19,8 +19,10 @@ enum class StartCheck { Ok, NoAgent, AgentBusy };
 // handoff would run anyway.
 StartCheck startCheck(const QString& agentState);
 
-// claude or codex, from the pane's reported model; unknown means claude.
-QString agentFor(const QString& model);
+// claude, codex, or agy. The pane's foreground program decides when it is one
+// of them, since agy can run Claude and GPT models too; otherwise the pane's
+// reported model does, and unknown means claude.
+QString agentFor(const QString& model, const QString& program = {});
 
 // The configured [handoff] prompt with {path} filled in (or the path
 // appended when the token is missing), or the default prompt.

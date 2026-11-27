@@ -26,4 +26,13 @@ bool isWrapper(const QString& collapsedText);
 // half a character behind. May return fewer than `n` code units.
 QString leftGraphemes(const QString& text, qsizetype n);
 
+// What the person typed in an agy USER_INPUT step: agy wraps it as
+// <USER_REQUEST>…</USER_REQUEST> followed by metadata blocks, so this is the
+// text between those tags, or the whole content when they're missing.
+QString agyUserText(const QString& content);
+
+// True for a line of an agy transcript (a step), whose shape is unlike
+// Claude's and Codex's: a top-level `type` beside a `step_index`.
+inline bool isAgyStep(const QJsonObject& object) { return object.contains(QLatin1String("step_index")); }
+
 } // namespace sessionrecall::detail

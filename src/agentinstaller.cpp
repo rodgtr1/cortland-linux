@@ -299,6 +299,8 @@ bool AgentInstaller::installAgy() {
     // tool events wrap theirs in a matcher group. There is no prompt-submit
     // hook, so PreInvocation, before each model call, marks the pane busy;
     // nor a permission or notification hook, so agy never reports `ready`.
+    // Its PreToolUse can allow or deny, so file edits take the edit gate,
+    // given the same 600 s human-review budget as Claude's.
     const QString status = shellQuotedIfNeeded(helper("cortland-agent-status"));
     const QString telemetry = shellQuotedIfNeeded(helper("cortland-telemetry")) + " agy";
     auto handler = [](const QString& command) { return QJsonObject{{"type", "command"}, {"command", command}}; };
@@ -308,7 +310,11 @@ bool AgentInstaller::installAgy() {
     file[kAgyHookSet] = QJsonObject{
         {"SessionStart", QJsonArray{handler(telemetry)}},
         {"PreInvocation", QJsonArray{handler(status + " busy")}},
-        {"PreToolUse", anyTool(status + " busy")},
+        {"PreToolUse", QJsonArray{anyTool(status + " busy").first(),
+                                  QJsonObject{{"matcher", "write_file|edit_file"},
+                                              {"hooks", QJsonArray{QJsonObject{{"type", "command"},
+                                                                               {"command", status + " edit-gate"},
+                                                                               {"timeout", 600}}}}}}},
         {"PostToolUse", anyTool(status + " busy")},
         {"Stop", QJsonArray{handler(status + " done"), handler(telemetry)}},
     };

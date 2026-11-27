@@ -470,7 +470,7 @@ Dialog {
                     ColumnLayout {
                         spacing: 6
                         Heading { text: qsTr("Agent integrations") }
-                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once.") }
+                        Help { text: qsTr("Installing adds Cortland's hooks to the agent's own settings, so its state, context usage, and cost show up live, and Claude Code's and agy's file edits can go through Cortland. The hooks stay silent when Cortland isn't running. Safe to run more than once.") }
                         Repeater {
                             model: agentInstaller.agents
                             delegate: RowLayout {

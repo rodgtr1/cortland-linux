@@ -8,8 +8,9 @@
 namespace shellintegration {
 namespace {
 
-// The approval-mode helper and claude/codex wrappers, shared by both shells.
-// Identical to the Mac app's, so an agent behaves the same on both.
+// The approval-mode helper and claude/codex/agy wrappers, shared by both
+// shells. claude and codex are identical to the Mac app's, so an agent behaves
+// the same on both; agy is Linux-only for now.
 const char* kWrappers = R"SH(
 # Resolve the approval mode at agent launch, not pane launch. Preferences writes
 # one data-only word atomically; the env value is a fallback if it is unreadable.
@@ -66,6 +67,24 @@ codex() {
         review) CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review command codex --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
         bypass) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox danger-full-access --ask-for-approval never "$@" ;;
         *) CORTLAND_ACTIVE_APPROVAL_REVIEWER=user command codex --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+    esac
+}
+
+# agy's out-of-the-box mode is its own Auto (an AI reviewer), so ask has to
+# choose Default explicitly; it has no --mode value, only the setting.
+agy() {
+    local arg mode
+    for arg in "$@"; do
+        case "$arg" in
+            --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) command agy "$@"; return ;;
+        esac
+    done
+    mode="$(__cortland_approval_mode)"
+    case "$mode" in
+        auto) command agy --mode accept-edits "$@" ;;
+        review) command agy --mode auto "$@" ;;
+        bypass) command agy --dangerously-skip-permissions "$@" ;;
+        *) command agy --settings '{"agentMode":""}' "$@" ;;
     esac
 }
 )SH";
@@ -241,6 +260,21 @@ case "$mode" in
 esac
 )SH";
 
+const char* kAgyShim = R"SH(
+for arg in "$@"; do
+    case "$arg" in
+        --mode|--mode=*|--dangerously-skip-permissions|--settings|--settings=*) exec agy "$@" ;;
+    esac
+done
+
+case "$mode" in
+    auto) exec agy --mode accept-edits "$@" ;;
+    review) exec agy --mode auto "$@" ;;
+    bypass) exec agy --dangerously-skip-permissions "$@" ;;
+    *) exec agy --settings '{"agentMode":""}' "$@" ;;
+esac
+)SH";
+
 bool writeFile(const QString& path, const QString& contents, bool executable = false) {
     QFile existing(path);
     if (existing.open(QIODevice::ReadOnly) && existing.readAll() == contents.toUtf8()) return true;
@@ -281,6 +315,7 @@ void install() {
     QDir().mkpath(shimDirectory());
     writeFile(shimDirectory() + "/claude", shim("claude", kClaudeShim), true);
     writeFile(shimDirectory() + "/codex", shim("codex", kCodexShim), true);
+    writeFile(shimDirectory() + "/agy", shim("agy", kAgyShim), true);
 }
 
 void prepare(const QString& program, QStringList& args, QStringList& environment) {

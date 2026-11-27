@@ -15,6 +15,10 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QUrl>
+#include <atomic>
 #include <QTextBoundaryFinder>
 #include <QThreadPool>
 #include <QTimeZone>
@@ -59,6 +63,14 @@ QString leftGraphemes(const QString& text, qsizetype n) {
     return text.left(std::max<qsizetype>(0, finder.position()));
 }
 
+QString agyUserText(const QString& content) {
+    const qsizetype open = content.indexOf(QLatin1String("<USER_REQUEST>"));
+    if (open < 0) return content;
+    const qsizetype start = open + 14;
+    const qsizetype close = content.indexOf(QLatin1String("</USER_REQUEST>"), start);
+    return content.mid(start, close < 0 ? -1 : close - start);
+}
+
 } // namespace detail
 
 using detail::collapse;
@@ -67,12 +79,18 @@ using detail::isWrapper;
 // MARK: - Record
 
 QString agentName(Agent agent) {
-    return agent == Agent::Claude ? QStringLiteral("claude") : QStringLiteral("codex");
+    switch (agent) {
+    case Agent::Claude: return QStringLiteral("claude");
+    case Agent::Codex: return QStringLiteral("codex");
+    case Agent::Agy: return QStringLiteral("agy");
+    }
+    return {};
 }
 
 std::optional<Agent> agentFromName(const QString& name) {
     if (name == QLatin1String("claude")) return Agent::Claude;
     if (name == QLatin1String("codex")) return Agent::Codex;
+    if (name == QLatin1String("agy")) return Agent::Agy;
     return std::nullopt;
 }
 
@@ -83,15 +101,18 @@ QString Record::displayTitle() const {
 }
 
 QStringList Record::resumeArgv() const {
-    // The verbs differ: Claude takes a flag, Codex a subcommand.
+    // The verbs differ: Claude and agy take a flag, Codex a subcommand.
     if (agent == Agent::Claude) return {QStringLiteral("claude"), QStringLiteral("--resume"), resumeId};
+    if (agent == Agent::Agy) return {QStringLiteral("agy"), QStringLiteral("--conversation"), resumeId};
     return {QStringLiteral("codex"), QStringLiteral("resume"), resumeId};
 }
 
 QVariantMap Record::toVariantMap() const {
     QVariantMap m{
         {QStringLiteral("agent"), agentName(agent)},
-        {QStringLiteral("agentName"), agent == Agent::Claude ? QStringLiteral("Claude") : QStringLiteral("Codex")},
+        {QStringLiteral("agentName"), agent == Agent::Claude  ? QStringLiteral("Claude")
+                                      : agent == Agent::Codex ? QStringLiteral("Codex")
+                                                              : QStringLiteral("Antigravity")},
         {QStringLiteral("cwd"), cwd},
         {QStringLiteral("repo"), repo},
         {QStringLiteral("sessionId"), sessionId},
@@ -110,7 +131,8 @@ QVariantMap Record::toVariantMap() const {
 }
 
 Roots Roots::forHome(const QString& home) {
-    return {home + QStringLiteral("/.claude/projects"), home + QStringLiteral("/.codex/sessions")};
+    return {home + QStringLiteral("/.claude/projects"), home + QStringLiteral("/.codex/sessions"),
+            home + QStringLiteral("/.gemini/antigravity-cli")};
 }
 
 QString defaultCacheDirectory(const QString& home) {
@@ -256,6 +278,53 @@ QStringList visibleEntries(const QString& dir, QDir::Filters filters) {
     return QDir(dir).entryList(filters | QDir::NoDotAndDotDot, QDir::Name);
 }
 
+// What agy's conversation index says about one conversation.
+struct AgySummary {
+    QString cwd;     // the first workspace, as a local path
+    QString title;   // agy's generated title; often empty
+    QString parent;  // the parent conversation of a subagent
+};
+
+// One row of <root>/conversation_summaries.db, opened read-only (agy may be
+// writing it; WAL lets a reader in). A private connection per call, because a
+// scan runs on worker threads and a QSqlDatabase belongs to one thread.
+std::optional<AgySummary> agySummary(const QString& root, const QString& conversationId) {
+    const QString dbPath = root + QStringLiteral("/conversation_summaries.db");
+    if (!QFileInfo(dbPath).isReadable()) return std::nullopt;
+    static std::atomic<int> serial{0};
+    const QString name = QStringLiteral("cortland-agy-%1").arg(serial++);
+    std::optional<AgySummary> out;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(QStringLiteral("QSQLITE"), name);
+        db.setDatabaseName(dbPath);
+        db.setConnectOptions(QStringLiteral("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=1000"));
+        if (db.open()) {
+            QSqlQuery q(db);
+            q.prepare(QStringLiteral("SELECT workspace_uris, title, parent_conversation_id FROM conversation_summaries "
+                                     "WHERE conversation_id = ?"));
+            q.addBindValue(conversationId);
+            if (q.exec() && q.next()) {
+                AgySummary s;
+                // workspace_uris is a JSON array of file:// URIs.
+                const QJsonArray uris = QJsonDocument::fromJson(q.value(0).toString().toUtf8()).array();
+                for (const QJsonValue& v : uris) {
+                    const QUrl url(v.toString());
+                    if (url.isLocalFile()) {
+                        s.cwd = url.toLocalFile();
+                        break;
+                    }
+                }
+                s.title = collapse(q.value(1).toString());
+                s.parent = q.value(2).toString();
+                out = s;
+            }
+            db.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(name);
+    return out;
+}
+
 void collectCodexLogs(const QString& dir, QStringList& out) {
     for (const QString& name : visibleEntries(dir, QDir::Files)) {
         if (name.startsWith(QLatin1String("rollout-")) && name.endsWith(QLatin1String(".jsonl")))
@@ -298,7 +367,9 @@ QString repoFromCwd(const QString& cwd) {
 }
 
 QString buildResumeCommand(Agent agent, const QString& resumeId, const QString& cwd) {
-    const QString verb = agent == Agent::Claude ? QStringLiteral("claude --resume") : QStringLiteral("codex resume");
+    const QString verb = agent == Agent::Claude ? QStringLiteral("claude --resume")
+                         : agent == Agent::Agy  ? QStringLiteral("agy --conversation")
+                                                : QStringLiteral("codex resume");
     // With no known cwd the person has to cd there themselves.
     if (cwd.isEmpty()) return verb + QLatin1Char(' ') + resumeId;
     return QStringLiteral("cd %1 && %2 %3").arg(cwd, verb, resumeId);
@@ -404,8 +475,42 @@ std::optional<Record> parseCodexRollout(const QString& path) {
                       title, QString(), path, isRootThread);
 }
 
+std::optional<Record> parseAgyTranscript(const QString& path) {
+    // .../<root>/brain/<conversation>/.system_generated/logs/transcript_full.jsonl
+    const QString conversationId = path.section(QLatin1Char('/'), -4, -4);
+    const QString root = path.section(QLatin1Char('/'), 0, -6);
+    std::optional<QString> title;
+    QDateTime timestamp;
+
+    const bool opened = forEachRecord(path, [&](const QJsonObject& step) {
+        if (!timestamp.isValid()) timestamp = timestampFrom(step.value(QLatin1String("created_at")));
+        // USER_EXPLICIT is typed; other sources are injected.
+        if (!title && step.value(QLatin1String("type")).toString() == QLatin1String("USER_INPUT") &&
+            step.value(QLatin1String("source")).toString() == QLatin1String("USER_EXPLICIT")) {
+            const QString candidate =
+                collapse(detail::agyUserText(step.value(QLatin1String("content")).toString()));
+            if (!isWrapper(candidate)) title = candidate;
+        }
+        return !(timestamp.isValid() && title);
+    });
+    if (!opened) return std::nullopt;
+    if (!timestamp.isValid()) timestamp = fileModificationDate(path);
+
+    const AgySummary summary = agySummary(root, conversationId).value_or(AgySummary());
+    // A subagent's conversation joins its parent's session, so dedupeSessions
+    // keeps the parent's row.
+    const bool isRoot = summary.parent.isEmpty();
+    return makeRecord(Agent::Agy, summary.cwd, isRoot ? conversationId : summary.parent, conversationId, timestamp,
+                      title, summary.title, path, isRoot);
+}
+
 std::optional<Record> parse(const DiscoveredLog& log) {
-    return log.agent == Agent::Claude ? parseClaudeSession(log.path) : parseCodexRollout(log.path);
+    switch (log.agent) {
+    case Agent::Claude: return parseClaudeSession(log.path);
+    case Agent::Codex: return parseCodexRollout(log.path);
+    case Agent::Agy: return parseAgyTranscript(log.path);
+    }
+    return std::nullopt;
 }
 
 QList<DiscoveredLog> discoverLogs(const Roots& roots) {
@@ -419,6 +524,15 @@ QList<DiscoveredLog> discoverLogs(const Roots& roots) {
     QStringList codex;
     collectCodexLogs(roots.codexSessions, codex);
     for (const QString& p : codex) logs.append({p, Agent::Codex});
+    // The transcript sits under a hidden directory, so it is named outright
+    // rather than listed.
+    if (!roots.agyRoot.isEmpty()) {
+        const QString brain = roots.agyRoot + QStringLiteral("/brain");
+        for (const QString& id : visibleEntries(brain, QDir::Dirs)) {
+            const QString p = brain + QLatin1Char('/') + id + QStringLiteral("/.system_generated/logs/transcript_full.jsonl");
+            if (QFileInfo(p).isFile()) logs.append({p, Agent::Agy});
+        }
+    }
     return logs;
 }
 
@@ -655,7 +769,8 @@ void append(const Entry& e, const QString& path) {
 QString agentNameForCommand(const QStringList& argv) {
     if (argv.isEmpty() || argv.first().isEmpty()) return {};
     const QString base = argv.first().section(QLatin1Char('/'), -1);
-    return base == QLatin1String("claude") || base == QLatin1String("codex") ? base : QString();
+    if (base == QLatin1String("claude") || base == QLatin1String("codex") || base == QLatin1String("agy")) return base;
+    return base == QLatin1String("antigravity") ? QStringLiteral("agy") : QString();
 }
 
 std::optional<Entry> recordSync(const QStringList& argv, const QString& cwd, const QString& ledgerPath,

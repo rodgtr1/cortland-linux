@@ -1,9 +1,10 @@
-// cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi) to
-// tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
-// Code file edit through Cortland's approval desk. docs/protocol.md §5–7.
+// cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy)
+// to tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
+// Code or agy file edit through Cortland's approval desk. docs/protocol.md
+// §5–7.
 //
 // A hook must never disrupt the agent: every failure exits 0 silently, and
-// the edit gate prints nothing when it can't get a decision, so Claude Code
+// the edit gate prints nothing when it can't get a decision, so the agent
 // falls back to its own permission prompt.
 
 #include "ipcclient.h"
@@ -86,11 +87,83 @@ QString expandTilde(const QString& p) {
     return p;
 }
 
-int runEditGate() {
-    const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+// One proposed edit in agent-neutral terms. Claude Code and agy name the
+// same things differently (protocol §6.1, §7.5).
+struct Proposal {
+    QString path;
+    bool write = false;    // the whole file is replaced with `content`
+    QString content;       // write
+    QString from, to;      // edit
+    bool replaceAll = false;
+    bool mustNotExist = false;  // an agy write without Overwrite
+    bool valid = false;
+};
+
+Proposal claudeProposal(const QJsonObject& payload) {
+    Proposal p;
     const QString tool = payload.value("tool_name").toString();
     const QJsonObject input = payload.value("tool_input").toObject();
-    QString path = expandTilde(input.value("file_path").toString());
+    p.path = input.value("file_path").toString();
+    if (tool == "Write") {
+        if (!input.value("content").isString()) return p;
+        p.write = true;
+        p.content = input.value("content").toString();
+    } else if (tool == "Edit") {
+        if (!input.value("new_string").isString()) return p;
+        p.from = input.value("old_string").toString();
+        p.to = input.value("new_string").toString();
+        p.replaceAll = input.value("replace_all").toBool();
+    } else {
+        return p;
+    }
+    p.valid = true;
+    return p;
+}
+
+// agy: {"toolCall":{"name":"write_file","args":{"Path","Content","Overwrite"}}}
+// or {"name":"edit_file","args":{"Path","Target","Replacement","AllowMultiple"}}.
+Proposal agyProposal(const QJsonObject& payload) {
+    Proposal p;
+    const QJsonObject call = payload.value("toolCall").toObject();
+    const QString tool = call.value("name").toString();
+    const QJsonObject args = call.value("args").toObject();
+    p.path = args.value("Path").toString();
+    if (tool == "write_file") {
+        if (!args.value("Content").isString()) return p;
+        p.write = true;
+        p.content = args.value("Content").toString();
+        p.mustNotExist = !args.value("Overwrite").toBool();
+    } else if (tool == "edit_file") {
+        if (!args.value("Replacement").isString()) return p;
+        p.from = args.value("Target").toString();
+        p.to = args.value("Replacement").toString();
+        p.replaceAll = args.value("AllowMultiple").toBool();
+    } else {
+        return p;
+    }
+    p.valid = true;
+    return p;
+}
+
+void printDecision(bool agy, bool accepted, const QString& reason) {
+    // Claude Code wants hookSpecificOutput; agy a bare decision.
+    const QJsonObject decision =
+        agy ? QJsonObject{{"decision", accepted ? "allow" : "deny"}, {"reason", reason}}
+            : QJsonObject{{"hookSpecificOutput", QJsonObject{{"hookEventName", "PreToolUse"},
+                                                             {"permissionDecision", accepted ? "allow" : "deny"},
+                                                             {"permissionDecisionReason", reason}}}};
+    const QByteArray out = QJsonDocument(decision).toJson(QJsonDocument::Compact);
+    fwrite(out.constData(), 1, size_t(out.size()), stdout);
+    fputc('\n', stdout);
+}
+
+int runEditGate() {
+    const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    // agy's payload is camelCase and carries the call as toolCall.
+    const bool agy = payload.value("toolCall").isObject();
+    const Proposal proposal = agy ? agyProposal(payload) : claudeProposal(payload);
+    if (!proposal.valid) return 0;
+    QString path = expandTilde(proposal.path);
     if (path.isEmpty()) return 0;
     if (!path.startsWith('/')) {
         const QString cwd = payload.value("cwd").toString();
@@ -100,6 +173,9 @@ int runEditGate() {
 
     QString oldText;
     QFile file(path);
+    // agy refuses a write over an existing file without Overwrite; nothing to
+    // review there.
+    if (proposal.mustNotExist && file.exists()) return 0;
     if (file.exists()) {
         if (file.size() > kMaxBodyBytes || !file.open(QIODevice::ReadOnly)) return 0;
         const QByteArray data = file.readAll();
@@ -110,18 +186,13 @@ int runEditGate() {
     }
 
     QString newText;
-    if (tool == "Write") {
-        if (!input.value("content").isString()) return 0;
-        newText = input.value("content").toString();
-    } else if (tool == "Edit") {
-        const QString from = input.value("old_string").toString();
-        const QString to = input.value("new_string").toString();
-        if (from.isEmpty() || !input.value("new_string").isString() || !oldText.contains(from)) return 0;
-        newText = oldText;
-        if (input.value("replace_all").toBool()) newText.replace(from, to);
-        else newText.replace(newText.indexOf(from), from.size(), to);
+    if (proposal.write) {
+        newText = proposal.content;
     } else {
-        return 0;
+        if (proposal.from.isEmpty() || !oldText.contains(proposal.from)) return 0;
+        newText = oldText;
+        if (proposal.replaceAll) newText.replace(proposal.from, proposal.to);
+        else newText.replace(newText.indexOf(proposal.from), proposal.from.size(), proposal.to);
     }
     if (oldText == newText || (oldText.isEmpty() && newText.isEmpty()) || newText.toUtf8().size() > kMaxBodyBytes)
         return 0;
@@ -138,13 +209,7 @@ int runEditGate() {
                  : QStringLiteral("The user rejected this edit to %1 in Cortland's review panel. Ask the user how "
                                   "to proceed instead of retrying the same edit.")
                        .arg(QFileInfo(path).fileName());
-    const QJsonObject decision{{"hookSpecificOutput",
-                                QJsonObject{{"hookEventName", "PreToolUse"},
-                                            {"permissionDecision", accepted ? "allow" : "deny"},
-                                            {"permissionDecisionReason", reason}}}};
-    const QByteArray out = QJsonDocument(decision).toJson(QJsonDocument::Compact);
-    fwrite(out.constData(), 1, size_t(out.size()), stdout);
-    fputc('\n', stdout);
+    printDecision(agy, accepted, reason);
     return 0;
 }
 

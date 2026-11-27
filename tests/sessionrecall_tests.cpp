@@ -11,6 +11,9 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTest>
 #include <atomic>
@@ -111,6 +114,58 @@ class SessionRecallTests : public QObject {
                                QJsonObject{{"type", "event_msg"},
                                            {"payload", QJsonObject{{"type", "user_message"}, {"message", title}}}}}));
         return path;
+    }
+
+    // An agy conversation: its transcript under brain/<id>/.system_generated,
+    // and, when `cwd` is set, its row in conversation_summaries.db (agy's real
+    // schema, trimmed to the columns Cortland reads).
+    QString writeAgyConversation(const QString& id, const QByteArray& transcript, const QString& cwd = {},
+                                 const QString& title = {}, const QString& parent = {}) {
+        const QString root = tmp("home/.gemini/antigravity-cli");
+        const QString path = root + "/brain/" + id + "/.system_generated/logs/transcript_full.jsonl";
+        writeFile(path, transcript);
+        if (!cwd.isEmpty()) {
+            const QString name = "agy-fixture-" + id;
+            {
+                QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", name);
+                db.setDatabaseName(root + "/conversation_summaries.db");
+                if (!db.open()) qFatal("could not open the agy fixture db");
+                QSqlQuery q(db);
+                q.exec("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text NOT NULL "
+                       "DEFAULT '', workspace_uris text NOT NULL, parent_conversation_id text NOT NULL DEFAULT '', "
+                       "PRIMARY KEY (conversation_id))");
+                q.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)");
+                q.addBindValue(id);
+                // A null QString binds as SQL NULL; agy's columns are NOT NULL.
+                q.addBindValue(title.isEmpty() ? QStringLiteral("") : title);
+                q.addBindValue(QString("[\"file://%1\"]").arg(cwd));
+                q.addBindValue(parent.isEmpty() ? QStringLiteral("") : parent);
+                if (!q.exec()) qFatal("could not insert the agy fixture row: %s", qPrintable(q.lastError().text()));
+                db.close();
+            }
+            QSqlDatabase::removeDatabase(name);
+        }
+        return path;
+    }
+
+    static QByteArray agyTranscript(const QString& prompt) {
+        return jsonl({QJsonObject{{"step_index", 0}, {"source", "USER_EXPLICIT"}, {"type", "USER_INPUT"},
+                                  {"created_at", "2026-11-27T18:03:32Z"},
+                                  {"content", "<USER_REQUEST>\n" + prompt +
+                                                  "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: "
+                                                  "x\n</ADDITIONAL_METADATA>"}},
+                      QJsonObject{{"step_index", 1}, {"source", "MODEL"}, {"type", "PLANNER_RESPONSE"},
+                                  {"model", "gemini-4-neon"}, {"input_tokens", 10}, {"output_tokens", 2},
+                                  {"tool_calls", QJsonArray{QJsonObject{
+                                                     {"name", "run_command"},
+                                                     {"args", QJsonObject{{"CommandLine", "make check"},
+                                                                          {"toolSummary", "Run the checks"}}}}}}},
+                      QJsonObject{{"step_index", 2}, {"source", "MODEL"}, {"type", "GENERIC"},
+                                  {"content", "SECRET TOOL OUTPUT"}},
+                      QJsonObject{{"step_index", 3}, {"source", "MODEL"}, {"type", "PLANNER_RESPONSE"},
+                                  {"content", "All checks pass."}},
+                      QJsonObject{{"step_index", 3}, {"source", "MODEL"}, {"type", "PLANNER_RESPONSE"},
+                                  {"content", "All checks pass."}}});
     }
 
     Roots roots() const { return Roots::forHome(tmp("home")); }
@@ -444,6 +499,73 @@ private slots:
     void claudeResumeArgv() {
         QCOMPARE(makeRecord(Agent::Claude, "/Users/dev/repo", "t", {}, "abc-123").resumeArgv(),
                  QStringList({"claude", "--resume", "abc-123"}));
+    }
+
+    void agyResumeArgv() {
+        const Record r = makeRecord(Agent::Agy, "/Users/dev/repo", "t", {}, "0b6f3c1e");
+        QCOMPARE(r.resumeArgv(), QStringList({"agy", "--conversation", "0b6f3c1e"}));
+        QCOMPARE(scanner::buildResumeCommand(Agent::Agy, "0b6f3c1e", "/r"), QString("cd /r && agy --conversation 0b6f3c1e"));
+        QCOMPARE(r.toVariantMap().value("agentName").toString(), QString("Antigravity"));
+        QCOMPARE(agentFromName("agy"), std::optional<Agent>(Agent::Agy));
+    }
+
+    // MARK: - agy (Antigravity)
+
+    void agyConversationReadsPromptTimeAndSummary() {
+        writeAgyConversation("c1", agyTranscript("Fix the flaky test"), "/home/t/Repos/neon app", "Flaky test fix");
+        const QList<Record> records = scanner::scan(roots());
+        QCOMPARE(records.size(), 1);
+        const Record& r = records.first();
+        QCOMPARE(r.agent, Agent::Agy);
+        QCOMPARE(r.title, QString("Fix the flaky test"));  // unwrapped from <USER_REQUEST>
+        QCOMPARE(r.aiTitle, QString("Flaky test fix"));    // agy's own title wins the row
+        QCOMPARE(r.cwd, QString("/home/t/Repos/neon app")); // decoded from the file:// URI
+        QCOMPARE(r.repo, QString("neon app"));
+        QCOMPARE(r.sessionId, QString("c1"));
+        QCOMPARE(r.resumeId, QString("c1"));
+        QCOMPARE(r.timestamp, QDateTime(QDate(2026, 11, 27), QTime(18, 3, 32), QTimeZone::UTC));
+        QVERIFY(r.isRootThread);
+        // Cached and reloaded unchanged, agent included.
+        QCOMPARE(refresh(), records);
+        QCOMPARE(cache::load(cachePath()).first().record.agent, Agent::Agy);
+    }
+
+    void agyWithoutItsIndexStillListsTheSession() {
+        writeAgyConversation("c2", agyTranscript("Explain the build"));
+        const QList<Record> records = scanner::scan(roots());
+        QCOMPARE(records.size(), 1);
+        QCOMPARE(records.first().title, QString("Explain the build"));
+        QVERIFY(records.first().cwd.isEmpty());  // the launch ledger may fill it in
+    }
+
+    void agySubagentJoinsItsParentsSession() {
+        writeAgyConversation("parent", agyTranscript("Plan the work"), "/r");
+        writeAgyConversation("child", agyTranscript("Do a part"), "/r", {}, "parent");
+        QList<Record> records = scanner::scan(roots());
+        QCOMPARE(records.size(), 2);
+        const QList<Record> sessions = query::dedupeSessions(records);
+        QCOMPARE(sessions.size(), 1);
+        QCOMPARE(sessions.first().resumeId, QString("parent"));
+    }
+
+    void agyFilterAndLedger() {
+        writeAgyConversation("c3", agyTranscript("hello"), "/r");
+        writeClaudeLog("p", "s1", "/r", "hi");
+        QCOMPARE(query::run(scanner::scan(roots()), Agent::Agy).size(), 1);
+        QCOMPARE(ledger::agentNameForCommand({"/usr/bin/agy", "-p", "x"}), QString("agy"));
+        QCOMPARE(ledger::agentNameForCommand({"antigravity"}), QString("agy"));
+    }
+
+    void agySearchAndPreviewSkipToolOutputAndRepeats() {
+        const QString path = writeAgyConversation("c4", agyTranscript("Fix the flaky test"), "/r");
+        const QStringList lines = body::extract(path).lines;
+        QCOMPARE(lines, QStringList({"fix the flaky test", "run_command make check", "all checks pass."}));
+        const QList<transcript::Turn> turns = transcript::turns(path);
+        QCOMPARE(turns.size(), 3);  // step 3, written twice, shows once
+        QCOMPARE(turns[0], (transcript::Turn{transcript::Role::User, "Fix the flaky test"}));
+        QCOMPARE(turns[1], (transcript::Turn{transcript::Role::Tool, "run_command make check"}));
+        QCOMPARE(turns[2], (transcript::Turn{transcript::Role::Assistant, "All checks pass."}));
+        QCOMPARE(transcript::roleLabel(transcript::Role::Assistant, Agent::Agy), QString("Antigravity"));
     }
 
     void codexResumeArgv() {

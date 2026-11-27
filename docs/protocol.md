@@ -1179,6 +1179,24 @@ bound. When it expires, Claude kills the hook and falls back to its own prompt.
 - **Timeouts.** The server has none. Claude's hook timeout is 600 s and Pi's
   socket timeout is 600 s.
 
+### 6.4 agy: `cortland-agent-status edit-gate`
+
+**[linux]** The same command as §6.1. It tells agy's payload from Claude's by
+its `toolCall` object, and it gates `write_file` (`Path`, `Content`,
+`Overwrite`) and `edit_file` (`Path`, `Target`, `Replacement`,
+`AllowMultiple`). They map onto §6.1's Write and Edit rules: `Target` is
+`old_string`, `Replacement` is `new_string`, `AllowMultiple` is
+`replace_all`, and a relative `Path` joins the payload's `cwd`. A
+`write_file` without `Overwrite` over an existing file fails open, because agy
+refuses it anyway. The reply is one line:
+
+```json
+{"decision":"allow","reason":"Approved in Cortland"}
+{"decision":"deny","reason":"The user rejected this edit to a.txt in Cortland's review panel. Ask the user how to proceed instead of retrying the same edit."}
+```
+
+Empty output is the fail-open path: agy's own permission flow decides.
+
 ---
 
 ## 7. Hook contract (Claude Code, Codex, Pi, agy)
@@ -1341,8 +1359,34 @@ accepted. stdin is camelCase JSON: `conversationId`, `transcriptPath`,
 `hookEventName`, `cwd`, `modelName`, `workspacePaths`, and per-event fields
 (`toolCall`, `stepIdx`, `terminationReason`, …).
 
-`PreToolUse` can answer `{"decision": "allow"|"deny"|"ask"|"force_ask"}`,
-so an edit gate is possible; none is installed yet.
+`PreToolUse` can answer `{"decision": "allow"|"deny"|"ask"|"force_ask"}`, so
+agy file edits take the edit gate (§6.4): a second `PreToolUse` group,
+`{"matcher": "write_file|edit_file", "hooks": [{"type": "command", "command":
+"<bin>/cortland-agent-status edit-gate", "timeout": 600}]}`.
+
+**Approval modes** (the `agy()` wrapper and the `agy` worker shim). agy's
+out-of-the-box mode is its own Auto, an AI reviewer, so `ask` has to choose
+Default explicitly, and Default has no `--mode` value:
+
+| Cortland mode | agy arguments |
+|---|---|
+| `ask` | `--settings '{"agentMode":""}'` (session-only; Default asks before edits) |
+| `auto` | `--mode accept-edits` |
+| `review` | `--mode auto` |
+| `bypass` | `--dangerously-skip-permissions` |
+
+An argument of the caller's own `--mode`, `--settings`, or
+`--dangerously-skip-permissions` leaves the command as given.
+
+**Session Recall.** Each conversation is one row, read from
+`<root>/brain/<id>/.system_generated/logs/transcript_full.jsonl`: the first
+`USER_EXPLICIT` input (unwrapped from `<USER_REQUEST>`) is the title and the
+first `created_at` the time. The cwd (the first `file://` in
+`workspace_uris`), agy's own title, and `parent_conversation_id` come from
+`<root>/conversation_summaries.db`, opened read-only through Qt's SQLite
+driver; without it the row still lists, cwd unknown. A subagent conversation
+takes its parent's session id and is not a root, so it folds into the parent's
+row. Resume is `agy --conversation <id>`.
 
 The transcript (`~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl`)
 is a line per step. Each model call is a `PLANNER_RESPONSE` step carrying
@@ -1368,7 +1412,7 @@ terminal library's default environment:
 | `CORTLAND_SOCKET_PATH` | `$HOME/.config/cortland/cortland.sock` | All clients |
 | `CORTLAND_APPROVAL_MODE` | Always `ask`. This is the fail-closed fallback. | Shell wrappers and shims |
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`, or the legacy `claude-auto`, which means `review`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
-| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude` and `codex` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
+| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, and `agy` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
 Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's

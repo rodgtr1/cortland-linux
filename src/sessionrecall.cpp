@@ -239,7 +239,7 @@ SessionTitleQueue::~SessionTitleQueue() {
 
 void SessionTitleQueue::enqueue(const QList<Record>& records) {
     for (const Record& r : records) {
-        if (r.agent != Agent::Codex || !r.aiTitle.isEmpty() || !r.generatedTitle.isEmpty() ||
+        if (r.agent == Agent::Claude || !r.aiTitle.isEmpty() || !r.generatedTitle.isEmpty() ||
             m_attempted.contains(r.logPath))
             continue;
         // Attempted once whether it works or not, so a stopped Ollama or a
