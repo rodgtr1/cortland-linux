@@ -136,6 +136,7 @@ std::optional<TranscriptUsage> TranscriptUsage::fromJsonString(const QByteArray&
 Agent agentFromName(const QString& name) {
     if (name == QLatin1StringView("codex")) return Agent::Codex;
     if (name == QLatin1StringView("pi")) return Agent::Pi;
+    if (name == QLatin1StringView("agy")) return Agent::Agy;
     return Agent::Claude;
 }
 
@@ -151,6 +152,7 @@ void TranscriptAggregator::addLine(QByteArrayView line) {
     case Agent::Claude: addClaude(doc.object()); break;
     case Agent::Codex: addCodex(doc.object()); break;
     case Agent::Pi: addPi(doc.object()); break;
+    case Agent::Agy: addAgy(doc.object()); break;
     }
 }
 
@@ -281,6 +283,37 @@ void TranscriptAggregator::addPi(const QJsonObject& object) {
     }
 }
 
+void TranscriptAggregator::addAgy(const QJsonObject& object) {
+    // agy's transcript_full.jsonl is a line per step. A step that is written
+    // again (its status moving on) keeps its step_index, so each index counts
+    // once. A step without one can't be matched up and counts every time.
+    const QJsonValue index = object.value("step_index");
+    if (index.isDouble()) {
+        if (m_seenAgySteps.contains(toCount(index))) return;
+    }
+    const auto type = stringValue(object.value("type"));
+    // USER_EXPLICIT is what the person typed; other sources are injected.
+    if (type == QStringLiteral("USER_INPUT")) {
+        if (object.value("source") != QJsonValue(QStringLiteral("USER_EXPLICIT"))) return;
+        if (index.isDouble()) m_seenAgySteps.insert(toCount(index));
+        ++m_usage.userPrompts;
+        return;
+    }
+    // Each model call is a PLANNER_RESPONSE carrying its own usage.
+    // input_tokens is fresh input, with cache reads counted separately.
+    if (type != QStringLiteral("PLANNER_RESPONSE") || !object.contains("input_tokens")) return;
+    if (index.isDouble()) m_seenAgySteps.insert(toCount(index));
+    ++m_usage.assistantResponses;
+    if (const auto model = stringValue(object.value("model"))) m_usage.model = model;
+    const qint64 input = toCount(object.value("input_tokens"));
+    const qint64 cacheRead = toCount(object.value("cache_read_tokens"));
+    m_usage.inputTokens += input;
+    m_usage.outputTokens += toCount(object.value("output_tokens"));
+    m_usage.cacheReadTokens += cacheRead;
+    // The last call's full input footprint is the context size.
+    m_usage.contextTokens = input + cacheRead;
+}
+
 TranscriptUsage TranscriptAggregator::result() const {
     TranscriptUsage result = m_usage;
     switch (m_agent) {
@@ -306,6 +339,8 @@ TranscriptUsage TranscriptAggregator::result() const {
         break;
     case Agent::Pi:
         if (m_piSawCost) result.reportedCostUSD = m_piCost;
+        break;
+    case Agent::Agy:
         break;
     }
     return result;
@@ -470,6 +505,8 @@ qint64 contextWindowTokens(const std::optional<QString>& model, qint64 occupancy
                                           [&](const char* p) { return id.startsWith(QLatin1StringView(p)); });
         if (!standard) return kExtendedContextWindow;
     }
+    // Gemini models run a 1M window (Gemini 4 Neon's model card says so).
+    if (id.startsWith(QLatin1StringView("gemini-"))) return kExtendedContextWindow;
     if (id.contains(QLatin1StringView("1m"))) return kExtendedContextWindow;
     // Past 200k the session must be running the extended window.
     return occupancy > kStandardContextWindow ? kExtendedContextWindow : kStandardContextWindow;

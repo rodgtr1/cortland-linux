@@ -95,7 +95,7 @@ int main(int argc, char* argv[]) {
     QCommandLineOption dirOpt({"d", "working-directory"}, "Start the first pane in DIR.", "dir");
     QCommandLineOption scriptOpt("script", "Drive the window with a test script (developer option).", "file");
     QCommandLineOption hooksOpt("install-agent-hooks",
-                                "Install Cortland's hooks for each agent CLI found (claude, codex, pi), then exit.");
+                                "Install Cortland's hooks for each agent CLI found (claude, codex, pi, agy), then exit.");
     parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt});
 
     // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
@@ -123,7 +123,7 @@ int main(int argc, char* argv[]) {
     AgentInstaller agentInstaller;
     if (parser.isSet(hooksOpt)) {
         int failures = 0;
-        for (const QString& agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")}) {
+        for (const QString& agent : AgentInstaller::agentIds()) {
             if (!agentInstaller.detected(agent)) {
                 printf("%s: not detected, skipped\n", qPrintable(agent));
                 continue;

@@ -52,11 +52,13 @@ QString expandTilde(const QString& path) {
 }
 
 // Claude Code sends transcript_path. Codex sends that or
-// agent_transcript_path. An empty transcript_path does not fall back to the
-// other key, which matches the Mac helper.
+// agent_transcript_path, and agy sends camelCase transcriptPath. An empty
+// transcript_path does not fall back to the other keys, which matches the Mac
+// helper.
 std::optional<QString> transcriptPath(const QJsonObject& payload) {
     QJsonValue value = payload.value("transcript_path");
     if (!value.isString()) value = payload.value("agent_transcript_path");
+    if (!value.isString()) value = payload.value("transcriptPath");
     if (!value.isString() || value.toString().isEmpty()) return std::nullopt;
     return expandTilde(value.toString());
 }
@@ -75,7 +77,10 @@ int main(int argc, char** argv) {
 
     const auto payload = hookPayload();
     if (!payload) return 0;
-    const bool isSessionStart = payload->value("hook_event_name").toString() == QLatin1StringView("SessionStart");
+    // agy names the event in camelCase, as it does every payload key.
+    const QJsonValue event = payload->contains("hook_event_name") ? payload->value("hook_event_name")
+                                                                  : payload->value("hookEventName");
+    const bool isSessionStart = event.toString() == QLatin1StringView("SessionStart");
 
     std::optional<telemetry::TranscriptUsage> usage;
     if (const auto path = transcriptPath(*payload)) usage = telemetry::aggregateFile(agent, *path);

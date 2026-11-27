@@ -75,9 +75,9 @@ struct TranscriptUsage {
 
 // ---- Transcript parsing -------------------------------------------------------
 
-enum class Agent { Claude, Codex, Pi };
+enum class Agent { Claude, Codex, Pi, Agy };
 
-// "codex" and "pi" pick their parsers. Anything else, including an empty
+// "codex", "pi" and "agy" pick their parsers. Anything else, including an empty
 // string, means Claude, as the helper's argv[1] does.
 Agent agentFromName(const QString& name);
 
@@ -97,6 +97,7 @@ private:
     void addClaude(const QJsonObject& object);
     void addCodex(const QJsonObject& object);
     void addPi(const QJsonObject& object);
+    void addAgy(const QJsonObject& object);
 
     Agent m_agent;
     TranscriptUsage m_usage;
@@ -109,6 +110,8 @@ private:
     // Pi: the sum of its own per-turn costs, reported only if any turn had one.
     double m_piCost = 0;
     bool m_piSawCost = false;
+    // Agy: step indexes already counted.
+    QSet<qint64> m_seenAgySteps;
 };
 
 // Aggregates newline-separated transcript text held in memory.
@@ -167,7 +170,7 @@ inline constexpr qint64 kExtendedContextWindow = 1'000'000;
 
 // Best guess at the window size for `model` at the current occupancy. Claude
 // ids default to 1M, apart from Haiku 4.5 and models older than 4.6, which
-// default to 200k like non-Claude models do. A 200k default becomes 1M when
+// default to 200k like most non-Claude models do. Gemini ids default to 1M. A 200k default becomes 1M when
 // the id mentions "1m" or occupancy has already passed 200k.
 qint64 contextWindowTokens(const std::optional<QString>& model, qint64 occupancy);
 

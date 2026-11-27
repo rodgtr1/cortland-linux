@@ -840,6 +840,60 @@ private slots:
         QCOMPARE(QString::fromUtf8(codex.readAll()), codexBefore);
     }
 
+    void installerWritesAgyHooks() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+        AgentInstaller installer(home, helpers);
+        // ~/.gemini alone is the retired Gemini CLI, which agy doesn't read.
+        QDir().mkpath(home + "/.gemini");
+        QVERIFY(!installer.detected("agy"));
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        QVERIFY(installer.detected("agy"));
+        QVERIFY(!installer.installed("agy"));
+
+        // Someone else's hook set in the same file survives.
+        const QString path = home + "/.gemini/config/hooks.json";
+        write(path, R"({"mine": {"Stop": [{"type": "command", "command": "notify-send hi"}]}})");
+        QVERIFY(installer.install("agy"));
+        QVERIFY(installer.installed("agy"));
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonObject file = QJsonDocument::fromJson(f.readAll()).object();
+        QCOMPARE(file.value("mine").toObject().value("Stop").toArray().size(), 1);
+        const QJsonObject ours = file.value("cortland").toObject();
+        const QString status = home + "/.local/bin/cortland-agent-status";
+        const QString telemetry = home + "/.local/bin/cortland-telemetry agy";
+        auto command = [](const QJsonValue& handler) { return handler.toObject().value("command").toString(); };
+        // Flat handler lists, except the tool events' matcher groups.
+        QCOMPARE(command(ours.value("PreInvocation").toArray()[0]), status + " busy");
+        QCOMPARE(command(ours.value("SessionStart").toArray()[0]), telemetry);
+        const QJsonArray stop = ours.value("Stop").toArray();
+        QCOMPARE(stop.size(), 2);
+        QCOMPARE(command(stop[0]), status + " done");
+        QCOMPARE(command(stop[1]), telemetry);
+        for (const char* event : {"PreToolUse", "PostToolUse"}) {
+            const QJsonObject group = ours.value(event).toArray()[0].toObject();
+            QCOMPARE(group.value("matcher").toString(), QString("*"));
+            QCOMPARE(command(group.value("hooks").toArray()[0]), status + " busy");
+        }
+        QVERIFY(QFileInfo::exists(home + "/.gemini/config/skills/cortland-panes/SKILL.md"));
+
+        // A second install, and a launch refresh, change nothing.
+        const QDateTime before = QFileInfo(path).lastModified();
+        QTest::qWait(20);
+        QVERIFY(installer.install("agy"));
+        installer.refresh();
+        QCOMPARE(QFileInfo(path).lastModified(), before);
+
+        // A hooks.json that isn't an object is left alone.
+        write(path, "[1, 2");
+        QVERIFY(!installer.install("agy"));
+        QVERIFY(!installer.lastError().isEmpty());
+    }
+
     void installerLeavesBrokenSettingsAlone() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";

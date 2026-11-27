@@ -1021,7 +1021,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         w.status = "starting";
         // An agent starts with Cortland's brief as its prompt: who it is, the
         // request verbatim, its part, and how to ask and report.
-        static const QStringList agents = {"claude", "codex", "pi", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"};
+        static const QStringList agents = {"claude", "codex", "pi", "agy", "antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"};
         const bool isAgent = agents.contains(QFileInfo(argv.first()).fileName());
         const bool brief = r.contains("brief") ? r.value("brief").toBool() : isAgent;
         if (brief) {

@@ -4,8 +4,9 @@
 #include <QString>
 #include <QVariantList>
 
-// Wires Claude Code, Codex, and Pi to Cortland: the status and telemetry
-// hooks, Claude Code's edit gate, and Pi's extension (docs/protocol.md §7).
+// Wires Claude Code, Codex, Pi, and Antigravity (agy, Google's Gemini CLI) to
+// Cortland: the status and telemetry hooks, Claude Code's edit gate, and Pi's
+// extension (docs/protocol.md §7).
 // The same entries as the Mac app's installer, pointing at helpers copied to
 // ~/.local/bin.
 //
@@ -28,7 +29,9 @@ public:
     QVariantList agents() const;
     QString lastError() const { return m_lastError; }
 
-    // Installs one agent's integration ("claude", "codex", "pi"); false with
+    // Every agent id the installer knows, in Preferences order.
+    static QStringList agentIds();
+    // Installs one agent's integration (one of agentIds()); false with
     // lastError set on failure.
     Q_INVOKABLE bool install(const QString& agent);
     bool detected(const QString& agent) const;
@@ -48,6 +51,7 @@ private:
     bool installClaude();
     bool installCodex();
     bool installPi();
+    bool installAgy();
     // The cortland-panes skill, which teaches the agent to drive panes
     // through cortland-ctl and the MCP tools. A refresh only updates a copy
     // that is already there.

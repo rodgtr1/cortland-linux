@@ -15,6 +15,10 @@ namespace {
 
 const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"};
 
+// The block of ~/.gemini/config/hooks.json that Cortland owns. Antigravity's
+// file holds named hook sets side by side, so Cortland rewrites only its own.
+const QString kAgyHookSet = QStringLiteral("cortland");
+
 // The status hooks, the same table as the Mac installer (protocol §7).
 struct Hook {
     const char* event;
@@ -82,6 +86,8 @@ void addClaudeHook(QJsonObject& hooks, const QString& event, const QString& comm
 AgentInstaller::AgentInstaller(const QString& home, const QString& helperSource, QObject* parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_helperSource(helperSource) {}
 
+QStringList AgentInstaller::agentIds() { return {"claude", "codex", "pi", "agy"}; }
+
 QString AgentInstaller::binDirectory() const { return m_home + "/.local/bin"; }
 
 QString AgentInstaller::helper(const QString& name) const { return binDirectory() + "/" + name; }
@@ -95,6 +101,8 @@ bool AgentInstaller::detected(const QString& agent) const {
     if (agent == "claude") return QFileInfo(m_home + "/.claude").isDir();
     if (agent == "codex") return QFileInfo(m_home + "/.codex").isDir();
     if (agent == "pi") return QFileInfo(m_home + "/.pi").isDir();
+    // ~/.gemini alone could be the retired Gemini CLI, which agy doesn't read.
+    if (agent == "agy") return QFileInfo(m_home + "/.gemini/antigravity-cli").isDir();
     return false;
 }
 
@@ -102,12 +110,17 @@ bool AgentInstaller::installed(const QString& agent) const {
     if (agent == "claude") return readText(m_home + "/.claude/settings.json").contains("cortland-agent-status");
     if (agent == "codex") return readText(m_home + "/.codex/config.toml").contains("cortland-agent-status");
     if (agent == "pi") return QFileInfo::exists(m_home + "/.pi/agent/extensions/cortland-status.ts");
+    if (agent == "agy") {
+        const QJsonObject hooks = QJsonDocument::fromJson(readText(m_home + "/.gemini/config/hooks.json").toUtf8()).object();
+        return QJsonDocument(hooks.value(kAgyHookSet).toObject()).toJson().contains("cortland-agent-status");
+    }
     return false;
 }
 
 QVariantList AgentInstaller::agents() const {
     QVariantList out;
-    for (const auto& [id, name] : {std::pair{"claude", "Claude Code"}, {"codex", "Codex"}, {"pi", "Pi"}})
+    for (const auto& [id, name] :
+         {std::pair{"claude", "Claude Code"}, {"codex", "Codex"}, {"pi", "Pi"}, {"agy", "Antigravity (Gemini)"}})
         out << QVariantMap{{"id", id}, {"name", name}, {"detected", detected(id)}, {"installed", installed(id)}};
     return out;
 }
@@ -270,9 +283,43 @@ bool AgentInstaller::installPi() {
     return writeIfChanged(m_home + "/.pi/agent/extensions/cortland-status.ts", source);
 }
 
+bool AgentInstaller::installAgy() {
+    const QString path = m_home + "/.gemini/config/hooks.json";
+    QJsonObject file;
+    const QByteArray raw = readText(path).toUtf8();
+    if (!raw.trimmed().isEmpty()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(raw);
+        if (!doc.isObject()) {
+            m_lastError = tr("~/.gemini/config/hooks.json is not a JSON object, so it was left alone.");
+            return false;
+        }
+        file = doc.object();
+    }
+    // agy's hooks (protocol §7.5): every event is a list of handlers, and the
+    // tool events wrap theirs in a matcher group. There is no prompt-submit
+    // hook, so PreInvocation, before each model call, marks the pane busy;
+    // nor a permission or notification hook, so agy never reports `ready`.
+    const QString status = shellQuotedIfNeeded(helper("cortland-agent-status"));
+    const QString telemetry = shellQuotedIfNeeded(helper("cortland-telemetry")) + " agy";
+    auto handler = [](const QString& command) { return QJsonObject{{"type", "command"}, {"command", command}}; };
+    auto anyTool = [&](const QString& command) {
+        return QJsonArray{QJsonObject{{"matcher", "*"}, {"hooks", QJsonArray{handler(command)}}}};
+    };
+    file[kAgyHookSet] = QJsonObject{
+        {"SessionStart", QJsonArray{handler(telemetry)}},
+        {"PreInvocation", QJsonArray{handler(status + " busy")}},
+        {"PreToolUse", anyTool(status + " busy")},
+        {"PostToolUse", anyTool(status + " busy")},
+        {"Stop", QJsonArray{handler(status + " done"), handler(telemetry)}},
+    };
+    if (!raw.trimmed().isEmpty() && QJsonDocument::fromJson(raw).object() == file) return true;
+    return writeIfChanged(path, twoSpaceJson(file));
+}
+
 QString AgentInstaller::skillRoot(const QString& agent) const {
     if (agent == "codex") return m_home + "/.codex/skills";
     if (agent == "pi") return m_home + "/.pi/agent/skills";
+    if (agent == "agy") return m_home + "/.gemini/config/skills";
     return m_home + "/.claude/skills";
 }
 
@@ -305,6 +352,7 @@ bool AgentInstaller::install(const QString& agent) {
         if (agent == "claude") ok = installClaude();
         else if (agent == "codex") ok = installCodex();
         else if (agent == "pi") ok = installPi();
+        else if (agent == "agy") ok = installAgy();
         else {
             m_lastError = tr("Unknown agent %1").arg(agent);
             ok = false;
@@ -319,7 +367,7 @@ bool AgentInstaller::install(const QString& agent) {
 void AgentInstaller::refresh() {
     // Only for integrations that already exist: a launch never creates one.
     bool any = false;
-    for (const QString& agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
+    for (const QString& agent : agentIds())
         if (installed(agent)) any = true;
     if (!any) return;
     if (!installHelpers()) {
@@ -329,7 +377,8 @@ void AgentInstaller::refresh() {
     if (installed("claude")) installClaude();
     if (installed("codex")) installCodex();
     if (installed("pi")) installPi();
-    for (const QString& agent : {QStringLiteral("claude"), QStringLiteral("codex"), QStringLiteral("pi")})
+    if (installed("agy")) installAgy();
+    for (const QString& agent : agentIds())
         if (installed(agent)) installSkill(agent, true);
     emit changed();
 }

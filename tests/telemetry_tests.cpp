@@ -43,6 +43,19 @@ this is not json
 {"type":"event_msg","payload":{"type":"task_complete"}})";
 
 // A Pi session slice with per-turn usage and Pi's own cost.
+// An agy transcript_full.jsonl slice, shaped like a real run: a typed prompt,
+// a model call that runs a tool, the tool step, the closing model call, the
+// closing call written a second time, an injected (non-typed) input, and a
+// second turn on another model.
+const QByteArray kAgyFixture = R"({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>run it</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":11453,"cache_read_tokens":0,"output_tokens":72,"tool_calls":[{"name":"run_command","args":{"CommandLine":"echo hi"}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"hi"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":2215,"cache_read_tokens":9404,"output_tokens":13,"content":"ok"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-hydrogen-low","input_tokens":2215,"cache_read_tokens":9404,"output_tokens":13,"content":"ok"}
+{"step_index":4,"source":"SYSTEM","type":"USER_INPUT","status":"DONE","content":"injected"}
+{"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"again"}
+{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":300,"cache_read_tokens":11000,"output_tokens":40,"content":"done"})";
+
 const QByteArray kPiFixture = R"({"type":"session","session":{"model":"gpt-5.5"}}
 {"type":"model_change","provider":"openai-codex","modelId":"gpt-5.5"}
 {"type":"message","message":{"role":"user","content":"hi"}}
@@ -164,7 +177,7 @@ private slots:
     }
 
     void emptyAndAllNoiseYieldZero() {
-        for (Agent agent : {Agent::Claude, Agent::Codex, Agent::Pi}) {
+        for (Agent agent : {Agent::Claude, Agent::Codex, Agent::Pi, Agent::Agy}) {
             QCOMPARE(aggregate(agent, ""), TranscriptUsage());
             QCOMPARE(aggregate(agent, "{\"type\":\"mode\"}\nnonsense\n\n[1,2]\n"), TranscriptUsage());
         }
@@ -210,6 +223,25 @@ private slots:
         const TranscriptUsage u = aggregate(Agent::Codex, jsonl);
         QCOMPARE(u.assistantResponses, 1);
         QCOMPARE(u.inputTokens, 0);
+    }
+
+    // ---- Agy (Antigravity) ----------------------------------------------------
+
+    void agySumsPlannerResponsesOncePerStep() {
+        const TranscriptUsage u = aggregate(Agent::Agy, kAgyFixture);
+        QCOMPARE(u.model, std::optional<QString>("gemini-4-neon")); // the latest call's
+        QCOMPARE(u.assistantResponses, 3);                          // step 3 counts once
+        QCOMPARE(u.inputTokens, 11453 + 2215 + 300);
+        QCOMPARE(u.cacheReadTokens, 9404 + 11000);
+        QCOMPARE(u.outputTokens, 72 + 13 + 40);
+        QCOMPARE(u.userPrompts, 2); // the SYSTEM-sourced input isn't typed
+        QCOMPARE(u.contextTokens, 300 + 11000);
+        QCOMPARE(u.cacheCreationTokens(), 0);
+        QCOMPARE(u.contextWindow(), 1'000'000);
+    }
+
+    void agyGeminiHasNoRateSoNoInventedCost() {
+        QVERIFY(!estimatedCostUSD(aggregate(Agent::Agy, kAgyFixture)));
     }
 
     // ---- Pi -------------------------------------------------------------------
@@ -279,7 +311,7 @@ private slots:
     }
 
     void missingFileReturnsUnset() {
-        for (Agent agent : {Agent::Claude, Agent::Codex, Agent::Pi})
+        for (Agent agent : {Agent::Claude, Agent::Codex, Agent::Pi, Agent::Agy})
             QVERIFY(!aggregateFile(agent, QStringLiteral("/no/such/transcript.jsonl")));
     }
 
@@ -355,6 +387,7 @@ private slots:
     void agentNames() {
         QCOMPARE(agentFromName("codex"), Agent::Codex);
         QCOMPARE(agentFromName("pi"), Agent::Pi);
+        QCOMPARE(agentFromName("agy"), Agent::Agy);
         QCOMPARE(agentFromName("claude"), Agent::Claude);
         QCOMPARE(agentFromName(""), Agent::Claude);
         QCOMPARE(agentFromName("Codex"), Agent::Claude); // case-sensitive, as on the Mac

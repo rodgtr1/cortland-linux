@@ -1181,7 +1181,7 @@ bound. When it expires, Claude kills the hook and falls back to its own prompt.
 
 ---
 
-## 7. Hook contract (Claude Code, Codex, Pi)
+## 7. Hook contract (Claude Code, Codex, Pi, agy)
 
 There are two installers, and they are supposed to write the same entries:
 
@@ -1288,17 +1288,67 @@ installer installs it. Before its own confirmation dialog for a dangerous
     requested `ready` is sent as `gated`. No other status is changed.
 - **Exit:** always 0, except for the usage error.
 
-**`cortland-telemetry [claude|codex|pi]`**
+**`cortland-telemetry [claude|codex|pi|agy]`**
 
 - Exits silently unless `CORTLAND_PANE_ID` is non-empty.
 - argv[1] selects the transcript parser (default `claude`).
 - stdin (read only if it isn't a TTY) is the hook payload JSON. The transcript
-  path is `transcript_path`, else `agent_transcript_path`, with `~` expanded.
-  If `hook_event_name == "SessionStart"`, the session counts as new.
+  path is `transcript_path`, else `agent_transcript_path`, else agy's
+  `transcriptPath`, with `~` expanded. If `hook_event_name` (agy:
+  `hookEventName`) is `"SessionStart"`, the session counts as new.
 - If the parsed usage has `assistantResponses > 0`, it sends
   `{"action":"report_telemetry","pane_id":…,"telemetry":"<TranscriptUsage JSON>"}`.
   Otherwise, at SessionStart, it sends
   `{"action":"reset_telemetry","pane_id":…}`. Both are fire-and-forget.
+
+### 7.5 agy, Antigravity CLI (`~/.gemini/config/hooks.json`)
+
+**[linux]** Google's `agy` replaced Gemini CLI in June 2026 and reads none of
+Gemini CLI's hook names or files. Its `hooks.json` holds **named hook sets**
+side by side, `{"<set>": {"<Event>": [...]}}`; a file without the set level
+fails to parse and agy loads no hooks at all. The installer owns the set
+named `cortland` and rewrites only that one, leaving other sets alone.
+Detection is `~/.gemini/antigravity-cli/`, since `~/.gemini` alone may be the
+old Gemini CLI. The `cortland-panes` skill goes to `~/.gemini/config/skills`.
+
+```json
+{
+  "cortland": {
+    "SessionStart": [{"type": "command", "command": "<bin>/cortland-telemetry agy"}],
+    "PreInvocation": [{"type": "command", "command": "<bin>/cortland-agent-status busy"}],
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "<bin>/cortland-agent-status busy"}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "<bin>/cortland-agent-status busy"}]}],
+    "Stop": [
+      {"type": "command", "command": "<bin>/cortland-agent-status done"},
+      {"type": "command", "command": "<bin>/cortland-telemetry agy"}
+    ]
+  }
+}
+```
+
+agy has six events and no others: `SessionStart`, `PreInvocation` (before
+each model call), `PreToolUse`, `PostToolUse`, `PostInvocation`, and `Stop`.
+Only the two tool events take `matcher` groups; the rest are flat handler
+lists. There is no prompt-submit hook, so `PreInvocation` marks the pane
+busy. There is **no permission, notification, or session-end hook**, so an
+agy pane never reports `ready` and returns to `idle` when its process exits
+(§5.5), as Codex does.
+
+Hooks run without a tty (socket route), synchronously, with a 30 s default
+timeout, in the directory holding `hooks.json`, and inherit the agent's
+environment, `CORTLAND_PANE_ID` included. Empty stdout with exit 0 is
+accepted. stdin is camelCase JSON: `conversationId`, `transcriptPath`,
+`hookEventName`, `cwd`, `modelName`, `workspacePaths`, and per-event fields
+(`toolCall`, `stepIdx`, `terminationReason`, …).
+
+`PreToolUse` can answer `{"decision": "allow"|"deny"|"ask"|"force_ask"}`,
+so an edit gate is possible; none is installed yet.
+
+The transcript (`~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl`)
+is a line per step. Each model call is a `PLANNER_RESPONSE` step carrying
+`model`, `input_tokens` (fresh), `cache_read_tokens`, and `output_tokens`; a
+typed prompt is a `USER_INPUT` step with `source` `USER_EXPLICIT`. Steps are
+counted once per `step_index`.
 
 ---
 
@@ -1754,7 +1804,7 @@ any pane that isn't some task's worker (the person).
 | `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane. Worktrees stay. |
 
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
-`pi`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or
+`pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or
 `brief:true`, Cortland appends one argument: a prompt naming the worker and
 task, the request verbatim between `<<<` and `>>>` (cut at 20000 characters,
 the rest being in the file), its part and "done when", the task file's
