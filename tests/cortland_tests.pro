@@ -13,6 +13,7 @@ HEADERS += \
     ../src/agentinstaller.h \
     ../src/agentstate.h \
     ../src/approvals.h \
+    ../src/sandbox.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/streamscanner.h \
@@ -41,6 +42,7 @@ SOURCES += \
     ../src/agentinstaller.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
+    ../src/sandbox.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/streamscanner.cpp \

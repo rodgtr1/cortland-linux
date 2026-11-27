@@ -182,6 +182,8 @@ ignored. `null` counts as absent.
 | `timeout_ms` | integer | `wait_agent_status`, `wait_output` |
 | `format` | string | `pane_read` |
 | `worktree` | string | `pane_split`, `worktree_remove` |
+| `sandbox` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
+| `sandbox_network` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
 | `force` | bool | `worktree_remove` |
 | `type` | string | `events` |
 | `backlog` | bool | `events` |
@@ -475,6 +477,8 @@ the focused pane. Without the variable, it means the focused pane.
 | `command` | array of strings | no | none (plain shell) | argv for the new pane. It must have 1 to 256 elements, each at most 32768 Characters. An empty array is invalid. |
 | `focus` | bool | no | `true` | Whether to focus the new pane. |
 | `worktree` | string | no | none | Branch name, checked with the branch rule. It overrides `cwd` (see below). |
+| `sandbox` | bool | no | the source pane's, else `[sandbox] enabled` | Linux only, ignored on macOS. Runs the new pane inside bwrap: the system read-only, its repository or worktree read-write, an empty home with only shell startup files and agent state. A request from a sandboxed pane always gets a sandboxed pane. |
+| `sandbox_network` | bool | no | `[sandbox] allow_network` | Linux only. `false` also cuts the sandboxed pane off from the network. A request from an offline sandboxed pane can't turn it back on. |
 
 Behavior:
 
@@ -1500,6 +1504,8 @@ A `D` without a numeric parameter means exit code 0.
 | `focused` | bool | always | True only when this is the active pane of its tab **and** its tab is the active tab. |
 | `agent_status` | string | always | `idle`, `working`, `ready`, or `done` (§5.1). Non-terminal panes report their model default, `idle`. |
 | `process_id` | int | omitted when the pid is 0 or unknown (for example non-terminal panes) | The pid of the pane's root process (shell or worker) |
+| `sandboxed` | bool | always (Linux) | Whether the pane runs inside a bwrap sandbox. |
+| `sandbox_root` | string | when sandboxed (Linux) | The workspace mounted read-write in it. |
 
 ```json
 {"pane_id":"0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b","tab_id":"7d2e4f60-1a3b-4c5d-8e9f-0a1b2c3d4e5f","type":"terminal","cwd":"/home/u/proj","focused":true,"agent_status":"ready","process_id":48213}

@@ -87,6 +87,15 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QString branch READ branch NOTIFY branchChanged)
     Q_PROPERTY(bool inWorktree READ inWorktree NOTIFY branchChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
+    // Sandboxed panes (sandbox.h): set before the pane starts. `sandboxed`
+    // turns back off, with a notice, when bwrap isn't installed; sandboxRoot
+    // is the workspace mounted read-write once it has started.
+    Q_PROPERTY(bool sandboxed READ sandboxed WRITE setSandboxed NOTIFY sandboxedChanged)
+    Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork WRITE setSandboxAllowNetwork NOTIFY sandboxedChanged)
+    Q_PROPERTY(QString sandboxRoot READ sandboxRoot NOTIFY sandboxedChanged)
+    // [sandbox] extra_rw / extra_ro.
+    Q_PROPERTY(QStringList sandboxExtraRw MEMBER m_sandboxExtraRw)
+    Q_PROPERTY(QStringList sandboxExtraRo MEMBER m_sandboxExtraRo)
 
 public:
     explicit TerminalView(QQuickItem* parent = nullptr);
@@ -143,8 +152,14 @@ public:
     QString agentState() const { return m_agent->stateName(); }
     AgentStateDetector* agent() const { return m_agent; }
     QString notice() const { return m_notice; }
-    // The pid of the pane's root process (shell or worker); 0 before start.
+    // The pid of the pane's root process (shell or worker; bwrap in a
+    // sandboxed pane); 0 before start.
     qint64 processId() const;
+    bool sandboxed() const { return m_sandboxed; }
+    void setSandboxed(bool on);
+    bool sandboxAllowNetwork() const { return m_sandboxAllowNetwork; }
+    void setSandboxAllowNetwork(bool on);
+    QString sandboxRoot() const { return m_sandboxed ? m_sandboxRoot : QString(); }
     bool isWorker() const { return !m_argv.isEmpty(); }
     // Milliseconds since the person last pressed a key in this pane; -1 if
     // never. Messages from other agents wait while someone is typing.
@@ -227,6 +242,7 @@ signals:
     void agentStateChanged();
     void branchChanged();
     void noticeChanged();
+    void sandboxedChanged();
     // A shell command finished (OSC 133 D). `recorded` is false when no C
     // mark preceded it, so `command` is the previous record's or empty.
     void commandCompleted(const QString& command, int exitCode, double duration, bool recorded);
@@ -265,6 +281,10 @@ private:
     void userInput(const QByteArray& bytes);
     void finishRecord(int exitCode);
     QStringList paneEnvironment() const;
+    // Wraps the program in bwrap for a sandboxed pane.
+    void applySandbox(QString& program, QStringList& args, QStringList& env, const QString& dir);
+    // The pane's shell: the root process, or the first one inside bwrap.
+    pid_t shellPid() const;
     void updateMetrics();
     void relayout();
     void requestFrame();
@@ -352,6 +372,12 @@ private:
     QStringList m_argv;
     QString m_notice;
     bool m_staleWarned = false;
+    bool m_sandboxed = false;
+    bool m_sandboxAllowNetwork = true;
+    QString m_sandboxRoot;
+    QStringList m_sandboxExtraRw;
+    QStringList m_sandboxExtraRo;
+    mutable pid_t m_shellPid = 0;
     AgentStateDetector* m_agent = nullptr;
     StreamScanner m_scanner;
     QStringDecoder m_decoder{QStringDecoder::Utf8};

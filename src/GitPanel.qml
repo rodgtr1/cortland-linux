@@ -497,6 +497,16 @@ Item {
             }
         }
         SmallButton {
+            id: generateButton
+            anchors.top: commitBox.bottom
+            anchors.topMargin: 8
+            anchors.right: commitButton.left
+            anchors.rightMargin: 6
+            label: gitModel.operation === "generate" ? qsTr("Drafting…") : qsTr("Generate")
+            enabled: !gitModel.clean && gitModel.operation.length === 0
+            onClicked: gitModel.generateCommitMessage()
+        }
+        SmallButton {
             id: commitButton
             anchors.top: commitBox.bottom
             anchors.topMargin: 8
@@ -507,6 +517,18 @@ Item {
             label: gitModel.operation === "commit" ? qsTr("Committing…") : qsTr("Commit")
             enabled: commitField.text.trim().length > 0 && gitModel.operation.length === 0
             onClicked: panel.commitNow()
+        }
+    }
+
+    Connections {
+        target: gitModel
+        function onCommitMessageGenerated(message, error) {
+            if (message.length > 0) {
+                commitField.text = message
+                commitField.forceActiveFocus()
+            } else if (error.length > 0) {
+                resultDialog.show(qsTr("Generate commit message"), false, error)
+            }
         }
     }
 

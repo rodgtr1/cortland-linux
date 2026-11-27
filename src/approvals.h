@@ -44,13 +44,17 @@ struct Policy {
     QStringList autoAllow;
     QStringList alwaysAsk;
     bool worktreeAutoApprove = false;
+    // [sandbox] auto_approve: edits inside a sandboxed pane's workspace.
+    bool sandboxAutoApprove = true;
 };
 
 enum class Decision { Ask, Allow };
-// Highest precedence first: always_ask, remembered allowances, the pane's
-// worktree (when enabled), auto_allow, then the global mode.
+// Highest precedence first: always_ask, remembered allowances, a sandboxed
+// pane's workspace (when enabled), the pane's worktree (when enabled),
+// auto_allow, then the global mode. `sandboxRoot` is empty for a pane that
+// isn't sandboxed.
 Decision decide(const QString& path, const Policy& policy, const SessionApprovals& session,
-                const QString& worktreeRoot = {});
+                const QString& worktreeRoot = {}, const QString& sandboxRoot = {});
 bool isAlwaysAsk(const QString& path, const Policy& policy);
 
 } // namespace approval
@@ -79,14 +83,20 @@ public:
         emit sessionAutoApproveChanged();
     }
     // The mode agents start with: the config's, raised from ask to auto by
-    // the session toggle (review and bypass already go further).
-    static QString effectiveMode(const QString& configMode, bool sessionAuto) {
-        return sessionAuto && configMode == QStringLiteral("ask") ? QStringLiteral("auto") : configMode;
+    // the session toggle, or in a sandboxed pane with [sandbox] auto_approve
+    // (review and bypass already go further).
+    static QString effectiveMode(const QString& configMode, bool sessionAuto, bool sandboxAuto = false) {
+        return (sessionAuto || sandboxAuto) && configMode == QStringLiteral("ask") ? QStringLiteral("auto")
+                                                                                   : configMode;
     }
     void setContextLines(int lines) { m_context = lines; }
     // Where a pane's worktree root is, for worktree-scoped auto-approve.
     void setWorktreeResolver(std::function<QString(const QString& paneId)> resolver) {
         m_worktreeRoot = std::move(resolver);
+    }
+    // A sandboxed pane's workspace root; empty when the pane isn't sandboxed.
+    void setSandboxResolver(std::function<QString(const QString& paneId)> resolver) {
+        m_sandboxRoot = std::move(resolver);
     }
 
     // Decides now (allowed silently) or parks the request; `completion` runs
@@ -135,6 +145,7 @@ private:
     QHash<QString, approval::SessionApprovals> m_session;
     QList<Entry> m_entries;
     std::function<QString(const QString&)> m_worktreeRoot;
+    std::function<QString(const QString&)> m_sandboxRoot;
     int m_nextId = 1;
     int m_context = 3;
 };

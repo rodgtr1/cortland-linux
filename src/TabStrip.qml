@@ -19,6 +19,7 @@ Rectangle {
     signal activated(int index)
     signal closeRequested(int index)
     signal menuRequested(int index, real x, real y)
+    signal stripMenuRequested(real x, real y)
     signal moveRequested(int from, int to)
 
     // The slot the dragged tab is in now. The delegate that started the drag
@@ -39,6 +40,11 @@ Rectangle {
         running: strip.tabsInfo.some(t => t.state === "working")
         onTriggered: strip.pulse = !strip.pulse
         onRunningChanged: if (!running) strip.pulse = false
+    }
+
+    TapHandler {
+        acceptedButtons: Qt.RightButton
+        onTapped: (point) => strip.stripMenuRequested(point.position.x, point.position.y)
     }
 
     Row {

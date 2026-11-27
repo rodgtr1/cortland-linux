@@ -587,6 +587,36 @@ Dialog {
                             text: qsTr("Auto-approve edits inside registered worktrees")
                         }
                         Help { text: qsTr("Claude and Pi edits inside the pane's registered worktree apply automatically. Codex's workspace already follows the directory it starts in.") }
+
+                        Heading { Layout.topMargin: 12; text: qsTr("Sandbox (Linux)") }
+                        Help {
+                            visible: automation.sandboxAvailable
+                            text: qsTr("bwrap is installed. A sandboxed pane sees the system read-only, its repository or worktree read-write, and an empty home with only shell startup files and agent state: never ~/.ssh, ~/.aws, ~/.gnupg, or the rest of your home. Open one from the command palette (New Sandboxed Pane, New Sandboxed Tab) or the Worktrees panel.")
+                        }
+                        Help {
+                            visible: !automation.sandboxAvailable
+                            opacity: 1
+                            color: appTheme.error
+                            text: qsTr("Sandboxing needs bubblewrap, which isn't installed. Install the bubblewrap package (it provides bwrap) to use sandboxed panes.")
+                        }
+                        Check {
+                            enabled: automation.sandboxAvailable
+                            section: "sandbox"; key: "auto_approve"; fallback: true
+                            text: qsTr("Auto-approve edits in sandboxed panes")
+                        }
+                        Help { text: qsTr("Agent edits inside a sandboxed pane's workspace apply without asking, and agents started there begin in Auto. Always ask still asks.") }
+                        Check {
+                            enabled: automation.sandboxAvailable
+                            section: "sandbox"; key: "allow_network"; fallback: true
+                            text: qsTr("Allow network in sandboxed panes")
+                        }
+                        Help { text: qsTr("Agents need the network to reach their model. Turn off to open new sandboxed panes offline.") }
+                        Check {
+                            enabled: automation.sandboxAvailable
+                            section: "sandbox"; key: "enabled"; fallback: false
+                            text: qsTr("Sandbox new panes by default")
+                        }
+                        Help { text: qsTr("New tabs and splits start sandboxed. More paths can be mounted with extra_rw and extra_ro under [sandbox] in config.toml.") }
                     }
 
                     // --- Notifications ---------------------------------------------------------

@@ -85,6 +85,11 @@ QJsonObject paneRequest(const QStringList& args) {
                 r["name"] = args[i];
             } else if (a == "--no-focus") {
                 r["focus"] = false;
+            } else if (a == "--sandbox") {
+                r["sandbox"] = true;
+            } else if (a == "--no-network") {
+                r["sandbox"] = true;
+                r["sandbox_network"] = false;
             } else if (a == "--exec") {
                 const QStringList command = args.mid(i + 1);
                 if (command.isEmpty()) throw CliError{"--exec requires a command"};
@@ -403,7 +408,11 @@ QJsonObject makeRequest(const QStringList& args) {
   task close <worker> [--force] | task done <task> [--summary text] [--force]
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
   pane list | current
-  pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus] [--exec command args...]
+  pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus]
+             [--sandbox] [--no-network] [--exec command args...]
+                      --sandbox runs the new pane in a bwrap sandbox (Linux): read-write only in its
+                      repository or worktree, with no access to the rest of your home;
+                      --no-network also cuts it off from the network (implies --sandbox)
   pane rename <pane> [name]                        name a pane; no name clears it
   pane focus|close <pane>
   pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>

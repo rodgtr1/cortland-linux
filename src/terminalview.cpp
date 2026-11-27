@@ -1,6 +1,7 @@
 #include "terminalview.h"
 
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
@@ -13,6 +14,7 @@
 #include "keymap.h"
 #include "sessionrecall.h"
 #include "ptyprocess.h"
+#include "sandbox.h"
 #include "shellintegration.h"
 #include "theme.h"
 
@@ -296,7 +298,75 @@ void TerminalView::setDimmed(bool d) {
 bool TerminalView::hasRunningProcess() const {
     if (!m_running) return false;
     const pid_t pgid = tcgetpgrp(m_pty->fd());
-    return pgid > 0 && pgid != m_pty->pid();
+    return pgid > 0 && pgid != m_pty->pid() && pgid != shellPid();
+}
+
+pid_t TerminalView::shellPid() const {
+    if (!m_sandboxed || !m_pty) return m_pty ? m_pty->pid() : 0;
+    if (m_shellPid > 0) return m_shellPid;
+    // bwrap runs the shell as its child (through its own init with a new pid
+    // namespace); the first process down the chain that isn't bwrap is it.
+    pid_t pid = m_pty->pid();
+    for (int depth = 0; pid > 0 && depth < 4; ++depth) {
+        QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
+        if (!comm.open(QIODevice::ReadOnly)) return 0;
+        if (comm.readAll().trimmed() != "bwrap") {
+            m_shellPid = pid;
+            return pid;
+        }
+        QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(pid));
+        if (!children.open(QIODevice::ReadOnly)) return 0;
+        pid = pid_t(QString::fromLatin1(children.readAll()).section(' ', 0, 0, QString::SectionSkipEmpty).toInt());
+    }
+    return 0;
+}
+
+void TerminalView::setSandboxed(bool on) {
+    if (on == m_sandboxed || m_started) return;
+    m_sandboxed = on;
+    emit sandboxedChanged();
+}
+
+void TerminalView::setSandboxAllowNetwork(bool on) {
+    if (on == m_sandboxAllowNetwork || m_started) return;
+    m_sandboxAllowNetwork = on;
+    emit sandboxedChanged();
+}
+
+void TerminalView::applySandbox(QString& program, QStringList& args, QStringList& env, const QString& dir) {
+    if (!m_sandboxed) return;
+    if (!Sandbox::available()) {
+        // Never run unsandboxed without saying so.
+        m_sandboxed = false;
+        emit sandboxedChanged();
+        setNotice(tr("This pane is not sandboxed: sandboxing needs bubblewrap. Install the bubblewrap package "
+                     "(it provides bwrap), then open a new sandboxed pane."));
+        return;
+    }
+    const QString home = QDir::homePath();
+    const QString cwd = dir.isEmpty() ? home : dir;
+    Sandbox::Options opts;
+    opts.workspaceRoot = Sandbox::workspaceRootFor(cwd);
+    opts.gitCommonDir = Sandbox::resolveGitCommonDir(opts.workspaceRoot);
+    opts.workingDirectory = QFileInfo(cwd).canonicalFilePath().isEmpty() ? cwd : QFileInfo(cwd).canonicalFilePath();
+    opts.socketPath = Automation::socketPath();
+    opts.allowNetwork = m_sandboxAllowNetwork;
+    opts.extraReadWrite = m_sandboxExtraRw;
+    // Pasted and dropped images are saved here and typed in as paths.
+    QDir().mkpath(droppaths::pasteDirectory());
+    opts.extraReadOnly = m_sandboxExtraRo + QStringList{droppaths::pasteDirectory()};
+    args = Sandbox::buildArgs(program, args, opts);
+    program = Sandbox::bwrapPath();
+    m_sandboxRoot = opts.workspaceRoot;
+    const QString config = home + QStringLiteral("/.config/cortland");
+    env << QStringLiteral("CORTLAND_SANDBOX=1") << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + m_sandboxRoot
+        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
+    emit sandboxedChanged();
+    const QString canonicalHome = QFileInfo(home).canonicalFilePath();
+    if (m_sandboxRoot == home || m_sandboxRoot == canonicalHome || canonicalHome.startsWith(m_sandboxRoot + '/') ||
+        m_sandboxRoot == "/")
+        setNotice(tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
+                     "pane in a project folder to work on its files."));
 }
 
 QString TerminalView::foregroundProcess() const { return m_running ? m_pty->foregroundProcessName() : QString(); }
@@ -385,6 +455,7 @@ void TerminalView::start() {
         shellintegration::prepare(program, args, env);
     QString dir = m_startDirectory;
     if (dir.startsWith(QLatin1Char('~'))) dir = QDir::homePath() + dir.mid(1);
+    applySandbox(program, args, env, dir);
     m_running = m_pty->start(program, args, dir, env, m_cols, m_rows,
                              int(m_cols * m_cellW * m_dpr), int(m_rows * m_cellH * m_dpr));
     emit runningChanged();

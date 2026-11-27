@@ -6,6 +6,7 @@
 #include "ipcserver.h"
 #include "agentmail.h"
 #include "panenames.h"
+#include "sandbox.h"
 #include "sessioncosts.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
@@ -53,7 +54,7 @@ bool typesValid(const QJsonObject& r) {
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "id", "name", "task", "role", "part",
                                         "done_when"};
-    static const QStringList bools = {"focus", "force", "backlog", "report", "brief"};
+    static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     for (auto it = r.begin(); it != r.end(); ++it) {
         const QJsonValue v = it.value();
@@ -242,6 +243,8 @@ QJsonObject Automation::paneInfo(TerminalView* v) const {
     if (!cwd.isEmpty() && cwd != "~") o["cwd"] = cwd;
     if (v->processId() > 0) o["process_id"] = qint64(v->processId());
     if (!v->paneName().isEmpty()) o["name"] = v->paneName();
+    o["sandboxed"] = v->sandboxed();
+    if (v->sandboxed() && !v->sandboxRoot().isEmpty()) o["sandbox_root"] = v->sandboxRoot();
     if (const QString parent = m_parentOf.value(v->paneId()); !parent.isEmpty()) o["parent"] = parent;
     for (const taskboard::Task& t : m_tasks) {
         if (const taskboard::Worker* w = t.workerForPane(v->paneId())) {
@@ -286,6 +289,7 @@ QVariantList Automation::agentRows() const {
         QVariantMap row{{"paneId", v->paneId()}, {"tabId", v->tabId()}, {"state", state},
                         {"tab", m_tabTitles.value(v->tabId())}, {"name", v->paneName()},
                         {"directory", QFileInfo(v->workingDirectory()).fileName()},
+                        {"sandboxed", v->sandboxed()},
                         {"sinceSeconds", qMax<qint64>(0, v->agent()->changedAt().secsTo(now))}};
         if (const auto u = usageFrom(usage)) {
             if (u->model) row["model"] = telemetry::shortModel(*u->model);
@@ -468,8 +472,13 @@ QVariantList Automation::agentTabs() const {
         for (TerminalView* v : views)
             if (v->agentState() == state && state != "idle") row["paneId"] = v->paneId();
         QStringList paneIds;
-        for (TerminalView* v : views) paneIds << v->paneId();
+        bool sandboxed = false;
+        for (TerminalView* v : views) {
+            paneIds << v->paneId();
+            sandboxed = sandboxed || v->sandboxed();
+        }
         row["paneIds"] = paneIds;
+        row["sandboxed"] = sandboxed;
 
         // Telemetry: one line per billed pane when there are several, else
         // the tab's own. The context bar follows the primary (focused if
@@ -1040,6 +1049,8 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
             split["name"] = w.role;
         if (r.contains("cwd")) split["cwd"] = r.value("cwd");
         if (r.contains("worktree")) split["worktree"] = r.value("worktree");
+        for (const char* key : {"sandbox", "sandbox_network"})
+            if (r.contains(key)) split[key] = r.value(key);
         task->workers << w;
         saveTask(*task);
         return splitRequest(c, split, task->leadPane, task->id + ' ' + w.id);
@@ -1131,6 +1142,19 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
 
 // --- splits ---------------------------------------------------------------------------
 
+QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) const {
+    QVariantMap options;
+    if (r.contains("sandbox")) options["sandbox"] = r.value("sandbox").toBool();
+    if (r.contains("sandbox_network")) options["sandboxNetwork"] = r.value("sandbox_network").toBool();
+    // A sandboxed pane can only open panes that are at least as confined, or
+    // asking for an unsandboxed one would be a way out.
+    if (const TerminalView* caller = pane(callerPane(c)); caller && caller->sandboxed()) {
+        options["sandbox"] = true;
+        if (!caller->sandboxAllowNetwork()) options["sandboxNetwork"] = false;
+    }
+    return options;
+}
+
 void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker) {
     const QString dir = r.value("direction").toString();
     if (!isUuid(paneId) || (dir != "right" && dir != "horizontal" && dir != "down" && dir != "vertical"))
@@ -1175,13 +1199,14 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
     const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
     const bool focus = r.value("focus").toBool(true);
+    const QVariantMap options = sandboxOptions(c, r);
     if (r.contains("worktree")) {
         // The repository is the source pane's, else the request's cwd, else
         // ours; the worktree path overrides cwd.
         const QString repoDir = !sourceDir.isEmpty() ? sourceDir : !cwd.isEmpty() ? cwd : QDir::currentPath();
         QPointer<IpcConnection> conn(c);
         inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
-                     [this, conn, paneId, direction, argv, focus, name, parent, worker](const worktree::Result<QString>& res) {
+                     [this, conn, paneId, direction, argv, focus, options, name, parent, worker](const worktree::Result<QString>& res) {
                          if (!conn) return;
                          if (!res.value) return conn->reply(fail(res.error));
                          if (!pane(paneId)) return conn->reply(fail("Pane not found"));
@@ -1190,7 +1215,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                          if (!name.isEmpty()) m_pendingNames.insert(id, name);
                          if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
                          if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
-                         emit splitRequested(id, paneId, direction, *res.value, argv, focus);
+                         emit splitRequested(id, paneId, direction, *res.value, argv, focus, options);
                      });
         return;
     }
@@ -1200,7 +1225,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (!name.isEmpty()) m_pendingNames.insert(id, name);
     if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
     if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
-    emit splitRequested(id, paneId, direction, cwd, argv, focus);
+    emit splitRequested(id, paneId, direction, cwd, argv, focus, options);
 }
 
 // --- dispatch ---------------------------------------------------------------------------
@@ -1289,7 +1314,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QSet<QString> tabs;
         for (TerminalView* v : panes()) tabs.insert(v->tabId());
         if (tabs.size() >= 20) return c->reply(fail("Tab limit (20) reached; close a tab first"));
-        emit newTabRequested(cwd);
+        emit newTabRequested(cwd, sandboxOptions(c, r));
         return c->reply(ok());
     }
 
@@ -1627,4 +1652,10 @@ void Automation::setApprovalDesk(ApprovalDesk* desk) {
             if (!dir.cdUp()) return {};
         }
     });
+    desk->setSandboxResolver([this](const QString& paneId) -> QString {
+        TerminalView* v = pane(paneId);
+        return v ? v->sandboxRoot() : QString();
+    });
 }
+
+bool Automation::sandboxAvailable() const { return Sandbox::available(); }

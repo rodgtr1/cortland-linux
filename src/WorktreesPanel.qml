@@ -37,7 +37,8 @@ Item {
     }
     function countsText(r) {
         const parts = []
-        if (r.changed > 0) parts.push(r.changed === 1 ? qsTr("1 changed") : qsTr("%1 changed").arg(r.changed))
+        if ((r.ahead || 0) > 0) parts.push(r.ahead === 1 ? qsTr("1 commit ahead") : qsTr("%1 commits ahead").arg(r.ahead))
+        if (r.changed > 0) parts.push(r.changed === 1 ? qsTr("1 uncommitted") : qsTr("%1 uncommitted").arg(r.changed))
         if (r.conflicted > 0) parts.push(qsTr("%1 conflicted").arg(r.conflicted))
         return parts.join(" · ")
     }
@@ -117,17 +118,22 @@ Item {
                     }
                 }
             }
-            Row {
+            Flow {
+                width: parent.width
                 spacing: 6
                 SmallButton {
                     id: createButton
                     label: qsTr("Create")
                     primary: true
                     enabled: branchInput.text.trim().length > 0 && !worktreeModel.busy
-                    onClicked: { worktreeModel.create(branchInput.text, agentChoice.value); branchInput.text = "" }
+                    onClicked: {
+                        worktreeModel.create(branchInput.text, agentChoice.value, sandboxCheck.checked)
+                        branchInput.text = ""
+                    }
                 }
                 Text {
-                    anchors.verticalCenter: parent.verticalCenter
+                    height: createButton.implicitHeight
+                    verticalAlignment: Text.AlignVCenter
                     text: qsTr("and run")
                     color: appTheme.foreground
                     opacity: 0.6
@@ -139,7 +145,8 @@ Item {
                     model: [{ id: "", label: qsTr("a shell") }, { id: "claude", label: "claude" }, { id: "codex", label: "codex" }]
                     delegate: Text {
                         required property var modelData
-                        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+                        height: createButton.implicitHeight
+                        verticalAlignment: Text.AlignVCenter
                         text: modelData.label
                         color: agentChoice.value === modelData.id ? appTheme.accent : appTheme.foreground
                         opacity: agentChoice.value === modelData.id ? 1 : 0.6
@@ -148,6 +155,38 @@ Item {
                         TapHandler { onTapped: agentChoice.value = modelData.id }
                     }
                 }
+            }
+            Row {
+                visible: automation.sandboxAvailable
+                spacing: 6
+                Rectangle {
+                    id: sandboxBox
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.round(13 * config.sidebarTextScale)
+                    height: width
+                    radius: 3
+                    color: sandboxCheck.checked ? appTheme.accent : "transparent"
+                    border.width: 1
+                    border.color: sandboxCheck.checked ? appTheme.accent : appTheme.overlay0
+                    Text {
+                        visible: sandboxCheck.checked
+                        anchors.centerIn: parent
+                        text: "✓"
+                        color: appTheme.accentForeground
+                        font.pixelSize: Math.round(9 * config.sidebarTextScale)
+                        font.bold: true
+                    }
+                }
+                Text {
+                    id: sandboxCheck
+                    property bool checked: config.sandboxEnabled
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Start sandboxed (Auto mode)")
+                    color: checked ? appTheme.foreground : appTheme.subtext0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: sandboxCheck.checked = !sandboxCheck.checked }
             }
         }
 
@@ -200,29 +239,43 @@ Item {
 
     ListView {
         anchors.top: top.bottom
-        anchors.topMargin: 10
+        anchors.topMargin: 12
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: footer.top
         clip: true
-        spacing: 2
+        spacing: 4
         model: panel.rows
         boundsBehavior: Flickable.StopAtBounds
 
         delegate: Rectangle {
             id: row
             required property var modelData
+            required property int index
             width: ListView.view.width
-            height: rowColumn.implicitHeight + 14
+            height: rowColumn.implicitHeight + 20
             color: rowHover.hovered ? Qt.lighter(appTheme.surface, 1.12) : "transparent"
             HoverHandler { id: rowHover }
+            TapHandler { onDoubleTapped: win.openWorktree(row.modelData.path, "") }
+
+            Rectangle {
+                visible: row.index > 0
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                height: 1
+                color: appTheme.surface0
+                opacity: 0.7
+            }
 
             Column {
                 id: rowColumn
                 x: 14
-                y: 7
+                y: 10
                 width: parent.width - 28
-                spacing: 4
+                spacing: 5
                 Row {
                     spacing: 6
                     Text {
@@ -245,9 +298,10 @@ Item {
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                     Text {
-                        visible: row.modelData.dirty
+                        visible: row.modelData.dirty || (row.modelData.ahead || 0) > 0
                         text: panel.countsText(row.modelData) || qsTr("uncommitted")
-                        color: row.modelData.conflicted > 0 ? appTheme.error : appTheme.palette(3)
+                        color: row.modelData.conflicted > 0 ? appTheme.error
+                             : row.modelData.dirty ? appTheme.palette(3) : appTheme.accent
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                 }
@@ -259,17 +313,25 @@ Item {
                     font.pixelSize: Math.round(10 * config.sidebarTextScale)
                     elide: Text.ElideMiddle
                 }
-                Row {
+                Flow {
                     visible: rowHover.hovered
+                    width: parent.width
                     spacing: 6
                     SmallButton { label: qsTr("Open"); onClicked: win.openWorktree(row.modelData.path, "") }
+                    // A new tab whose shell and agents can only write inside this
+                    // worktree (sandbox.h).
+                    SmallButton {
+                        visible: automation.sandboxAvailable
+                        label: qsTr("Sandboxed")
+                        onClicked: win.openWorktree(row.modelData.path, "", true)
+                    }
                     // A worktree's diff is its uncommitted changes, as on the Mac.
                     SmallButton { label: qsTr("Diff"); onClicked: win.openChanges(row.modelData.path, {}) }
                     SmallButton {
                         visible: !row.modelData.primary && row.modelData.branch.length > 0
                         label: qsTr("Merge")
                         enabled: !worktreeModel.busy
-                        onClicked: mergeDialog.ask(row.modelData.branch)
+                        onClicked: mergeDialog.ask(row.modelData)
                     }
                     SmallButton {
                         visible: !row.modelData.primary && row.modelData.branch.length > 0
@@ -296,30 +358,121 @@ Item {
         }
     }
 
-    // Merge asks first, saying what it runs and when it refuses, as on the Mac.
+    // Merge re-reads ahead commits and uncommitted files first so it never
+    // claims success on "Already up to date" while uncommitted changes sit
+    // behind in the worktree. When there are uncommitted changes, the dialog
+    // lets you draft/enter a commit message and Stage All + Commit + Merge in
+    // one step, or jump to the Git panel to stage selectively.
     ThemedDialog {
         id: mergeDialog
+        property var row: null
         property string branch: ""
+        property string message: ""
+        property bool canMerge: true
+        property bool hasUncommitted: false
+        property string genError: ""
+        readonly property bool willCommitAndMerge: hasUncommitted && mergeCommitField.text.trim().length > 0
         readonly property string target: {
             const p = worktreeModel.worktrees.find(w => w.primary)
             return p && p.branch.length > 0 ? p.branch : "main"
         }
-        function ask(b) { branch = b; open() }
+        function ask(r) {
+            row = r
+            branch = r.branch
+            const check = worktreeModel.mergeCheck(r.path, r.branch, target)
+            message = check.message
+            canMerge = check.canMerge
+            hasUncommitted = check.uncommitted > 0
+            genError = ""
+            mergeCommitField.text = ""
+            open()
+        }
+        function syncOkButton() {
+            const ok = standardButton(Dialog.Ok)
+            if (!ok) return
+            ok.text = willCommitAndMerge ? qsTr("Stage All, Commit & Merge") : qsTr("Merge")
+            ok.enabled = canMerge || willCommitAndMerge
+        }
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
         title: qsTr("Merge '%1' into '%2'?").arg(branch).arg(target)
         Material.roundedScale: appTheme.radius
-        implicitWidth: Math.min(480, parent ? parent.width - 80 : 480)
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        onAboutToShow: standardButton(Dialog.Ok).text = qsTr("Merge")
-        Label {
-            width: mergeDialog.implicitWidth - mergeDialog.leftPadding - mergeDialog.rightPadding
-            wrapMode: Text.WordWrap
-            text: qsTr("This runs git merge %1 in the main checkout. It's refused if '%2' has uncommitted changes, and aborted (leaving '%2' clean) if the merge conflicts.")
-                  .arg(mergeDialog.branch).arg(mergeDialog.target)
+        implicitWidth: Math.min(500, parent ? parent.width - 80 : 500)
+        standardButtons: Dialog.Ok | Dialog.Apply | Dialog.Cancel
+        onAboutToShow: {
+            syncOkButton()
+            const apply = standardButton(Dialog.Apply)
+            apply.text = qsTr("Open Git Panel")
+            apply.visible = hasUncommitted
         }
-        onAccepted: worktreeModel.merge(branch)
+        onWillCommitAndMergeChanged: syncOkButton()
+        Column {
+            width: mergeDialog.implicitWidth - mergeDialog.leftPadding - mergeDialog.rightPadding
+            spacing: 10
+            Label {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: mergeDialog.message
+            }
+            Column {
+                visible: mergeDialog.hasUncommitted
+                width: parent.width
+                spacing: 6
+                Row {
+                    width: parent.width
+                    spacing: 6
+                    TextField {
+                        id: mergeCommitField
+                        width: parent.width - mergeGenButton.implicitWidth - 6
+                        placeholderText: qsTr("Commit message to stage all, commit & merge…")
+                        onTextChanged: mergeDialog.syncOkButton()
+                        onAccepted: if (mergeDialog.willCommitAndMerge) mergeDialog.accept()
+                    }
+                    SmallButton {
+                        id: mergeGenButton
+                        anchors.verticalCenter: parent.verticalCenter
+                        label: worktreeModel.generatingMessage ? qsTr("Drafting…") : qsTr("Generate")
+                        enabled: !worktreeModel.generatingMessage && mergeDialog.row !== null
+                        onClicked: {
+                            mergeDialog.genError = ""
+                            worktreeModel.generateCommitMessage(mergeDialog.row.path)
+                        }
+                    }
+                }
+                Label {
+                    visible: mergeDialog.genError.length > 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    color: appTheme.error
+                    font.pixelSize: 11
+                    text: mergeDialog.genError
+                }
+            }
+        }
+        Connections {
+            target: worktreeModel
+            function onCommitMessageGenerated(msg, err) {
+                if (!mergeDialog.visible) return
+                if (msg.length > 0) {
+                    mergeCommitField.text = msg
+                    mergeCommitField.forceActiveFocus()
+                } else if (err.length > 0) {
+                    mergeDialog.genError = err
+                }
+            }
+        }
+        onApplied: {
+            close()
+            if (row) {
+                win.openWorktree(row.path, "")
+                win.showPanel("git")
+            }
+        }
+        onAccepted: {
+            if (willCommitAndMerge && row) worktreeModel.commitAndMerge(row.path, branch, mergeCommitField.text)
+            else if (canMerge) worktreeModel.merge(branch)
+        }
     }
 
     // Remove re-reads the worktree's status first (the row's is from the last

@@ -47,9 +47,14 @@ Item {
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
 
-    function addPane(paneId, cwd, command, argv, name) {
+    // `sandbox`: {sandbox, sandboxNetwork}; what's missing follows [sandbox].
+    function addPane(paneId, cwd, command, argv, name, sandbox) {
+        sandbox = sandbox || {}
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
-                       startArgv: JSON.stringify(argv || []), startName: name || "" })
+                       startArgv: JSON.stringify(argv || []), startName: name || "",
+                       startSandbox: sandbox.sandbox !== undefined ? !!sandbox.sandbox : config.sandboxEnabled,
+                       startSandboxNetwork: sandbox.sandboxNetwork !== undefined ? !!sandbox.sandboxNetwork
+                                                                                 : config.sandboxAllowNetwork })
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
@@ -122,10 +127,16 @@ Item {
     }
 
     // Splits `target` ("row" = new pane to the right, "column" = below).
-    function splitPane(target, direction, newId, cwd, argv, focus) {
+    // `sandbox` as for addPane; a sandboxed pane's splits stay sandboxed.
+    function splitPane(target, direction, newId, cwd, argv, focus, sandbox) {
         if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
         const from = views[target]
-        addPane(newId, cwd || (from ? from.workingDirectory : ""), "", argv)
+        sandbox = Object.assign({}, sandbox || {})
+        if (from && from.isTerminal && from.sandboxed) {
+            sandbox.sandbox = true
+            if (!from.sandboxAllowNetwork) sandbox.sandboxNetwork = false
+        }
+        addPane(newId, cwd || (from ? from.workingDirectory : ""), "", argv, "", sandbox)
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
         return true
@@ -201,6 +212,7 @@ Item {
             }
             paneStates[id] = { cwd: v ? v.workingDirectory : "" }
             if (v && v.paneName.length > 0) paneStates[id].name = v.paneName
+            if (v && v.sandboxed) paneStates[id].sandbox = { sandbox: true, sandboxNetwork: v.sandboxAllowNetwork }
         }
         const ids = paneLayout.panes(saved)
         return { tree: saved, activePane: ids.indexOf(activePane) >= 0 ? activePane : (ids[0] || ""),
@@ -222,6 +234,8 @@ Item {
             required property string startCommand
             required property string startArgv
             required property string startName
+            required property bool startSandbox
+            required property bool startSandboxNetwork
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             readonly property bool isTerminal: true
             // A task's lead and workers, and named panes in a split tab, get a
@@ -239,6 +253,10 @@ Item {
             tabId: grid.tabId
             paneName: startName
             argv: JSON.parse(startArgv)
+            sandboxed: startSandbox
+            sandboxAllowNetwork: startSandboxNetwork
+            sandboxExtraRw: config.sandboxExtraRw
+            sandboxExtraRo: config.sandboxExtraRo
 
             theme: appTheme
             workingDirectory: startDirectory
@@ -449,6 +467,37 @@ Item {
                     color: appTheme.foreground
                     TapHandler { onTapped: view.dismissNotice() }
                 }
+            }
+
+            // Which panes are isolated: a quiet pill in the corner, out of
+            // the way of the find bar and the notice.
+            Rectangle {
+                id: sandboxBadge
+                visible: view.sandboxed && !findBar.visible && view.notice.length === 0
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: 6
+                anchors.rightMargin: 10
+                width: sandboxText.implicitWidth + 14
+                height: sandboxText.implicitHeight + 4
+                radius: height / 2
+                color: appTheme.mantle
+                border.width: 1
+                border.color: Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.45)
+                opacity: grid.activePane === entryId ? 0.95 : 0.6
+                Text {
+                    id: sandboxText
+                    anchors.centerIn: parent
+                    text: view.sandboxAllowNetwork ? qsTr("Sandboxed") : qsTr("Sandboxed · offline")
+                    color: appTheme.accent
+                    font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                    font.weight: Font.Medium
+                }
+                HoverHandler { id: sandboxHover }
+                ToolTip.visible: sandboxHover.hovered
+                ToolTip.delay: 400
+                ToolTip.text: qsTr("Runs in a bwrap sandbox: read-write in %1, no access to the rest of your home.")
+                                  .arg(view.sandboxRoot.length > 0 ? view.sandboxRoot : qsTr("its workspace"))
             }
 
             FindBar {
