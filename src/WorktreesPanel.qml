@@ -194,6 +194,19 @@ Item {
             visible: worktreeModel.message.length > 0
             width: parent.width
             spacing: 2
+            Timer {
+                id: okDismissTimer
+                interval: 5000
+                repeat: false
+                onTriggered: if (worktreeModel.messageKind === "ok") worktreeModel.clearMessage()
+            }
+            Connections {
+                target: worktreeModel
+                function onMessageChanged() {
+                    if (worktreeModel.message.length > 0 && worktreeModel.messageKind === "ok") okDismissTimer.restart()
+                    else okDismissTimer.stop()
+                }
+            }
             Text {
                 width: parent.width
                 text: worktreeModel.message
@@ -298,10 +311,11 @@ Item {
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                     Text {
-                        visible: row.modelData.dirty || (row.modelData.ahead || 0) > 0
-                        text: panel.countsText(row.modelData) || qsTr("uncommitted")
+                        visible: row.modelData.dirty || (row.modelData.ahead || 0) > 0 || !row.modelData.primary
+                        text: panel.countsText(row.modelData) || (row.modelData.dirty ? qsTr("uncommitted") : qsTr("clean"))
                         color: row.modelData.conflicted > 0 ? appTheme.error
-                             : row.modelData.dirty ? appTheme.palette(3) : appTheme.accent
+                             : row.modelData.dirty ? appTheme.palette(3)
+                             : (row.modelData.ahead || 0) > 0 ? appTheme.accent : appTheme.overlay0
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     }
                 }
