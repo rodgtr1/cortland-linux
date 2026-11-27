@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QCoreApplication>
 #include <QStandardPaths>
 #include <QMetaMethod>
 
@@ -36,6 +38,7 @@
 #include <QTextLayout>
 #include <QUrl>
 #include <cmath>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -209,7 +212,9 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     updateMetrics();
 }
 
-TerminalView::~TerminalView() = default;
+TerminalView::~TerminalView() {
+    if (!m_claudeStateCopy.isEmpty()) QFile::remove(m_claudeStateCopy);
+}
 
 // --- properties ----------------------------------------------------------------
 
@@ -298,7 +303,10 @@ void TerminalView::setDimmed(bool d) {
 bool TerminalView::hasRunningProcess() const {
     if (!m_running) return false;
     const pid_t pgid = tcgetpgrp(m_pty->fd());
-    return pgid > 0 && pgid != m_pty->pid() && pgid != shellPid();
+    if (pgid <= 0 || pgid == m_pty->pid()) return false;
+    // Until the shell inside bwrap is found, nothing counts as running in it.
+    const pid_t shell = shellPid();
+    return shell > 0 && pgid != shell;
 }
 
 pid_t TerminalView::shellPid() const {
@@ -350,21 +358,62 @@ void TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     opts.gitCommonDir = Sandbox::resolveGitCommonDir(opts.workspaceRoot);
     opts.workingDirectory = QFileInfo(cwd).canonicalFilePath().isEmpty() ? cwd : QFileInfo(cwd).canonicalFilePath();
     opts.socketPath = Automation::socketPath();
+    opts.sandboxSocketPath = Automation::sandboxSocketPath();
+
+    // A [[sandbox.profile]] for this repository adds paths and variables,
+    // and can only take the network away.
+    const QString mainRepo = opts.gitCommonDir.isEmpty() ? opts.workspaceRoot : QFileInfo(opts.gitCommonDir).absolutePath();
+    const QList<Sandbox::Profile> profiles = Sandbox::parseProfiles(m_sandboxProfiles);
+    const Sandbox::Profile* profile = Sandbox::matchProfile(profiles, opts.workspaceRoot, mainRepo);
+    if (profile && !profile->allowNetwork && m_sandboxAllowNetwork) {
+        m_sandboxAllowNetwork = false;
+        emit sandboxedChanged();
+    }
     opts.allowNetwork = m_sandboxAllowNetwork;
-    opts.extraReadWrite = m_sandboxExtraRw;
+    opts.extraReadWrite = m_sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
     // Pasted and dropped images are saved here and typed in as paths.
     QDir().mkpath(droppaths::pasteDirectory());
-    opts.extraReadOnly = m_sandboxExtraRo + QStringList{droppaths::pasteDirectory()};
+    opts.extraReadOnly = m_sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
+                         QStringList{droppaths::pasteDirectory()};
+
+    // Claude Code's state file, as a private copy (sandbox.h).
+    const QString state = home + QStringLiteral("/.claude.json");
+    if (QFileInfo(state).isFile()) {
+        const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        const QString folder = (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
+        QDir().mkpath(folder);
+        QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QString owner = !m_paneId.isEmpty() ? m_paneId
+                              : QString::number(QCoreApplication::applicationPid()) + '-' + QString::number(quintptr(this), 16);
+        const QString copy = folder + '/' + owner + QStringLiteral(".claude.json");
+        QFile::remove(copy);
+        if (QFile::copy(state, copy)) {
+            QFile::setPermissions(copy, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            opts.claudeStateCopy = copy;
+            m_claudeStateCopy = copy;
+        }
+    }
+
+    // Only an allowlist of the environment goes in; Cortland's own variables
+    // and [sandbox] env (and the profile's) are kept.
+    QStringList names = QProcessEnvironment::systemEnvironment().keys();
+    QStringList keep = m_sandboxEnv + (profile ? profile->env : QStringList{});
+    for (const QString& e : env) keep << e.section('=', 0, 0);
+    opts.unsetEnv = Sandbox::envToUnset(names, keep);
+
+    Sandbox::ensureProtectedPlaceholders(opts);
     args = Sandbox::buildArgs(program, args, opts);
     program = Sandbox::bwrapPath();
-    m_sandboxRoot = opts.workspaceRoot;
+    m_sandboxArgs = args;
+    // Setuid bwrap would lose its privileges under no_new_privs.
+    struct stat st {};
+    if (::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID)) m_pty->setScopedToSelf(true);
+    m_sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
     const QString config = home + QStringLiteral("/.config/cortland");
     env << QStringLiteral("CORTLAND_SANDBOX=1") << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + m_sandboxRoot
         << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
     emit sandboxedChanged();
-    const QString canonicalHome = QFileInfo(home).canonicalFilePath();
-    if (m_sandboxRoot == home || m_sandboxRoot == canonicalHome || canonicalHome.startsWith(m_sandboxRoot + '/') ||
-        m_sandboxRoot == "/")
+    if (m_sandboxRoot.isEmpty())
         setNotice(tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
                      "pane in a project folder to work on its files."));
 }

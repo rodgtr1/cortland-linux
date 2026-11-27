@@ -1,13 +1,21 @@
 #pragma once
 
+#include <QList>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 
 // Sandboxed panes (Linux): a pane's program runs inside bubblewrap, in its own
 // mount namespace that holds the system read-only, the pane's workspace
 // read-write, and a fresh, empty home with only what shells and agents need
 // mounted back into it. Credentials (~/.ssh, ~/.aws, ~/.gnupg, ...) and the
 // rest of home are never there unless the person lists them in config.toml.
+//
+// What's writable inside is kept from becoming a way to run something later
+// outside: git's config and hooks, agents' settings, hooks, skills and
+// plugins, and a project's agent settings are mounted read-only; the control
+// socket inside is a separate, restricted one (Automation); and the
+// environment is reduced to an allowlist.
 namespace Sandbox {
 
 // bwrap on PATH, or the override; empty when there is none.
@@ -25,13 +33,24 @@ struct Options {
     QString gitCommonDir;
     // Where the program starts (--chdir); the workspace root when empty.
     QString workingDirectory;
-    // Cortland's control socket, so cortland-ctl and the status hooks reach it.
+    // Cortland's control socket path as programs inside see it
+    // (CORTLAND_SOCKET_PATH). The restricted socket is mounted there; with
+    // none, the path is masked so the real socket can't be reached.
     QString socketPath;
+    // The restricted socket for sandboxed panes (Automation::sandboxSocketPath).
+    QString sandboxSocketPath;
     bool allowNetwork = true;
-    // From [sandbox] extra_rw / extra_ro; ~ is expanded and paths that don't
-    // exist are skipped.
+    // From [sandbox] extra_rw / extra_ro (and a matching profile); ~ is
+    // expanded and paths that don't exist are skipped.
     QStringList extraReadWrite;
     QStringList extraReadOnly;
+    // Environment variables to remove inside (envToUnset). Names only, so no
+    // value ever appears on bwrap's command line.
+    QStringList unsetEnv;
+    // A private copy of ~/.claude.json for this pane, mounted read-write in
+    // its place: Claude Code keeps its state there, but also its MCP servers,
+    // so the real file is never handed in. Changes are discarded.
+    QString claudeStateCopy;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
     QString homeDir;
@@ -43,12 +62,58 @@ QString resolveGitCommonDir(const QString& workspaceRoot);
 // The repository or worktree root containing `directory`, or `directory`
 // itself when it isn't in one.
 QString workspaceRootFor(const QString& directory);
+// Whether a workspace gets mounted: not home itself, nothing holding home,
+// and not "/" (any of those would hand the whole home back).
+bool mountsWorkspace(const QString& workspaceRoot, const QString& homeDir = {});
 
 // bwrap's arguments (not including bwrap itself) to run `program` with
 // `args` under `opts`. Depends only on its inputs and on which paths exist.
 QStringList buildArgs(const QString& program, const QStringList& args, const Options& opts);
 
+// Creates, on the host, harmless stand-ins for agent and git configuration
+// that's missing (an empty settings file, an empty hooks folder), so that
+// buildArgs can mount them read-only: otherwise a sandboxed program could
+// create them and have them read later outside. Only inside folders that
+// already exist; returns what it created.
+QStringList ensureProtectedPlaceholders(const Options& opts);
+
 // Home-relative paths that are never mounted unless listed explicitly.
 const QStringList& sensitiveHomePaths();
+
+// The environment kept inside: everything else in `names` is returned, to
+// be unset. `keep` adds names (Cortland's own variables, [sandbox] env).
+QStringList envToUnset(const QStringList& names, const QStringList& keep = {});
+
+// What a pane can reach, for deciding whether one sandboxed pane may drive
+// another. `root` is the workspace mounted read-write, empty when none is.
+struct Confinement {
+    bool sandboxed = false;
+    QString root;
+    bool network = true;
+};
+// Whether a request from `caller` may type into, read, or close `target`:
+// always from an unsandboxed caller; from a sandboxed one, only into a
+// sandboxed target that can't reach more than it can (its workspace is the
+// caller's or inside it, and it's offline if the caller is).
+bool mayDrive(const Confinement& caller, const Confinement& target);
+
+// [[sandbox.profile]]: settings for workspaces under `path` (a repository,
+// so its worktrees match too).
+struct Profile {
+    QString path;
+    QStringList extraReadWrite;
+    QStringList extraReadOnly;
+    QStringList env;
+    bool allowNetwork = true;
+};
+QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir = {});
+// The profile with the longest path holding `workspaceRoot` or
+// `mainRepository`; nullptr when none does.
+const Profile* matchProfile(const QList<Profile>& profiles, const QString& workspaceRoot,
+                            const QString& mainRepository);
+
+// Mounts from bwrap arguments, for pane_sandbox_info: [{path, mode}] where
+// mode is "rw", "ro", or "tmpfs".
+QVariantList describeMounts(const QStringList& bwrapArgs);
 
 } // namespace Sandbox

@@ -8,10 +8,30 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <pty.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <linux/landlock.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+namespace {
+
+// Runs in the forked child: only raw syscalls.
+void scopeToSelf() {
+#if defined(LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET) && defined(SYS_landlock_create_ruleset)
+    const long abi = syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 6) return;  // scopes arrived in ABI 6
+    landlock_ruleset_attr attr{};
+    attr.scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL;
+    const int fd = int(syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0));
+    if (fd < 0) return;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0) syscall(SYS_landlock_restrict_self, fd, 0);
+    close(fd);
+#endif
+}
+
+} // namespace
 
 Pty::Pty(QObject* parent) : QObject(parent) {}
 
@@ -62,6 +82,7 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
         // Children start with default signal handling, whatever Qt set up.
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        if (m_scoped) scopeToSelf();
         execvp(argv[0], argv.data());
         _exit(127);
     }

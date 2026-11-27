@@ -616,7 +616,20 @@ Dialog {
                             section: "sandbox"; key: "enabled"; fallback: false
                             text: qsTr("Sandbox new panes by default")
                         }
-                        Help { text: qsTr("New tabs and splits start sandboxed. More paths can be mounted with extra_rw and extra_ro under [sandbox] in config.toml.") }
+                        Help { text: qsTr("New tabs and splits start sandboxed. More paths can be mounted with extra_rw and extra_ro under [sandbox] in config.toml, environment variables passed in with env, and per-repository settings given with [[sandbox.profile]]. Offline panes are in the command palette and the tab menu.") }
+
+                        Heading { Layout.topMargin: 12; text: qsTr("Generated commit messages") }
+                        Choice {
+                            Layout.preferredWidth: 360
+                            section: "commit_message"; key: "provider"; fallback: "auto"
+                            options: [{ value: "auto", text: qsTr("Automatic (Ollama first, then agent CLIs)") },
+                                      { value: "ollama", text: qsTr("Ollama only (stays on this computer)") },
+                                      { value: "claude", text: qsTr("Claude CLI") },
+                                      { value: "gemini", text: qsTr("Gemini CLI") },
+                                      { value: "codex", text: qsTr("Codex CLI") },
+                                      { value: "off", text: qsTr("Off") }]
+                        }
+                        Help { text: qsTr("The Generate button in the Git panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The CLIs run with their tools turned off. Pick an Ollama model with ollama_model under [commit_message] in config.toml.") }
                     }
 
                     // --- Notifications ---------------------------------------------------------

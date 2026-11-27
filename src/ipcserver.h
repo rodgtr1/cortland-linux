@@ -34,6 +34,10 @@ public:
     // The connecting process, from SO_PEERCRED; 0 when unknown.
     qint64 peerPid() const { return m_peerPid; }
     void setPeerPid(qint64 pid) { m_peerPid = pid; }
+    // Whether it came in on the sandbox socket: from inside a sandboxed pane,
+    // whatever it claims (Automation limits what it may do).
+    bool restricted() const { return m_restricted; }
+    void setRestricted(bool on) { m_restricted = on; }
 
 signals:
     void requestReady(IpcConnection* connection, const QByteArray& line);
@@ -47,6 +51,7 @@ private:
 
     int m_fd = -1;
     qint64 m_peerPid = 0;
+    bool m_restricted = false;
     QSocketNotifier* m_notifier = nullptr;
     QByteArray m_buffer;
     bool m_gotRequest = false;
@@ -60,7 +65,9 @@ private:
 class IpcServer : public QObject {
     Q_OBJECT
 public:
-    explicit IpcServer(const QString& path = {}, QObject* parent = nullptr);
+    // `restricted`: the sandbox socket, mounted into sandboxed panes in place
+    // of the real one; its connections are marked restricted.
+    explicit IpcServer(const QString& path = {}, QObject* parent = nullptr, bool restricted = false);
     ~IpcServer() override;
 
     bool listen();
@@ -73,6 +80,7 @@ private:
     void onAcceptable();
 
     QString m_path;
+    bool m_restricted = false;
     int m_fd = -1;
     QSocketNotifier* m_notifier = nullptr;
 };

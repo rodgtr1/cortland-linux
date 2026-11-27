@@ -127,7 +127,8 @@ Item {
                     primary: true
                     enabled: branchInput.text.trim().length > 0 && !worktreeModel.busy
                     onClicked: {
-                        worktreeModel.create(branchInput.text, agentChoice.value, sandboxCheck.checked)
+                        worktreeModel.create(branchInput.text, agentChoice.value, automation.sandboxAvailable && sandboxCheck.checked,
+                                            !offlineCheck.checked)
                         branchInput.text = ""
                     }
                 }
@@ -156,37 +157,26 @@ Item {
                     }
                 }
             }
-            Row {
+            // Real check boxes: Space toggles them, Tab reaches them.
+            Flow {
                 visible: automation.sandboxAvailable
-                spacing: 6
-                Rectangle {
-                    id: sandboxBox
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Math.round(13 * config.sidebarTextScale)
-                    height: width
-                    radius: 3
-                    color: sandboxCheck.checked ? appTheme.accent : "transparent"
-                    border.width: 1
-                    border.color: sandboxCheck.checked ? appTheme.accent : appTheme.overlay0
-                    Text {
-                        visible: sandboxCheck.checked
-                        anchors.centerIn: parent
-                        text: "✓"
-                        color: appTheme.accentForeground
-                        font.pixelSize: Math.round(9 * config.sidebarTextScale)
-                        font.bold: true
-                    }
-                }
-                Text {
+                width: parent.width
+                spacing: 2
+                CheckBox {
                     id: sandboxCheck
-                    property bool checked: config.sandboxEnabled
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: qsTr("Start sandboxed (Auto mode)")
-                    color: checked ? appTheme.foreground : appTheme.subtext0
+                    checked: config.sandboxEnabled
+                    padding: 0
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    text: config.sandboxAutoApprove ? qsTr("Start sandboxed (Auto mode)") : qsTr("Start sandboxed")
                 }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: sandboxCheck.checked = !sandboxCheck.checked }
+                CheckBox {
+                    id: offlineCheck
+                    enabled: sandboxCheck.checked
+                    checked: !config.sandboxAllowNetwork
+                    padding: 0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    text: qsTr("Offline")
+                }
             }
         }
 
@@ -228,6 +218,29 @@ Item {
                 wrapMode: Text.WrapAnywhere
             }
             TapHandler { onTapped: worktreeModel.clearMessage() }
+            // After a merge, the usual next step.
+            SmallButton {
+                id: removeMergedButton
+                property string branch: ""
+                visible: branch.length > 0 && worktreeModel.messageKind === "ok"
+                label: qsTr("Remove worktree '%1'").arg(branch)
+                enabled: !worktreeModel.busy
+                onClicked: {
+                    const r = panel.rows.find(w => w.branch === branch)
+                    branch = ""
+                    if (r) removeDialog.ask(r)
+                }
+            }
+            Connections {
+                target: worktreeModel
+                function onMergeSucceeded(branch, path) {
+                    removeMergedButton.branch = branch
+                    okDismissTimer.stop()  // leave the offer up until it's used or dismissed
+                }
+                function onMessageChanged() {
+                    if (worktreeModel.messageKind !== "ok") removeMergedButton.branch = ""
+                }
+            }
         }
         Row {
             visible: worktreeModel.busy
@@ -337,7 +350,7 @@ Item {
                     SmallButton {
                         visible: automation.sandboxAvailable
                         label: qsTr("Sandboxed")
-                        onClicked: win.openWorktree(row.modelData.path, "", true)
+                        onClicked: win.openWorktree(row.modelData.path, "", true, config.sandboxAllowNetwork)
                     }
                     // A worktree's diff is its uncommitted changes, as on the Mac.
                     SmallButton { label: qsTr("Diff"); onClicked: win.openChanges(row.modelData.path, {}) }
@@ -384,28 +397,38 @@ Item {
         property string message: ""
         property bool canMerge: true
         property bool hasUncommitted: false
+        property bool checking: false
+        property var files: []
+        property bool moreFiles: false
         property string genError: ""
         readonly property bool willCommitAndMerge: hasUncommitted && mergeCommitField.text.trim().length > 0
         readonly property string target: {
             const p = worktreeModel.worktrees.find(w => w.primary)
-            return p && p.branch.length > 0 ? p.branch : "main"
+            return p && p.branch.length > 0 ? p.branch : "HEAD"
         }
+        // Opens at once and fills in when the status read (off the GUI
+        // thread) comes back.
         function ask(r) {
             row = r
             branch = r.branch
-            const check = worktreeModel.mergeCheck(r.path, r.branch, target)
-            message = check.message
-            canMerge = check.canMerge
-            hasUncommitted = check.uncommitted > 0
+            checking = true
+            message = qsTr("Checking '%1'…").arg(r.branch)
+            canMerge = false
+            hasUncommitted = false
+            files = []
+            moreFiles = false
             genError = ""
             mergeCommitField.text = ""
+            worktreeModel.checkMerge(r.path, r.branch, target)
             open()
         }
         function syncOkButton() {
             const ok = standardButton(Dialog.Ok)
             if (!ok) return
             ok.text = willCommitAndMerge ? qsTr("Stage all, commit, merge") : qsTr("Merge")
-            ok.enabled = canMerge || willCommitAndMerge
+            ok.enabled = !checking && (canMerge || willCommitAndMerge)
+            const apply = standardButton(Dialog.Apply)
+            if (apply) apply.visible = hasUncommitted
         }
         parent: Overlay.overlay
         anchors.centerIn: parent
@@ -415,12 +438,11 @@ Item {
         implicitWidth: Math.min(500, parent ? parent.width - 80 : 500)
         standardButtons: Dialog.Ok | Dialog.Apply | Dialog.Cancel
         onAboutToShow: {
+            standardButton(Dialog.Apply).text = qsTr("Open Git Panel")
             syncOkButton()
-            const apply = standardButton(Dialog.Apply)
-            apply.text = qsTr("Open Git Panel")
-            apply.visible = hasUncommitted
         }
         onWillCommitAndMergeChanged: syncOkButton()
+        onCheckingChanged: syncOkButton()
         Column {
             width: mergeDialog.implicitWidth - mergeDialog.leftPadding - mergeDialog.rightPadding
             spacing: 10
@@ -433,18 +455,48 @@ Item {
                 visible: mergeDialog.hasUncommitted
                 width: parent.width
                 spacing: 6
+                // What "Stage all" would take, so nothing unexpected (an
+                // untracked .env, build output) goes in unseen.
+                Label {
+                    width: parent.width
+                    text: qsTr("Stage all would commit:")
+                    opacity: 0.7
+                    font.pixelSize: 11
+                }
+                Rectangle {
+                    width: parent.width
+                    height: Math.min(fileList.implicitHeight + 8, 140)
+                    color: appTheme.mantle
+                    radius: 4
+                    clip: true
+                    Flickable {
+                        anchors.fill: parent
+                        anchors.margins: 4
+                        contentHeight: fileList.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar {}
+                        Label {
+                            id: fileList
+                            width: parent.width
+                            font.family: "monospace"
+                            font.pixelSize: 11
+                            text: mergeDialog.files.join("\n") + (mergeDialog.moreFiles ? "\n…" : "")
+                        }
+                    }
+                }
                 Row {
                     width: parent.width
                     spacing: 6
                     TextField {
                         id: mergeCommitField
-                        width: parent.width - mergeGenButton.implicitWidth - 6
+                        width: parent.width - (mergeGenButton.visible ? mergeGenButton.implicitWidth + 6 : 0)
                         placeholderText: qsTr("Commit message to stage all, commit & merge…")
                         onTextChanged: mergeDialog.syncOkButton()
                         onAccepted: if (mergeDialog.willCommitAndMerge) mergeDialog.accept()
                     }
                     SmallButton {
                         id: mergeGenButton
+                        visible: config.commitMessageProvider !== "off"
                         anchors.verticalCenter: parent.verticalCenter
                         label: worktreeModel.generatingMessage ? qsTr("Drafting…") : qsTr("Generate")
                         enabled: !worktreeModel.generatingMessage && mergeDialog.row !== null
@@ -466,6 +518,16 @@ Item {
         }
         Connections {
             target: worktreeModel
+            function onMergeChecked(check) {
+                if (!mergeDialog.row || check.path !== mergeDialog.row.path || check.branch !== mergeDialog.branch) return
+                mergeDialog.message = check.message
+                mergeDialog.canMerge = check.canMerge
+                mergeDialog.hasUncommitted = check.uncommitted > 0
+                mergeDialog.files = check.files
+                mergeDialog.moreFiles = check.moreFiles
+                mergeDialog.checking = false
+                mergeDialog.syncOkButton()
+            }
             function onCommitMessageGenerated(msg, err) {
                 if (!mergeDialog.visible) return
                 if (msg.length > 0) {
@@ -484,6 +546,7 @@ Item {
             }
         }
         onAccepted: {
+            if (checking) return
             if (willCommitAndMerge && row) worktreeModel.commitAndMerge(row.path, branch, mergeCommitField.text)
             else if (canMerge) worktreeModel.merge(branch)
         }

@@ -47,6 +47,9 @@ class Config : public QObject {
     Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork NOTIFY changed)
     Q_PROPERTY(QStringList sandboxExtraRw READ sandboxExtraRw NOTIFY changed)
     Q_PROPERTY(QStringList sandboxExtraRo READ sandboxExtraRo NOTIFY changed)
+    Q_PROPERTY(QStringList sandboxEnv READ sandboxEnv NOTIFY changed)
+    Q_PROPERTY(QVariantList sandboxProfiles READ sandboxProfiles NOTIFY changed)
+    Q_PROPERTY(QString commitMessageProvider READ commitMessageProvider NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -109,6 +112,16 @@ public:
     bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
     QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }
     QStringList sandboxExtraRo() const { return stringList("sandbox", "extra_ro"); }
+    // env: variables passed into sandboxes beyond the allowlist.
+    // [[sandbox.profile]]: per-repository settings (Sandbox::parseProfiles).
+    QStringList sandboxEnv() const { return stringList("sandbox", "env"); }
+    QVariantList sandboxProfiles() const { return value("sandbox", "profile").toList(); }
+    // [commit_message] provider: auto | ollama | claude | gemini | codex | off.
+    QString commitMessageProvider() const {
+        const QString p = str("commit_message", "provider", "auto");
+        return QStringList{"auto", "ollama", "claude", "gemini", "codex", "off"}.contains(p) ? p : "auto";
+    }
+    QString commitMessageOllamaModel() const { return str("commit_message", "ollama_model", ""); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

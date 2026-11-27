@@ -23,6 +23,12 @@ public:
     void write(const char* data, size_t len);
     void resize(int cols, int rows, int pixelWidth, int pixelHeight);
     pid_t pid() const { return m_pid; }
+    // For a sandboxed pane, before start: the child is put in a Landlock
+    // domain scoped to itself (kernel 6.12+, best effort), so nothing it runs
+    // can connect to an abstract unix socket made outside it (X11, some
+    // D-Bus setups; the network namespace is shared) or signal a process
+    // outside it.
+    void setScopedToSelf(bool on) { m_scoped = on; }
     int fd() const { return m_fd; }
     // The foreground process group's working directory, from /proc.
     QString foregroundWorkingDirectory() const;
@@ -41,5 +47,6 @@ private:
     QSocketNotifier* m_notifier = nullptr;
     QSocketNotifier* m_exitNotifier = nullptr;
     int m_pidfd = -1;
+    bool m_scoped = false;
     bool m_exited = false;
 };
