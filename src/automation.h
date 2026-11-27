@@ -51,6 +51,9 @@ public:
     static Automation* instance();
     // The control socket's path, exported to panes as CORTLAND_SOCKET_PATH.
     static QString socketPath();
+    // The restricted socket mounted into sandboxed panes (next to the real
+    // one: cortland-sandbox.sock).
+    static QString sandboxSocketPath();
     static void setSocketPath(const QString& path);
 
     void registerPane(TerminalView* view);
@@ -172,6 +175,25 @@ private:
     // A request's sandbox and sandbox_network, as splitRequested's options;
     // a request from a sandboxed pane always gets a sandboxed pane.
     QVariantMap sandboxOptions(IpcConnection* c, const QJsonObject& r) const;
+    // Requests on the sandbox socket (IpcConnection::restricted): the
+    // sandboxed pane they come from, or null when it can't be found, and then
+    // nothing that touches a pane is allowed.
+    TerminalView* sandboxCaller(IpcConnection* c) const;
+    // Whether a request may type into, read, rename, focus or close `target`:
+    // always on the main socket; on the sandbox socket, its own pane and
+    // panes confined at least as tightly (Sandbox::mayDrive).
+    bool mayDrive(IpcConnection* c, const TerminalView* target) const;
+    bool mayDriveFrom(const TerminalView* caller, const TerminalView* target) const;
+    // Seeing (listing, events, messages, waiting on its status): what it may
+    // drive, and its lead (the pane it reports to, or its task's lead).
+    bool maySee(IpcConnection* c, const TerminalView* target) const;
+    bool maySeeFrom(const TerminalView* caller, const TerminalView* target) const;
+    // For a request from a sandboxed pane: the directory a new pane may open
+    // in. `requested` (empty for none) must be inside the caller's workspace;
+    // otherwise `fallback` if it is, else the workspace (home when the caller
+    // has none). Empty, with `error` set, when it isn't allowed.
+    QString confinedDirectory(const TerminalView* caller, const QString& requested, const QString& fallback,
+                              QString* error) const;
     // The task a pane works on, and its worker record; null when it's not a
     // worker.
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);
@@ -202,6 +224,9 @@ private:
         QPointer<IpcConnection> connection;
         QString paneId;
         QString type;
+        // On the sandbox socket: only events about panes its pane may see.
+        bool restricted = false;
+        QString callerPane;
     };
     QList<Subscriber> m_subscribers;
     QHash<QString, QPointer<TerminalView>> m_panes;

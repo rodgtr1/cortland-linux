@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -49,12 +50,31 @@ Result<QString> prune(const QString& directory);
 Result<QString> merge(const QString& branch, const QString& directory);
 // Stages all changes in `path` (`git add -A`) and commits with `message`.
 Result<QString> commitAll(const QString& path, const QString& message);
+// [commit_message] in config.toml; set from the GUI thread, read by the
+// generator wherever it runs.
+struct CommitMessageSettings {
+    QString provider = QStringLiteral("auto");  // auto | ollama | claude | gemini | codex | off
+    QString ollamaModel;
+};
+void setCommitMessageSettings(const CommitMessageSettings& settings);
+CommitMessageSettings commitMessageSettings();
 // Generates a concise single-line commit message from the diff in `directory`
-// (staged changes when `stagedOnly` is true, else all uncommitted changes).
-// Tries local Ollama, then Claude, Gemini, and Codex CLIs in turn.
+// (staged changes when `stagedOnly` is true, else all uncommitted changes),
+// with the provider from the settings ("auto": local Ollama, then the
+// Claude, Gemini and Codex CLIs, run with their tools off, within one 60 s
+// budget).
 Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly = false);
 // Commits on `branch` not yet reachable from `target` (0 on error or equal).
 int commitsAhead(const QString& directory, const QString& target, const QString& branch);
+// commitsAhead for every local branch at once, by branch name; empty when
+// git can't (before 2.41).
+QHash<QString, int> commitsAheadOf(const QString& directory, const QString& target);
+// The primary checkout's branch ("HEAD" when detached); empty outside a
+// repository.
+QString primaryBranch(const QString& directory);
+// `git status --porcelain` lines for `path`, at most `limit`: what
+// "Stage all" would take.
+QStringList uncommittedFiles(const QString& path, int limit = 50);
 // True when the checkout at `path` has uncommitted changes.
 bool isDirty(const QString& path);
 // Changed and conflicted file counts from `git status`; nothing when git
@@ -102,7 +122,9 @@ public:
     // Lists the worktrees of the repository containing `directory`.
     Q_INVOKABLE void refresh(const QString& directory);
     // `agent` is "", "claude", or "codex": the command the new tab runs.
-    Q_INVOKABLE void create(const QString& branch, const QString& agent, bool sandbox = false);
+    // `sandbox`: open it in a sandboxed tab; `network`: whether that keeps the
+    // network.
+    Q_INVOKABLE void create(const QString& branch, const QString& agent, bool sandbox = false, bool network = true);
     Q_INVOKABLE void remove(const QString& branch, bool force);
     Q_INVOKABLE void merge(const QString& branch);
     Q_INVOKABLE void commitAndMerge(const QString& path, const QString& branch, const QString& message);
@@ -111,8 +133,9 @@ public:
     // A fresh status read for the Remove dialog (the row's is from the
     // last refresh): {message, force}.
     Q_INVOKABLE QVariantMap removeCheck(const QString& path, const QString& name, bool hasPane) const;
-    // A fresh status read for the Merge dialog: {canMerge, message, ahead, uncommitted}.
-    Q_INVOKABLE QVariantMap mergeCheck(const QString& path, const QString& branch, const QString& target) const;
+    // A fresh status read for the Merge dialog, off the GUI thread: emits
+    // mergeChecked({path, branch, canMerge, message, ahead, uncommitted, files}).
+    Q_INVOKABLE void checkMerge(const QString& path, const QString& branch, const QString& target);
     Q_INVOKABLE void clearMessage();
 
 signals:
@@ -121,8 +144,11 @@ signals:
     void messageChanged();
     void generatingMessageChanged();
     void commitMessageGenerated(const QString& message, const QString& error);
+    void mergeChecked(const QVariantMap& check);
+    // A merge landed; the panel offers to remove the worktree.
+    void mergeSucceeded(const QString& branch, const QString& path);
     // A worktree to open in a tab, running `command` when it isn't empty.
-    void openRequested(const QString& path, const QString& command, bool sandbox);
+    void openRequested(const QString& path, const QString& command, bool sandbox, bool network);
 
 private:
     template <typename Work, typename Done>
@@ -130,6 +156,9 @@ private:
     // `root` is the repository the message is about; the message is
     // dropped once the panel shows a different repository.
     void setMessage(const QString& m, const QString& root, const QString& kind = {}, const QString& detail = {});
+    // The primary checkout's branch from the last refresh, for messages.
+    QString targetName() const;
+    QString pathOf(const QString& branch) const;
 
     QString m_directory;
     QString m_root;

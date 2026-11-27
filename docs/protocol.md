@@ -63,6 +63,25 @@ Desktop or Cursor, for example), so it never sees `CORTLAND_SOCKET_PATH` and
 falls back to the default path. If you want a runtime-dir socket as well, make
 the `~/.config` path a working alias of it.
 
+### 1.1a The sandbox socket (Linux)
+
+Cortland for Linux also listens on `cortland-sandbox.sock`, next to the main
+socket (same folder, same setup). Sandboxed panes (bwrap) get this socket
+mounted at the main socket's path, so `CORTLAND_SOCKET_PATH` and every helper
+work unchanged inside. The main socket is never reachable from inside: when
+the sandbox socket can't be mounted, `/dev/null` covers the path instead.
+
+Every request on the sandbox socket is **restricted**, whatever it claims:
+
+| Rule | Detail |
+|---|---|
+| Caller | Found from `SO_PEERCRED`'s pid, walking up to a pane's root process. If no sandboxed pane is found, every action that touches a pane fails. |
+| Driving (`pane_focus`, `pane_close`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_read`, `pane_rename`, `wait_output`, `agent_status`, `report_telemetry`, `reset_telemetry`, `task_accept`, `task_close`, `show_diff` with a `pane_id`) | Only its own pane, or a sandboxed pane whose workspace is the caller's or inside it and that is offline if the caller is. Otherwise `"Not allowed from a sandboxed pane: ..."`. |
+| Seeing (`pane_list`, `agent_list`, `status_summary`, `pane_current`, `wait_agent_status`, `pane_message`, `pane_sandbox_info`, `events`) | What it may drive, plus its lead (the pane it reports to, or its task's lead). Lists and event streams leave the rest out. |
+| New panes (`pane_split`, `new_tab`, `task_spawn`) | Always sandboxed, offline if the caller is. `cwd` must be inside the caller's workspace; without one, the new pane opens in the source pane's directory if that is inside it, else the workspace. `worktree` creates or reuses a worktree of the caller's own repository. |
+| Worktrees | `worktree_list` only for its own repository; `worktree_remove` and `worktree_prune` always fail. |
+| Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. |
+
 ### 1.2 Socket file setup (server)
 
 Done in this order at startup:
@@ -530,6 +549,18 @@ It always sends `"direction":"right"` and `"focus":true` unless overridden.
 {"action":"pane_split","pane_id":"0b6f3c1e-…","direction":"right","focus":false,"worktree":"feat/x","command":["claude","-p","review tests"]}
 {"ok":true,"result":{"pane":{"pane_id":"5e1c…","tab_id":"7d2e…","type":"terminal","cwd":"/home/u/proj.worktrees/feat-x","focused":false,"agent_status":"idle","process_id":48990}}}
 ```
+
+### 3.12a `pane_sandbox_info` (Linux)
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `pane_id` | string | no | the caller's pane on the sandbox socket, else the focused pane | |
+
+Result: `{pane_id, sandboxed}`, and for a sandboxed pane `network` (bool),
+`root` (the workspace mounted read-write, absent when none is), and `mounts`:
+`[{path, mode, source?}]`, mode `rw`, `ro` or `tmpfs`, in mount order (a
+later entry is mounted over an earlier one). `cortland-ctl pane sandbox-info
+[pane]`.
 
 ### 3.13 `pane_focus`
 

@@ -93,9 +93,11 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(bool sandboxed READ sandboxed WRITE setSandboxed NOTIFY sandboxedChanged)
     Q_PROPERTY(bool sandboxAllowNetwork READ sandboxAllowNetwork WRITE setSandboxAllowNetwork NOTIFY sandboxedChanged)
     Q_PROPERTY(QString sandboxRoot READ sandboxRoot NOTIFY sandboxedChanged)
-    // [sandbox] extra_rw / extra_ro.
+    // [sandbox] extra_rw / extra_ro / env, and [[sandbox.profile]].
     Q_PROPERTY(QStringList sandboxExtraRw MEMBER m_sandboxExtraRw)
     Q_PROPERTY(QStringList sandboxExtraRo MEMBER m_sandboxExtraRo)
+    Q_PROPERTY(QStringList sandboxEnv MEMBER m_sandboxEnv)
+    Q_PROPERTY(QVariantList sandboxProfiles MEMBER m_sandboxProfiles)
 
 public:
     explicit TerminalView(QQuickItem* parent = nullptr);
@@ -159,7 +161,11 @@ public:
     void setSandboxed(bool on);
     bool sandboxAllowNetwork() const { return m_sandboxAllowNetwork; }
     void setSandboxAllowNetwork(bool on);
+    // The workspace mounted read-write; empty when none is (an empty-home
+    // sandbox) or the pane isn't sandboxed.
     QString sandboxRoot() const { return m_sandboxed ? m_sandboxRoot : QString(); }
+    // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
+    QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
     bool isWorker() const { return !m_argv.isEmpty(); }
     // Milliseconds since the person last pressed a key in this pane; -1 if
     // never. Messages from other agents wait while someone is typing.
@@ -377,6 +383,10 @@ private:
     QString m_sandboxRoot;
     QStringList m_sandboxExtraRw;
     QStringList m_sandboxExtraRo;
+    QStringList m_sandboxEnv;
+    QVariantList m_sandboxProfiles;
+    QStringList m_sandboxArgs;
+    QString m_claudeStateCopy;
     mutable pid_t m_shellPid = 0;
     AgentStateDetector* m_agent = nullptr;
     StreamScanner m_scanner;

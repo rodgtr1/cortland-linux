@@ -122,7 +122,9 @@ ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, con
     if (!options.optionalLocks) env.insert("GIT_OPTIONAL_LOCKS", "0");
     for (auto it = options.env.begin(); it != options.env.end(); ++it) env.insert(it.key(), it.value());
     p.setProcessEnvironment(env);
-    QStringList full{"-C", repositoryRoot};
+    // core.fsmonitor names a program git runs: never one a repository's
+    // config (written from inside a sandboxed pane, say) chose.
+    QStringList full{"-c", "core.fsmonitor=false", "-C", repositoryRoot};
     full += args;
     p.start("git", full);
     if (!p.waitForStarted(30000)) {

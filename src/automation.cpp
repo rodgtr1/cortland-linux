@@ -120,6 +120,11 @@ QString Automation::socketPath() {
 
 void Automation::setSocketPath(const QString& path) { g_socketPath = path; }
 
+QString Automation::sandboxSocketPath() {
+    const QFileInfo main(socketPath());
+    return main.absolutePath() + '/' + main.completeBaseName() + QStringLiteral("-sandbox.sock");
+}
+
 void Automation::registerPane(TerminalView* view) {
     const QString id = view->paneId();
     if (id.isEmpty() || m_panes.value(id) == view) return;
@@ -752,7 +757,8 @@ void Automation::broadcast(const QJsonObject& event) {
     // past the end of the list, and corrupted the heap.
     const QList<Subscriber> subscribers = m_subscribers;
     for (const Subscriber& s : subscribers)
-        if (s.connection && !s.connection->closed() && passes(event, s.paneId, s.type))
+        if (s.connection && !s.connection->closed() && passes(event, s.paneId, s.type) &&
+            (!s.restricted || maySeeFrom(pane(s.callerPane), pane(event.value("pane_id").toString()))))
             s.connection->streamLine(event);
     m_subscribers.removeIf([](const Subscriber& s) { return !s.connection || s.connection->closed(); });
 }
@@ -765,7 +771,17 @@ void Automation::subscribe(IpcConnection* c, const QJsonObject& r) {
         c->reply(fail("Too many event subscribers"));
         return;
     }
-    Subscriber s{c, r.value("pane_id").toString().toLower(), r.value("type").toString().left(64)};
+    Subscriber s;
+    s.connection = c;
+    s.paneId = r.value("pane_id").toString().toLower();
+    s.type = r.value("type").toString().left(64);
+    if (c->restricted()) {
+        s.restricted = true;
+        if (const TerminalView* caller = sandboxCaller(c)) s.callerPane = caller->paneId();
+    }
+    auto visible = [this, &s](const QJsonObject& e) {
+        return !s.restricted || maySeeFrom(pane(s.callerPane), pane(e.value("pane_id").toString()));
+    };
     if (!c->beginStream()) return;
     // hello and the backlog go out before any live event can interleave;
     // everything here runs on one thread, so that holds by construction.
@@ -775,7 +791,7 @@ void Automation::subscribe(IpcConnection* c, const QJsonObject& r) {
         ids.sort();
         for (const QString& id : ids) {
             const QJsonObject e = m_lastAgentEvent.value(id);
-            if (passes(e, s.paneId, s.type) && !c->streamLine(e)) return;
+            if (passes(e, s.paneId, s.type) && visible(e) && !c->streamLine(e)) return;
         }
     }
     connect(c, &IpcConnection::hungUp, this, [this](IpcConnection* gone) {
@@ -1006,7 +1022,10 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
     const QString taskId = r.value("task").toString().trimmed().toLower();
     taskboard::Task* task = m_tasks.contains(taskId) ? &m_tasks[taskId] : nullptr;
     // Other workers can't steer a task's workers; its lead and the person can.
-    auto mayManage = [&](const taskboard::Task& t) { return caller == t.leadPane || !taskOfWorker(caller); };
+    // A sandboxed pane is never "the person".
+    auto mayManage = [&](const taskboard::Task& t) {
+        return caller == t.leadPane || (!c->restricted() && !taskOfWorker(caller));
+    };
 
     if (action == "task_new") {
         if (text.trimmed().isEmpty()) return invalid();
@@ -1170,12 +1189,76 @@ QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) c
     if (r.contains("sandbox")) options["sandbox"] = r.value("sandbox").toBool();
     if (r.contains("sandbox_network")) options["sandboxNetwork"] = r.value("sandbox_network").toBool();
     // A sandboxed pane can only open panes that are at least as confined, or
-    // asking for an unsandboxed one would be a way out.
-    if (const TerminalView* caller = pane(callerPane(c)); caller && caller->sandboxed()) {
+    // asking for an unsandboxed one would be a way out. Anything on the
+    // sandbox socket counts, even when its pane can't be found.
+    const TerminalView* caller = pane(callerPane(c));
+    if ((c && c->restricted()) || (caller && caller->sandboxed())) {
         options["sandbox"] = true;
-        if (!caller->sandboxAllowNetwork()) options["sandboxNetwork"] = false;
+        if (!caller || !caller->sandboxAllowNetwork()) options["sandboxNetwork"] = false;
     }
     return options;
+}
+
+namespace {
+Sandbox::Confinement confinementOf(const TerminalView* v) {
+    Sandbox::Confinement c;
+    if (!v) return c;
+    c.sandboxed = v->sandboxed();
+    c.root = v->sandboxRoot();
+    c.network = !v->sandboxed() || v->sandboxAllowNetwork();
+    return c;
+}
+const char* const kSandboxRefusal =
+    "Not allowed from a sandboxed pane: it can act only on itself and on sandboxed panes confined at least as "
+    "tightly (the same workspace or one inside it, and offline if it is)";
+} // namespace
+
+TerminalView* Automation::sandboxCaller(IpcConnection* c) const {
+    if (!c || !c->restricted()) return nullptr;
+    TerminalView* v = pane(callerPane(c));
+    return v && v->sandboxed() ? v : nullptr;
+}
+
+bool Automation::mayDriveFrom(const TerminalView* caller, const TerminalView* target) const {
+    if (!caller || !target) return false;
+    if (caller == target) return true;
+    return Sandbox::mayDrive(confinementOf(caller), confinementOf(target));
+}
+
+bool Automation::mayDrive(IpcConnection* c, const TerminalView* target) const {
+    if (!c || !c->restricted()) return true;
+    return mayDriveFrom(sandboxCaller(c), target);
+}
+
+bool Automation::maySeeFrom(const TerminalView* caller, const TerminalView* target) const {
+    if (mayDriveFrom(caller, target)) return true;
+    if (!caller || !target) return false;
+    if (m_parentOf.value(caller->paneId()) == target->paneId()) return true;
+    for (const taskboard::Task& t : m_tasks)
+        if (t.workerForPane(caller->paneId())) return t.leadPane == target->paneId();
+    return false;
+}
+
+bool Automation::maySee(IpcConnection* c, const TerminalView* target) const {
+    if (!c || !c->restricted()) return true;
+    return maySeeFrom(sandboxCaller(c), target);
+}
+
+QString Automation::confinedDirectory(const TerminalView* caller, const QString& requested, const QString& fallback,
+                                      QString* error) const {
+    const QString root = caller ? caller->sandboxRoot() : QString();
+    auto inside = [&](const QString& dir) {
+        const QString canonical = QFileInfo(dir).canonicalFilePath();
+        return !root.isEmpty() && !canonical.isEmpty() && (canonical == root || canonical.startsWith(root + '/'));
+    };
+    if (!requested.isEmpty()) {
+        if (inside(requested)) return requested;
+        if (error) *error = QStringLiteral("A sandboxed pane can open panes only inside its own workspace (%1)")
+                                .arg(root.isEmpty() ? QStringLiteral("it has none") : root);
+        return {};
+    }
+    if (!fallback.isEmpty() && fallback != "~" && inside(fallback)) return fallback;
+    return root.isEmpty() ? QDir::homePath() : root;
 }
 
 void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker) {
@@ -1218,7 +1301,23 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     }
     if (tabPaneCount(source->tabId()) >= 4)
         return c->reply(fail("Unable to split pane (the tab may be at its pane limit)"));
-    const QString from = source->workingDirectory();
+    QString from = source->workingDirectory();
+    QString worktreeRepo;
+    if (c && c->restricted()) {
+        // From inside a sandbox: next to a pane it may drive, in its own
+        // workspace, and a worktree only of its own repository.
+        const TerminalView* caller = sandboxCaller(c);
+        if (!caller || !mayDriveFrom(caller, source)) return c->reply(fail(kSandboxRefusal));
+        QString error;
+        cwd = confinedDirectory(caller, cwd, from, &error);
+        if (cwd.isEmpty()) return c->reply(fail(error));
+        from = cwd;
+        if (r.contains("worktree")) {
+            if (caller->sandboxRoot().isEmpty())
+                return c->reply(fail("A sandboxed pane without a workspace can't open a worktree"));
+            worktreeRepo = caller->sandboxRoot();
+        }
+    }
     const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
     const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
     const bool focus = r.value("focus").toBool(true);
@@ -1226,7 +1325,10 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (r.contains("worktree")) {
         // The repository is the source pane's, else the request's cwd, else
         // ours; the worktree path overrides cwd.
-        const QString repoDir = !sourceDir.isEmpty() ? sourceDir : !cwd.isEmpty() ? cwd : QDir::currentPath();
+        const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+                              : !sourceDir.isEmpty()   ? sourceDir
+                              : !cwd.isEmpty()         ? cwd
+                                                       : QDir::currentPath();
         QPointer<IpcConnection> conn(c);
         inBackground(this, [branch, repoDir] { return worktree::ensure(branch, repoDir); },
                      [this, conn, paneId, direction, argv, focus, options, name, parent, worker](const worktree::Result<QString>& res) {
@@ -1272,7 +1374,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
     static const QStringList targeted = {"pane_current", "pane_split",  "pane_focus",        "pane_close",
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
                                          "pane_rename",  "events",      "wait_agent_status", "wait_output",
-                                         "pane_message", "wait_children", "task_accept", "task_close"};
+                                         "pane_message", "wait_children", "task_accept", "task_close",
+                                         "pane_sandbox_info"};
     if (targeted.contains(action) && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
@@ -1293,6 +1396,28 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return out >= 1 && out <= 3600000;
     };
 
+    // The sandbox socket: a request acts only on panes its own may drive or
+    // see (mayDrive, maySee), and never on what's outside its sandbox.
+    const bool restricted = c->restricted();
+    TerminalView* const sandboxed = restricted ? sandboxCaller(c) : nullptr;
+    auto refuse = [&] { c->reply(fail(kSandboxRefusal)); };
+    if (restricted) {
+        static const QStringList driving = {"pane_focus",     "pane_close",       "pane_send_text",  "pane_run",
+                                            "pane_send_key",  "pane_read",        "pane_rename",     "wait_output",
+                                            "agent_status",   "report_telemetry", "reset_telemetry", "task_accept",
+                                            "task_close"};
+        static const QStringList seeing = {"pane_message", "wait_agent_status", "pane_sandbox_info"};
+        if (driving.contains(action) && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
+        if (seeing.contains(action) && isUuid(paneId) && !maySee(c, pane(paneId))) return refuse();
+        if (action == "pane_current" && r.contains("pane_id") && isUuid(paneId) && !maySee(c, pane(paneId)))
+            return refuse();
+        if (action == "wait_children" && r.contains("pane_id") && isUuid(paneId) && !mayDrive(c, pane(paneId)))
+            return refuse();
+        if (action == "show_diff" && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
+        if (action == "worktree_remove" || action == "worktree_prune")
+            return c->reply(fail("Worktrees can't be removed or pruned from a sandboxed pane"));
+    }
+
     if (action == "ping") return c->reply(ok());
 
     // Linux addition, for the Omarchy bar widget and Waybar: how many agents
@@ -1302,7 +1427,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QJsonArray agents;
         for (TerminalView* v : panes()) {
             const QString state = v->agentState();
-            if (state == "idle") continue;
+            if (state == "idle" || !maySee(c, v)) continue;
             if (state == "working") ++working;
             else if (state == "ready") ++ready;
             else if (state == "done") ++done;
@@ -1334,6 +1459,12 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
 
     if (action == "new_tab") {
         QString cwd = r.contains("cwd") ? validatedDirectory(r.value("cwd").toString()) : QString();
+        if (restricted) {
+            if (!sandboxed) return refuse();
+            QString error;
+            cwd = confinedDirectory(sandboxed, cwd, sandboxed->workingDirectory(), &error);
+            if (cwd.isEmpty()) return c->reply(fail(error));
+        }
         QSet<QString> tabs;
         for (TerminalView* v : panes()) tabs.insert(v->tabId());
         if (tabs.size() >= 20) return c->reply(fail("Tab limit (20) reached; close a tab first"));
@@ -1355,14 +1486,15 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
 
     if (action == "pane_list") {
         QJsonArray list;
-        for (TerminalView* v : panes()) list << paneInfo(v);
+        for (TerminalView* v : panes())
+            if (maySee(c, v)) list << paneInfo(v);
         return c->reply(ok({{"panes", list}}));
     }
 
     if (action == "agent_list") {
         QJsonArray list;
         for (TerminalView* v : panes()) {
-            if (v->agentState() == "idle") continue;
+            if (v->agentState() == "idle" || !maySee(c, v)) continue;
             QJsonObject a{{"pane_id", v->paneId()}, {"tab_id", v->tabId()},
                           {"tab", m_tabTitles.value(v->tabId())}, {"state", v->agentState()},
                           {"since_s", qMax<qint64>(0, v->agent()->changedAt().secsTo(QDateTime::currentDateTimeUtc()))}};
@@ -1380,7 +1512,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
 
     if (action == "pane_current") {
         if (r.contains("pane_id") && !isUuid(paneId)) return invalid();
-        TerminalView* v = pane(r.contains("pane_id") ? paneId : m_currentPaneId);
+        TerminalView* v = r.contains("pane_id") ? pane(paneId) : restricted ? sandboxed : pane(m_currentPaneId);
         return c->reply(v ? ok({{"pane", paneInfo(v)}}) : fail("Pane not found"));
     }
 
@@ -1597,13 +1729,32 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         return;
     }
 
+    if (action == "pane_sandbox_info") {
+        TerminalView* v = r.contains("pane_id") ? terminal() : restricted ? sandboxed : pane(m_currentPaneId);
+        if (r.contains("pane_id") && !isUuid(paneId)) return invalid();
+        if (!v) return c->reply(fail("Terminal pane not found"));
+        QJsonObject info{{"pane_id", v->paneId()}, {"sandboxed", v->sandboxed()}};
+        if (v->sandboxed()) {
+            info["network"] = v->sandboxAllowNetwork();
+            if (!v->sandboxRoot().isEmpty()) info["root"] = v->sandboxRoot();
+            info["mounts"] = QJsonArray::fromVariantList(Sandbox::describeMounts(v->sandboxArgs()));
+        }
+        return c->reply(ok(info));
+    }
+
     if (action == "worktree_list" || action == "worktree_remove" || action == "worktree_prune") {
         QString dir;
         if (r.contains("cwd")) {
             dir = validatedDirectory(r.value("cwd").toString());
             if (dir.isEmpty()) return invalid();
-        } else if (TerminalView* v = pane(m_currentPaneId)) {
+        } else if (TerminalView* v = restricted ? sandboxed : pane(m_currentPaneId)) {
             dir = v->workingDirectory();
+        }
+        if (restricted) {
+            // Only its own repository's worktrees.
+            QString error;
+            dir = sandboxed && !sandboxed->sandboxRoot().isEmpty() ? confinedDirectory(sandboxed, dir, {}, &error) : QString();
+            if (dir.isEmpty()) return c->reply(fail(error.isEmpty() ? QString(kSandboxRefusal) : error));
         }
         if (dir.isEmpty()) dir = QDir::currentPath();
         QPointer<IpcConnection> conn(c);

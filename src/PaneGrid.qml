@@ -257,6 +257,8 @@ Item {
             sandboxAllowNetwork: startSandboxNetwork
             sandboxExtraRw: config.sandboxExtraRw
             sandboxExtraRo: config.sandboxExtraRo
+            sandboxEnv: config.sandboxEnv
+            sandboxProfiles: config.sandboxProfiles
 
             theme: appTheme
             workingDirectory: startDirectory
