@@ -12,7 +12,7 @@ import QtQuick.Controls.Material
 Rectangle {
     id: strip
 
-    // One entry per tab: { title, state, failed, worktree }.
+    // One entry per tab: { title, state, failed, worktree, shortId }.
     property var tabsInfo: []
     property int currentIndex: 0
 
@@ -119,11 +119,22 @@ Rectangle {
                     Text {
                         id: title
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.min(implicitWidth, tab.width - 12 - 34 - label.prefixWidth)
+                        width: Math.min(implicitWidth, tab.width - 12 - 34 - label.prefixWidth
+                                        - (shortIdLabel.visible ? shortIdLabel.implicitWidth + label.spacing : 0))
                         text: tab.info.title || qsTr("Terminal")
                         color: tab.selected ? appTheme.foreground : appTheme.overlay0
                         font.pixelSize: 12
                         elide: Text.ElideMiddle
+                    }
+                    // The pane's short id, for "look at #482".
+                    Text {
+                        id: shortIdLabel
+                        visible: (tab.info.shortId || "").length > 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "#" + (tab.info.shortId || "")
+                        color: appTheme.overlay0
+                        opacity: tab.selected ? 1 : 0.8
+                        font.pixelSize: 11
                     }
                 }
 

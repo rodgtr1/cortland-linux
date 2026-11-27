@@ -6,8 +6,8 @@
 
 namespace agentmail {
 
-QString label(const QString& name, const QString& paneId) {
-    return name.isEmpty() ? QStringLiteral("pane ") + paneId.left(8) : name;
+QString label(const QString& name, const QString& shortId) {
+    return name.isEmpty() ? QStringLiteral("#") + shortId : name;
 }
 
 QString clean(const QString& text) {

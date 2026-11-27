@@ -203,7 +203,21 @@ QString Automation::paneLabel(const QString& paneId) const {
         if (v == view) index = count;
     }
     if (!view->paneName().isEmpty()) return tr("%1 · %2").arg(title, view->paneName());
-    return count > 1 ? tr("%1 · pane %2").arg(title).arg(index) : title;
+    return count > 1 ? tr("%1 · #%2").arg(title, shortIdOf(paneId)) : title;
+}
+
+QString Automation::shortIdOf(const QString& paneId) const {
+    QStringList ids;
+    for (TerminalView* v : panes()) ids << v->paneId();
+    return panenames::shortId(paneId, ids);
+}
+
+QVariantMap Automation::shortIds() const {
+    QStringList ids;
+    for (TerminalView* v : panes()) ids << v->paneId();
+    QVariantMap out;
+    for (const QString& id : ids) out.insert(id, panenames::shortId(id, ids));
+    return out;
 }
 
 QList<panenames::Pane> Automation::paneDirectory() const {
@@ -225,6 +239,9 @@ QString Automation::renamePane(const QString& paneId, const QString& name) {
     if (normalized.isNull()) return error;
     if (!panenames::holderOf(normalized, paneDirectory(), v->paneId()).isEmpty())
         return tr("Another pane is already named \"%1\"").arg(normalized);
+    for (TerminalView* other : panes())
+        if (other != v && shortIdOf(other->paneId()).compare(normalized, Qt::CaseInsensitive) == 0)
+            return tr("\"%1\" is pane #%1's short id; pick another name").arg(normalized);
     v->setPaneName(normalized);
     return {};
 }
@@ -237,7 +254,8 @@ int Automation::tabPaneCount(const QString& tabId) const {
 }
 
 QJsonObject Automation::paneInfo(TerminalView* v) const {
-    QJsonObject o{{"pane_id", v->paneId()}, {"tab_id", v->tabId()}, {"type", "terminal"},
+    QJsonObject o{{"pane_id", v->paneId()}, {"short_id", shortIdOf(v->paneId())}, {"tab_id", v->tabId()},
+                  {"type", "terminal"},
                   {"focused", v->paneId() == m_currentPaneId}, {"agent_status", v->agentState()}};
     const QString cwd = v->workingDirectory();
     if (!cwd.isEmpty() && cwd != "~") o["cwd"] = cwd;
@@ -886,7 +904,7 @@ QString Automation::senderLabel(const QString& paneId) const {
     for (const taskboard::Task& t : m_tasks)
         if (const taskboard::Worker* w = t.workerForPane(paneId)) return taskboard::label(*w);
     TerminalView* v = pane(paneId);
-    return agentmail::label(v ? v->paneName() : QString(), paneId);
+    return agentmail::label(v ? v->paneName() : QString(), shortIdOf(paneId));
 }
 
 void Automation::saveTask(const taskboard::Task& task) {
@@ -939,9 +957,14 @@ QVariantMap Automation::paneTags() const {
                        {"tone", waiting ? "waiting" : "quiet"}};
             }
         }
-        if (tag.isEmpty() && !v->paneName().isEmpty() && perTab.value(v->tabId()) > 1)
+        // Every pane in a split tab gets a header, so each one's short id
+        // shows; a pane alone in its tab shows it on the tab instead.
+        if (tag.isEmpty() && perTab.value(v->tabId()) > 1)
             tag = {{"title", v->paneName()}, {"role", ""}, {"status", ""}, {"tone", "quiet"}};
-        if (!tag.isEmpty()) out.insert(id, tag);
+        if (!tag.isEmpty()) {
+            tag["shortId"] = shortIdOf(id);
+            out.insert(id, tag);
+        }
     }
     return out;
 }

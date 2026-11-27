@@ -27,16 +27,25 @@ cortland-ctl pane list
 
 Use `CORTLAND_PANE_ID` as the initial target. Treat pane IDs as opaque runtime values and use IDs returned by `pane split` for subsequent operations.
 
-### Panes by name
+### Panes by short id or name
 
-Anywhere a command takes a pane, it also takes a pane's **name**, or the title of a tab that has one pane. `pane list` shows each pane's `name` (when it has one) and `tab` title. When the user says "the reviewer pane" or "the api tab", pass that name instead of looking up an ID:
+Every pane shows a **short id** like `#482`: on its tab when the tab has one pane, in the pane's header when the tab is split. It's the end of the pane's full id, unique among open panes, and it doesn't change while the pane exists. When the user says "look at 482" or "what's #709 doing", pass it as given:
+
+```sh
+cortland-ctl pane read 482 --source visible --lines 60
+cortland-ctl pane run "#709" "npm test"
+```
+
+`pane list` and every reply that describes a pane carry it as `short_id`. Use the full `pane_id` in scripts you write; use the short id when talking to the user ("the tests are running in #709").
+
+Anywhere a command takes a pane, it also takes a short id, a pane's **name**, or the title of a tab that has one pane. `pane list` shows each pane's `name` (when it has one) and `tab` title. When the user says "the reviewer pane" or "the api tab", pass that name instead of looking up an ID:
 
 ```sh
 cortland-ctl pane read reviewer --source visible --lines 60
 cortland-ctl pane run api "npm test"
 ```
 
-A name that matches nothing, or a tab with several panes, fails with an error listing the choices; never guess between them. Name the workers you launch (`--name`, below) so you and the user can both refer to them, and name an existing pane with `cortland-ctl pane rename <pane> <name>` (no name clears it). Names are unique across the window; pick another if a split reports the name is taken.
+A name or short id that matches nothing, a tab with several panes, or a value that is one pane's short id and another's name fails with an error listing the choices; never guess between them. Name the workers you launch (`--name`, below) so you and the user can both refer to them, and name an existing pane with `cortland-ctl pane rename <pane> <name>` (no name clears it). Names are unique across the window and can't look like a short id; pick another if a split reports the name is taken.
 
 ## Launch a worker
 
@@ -147,7 +156,7 @@ Supported named keys include `enter`, `tab`, `esc`, `backspace`, `ctrl-c`, `ctrl
 ```sh
 cortland-ctl run --name tests -- bun test
 cortland-ctl run --name reviewer -- codex "<brief>. Report with: cortland-ctl send <your pane's name> '<findings>'"
-# {"name":"reviewer","pane_id":"…","state":"running"}
+# {"name":"reviewer","pane_id":"…","short_id":"709","state":"running"}
 ```
 
 It splits beside you without taking focus and returns at once. What comes back arrives **typed into your own input**, in an envelope Cortland writes:
@@ -193,10 +202,10 @@ Only split work that is independent: separate parts, a test run, a second opinio
      --done-when "nav and titles say Marketplace; /plugins/ URLs unchanged" -- claude --model opus
    cortland-ctl task spawn tk3f9 --role reviewer --part "review the diff; don't edit" \
      --done-when "no leftovers or broken links found, or each one listed" -- codex
-   # {"worker":"tk3f9.3","name":"reviewer","pane_id":"…"}
+   # {"worker":"tk3f9.3","name":"reviewer","pane_id":"…","short_id":"709"}
    ```
 
-   Each worker gets an id (`tk3f9.1`, `tk3f9.2`, …) that every command accepts in place of a pane. For an agent (claude, codex, pi, opencode, …) **don't put a prompt in the command**: Cortland writes its prompt, holding the request verbatim, its part, "done when", the task file, and how to ask and report. Pick the model per worker; by default one step below your own. Workers that edit the same files at once need `--worktree <branch>`.
+   Each worker gets an id (`tk3f9.1`, `tk3f9.2`, …) that every command accepts in place of a pane. For an agent (claude, codex, pi, opencode, …) **don't put a prompt in the command**: Cortland writes its prompt, holding the request verbatim, its part, "done when", the task file, and how to ask and report. Pick the model per worker: by default the same as your own (Opus leads get Opus workers), Sonnet for mechanical, fully specified parts when the user agrees, and a different family for a reviewer: Gemini 4 Neon (`-- agy --model gemini-4-neon-high -i`; `-i` last, since Cortland appends the prompt) or `-- codex`. Workers that edit the same files at once need `--worktree <branch>`.
 
 3. **Wait, answer, review.** `cortland-ctl wait children --timeout 600000` returns as workers exit, ask (`kind="question"`), report (`kind="report"`), or message you. Their words arrive in your input as `<cortland from="tk3f9.3 reviewer" task="tk3f9" kind="…">`. Answer a question with `cortland-ctl send tk3f9.3 "<answer>"`. A report is a claim: check the actual diff and run the checks yourself, send specific feedback with `send`, and wait again until it holds up. Then `cortland-ctl task accept tk3f9.3`.
 

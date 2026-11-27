@@ -41,6 +41,8 @@ class Automation : public QObject {
     // split tab: {paneId: {title, role, status, tone}}. tone is one of
     // attention (needs the person), active, waiting, good, bad, quiet.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
+    // Each terminal pane's short id ("482"), by pane id; see panenames::shortId.
+    Q_PROPERTY(QVariantMap shortIds READ shortIds NOTIFY agentRowsChanged)
     // Whether bwrap is installed, for sandboxed panes (sandbox.h).
     Q_PROPERTY(bool sandboxAvailable READ sandboxAvailable CONSTANT)
 
@@ -90,6 +92,8 @@ public:
     QVariantList agentTabs() const;
     QVariantMap sessionTotals() const;
     QVariantMap paneTags() const;
+    QVariantMap shortIds() const;
+    QString shortIdOf(const QString& paneId) const;
     QStringList tabOrder() const { return m_tabOrder; }
     void setTabOrder(const QStringList& order);
     // A failed command marks its pane until the person visits it or the

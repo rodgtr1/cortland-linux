@@ -16,9 +16,9 @@
 // person's own instruction.
 namespace agentmail {
 
-// How a pane is named in an envelope: its name, else "pane " and the first
-// eight characters of its id.
-QString label(const QString& name, const QString& paneId);
+// How a pane is named in an envelope: its name, else "#" and its short id
+// ("#482").
+QString label(const QString& name, const QString& shortId);
 
 // The text as it goes inside an envelope: control characters other than
 // newline and tab removed, anything that would open or close an envelope

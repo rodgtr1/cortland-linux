@@ -2,6 +2,7 @@
 
 #include <QRegularExpression>
 #include <QStringList>
+#include <QUuid>
 
 namespace panenames {
 
@@ -15,13 +16,61 @@ bool isUuid(const QString& s) {
 
 bool same(const QString& a, const QString& b) { return a.compare(b, Qt::CaseInsensitive) == 0; }
 
-// "reviewer (3f2a…)" or just the id, for listing candidates in an error.
-QString describe(const Pane& p) {
-    const QString shortId = p.id.left(8);
-    return p.name.isEmpty() ? shortId : QStringLiteral("%1 (%2)").arg(p.name, shortId);
+bool looksLikeShortId(const QString& s) {
+    static const QRegularExpression re("^#[0-9a-fA-F]{3,12}$|^[0-9]{3,12}$");
+    return re.match(s).hasMatch();
+}
+
+QStringList idsOf(const QList<Pane>& panes) {
+    QStringList ids;
+    for (const Pane& p : panes) ids << p.id;
+    return ids;
+}
+
+// "reviewer (#482)" or just "#482", for listing candidates in an error.
+QString describe(const Pane& p, const QStringList& allIds) {
+    const QString tag = QLatin1Char('#') + shortId(p.id, allIds);
+    return p.name.isEmpty() ? tag : QStringLiteral("%1 (%2)").arg(p.name, tag);
 }
 
 }  // namespace
+
+QString shortId(const QString& id, const QStringList& allIds) {
+    const QString lower = id.toLower();
+    for (int n = 3; n < lower.size(); ++n) {
+        const QString tail = lower.right(n);
+        bool clash = false;
+        for (const QString& other : allIds) {
+            if (other.compare(lower, Qt::CaseInsensitive) != 0 && other.endsWith(tail, Qt::CaseInsensitive)) {
+                clash = true;
+                break;
+            }
+        }
+        if (!clash) return tail;
+    }
+    return lower;
+}
+
+QString newPaneId(const QStringList& taken) {
+    QString id;
+    // About 1 in 4 UUIDs ends in three digits; with at most 80 panes open
+    // nearly every one of those is free. The cap only guards the loop;
+    // shortId() lengthens a short id that ends up shared.
+    for (int attempt = 0; attempt < 400; ++attempt) {
+        id = QUuid::createUuid().toString(QUuid::WithoutBraces).toLower();
+        const QString tail = id.right(3);
+        if (!tail.at(0).isDigit() || !tail.at(1).isDigit() || !tail.at(2).isDigit()) continue;
+        bool used = false;
+        for (const QString& other : taken) {
+            if (other.endsWith(tail, Qt::CaseInsensitive)) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) return id;
+    }
+    return id;
+}
 
 QString normalized(const QString& raw, QString* error) {
     const QString name = raw.trimmed();
@@ -37,6 +86,10 @@ QString normalized(const QString& raw, QString* error) {
     }
     if (isUuid(name)) {
         if (error) *error = QStringLiteral("A pane name can't look like a pane id");
+        return {};
+    }
+    if (looksLikeShortId(name)) {
+        if (error) *error = QStringLiteral("A pane name can't look like a short pane id (\"#482\")");
         return {};
     }
     return name.isEmpty() ? QStringLiteral("") : name;
@@ -67,10 +120,26 @@ QString resolve(const QString& target, const QList<Pane>& panes, QString* error)
     for (const Pane& p : panes)
         if (!p.alias.isEmpty() && same(p.alias, t)) return p.id;
 
+    const QStringList allIds = idsOf(panes);
+    const QString bare = t.startsWith(QLatin1Char('#')) ? t.mid(1) : t;
+    QString byShortId;
+    for (const Pane& p : panes)
+        if (!bare.isEmpty() && same(shortId(p.id, allIds), bare)) byShortId = p.id;
+    if (t.startsWith(QLatin1Char('#'))) {
+        if (!byShortId.isEmpty()) return byShortId;
+        return failWith(QStringLiteral("No pane has the short id %1").arg(t));
+    }
+
     // Names are unique, but check anyway rather than pick one silently.
     QList<Pane> named;
     for (const Pane& p : panes)
         if (same(p.name, t)) named << p;
+    if (!byShortId.isEmpty()) {
+        if (named.isEmpty() || (named.size() == 1 && named.first().id == byShortId)) return byShortId;
+        return failWith(QStringLiteral("\"%1\" is both pane #%1's short id and another pane's name; "
+                                       "use #%1 for the first or the full id")
+                            .arg(t));
+    }
     if (named.size() == 1) return named.first().id;
     if (named.size() > 1) {
         QStringList ids;
@@ -89,7 +158,7 @@ QString resolve(const QString& target, const QList<Pane>& panes, QString* error)
             if (p.tabId == tabs.first()) inTab << p;
         if (inTab.size() == 1) return inTab.first().id;
         QStringList choices;
-        for (const Pane& p : inTab) choices << describe(p);
+        for (const Pane& p : inTab) choices << describe(p, allIds);
         return failWith(QStringLiteral("Tab \"%1\" has %2 panes; use a pane's name or id: %3")
                             .arg(t)
                             .arg(inTab.size())

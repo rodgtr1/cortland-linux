@@ -1693,7 +1693,7 @@ The Linux server accepts everything above unchanged. It also accepts the
 following, which the Mac server doesn't. A client that uses them works only
 against the Linux app; nothing a Mac client sends changes meaning.
 
-### 13.1 Pane names, and naming a pane in place of its id
+### 13.1 Pane names and short ids, in place of a pane's id
 
 A terminal pane can have a **name**: at most 64 Characters, trimmed, with no
 control or format characters, not shaped like a UUID, and **unique across the
@@ -1706,13 +1706,29 @@ name, or a tab title**: `pane_current`, `pane_split`, `pane_focus`,
 `pane_rename`, `wait_agent_status`, `wait_output`, and the `pane_id` filter of
 `events`. A value that isn't a UUID is resolved in this order:
 
-1. a pane's name, ignoring case;
-2. a tab's title (as the tab strip shows it), ignoring case, **only when that
+1. a task worker's id (§13.3), ignoring case;
+2. a **short id** (below), with or without its `#`;
+3. a pane's name, ignoring case;
+4. a tab's title (as the tab strip shows it), ignoring case, **only when that
    tab has one pane**.
+
+A value starting with `#` is only ever a short id: when no pane has it, the
+request fails with `"No pane has the short id #x"`. A bare value that is one
+pane's short id and another pane's name fails rather than picking one.
+
+**Short ids.** Every terminal pane has a short id people can read and type:
+the last 3 characters of its id, shown as `#482` on the tab (a tab with one
+pane) or in the pane's header (a split tab). The window makes new pane ids
+end in 3 digits that no open pane's id ends with, so a new pane's short id is
+always 3 digits and unique. A pane restored from a session saved before short
+ids keeps its id, so its short id may have letters (`#f3a`); if two open ids
+end the same way, both short ids lengthen until they differ (`#3917`,
+`#1917`). A short id lasts as long as the pane, including across restarts,
+since it is part of the saved id.
 
 When nothing matches, the request fails with `"No pane or tab named \"x\""`.
 A split tab fails with `"Tab \"x\" has N panes; use a pane's name or id: …"`,
-listing each pane as `name (first 8 of its id)` or the id prefix alone, and
+listing each pane as `name (#short id)` or `#short id` alone, and
 two tabs with the same title fail with
 `"Several tabs are titled \"x\"; name a pane or use its id"`. Hook reports
 (`agent_status`, `report_telemetry`, `reset_telemetry`, `show_diff`) take ids
@@ -1729,20 +1745,24 @@ Reply `{"ok":true,"result":{"pane":PaneInfo}}`. Errors: `"Pane not found"`,
 `"Another pane is already named \"x\""`, and the name rules
 (`"Pane names are at most 64 characters"`,
 `"Pane names can't contain control characters"`,
-`"A pane name can't look like a pane id"`).
+`"A pane name can't look like a pane id"`,
+`"A pane name can't look like a short pane id (\"#482\")"` for 3 to 12
+digits or a `#` and 3 to 12 hex digits), and
+`"\"x\" is pane #x's short id; pick another name"` when the name is another
+open pane's short id.
 
 **`pane_split`** takes an optional `name` (string) for the new pane, checked
 by the same rules before anything is split.
 
-**PaneInfo** (§3.9) gains `name` (omitted when unnamed) and `tab` (the tab's
-title, omitted when empty). **AgentInfo** (§3.10) gains `name`, omitted when
+**PaneInfo** (§3.9) gains `short_id` (always; without the `#`), `name`
+(omitted when unnamed) and `tab` (the tab's title, omitted when empty). **AgentInfo** (§3.10) gains `name`, omitted when
 unnamed.
 
 CLI: `cortland-ctl pane rename <pane> [name]` (no name clears it) and
 `cortland-ctl pane split <pane> --name <name>`; every `<pane>` argument, and
-`--pane` on `events` and `wait event`, accepts a name or tab title. MCP:
-`cortland_pane_split` takes `name`, and every `pane_id` argument accepts a
-name or tab title.
+`--pane` on `events` and `wait event`, accepts a short id, name or tab title.
+MCP: `cortland_pane_split` takes `name`, and every `pane_id` argument accepts
+a short id, name or tab title.
 
 
 ### 13.2 Workers that report back, and messages between panes
@@ -1775,8 +1795,8 @@ characters. A program that couldn't start or was ended by Cortland reads
 | `text` | string | **yes** | 1 to 100000 characters, not only whitespace. |
 
 The server writes the envelope `<cortland from="LABEL">TEXT</cortland>`,
-where LABEL is the calling pane's name, else `pane ` and the first 8
-characters of its id, else `outside Cortland`. In TEXT, control and format
+where LABEL is the calling pane's name, else `#` and its short id (§13.1),
+else `outside Cortland`. In TEXT, control and format
 characters other than newline and tab are removed (CR becomes newline),
 `<cortland` and `</cortland` (any case) lose their `<` to `‹`, and it is cut at
 16000 characters with a marker. Reply `{"ok":true,"result":{"from":LABEL}}`.

@@ -55,7 +55,10 @@ ApplicationWindow {
                 title: g ? g.title : "",
                 state: g ? automation.tabState(g.tabId) : "idle",
                 failed: v ? automation.lastCommandFailed(g.activePane) : false,
-                worktree: v ? v.inWorktree : false
+                worktree: v ? v.inWorktree : false,
+                // A tab with one pane shows that pane's short id; a split
+                // tab's panes show theirs in their headers.
+                shortId: g && paneLayout.count(g.tree) === 1 ? (automation.shortIds[g.activePane] || "") : ""
             })
         }
         return out
@@ -98,7 +101,20 @@ ApplicationWindow {
 
     ListModel { id: tabs }
 
-    function newPaneId() { return paneLayout.newId() }
+    // Every pane id in the window, open or about to open, so a new pane's
+    // short id ("#482") is one no other pane has.
+    function newPaneId() {
+        const taken = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (g) taken.push(...paneLayout.panes(g.tree))
+        }
+        for (const id in pendingTabs) {
+            const state = pendingTabs[id]
+            if (state && state.tree) taken.push(...paneLayout.panes(state.tree))
+        }
+        return paneLayout.newPaneId(taken)
+    }
 
     // "~" is expanded by the pane when it starts the shell.
     function expandHome(path) { return path }

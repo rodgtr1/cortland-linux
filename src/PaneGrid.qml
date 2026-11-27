@@ -238,8 +238,8 @@ Item {
             required property bool startSandboxNetwork
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             readonly property bool isTerminal: true
-            // A task's lead and workers, and named panes in a split tab, get a
-            // one-line header: id, role, status.
+            // A task's lead and workers, and every pane in a split tab, get a
+            // one-line header: short id, name or task id, role, status.
             readonly property var tag: automation.paneTags[entryId] || null
             readonly property int headerHeight: tag ? Math.round(20 * config.sidebarTextScale) : 0
 
@@ -353,7 +353,20 @@ Item {
                     spacing: 6
                     width: parent.width - status.width - headerClose.width - 32
                     clip: true
+                    // The pane's short id: what you and agents can call it
+                    // ("look at #482"). Hovering shows the full id.
                     Text {
+                        text: "#" + (header.tag.shortId || "")
+                        color: appTheme.overlay0
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                        HoverHandler { id: shortIdHover }
+                        ToolTip.visible: shortIdHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Pane id %1").arg(entryId)
+                    }
+                    Text {
+                        visible: text.length > 0
                         text: header.tag.title || ""
                         color: grid.activePane === entryId ? appTheme.foreground : appTheme.subtext0
                         font.pixelSize: Math.round(11 * config.sidebarTextScale)

@@ -571,12 +571,12 @@ int main(int argc, char** argv) {
         printJson(*response);
     } else if (a0 == "run") {
         const QJsonObject p = result.value("pane").toObject();
-        QJsonObject out{{"pane_id", p.value("pane_id")}, {"state", "running"}};
+        QJsonObject out{{"pane_id", p.value("pane_id")}, {"short_id", p.value("short_id")}, {"state", "running"}};
         if (p.contains("name")) out["name"] = p.value("name");
         printLine(QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact)));
     } else if (a0 == "task" && a1 == "spawn") {
         const QJsonObject p = result.value("pane").toObject();
-        QJsonObject out{{"worker", p.value("worker")}, {"pane_id", p.value("pane_id")}};
+        QJsonObject out{{"worker", p.value("worker")}, {"pane_id", p.value("pane_id")}, {"short_id", p.value("short_id")}};
         if (p.contains("name")) out["name"] = p.value("name");
         printLine(QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact)));
     } else if (a0 == "task" && (a1 == "new" || a1 == "status" || a1 == "accept" || a1 == "done")) {

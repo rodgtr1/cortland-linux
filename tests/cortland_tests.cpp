@@ -304,6 +304,60 @@ private slots:
         QVERIFY(panenames::normalized("a\nb", &error).isNull());
         QVERIFY(panenames::normalized("0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b", &error).isNull());
         QCOMPARE(panenames::normalized(QString(64, 'x'), &error), QString(64, 'x'));
+        // Nothing a short id could be.
+        QVERIFY(panenames::normalized("482", &error).isNull());
+        QVERIFY(panenames::normalized("#482", &error).isNull());
+        QVERIFY(panenames::normalized("#f3a", &error).isNull());
+        QCOMPARE(panenames::normalized("48", &error), QString("48"));
+        QCOMPARE(panenames::normalized("bed", &error), QString("bed"));
+    }
+
+    void paneShortIds() {
+        const QString a = "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3482", b = "1b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3917",
+                      c = "2b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f1917";
+        QCOMPARE(panenames::shortId(a, {a, b}), QString("482"));
+        QCOMPARE(panenames::shortId(a.toUpper(), {a, b}), QString("482"));
+        // Two ids ending the same way (saved before short ids) lengthen until
+        // they differ.
+        QCOMPARE(panenames::shortId(b, {a, b, c}), QString("3917"));
+        QCOMPARE(panenames::shortId(c, {a, b, c}), QString("1917"));
+        QCOMPARE(panenames::shortId(a, {a, b, c}), QString("482"));
+
+        // New ids end in three digits no taken id ends with.
+        QStringList taken = {a, b};
+        for (int i = 0; i < 200; ++i) {
+            const QString id = panenames::newPaneId(taken);
+            QCOMPARE(id.size(), 36);
+            QCOMPARE(id, id.toLower());
+            const QString tail = id.right(3);
+            QVERIFY2(tail.at(0).isDigit() && tail.at(1).isDigit() && tail.at(2).isDigit(), qPrintable(id));
+            for (const QString& t : taken) QVERIFY2(!t.endsWith(tail), qPrintable(id + " vs " + t));
+            QCOMPARE(panenames::shortId(id, taken + QStringList{id}), tail);
+            taken << id;
+        }
+    }
+
+    void paneShortIdsResolve() {
+        const QString a = "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3482", b = "1b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3bed",
+                      c = "2b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3917";
+        const QList<panenames::Pane> panes = {{a, "", "t1", "api"}, {b, "reviewer", "t2", "proj"}, {c, "bed", "t2", "proj"}};
+        QString error;
+        QCOMPARE(panenames::resolve("482", panes, &error), a);
+        QCOMPARE(panenames::resolve("#482", panes, &error), a);
+        QCOMPARE(panenames::resolve(" #BED ", panes, &error), b);
+        QCOMPARE(panenames::resolve("#999", panes, &error), QString());
+        QVERIFY(error.contains("short id #999"));
+        // "bed" is b's short id and c's name: no guessing.
+        QCOMPARE(panenames::resolve("bed", panes, &error), QString());
+        QVERIFY(error.contains("#bed"));
+        // A worker alias still comes before a short id.
+        QList<panenames::Pane> aliased = panes;
+        aliased[2].alias = "482";
+        QCOMPARE(panenames::resolve("482", aliased, &error), c);
+        // A split tab's error lists short ids.
+        QCOMPARE(panenames::resolve("proj", panes, &error), QString());
+        QVERIFY(error.contains("reviewer (#bed)"));
+        QVERIFY(error.contains("bed (#917)"));
     }
 
     void paneNamesResolve() {
@@ -327,8 +381,10 @@ private slots:
         // A split tab lists its panes instead of picking one.
         QCOMPARE(panenames::resolve("proj (main)", panes, &error), QString());
         QVERIFY(error.contains("has 2 panes"));
-        QVERIFY(error.contains("reviewer (1b6f3c1e)"));
-        QVERIFY(error.contains("2b6f3c1e"));
+        // These ids share every character but the first, so their short ids
+        // run the full length.
+        QVERIFY(error.contains("reviewer (#1b6f3c1e"));
+        QVERIFY(error.contains("#2b6f3c1e"));
         QCOMPARE(panenames::resolve("dup", panes, &error), QString());
         QVERIFY(error.contains("Several tabs"));
         QCOMPARE(panenames::resolve("nothing", panes, &error), QString());
@@ -349,8 +405,8 @@ private slots:
     // --- messages between panes -----------------------------------------------------------
 
     void agentMailWrapsAndLabels() {
-        QCOMPARE(agentmail::label("reviewer", "0b6f3c1e-2d4a"), QString("reviewer"));
-        QCOMPARE(agentmail::label("", "0b6f3c1e-2d4a"), QString("pane 0b6f3c1e"));
+        QCOMPARE(agentmail::label("reviewer", "482"), QString("reviewer"));
+        QCOMPARE(agentmail::label("", "482"), QString("#482"));
         QCOMPARE(agentmail::wrap("reviewer", "  Looks good.\n"),
                  QString("<cortland from=\"reviewer\">Looks good.</cortland>"));
         // Cortland's own reports carry no sender.

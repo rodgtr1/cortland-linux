@@ -1,5 +1,7 @@
 #include "panelayout.h"
 
+#include "panenames.h"
+
 #include <QUuid>
 #include <cmath>
 
@@ -149,6 +151,8 @@ QVariantMap resizeAt(const QVariantMap& node, const QVariantList& path, int dept
 QVariantMap PaneLayout::leaf(const QString& paneId) { return QVariantMap{{"pane", paneId}}; }
 
 QString PaneLayout::newId() { return QUuid::createUuid().toString(QUuid::WithoutBraces).toLower(); }
+
+QString PaneLayout::newPaneId(const QStringList& taken) { return panenames::newPaneId(taken); }
 
 QVariantMap PaneLayout::split(const QVariantMap& tree, const QString& paneId, const QString& direction,
                               const QString& newId) {
