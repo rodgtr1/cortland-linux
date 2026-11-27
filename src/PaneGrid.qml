@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Cortland
 
 // One tab: its panes, placed by the split tree. Pane views are created once
@@ -297,10 +298,12 @@ Item {
                 Text {
                     id: exitedText
                     anchors.centerIn: parent
-                    text: qsTr("Process exited · press any key to close")
+                    text: qsTr("Process exited · press any key or click to close")
                     color: appTheme.foreground
                     font.pixelSize: 11
                 }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: grid.paneFinished(entryId) }
             }
             Keys.onPressed: (event) => {
                 if (view.isWorkerPane && !view.running) {
@@ -330,7 +333,7 @@ Item {
                     x: 8
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
-                    width: parent.width - status.width - 24
+                    width: parent.width - status.width - headerClose.width - 32
                     clip: true
                     Text {
                         text: header.tag.title || ""
@@ -346,11 +349,26 @@ Item {
                         elide: Text.ElideRight
                     }
                 }
+                // Closes the pane, asking first if it still runs something.
+                Text {
+                    id: headerClose
+                    anchors.right: parent.right
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "✕"
+                    color: headerCloseHover.hovered ? appTheme.foreground : appTheme.overlay0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    HoverHandler { id: headerCloseHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: grid.closePaneRequested(entryId) }
+                    ToolTip.visible: headerCloseHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Close Pane (Ctrl+Shift+Alt+W)")
+                }
                 Row {
                     id: status
                     visible: (header.tag.status || "").length > 0
-                    anchors.right: parent.right
-                    anchors.rightMargin: 8
+                    anchors.right: headerClose.left
+                    anchors.rightMargin: 10
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 5
                     Text {
@@ -373,6 +391,36 @@ Item {
                     opacity: 0.6
                 }
                 TapHandler { onTapped: grid.focusPane(entryId) }
+            }
+
+            // A pane without a header, in a split tab, shows its close button
+            // in the top-right corner while the pointer is over it (a pane
+            // alone in its tab closes with the tab). The header has its own.
+            HoverHandler { id: paneHover }
+            Rectangle {
+                visible: !view.tag && paneLayout.count(grid.tree) > 1 && (paneHover.hovered || cornerCloseHover.hovered)
+                         && !findBar.visible && view.notice.length === 0
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: 6
+                anchors.rightMargin: 14
+                width: Math.round(26 * config.sidebarTextScale)
+                height: width
+                radius: Math.min(5, appTheme.radius)
+                color: cornerCloseHover.hovered ? appTheme.surface1 : appTheme.surface
+                border.color: appTheme.surface1
+                Text {
+                    anchors.centerIn: parent
+                    text: "✕"
+                    color: appTheme.foreground
+                    opacity: cornerCloseHover.hovered ? 1 : 0.75
+                    font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                }
+                HoverHandler { id: cornerCloseHover; cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: grid.closePaneRequested(entryId) }
+                ToolTip.visible: cornerCloseHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: qsTr("Close Pane (Ctrl+Shift+Alt+W)")
             }
 
             // A notice from Cortland about this pane (a stale hook helper).
