@@ -274,6 +274,29 @@ allow_network = true
 #   ["~/notes"]. ~ is your home; paths that don't exist are skipped.
 extra_rw = []
 extra_ro = []
+# env: environment variables passed in. Only an allowlist (PATH, HOME, LANG,
+#   TERM, ...) gets into a sandbox, so tokens in your environment stay out;
+#   name any an agent needs, e.g. ["ANTHROPIC_API_KEY"].
+env = []
+# Per-repository settings: a [[sandbox.profile]] for a path applies to
+# sandboxed panes in that repository and its worktrees (the longest matching
+# path wins). It adds extra_rw, extra_ro and env, and allow_network = false
+# keeps its panes offline. Example:
+#   [[sandbox.profile]]
+#   path = "~/Repos/site"
+#   extra_ro = ["~/Repos/shared-assets"]
+#   env = ["NETLIFY_AUTH_TOKEN"]
+#   allow_network = true
+
+[commit_message]
+# The Generate button in the Git panel and the Merge dialog. provider:
+#   "auto" (Ollama if it has a model, then the Claude, Gemini and Codex CLIs)
+#   | "ollama" | "claude" | "gemini" | "codex" | "off". Everything but Ollama
+#   sends the diff (up to 10,000 characters) to that provider.
+provider = "auto"
+# ollama_model: the Ollama model to use; empty picks the first installed one
+#   that isn't an embedding model.
+ollama_model = ""
 
 [telemetry]
 # Prices (USD per million tokens) for the Agents panel's cost column. The

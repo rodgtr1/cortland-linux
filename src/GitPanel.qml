@@ -498,6 +498,7 @@ Item {
         }
         SmallButton {
             id: generateButton
+            visible: config.commitMessageProvider !== "off"
             anchors.top: commitBox.bottom
             anchors.topMargin: 8
             anchors.right: commitButton.left

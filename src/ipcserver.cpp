@@ -165,9 +165,10 @@ bool IpcConnection::streamLine(const QJsonObject& event) {
 
 // --- server ----------------------------------------------------------------------
 
-IpcServer::IpcServer(const QString& path, QObject* parent)
+IpcServer::IpcServer(const QString& path, QObject* parent, bool restricted)
     : QObject(parent),
-      m_path(path.isEmpty() ? QDir::homePath() + "/.config/cortland/cortland.sock" : path) {}
+      m_path(path.isEmpty() ? QDir::homePath() + "/.config/cortland/cortland.sock" : path),
+      m_restricted(restricted) {}
 
 IpcServer::~IpcServer() {
     if (m_fd >= 0) {
@@ -221,6 +222,7 @@ void IpcServer::onAcceptable() {
         }
         auto* c = new IpcConnection(fd, this);
         c->setPeerPid(cred.pid);
+        c->setRestricted(m_restricted);
         connect(c, &IpcConnection::requestReady, this, &IpcServer::request);
     }
 }

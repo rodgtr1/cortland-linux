@@ -396,6 +396,17 @@ ApplicationWindow {
                                                           win.newPaneId(), "", [], true, { sandbox: true })
                         }
                     }
+                    MenuItem {
+                        visible: automation.sandboxAvailable
+                        height: visible ? implicitHeight : 0
+                        text: qsTr("Split Offline Sandboxed Pane")
+                        onTriggered: {
+                            win.selectTab(tabMenu.tabIndex)
+                            if (win.currentGrid)
+                                win.currentGrid.splitPane(win.currentGrid.activePane, "row", win.newPaneId(), "", [],
+                                                          true, { sandbox: true, sandboxNetwork: false })
+                        }
+                    }
                     MenuSeparator {}
                     MenuItem {
                         text: qsTr("Close Tab")
@@ -415,6 +426,12 @@ ApplicationWindow {
                         height: visible ? implicitHeight : 0
                         text: qsTr("New Sandboxed Tab")
                         onTriggered: win.newTab({ sandbox: true })
+                    }
+                    MenuItem {
+                        visible: automation.sandboxAvailable
+                        height: visible ? implicitHeight : 0
+                        text: qsTr("New Offline Sandboxed Tab")
+                        onTriggered: win.newTab({ sandbox: true, sandboxNetwork: false })
                     }
                 }
             }
@@ -594,6 +611,11 @@ ApplicationWindow {
               run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row",
                                                                          win.newPaneId(), "", [], true, { sandbox: true }) } },
             { title: qsTr("New Sandboxed Tab"), shortcut: "Ctrl+Shift+Alt+T", icon: icon.plus, run: () => win.newTab({ sandbox: true }) },
+            { title: qsTr("New Offline Sandboxed Pane"), icon: icon.splitRight,
+              run: () => { if (win.currentGrid) win.currentGrid.splitPane(win.currentGrid.activePane, "row", win.newPaneId(), "",
+                                                                         [], true, { sandbox: true, sandboxNetwork: false }) } },
+            { title: qsTr("New Offline Sandboxed Tab"), icon: icon.plus,
+              run: () => win.newTab({ sandbox: true, sandboxNetwork: false }) },
             { title: qsTr("Close Pane"), shortcut: "Ctrl+Shift+Alt+W", icon: icon.close, run: () => win.closePane() },
             { title: qsTr("Rename Pane"), shortcut: "", icon: icon.config, run: () => win.renamePane(stack.currentIndex) },
             { title: qsTr("Find in Terminal"), shortcut: "Ctrl+Shift+F", icon: icon.find,
@@ -1051,10 +1073,10 @@ ApplicationWindow {
     }
 
     // `sandbox`: open it in a new sandboxed pane, even when one is already
-    // there.
-    function openWorktree(path, command, sandbox) {
+    // there; `network` (default true): whether that pane keeps the network.
+    function openWorktree(path, command, sandbox, network) {
         if (sandbox) {
-            win.openTab(null, path, command, undefined, { sandbox: true })
+            win.openTab(null, path, command, undefined, { sandbox: true, sandboxNetwork: network !== false })
             return
         }
         for (let i = 0; i < grids.count; ++i) {
@@ -1075,7 +1097,7 @@ ApplicationWindow {
 
     Connections {
         target: worktreeModel
-        function onOpenRequested(path, command, sandbox) { win.openWorktree(path, command, sandbox) }
+        function onOpenRequested(path, command, sandbox, network) { win.openWorktree(path, command, sandbox, network) }
     }
 
     // Asks the tab's active agent to write a handoff, then opens a fresh

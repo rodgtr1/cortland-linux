@@ -1096,11 +1096,13 @@ private slots:
         // The workspace is read-write; agent state too; shell files read-only.
         QVERIFY(has("--bind", ws));
         QVERIFY(has("--bind", home + "/.claude"));
-        QVERIFY(has("--bind", home + "/.claude.json"));
+        // ~/.claude.json holds MCP servers: never the real file, only a copy.
+        QVERIFY(!joined.contains(home + "/.claude.json"));
         QVERIFY(has("--bind", home + "/.codex"));
         QVERIFY(has("--ro-bind", home + "/.bashrc"));
         QVERIFY(has("--ro-bind", home + "/.local/bin"));
-        // Cortland's folder is read-only (the socket in it is reachable anyway).
+        // Cortland's folder is read-only, and the real socket in it is
+        // covered up when there's no sandbox socket to put there.
         QVERIFY(has("--ro-bind", home + "/.config/cortland"));
         QVERIFY(!has("--bind", home + "/.config/cortland"));
         // Credentials and everything else in home stay out.
@@ -1261,6 +1263,199 @@ private slots:
         QVERIFY(!QFile::exists(home + "/scratch"));
         // The system is read-only.
         QVERIFY(run("touch /usr/cortland-sandbox-test") != 0);
+
+        // Git in the workspace: config and hooks can't be changed, and .git
+        // can't be swapped for another; ordinary work still writes.
+        QDir().mkpath(ws + "/.git/hooks");
+        write(ws + "/.git/config", "[core]\n");
+        write(ws + "/.git/HEAD", "ref: refs/heads/main\n");
+        QDir().mkpath(home + "/.claude");
+        write(home + "/.claude/settings.json", "{}");
+        QVERIFY(run("echo '[core] fsmonitor = touch /tmp/pwned' >> " + ws + "/.git/config") != 0);
+        QVERIFY(run("echo x > " + ws + "/.git/hooks/post-commit") != 0);
+        QVERIFY(!QFile::exists(ws + "/.git/hooks/post-commit"));
+        QVERIFY(run("mv " + ws + "/.git " + ws + "/.git-old") != 0);
+        QVERIFY(QFileInfo(ws + "/.git/config").isFile());
+        QCOMPARE(run("echo x > " + ws + "/.git/index.test && rm " + ws + "/.git/index.test"), 0);
+        // Agent settings are read-only; agent state isn't.
+        QVERIFY(run("echo '{\"hooks\":1}' > " + home + "/.claude/settings.json") != 0);
+        QCOMPARE(run("echo x > " + home + "/.claude/history.jsonl"), 0);
+        // The environment is what the allowlist leaves.
+        o.unsetEnv = Sandbox::envToUnset({"CORTLAND_TEST_SECRET"});
+        qputenv("CORTLAND_TEST_SECRET", "value");
+        QVERIFY(run("test -z \"$CORTLAND_TEST_SECRET\"") != 0);  // CORTLAND_ is allowlisted
+        qputenv("SANDBOX_TEST_SECRET", "value");
+        o.unsetEnv = Sandbox::envToUnset({"SANDBOX_TEST_SECRET"});
+        QCOMPARE(run("test -z \"$SANDBOX_TEST_SECRET\""), 0);
+        qunsetenv("CORTLAND_TEST_SECRET");
+        qunsetenv("SANDBOX_TEST_SECRET");
+    }
+
+    void sandboxProtectsWhatRunsLater() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = dir.path() + "/proj";
+        for (const char* d : {"/.claude/skills", "/.claude/plugins", "/.codex", "/.cache", "/.config/cortland"})
+            QDir().mkpath(home + d);
+        for (const char* d : {"/.git/hooks", "/.git/worktrees/feat", "/.claude", "/src"}) QDir().mkpath(ws + d);
+        write(home + "/.claude/settings.json", "{}");
+        write(home + "/.claude/statusline.sh", "echo hi");
+        write(home + "/.claude/history.jsonl", "");
+        write(home + "/.codex/config.toml", "");
+        write(home + "/.config/cortland/cortland.sock", "");
+        write(home + "/.config/cortland/cortland-sandbox.sock", "");
+        write(ws + "/.git/config", "[core]\n");
+        write(ws + "/.git/worktrees/feat/commondir", "../..\n");
+        write(ws + "/.claude/settings.json", "{}");
+        write(ws + "/.mcp.json", "{}");
+        write(dir.path() + "/state.json", "{}");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        o.socketPath = home + "/.config/cortland/cortland.sock";
+        o.sandboxSocketPath = home + "/.config/cortland/cortland-sandbox.sock";
+        o.claudeStateCopy = dir.path() + "/state.json";
+        o.unsetEnv = {"GITHUB_TOKEN"};
+        const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+        auto index = [&](const QString& flag, const QString& source, const QString& dest) {
+            for (int i = 0; i + 2 < args.size(); ++i)
+                if (args[i] == flag && args[i + 1] == source && args[i + 2] == dest) return i;
+            return -1;
+        };
+        auto ro = [&](const QString& p) { return index("--ro-bind", p, p); };
+        auto rw = [&](const QString& p) { return index("--bind", p, p); };
+        // Agent state read-write, its settings, skills, plugins and scripts
+        // read-only, mounted after (over) the folder.
+        QVERIFY(rw(home + "/.claude") > 0);
+        for (const char* p : {"/.claude/settings.json", "/.claude/skills", "/.claude/plugins", "/.claude/statusline.sh",
+                              "/.codex/config.toml"})
+            QVERIFY2(ro(home + p) > rw(home + "/.claude"), p);
+        QCOMPARE(ro(home + "/.claude/history.jsonl"), -1);  // state stays writable through the folder
+        // ~/.cache isn't brought in: a sandbox's cache is discarded with it.
+        QVERIFY(!args.join('\n').contains(home + "/.cache"));
+        // The state copy in place of ~/.claude.json.
+        QVERIFY(index("--bind", dir.path() + "/state.json", home + "/.claude.json") > 0);
+        // Git: .git its own mount; config, hooks and worktree pointers read-only.
+        QVERIFY(rw(ws) > 0 && rw(ws + "/.git") > rw(ws));
+        QVERIFY(ro(ws + "/.git/config") > rw(ws + "/.git"));
+        QVERIFY(ro(ws + "/.git/hooks") > rw(ws + "/.git"));
+        QVERIFY(ro(ws + "/.git/worktrees/feat/commondir") > 0);
+        // The project's agent settings read-only.
+        QVERIFY(ro(ws + "/.claude/settings.json") > rw(ws));
+        QVERIFY(ro(ws + "/.mcp.json") > rw(ws));
+        // The restricted socket where the real one is.
+        QVERIFY(index("--ro-bind", o.sandboxSocketPath, o.socketPath) > ro(home + "/.config/cortland"));
+        // Environment names, never values.
+        QVERIFY(args.join(' ').contains("--unsetenv GITHUB_TOKEN"));
+        // Without a sandbox socket, the real one is covered with /dev/null.
+        o.sandboxSocketPath = dir.path() + "/missing.sock";
+        const QStringList masked = Sandbox::buildArgs("/bin/sh", {}, o);
+        QVERIFY(masked.join(' ').contains("--ro-bind /dev/null " + o.socketPath));
+        // The person's extra_rw can still open something up on purpose.
+        o.extraReadWrite = {ws + "/.git/config"};
+        QVERIFY(Sandbox::buildArgs("/bin/sh", {}, o).join(' ').contains("--bind " + ws + "/.git/config " + ws + "/.git/config"));
+    }
+
+    void sandboxLinkedWorktreeProtectsCommonDir() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString repo = base + "/proj";
+        QDir().mkpath(repo);
+        auto git = [&](const QStringList& a) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start("git", a);
+            p.waitForFinished();
+            return p.exitCode() == 0;
+        };
+        QVERIFY(git({"init", "-q", "-b", "main"}));
+        git({"config", "user.email", "t@example.com"});
+        git({"config", "user.name", "Test"});
+        write(repo + "/a.txt", "one\n");
+        QVERIFY(git({"add", "a.txt"}));
+        QVERIFY(git({"commit", "-qm", "init"}));
+        const QString wt = base + "/proj.worktrees/feat";
+        QVERIFY(git({"worktree", "add", "-q", "-b", "feat", wt}));
+        Sandbox::Options o;
+        o.homeDir = base + "/home";
+        o.workspaceRoot = wt;
+        o.gitCommonDir = Sandbox::resolveGitCommonDir(wt);
+        // A missing hooks folder is created first, so it can be mounted.
+        QDir(repo + "/.git/hooks").removeRecursively();
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).contains(repo + "/.git/hooks"));
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY(joined.contains("--ro-bind " + wt + "/.git " + wt + "/.git"));  // the gitdir pointer
+        QVERIFY(joined.contains("--bind " + repo + "/.git " + repo + "/.git"));
+        QVERIFY(joined.contains("--ro-bind " + repo + "/.git/config " + repo + "/.git/config"));
+        QVERIFY(joined.contains("--ro-bind " + repo + "/.git/hooks " + repo + "/.git/hooks"));
+        QVERIFY(joined.contains("--ro-bind " + repo + "/.git/worktrees/feat/commondir"));
+    }
+
+    void sandboxEnvironmentAllowlist() {
+        const QStringList unset = Sandbox::envToUnset(
+            {"PATH", "HOME", "LANG", "LC_ALL", "TERM", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "ANTHROPIC_API_KEY",
+             "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "CORTLAND_PANE_ID", "MY_TOOL_HOME"},
+            {"ANTHROPIC_API_KEY", "MY_TOOL_HOME"});
+        QCOMPARE(unset, (QStringList{"AWS_SECRET_ACCESS_KEY", "DBUS_SESSION_BUS_ADDRESS", "GITHUB_TOKEN",
+                                     "SSH_AUTH_SOCK", "WAYLAND_DISPLAY"}));
+    }
+
+    void sandboxMayDriveOnlyAsConfined() {
+        using C = Sandbox::Confinement;
+        const C person{false, {}, true};
+        const C repo{true, "/r/proj", true};
+        const C repoOffline{true, "/r/proj", false};
+        const C sub{true, "/r/proj/pkg", true};
+        const C other{true, "/r/other", true};
+        const C sibling{true, "/r/project", true};  // a prefix by text, not by folder
+        const C emptyHome{true, {}, true};
+        const C plain{false, {}, true};
+        QVERIFY(Sandbox::mayDrive(person, plain));
+        QVERIFY(Sandbox::mayDrive(person, repo));
+        QVERIFY(!Sandbox::mayDrive(repo, plain));        // out of the sandbox
+        QVERIFY(Sandbox::mayDrive(repo, repo));
+        QVERIFY(Sandbox::mayDrive(repo, sub));           // less reach
+        QVERIFY(!Sandbox::mayDrive(sub, repo));          // more reach
+        QVERIFY(!Sandbox::mayDrive(repo, other));
+        QVERIFY(!Sandbox::mayDrive(repo, sibling));
+        QVERIFY(Sandbox::mayDrive(repo, repoOffline));
+        QVERIFY(!Sandbox::mayDrive(repoOffline, repo));  // network back
+        QVERIFY(Sandbox::mayDrive(repo, emptyHome));
+        QVERIFY(!Sandbox::mayDrive(emptyHome, repo));    // an empty-home sandbox reaches no workspace
+        QVERIFY(Sandbox::mayDrive(emptyHome, emptyHome));
+        QVERIFY(!Sandbox::mayDrive(emptyHome, plain));
+    }
+
+    void sandboxProfilesMatchRepositories() {
+        const QVariantList raw{
+            QVariantMap{{"path", "~/Repos"}, {"extra_ro", QVariantList{"~/shared"}}},
+            QVariantMap{{"path", "~/Repos/site"}, {"env", QVariantList{"NETLIFY_AUTH_TOKEN"}}, {"allow_network", false}},
+            QVariantMap{{"path", "relative/ignored"}},
+        };
+        const QList<Sandbox::Profile> profiles = Sandbox::parseProfiles(raw, "/home/u");
+        QCOMPARE(profiles.size(), 2);
+        QCOMPARE(profiles[0].extraReadOnly, QStringList{"~/shared"});
+        const Sandbox::Profile* site = Sandbox::matchProfile(profiles, "/home/u/Repos/site/pkg", {});
+        QVERIFY(site && site->path == "/home/u/Repos/site" && !site->allowNetwork);
+        QCOMPARE(site->env, QStringList{"NETLIFY_AUTH_TOKEN"});
+        // A worktree beside the repository matches through its main repository.
+        const Sandbox::Profile* wt = Sandbox::matchProfile(profiles, "/home/u/wt/site-feat", "/home/u/Repos/site");
+        QVERIFY(wt && wt->path == "/home/u/Repos/site");
+        QCOMPARE(Sandbox::matchProfile(profiles, "/home/u/Reposx", {}), nullptr);
+        QVERIFY(Sandbox::matchProfile(profiles, "/home/u/Repos/other", {})->path == "/home/u/Repos");
+    }
+
+    void sandboxDescribesMounts() {
+        const QVariantList m = Sandbox::describeMounts({"--ro-bind", "/usr", "/usr", "--tmpfs", "/home/u", "--bind",
+                                                        "/w", "/w", "--ro-bind", "/s", "/d", "--unsetenv", "X",
+                                                        "--chdir", "/w", "--", "/bin/sh", "--bind"});
+        QCOMPARE(m.size(), 4);
+        QCOMPARE(m[0].toMap().value("mode").toString(), QString("ro"));
+        QCOMPARE(m[1].toMap().value("mode").toString(), QString("tmpfs"));
+        QCOMPARE(m[2].toMap().value("path").toString(), QString("/w"));
+        QCOMPARE(m[2].toMap().value("mode").toString(), QString("rw"));
+        QCOMPARE(m[3].toMap().value("source").toString(), QString("/s"));
     }
 
     void approvalDeskParksAndRemembers() {
@@ -1375,6 +1570,11 @@ private slots:
         // of claiming success on "Already up to date."
         write(*made.value + "/a.txt", "two\n");
         QCOMPARE(worktree::commitsAhead(repo, "main", "feat/x"), 0);
+        write(*made.value + "/new.env", "SECRET=1\n");
+        const QStringList files = worktree::uncommittedFiles(*made.value);
+        QVERIFY(files.contains(" M a.txt"));
+        QVERIFY(files.contains("?? new.env"));  // what Stage all would sweep in
+        QFile::remove(*made.value + "/new.env");
         const auto mergeUncommitted = worktree::merge("feat/x", repo);
         QVERIFY(!mergeUncommitted.value.has_value());
         QVERIFY(mergeUncommitted.error.contains("uncommitted"));
@@ -1385,6 +1585,11 @@ private slots:
         commit.start("git", {"commit", "-qam", "change"});
         commit.waitForFinished();
         QCOMPARE(worktree::commitsAhead(repo, "main", "feat/x"), 1);
+        // The same count for every branch from one call.
+        const QHash<QString, int> aheadOf = worktree::commitsAheadOf(repo, "main");
+        QCOMPARE(aheadOf.value("feat/x"), 1);
+        QCOMPARE(aheadOf.value("main"), 0);
+        QCOMPARE(worktree::primaryBranch(*made.value), QString("main"));
         QVERIFY(worktree::merge("feat/x", repo).value.has_value());
         QFile merged(repo + "/a.txt");
         QVERIFY(merged.open(QIODevice::ReadOnly));

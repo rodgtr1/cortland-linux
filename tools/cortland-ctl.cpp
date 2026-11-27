@@ -66,6 +66,12 @@ QJsonObject paneRequest(const QStringList& args) {
         if (qEnvironmentVariableIsSet("CORTLAND_PANE_ID")) r["pane_id"] = qEnvironmentVariable("CORTLAND_PANE_ID");
         return r;
     }
+    if (sub == "sandbox-info") {
+        QJsonObject r{{"action", "pane_sandbox_info"}};
+        if (args.size() >= 2) r["pane_id"] = args[1];
+        else if (qEnvironmentVariableIsSet("CORTLAND_PANE_ID")) r["pane_id"] = qEnvironmentVariable("CORTLAND_PANE_ID");
+        return r;
+    }
     if (sub == "split") {
         if (args.size() < 2) throw CliError{"pane split requires a pane ID"};
         QJsonObject r{{"action", "pane_split"}, {"pane_id", args[1]}, {"direction", "right"}, {"focus", true}};
@@ -413,6 +419,8 @@ QJsonObject makeRequest(const QStringList& args) {
                       --sandbox runs the new pane in a bwrap sandbox (Linux): read-write only in its
                       repository or worktree, with no access to the rest of your home;
                       --no-network also cuts it off from the network (implies --sandbox)
+  pane sandbox-info [pane]                         whether a pane is sandboxed, and what's mounted in it
+                                                   (read-write, read-only); this pane when none is named
   pane rename <pane> [name]                        name a pane; no name clears it
   pane focus|close <pane>
   pane send-text <pane> <text> | send-key <pane> <key> | run <pane> <command>
@@ -567,6 +575,8 @@ int main(int argc, char** argv) {
             if (result.value("truncated").toBool()) warn("truncated: cursor was stale or evicted; text is a full re-read");
             if (result.contains("cursor")) warn("cursor: " + result.value("cursor").toString());
         }
+    } else if (a0 == "pane" && a1 == "sandbox-info") {
+        printJson(result);
     } else if (a0 == "pane" && QStringList{"list", "current", "split", "focus", "rename"}.contains(a1)) {
         printJson(*response);
     } else if (a0 == "run") {

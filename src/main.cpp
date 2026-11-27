@@ -195,6 +195,16 @@ int main(int argc, char* argv[]) {
     Automation::setSocketPath(server.path());
     QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
     server.listen();
+    // Sandboxed panes get this one, mounted where the real socket would be;
+    // what arrives on it is limited to the pane's own sandbox (Automation).
+    IpcServer sandboxServer(Automation::sandboxSocketPath(), nullptr, true);
+    QObject::connect(&sandboxServer, &IpcServer::request, &automation, &Automation::handle);
+    sandboxServer.listen();
+    auto applyCommitMessage = [&] {
+        worktree::setCommitMessageSettings({config.commitMessageProvider(), config.commitMessageOllamaModel()});
+    };
+    QObject::connect(&config, &Config::changed, &automation, applyCommitMessage);
+    applyCommitMessage();
     auto applyRates = [&] { automation.setRateOverrides(config.value("telemetry", "rates").toMap()); };
     QObject::connect(&config, &Config::changed, &automation, applyRates);
     applyRates();
