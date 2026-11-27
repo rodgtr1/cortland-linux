@@ -377,8 +377,16 @@ Item {
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: 14
-        visible: worktreeModel.repositoryRoot.length > 0
+        spacing: 6
+        // The list isn't polled: worktrees added or removed outside Cortland
+        // (git worktree add in a shell) show up on a refresh.
         SmallButton {
+            label: qsTr("Refresh")
+            enabled: !worktreeModel.busy
+            onClicked: worktreeModel.refresh(panel.directory)
+        }
+        SmallButton {
+            visible: worktreeModel.repositoryRoot.length > 0
             label: qsTr("Prune stale entries")
             enabled: !worktreeModel.busy
             onClicked: worktreeModel.prune()
