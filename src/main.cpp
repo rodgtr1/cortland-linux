@@ -39,6 +39,7 @@
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
+#include "ollamamodels.h"
 #include "palette.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
@@ -284,6 +285,7 @@ int main(int argc, char* argv[]) {
     applyHandoff();
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
+    qmlRegisterType<OllamaModels>("Cortland", 1, 0, "OllamaModels");
     ChangesModel::setEnvironment({
         &turnCoordinator,
         [&automation](const QString& paneId) { return automation.pane(paneId) != nullptr; },

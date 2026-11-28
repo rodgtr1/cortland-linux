@@ -3,6 +3,7 @@
 // own temp tree; the golden fixtures under fixtures/sessionrecall are read only.
 
 #include "sessionrecall.h"
+#include "ollamamodels.h"
 
 #include <QDir>
 #include <QFile>
@@ -1045,6 +1046,30 @@ private slots:
                             "qwen3:latest      def456        4.0 GB    3 weeks ago\n\n";
         QCOMPARE(Titler::parseModelList(out), QStringList({"gemma4:12b", "qwen3:latest"}));
         QCOMPARE(Titler::parseModelList("NAME ID SIZE MODIFIED\n"), QStringList());
+    }
+
+    void pickerListsOnlyTextModels() {
+        const QString out = "NAME                     ID       SIZE      MODIFIED\n"
+                            "gemma4:12b               abc123   8.1 GB    2 days ago\n"
+                            "nomic-embed-text:latest  def456   274 MB    3 weeks ago\n"
+                            "qwen3:latest             fed789   4.0 GB    3 weeks ago\n";
+        QCOMPARE(OllamaModels::textModels(out), QStringList({"gemma4:12b", "qwen3:latest"}));
+    }
+
+    void pickerReadsTheInstalledOllama() {
+        QTemporaryDir bin;
+        QVERIFY(bin.isValid());
+        QFile fake(bin.filePath("ollama"));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write("#!/bin/sh\nprintf 'NAME ID SIZE MODIFIED\\nllama3:8b x 4 GB now\\nmxbai-embed-large y 1 GB now\\n'\n");
+        fake.close();
+        fake.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.path().toUtf8() + ":" + oldPath);
+        OllamaModels models;
+        qputenv("PATH", oldPath);
+        QVERIFY(models.available());
+        QTRY_COMPARE(models.models(), QStringList({"llama3:8b"}));
     }
 
     void modelResolutionNeverNamesAnUninstalledModel() {

@@ -21,6 +21,7 @@ HEADERS += \
     src/singleinstance.h \
     src/agentinstaller.h \
     src/agentstate.h \
+    src/ollamamodels.h \
     src/approvals.h \
     src/automation.h \
     src/boxdrawing.h \
@@ -83,6 +84,7 @@ SOURCES += \
     src/main.cpp \
     src/agentinstaller.cpp \
     src/agentstate.cpp \
+    src/ollamamodels.cpp \
     src/approvals.cpp \
     src/automation.cpp \
     src/boxdrawing.cpp \

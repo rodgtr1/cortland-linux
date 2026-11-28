@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
+import Cortland
 
 // Preferences, laid out like the Mac app's: a page per topic, picked from
 // the list on the left. Every control writes its key into config.toml by
@@ -39,7 +40,9 @@ Dialog {
         { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' },
         { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' }
     ]
-    onAboutToShow: integrations.refresh()
+    onAboutToShow: { integrations.refresh(); ollama.refresh() }
+
+    OllamaModels { id: ollama }
 
     // A command or snippet to copy into the person's own config.
     component Snippet: RowLayout {
@@ -174,6 +177,21 @@ Dialog {
             return i >= 0 ? i : options.findIndex(o => o.value === fallback)
         }
         onActivated: config.setString(section, key, currentValue)
+    }
+    // An Ollama model from the installed ones, or "" for the automatic pick.
+    // A configured model that isn't installed stays listed, marked, so the
+    // box never shows a value the file doesn't hold.
+    component ModelChoice: Choice {
+        property string automaticText
+        options: {
+            const current = String(config.value(section, key, ""))
+            const list = [{ value: "", text: automaticText }]
+            for (const m of ollama.models) list.push({ value: m, text: m })
+            if (current !== "" && !ollama.models.includes(current))
+                list.push({ value: current, text: qsTr("%1 (not installed)").arg(current) })
+            return list
+        }
+        fallback: ""
     }
     component NumberField: TextField {
         id: nf
@@ -515,6 +533,47 @@ Dialog {
                                       { value: "off", text: qsTr("Don't show the changes") }]
                         }
                         Help { text: qsTr("The changes pane never takes keyboard focus. Needs an agent with Cortland's hooks installed (above). A changes pane already open for the same checkout is reused.") }
+
+                        Heading { text: qsTr("Generated commit messages") }
+                        Choice {
+                            id: commitProvider
+                            Layout.preferredWidth: 360
+                            section: "commit_message"; key: "provider"; fallback: "auto"
+                            options: [{ value: "auto", text: qsTr("Automatic (Ollama first, then agent CLIs)") },
+                                      { value: "ollama", text: qsTr("Ollama only (stays on this computer)") },
+                                      { value: "claude", text: qsTr("Claude CLI") },
+                                      { value: "gemini", text: qsTr("Gemini CLI (can read files)") },
+                                      { value: "codex", text: qsTr("Codex CLI") },
+                                      { value: "off", text: qsTr("Off") }]
+                        }
+                        Help { text: qsTr("The Generate button in the Git panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The Claude and Codex CLIs run with their tools turned off; Gemini's file-reading tools can't be, so Automatic skips it.") }
+                        ModelChoice {
+                            visible: ollama.available && (commitProvider.currentValue === "auto" || commitProvider.currentValue === "ollama")
+                            Layout.topMargin: 6
+                            Layout.preferredWidth: 360
+                            section: "commit_message"; key: "ollama_model"
+                            automaticText: qsTr("Ollama: first installed model")
+                        }
+
+                        Heading { text: qsTr("Session titles") }
+                        Check {
+                            id: titlesEnabled
+                            section: "session_titles"; key: "enabled"; fallback: true
+                            text: qsTr("Title agent sessions in a few words")
+                        }
+                        Help { text: qsTr("The Agents panel names each session from the agent's own title, or with the local Ollama when the agent has none. Titles are never made by a cloud model.") }
+                        ModelChoice {
+                            visible: ollama.available
+                            enabled: titlesEnabled.checked
+                            Layout.topMargin: 6
+                            Layout.preferredWidth: 360
+                            section: "session_titles"; key: "ollama_model"
+                            automaticText: qsTr("Ollama: gemma4:12b if installed")
+                        }
+                        Help {
+                            visible: !ollama.available
+                            text: qsTr("Install Ollama to make titles and commit messages on this computer.")
+                        }
                     }
 
                     // --- Approvals -------------------------------------------------------------
@@ -617,19 +676,6 @@ Dialog {
                             text: qsTr("Sandbox new panes by default")
                         }
                         Help { text: qsTr("New tabs and splits start sandboxed. More paths can be mounted with extra_rw and extra_ro under [sandbox] in config.toml, environment variables passed in with env, and per-repository settings given with [[sandbox.profile]]. Offline panes are in the command palette and the tab menu.") }
-
-                        Heading { Layout.topMargin: 12; text: qsTr("Generated commit messages") }
-                        Choice {
-                            Layout.preferredWidth: 360
-                            section: "commit_message"; key: "provider"; fallback: "auto"
-                            options: [{ value: "auto", text: qsTr("Automatic (Ollama first, then agent CLIs)") },
-                                      { value: "ollama", text: qsTr("Ollama only (stays on this computer)") },
-                                      { value: "claude", text: qsTr("Claude CLI") },
-                                      { value: "gemini", text: qsTr("Gemini CLI (can read files)") },
-                                      { value: "codex", text: qsTr("Codex CLI") },
-                                      { value: "off", text: qsTr("Off") }]
-                        }
-                        Help { text: qsTr("The Generate button in the Git panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The Claude and Codex CLIs run with their tools turned off; Gemini's file-reading tools can't be, so Automatic skips it. Pick an Ollama model with ollama_model under [commit_message] in config.toml.") }
                     }
 
                     // --- Notifications ---------------------------------------------------------

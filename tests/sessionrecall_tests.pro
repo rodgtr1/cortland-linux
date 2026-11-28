@@ -12,8 +12,9 @@ TEMPLATE = app
 DEFINES += SESSIONRECALL_FIXTURES=\\\"$$PWD/fixtures/sessionrecall\\\"
 
 INCLUDEPATH += ../src
-HEADERS += ../src/sessionrecall.h ../src/sessionrecall_p.h
+HEADERS += ../src/sessionrecall.h ../src/sessionrecall_p.h ../src/ollamamodels.h
 SOURCES += sessionrecall_tests.cpp \
     ../src/sessionrecall.cpp \
     ../src/sessionrecall_scan.cpp \
-    ../src/sessionrecall_search.cpp
+    ../src/sessionrecall_search.cpp \
+    ../src/ollamamodels.cpp
