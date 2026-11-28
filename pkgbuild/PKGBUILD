@@ -31,6 +31,6 @@ package() {
   install -Dm755 build/tools/cortland-telemetry "$pkgdir/usr/bin/cortland-telemetry"
   install -Dm755 build/tools/cortland-mcp "$pkgdir/usr/bin/cortland-mcp"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 "$startdir/cortland.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/cortland.svg"
+  install -Dm644 "$startdir/cortland.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
   install -Dm644 "$startdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"
 }

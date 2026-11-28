@@ -34,5 +34,6 @@
         <file alias="integrations/omarchy/manifest.json">integrations/omarchy/manifest.json</file>
         <file alias="integrations/omarchy/BarWidget.qml">integrations/omarchy/BarWidget.qml</file>
         <file alias="i18n/en.json">i18n/en.json</file>
+        <file alias="cortland.png">../pkgbuild/cortland.png</file>
     </qresource>
 </RCC>

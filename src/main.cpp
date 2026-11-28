@@ -86,7 +86,8 @@ int main(int argc, char* argv[]) {
     // Matches the window to cortland.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.
     app.setDesktopFileName("cortland");
-    app.setWindowIcon(QIcon::fromTheme("cortland"));
+    // Falls back to the bundled copy when running an uninstalled build.
+    app.setWindowIcon(QIcon::fromTheme("cortland", QIcon(":/cortland.png")));
 
     QQuickStyle::setStyle("Material");
 
