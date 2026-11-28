@@ -18,6 +18,7 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 LIBS += $$PWD/third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
+    src/singleinstance.h \
     src/agentinstaller.h \
     src/agentstate.h \
     src/approvals.h \
@@ -78,6 +79,7 @@ HEADERS += \
     tools/telemetrycore.h
 
 SOURCES += \
+    src/singleinstance.cpp \
     src/main.cpp \
     src/agentinstaller.cpp \
     src/agentstate.cpp \

@@ -209,6 +209,8 @@ ignored. `null` counts as absent.
 | `worktree` | string | `pane_split`, `worktree_remove` |
 | `sandbox` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
 | `sandbox_network` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
+| `exec` | string | `new_tab` (Linux only) |
+| `raise` | bool | `new_tab` (Linux only) |
 | `force` | bool | `worktree_remove` |
 | `type` | string | `events` |
 | `backlog` | bool | `events` |
@@ -348,6 +350,13 @@ Request: `{"action":"ping"}`. Response: `{"ok":true}`. No side effects.
 | Field | Type | Req | Default | Notes |
 |---|---|---|---|---|
 | `cwd` | string | no | none | Checked with validatedDirectory. **An invalid `cwd` does not cause an error.** It is dropped silently and the tab opens as if no `cwd` was given. |
+| `exec` | string | no | none | Linux only. A command line for the tab's first pane, run through the login shell as `cortland -e` runs it. At most 32768 characters. |
+| `raise` | bool | no | false | Linux only. Brings the window forward. Ignored on the sandbox socket. |
+
+Linux: a second `cortland` launch doesn't start another instance while one
+answers on the socket. It sends `new_tab` with `raise`, its `-d` as `cwd`
+and its `-e` as `exec`, and exits; it starts as the instance only when
+nothing answers within 3 seconds.
 
 Side effect: opens a new terminal tab. What directory a tab with no `cwd`
 starts in is an [app policy] matter. The terminal falls back to `$HOME` when

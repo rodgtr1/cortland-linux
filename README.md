@@ -61,7 +61,9 @@ bin/install        # builds, then installs the package with makepkg (asks for su
 ```
 
 It shows up in the app launcher as Cortland. Installing while Cortland is open
-is safe; quit and reopen it to switch to the new build.
+is safe; quit and reopen it to switch to the new build. One Cortland runs at a
+time: launching it again (the launcher, Super+Return, `cortland -d DIR -e
+CMD`) opens a new tab in the running window instead.
 
 Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
 `cortland --install-agent-hooks`. That installs the status hooks and the
@@ -76,6 +78,10 @@ bin/build          # fetches libghostty-vt and the tree-sitter grammars on first
 build/cortland
 bin/test           # the test suites, offscreen
 ```
+
+A build started while the installed Cortland is running hands its tab to that
+one. To run it on its own, give it its own socket:
+`CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland`.
 
 Build requirements: Qt 6 (`qt6-base`, `qt6-declarative`, `qt6-wayland`),
 `tree-sitter`, `gcc`, `make`, `curl`, and [mise](https://mise.jdx.dev), which

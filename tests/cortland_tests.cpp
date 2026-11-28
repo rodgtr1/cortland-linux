@@ -9,6 +9,10 @@
 #include <QStandardPaths>
 #include <QtTest>
 #include <QRandomGenerator>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
 
 #include "agentinstaller.h"
 #include "agentstate.h"
@@ -32,6 +36,7 @@
 #include "worktrees.h"
 #include "mcpcatalog.h"
 #include "integrations.h"
+#include "singleinstance.h"
 #include "sessioncosts.h"
 #include "barstatus.h"
 
@@ -1997,6 +2002,68 @@ private slots:
         const QStringList kept = Integrations::withFirst(
             {"# mine", "foot.desktop", "cortland.desktop", "# later", "kitty.desktop", ""}, "cortland.desktop");
         QCOMPARE(kept, (QStringList{"# mine", "cortland.desktop", "foot.desktop", "# later", "kitty.desktop"}));
+    }
+
+    // A second launch hands its tab to the running instance, and starts as
+    // the instance only when nothing answers.
+    void secondLaunchHandsOffItsTab() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("s.sock");
+        // Nothing there, or a socket file nobody listens on: start normally.
+        QCOMPARE(singleinstance::forwardNewTab(path, {}, {}), singleinstance::Result::NotRunning);
+        auto listenOn = [&] {
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray p = QFile::encodeName(path);
+            memcpy(addr.sun_path, p.constData(), size_t(p.size()));
+            ::unlink(p.constData());
+            ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr);
+            ::listen(fd, 1);
+            return fd;
+        };
+        ::close(listenOn());
+        QCOMPARE(singleinstance::forwardNewTab(path, {}, {}), singleinstance::Result::NotRunning);
+
+        // One that answers gets new_tab with raise, the directory and the command.
+        auto serve = [&](const QByteArray& reply, QByteArray* request) {
+            const int server = listenOn();
+            return std::thread([server, reply, request] {
+                const int c = ::accept(server, nullptr, nullptr);
+                char buf[4096];
+                QByteArray got;
+                while (!got.contains('\n')) {
+                    const ssize_t n = ::recv(c, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    got.append(buf, n);
+                }
+                *request = got;
+                if (!reply.isEmpty()) ::send(c, reply.constData(), size_t(reply.size()), MSG_NOSIGNAL);
+                ::close(c);
+                ::close(server);
+            });
+        };
+        QByteArray request;
+        std::thread t = serve("{\"ok\":true}\n", &request);
+        QCOMPARE(singleinstance::forwardNewTab(path, dir.path(), "htop -d 5"), singleinstance::Result::Forwarded);
+        t.join();
+        const QJsonObject sent = QJsonDocument::fromJson(request.trimmed()).object();
+        QCOMPARE(sent.value("action").toString(), QString("new_tab"));
+        QCOMPARE(sent.value("raise").toBool(), true);
+        QCOMPARE(sent.value("cwd").toString(), dir.path());
+        QCOMPARE(sent.value("exec").toString(), QString("htop -d 5"));
+        // Running but refusing (the tab limit): no second instance either.
+        t = serve("{\"ok\":false,\"error\":\"Tab limit (20) reached; close a tab first\"}\n", &request);
+        QCOMPARE(singleinstance::forwardNewTab(path, {}, {}), singleinstance::Result::Refused);
+        t.join();
+        QVERIFY(!QJsonDocument::fromJson(request.trimmed()).object().contains("exec"));
+        // Hung: give up after the time limit and start normally.
+        t = serve({}, &request);
+        QElapsedTimer clock;
+        clock.start();
+        QCOMPARE(singleinstance::forwardNewTab(path, {}, {}, 300), singleinstance::Result::NotRunning);
+        QVERIFY(clock.elapsed() < 2000);
+        t.join();
     }
 
     void barWidgetInstallsAndFollowsTheBuild() {

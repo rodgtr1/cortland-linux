@@ -53,8 +53,9 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "id", "name", "task", "role", "part",
-                                        "done_when"};
-    static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network"};
+                                        "done_when", "exec"};
+    static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
+                                      "raise"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     for (auto it = r.begin(); it != r.end(); ++it) {
         const QJsonValue v = it.value();
@@ -1524,6 +1525,13 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (tabs.size() >= 20) return c->reply(fail("Tab limit (20) reached; close a tab first"));
         QVariantMap options = sandboxOptions(c, r);
         if (sandboxed && sandboxed->sandboxScope().contains("root")) options["confine"] = sandboxed->sandboxScope();
+        // Linux: `exec`, a command line run through the login shell (as
+        // `cortland -e`), and `raise`, bringing the window forward. A second
+        // `cortland` launch sends both and exits (main.cpp).
+        const QString exec = r.value("exec").toString();
+        if (exec.size() > 32768) return invalid();
+        if (!exec.isEmpty()) options["command"] = exec;
+        if (r.value("raise").toBool() && !restricted) options["raise"] = true;
         emit newTabRequested(cwd, options);
         return c->reply(ok());
     }

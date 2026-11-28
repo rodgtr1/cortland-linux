@@ -1205,7 +1205,9 @@ ApplicationWindow {
         // cortland-ctl open-diff: read the file in the person's editor.
         function onOpenFileRequested(path) { win.openInEditor(path) }
         function onNewTabRequested(cwd, options) {
-            win.openTab(null, cwd || win.expandHome(config.defaultCwd), "", undefined, options)
+            win.openTab(null, cwd || win.expandHome(config.defaultCwd), options.command || "", undefined, options)
+            // A second launch of Cortland (main.cpp) opens its tab here.
+            if (options.raise) desktop.raise(win)
         }
     }
 }

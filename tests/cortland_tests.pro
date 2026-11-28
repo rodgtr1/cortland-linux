@@ -10,6 +10,7 @@ INCLUDEPATH += ../src ../tools $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../src/singleinstance.h \
     ../src/agentinstaller.h \
     ../src/agentstate.h \
     ../src/approvals.h \
@@ -38,6 +39,7 @@ HEADERS += \
     ../tools/barstatus.h
 
 SOURCES += \
+    ../src/singleinstance.cpp \
     cortland_tests.cpp \
     ../src/agentinstaller.cpp \
     ../src/agentstate.cpp \

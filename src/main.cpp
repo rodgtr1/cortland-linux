@@ -42,6 +42,7 @@
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
+#include "singleinstance.h"
 #include "shellintegration.h"
 #include "terminalview.h"
 #include "theme.h"
@@ -134,6 +135,18 @@ int main(int argc, char* argv[]) {
             if (!ok) ++failures;
         }
         return failures ? 1 : 0;
+    }
+    // One Cortland per socket: with one already running, this launch becomes
+    // a new tab there (singleinstance.h). Scripted runs always stand alone.
+    if (!parser.isSet(scriptOpt)) {
+        const QString path = qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH")
+                                 ? qEnvironmentVariable("CORTLAND_SOCKET_PATH")
+                                 : QDir::homePath() + "/.config/cortland/cortland.sock";
+        switch (singleinstance::forwardNewTab(path, parser.value(dirOpt), command)) {
+        case singleinstance::Result::Forwarded: return 0;
+        case singleinstance::Result::Refused: return 1;
+        case singleinstance::Result::NotRunning: break;
+        }
     }
     // At launch, bring existing integrations up to this build (never create one).
     if (!parser.isSet(scriptOpt)) agentInstaller.refresh();
