@@ -83,18 +83,29 @@ int main(int argc, char** argv) {
     const bool isSessionStart = event.toString() == QLatin1StringView("SessionStart");
 
     std::optional<telemetry::TranscriptUsage> usage;
-    if (const auto path = transcriptPath(*payload)) usage = telemetry::aggregateFile(agent, *path);
+    const auto path = transcriptPath(*payload);
+    if (path) usage = telemetry::aggregateFile(agent, *path);
 
+    // The transcript and the agent that writes it ride along, so Cortland can
+    // tell when a pane moves to a new session and title the one it's in
+    // (docs/protocol.md §3.24). Older servers ignore both.
+    auto withSession = [&](QJsonObject message) {
+        if (path) {
+            message["log_path"] = QDir::cleanPath(*path);
+            message["agent"] = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QStringLiteral("claude");
+        }
+        return message;
+    };
     if (usage && usage->assistantResponses > 0) {
         // The usage travels as a JSON document inside a string field, not as a
         // nested object; the server decodes the string itself.
-        ipc::sendFireAndForget({{"action", "report_telemetry"},
-                                {"pane_id", pane},
-                                {"telemetry", QString::fromUtf8(usage->toJsonString())}});
+        ipc::sendFireAndForget(withSession({{"action", "report_telemetry"},
+                                            {"pane_id", pane},
+                                            {"telemetry", QString::fromUtf8(usage->toJsonString())}}));
     } else if (isSessionStart) {
         // A new or cleared session has no billed turns yet (or no transcript
         // at all), so the pane's old telemetry is cleared instead.
-        ipc::sendFireAndForget({{"action", "reset_telemetry"}, {"pane_id", pane}});
+        ipc::sendFireAndForget(withSession({{"action", "reset_telemetry"}, {"pane_id", pane}}));
     }
     return 0;
 }

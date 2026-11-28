@@ -8,7 +8,9 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 
 class QThreadPool;
@@ -87,6 +89,11 @@ struct Roots {
     static Roots forHome(const QString& home);
 };
 
+// Whether `path` is an agent's log under one of `roots` (symlinks resolved;
+// the file itself may not exist yet). Guards a log path a pane reports before
+// Cortland reads it.
+bool isAgentLog(const QString& path, const Roots& roots);
+
 // $XDG_CACHE_HOME/cortland, or <home>/.cache/cortland. `home` defaults to the
 // real one; tests pass their own.
 QString defaultCacheDirectory(const QString& home = {});
@@ -159,9 +166,13 @@ struct Entry {
 // the cache reuse their record, new or modified files are parsed, and files
 // that are gone drop out. Writes the cache back and returns every record.
 QList<Record> refresh(const Roots& roots, const QString& cachePath);
-// Sets the local title for the entry at `logPath` and saves; a no-op when the
-// log is no longer cached.
-void storeGeneratedTitle(const QString& title, const QString& logPath, const QString& cachePath);
+// Sets the local title for the entry at `logPath` and saves. A log the cache
+// doesn't hold yet (a live session Session Recall hasn't scanned) is parsed as
+// `agent` and added, so its title isn't lost; with no agent that is a no-op.
+void storeGeneratedTitle(const QString& title, const QString& logPath, const QString& cachePath,
+                         std::optional<Agent> agent = std::nullopt);
+// The local title stored for `logPath`, or nullopt.
+std::optional<QString> generatedTitle(const QString& logPath, const QString& cachePath);
 // The persisted entries, or none when the file is missing or unreadable: a bad
 // cache degrades to a full re-parse.
 QList<Entry> load(const QString& cachePath);
@@ -317,43 +328,77 @@ struct Turn {
 };
 
 QList<Turn> turns(const QString& logPath);
+
+// A session's opening exchange: the first genuine prompt (injected wrappers
+// skipped) and the agent's first prose reply after it, each cut to `maxChars`.
+// Reads only as far as it needs to. Either is empty when the log doesn't have it.
+struct Opening {
+    QString prompt;
+    QString reply;
+};
+Opening opening(const QString& logPath, qsizetype maxChars = 800);
 // "You", "Claude"/"Codex"/"Antigravity", "› tool": the header the Mac preview
 // puts on a turn.
 QString roleLabel(Role role, Agent agent);
 
 } // namespace transcript
 
-// MARK: - Local titles for Codex sessions
+// MARK: - Local titles
 
-// Turns a Codex session's first prompt into a 3-8 word title with the local
-// Ollama CLI. The runner is a seam: it maps a finished prompt to the model's raw
-// output, or nullopt on any failure; tests inject a fake one. Blocks.
+// Turns a session's opening into a 3-8 word title with the local Ollama CLI,
+// and never anything but the local one. The runner is a seam: it maps a
+// finished prompt to the model's raw output, or nullopt on any failure; tests
+// inject a fake one. Blocks. Copies share one cancel flag.
 class Titler {
 public:
     using Runner = std::function<std::optional<QString>(const QString& prompt)>;
 
     static constexpr int kMaxPromptChars = 800;
+    static constexpr int kMaxReplyChars = 500;
     static constexpr int kMaxTitleChars = 60;
     static constexpr int kTimeoutMs = 60'000;  // sized for a cold model load
     static QString defaultModel();
+    // The model asked for first ([session_titles] ollama_model); empty means
+    // defaultModel(). Process-wide; set once at startup.
+    static void setPreferredModel(const QString& model);
+    static QString preferredModel();
 
-    // With no runner, shells out to `ollama run <model> --think=false <prompt>`.
+    // With no runner, finds Ollama and an installed model (resolveModel) and
+    // runs `ollama run <model> --think=false` with the prompt on stdin.
     explicit Titler(Runner runner = {});
 
-    // A cleaned title, or nullopt to keep the raw one.
+    // A cleaned title for a past session's first prompt, or nullopt to keep the raw one.
     std::optional<QString> title(const QString& rawTitle) const;
+    // A cleaned title for a live session from its first prompt and the agent's
+    // first reply, or nullopt.
+    std::optional<QString> titleSession(const QString& prompt, const QString& reply) const;
+    // Whether a title could be made now: a test runner, or Ollama with a model
+    // installed. Cheap enough to ask before each title.
+    bool canRun() const;
+    // Stops a running Ollama call (it returns nullopt) and every later one.
+    void cancel() const { m_cancelled->store(true); }
 
     static QString buildPrompt(const QString& rawTitle);
+    static QString buildSessionPrompt(const QString& prompt, const QString& reply);
     static std::optional<QString> clean(const QString& raw, const QString& original);
     static QString stripControlSequences(const QString& raw);
 
     // The ollama binary on PATH (or in /usr/local/bin, /usr/bin), or empty.
     static QString findOllama();
+    // The model to run: `preferred` if it is installed, else defaultModel() if
+    // it is, else the first installed one; empty when `ollama list` lists none.
+    // Never names a model that isn't installed, so `ollama run` can't start a
+    // multi-GB download.
+    static QString resolveModel(const QString& binary, const QString& preferred);
+    // Model names from `ollama list` output.
+    static QStringList parseModelList(const QString& output);
     static std::optional<QString> runOllama(const QString& prompt, const QString& binary, const QString& model,
-                                            int timeoutMs);
+                                            int timeoutMs, const std::atomic<bool>* cancelled = nullptr);
 
 private:
     Runner m_runner;
+    bool m_customRunner = false;
+    std::shared_ptr<std::atomic<bool>> m_cancelled = std::make_shared<std::atomic<bool>>(false);
 };
 
 // MARK: - Resuming
@@ -445,6 +490,39 @@ private:
     Titler m_titler;
     QThreadPool* m_pool;
     QSet<QString> m_attempted;
+};
+
+// Titles live agent sessions for the Agents panel, in the background, once
+// each. A session's title is, in order: one stored in the cache, the agent's
+// own (Claude's ai-title, agy's summary), or one Titler makes from the opening
+// exchange, which is then stored. Once a log has a title it keeps it.
+// A log with nothing to title yet (no prompt, or no Ollama) may be asked
+// again; one Ollama tried and failed on is not.
+class LiveTitleQueue : public QObject {
+    Q_OBJECT
+public:
+    explicit LiveTitleQueue(QString cachePath = {}, Titler titler = Titler(), QObject* parent = nullptr);
+    ~LiveTitleQueue() override;
+
+    // Asks for the title of the session logged at `logPath`. Emits `titled`
+    // (later, on this object's thread) when there is one; a known title is
+    // emitted again.
+    void request(const QString& logPath, Agent agent);
+    // The title found for `logPath`, or empty.
+    QString title(const QString& logPath) const { return m_titles.value(logPath); }
+    bool waitForDone(int msecs = -1);
+
+signals:
+    void titled(const QString& logPath, const QString& title);
+
+private:
+    enum class Outcome { Titled, NothingYet, Failed };
+    QString m_cachePath;
+    Titler m_titler;
+    QThreadPool* m_pool;
+    QSet<QString> m_inFlight;   // queued or running
+    QSet<QString> m_finished;   // titled or failed: never again
+    QHash<QString, QString> m_titles;
 };
 
 } // namespace sessionrecall

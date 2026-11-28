@@ -8,6 +8,7 @@
 #include "panenames.h"
 #include "sandbox.h"
 #include "sessioncosts.h"
+#include "sessionrecall.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 #include "worktrees.h"
@@ -53,7 +54,7 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "id", "name", "task", "role", "part",
-                                        "done_when", "exec"};
+                                        "done_when", "exec", "log_path", "agent"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
@@ -143,6 +144,9 @@ void Automation::registerPane(TerminalView* view) {
                 if (duration >= 0) e["duration"] = duration;
                 broadcast(e);
                 m_lastExit[view->paneId()] = exitCode;
+                // The shell got its prompt back, so whatever agent session the
+                // pane was in has ended; its title goes with it.
+                m_paneLog.remove(view->paneId());
                 // A failure in the pane the person is looking at needs no
                 // reminder; anywhere else it waits for a visit.
                 const bool watched = view->hasActiveFocus() && view->window() && view->window()->isActive();
@@ -155,6 +159,7 @@ void Automation::registerPane(TerminalView* view) {
                 emit agentRowsChanged();
             });
     connect(view, &QObject::destroyed, this, [this, id] {
+        m_paneLog.remove(id);
         m_parentOf.remove(id);
         for (auto it = m_parentOf.begin(); it != m_parentOf.end();)
             it = it.value() == id ? m_parentOf.erase(it) : std::next(it);
@@ -281,10 +286,39 @@ QJsonObject Automation::paneInfo(TerminalView* v) const {
     return o;
 }
 
-void Automation::tabTitleChanged(const QString& tabId, const QString& title) {
-    if (m_tabTitles.value(tabId) == title) return;
+void Automation::tabTitleChanged(const QString& tabId, const QString& title, bool custom) {
+    if (m_tabTitles.value(tabId) == title && m_customTitledTabs.contains(tabId) == custom) return;
     m_tabTitles[tabId] = title;
+    if (custom) m_customTitledTabs.insert(tabId);
+    else m_customTitledTabs.remove(tabId);
     emit agentRowsChanged();
+}
+
+void Automation::setSessionTitles(sessionrecall::LiveTitleQueue* titles) {
+    if (titles == m_titles) return;
+    if (m_titles) disconnect(m_titles, nullptr, this, nullptr);
+    m_titles = titles;
+    m_sessionTitles.clear();
+    emit agentRowsChanged();
+    if (!titles) return;
+    connect(titles, &sessionrecall::LiveTitleQueue::titled, this, [this](const QString& logPath, const QString& title) {
+        if (m_sessionTitles.value(logPath) == title) return;
+        m_sessionTitles.insert(logPath, title);
+        emit agentRowsChanged();
+    });
+}
+
+QString Automation::sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const {
+    if (m_customTitledTabs.contains(tabId)) return {};
+    auto titleOf = [this](const TerminalView* v) { return m_sessionTitles.value(m_paneLog.value(v->paneId())); };
+    // The same rule the context bar follows, so the row doesn't flicker
+    // between panes as their states change.
+    for (const TerminalView* v : views)
+        if (v->paneId() == m_currentPaneId)
+            if (const QString t = titleOf(v); !t.isEmpty()) return t;
+    for (const TerminalView* v : views)
+        if (const QString t = titleOf(v); !t.isEmpty()) return t;
+    return {};
 }
 
 namespace {
@@ -478,6 +512,7 @@ QVariantList Automation::agentTabs() const {
                         {"title", m_tabTitles.value(tabId)},
                         {"state", headline},
                         {"detail", detail}};
+        if (const QString t = sessionTitleOf(tabId, views); !t.isEmpty()) row["sessionTitle"] = t;
         if (task) {
             row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" \u00b7 ") + task->title;
             QVariantList workers;
@@ -1748,6 +1783,22 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         // Usage for panes that are gone is dropped; the reporter is kept.
         for (const QString& id : m_telemetry.keys())
             if (id != paneId && !pane(id)) m_telemetry.remove(id);
+        for (const QString& id : m_paneLog.keys())
+            if (id != paneId && !pane(id)) m_paneLog.remove(id);
+        // The session the pane is now in. A SessionStart means a new one even
+        // when its log can't be named, so the old title goes either way.
+        const QString logPath = r.value("log_path").toString();
+        const auto agent = sessionrecall::agentFromName(r.value("agent").toString());
+        const bool knownLog = !logPath.isEmpty() && logPath.size() <= 4096 && agent &&
+                              sessionrecall::isAgentLog(logPath, sessionrecall::Roots::forHome(QDir::homePath()));
+        if (knownLog) {
+            m_paneLog.insert(paneId, logPath);
+            // After a turn, or a resumed log: title it, once. A brand-new log
+            // has nothing to title yet; the queue lets it be asked again.
+            if (m_titles) m_titles->request(logPath, *agent);
+        } else if (action == "reset_telemetry") {
+            m_paneLog.remove(paneId);
+        }
         TerminalView* v = pane(paneId);
         QJsonObject e{{"type", "telemetry"}, {"pane_id", paneId}, {"at", isoNow()},
                       {"input_tokens", qint64(usage.value("inputTokens").toLongLong() +

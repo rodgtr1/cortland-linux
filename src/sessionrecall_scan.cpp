@@ -135,6 +135,20 @@ Roots Roots::forHome(const QString& home) {
             home + QStringLiteral("/.gemini/antigravity-cli")};
 }
 
+bool isAgentLog(const QString& path, const Roots& roots) {
+    if (!path.startsWith(QLatin1Char('/')) || !path.endsWith(QStringLiteral(".jsonl"))) return false;
+    const QFileInfo file(path);
+    // The log may not be written yet at SessionStart; its directory must be.
+    const QString dir = QFileInfo(file.absolutePath()).canonicalFilePath();
+    if (dir.isEmpty()) return false;
+    const QString resolved = file.exists() ? file.canonicalFilePath() : dir + QLatin1Char('/') + file.fileName();
+    for (const QString& root : {roots.claudeProjects, roots.codexSessions, roots.agyRoot}) {
+        const QString r = QFileInfo(root).canonicalFilePath();
+        if (!r.isEmpty() && resolved.startsWith(r + QLatin1Char('/'))) return true;
+    }
+    return false;
+}
+
 QString defaultCacheDirectory(const QString& home) {
     // XDG_CACHE_HOME is honoured only for the real home: a test that injects a
     // home must not write into the person's own cache because the variable is
@@ -707,7 +721,8 @@ QList<Record> refresh(const Roots& roots, const QString& cachePath) {
     return records;
 }
 
-void storeGeneratedTitle(const QString& title, const QString& logPath, const QString& cachePath) {
+void storeGeneratedTitle(const QString& title, const QString& logPath, const QString& cachePath,
+                         std::optional<Agent> agent) {
     QMutexLocker lock(&cacheLock());
     QList<Entry> entries = loadUnlocked(cachePath);
     for (Entry& e : entries) {
@@ -716,6 +731,26 @@ void storeGeneratedTitle(const QString& title, const QString& logPath, const QSt
         saveUnlocked(entries, cachePath);
         return;
     }
+    if (!agent) return;
+    // A live session the cache hasn't seen. It goes in with no mtime, so the
+    // next refresh re-parses it (keeping the title) instead of trusting a
+    // record parsed mid-session.
+    auto record = scanner::parse({logPath, *agent});
+    if (!record) return;
+    Entry e;
+    e.path = logPath;
+    e.mtimeNs = 0;
+    e.record = std::move(*record);
+    e.generatedTitle = title;
+    entries.append(std::move(e));
+    saveUnlocked(entries, cachePath);
+}
+
+std::optional<QString> generatedTitle(const QString& logPath, const QString& cachePath) {
+    QMutexLocker lock(&cacheLock());
+    for (const Entry& e : loadUnlocked(cachePath))
+        if (e.path == logPath && !e.generatedTitle.isEmpty()) return e.generatedTitle;
+    return std::nullopt;
 }
 
 } // namespace cache

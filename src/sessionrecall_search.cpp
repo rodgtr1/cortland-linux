@@ -449,6 +449,33 @@ QList<Turn> turns(const QString& logPath) {
     return out;
 }
 
+Opening opening(const QString& logPath, qsizetype maxChars) {
+    Opening out;
+    QSet<qint64> agySteps;
+    int lines = 0;
+    forEachLine(logPath, scanner::kMaxBytesPerLine, [&](const QByteArray& line, qint64, bool truncated) {
+        if (++lines > scanner::kMaxLinesPerFile) return false;
+        if (truncated) return true;
+        auto object = detail::jsonObject(line);
+        if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
+        if (!object || (detail::isAgyStep(*object) && !firstSighting(*object, agySteps))) return true;
+        QList<Turn> found;
+        appendTurns(*object, found);
+        for (const Turn& t : found) {
+            const QString text = detail::collapse(t.text);
+            if (text.isEmpty()) continue;
+            if (out.prompt.isEmpty()) {
+                if (t.role == Role::User && !detail::isWrapper(text)) out.prompt = detail::leftGraphemes(text, maxChars);
+            } else if (t.role == Role::Assistant) {
+                out.reply = detail::leftGraphemes(text, maxChars);
+                return false;
+            }
+        }
+        return true;
+    });
+    return out;
+}
+
 QString roleLabel(Role role, Agent agent) {
     switch (role) {
     case Role::User: return QStringLiteral("You");

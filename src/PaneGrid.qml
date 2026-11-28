@@ -231,8 +231,9 @@ Item {
     }
 
     onCurrentChanged: if (current) Qt.callLater(focusPane, activePane)
-    onTitleChanged: automation.tabTitleChanged(tabId, title)
-    onTabIdChanged: automation.tabTitleChanged(tabId, title)
+    onTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
+    onCustomTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
+    onTabIdChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
 
     Repeater {
         model: panes

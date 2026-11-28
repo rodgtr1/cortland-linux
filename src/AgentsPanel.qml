@@ -118,7 +118,9 @@ Rectangle {
                     Text {
                         id: titleText
                         width: parent.width - (sandboxPill.visible ? sandboxPill.width + 6 : 0)
-                        text: row.modelData.title || qsTr("Terminal")
+                        // What the session is about, once it has a title;
+                        // the tab's own name moves to the status line.
+                        text: row.modelData.sessionTitle || row.modelData.title || qsTr("Terminal")
                         color: appTheme.foreground
                         font.pixelSize: Math.round(13 * config.sidebarTextScale)
                         font.weight: Font.Medium
@@ -146,12 +148,27 @@ Rectangle {
                         }
                     }
                 }
-                Text {
+                // Status first, so a long folder or branch name can't elide it.
+                Item {
                     width: parent.width
-                    text: row.modelData.detail
-                    color: row.stateColor
-                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
-                    elide: Text.ElideRight
+                    height: detailText.implicitHeight
+                    Text {
+                        id: detailText
+                        width: Math.min(implicitWidth, parent.width)
+                        text: row.modelData.detail
+                        color: row.stateColor
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        visible: !!row.modelData.sessionTitle && !!row.modelData.title
+                        anchors.left: detailText.right
+                        anchors.right: parent.right
+                        text: "  \u00b7  " + (row.modelData.title || "")
+                        color: appTheme.subtext0
+                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                        elide: Text.ElideRight
+                    }
                 }
                 // The tab's task and its workers; a worker opens its pane.
                 Text {

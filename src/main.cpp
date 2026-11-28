@@ -35,6 +35,7 @@
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
 #include "sshhosts.h"
+#include "sessionrecall.h"
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
@@ -218,6 +219,14 @@ int main(int argc, char* argv[]) {
     };
     QObject::connect(&config, &Config::changed, &automation, applyCommitMessage);
     applyCommitMessage();
+    // Titles for the Agents panel's rows (sessionrecall::LiveTitleQueue).
+    sessionrecall::LiveTitleQueue liveTitles;
+    auto applySessionTitles = [&] {
+        sessionrecall::Titler::setPreferredModel(config.sessionTitlesOllamaModel());
+        automation.setSessionTitles(config.sessionTitlesEnabled() ? &liveTitles : nullptr);
+    };
+    QObject::connect(&config, &Config::changed, &automation, applySessionTitles);
+    applySessionTitles();
     auto applyRates = [&] { automation.setRateOverrides(config.value("telemetry", "rates").toMap()); };
     QObject::connect(&config, &Config::changed, &automation, applyRates);
     applyRates();

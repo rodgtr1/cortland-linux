@@ -14,6 +14,8 @@
 #include "taskboard.h"
 #include "telemetrycore.h"
 
+namespace sessionrecall { class LiveTitleQueue; }
+
 class ApprovalDesk;
 class IpcConnection;
 class TerminalView;
@@ -65,7 +67,8 @@ public:
 
     // QML answers for structural requests.
     Q_INVOKABLE void splitDone(int requestId, const QString& newPaneId, const QString& error);
-    Q_INVOKABLE void tabTitleChanged(const QString& tabId, const QString& title);
+    // `custom`: the person named the tab, and that name beats a session title.
+    Q_INVOKABLE void tabTitleChanged(const QString& tabId, const QString& title, bool custom = false);
 
     // Types `text` into an agent pane as one paste, then presses Enter after
     // a pause (a TUI would swallow a Return inside the paste). False when the
@@ -120,6 +123,9 @@ public:
     void setRateOverrides(const QVariantMap& overrides);
 
     void setApprovalDesk(ApprovalDesk* desk);
+    // Titles the agent sessions panes report (report_telemetry's log_path),
+    // for the Agents panel. Null leaves rows on their tab titles.
+    void setSessionTitles(sessionrecall::LiveTitleQueue* titles);
     bool sandboxAvailable() const;
 
     // Emits a `diff` event (used by the approval desk).
@@ -241,6 +247,16 @@ private:
     QHash<QString, QVariantMap> m_telemetry;
     telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;
+    QSet<QString> m_customTitledTabs;
+    // The agent session each pane is in, by the log its hooks report, and the
+    // title found for each log. A title is kept for its log, so a pane that
+    // moves to a new session (/clear, a second agent) drops it.
+    QHash<QString, QString> m_paneLog;
+    QHash<QString, QString> m_sessionTitles;
+    sessionrecall::LiveTitleQueue* m_titles = nullptr;
+    // The session title a tab's row shows: the focused pane's, else the first
+    // titled pane's; empty when the person named the tab.
+    QString sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request

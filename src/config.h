@@ -122,6 +122,12 @@ public:
         return QStringList{"auto", "ollama", "claude", "gemini", "codex", "off"}.contains(p) ? p : "auto";
     }
     QString commitMessageOllamaModel() const { return str("commit_message", "ollama_model", ""); }
+    // [session_titles]: the Agents panel titles each agent session in a few
+    // words, from the agent's own title or the local Ollama (never a cloud
+    // model). ollama_model: the model to ask for first; empty means gemma4:12b,
+    // else the first one installed.
+    bool sessionTitlesEnabled() const { return flag("session_titles", "enabled", true); }
+    QString sessionTitlesOllamaModel() const { return str("session_titles", "ollama_model", ""); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

@@ -215,6 +215,8 @@ ignored. `null` counts as absent.
 | `type` | string | `events` |
 | `backlog` | bool | `events` |
 | `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
+| `log_path` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
+| `agent` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `protocol_version` | integer | `agent_status` |
 | `url` | string | `extension_install` |
 | `id` | string | `extension_update` |
@@ -781,6 +783,8 @@ stdout, trimmed:
 |---|---|---|---|
 | `pane_id` | string | **yes** | UUID. **The pane does not have to exist**, because it may still be starting up. |
 | `telemetry` | string | **yes** | A **JSON document encoded as a string**, containing a `TranscriptUsage` object. If it doesn't decode, the request is invalid. |
+| `log_path` | string | no | Linux only. The transcript the usage came from: the agent session the pane is in. |
+| `agent` | string | no | Linux only. `claude`, `codex` or `agy`: whose transcript `log_path` is. |
 
 `TranscriptUsage` uses Swift's default Codable form with **camelCase keys**.
 The `Int` keys are **required** when decoding, and the optional keys are
@@ -833,6 +837,19 @@ values are layered on top ([app policy]).
 refreshes the tab, and emits a `telemetry` event with zero usage: no `model`,
 `input_tokens` 0, `output_tokens` 0, `turns` 0, and no `cost_usd`. Reply
 `{"ok":true}`.
+
+**Session titles (Linux only).** Either request may carry `log_path` and
+`agent` (§3.24). When `agent` names a known agent and `log_path` is a `.jsonl`
+under that user's `~/.claude/projects`, `~/.codex/sessions` or
+`~/.gemini/antigravity-cli` (symlinks resolved), the server records it as the
+pane's current session and, in the background, titles that session once for
+the Agents panel: a title already in the Session Recall cache, else the
+agent's own (Claude's `ai-title`, agy's summary), else one the local Ollama
+makes from the first prompt and the agent's first reply. Never a cloud model.
+A `reset_telemetry` without a usable `log_path`, a pane's shell command
+finishing, and the pane closing all end the pane's session, and its title
+with it. Anything else in these fields is ignored, never an error. Servers
+that don't know the fields ignore them.
 
 ### 3.26 `extension_validate`
 
