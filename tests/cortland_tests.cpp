@@ -2007,16 +2007,32 @@ private slots:
         QVERIFY(!QFileInfo::exists(i.pluginDirectory()));
         QVERIFY(i.installBarWidget());
         QVERIFY(i.barWidgetInstalled());
-        QFile qml(i.pluginDirectory() + "/BarWidget.qml");
+        // The widget's file is named for its contents, and the manifest
+        // points at it (so a running shell loads a changed one fresh).
+        auto widgets = [&] { return QDir(i.pluginDirectory()).entryList({"BarWidget*.qml"}, QDir::Files); };
+        auto manifest = [&] {
+            QFile f(i.pluginDirectory() + "/manifest.json");
+            f.open(QIODevice::ReadOnly);
+            return QJsonDocument::fromJson(f.readAll()).object();
+        };
+        QCOMPARE(widgets().size(), 1);
+        const QString first = widgets().first();
+        QVERIFY(first.startsWith("BarWidget-") && first != "BarWidget.qml");
+        QCOMPARE(manifest().value("entryPoints").toObject().value("barWidget").toString(), first);
+        QFile qml(i.pluginDirectory() + "/" + first);
         QVERIFY(qml.open(QIODevice::ReadOnly));
         const QByteArray body = qml.readAll();
         QVERIFY(body.contains("\"/opt/x/cortland-ctl\""));
         QVERIFY(!body.contains("@CORTLAND_CTL@"));
-        // A later build with cortland-ctl elsewhere rewrites it; the same build doesn't.
+        // A later build with cortland-ctl elsewhere rewrites it under a new
+        // name, removing the old one; the same build doesn't.
         Integrations same(home.path(), "/opt/x/cortland-ctl");
         QVERIFY(!same.refreshBarWidget());
         Integrations moved(home.path(), "/usr/bin/cortland-ctl");
         QVERIFY(moved.refreshBarWidget());
+        QCOMPARE(widgets().size(), 1);
+        QVERIFY(widgets().first() != first);
+        QCOMPARE(manifest().value("entryPoints").toObject().value("barWidget").toString(), widgets().first());
         QVERIFY(i.removeBarWidget());
         QVERIFY(!QFileInfo::exists(i.pluginDirectory()));
     }

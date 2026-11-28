@@ -240,6 +240,19 @@ private slots:
         QCOMPARE(u.contextWindow(), 1'000'000);
     }
 
+    // A model call first written with partial usage and rewritten with the
+    // final numbers counts the final ones, once.
+    void agyRewrittenStepKeepsItsLatestUsage() {
+        const QByteArray jsonl = R"({"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","model":"gemini-4-neon","input_tokens":100,"cache_read_tokens":0,"output_tokens":0}
+{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":120,"cache_read_tokens":500,"output_tokens":40})";
+        const TranscriptUsage u = aggregate(Agent::Agy, jsonl);
+        QCOMPARE(u.assistantResponses, 1);
+        QCOMPARE(u.inputTokens, 120);
+        QCOMPARE(u.cacheReadTokens, 500);
+        QCOMPARE(u.outputTokens, 40);
+        QCOMPARE(u.contextTokens, 620);
+    }
+
     void agyGeminiHasNoRateSoNoInventedCost() {
         QVERIFY(!estimatedCostUSD(aggregate(Agent::Agy, kAgyFixture)));
     }

@@ -662,11 +662,11 @@ void WorktreeModel::generateCommitMessage(const QString& path) {
     m_generatingMessage = true;
     emit generatingMessageChanged();
     auto* watcher = new QFutureWatcher<worktree::Result<QString>>(this);
-    connect(watcher, &QFutureWatcher<worktree::Result<QString>>::finished, this, [this, watcher] {
+    connect(watcher, &QFutureWatcher<worktree::Result<QString>>::finished, this, [this, watcher, path] {
         m_generatingMessage = false;
         emit generatingMessageChanged();
         const auto r = watcher->result();
-        emit commitMessageGenerated(r.value.value_or(QString()), r.error);
+        emit commitMessageGenerated(path, r.value.value_or(QString()), r.error);
         watcher->deleteLater();
     });
     watcher->setFuture(QtConcurrent::run([path] { return worktree::generateCommitMessage(path, false); }));

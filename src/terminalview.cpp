@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+
 namespace {
 
 struct Quad {
@@ -156,6 +157,9 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     m_font.setPointSizeF(m_baseFontSize);
     m_font.setKerning(false);
 
+    m_outputFrameTimer.setSingleShot(true);
+    m_outputFrameTimer.setTimerType(Qt::PreciseTimer);
+    connect(&m_outputFrameTimer, &QTimer::timeout, this, [this] { if (m_frameDirty) polish(); });
     m_blinkTimer.setInterval(600);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
         m_blinkOn = !m_blinkOn;
@@ -421,9 +425,16 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     env << QStringLiteral("CORTLAND_SANDBOX=1") << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + m_sandboxRoot
         << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
     emit sandboxedChanged();
+    QStringList notices;
     if (m_sandboxRoot.isEmpty())
-        setNotice(tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
-                     "pane in a project folder to work on its files."));
+        notices << tr("Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
+                      "pane in a project folder to work on its files.");
+    // With the network shared, only Landlock keeps abstract unix sockets
+    // made outside (X11's, some D-Bus setups) out of reach.
+    if (opts.allowNetwork && !(m_pty->scopedToSelf() && Pty::canScopeToSelf()))
+        notices << tr("This kernel can't keep the sandbox from abstract sockets outside it, such as X11's (that needs "
+                      "Linux 6.12 or later, and bwrap without setuid). An offline sandboxed pane is fully isolated.");
+    if (!notices.isEmpty()) setNotice(notices.join(QLatin1Char(' ')));
     return true;
 }
 
@@ -557,6 +568,21 @@ void TerminalView::requestFrame() {
     polish();
 }
 
+void TerminalView::requestOutputFrame() {
+    // A flood of output (a build log, `cat` of a big file) would otherwise
+    // draw a whole new screen for every chunk read, and drawing, not parsing,
+    // is what limits throughput. Output frames come at most every
+    // kOutputFrameMs; the first after a pause, like echoed typing, at once.
+    m_frameDirty = true;
+    if (m_outputFrameTimer.isActive()) return;
+    const qint64 since = m_lastFrame.isValid() ? m_lastFrame.elapsed() : kOutputFrameMs;
+    if (since >= kOutputFrameMs) {
+        polish();
+        return;
+    }
+    m_outputFrameTimer.start(int(kOutputFrameMs - since));
+}
+
 void TerminalView::refreshScroll() {
     const ScrollState s = m_core->scrollState();
     if (s.total != m_scroll.total || s.offset != m_scroll.offset || s.length != m_scroll.length) {
@@ -570,6 +596,7 @@ void TerminalView::updatePolish() {
     // however much output arrived since the last one.
     if (m_frameDirty && m_core->snapshot(m_frame)) {
         m_frameDirty = false;
+        m_lastFrame.start();
         const bool sel = m_core->hasSelection();
         if (sel != m_hasSelection) {
             m_hasSelection = sel;
@@ -1373,7 +1400,7 @@ void TerminalView::handleOutput(const QByteArray& data) {
     if (isSignalConnected(QMetaMethod::fromSignal(&TerminalView::matcherOutput)))
         emit matcherOutput(StreamScanner::stripCsi(text));
     emit outputReceived(data);
-    requestFrame();
+    requestOutputFrame();
 }
 
 void TerminalView::finishRecord(int exitCode) {

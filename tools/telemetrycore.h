@@ -4,6 +4,7 @@
 #include <QByteArrayView>
 #include <QJsonObject>
 #include <QMap>
+#include <QHash>
 #include <QSet>
 #include <QString>
 #include <functional>
@@ -110,8 +111,13 @@ private:
     // Pi: the sum of its own per-turn costs, reported only if any turn had one.
     double m_piCost = 0;
     bool m_piSawCost = false;
-    // Agy: step indexes already counted.
+    // Agy: step indexes already counted, and each model call's usage by step,
+    // so a step written again replaces what it counted the first time.
     QSet<qint64> m_seenAgySteps;
+    struct AgyStepUsage {
+        qint64 input = 0, output = 0, cacheRead = 0;
+    };
+    QHash<qint64, AgyStepUsage> m_agyStepUsage;
 };
 
 // Aggregates newline-separated transcript text held in memory.

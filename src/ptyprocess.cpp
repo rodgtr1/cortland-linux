@@ -33,6 +33,14 @@ void scopeToSelf() {
 
 } // namespace
 
+bool Pty::canScopeToSelf() {
+#if defined(LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET) && defined(SYS_landlock_create_ruleset)
+    return syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) >= 6;
+#else
+    return false;
+#endif
+}
+
 Pty::Pty(QObject* parent) : QObject(parent) {}
 
 Pty::~Pty() {

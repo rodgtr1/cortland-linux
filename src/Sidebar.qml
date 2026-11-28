@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Window
 
 // The sidebar beside the icon rail: a 32px header with the panel's name in
 // capitals, and the panel below it.
@@ -8,8 +9,11 @@ Rectangle {
     color: appTheme.mantle
     property string panel: "agents"
     property string directory: ""
-    // Whether the sidebar itself is shown, so a hidden Git panel stops refreshing.
-    property bool shown: visible
+    // Whether the sidebar is on screen, so a hidden Git or Files panel stops
+    // refreshing: not while the window is minimized or hidden either. (The
+    // Mac also checks occlusion; Wayland doesn't tell a window that.)
+    property bool shown: visible && Window.window !== null && Window.visibility !== Window.Minimized
+                         && Window.visibility !== Window.Hidden
     signal activated(string paneId)
     // `term`: a search result's query, highlighted in the built-in editor.
     signal openFile(string path, int line, string term)

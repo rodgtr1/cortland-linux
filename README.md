@@ -1,0 +1,128 @@
+# Cortland for Linux
+
+A terminal built for AI agents (Claude Code, Codex, Pi, and Antigravity),
+native on Linux. It's a port of the Cortland macOS app: the same control
+socket, agent hooks, `config.toml`, and `cortland-ctl`, so scripts, skills,
+and dotfiles work on both.
+
+It's written in C++ and Qt Quick on Wayland, with
+[libghostty-vt](https://github.com/ghostty-org/ghostty) as the terminal
+engine and a GPU-drawn renderer of its own. [Omarchy](https://omarchy.org) is
+the main target, but nothing depends on it: every Omarchy integration is
+optional and only offered where it applies.
+
+## What it does
+
+- **Agents at a glance.** The Agents panel shows each agent's state (working,
+  waiting for you, done), context usage, and cost. `Ctrl+Shift+J` jumps to the
+  next agent that needs you, and a desktop notification focuses that pane when
+  you click it. A command that fails in a pane you aren't looking at joins the
+  same cycle.
+- **Review agent edits.** Choose to approve each edit, review them in the
+  changes pane, or let them through (Preferences → Approvals). After a turn
+  that changed files, the changes pane opens with the turn's diff: review it
+  with the keyboard (`j`/`k`, `v` Viewed, `s` stage, `c` comment), send
+  comments back to the agent, or rewind the turn.
+- **Panes and workers.** Up to four splits per tab, and session restore.
+  Agents can start and drive other panes through `cortland-ctl` (`run`,
+  `wait`, `pane read`, `task …`), and the `cortland-panes` skill teaches them
+  how.
+- **Worktrees.** Open a branch as a worktree in a new pane, see each one's
+  agent and changes, then merge and remove it from the Worktrees panel. A
+  commit message can be drafted locally with Ollama, or by the Claude or Codex
+  CLI.
+- **Sandboxed panes.** A pane can run in a bubblewrap sandbox: read-write in
+  its repository or worktree, read-only system, and an empty home without
+  `~/.ssh`, `~/.aws`, or the rest of your files. It can also run offline.
+  Agent and git settings that could run code later on your machine are
+  read-only inside it. Needs `bwrap` (the `bubblewrap` package).
+- **The rest of an editor's sidebar.** Files (with git status), Search
+  (ripgrep), Git (stage, commit, push, pull), SSH hosts, quick open
+  (`Ctrl+Shift+O`), and a command palette (`Ctrl+Shift+P`) that also runs your
+  tagged skills.
+- **A built-in editor, if you want one.** Off by default: files open in
+  `$EDITOR` in a new tab. With `[editor] file_open_mode = "builtin"` they open
+  in a pane with tree-sitter highlighting, live reload while an agent edits
+  them, Format Document, Send Selection to Agent (`Ctrl+Shift+L`), and a
+  Markdown reader.
+- **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
+  Antigravity sessions, preview them, and resume one in the right directory.
+
+`Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
+`Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
+program in the pane.
+
+## Install
+
+On Arch (and Omarchy), from a clone:
+
+```sh
+bin/install        # builds, then installs the package with makepkg (asks for sudo)
+```
+
+It shows up in the app launcher as Cortland. Installing while Cortland is open
+is safe; quit and reopen it to switch to the new build.
+
+Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
+`cortland --install-agent-hooks`. That installs the status hooks and the
+`cortland-panes` skill for each agent CLI it finds (claude, codex, pi, agy),
+leaving the rest of their settings alone. Installed hooks are refreshed every
+time Cortland starts.
+
+### Building without installing
+
+```sh
+bin/build          # fetches libghostty-vt and the tree-sitter grammars on first run
+build/cortland
+bin/test           # the test suites, offscreen
+```
+
+Build requirements: Qt 6 (`qt6-base`, `qt6-declarative`, `qt6-wayland`),
+`tree-sitter`, `gcc`, `make`, `curl`, and [mise](https://mise.jdx.dev), which
+supplies the Zig version pinned in `mise.toml` for libghostty-vt and runs
+minisign to check its download. Optional: `qt6-svg` and
+`qt6-imageformats` to preview more image types in diffs, and Prettier, ruff,
+gofmt, or rustfmt for Format Document.
+
+## On Omarchy
+
+Cortland follows your Omarchy theme and font. Preferences → Integrations offers three extras, none of which
+are installed until you press their button (Cortland also asks once, on first
+launch):
+
+- **Bar widget.** An omarchy-shell plugin showing how many agents need you
+  and how many are working. Click it to jump to the next one needing you. It
+  hides while nothing is going on.
+- **A global shortcut** to the agent needing you, as a line to add to your
+  Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
+- **Default terminal.** Makes Super+Return open Cortland, through
+  `~/.config/xdg-terminals.list`.
+
+Off Omarchy, the same page offers a Waybar module (`cortland-ctl status
+--follow`) and the Hyprland shortcut where they apply.
+
+## Configuration
+
+Settings live in `~/.config/cortland/config.toml`, with the same schema as
+the Mac app, and are reloaded as soon as the file changes. Preferences writes
+the same file, and the palette's "Edit Config File" opens it. Logs go to
+`~/.local/state/cortland/`.
+
+The control socket is `~/.config/cortland/cortland.sock`. Run `cortland-ctl`
+with no arguments for its commands. `docs/protocol.md` describes the protocol,
+and `cortland-mcp` exposes the same tools as an MCP server.
+
+## Credits
+
+- [libghostty-vt](https://github.com/ghostty-org/ghostty), Ghostty's terminal
+  core (MIT).
+- [tree-sitter](https://tree-sitter.github.io) and the grammars for Swift, Go,
+  Rust, Python, TypeScript, and Markdown, at the revisions the Mac app pins.
+- The Git icon in the rail is "source-control" from
+  [VS Code's Codicons](https://github.com/microsoft/vscode-codicons), by
+  Microsoft, licensed under
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

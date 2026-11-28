@@ -143,7 +143,9 @@ signals:
     void busyChanged();
     void messageChanged();
     void generatingMessageChanged();
-    void commitMessageGenerated(const QString& message, const QString& error);
+    // `path`: the worktree it was drafted for, so a late answer can't fill a
+    // dialog opened since for another one.
+    void commitMessageGenerated(const QString& path, const QString& message, const QString& error);
     void mergeChecked(const QVariantMap& check);
     // A merge landed; the panel offers to remove the worktree.
     void mergeSucceeded(const QString& branch, const QString& path);

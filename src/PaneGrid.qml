@@ -444,6 +444,7 @@ Item {
             // alone in its tab closes with the tab). The header has its own.
             HoverHandler { id: paneHover }
             Rectangle {
+                id: cornerClose
                 visible: !view.tag && paneLayout.count(grid.tree) > 1 && (paneHover.hovered || cornerCloseHover.hovered)
                          && !findBar.visible && view.notice.length === 0
                 anchors.top: parent.top
@@ -505,7 +506,8 @@ Item {
                 anchors.top: parent.top
                 anchors.right: parent.right
                 anchors.topMargin: 6
-                anchors.rightMargin: 10
+                // Beside the corner close button while it shows, not over it.
+                anchors.rightMargin: cornerClose.visible ? cornerClose.anchors.rightMargin + cornerClose.width + 6 : 10
                 width: sandboxText.implicitWidth + 14
                 height: sandboxText.implicitHeight + 4
                 radius: height / 2

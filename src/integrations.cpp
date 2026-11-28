@@ -1,5 +1,7 @@
 #include "integrations.h"
 
+#include <QCryptographicHash>
+
 #include "editor/editortext.h"
 
 #include <QCoreApplication>
@@ -11,7 +13,6 @@
 #include <QStandardPaths>
 #include <QThread>
 
-static const QStringList kPluginFiles{"manifest.json", "BarWidget.qml"};
 
 Integrations::Integrations(const QString& home, const QString& ctlPath, QObject* parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_ctl(ctlPath),
@@ -79,12 +80,21 @@ bool Integrations::writePlugin() {
     }
     QString ctl = m_ctl;
     ctl.replace('\\', "\\\\").replace('"', "\\\"");
+    QFile widgetSource(QStringLiteral(":/integrations/omarchy/BarWidget.qml"));
+    QFile manifestSource(QStringLiteral(":/integrations/omarchy/manifest.json"));
+    if (!widgetSource.open(QIODevice::ReadOnly) || !manifestSource.open(QIODevice::ReadOnly)) return false;
+    QByteArray widget = widgetSource.readAll();
+    widget.replace("@CORTLAND_CTL@", ctl.toUtf8());
+    // The widget's file is named for its contents. omarchy-shell keeps the
+    // component it first loaded from a URL for as long as it runs (Quickshell
+    // has no Qt.clearComponentCache), so a new build's widget gets a new name
+    // and is loaded fresh on the next plugin rescan.
+    const QString widgetName = QStringLiteral("BarWidget-%1.qml")
+                                   .arg(QString::fromLatin1(QCryptographicHash::hash(widget, QCryptographicHash::Sha1).toHex().left(10)));
+    QByteArray manifest = manifestSource.readAll();
+    manifest.replace("\"BarWidget.qml\"", "\"" + widgetName.toUtf8() + "\"");
     bool wrote = false;
-    for (const QString& name : kPluginFiles) {
-        QFile src(":/integrations/omarchy/" + name);
-        if (!src.open(QIODevice::ReadOnly)) continue;
-        QByteArray bytes = src.readAll();
-        bytes.replace("@CORTLAND_CTL@", ctl.toUtf8());
+    for (const auto& [name, bytes] : {std::pair{widgetName, widget}, std::pair{QStringLiteral("manifest.json"), manifest}}) {
         const QString path = pluginDirectory() + "/" + name;
         QFile existing(path);
         if (existing.open(QIODevice::ReadOnly) && existing.readAll() == bytes) continue;
@@ -96,6 +106,10 @@ bool Integrations::writePlugin() {
         }
         wrote = true;
     }
+    // Earlier builds' widgets.
+    const QDir dir(pluginDirectory());
+    for (const QString& old : dir.entryList({QStringLiteral("BarWidget*.qml")}, QDir::Files))
+        if (old != widgetName) QFile::remove(dir.filePath(old));
     return wrote;
 }
 
@@ -149,7 +163,10 @@ bool Integrations::removeBarWidget() {
 bool Integrations::refreshBarWidget() {
     if (!barWidgetInstalled()) return false;
     m_lastError.clear();
-    return writePlugin();
+    if (!writePlugin()) return false;
+    // A running bar picks the new widget up now, not at its next restart.
+    runOmarchy({"omarchy-shell", "-q", "shell", "rescanPlugins"});
+    return true;
 }
 
 QStringList Integrations::withFirst(const QStringList& lines, const QString& id) {

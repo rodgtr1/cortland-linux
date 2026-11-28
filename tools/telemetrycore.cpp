@@ -285,33 +285,41 @@ void TranscriptAggregator::addPi(const QJsonObject& object) {
 
 void TranscriptAggregator::addAgy(const QJsonObject& object) {
     // agy's transcript_full.jsonl is a line per step. A step that is written
-    // again (its status moving on) keeps its step_index, so each index counts
-    // once. A step without one can't be matched up and counts every time.
+    // again (its status moving on) keeps its step_index: a prompt counts once,
+    // and a model call's latest usage replaces what it counted before. A step
+    // without one can't be matched up and counts every time.
     const QJsonValue index = object.value("step_index");
-    if (index.isDouble()) {
-        if (m_seenAgySteps.contains(toCount(index))) return;
-    }
+    const bool indexed = index.isDouble();
+    const qint64 step = indexed ? toCount(index) : -1;
     const auto type = stringValue(object.value("type"));
     // USER_EXPLICIT is what the person typed; other sources are injected.
     if (type == QStringLiteral("USER_INPUT")) {
+        if (indexed && m_seenAgySteps.contains(step)) return;
         if (object.value("source") != QJsonValue(QStringLiteral("USER_EXPLICIT"))) return;
-        if (index.isDouble()) m_seenAgySteps.insert(toCount(index));
+        if (indexed) m_seenAgySteps.insert(step);
         ++m_usage.userPrompts;
         return;
     }
     // Each model call is a PLANNER_RESPONSE carrying its own usage.
     // input_tokens is fresh input, with cache reads counted separately.
     if (type != QStringLiteral("PLANNER_RESPONSE") || !object.contains("input_tokens")) return;
-    if (index.isDouble()) m_seenAgySteps.insert(toCount(index));
-    ++m_usage.assistantResponses;
+    const AgyStepUsage now{toCount(object.value("input_tokens")), toCount(object.value("output_tokens")),
+                           toCount(object.value("cache_read_tokens"))};
+    if (indexed && m_agyStepUsage.contains(step)) {
+        const AgyStepUsage before = m_agyStepUsage.value(step);
+        m_usage.inputTokens -= before.input;
+        m_usage.outputTokens -= before.output;
+        m_usage.cacheReadTokens -= before.cacheRead;
+    } else {
+        ++m_usage.assistantResponses;
+    }
+    if (indexed) m_agyStepUsage.insert(step, now);
     if (const auto model = stringValue(object.value("model"))) m_usage.model = model;
-    const qint64 input = toCount(object.value("input_tokens"));
-    const qint64 cacheRead = toCount(object.value("cache_read_tokens"));
-    m_usage.inputTokens += input;
-    m_usage.outputTokens += toCount(object.value("output_tokens"));
-    m_usage.cacheReadTokens += cacheRead;
+    m_usage.inputTokens += now.input;
+    m_usage.outputTokens += now.output;
+    m_usage.cacheReadTokens += now.cacheRead;
     // The last call's full input footprint is the context size.
-    m_usage.contextTokens = input + cacheRead;
+    m_usage.contextTokens = now.input + now.cacheRead;
 }
 
 TranscriptUsage TranscriptAggregator::result() const {

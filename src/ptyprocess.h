@@ -29,6 +29,9 @@ public:
     // D-Bus setups; the network namespace is shared) or signal a process
     // outside it.
     void setScopedToSelf(bool on) { m_scoped = on; }
+    bool scopedToSelf() const { return m_scoped; }
+    // Whether this kernel can scope a process that way (Landlock ABI 6+).
+    static bool canScopeToSelf();
     int fd() const { return m_fd; }
     // The foreground process group's working directory, from /proc.
     QString foregroundWorkingDirectory() const;

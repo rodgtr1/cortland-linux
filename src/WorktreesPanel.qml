@@ -536,8 +536,8 @@ Item {
                 mergeDialog.checking = false
                 mergeDialog.syncOkButton()
             }
-            function onCommitMessageGenerated(msg, err) {
-                if (!mergeDialog.visible) return
+            function onCommitMessageGenerated(path, msg, err) {
+                if (!mergeDialog.visible || !mergeDialog.row || mergeDialog.row.path !== path) return
                 if (msg.length > 0) {
                     mergeCommitField.text = msg
                     mergeCommitField.forceActiveFocus()

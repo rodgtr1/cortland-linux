@@ -308,6 +308,9 @@ private:
     void updateMetrics();
     void relayout();
     void requestFrame();
+    // requestFrame for new output: at most one frame every kOutputFrameMs.
+    void requestOutputFrame();
+    static constexpr qint64 kOutputFrameMs = 16;
     QString m_repoRoot;
     QString m_branch;
     bool m_inWorktree = false;
@@ -358,6 +361,8 @@ private:
     bool m_cursorBlinkEnabled = true;
     bool m_blinkOn = true;
     QTimer m_blinkTimer;
+    QTimer m_outputFrameTimer;
+    QElapsedTimer m_lastFrame;
     QString m_preedit;
     QHash<char32_t, bool> m_safeCache;
     // Keys whose press reached the program; a release is sent only for these,
