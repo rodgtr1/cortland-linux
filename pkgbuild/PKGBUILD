@@ -14,7 +14,7 @@ optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'bubblewrap: sandboxed panes'
             'ollama: local commit messages and Session Recall titles')
 install=cortland.install
-makedepends=('gcc' 'make' 'zig' 'minisign' 'curl')
+makedepends=('gcc' 'make' 'tomlplusplus' 'zig' 'minisign' 'curl')
 source=()
 sha256sums=()
 

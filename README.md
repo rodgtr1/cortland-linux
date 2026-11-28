@@ -64,8 +64,8 @@ program in the pane.
 Cortland was made on Omarchy, which already ships most of what it needs: Qt 6
 (Omarchy's shell runs on it), Hyprland, git, and the JetBrains Mono Nerd
 font. `bin/install` installs whatever is still missing (typically
-`tree-sitter`, `zig`, `minisign`, and the emoji font), so on Omarchy it's
-just:
+`tree-sitter`, `tomlplusplus`, `zig`, `minisign`, and the emoji font), so on
+Omarchy it's just:
 
 ```sh
 git clone https://github.com/rodgtr1/cortland-linux
@@ -78,8 +78,8 @@ bin/install        # installs missing packages, builds, and installs Cortland (a
 The same `bin/install`. It builds an Arch package with `makepkg -si`, which
 installs the dependencies first: Qt 6 (`qt6-base`, `qt6-declarative`,
 `qt6-wayland`), `tree-sitter`, `git`, `ttf-jetbrains-mono-nerd`,
-`noto-fonts-emoji`, and for the build `gcc`, `make`, `curl`, `zig`, and
-`minisign`. You need `base-devel` for makepkg itself:
+`noto-fonts-emoji`, and for the build `gcc`, `make`, `curl`, `tomlplusplus`,
+`zig`, and `minisign`. You need `base-devel` for makepkg itself:
 
 ```sh
 sudo pacman -S --needed base-devel git
@@ -94,6 +94,7 @@ directory (or copy `build/cortland` and `build/tools/cortland-*` onto your
 - Qt 6 (developed against 6.12; older 6.x releases are untested): base,
   declarative (QML), and the Wayland platform plugin
 - the tree-sitter library and headers
+- [toml++](https://marzer.github.io/tomlplusplus/) (header-only, v3)
 - git, gcc/g++, make, curl
 - [Zig](https://ziglang.org) at the version in `mise.toml` (0.17), and
   [minisign](https://jedisct1.github.io/minisign/). If your distro's Zig is a
