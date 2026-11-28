@@ -1415,9 +1415,19 @@ agy has six events and no others: `SessionStart`, `PreInvocation` (before
 each model call), `PreToolUse`, `PostToolUse`, `PostInvocation`, and `Stop`.
 Only the two tool events take `matcher` groups; the rest are flat handler
 lists. There is no prompt-submit hook, so `PreInvocation` marks the pane
-busy. There is **no permission, notification, or session-end hook**, so an
-agy pane never reports `ready` and returns to `idle` when its process exits
-(§5.5), as Codex does.
+busy. There is **no permission, notification, or session-end hook**, and an
+agy pane returns to `idle` when its process exits (§5.5), as Codex does.
+`cortland-agent-status` reads the payload to fill the gaps:
+
+- `busy` on a `PreToolUse` whose `toolCall.name` is `ask_question` (agy's
+  multiple-choice question to the user) reports `ready` instead.
+  `PostToolUse` fires once the person answers and sets `busy` again.
+- `done` on a `Stop` with `"fullyIdle": false` reports `busy`: a background
+  command or subagent is still running, and agy resumes the loop and sends
+  another `Stop` (with `fullyIdle: true`) when it ends. A `terminationReason`
+  of `ERROR` or `MAX_*` reports `ready`, since the turn didn't finish.
+- Interrupting a turn with Esc fires no `Stop` and no `PostToolUse`, so the
+  pane stays `busy` until the next prompt's hooks or the process exits.
 
 Hooks run without a tty (socket route), synchronously, with a 30 s default
 timeout, in the directory holding `hooks.json`, and inherit the agent's

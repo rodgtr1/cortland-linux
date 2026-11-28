@@ -298,7 +298,9 @@ bool AgentInstaller::installAgy() {
     // agy's hooks (protocol §7.5): every event is a list of handlers, and the
     // tool events wrap theirs in a matcher group. There is no prompt-submit
     // hook, so PreInvocation, before each model call, marks the pane busy;
-    // nor a permission or notification hook, so agy never reports `ready`.
+    // nor a permission or notification hook, so the any-tool `busy` hook
+    // reports `ready` when the tool is ask_question, and `done` reads Stop's
+    // fullyIdle and terminationReason (cortland-agent-status).
     // Its PreToolUse can allow or deny, so file edits take the edit gate,
     // given the same 600 s human-review budget as Claude's.
     const QString status = shellQuotedIfNeeded(helper("cortland-agent-status"));

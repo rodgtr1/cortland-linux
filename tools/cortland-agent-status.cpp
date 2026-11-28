@@ -68,10 +68,24 @@ int runStatus(const QString& arg) {
         fputs("usage: cortland-agent-status busy|ready|done|idle|edit-gate\n", stderr);
         return 2;
     }
+    const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    // agy has no notification hook, but a question it puts to the user is a
+    // tool call, so the any-tool `busy` hook sees it first (protocol §7.5).
+    if (status == "busy" && payload.value("toolCall").toObject().value("name").toString() == "ask_question")
+        status = "ready";
+    // agy's Stop: with background work still going (a background command, a
+    // subagent) the turn isn't over; agy resumes and stops again once that
+    // work ends. A stop on an error or a limit needs the person, not a
+    // "finished" notification.
+    if (status == "done" && payload.contains("terminationReason")) {
+        const QString reason = payload.value("terminationReason").toString();
+        if (payload.value("fullyIdle") == false) status = "busy";
+        else if (reason == "ERROR" || reason.startsWith("MAX_")) status = "ready";
+    }
     // Claude Code's idle reminder ("waiting for your input") is a
     // Notification hook too, but it isn't a new question.
     if (status == "ready") {
-        const QString message = QJsonDocument::fromJson(readStdin()).object().value("message").toString();
+        const QString message = payload.value("message").toString();
         if (message.contains("waiting for your input", Qt::CaseInsensitive)) return 0;
         // Under a machine reviewer, a permission request is the reviewer's to
         // answer, not the person's.
