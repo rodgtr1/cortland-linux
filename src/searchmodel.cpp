@@ -87,7 +87,10 @@ QVector<FileResult> group(const QVector<Match>& matches) {
         }
         files[*it].matches.push_back(m);
     }
-    QCollator collator;
+    // The C locale (LANG unset, as in containers) makes QCollator ignore
+    // numeric mode, so b10 would sort before b2; collate as English there.
+    const QLocale system = QLocale::system();
+    QCollator collator(system.language() == QLocale::C ? QLocale(QLocale::English) : system);
     collator.setNumericMode(true);
     collator.setCaseSensitivity(Qt::CaseInsensitive);
     std::sort(files.begin(), files.end(),
