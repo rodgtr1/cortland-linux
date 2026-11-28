@@ -1,7 +1,12 @@
 #!/bin/sh
+# Builds Cortland and installs it as an Arch package. makepkg -s installs the
+# missing build and runtime dependencies (asking for sudo) before it builds.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-"$ROOT/bin/build"
+if ! command -v makepkg >/dev/null 2>&1; then
+    echo "bin/install needs Arch's makepkg. On other distros, run bin/build (see the README)." >&2
+    exit 1
+fi
 cd "$ROOT/pkgbuild"
 exec makepkg -fsi "$@"

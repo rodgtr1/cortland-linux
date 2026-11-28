@@ -1,0 +1,47 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Install base tools
+        run: pacman -Syu --noconfirm --needed git base-devel
+
+      - uses: actions/checkout@v4
+
+      - name: Install the PKGBUILD's dependencies
+        # Read from the PKGBUILD so this list can't drift from what
+        # bin/install pulls in. No mise: this proves the build works without it.
+        run: |
+          deps=$(bash -c 'source pkgbuild/PKGBUILD; echo "${depends[@]} ${makedepends[@]}"')
+          pacman -S --noconfirm --needed $deps
+
+      - name: Cache third-party downloads
+        uses: actions/cache@v4
+        with:
+          path: third_party/download
+          key: third-party-${{ hashFiles('bin/fetch-ghostty-vt', 'bin/fetch-tree-sitter-grammars', 'mise.toml') }}
+
+      - name: Build
+        run: bin/build
+
+      - name: Test
+        run: |
+          git config --global user.name CI
+          git config --global user.email ci@example.invalid
+          git config --global init.defaultBranch main
+          bin/test
+
+      - name: Check the package builds
+        # makepkg refuses to run as root.
+        run: |
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          su builder -c "cd '$GITHUB_WORKSPACE/pkgbuild' && makepkg -f --nodeps"

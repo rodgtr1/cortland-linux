@@ -11,10 +11,26 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TP="$ROOT/third_party"
 DL="$TP/download"
 
-# Zig 0.17 is pinned in mise.toml; minisign runs through mise as well so
-# nothing needs installing system-wide.
-ZIG="$(mise -C "$ROOT" which zig)"
-minisign() { mise x minisign@latest -- minisign "$@"; }
+# libghostty-vt needs the Zig version pinned in mise.toml. The system's zig
+# (Arch's `zig` package) is used when it is that version; otherwise mise
+# supplies it. minisign likewise comes from the system or from mise.
+ZIG_WANT="$(sed -n 's/^zig *= *"\(.*\)"/\1/p' "$ROOT/mise.toml")"
+if command -v zig >/dev/null 2>&1 && case "$(zig version)" in "$ZIG_WANT" | "$ZIG_WANT".*) true ;; *) false ;; esac; then
+  ZIG="$(command -v zig)"
+elif command -v mise >/dev/null 2>&1; then
+  ZIG="$(mise -C "$ROOT" which zig)" || { mise -C "$ROOT" install zig && ZIG="$(mise -C "$ROOT" which zig)"; }
+else
+  echo "fetch-ghostty-vt: needs Zig $ZIG_WANT. Install it (on Arch: pacman -S zig) or install mise." >&2
+  exit 1
+fi
+if ! command -v minisign >/dev/null 2>&1; then
+  if command -v mise >/dev/null 2>&1; then
+    minisign() { mise x minisign@latest -- minisign "$@"; }
+  else
+    echo "fetch-ghostty-vt: needs minisign to verify the download (on Arch: pacman -S minisign)." >&2
+    exit 1
+  fi
+fi
 
 mkdir -p "$DL"
 cd "$DL"

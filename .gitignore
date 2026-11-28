@@ -12,3 +12,7 @@ moc_*
 
 # Session Recall caches written beside an injected test home
 tests/fixtures/sessionrecall/home/.cache/
+
+# Per-repo state written by Claude Code and Cortland while working here
+/.claude/
+/.cortland/

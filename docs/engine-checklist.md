@@ -1,6 +1,6 @@
 # Engine checklist (Phase 0)
 
-Results of running the prototype (`prototype/`) with **libghostty-vt 1.0.2**,
+Results of running the Phase 0 prototype (since removed; see the git history) with **libghostty-vt 1.0.2**,
 built with Zig 0.17.1, on Omarchy (Hyprland, Arch, Ryzen 5 5600X), 2026-11-24.
 Rerun these before each release.
 

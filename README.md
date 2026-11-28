@@ -1,15 +1,20 @@
 # Cortland for Linux
 
 A terminal built for AI agents (Claude Code, Codex, Pi, and Antigravity),
-native on Linux. It's a port of the Cortland macOS app: the same control
+native on Linux. It's a port of the [Cortland macOS
+app](https://github.com/rodgtr1/cortland): the same control
 socket, agent hooks, `config.toml`, and `cortland-ctl`, so scripts, skills,
 and dotfiles work on both.
 
 It's written in C++ and Qt Quick on Wayland, with
 [libghostty-vt](https://github.com/ghostty-org/ghostty) as the terminal
-engine and a GPU-drawn renderer of its own. [Omarchy](https://omarchy.org) is
-the main target, but nothing depends on it: every Omarchy integration is
-optional and only offered where it applies.
+engine and a GPU-drawn renderer of its own.
+
+It was built on and for [Omarchy](https://omarchy.org) (Arch + Hyprland), and
+that's the only setup it has been tested on so far. Nothing requires Omarchy:
+every Omarchy integration is optional and only offered where it applies. Other
+Wayland desktops and distros should work, but expect rough edges, and please
+open an issue when you hit one.
 
 ## What it does
 
@@ -54,11 +59,52 @@ program in the pane.
 
 ## Install
 
-On Arch (and Omarchy), from a clone:
+### Omarchy
+
+Cortland was made on Omarchy, which already ships most of what it needs: Qt 6
+(Omarchy's shell runs on it), Hyprland, git, and the JetBrains Mono Nerd
+font. `bin/install` installs whatever is still missing (typically
+`tree-sitter`, `zig`, `minisign`, and the emoji font), so on Omarchy it's
+just:
 
 ```sh
-bin/install        # builds, then installs the package with makepkg (asks for sudo)
+git clone https://github.com/rodgtr1/cortland-linux
+cd cortland-linux
+bin/install        # installs missing packages, builds, and installs Cortland (asks for sudo)
 ```
+
+### Other Arch-based distros
+
+The same `bin/install`. It builds an Arch package with `makepkg -si`, which
+installs the dependencies first: Qt 6 (`qt6-base`, `qt6-declarative`,
+`qt6-wayland`), `tree-sitter`, `git`, `ttf-jetbrains-mono-nerd`,
+`noto-fonts-emoji`, and for the build `gcc`, `make`, `curl`, `zig`, and
+`minisign`. You need `base-devel` for makepkg itself:
+
+```sh
+sudo pacman -S --needed base-devel git
+```
+
+### Other distros
+
+There's no package yet, so build from source and run it from the build
+directory (or copy `build/cortland` and `build/tools/cortland-*` onto your
+`PATH`). Install your distro's packages for:
+
+- Qt 6 (developed against 6.12; older 6.x releases are untested): base,
+  declarative (QML), and the Wayland platform plugin
+- the tree-sitter library and headers
+- git, gcc/g++, make, curl
+- [Zig](https://ziglang.org) at the version in `mise.toml` (0.17), and
+  [minisign](https://jedisct1.github.io/minisign/). If your distro's Zig is a
+  different version, install [mise](https://mise.jdx.dev) instead: the build
+  uses it to fetch the pinned Zig and minisign.
+- a monospace font (JetBrains Mono Nerd Font is the default look) and an
+  emoji font
+
+Then `bin/build` (below).
+
+### After installing
 
 It shows up in the app launcher as Cortland. Installing while Cortland is open
 is safe; quit and reopen it to switch to the new build. One Cortland runs at a
@@ -71,6 +117,11 @@ Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
 leaving the rest of their settings alone. Installed hooks are refreshed every
 time Cortland starts.
 
+Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
+`bubblewrap` (sandboxed panes), `ollama` (local commit messages), `qt6-svg`
+and `qt6-imageformats` (more image types in diffs), and Prettier, ruff,
+gofmt, or rustfmt for Format Document.
+
 ### Building without installing
 
 ```sh
@@ -82,13 +133,6 @@ bin/test           # the test suites, offscreen
 A build started while the installed Cortland is running hands its tab to that
 one. To run it on its own, give it its own socket:
 `CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland`.
-
-Build requirements: Qt 6 (`qt6-base`, `qt6-declarative`, `qt6-wayland`),
-`tree-sitter`, `gcc`, `make`, `curl`, and [mise](https://mise.jdx.dev), which
-supplies the Zig version pinned in `mise.toml` for libghostty-vt and runs
-minisign to check its download. Optional: `qt6-svg` and
-`qt6-imageformats` to preview more image types in diffs, and Prettier, ruff,
-gofmt, or rustfmt for Format Document.
 
 ## On Omarchy
 
