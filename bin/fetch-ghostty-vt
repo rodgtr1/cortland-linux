@@ -48,6 +48,7 @@ for f in "libghostty-vt-$VERSION.tar.gz" "libghostty-vt-$VERSION-deps.tar.gz" SH
 done
 grep 'tar.gz$' SHA256SUMS | sha256sum -c --ignore-missing --quiet
 
+mkdir -p "$TP"
 cd "$TP"
 rm -rf "libghostty-vt-$VERSION" "libghostty-vt-$VERSION-deps" ghostty-vt
 tar -xzf "$DL/libghostty-vt-$VERSION.tar.gz"

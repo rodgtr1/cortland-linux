@@ -8,6 +8,9 @@ Makefile
 moc_*
 /pkgbuild/pkg/
 /pkgbuild/src/
+/pkgbuild/SHA256SUMS
+/pkgbuild/*.tar.gz
+/pkgbuild/*.minisig
 *.pkg.tar.*
 
 # Session Recall caches written beside an injected test home
