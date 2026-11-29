@@ -62,15 +62,15 @@ sha256sums=(
 )
 
 prepare() {
-  rm -rf "$srcdir/cortland"
-  mkdir -p "$srcdir/cortland"
-  cp -a "$startdir/../cortland.pro" \
-        "$startdir/../mise.toml" \
-        "$startdir/../LICENSE" \
-        "$startdir/../bin" \
-        "$startdir/../src" \
-        "$startdir/../tools" \
-        "$srcdir/cortland/"
+  mkdir -p "$srcdir/cortland/pkgbuild"
+  cp -au "$startdir/../cortland.pro" \
+         "$startdir/../mise.toml" \
+         "$startdir/../LICENSE" \
+         "$startdir/../bin" \
+         "$startdir/../src" \
+         "$startdir/../tools" \
+         "$srcdir/cortland/"
+  cp -au "$srcdir/cortland.png" "$srcdir/cortland/pkgbuild/"
 }
 
 build() {
