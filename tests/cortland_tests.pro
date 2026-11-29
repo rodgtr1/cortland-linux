@@ -1,4 +1,4 @@
-QT += core gui quick quickcontrols2 testlib dbus concurrent
+QT += core gui qml quick quickcontrols2 testlib dbus concurrent sql
 CONFIG += c++20 testcase
 # Tests build structs from just the fields a case is about.
 QMAKE_CXXFLAGS += -Wno-missing-field-initializers
@@ -14,6 +14,14 @@ HEADERS += \
     ../src/agentinstaller.h \
     ../src/agentstate.h \
     ../src/approvals.h \
+    ../src/automation.h \
+    ../src/gitbranch.h \
+    ../src/gitwatch.h \
+    ../src/links.h \
+    ../src/sessionrecall.h \
+    ../src/sessionrecall_p.h \
+    ../src/terminalview.h \
+    ../tools/telemetrycore.h \
     ../src/sandbox.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
@@ -47,6 +55,15 @@ SOURCES += \
     ../src/agentinstaller.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
+    ../src/automation.cpp \
+    ../src/gitbranch.cpp \
+    ../src/gitwatch.cpp \
+    ../src/links.cpp \
+    ../src/sessionrecall.cpp \
+    ../src/sessionrecall_scan.cpp \
+    ../src/sessionrecall_search.cpp \
+    ../src/terminalview.cpp \
+    ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \

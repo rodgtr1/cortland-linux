@@ -969,6 +969,8 @@ omitted.
 | `duration` | number | `command` (seconds, omitted if unknown) |
 | `path` | string | `diff` |
 | `decision` | string | `diff` |
+| `id` | int | `diff` (Linux addition, §13.4; omitted for edits allowed without parking) |
+| `approval_pane_id` | string | `diff` (Linux addition, §13.4; omitted when unscoped — not `pane_id`, so pane-filtered subscribers still do not receive `diff` events) |
 | `model` | string | `telemetry` (omitted if nil) |
 | `input_tokens` | int | `telemetry` |
 | `output_tokens` | int | `telemetry` |
@@ -982,7 +984,7 @@ omitted.
 | `hello` | Once, first, on subscribe. | `type`, `at` | |
 | `agent_state` | A pane's detector changes state (§5). The legacy `agent_*` verbs never emit it. | `pane_id`, `tab_id`, `state` (`idle`, `working`, `ready`, or `done`), `at` | `at` is **the time the state changed**, not the time of sending. The server records this event per pane **even with no subscribers**, so the backlog is available. Backlog events keep their original `at`. The event isn't emitted for a pane that isn't in any tab. |
 | `command` | A shell command finishes (OSC 133 `D`). | `pane_id`, `tab_id`, `command`, `exit_code`, `duration`, `at` | Emitted only when there are subscribers. `command` comes from the pane's newest command record (§11, item 6). |
-| `diff` | A `show_diff` approval moves to a new stage. | `path`, `decision` (`pending`, `accepted`, `rejected`, or `withdrawn`), `at` | No `pane_id`. Emitted only when there are subscribers. Files opened with `old`/`new` both empty emit nothing. |
+| `diff` | A `show_diff` approval moves to a new stage. | `path`, `decision` (`pending`, `accepted`, `rejected`, or `withdrawn`), `at` (Linux also adds `id` when parked and `approval_pane_id` when scoped; §13.4) | No `pane_id`. Emitted only when there are subscribers. Files opened with `old`/`new` both empty emit nothing. |
 | `telemetry` | `report_telemetry` or `reset_telemetry` arrives. | `pane_id`, `tab_id`, `model`, `input_tokens` (= `inputTokens + cacheCreation5mTokens + cacheCreation1hTokens + cacheReadTokens`), `output_tokens`, `cost_usd`, `turns` (= `userPrompts`), `at` | Emitted only when there are subscribers. |
 
 Examples:
@@ -1974,3 +1976,56 @@ CLI: `task new <request | -> [--title t]`, `task spawn <task> [--role r]
 `task close <worker> [--force]`, `task done <task> [--summary text]
 [--force]`, `ask <text | ->`, `report <text | ->` (`-` reads the text from
 stdin).
+
+### 13.4 Approval actions
+
+Parked `show_diff` requests (§3.3, §6) can be listed and answered over the
+control socket, so `cortland-ctl`, MCP, or a remote client can approve or
+reject edits without clicking in the window. Both actions are **refused on
+the sandbox socket** (`"Not allowed from a sandboxed pane: …"`), so a
+sandboxed agent cannot inspect or approve its own edits.
+
+**`approval_list`** returns every currently parked approval card:
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `pane_id` | string | no | Filter to one pane (an id, short id, name, or single-pane tab title; §13.1). |
+
+Reply `{"ok":true,"result":{"approvals":[…]}}`. Each item is an object:
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | int | Monotonic approval id (`1`, `2`, …). |
+| `pane_id` | string | The requesting pane's lowercase UUID; omitted when the `show_diff` request had no valid pane id. |
+| `path` | string | Canonical absolute path of the file being edited. |
+| `name` | string | File basename. |
+| `directory` | string | Parent directory with `$HOME` shortened to `~`. |
+| `is_new` | bool | `true` when `old` was empty. |
+| `added` | int | Added line count. |
+| `removed` | int | Removed line count. |
+| `lines` | array | Diff lines: `{"kind":"add"|"del"|"hunk"|"ctx","text":string,"old_line":int,"new_line":int}`. |
+| `always_ask` | bool | `true` when the path matches `[approval] always_ask`. |
+| `requested_at` | string | ISO 8601 UTC with milliseconds (same format as event `at`). |
+
+**`approval_resolve`** answers one parked request, unblocking its `show_diff`
+caller:
+
+| Field | Type | Req | Notes |
+|---|---|---|---|
+| `id` | int | **yes** | The parked approval id from `approval_list` or a `diff` event. |
+| `accepted` | bool | **yes** | `true` to accept the edit, `false` to reject it. |
+| `remember` | string | no | `"none"` (default), `"file"`, `"folder"`, or `"session"`. Ignored when `accepted` is `false`, for `always_ask` entries, or for unscoped entries with no `pane_id` (nothing is recorded). |
+
+Reply `{"ok":true}`. Errors:
+
+- `"No pending approval <id>"` when `id` is unknown or already resolved/withdrawn.
+- `"Invalid remember value \"<v>\": expected none, file, folder, or session"` for any other `remember` string.
+
+**`diff` event extensions.** Linux adds `id` (int, omitted for edits allowed
+without parking) and `approval_pane_id` (string, omitted when unscoped) to
+`diff` events (§4.2). The pane key is named `approval_pane_id` rather than
+`pane_id` so pane-filtered subscribers keep not receiving `diff` events (§4.1).
+
+CLI: `cortland-ctl approval list [--pane <pane>]` prints the `approvals`
+array as JSON; `cortland-ctl approval accept <id> [--remember file|folder|session]`
+and `cortland-ctl approval reject <id>` send `approval_resolve`.

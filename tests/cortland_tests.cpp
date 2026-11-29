@@ -19,6 +19,7 @@
 #include "agentinstaller.h"
 #include "agentstate.h"
 #include "approvals.h"
+#include "automation.h"
 #include "sandbox.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
@@ -2322,6 +2323,240 @@ private slots:
         desk.request("other", "/k/b.pem", "", "k", [&](bool ok) { answers << ok; });
         desk.drainAll();
         QCOMPARE(answers, (QList<bool>{true, true, true, false}));
+    }
+
+    void approvalDeskResolveValidationAndGuards() {
+        ApprovalDesk desk;
+        approval::Policy p;
+        p.alwaysAsk = {"*.env"};
+        desk.setPolicy(p);
+
+        QSignalSpy decisions(&desk, &ApprovalDesk::decision);
+        QList<bool> answers;
+        const int id = desk.request("pane-1", "/repo/.env", "A=1\n", "A=2\n", [&](bool ok) { answers << ok; });
+        QVERIFY(id > 0);
+        // Unknown remember is rejected without resolving the entry.
+        QVERIFY(!desk.resolve(id, true, "forever"));
+        QCOMPARE(desk.count(), 1);
+        // Unknown id returns false.
+        QVERIFY(!desk.resolve(999, true));
+        // Remember on an always_ask entry resolves it, but records no session allowance.
+        QVERIFY(desk.resolve(id, true, "session"));
+        QCOMPARE(desk.count(), 0);
+        QCOMPARE(answers, QList<bool>{true});
+        // Resolving twice fails.
+        QVERIFY(!desk.resolve(id, true));
+        // Because nothing was recorded for pane-1, a normal file in pane-1 still parks.
+        const int normalId = desk.request("pane-1", "/repo/other.cpp", "a\n", "b\n", [&](bool ok) { answers << ok; });
+        QVERIFY(normalId > 0);
+        QVERIFY(desk.resolve(normalId, true, "none"));
+
+        // An entry with no pane records nothing when resolved with remember.
+        const int unscoped = desk.request({}, "/repo/no-pane.cpp", "a\n", "b\n", [&](bool ok) { answers << ok; });
+        QVERIFY(unscoped > 0);
+        QVERIFY(desk.resolve(unscoped, true, "session"));
+        const int unscoped2 = desk.request({}, "/repo/no-pane.cpp", "a\n", "b\n", [&](bool ok) { answers << ok; });
+        QVERIFY(unscoped2 > 0);
+        QVERIFY(desk.resolve(unscoped2, false));
+
+        // decision signal carries id and paneId (0 when allowed without parking).
+        p.globalAuto = true;
+        desk.setPolicy(p);
+        QCOMPARE(desk.request("pane-2", "/repo/auto.cpp", "a\n", "b\n", [&](bool ok) { answers << ok; }), 0);
+        QCOMPARE(decisions.first().at(0).toInt(), id);
+        QCOMPARE(decisions.first().at(1).toString(), QString("pane-1"));
+        QCOMPARE(decisions.first().at(3).toString(), QString("pending"));
+        QCOMPARE(decisions.last().at(0).toInt(), 0);
+        QCOMPARE(decisions.last().at(1).toString(), QString("pane-2"));
+        QCOMPARE(decisions.last().at(3).toString(), QString("accepted"));
+    }
+
+    void approvalSocketActionsAndEvents() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/cortland.sock");
+        IpcServer sandboxServer(dir.path() + "/cortland-sandbox.sock", nullptr, true);
+        QVERIFY(server.listen());
+        QVERIFY(sandboxServer.listen());
+
+        Automation automation;
+        ApprovalDesk desk;
+        approval::Policy p;
+        p.alwaysAsk = {"*.env"};
+        desk.setPolicy(p);
+        automation.setApprovalDesk(&desk);
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        connect(&sandboxServer, &IpcServer::request, &automation, &Automation::handle);
+
+        auto sendReq = [&](const QString& sockPath, const QJsonObject& req) -> QJsonObject {
+            const int fd = connectTo(sockPath);
+            if (fd < 0) return {};
+            const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+            if (::send(fd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL) != payload.size()) {
+                ::close(fd);
+                return {};
+            }
+            const QByteArray raw = drain(fd, 5000);
+            ::close(fd);
+            return QJsonDocument::fromJson(raw.trimmed()).object();
+        };
+
+        auto readEvents = [&](int fd, QByteArray& buf) -> QList<QJsonObject> {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            char tmp[4096];
+            while (true) {
+                const ssize_t n = ::recv(fd, tmp, sizeof tmp, MSG_DONTWAIT);
+                if (n > 0) buf.append(tmp, n);
+                else break;
+            }
+            QList<QJsonObject> out;
+            int nl = -1;
+            while ((nl = buf.indexOf('\n')) >= 0) {
+                const QByteArray line = buf.left(nl).trimmed();
+                buf.remove(0, nl + 1);
+                if (!line.isEmpty()) out << QJsonDocument::fromJson(line).object();
+            }
+            return out;
+        };
+
+        const QString paneA = "11111111-1111-1111-1111-111111111111";
+        const QString paneB = "22222222-2222-2222-2222-222222222222";
+
+        // Subscribe to all diff events, and also open a pane-filtered stream to
+        // verify diff events still don't leak to pane_id-filtered subscribers.
+        const int diffSub = connectTo(server.path());
+        const int paneSub = connectTo(server.path());
+        QVERIFY(diffSub >= 0 && paneSub >= 0);
+        const QByteArray subAll = "{\"action\":\"events\",\"type\":\"diff\",\"backlog\":false}\n";
+        const QByteArray subPane = QStringLiteral("{\"action\":\"events\",\"pane_id\":\"%1\",\"backlog\":false}\n").arg(paneA).toUtf8();
+        QCOMPARE(::send(diffSub, subAll.constData(), size_t(subAll.size()), MSG_NOSIGNAL), subAll.size());
+        QCOMPARE(::send(paneSub, subPane.constData(), size_t(subPane.size()), MSG_NOSIGNAL), subPane.size());
+        QByteArray diffBuf, paneBuf;
+        QList<QJsonObject> diffHello, paneHello;
+        QTRY_VERIFY((diffHello += readEvents(diffSub, diffBuf), !diffHello.isEmpty()));
+        QTRY_VERIFY((paneHello += readEvents(paneSub, paneBuf), !paneHello.isEmpty()));
+        QCOMPARE(diffHello[0].value("type").toString(), QString("hello"));
+        QCOMPARE(paneHello[0].value("type").toString(), QString("hello"));
+
+        // Park a show_diff request on a live socket connection.
+        const int diffCaller = connectTo(server.path());
+        QVERIFY(diffCaller >= 0);
+        const QString targetFile = dir.path() + "/hello.txt";
+        const QByteArray showReq = QJsonDocument(QJsonObject{
+            {"action", "show_diff"}, {"pane_id", paneA}, {"path", targetFile},
+            {"old", "old\n"}, {"new", "new\n"}}).toJson(QJsonDocument::Compact) + "\n";
+        QCOMPARE(::send(diffCaller, showReq.constData(), size_t(showReq.size()), MSG_NOSIGNAL), showReq.size());
+        QTRY_COMPARE(desk.count(), 1);
+
+        // approval_list shows the parked request with snake_case keys and ISO-8601 requested_at.
+        const QJsonObject listed = sendReq(server.path(), {{"action", "approval_list"}});
+        QVERIFY(listed.value("ok").toBool());
+        const QJsonArray approvals = listed.value("result").toObject().value("approvals").toArray();
+        QCOMPARE(approvals.size(), 1);
+        const QJsonObject card = approvals[0].toObject();
+        const int approvalId = card.value("id").toInt();
+        QVERIFY(approvalId > 0);
+        QCOMPARE(card.value("pane_id").toString(), paneA);
+        QCOMPARE(card.value("path").toString(), approval::canonical(targetFile));
+        QCOMPARE(card.value("name").toString(), QString("hello.txt"));
+        QCOMPARE(card.value("is_new").toBool(), false);
+        QCOMPARE(card.value("always_ask").toBool(), false);
+        QCOMPARE(card.value("added").toInt(), 1);
+        QCOMPARE(card.value("removed").toInt(), 1);
+        const QJsonArray lines = card.value("lines").toArray();
+        QVERIFY(!lines.isEmpty());
+        QVERIFY(lines[0].toObject().contains("old_line"));
+        QVERIFY(lines[0].toObject().contains("new_line"));
+        const QDateTime parsedAt = QDateTime::fromString(card.value("requested_at").toString(), Qt::ISODateWithMs);
+        QVERIFY(parsedAt.isValid());
+        QCOMPARE(card.value("requested_at").toString().endsWith('Z'), true);
+
+        // pane_id filter on approval_list.
+        QCOMPARE(sendReq(server.path(), {{"action", "approval_list"}, {"pane_id", paneA}})
+                     .value("result").toObject().value("approvals").toArray().size(), 1);
+        QCOMPARE(sendReq(server.path(), {{"action", "approval_list"}, {"pane_id", paneB}})
+                     .value("result").toObject().value("approvals").toArray().size(), 0);
+
+        // Both approval_list and approval_resolve are refused on the sandbox socket.
+        const QJsonObject sbList = sendReq(sandboxServer.path(), {{"action", "approval_list"}});
+        QVERIFY(!sbList.value("ok").toBool());
+        QVERIFY2(sbList.value("error").toString().startsWith("Not allowed from a sandboxed pane:"),
+                 qPrintable(sbList.value("error").toString()));
+        const QJsonObject sbResolve = sendReq(sandboxServer.path(),
+                                              {{"action", "approval_resolve"}, {"id", approvalId}, {"accepted", true}});
+        QVERIFY(!sbResolve.value("ok").toBool());
+        QVERIFY2(sbResolve.value("error").toString().startsWith("Not allowed from a sandboxed pane:"),
+                 qPrintable(sbResolve.value("error").toString()));
+        QCOMPARE(desk.count(), 1);
+
+        // Bad remember fails with an error naming the valid values, leaving the entry parked.
+        const QJsonObject badRemember = sendReq(server.path(),
+                                                {{"action", "approval_resolve"}, {"id", approvalId},
+                                                 {"accepted", true}, {"remember", "bogus"}});
+        QVERIFY(!badRemember.value("ok").toBool());
+        QVERIFY(badRemember.value("error").toString().contains("file"));
+        QVERIFY(badRemember.value("error").toString().contains("folder"));
+        QVERIFY(badRemember.value("error").toString().contains("session"));
+        QCOMPARE(desk.count(), 1);
+
+        // Resolving unblocks the show_diff caller with the right answer.
+        const QJsonObject resolved = sendReq(server.path(),
+                                             {{"action", "approval_resolve"}, {"id", approvalId}, {"accepted", true}});
+        QVERIFY(resolved.value("ok").toBool());
+        const QJsonObject diffReply = QJsonDocument::fromJson(drain(diffCaller, 5000).trimmed()).object();
+        ::close(diffCaller);
+        QVERIFY(diffReply.value("ok").toBool());
+        QCOMPARE(diffReply.value("accepted").toBool(), true);
+
+        // Resolving twice fails with "No pending approval <id>".
+        const QJsonObject twice = sendReq(server.path(),
+                                          {{"action", "approval_resolve"}, {"id", approvalId}, {"accepted", false}});
+        QVERIFY(!twice.value("ok").toBool());
+        QCOMPARE(twice.value("error").toString(), QStringLiteral("No pending approval %1").arg(approvalId));
+
+        // diff events carried id and approval_pane_id, and were not delivered to paneSub.
+        QList<QJsonObject> diffEvents;
+        QTRY_VERIFY((diffEvents += readEvents(diffSub, diffBuf), diffEvents.size() >= 2));
+        QCOMPARE(diffEvents[0].value("decision").toString(), QString("pending"));
+        QCOMPARE(diffEvents[0].value("id").toInt(), approvalId);
+        QCOMPARE(diffEvents[0].value("approval_pane_id").toString(), paneA);
+        QVERIFY(!diffEvents[0].contains("pane_id"));
+        QCOMPARE(diffEvents[1].value("decision").toString(), QString("accepted"));
+        QCOMPARE(diffEvents[1].value("id").toInt(), approvalId);
+        QCOMPARE(diffEvents[1].value("approval_pane_id").toString(), paneA);
+        QVERIFY(readEvents(paneSub, paneBuf).isEmpty());
+
+        // Rejecting a second parked request unblocks show_diff with accepted=false.
+        const int rejectCaller = connectTo(server.path());
+        QVERIFY(rejectCaller >= 0);
+        const QByteArray envReq = QJsonDocument(QJsonObject{
+            {"action", "show_diff"}, {"pane_id", paneA}, {"path", dir.path() + "/secret.env"},
+            {"old", ""}, {"new", "K=1\n"}}).toJson(QJsonDocument::Compact) + "\n";
+        QCOMPARE(::send(rejectCaller, envReq.constData(), size_t(envReq.size()), MSG_NOSIGNAL), envReq.size());
+        QTRY_COMPARE(desk.count(), 1);
+        const int envId = sendReq(server.path(), {{"action", "approval_list"}})
+                              .value("result").toObject().value("approvals").toArray()[0].toObject().value("id").toInt();
+        QVERIFY(sendReq(server.path(), {{"action", "approval_resolve"}, {"id", envId}, {"accepted", false}}).value("ok").toBool());
+        const QJsonObject envReply = QJsonDocument::fromJson(drain(rejectCaller, 5000).trimmed()).object();
+        ::close(rejectCaller);
+        QVERIFY(envReply.value("ok").toBool());
+        QCOMPARE(envReply.value("accepted").toBool(), false);
+
+        // An edit allowed without parking emits a diff event with no id key (not 0).
+        p.globalAuto = true;
+        desk.setPolicy(p);
+        const QJsonObject autoReply = sendReq(server.path(), {
+            {"action", "show_diff"}, {"pane_id", paneB}, {"path", dir.path() + "/auto.txt"},
+            {"old", "a\n"}, {"new", "b\n"}});
+        QVERIFY(autoReply.value("ok").toBool());
+        QCOMPARE(autoReply.value("accepted").toBool(), true);
+        QTRY_VERIFY((diffEvents += readEvents(diffSub, diffBuf), diffEvents.size() >= 5));
+        const QJsonObject autoEvent = diffEvents.last();
+        QCOMPARE(autoEvent.value("decision").toString(), QString("accepted"));
+        QVERIFY(!autoEvent.contains("id"));
+        QCOMPARE(autoEvent.value("approval_pane_id").toString(), paneB);
+
+        ::close(diffSub);
+        ::close(paneSub);
     }
 
     void textDiffHunks() {

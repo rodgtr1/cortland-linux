@@ -129,7 +129,7 @@ public:
     bool sandboxAvailable() const;
 
     // Emits a `diff` event (used by the approval desk).
-    void emitDiffEvent(const QString& path, const QString& decision);
+    void emitDiffEvent(int id, const QString& paneId, const QString& path, const QString& decision);
 
 signals:
     void currentPaneIdChanged();

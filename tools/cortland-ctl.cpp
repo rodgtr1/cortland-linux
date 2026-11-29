@@ -336,6 +336,47 @@ QJsonObject worktreeRequest(const QStringList& args) {
     return r;
 }
 
+QJsonObject approvalRequest(const QStringList& args) {
+    if (args.isEmpty())
+        throw CliError{"approval requires a subcommand: list [--pane <pane>] | accept <id> [--remember file|folder|session] | reject <id>"};
+    const QString sub = args[0];
+    if (sub == "list") {
+        QJsonObject r{{"action", "approval_list"}};
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--pane") {
+                if (++i >= args.size()) throw CliError{"--pane requires a pane id"};
+                r["pane_id"] = args[i];
+            } else {
+                throw CliError{"Unknown approval list option: " + args[i]};
+            }
+        }
+        return r;
+    }
+    if (sub == "accept") {
+        int id = 0;
+        if (args.size() < 2 || !toInt(args[1], id))
+            throw CliError{"approval accept requires a numeric approval id"};
+        QJsonObject r{{"action", "approval_resolve"}, {"id", id}, {"accepted", true}};
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--remember") {
+                if (++i >= args.size()) throw CliError{"--remember requires file, folder, or session"};
+                r["remember"] = args[i];
+            } else {
+                throw CliError{"Unknown approval accept option: " + args[i]};
+            }
+        }
+        return r;
+    }
+    if (sub == "reject") {
+        int id = 0;
+        if (args.size() < 2 || !toInt(args[1], id))
+            throw CliError{"approval reject requires a numeric approval id"};
+        if (args.size() > 2) throw CliError{"Unknown approval reject option: " + args[2]};
+        return {{"action", "approval_resolve"}, {"id", id}, {"accepted", false}};
+    }
+    throw CliError{"Unknown approval subcommand: " + sub};
+}
+
 QJsonObject extensionRequest(const QStringList& args) {
     const QString sub = args.value(0);
     if (sub == "validate") {
@@ -382,6 +423,7 @@ QJsonObject makeRequest(const QStringList& args) {
     }
     if (cmd == "wait") return waitRequest(args.mid(1));
     if (cmd == "worktree") return worktreeRequest(args.mid(1));
+    if (cmd == "approval") return approvalRequest(args.mid(1));
     if (cmd == "extension") return extensionRequest(args.mid(1));
     throw CliError{"Unknown command: " + cmd};
 }
@@ -440,6 +482,9 @@ QJsonObject makeRequest(const QStringList& args) {
   worktree list [--cwd dir]                        list worktrees as JSON (branch, path, head)
   worktree remove <branch> [--cwd dir] [--force]   tear down a --worktree split
   worktree prune [--cwd dir]                       drop stale worktree entries
+  approval list [--pane pane]                      pending edit approvals as JSON
+  approval accept <id> [--remember file|folder|session]
+  approval reject <id>                             accept or reject a pending edit approval
   events [--follow] [--pane pane] [--type agent_state|command|diff]
                       stream events as JSONL; replays current pane state on connect
   extension validate <folder> | install <url> | update <id>)");
@@ -600,6 +645,8 @@ int main(int argc, char** argv) {
     } else if (a0 == "worktree" && a1 == "prune") {
         const QString text = result.value("text").toString();
         if (!text.isEmpty()) printLine(text);
+    } else if (a0 == "approval" && a1 == "list") {
+        printJson(result.value("approvals").isArray() ? result.value("approvals") : QJsonValue(QJsonArray()));
     } else if (a0 == "extension" && a1 == "validate") {
         const QJsonObject v = result.value("validation").toObject();
         if (v.isEmpty()) fail("Cortland returned no validation result");

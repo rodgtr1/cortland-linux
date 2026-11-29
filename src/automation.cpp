@@ -27,6 +27,7 @@
 #include <QSet>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 
 namespace {
@@ -53,14 +54,23 @@ bool isUuid(const QString& s) {
 bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
-                                        "type", "telemetry", "url", "id", "name", "task", "role", "part",
-                                        "done_when", "exec", "log_path", "agent"};
+                                        "type", "telemetry", "url", "name", "task", "role", "part",
+                                        "done_when", "exec", "log_path", "agent", "remember"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
-                                      "raise"};
+                                      "raise", "accepted"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
+    const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
         const QJsonValue v = it.value();
         if (v.isNull()) continue;
+        if (it.key() == "id") {
+            if (action == "approval_resolve") {
+                if (!v.isDouble() || std::floor(v.toDouble()) != v.toDouble()) return false;
+            } else if (!v.isString()) {
+                return false;
+            }
+            continue;
+        }
         if (strings.contains(it.key()) && !v.isString()) return false;
         if (bools.contains(it.key()) && !v.isBool()) return false;
         if (ints.contains(it.key())) {
@@ -771,8 +781,11 @@ bool Automation::sendToAgent(const QString& paneId, const QString& text) {
     return true;
 }
 
-void Automation::emitDiffEvent(const QString& path, const QString& decision) {
-    broadcast({{"type", "diff"}, {"path", path}, {"decision", decision}, {"at", isoNow()}});
+void Automation::emitDiffEvent(int id, const QString& paneId, const QString& path, const QString& decision) {
+    QJsonObject e{{"type", "diff"}, {"path", path}, {"decision", decision}, {"at", isoNow()}};
+    if (id > 0) e["id"] = id;
+    if (!paneId.isEmpty()) e["approval_pane_id"] = paneId;
+    broadcast(e);
 }
 
 static bool passes(const QJsonObject& e, const QString& paneId, const QString& type) {
@@ -1458,8 +1471,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
                                          "pane_rename",  "events",      "wait_agent_status", "wait_output",
                                          "pane_message", "wait_children", "task_accept", "task_close",
-                                         "pane_sandbox_info"};
-    if (targeted.contains(action) && r.value("pane_id").isString()) {
+                                         "pane_sandbox_info", "approval_list"};
+    if (targeted.contains(action) && !(c->restricted() && action == "approval_list") && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
             QString error;
@@ -1505,7 +1518,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             const QString path = approval::canonical(r.value("path").toString());
             if (root.isEmpty() || !(path == root || path.startsWith(root + '/'))) return refuse();
         }
-        if (action == "focus_attention") return refuse();
+        if (action == "focus_attention" || action == "approval_list" || action == "approval_resolve") return refuse();
         if (action == "worktree_remove" || action == "worktree_prune")
             return c->reply(fail("Worktrees can't be removed or pruned from a sandboxed pane"));
     }
@@ -1844,6 +1857,56 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             c->watchForHangup();
         }
         return;
+    }
+
+    if (action == "approval_list") {
+        if (!m_desk) return c->reply(fail("The approval desk is not available"));
+        QJsonArray list;
+        for (const QVariant& item : m_desk->pending()) {
+            const QVariantMap m = item.toMap();
+            const QString entryPane = m.value("paneId").toString();
+            if (!paneId.isEmpty() && entryPane != paneId) continue;
+            QJsonArray lines;
+            for (const QVariant& lv : m.value("lines").toList()) {
+                const QVariantMap l = lv.toMap();
+                lines << QJsonObject{{"kind", l.value("kind").toString()},
+                                     {"text", l.value("text").toString()},
+                                     {"old_line", l.value("oldLine").toInt()},
+                                     {"new_line", l.value("newLine").toInt()}};
+            }
+            const QDateTime requestedAt = QDateTime::fromMSecsSinceEpoch(m.value("requestedAt").toLongLong()).toUTC();
+            QJsonObject card{{"id", m.value("id").toInt()},
+                             {"path", m.value("path").toString()},
+                             {"name", m.value("name").toString()},
+                             {"directory", m.value("directory").toString()},
+                             {"is_new", m.value("isNew").toBool()},
+                             {"added", m.value("added").toInt()},
+                             {"removed", m.value("removed").toInt()},
+                             {"lines", lines},
+                             {"always_ask", m.value("alwaysAsk").toBool()},
+                             {"requested_at", isoNow(requestedAt)}};
+            if (!entryPane.isEmpty()) card["pane_id"] = entryPane;
+            list << card;
+        }
+        return c->reply(ok({{"approvals", list}}));
+    }
+
+    if (action == "approval_resolve") {
+        if (!r.contains("id") || !r.value("id").isDouble() || !r.contains("accepted") || !r.value("accepted").isBool())
+            return invalid();
+        const double rawId = r.value("id").toDouble();
+        if (rawId < double(std::numeric_limits<int>::min()) || rawId > double(std::numeric_limits<int>::max()))
+            return invalid();
+        const int id = int(rawId);
+        const bool accepted = r.value("accepted").toBool();
+        const QString remember = r.value("remember").toString();
+        if (!approval::parseRemember(remember))
+            return c->reply(fail(QStringLiteral("Invalid remember value \"%1\": expected none, file, folder, or session")
+                                     .arg(remember)));
+        if (!m_desk) return c->reply(fail("The approval desk is not available"));
+        if (!m_desk->resolve(id, accepted, remember))
+            return c->reply(fail(QStringLiteral("No pending approval %1").arg(id)));
+        return c->reply(ok());
     }
 
     if (action == "pane_sandbox_info") {

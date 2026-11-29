@@ -8,6 +8,7 @@
 #include <QStringList>
 #include <QVariantList>
 #include <functional>
+#include <optional>
 
 // The approval desk: agent file edits (show_diff from Claude Code's edit gate
 // or Pi's extension) that need a person, decided by the same policy as the
@@ -16,6 +17,8 @@ namespace approval {
 
 // "Approve & remember" scopes; every one lasts until Cortland quits.
 enum class Remember { None, File, Folder, Session };
+// Empty or "none", "file", "folder", "session"; nullopt for anything else.
+std::optional<Remember> parseRemember(const QString& text);
 
 // Allowances granted through "approve & remember", per pane.
 struct SessionApprovals {
@@ -110,7 +113,9 @@ public:
     // accepted (fail open), always_ask paths rejected (fail closed).
     void drainAll();
 
-    Q_INVOKABLE void resolve(int id, bool accepted, const QString& remember = QString());
+    // Resolves a parked request; returns false when `id` isn't pending or
+    // `remember` isn't a known scope.
+    Q_INVOKABLE bool resolve(int id, bool accepted, const QString& remember = QString());
     // Accept or reject the oldest request, for keyboard shortcuts.
     Q_INVOKABLE void resolveFirst(bool accepted);
 
@@ -122,7 +127,8 @@ signals:
     void pendingChanged();
     void sessionAutoApproveChanged();
     // pending, accepted, rejected, or withdrawn; for the `diff` event.
-    void decision(const QString& path, const QString& decision);
+    // `id` is 0 when the edit was allowed without parking.
+    void decision(int id, const QString& paneId, const QString& path, const QString& decision);
     // A pane gained its first, or lost its last, parked request.
     void parkedChanged(const QString& paneId, bool parked);
 

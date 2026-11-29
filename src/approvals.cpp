@@ -77,6 +77,14 @@ bool isOverBroad(const QString& pattern) {
     return true;
 }
 
+std::optional<Remember> parseRemember(const QString& text) {
+    if (text.isEmpty() || text == "none") return Remember::None;
+    if (text == "file") return Remember::File;
+    if (text == "folder") return Remember::Folder;
+    if (text == "session") return Remember::Session;
+    return std::nullopt;
+}
+
 void SessionApprovals::record(Remember scope, const QString& path) {
     const QString c = canonical(path);
     switch (scope) {
@@ -143,14 +151,14 @@ approval::Decision ApprovalDesk::decideFor(const QString& paneId, const QString&
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
                           Completion completion) {
     if (decideFor(paneId, path) == approval::Decision::Allow) {
-        emit decision(path, "accepted");
+        emit decision(0, paneId, path, "accepted");
         completion(true);
         return 0;
     }
     const int id = m_nextId++;
     const bool hadParked = countForPane(paneId) > 0;
     m_entries.append({id, paneId, path, oldText, newText, approval::isAlwaysAsk(path, m_policy), std::move(completion)});
-    emit decision(path, "pending");
+    emit decision(id, paneId, path, "pending");
     if (!paneId.isEmpty() && !hadParked) emit parkedChanged(paneId, true);
     emit pendingChanged();
     return id;
@@ -158,29 +166,29 @@ int ApprovalDesk::request(const QString& paneId, const QString& path, const QStr
 
 void ApprovalDesk::finish(int index, bool accepted) {
     Entry e = m_entries.takeAt(index);
-    emit decision(e.path, accepted ? "accepted" : "rejected");
+    emit decision(e.id, e.paneId, e.path, accepted ? "accepted" : "rejected");
     if (!e.paneId.isEmpty() && countForPane(e.paneId) == 0) emit parkedChanged(e.paneId, false);
     emit pendingChanged();
     e.completion(accepted);
 }
 
-void ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
+bool ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
+    const auto scope = approval::parseRemember(remember);
+    if (!scope) return false;
     for (int i = 0; i < m_entries.size(); ++i) {
         if (m_entries[i].id != id) continue;
         const QString paneId = m_entries[i].paneId, path = m_entries[i].path;
+        const bool alwaysAsk = m_entries[i].alwaysAsk;
         finish(i, accepted);
-        if (!accepted || remember.isEmpty() || remember == "none") return;
-        const approval::Remember scope = remember == "file"     ? approval::Remember::File
-                                       : remember == "folder"   ? approval::Remember::Folder
-                                       : remember == "session"  ? approval::Remember::Session
-                                                                : approval::Remember::None;
-        m_session[paneId].record(scope, path);
+        if (!accepted || *scope == approval::Remember::None || alwaysAsk || paneId.isEmpty()) return true;
+        m_session[paneId].record(*scope, path);
         // A new allowance may cover other waiting requests from the pane.
         for (int k = m_entries.size() - 1; k >= 0; --k)
             if (m_entries[k].paneId == paneId && decideFor(paneId, m_entries[k].path) == approval::Decision::Allow)
                 finish(k, true);
-        return;
+        return true;
     }
+    return false;
 }
 
 void ApprovalDesk::resolveFirst(bool accepted) {
@@ -191,7 +199,7 @@ void ApprovalDesk::withdraw(int id) {
     for (int i = 0; i < m_entries.size(); ++i) {
         if (m_entries[i].id != id) continue;
         const Entry e = m_entries.takeAt(i);
-        emit decision(e.path, "withdrawn");
+        emit decision(e.id, e.paneId, e.path, "withdrawn");
         if (!e.paneId.isEmpty() && countForPane(e.paneId) == 0) emit parkedChanged(e.paneId, false);
         emit pendingChanged();
         return;
