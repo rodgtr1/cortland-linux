@@ -512,6 +512,53 @@ private slots:
         QCOMPARE(agentFromName("agy"), std::optional<Agent>(Agent::Agy));
     }
 
+    // The cwd and id come from session files: the copied command quotes them,
+    // and an id that would be read as an option isn't resumed at all.
+    void resumeCommandIsShellSafe() {
+        QCOMPARE(scanner::buildResumeCommand(Agent::Claude, "abc-123", "/home/me/My Repo"),
+                 QString("cd '/home/me/My Repo' && claude --resume abc-123"));
+        QCOMPARE(scanner::buildResumeCommand(Agent::Codex, "x", "/tmp/a;touch /tmp/pwned"),
+                 QString("cd '/tmp/a;touch /tmp/pwned' && codex resume x"));
+        QCOMPARE(scanner::buildResumeCommand(Agent::Codex, "id$(reboot)", "/r"),
+                 QString("cd /r && codex resume 'id$(reboot)'"));
+        QCOMPARE(scanner::buildResumeCommand(Agent::Claude, "x", "/it's"), QString("cd '/it'\\''s' && claude --resume x"));
+        QCOMPARE(scanner::buildResumeCommand(Agent::Claude, "x", "-rf"), QString("cd -- -rf && claude --resume x"));
+        QVERIFY(scanner::buildResumeCommand(Agent::Claude, "--dangerously-skip-permissions", "/r").isEmpty());
+        QVERIFY(scanner::buildResumeCommand(Agent::Claude, {}, "/r").isEmpty());
+        for (Agent a : {Agent::Claude, Agent::Codex, Agent::Agy}) {
+            QVERIFY(makeRecord(a, "/r", "t", {}, "--dangerously-skip-permissions").resumeArgv().isEmpty());
+            QVERIFY(makeRecord(a, "/r", "t", {}, "-c").resumeArgv().isEmpty());
+            QVERIFY(SessionIndex::resumeCommand(makeRecord(a, "/r", "t", {}, "-x")).argv.isEmpty());
+        }
+    }
+
+    // The branch lookup runs git in whatever directory a session used: a
+    // repository there can't run its fsmonitor hook or prompt for
+    // credentials. A stand-in git on PATH records how it was run.
+    void ledgerGitBranchRunsNoRepositoryHooks() {
+        QTemporaryDir dir;
+        const QString log = dir.path() + "/log";
+        QFile fake(dir.path() + "/git");
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write(("#!/bin/sh\nprintf '%s\\n' \"$@\" \"prompt=$GIT_TERMINAL_PROMPT\" \"askpass=$GIT_ASKPASS\" > '" +
+                    log + "'\necho feature\n").toUtf8());
+        fake.close();
+        fake.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", QFile::encodeName(dir.path()) + ':' + path);
+        qputenv("GIT_ASKPASS", "/usr/bin/some-askpass");
+        const QString branch = ledger::gitBranch(dir.path());
+        qputenv("PATH", path);
+        qunsetenv("GIT_ASKPASS");
+        QCOMPARE(branch, QString("feature"));
+        QFile f(log);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(lines.mid(0, 2), QStringList({"-c", "core.fsmonitor=false"}));
+        QVERIFY(lines.contains("prompt=0"));
+        QVERIFY(lines.contains("askpass="));
+    }
+
     // MARK: - agy (Antigravity)
 
     void agyConversationReadsPromptTimeAndSummary() {

@@ -383,7 +383,7 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     opts.allowNetwork = m_sandboxAllowNetwork;
     opts.extraReadWrite = m_sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
     // Pasted and dropped images are saved here and typed in as paths.
-    QDir().mkpath(droppaths::pasteDirectory());
+    droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
     opts.extraReadOnly = m_sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
                          QStringList{droppaths::pasteDirectory()};
 

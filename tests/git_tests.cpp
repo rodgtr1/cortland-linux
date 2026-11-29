@@ -507,6 +507,49 @@ private slots:
         QVERIFY(git::Service().untrackedFileDiff("lf.txt", r.path)->contains("@@ -0,0 +1,2 @@\n+one\n+two\n"));
     }
 
+    // A working-tree "file" that isn't one is never read for a diff: a link
+    // could point at a secret outside the repository, and a FIFO would block.
+    void untrackedLinksAndFifosAreNotRead() {
+        Repo r;
+        QTemporaryDir outside;
+        const QString secret = outside.path() + "/secret.txt";
+        QFile f(secret);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("TOP SECRET\n");
+        f.close();
+        QVERIFY(QFile::link(secret, r.path + "/link.txt"));
+        const auto link = git::Service().untrackedFileDiff("link.txt", r.path);
+        QVERIFY(link.ok());
+        QVERIFY(!link->contains("TOP SECRET"));
+        QVERIFY(link->contains("too large or binary"));
+        QCOMPARE(::mkfifo(QFile::encodeName(r.path + "/pipe").constData(), 0600), 0);
+        const auto fifo = git::Service().untrackedFileDiff("pipe", r.path);  // returns, doesn't block
+        QVERIFY(fifo.ok());
+        QVERIFY(fifo->contains("too large or binary"));
+        QVERIFY(git::Service().conflictedFileDiff("pipe", r.path).contains("too large or binary"));
+    }
+
+    // A revision that looks like an option (from origin/HEAD, or a caller) is
+    // refused rather than passed to git, where `--output=<file>` would write.
+    void revisionsThatLookLikeOptionsAreRefused() {
+        Repo r;
+        r.write("a.txt", "a\n");
+        r.commitAll("init");
+        git::Service s;
+        const QString target = r.path + "/written";
+        for (const QString& rev : {"--output=" + target, QString("-p")}) {
+            const auto d = s.diffAgainstCommit(r.path, rev);
+            QVERIFY(!d.ok());
+            QCOMPARE(d.error.kind, git::Error::InvalidArgument);
+            QVERIFY(!s.diffAgainstDefaultBranch(r.path, rev).ok());
+            QVERIFY(!s.changedFilesAgainstDefaultBranch(r.path, rev).ok());
+        }
+        QVERIFY(!QFileInfo::exists(target));
+        // Real revisions still work, with --end-of-options before them.
+        QVERIFY(s.diffAgainstCommit(r.path, "HEAD").ok());
+        QVERIFY(s.changedFilesAgainstDefaultBranch(r.path, "main").ok());
+    }
+
     void statusFailsOutsideARepository() {
         Repo plain(false);
         const auto s = git::Service().status(plain.path);
@@ -623,7 +666,7 @@ private slots:
         QCOMPARE(*rec.calls, (QList<QStringList>{QStringList{"diff"} + flags + QStringList{"--cached"}, QStringList{"diff"} + flags}));
         rec.calls->clear();
         QVERIFY(s.diffsAgainstDefaultBranchByPath("/repo", "main").ok());
-        QCOMPARE(*rec.calls, (QList<QStringList>{QStringList{"diff"} + flags + QStringList{"main...HEAD"}}));
+        QCOMPARE(*rec.calls, (QList<QStringList>{QStringList{"diff"} + flags + QStringList{"--end-of-options", "main...HEAD"}}));
         for (const auto& o : *rec.options) QVERIFY(!o.optionalLocks);
     }
 

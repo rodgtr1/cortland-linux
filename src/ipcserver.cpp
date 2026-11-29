@@ -15,19 +15,38 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 constexpr qsizetype kMaxRequest = 16 * 1024 * 1024;
+
+QString tooLargeError() {
+    return QStringLiteral("Request exceeds maximum size of %1 bytes").arg(kMaxRequest);
+}
 
 void setNonBlocking(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
 } // namespace
 
 // --- connection ------------------------------------------------------------------
 
-IpcConnection::IpcConnection(int fd, QObject* parent) : QObject(parent), m_fd(fd) {
+IpcConnection::IpcConnection(int fd, QObject* parent, int requestTimeoutMs) : QObject(parent), m_fd(fd) {
     setNonBlocking(fd);
     m_notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
     connect(m_notifier, &QSocketNotifier::activated, this, &IpcConnection::onReadable);
+    // A client that connects and never finishes its request line is dropped,
+    // so idle connections can't pile up. Once the request is in, it may wait
+    // as long as it needs (an approval, an event stream).
+    if (requestTimeoutMs > 0) {
+        m_deadline = new QTimer(this);
+        m_deadline->setSingleShot(true);
+        connect(m_deadline, &QTimer::timeout, this, [this] {
+            if (m_gotRequest) return;
+            m_gotRequest = true;
+            close();
+            deleteLater();
+        });
+        m_deadline->start(requestTimeoutMs);
+    }
 }
 
 IpcConnection::~IpcConnection() { close(); }
@@ -45,17 +64,23 @@ void IpcConnection::onReadable() {
         const ssize_t n = ::recv(m_fd, buf, sizeof buf, 0);
         if (n > 0) {
             if (m_gotRequest) continue;  // after the request, input is ignored
-            m_buffer.append(buf, n);
-            if (m_buffer.size() > kMaxRequest) m_tooLarge = true;
-            const qsizetype nl = m_buffer.indexOf('\n');
-            if (nl >= 0 && !m_tooLarge) {
+            // Only the new bytes can hold the newline: the buffer before them
+            // was already searched.
+            const char* nl = static_cast<const char*>(memchr(buf, '\n', size_t(n)));
+            const qsizetype take = nl ? qsizetype(nl - buf) : qsizetype(n);
+            if (m_buffer.size() + take > kMaxRequest) {
+                // Refused as soon as it's too long, not once it ends: a client
+                // that never sends a newline can't grow the buffer forever.
                 m_gotRequest = true;
-                emit requestReady(this, m_buffer.left(nl));
-                m_buffer.clear();
-            } else if (m_tooLarge && nl >= 0) {
-                m_gotRequest = true;
-                reply({{"ok", false}, {"error", "Request exceeds maximum size of 16777216 bytes"}});
+                reply({{"ok", false}, {"error", tooLargeError()}});
                 return;
+            }
+            m_buffer.append(buf, take);
+            if (nl) {
+                m_gotRequest = true;
+                if (m_deadline) m_deadline->stop();
+                const QByteArray line = std::exchange(m_buffer, {});
+                emit requestReady(this, line);
             }
             continue;
         }
@@ -73,12 +98,9 @@ void IpcConnection::onReadable() {
                 deleteLater();
                 return;
             }
-            if (m_tooLarge) {
-                reply({{"ok", false}, {"error", "Request exceeds maximum size of 16777216 bytes"}});
-                return;
-            }
-            emit requestReady(this, m_buffer);
-            m_buffer.clear();
+            if (m_deadline) m_deadline->stop();
+            const QByteArray line = std::exchange(m_buffer, {});
+            emit requestReady(this, line);
             return;
         }
         if (m_streaming) {
@@ -220,7 +242,14 @@ void IpcServer::onAcceptable() {
             ::close(fd);
             continue;
         }
-        auto* c = new IpcConnection(fd, this);
+        // A bounded number at once: each holds a descriptor and a buffer.
+        if (m_connections >= m_maxConnections) {
+            ::close(fd);
+            continue;
+        }
+        auto* c = new IpcConnection(fd, this, m_requestTimeoutMs);
+        ++m_connections;
+        connect(c, &QObject::destroyed, this, [this] { --m_connections; });
         c->setPeerPid(cred.pid);
         c->setRestricted(m_restricted);
         connect(c, &IpcConnection::requestReady, this, &IpcServer::request);

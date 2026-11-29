@@ -4,7 +4,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QUuid>
+#include <unistd.h>
 
 namespace droppaths {
 
@@ -20,14 +22,39 @@ QString typedText(const QStringList& paths) {
     return out.isEmpty() ? QString() : out.join(' ') + ' ';
 }
 
-QString pasteDirectory() { return QDir::tempPath() + QStringLiteral("/cortland-pastes"); }
+QString pasteDirectory() {
+    // Private to this user: not a shared /tmp folder, where anyone could
+    // read the screenshots or plant a file or link at the next name.
+    // $XDG_RUNTIME_DIR is already owner-only; the cache is the fallback.
+    // Only when it's really set: without it Qt makes up /tmp/runtime-<user>,
+    // back in the shared temp folder.
+    QString base;
+    if (!qEnvironmentVariableIsEmpty("XDG_RUNTIME_DIR"))
+        base = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (base.isEmpty() || base.startsWith(QDir::tempPath() + '/')) base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+    if (base.isEmpty()) base = QDir::homePath() + QStringLiteral("/.cache");
+    return base + QStringLiteral("/cortland/pastes");
+}
+
+bool ensurePrivateDirectory(const QString& directory) {
+    if (directory.isEmpty() || !QDir().mkpath(directory)) return false;
+    const QFileInfo dir(directory);
+    if (dir.isSymLink() || !dir.isDir() || dir.ownerId() != ::getuid()) return false;
+    return QFile::setPermissions(directory, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+}
 
 QString storePng(const QByteArray& png, const QString& directory) {
-    if (png.isEmpty() || !QDir().mkpath(directory)) return {};
+    if (png.isEmpty() || !ensurePrivateDirectory(directory)) return {};
+    constexpr auto kOwnerOnly = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
     const QString name = QUuid::createUuid().toString(QUuid::Id128).left(8);
     const QString path = directory + "/paste-" + name + ".png";
     QFile f(path);
-    if (!f.open(QIODevice::WriteOnly) || f.write(png) != png.size()) return {};
+    // NewOnly: never through a file or link already at that name.
+    if (!f.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return {};
+    if (!f.setPermissions(kOwnerOnly) || f.write(png) != png.size()) {
+        f.remove();
+        return {};
+    }
     return path;
 }
 

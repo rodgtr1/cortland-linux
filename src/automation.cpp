@@ -1496,9 +1496,11 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return refuse();
         if (action == "wait_children" && r.contains("pane_id") && isUuid(paneId) && !mayDrive(c, pane(paneId)))
             return refuse();
-        if (action == "show_diff" && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
-        // Opening a file for the person to read: only one in its workspace.
-        if (action == "show_diff" && r.value("old").toString().isEmpty() && r.value("new").toString().isEmpty()) {
+        // A diff for the person to approve, or a file to open: scoped to a pane
+        // it may drive (never unscoped, which would land in front of every
+        // pane), and only for a file in its own workspace.
+        if (action == "show_diff") {
+            if (!isUuid(paneId) || !pane(paneId) || !mayDrive(c, pane(paneId))) return refuse();
             const QString root = sandboxed ? sandboxed->sandboxRoot() : QString();
             const QString path = approval::canonical(r.value("path").toString());
             if (root.isEmpty() || !(path == root || path.startsWith(root + '/'))) return refuse();
@@ -1866,10 +1868,19 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             dir = v->workingDirectory();
         }
         if (restricted) {
-            // Only its own repository's worktrees.
+            // Only its own repository's worktrees, and only where the sandbox
+            // couldn't have written the git config Cortland's git reads
+            // (core.fsmonitor and friends run commands).
             QString error;
             dir = sandboxed && !sandboxed->sandboxRoot().isEmpty() ? confinedDirectory(sandboxed, dir, {}, &error) : QString();
             if (dir.isEmpty()) return c->reply(fail(error.isEmpty() ? QString(kSandboxRefusal) : error));
+            if (!gitConfigProtected(sandboxed))
+                return c->reply(fail("Worktrees can be listed from a sandboxed pane only in the repository it was "
+                                     "started in"));
+            // At the workspace root, not the directory asked for: a .git
+            // planted deeper inside would be a repository with a writable
+            // config of its own.
+            dir = sandboxed->sandboxRoot();
         }
         if (dir.isEmpty()) dir = QDir::currentPath();
         QPointer<IpcConnection> conn(c);

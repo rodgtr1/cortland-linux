@@ -28,15 +28,27 @@ QString subcommandOf(const QStringList& args) {
     return i < args.size() ? args[i] : QString();
 }
 
+// A revision or branch git will read as one, never as an option: a ref name
+// from the repository (origin/HEAD, say) is the repository's to choose.
+bool isRevision(const QString& rev) { return !rev.isEmpty() && !rev.startsWith('-'); }
+
+Error invalidRevision(const QString& rev) {
+    return Error::invalid(QStringLiteral("Not a revision: %1").arg(rev));
+}
+
 // Reads a working-tree file for a synthetic patch, or nullopt when it is
-// missing, too large, or looks binary (a NUL in the first 8000 bytes).
+// missing, not a regular file, too large, or looks binary (a NUL in the
+// first 8000 bytes). Not through a symlink (it could point anywhere outside
+// the repository), and never a FIFO or device, which could block the read
+// or never end.
 std::optional<QString> readableTextForDiff(const QString& path) {
     QFileInfo info(path);
-    if (!info.exists() || info.size() > kMaxDiffFileBytes) return std::nullopt;
+    if (info.isSymLink() || !info.isFile() || info.size() > kMaxDiffFileBytes) return std::nullopt;
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
-    const QByteArray data = f.readAll();
-    if (data.left(8000).contains('\0')) return std::nullopt;
+    // Bounded, in case it grew (or was swapped) since the size was checked.
+    const QByteArray data = f.read(kMaxDiffFileBytes + 1);
+    if (data.size() > kMaxDiffFileBytes || data.left(8000).contains('\0')) return std::nullopt;
     // Lossy, like git output: a Latin-1 file still shows, with U+FFFD for
     // the bytes that are not UTF-8.
     return QString::fromUtf8(data);
@@ -533,7 +545,8 @@ Result<std::optional<QString>> Service::defaultBranch(const QString& root) const
     if (!symbolic.started || symbolic.timedOut) return R::failure(failureOf({"symbolic-ref"}, symbolic));
     if (symbolic.succeeded()) {
         const QString ref = symbolic.out().trimmed();
-        if (!ref.isEmpty()) return R::success(ref.startsWith("origin/") ? ref.mid(7) : ref);
+        const QString branch = ref.startsWith("origin/") ? ref.mid(7) : ref;
+        if (isRevision(branch)) return R::success(branch);
     }
     // Only a local branch that exists, so a diff never names a missing ref.
     for (const QString& candidate : {QStringLiteral("main"), QStringLiteral("master")})
@@ -544,8 +557,9 @@ Result<std::optional<QString>> Service::defaultBranch(const QString& root) const
 }
 
 Result<QList<BranchDiffEntry>> Service::changedFilesAgainstDefaultBranch(const QString& root, const QString& base) const {
+    if (!isRevision(base)) return Result<QList<BranchDiffEntry>>::failure(invalidRevision(base));
     QStringList args{"diff"};
-    args << kNameStatusFlags << "--name-status" << base + "...HEAD";
+    args << kNameStatusFlags << "--name-status" << "--end-of-options" << base + "...HEAD";
     const ProcessResult r = exec(root, args, kDefaultTimeoutMs, false);
     if (!r.succeeded()) return Result<QList<BranchDiffEntry>>::failure(failureOf(args, r));
     QList<BranchDiffEntry> entries = parseNameStatusOutput(r.out());
@@ -606,11 +620,13 @@ Result<QString> Service::stagedDiff(const QString& root, const QStringList& path
 }
 
 Result<QString> Service::diffAgainstCommit(const QString& root, const QString& commit, const QStringList& paths) const {
-    return patch(root, QStringList{"diff"} + kPatchFlags + QStringList{commit}, paths);
+    if (!isRevision(commit)) return Result<QString>::failure(invalidRevision(commit));
+    return patch(root, QStringList{"diff"} + kPatchFlags + QStringList{"--end-of-options", commit}, paths);
 }
 
 Result<QString> Service::diffAgainstDefaultBranch(const QString& root, const QString& base, const QStringList& paths) const {
-    return patch(root, QStringList{"diff"} + kPatchFlags + QStringList{base + "...HEAD"}, paths);
+    if (!isRevision(base)) return Result<QString>::failure(invalidRevision(base));
+    return patch(root, QStringList{"diff"} + kPatchFlags + QStringList{"--end-of-options", base + "...HEAD"}, paths);
 }
 
 Result<QHash<QString, QString>> Service::diffsByPath(const QList<StatusEntry>& entries, const QString& root) const {

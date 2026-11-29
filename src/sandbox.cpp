@@ -35,53 +35,94 @@ const char* const kHomeReadOnly[] = {
 
 // Agent state and auth: read-write, or the agents can't run. (Their
 // configuration inside is mounted back read-only: kAgentConfig.) ~/.cache
-// isn't here: what a sandbox caches is discarded with it, so it can't leave
-// anything behind that a tool outside would load.
+// and ~/.npm aren't here: what a sandbox caches is discarded with it (home is
+// a tmpfs), so it can't leave anything behind, such as a poisoned npx cache
+// entry, that a tool outside would load or run.
 const char* const kHomeReadWrite[] = {
-    ".claude", ".codex", ".pi", ".gemini", ".antigravity", ".npm",
+    ".claude", ".codex", ".pi", ".gemini", ".antigravity",
 };
 
 // Inside the agent folders above: settings, hooks, instructions, skills,
 // plugins and installs, which an agent outside the sandbox would load or
-// run. Read-only.
-const char* const kAgentConfig[] = {
-    ".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md", ".claude/hooks",
-    ".claude/commands", ".claude/agents", ".claude/skills", ".claude/plugins", ".claude/output-styles",
-    ".claude/themes", ".claude/keybindings.json", ".claude/local", ".claude/bin",
-    ".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/prompts", ".codex/rules",
-    ".codex/skills", ".codex/hooks.json", ".codex/packages",
-    ".gemini/settings.json", ".gemini/GEMINI.md", ".gemini/commands", ".gemini/extensions", ".gemini/skills",
-    ".gemini/config/config.json", ".gemini/config/hooks.json", ".gemini/config/mcp_config.json",
-    ".gemini/config/skills", ".gemini/antigravity-cli/settings.json", ".gemini/antigravity-cli/bin",
-    ".gemini/antigravity-cli/builtin", ".gemini/antigravity-cli/updater",
-    ".pi/agent/settings.json", ".pi/agent/extensions", ".pi/agent/skills", ".pi/agent/prompts",
-    ".pi/agent/themes", ".pi/agent/AGENTS.md", ".pi/agent/SYSTEM.md",
+// run. Read-only. One table, so a protected path and its stand-in can't
+// drift apart: a missing one is created first (ensureProtectedPlaceholders)
+// as a file with `content` or a folder, or else the sandbox could create it
+// inside the read-write folder around it. `NoStandIn` is for the few whose
+// mere presence changes what the agent does (an empty SYSTEM.md replaces the
+// system prompt, an AGENTS.override.md hides AGENTS.md, an empty .claude/local
+// looks like a broken local install) or that are installs: those are only
+// protected when they already exist.
+enum class Kind { File, Folder, NoStandIn };
+struct AgentConfig {
+    const char* path;
+    Kind kind;
+    const char* content = "";  // for a File
+};
+const AgentConfig kAgentConfig[] = {
+    // Claude Code.
+    {".claude/settings.json", Kind::File, "{}\n"},
+    {".claude/settings.local.json", Kind::File, "{}\n"},
+    {".claude/CLAUDE.md", Kind::File},
+    {".claude/hooks", Kind::Folder},
+    {".claude/commands", Kind::Folder},
+    {".claude/agents", Kind::Folder},
+    {".claude/skills", Kind::Folder},
+    {".claude/plugins", Kind::Folder},
+    {".claude/output-styles", Kind::Folder},
+    {".claude/themes", Kind::Folder},
+    {".claude/keybindings.json", Kind::NoStandIn},
+    {".claude/local", Kind::NoStandIn},
+    {".claude/bin", Kind::NoStandIn},
+    // Codex.
+    {".codex/config.toml", Kind::File},
+    {".codex/AGENTS.md", Kind::File},
+    {".codex/AGENTS.override.md", Kind::NoStandIn},
+    {".codex/prompts", Kind::Folder},
+    {".codex/rules", Kind::Folder},
+    {".codex/skills", Kind::Folder},
+    {".codex/hooks.json", Kind::File, "{\"hooks\": {}}\n"},
+    {".codex/packages", Kind::NoStandIn},
+    // Gemini and Antigravity's CLI.
+    {".gemini/settings.json", Kind::File, "{}\n"},
+    {".gemini/GEMINI.md", Kind::File},
+    {".gemini/commands", Kind::Folder},
+    {".gemini/extensions", Kind::Folder},
+    {".gemini/skills", Kind::Folder},
+    {".gemini/config/config.json", Kind::NoStandIn},
+    {".gemini/config/hooks.json", Kind::File, "{}\n"},
+    {".gemini/config/mcp_config.json", Kind::File},
+    {".gemini/config/skills", Kind::Folder},
+    {".gemini/antigravity-cli/settings.json", Kind::NoStandIn},
+    {".gemini/antigravity-cli/bin", Kind::NoStandIn},
+    {".gemini/antigravity-cli/builtin", Kind::NoStandIn},
+    {".gemini/antigravity-cli/updater", Kind::NoStandIn},
+    // Antigravity: its settings, hooks, MCP servers and extensions.
+    {".antigravity/settings.json", Kind::File, "{}\n"},
+    {".antigravity/hooks.json", Kind::File, "{}\n"},
+    {".antigravity/mcp_config.json", Kind::File, "{}\n"},
+    {".antigravity/argv.json", Kind::NoStandIn},
+    {".antigravity/extensions", Kind::Folder},
+    {".antigravity/skills", Kind::Folder},
+    // Pi.
+    {".pi/agent/settings.json", Kind::File, "{}\n"},
+    {".pi/agent/extensions", Kind::Folder},
+    {".pi/agent/skills", Kind::Folder},
+    {".pi/agent/prompts", Kind::Folder},
+    {".pi/agent/themes", Kind::Folder},
+    {".pi/agent/AGENTS.md", Kind::File},
+    {".pi/agent/SYSTEM.md", Kind::NoStandIn},
 };
 // Agent folders whose top-level scripts (a status line command, say) are
 // read-only too.
-const char* const kAgentDirs[] = {".claude", ".codex", ".gemini", ".gemini/antigravity-cli", ".pi/agent"};
-
-// Stand-ins created when missing (ensureProtectedPlaceholders): files with
-// their content, and folders.
-struct Placeholder {
-    const char* path;
-    const char* content;  // nullptr for a folder
-};
-const Placeholder kAgentPlaceholders[] = {
-    {".claude/settings.json", "{}\n"}, {".claude/CLAUDE.md", ""},     {".claude/skills", nullptr},
-    {".claude/commands", nullptr},     {".claude/agents", nullptr},   {".claude/output-styles", nullptr},
-    {".codex/config.toml", ""},        {".codex/AGENTS.md", ""},      {".codex/prompts", nullptr},
-    {".codex/skills", nullptr},        {".codex/rules", nullptr},     {".gemini/settings.json", "{}\n"},
-    {".gemini/GEMINI.md", ""},         {".gemini/commands", nullptr},
-    // Hooks and MCP servers that an agent outside would run.
-    {".claude/settings.local.json", "{}\n"}, {".codex/hooks.json", "{\"hooks\": {}}\n"},
-    {".gemini/config/hooks.json", "{}\n"},   {".gemini/config/mcp_config.json", ""},
-    {".gemini/config/skills", nullptr},      {".pi/agent/settings.json", "{}\n"},
-    {".pi/agent/extensions", nullptr},       {".pi/agent/skills", nullptr},
-};
+const char* const kAgentDirs[] = {".claude", ".codex", ".gemini", ".gemini/antigravity-cli", ".pi/agent", ".antigravity"};
 
 // In the workspace: a project's agent settings and hooks, which an agent
 // started there outside the sandbox would load. Read-only when present.
+// Unlike the folders below, a missing one gets no stand-in: an untracked file
+// would show up in `git status`, and a new .envrc makes direnv warn that it
+// is blocked. What's left open is gated outside anyway: direnv runs a new or
+// changed .envrc only after `direnv allow`, and Claude Code asks before
+// starting a project's new .mcp.json servers.
 const char* const kWorkspaceConfig[] = {".mcp.json", ".envrc"};
 // Whole folders of a project's agent configuration (settings, hooks, skills,
 // commands), read-only. A missing one is created empty first
@@ -334,7 +375,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     }
     for (const char* rel : kHomeReadOnly) m.add(home + '/' + QLatin1String(rel), false);
     for (const char* rel : kHomeReadWrite) m.add(home + '/' + QLatin1String(rel), true);
-    for (const char* rel : kAgentConfig) m.protect(home + '/' + QLatin1String(rel));
+    for (const AgentConfig& c : kAgentConfig) m.protect(home + '/' + QLatin1String(c.path));
     for (const char* rel : kAgentDirs) {
         const QDir dir(home + '/' + QLatin1String(rel));
         for (const QFileInfo& f : dir.entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot))
@@ -361,10 +402,15 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     if (mounted && !opts.gitCommonDir.isEmpty() && !within(home, QDir::cleanPath(opts.gitCommonDir))) {
         const QString common = QDir::cleanPath(opts.gitCommonDir);
         addGitDir(m, common);
-        const QString gitDir = gitDirFromFile(workspace);
+        const QString gitDir = QFileInfo(gitDirFromFile(workspace)).canonicalFilePath();
+        const QString canonicalCommon = QFileInfo(common).canonicalFilePath();
         // The worktree's own gitdir, usually inside the common dir's
         // worktrees/ (read-only above): writable again, but not its pointers.
-        if (!gitDir.isEmpty() && QFileInfo(gitDir).isDir() && !within(home, gitDir)) {
+        // Only inside the common dir or the workspace: the .git file is the
+        // workspace's to write, and `gitdir: ~/.ssh` mustn't mount that.
+        const bool contained = within(gitDir, canonicalCommon.isEmpty() ? common : canonicalCommon) ||
+                               within(gitDir, workspace);
+        if (!gitDir.isEmpty() && contained && QFileInfo(gitDir).isDir() && !within(home, gitDir)) {
             m.add(gitDir, true);
             for (const char* rel : {"commondir", "gitdir", "config.worktree"})
                 m.protect(gitDir + '/' + QLatin1String(rel));
@@ -419,7 +465,10 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
             created << path;
         }
     };
-    for (const Placeholder& p : kAgentPlaceholders) make(home + '/' + QLatin1String(p.path), p.content);
+    for (const AgentConfig& c : kAgentConfig) {
+        if (c.kind == Kind::NoStandIn) continue;
+        make(home + '/' + QLatin1String(c.path), c.kind == Kind::File ? c.content : nullptr);
+    }
     const QString workspace = QDir::cleanPath(opts.workspaceRoot);
     if (mountsWorkspace(workspace, home)) {
         for (const char* rel : kWorkspaceConfigDirs) make(workspace + '/' + QLatin1String(rel), nullptr);

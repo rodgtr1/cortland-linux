@@ -101,6 +101,9 @@ QString Record::displayTitle() const {
 }
 
 QStringList Record::resumeArgv() const {
+    // An id read from a session file that looks like an option would be
+    // parsed as one (`--dangerously-skip-permissions`, say): none is run.
+    if (resumeId.isEmpty() || resumeId.startsWith(QLatin1Char('-'))) return {};
     // The verbs differ: Claude and agy take a flag, Codex a subcommand.
     if (agent == Agent::Claude) return {QStringLiteral("claude"), QStringLiteral("--resume"), resumeId};
     if (agent == Agent::Agy) return {QStringLiteral("agy"), QStringLiteral("--conversation"), resumeId};
@@ -380,13 +383,26 @@ QString repoFromCwd(const QString& cwd) {
     return parts.isEmpty() ? QString() : parts.last();
 }
 
+static QString shellQuoted(const QString& word) {
+    // Left bare when nothing in it means anything to a shell, so the common
+    // command reads as typed.
+    static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9/._+\\-@%:,=]+$"));
+    if (plain.match(word).hasMatch()) return word;
+    return QLatin1Char('\'') + QString(word).replace(QLatin1Char('\''), QStringLiteral("'\\''")) + QLatin1Char('\'');
+}
+
 QString buildResumeCommand(Agent agent, const QString& resumeId, const QString& cwd) {
+    // The cwd and id come from session files on disk: pasted into a shell,
+    // neither may run anything or pass as an option.
+    if (resumeId.isEmpty() || resumeId.startsWith(QLatin1Char('-'))) return {};
     const QString verb = agent == Agent::Claude ? QStringLiteral("claude --resume")
                          : agent == Agent::Agy  ? QStringLiteral("agy --conversation")
                                                 : QStringLiteral("codex resume");
+    const QString command = verb + QLatin1Char(' ') + shellQuoted(resumeId);
     // With no known cwd the person has to cd there themselves.
-    if (cwd.isEmpty()) return verb + QLatin1Char(' ') + resumeId;
-    return QStringLiteral("cd %1 && %2 %3").arg(cwd, verb, resumeId);
+    if (cwd.isEmpty()) return command;
+    const QString cd = cwd.startsWith(QLatin1Char('-')) ? QStringLiteral("cd -- ") : QStringLiteral("cd ");
+    return cd + shellQuoted(cwd) + QStringLiteral(" && ") + command;
 }
 
 std::optional<Record> parseClaudeSession(const QString& path) {
@@ -875,8 +891,16 @@ QString gitBranch(const QString& cwd) {
     QProcess p;
     p.setStandardInputFile(QProcess::nullDevice());
     p.setStandardErrorFile(QProcess::nullDevice());
-    p.start(QStringLiteral("git"), {QStringLiteral("-C"), cwd, QStringLiteral("rev-parse"),
-                                    QStringLiteral("--abbrev-ref"), QStringLiteral("HEAD")});
+    // The cwd is any directory a session ran in: a repository there mustn't
+    // run its fsmonitor hook, or ask for credentials.
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+    env.insert(QStringLiteral("GIT_ASKPASS"), QString());
+    env.insert(QStringLiteral("SSH_ASKPASS"), QString());
+    p.setProcessEnvironment(env);
+    p.start(QStringLiteral("git"), {QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("-C"),
+                                    cwd, QStringLiteral("rev-parse"), QStringLiteral("--abbrev-ref"),
+                                    QStringLiteral("HEAD")});
     if (!p.waitForFinished(2000)) {
         p.kill();
         p.waitForFinished(1000);

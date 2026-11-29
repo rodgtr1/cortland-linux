@@ -33,15 +33,13 @@ static bool isExecutable(const QString& path) {
 }
 
 QString executable(const Tool& tool, const QString& filePath, const QString& searchPath) {
-    if (tool.name == "prettier") {
-        QDir dir = QFileInfo(filePath).absoluteDir();
-        while (true) {
-            const QString local = dir.filePath("node_modules/.bin/prettier");
-            if (isExecutable(local)) return local;
-            if (dir.isRoot() || !dir.cdUp()) break;
-        }
-    }
+    // Only from the search path, for every tool: a repository's own
+    // node_modules/.bin/prettier is whatever the repository (or a package it
+    // installed) put there, and formatting a file must not run it. Relative
+    // entries ("." or "bin") are skipped for the same reason.
+    Q_UNUSED(filePath);
     for (const QString& entry : searchPath.split(':', Qt::SkipEmptyParts)) {
+        if (!QDir::isAbsolutePath(entry)) continue;
         const QString candidate = QDir(entry).filePath(tool.name);
         if (isExecutable(candidate)) return candidate;
     }

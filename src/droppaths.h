@@ -17,9 +17,14 @@ QString quoted(const QString& path);
 // (as iTerm2 and Ghostty do) so a second drop is a separate argument.
 QString typedText(const QStringList& paths);
 
-// The folder pasted images go in: <temp>/cortland-pastes.
+// The folder pasted images go in, private to this user:
+// $XDG_RUNTIME_DIR/cortland/pastes (else the cache folder).
 QString pasteDirectory();
-// Writes `png` there as paste-<8 hex>.png; the path, or empty on failure.
+// Creates `directory` if needed and makes it owner-only; false if it can't,
+// or it is a link or someone else's.
+bool ensurePrivateDirectory(const QString& directory);
+// Writes `png` there as paste-<8 hex>.png, a new file readable only by its
+// owner in a folder only the owner can enter; the path, or empty on failure.
 QString storePng(const QByteArray& png, const QString& directory = pasteDirectory());
 // Deletes pastes older than `maxAgeSeconds` (a day by default), so they
 // never pile up; run once at launch. Returns how many went.

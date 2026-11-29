@@ -14,7 +14,9 @@ class QSocketNotifier;
 class IpcConnection : public QObject {
     Q_OBJECT
 public:
-    IpcConnection(int fd, QObject* parent);
+    // `requestTimeoutMs`: how long the client has to send its request line
+    // before it's dropped; 0 for no limit.
+    IpcConnection(int fd, QObject* parent, int requestTimeoutMs = 0);
     ~IpcConnection() override;
 
     // Sends one reply line and closes.
@@ -56,8 +58,8 @@ private:
     QByteArray m_buffer;
     bool m_gotRequest = false;
     bool m_streaming = false;
-    bool m_tooLarge = false;
     class QTimer* m_hangupTimer = nullptr;
+    class QTimer* m_deadline = nullptr;
 };
 
 // Cortland's control socket (docs/protocol.md §1): AF_UNIX at
@@ -72,6 +74,15 @@ public:
 
     bool listen();
     QString path() const { return m_path; }
+    // Connections open at once; more are refused (closed on accept).
+    static constexpr int kDefaultMaxConnections = 256;
+    // Time a client has to send its request line.
+    static constexpr int kDefaultRequestTimeoutMs = 30000;
+    void setLimits(int maxConnections, int requestTimeoutMs) {
+        m_maxConnections = maxConnections;
+        m_requestTimeoutMs = requestTimeoutMs;
+    }
+    int connectionCount() const { return m_connections; }
 
 signals:
     void request(IpcConnection* connection, const QByteArray& line);
@@ -83,4 +94,7 @@ private:
     bool m_restricted = false;
     int m_fd = -1;
     QSocketNotifier* m_notifier = nullptr;
+    int m_connections = 0;
+    int m_maxConnections = kDefaultMaxConnections;
+    int m_requestTimeoutMs = kDefaultRequestTimeoutMs;
 };

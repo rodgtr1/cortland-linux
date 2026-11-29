@@ -149,6 +149,7 @@ void SessionRecallModel::resume(int row, const QString& fallbackCwd) {
     if (row < 0 || row >= m_shown.size()) return;
     const Record& r = m_shown[row].record;
     const ResumeCommand c = SessionIndex::resumeCommand(r);
+    if (c.argv.isEmpty()) return;  // an id that can't be resumed safely
     emit resumeRequested(c.workingDirectory.isEmpty() ? fallbackCwd : c.workingDirectory, c.argv, QString());
 }
 

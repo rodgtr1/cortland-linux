@@ -31,6 +31,19 @@ void scopeToSelf() {
 #endif
 }
 
+// Runs in the forked child: closes every descriptor but stdio, so nothing
+// the app has open (other panes' pty masters, the control socket, files)
+// leaks into the shell. close_range() when the kernel has it, else a loop
+// bounded by the descriptor limit.
+void closeInheritedFds() {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) return;
+#endif
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 65536) max = 65536;
+    for (int fd = 3; fd < max; ++fd) close(fd);
+}
+
 } // namespace
 
 bool Pty::canScopeToSelf() {
@@ -90,11 +103,15 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
         // Children start with default signal handling, whatever Qt set up.
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        closeInheritedFds();
         if (m_scoped) scopeToSelf();
         execvp(argv[0], argv.data());
         _exit(127);
     }
     m_pid = pid;
+    // Other panes' children must not inherit this master: it would keep the
+    // pty open after this pane closes and let them read and type into it.
+    fcntl(m_fd, F_SETFD, fcntl(m_fd, F_GETFD) | FD_CLOEXEC);
     fcntl(m_fd, F_SETFL, fcntl(m_fd, F_GETFL) | O_NONBLOCK);
     m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
     connect(m_notifier, &QSocketNotifier::activated, this, &Pty::onReadable);

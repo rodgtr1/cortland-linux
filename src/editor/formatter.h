@@ -28,10 +28,10 @@ struct Outcome {
 // The formatters to try for an extension (lowercased), in order; empty
 // when the editor has none for that file type.
 QList<Tool> tools(const QString& extension);
-// Where `tool` lives for the file at `filePath`: on `searchPath`, except
-// that Prettier first looks in the nearest node_modules/.bin above the file
-// (the project's pinned Prettier wins). Only Prettier: a cloned repository
-// could otherwise ship its own `gofmt` and have it run on Format.
+// Where `tool` lives for the file at `filePath`: on `searchPath` (absolute
+// entries only), never inside the project, not even Prettier in its
+// node_modules/.bin: a cloned repository could otherwise ship its own
+// formatter and have it run on Format.
 QString executable(const Tool& tool, const QString& filePath, const QString& searchPath);
 // Runs the file's formatter over `text`.
 Outcome format(const QString& text, const QString& filePath, const QString& searchPath);

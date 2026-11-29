@@ -630,20 +630,25 @@ private slots:
         QVERIFY(formatter::tools("c").isEmpty());
     }
 
-    void projectPrettierWins() {
+    // A repository's node_modules/.bin is its own code: formatting never
+    // runs it, only a Prettier on the search path.
+    void projectPrettierIsNotRun() {
         QTemporaryDir dir;
         QDir().mkpath(dir.path() + "/proj/node_modules/.bin");
         QDir().mkpath(dir.path() + "/proj/src");
         QDir().mkpath(dir.path() + "/bin");
         writeTool(dir.path() + "/proj/node_modules/.bin", "prettier", "cat");
-        writeTool(dir.path() + "/bin", "prettier", "cat");
         writeTool(dir.path() + "/proj/node_modules/.bin", "gofmt", "cat");
         const QString file = dir.path() + "/proj/src/a.ts";
-        QCOMPARE(formatter::executable(formatter::tools("ts").first(), file, dir.path() + "/bin"),
-                 dir.path() + "/proj/node_modules/.bin/prettier");
-        // Only Prettier is looked up in the project.
+        const formatter::Tool prettier = formatter::tools("ts").first();
+        QCOMPARE(formatter::executable(prettier, file, dir.path() + "/bin"), QString());
+        QCOMPARE(formatter::format("x\n", file, dir.path() + "/bin").kind, formatter::Outcome::NoFormatter);
+        writeTool(dir.path() + "/bin", "prettier", "cat");
+        QCOMPARE(formatter::executable(prettier, file, dir.path() + "/bin"), dir.path() + "/bin/prettier");
         QCOMPARE(formatter::executable(formatter::tools("go").first(), dir.path() + "/proj/a.go", dir.path() + "/bin"),
                  QString());
+        // A relative search path entry isn't followed either.
+        QCOMPARE(formatter::executable(prettier, file, "proj/node_modules/.bin"), QString());
     }
 
     void formatRunsTheTool() {

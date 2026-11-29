@@ -9,8 +9,10 @@
 #include <QStandardPaths>
 #include <QtTest>
 #include <QRandomGenerator>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <atomic>
 #include <thread>
 #include <unistd.h>
 
@@ -21,6 +23,8 @@
 #include "textdiff.h"
 #include "boxdrawing.h"
 #include "droppaths.h"
+#include "ipcserver.h"
+#include "ptyprocess.h"
 #include "streamscanner.h"
 #include "config.h"
 #include "handoff.h"
@@ -652,6 +656,132 @@ private slots:
         QVERIFY(desk.sessionAutoApprove());
     }
 
+    // --- pty --------------------------------------------------------------------------
+
+    // A pane's shell gets stdio and nothing else: not a descriptor the app
+    // left inheritable, and not another pane's pty master.
+    void ptyChildInheritsOnlyStdio() {
+        const int leaked = ::open("/dev/null", O_RDONLY);  // no O_CLOEXEC
+        QVERIFY(leaked > 2);
+        Pty first;
+        QVERIFY(first.start("/bin/sh", {"-c", "sleep 5"}, QDir::tempPath(), {}, 80, 24, 0, 0));
+        QVERIFY(fcntl(first.fd(), F_GETFD) & FD_CLOEXEC);
+        Pty second;
+        QByteArray out;
+        connect(&second, &Pty::output, this, [&](const QByteArray& d) { out += d; });
+        QSignalSpy done(&second, &Pty::finished);
+        const QString probe = QStringLiteral("for fd in %1 %2; do [ -e /proc/self/fd/$fd ] && echo LEAK$fd; done; echo END")
+                                  .arg(leaked)
+                                  .arg(first.fd());
+        QVERIFY(second.start("/bin/sh", {"-c", probe}, QDir::tempPath(), {}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(out.contains("END"), 5000);
+        QVERIFY2(!out.contains("LEAK"), out.constData());
+        ::close(leaked);
+    }
+
+    // --- control socket ---------------------------------------------------------------
+
+    static int connectTo(const QString& path) {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray p = QFile::encodeName(path);
+        memcpy(addr.sun_path, p.constData(), size_t(p.size()));
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    }
+
+    // Reads until EOF (or nothing for a while), pumping the event loop.
+    static QByteArray drain(int fd, int timeoutMs = 5000) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        QByteArray got;
+        QElapsedTimer clock;
+        clock.start();
+        while (clock.elapsed() < timeoutMs) {
+            char buf[4096];
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            if (n > 0) got.append(buf, n);
+            else if (n == 0) break;
+            else if (errno != EAGAIN && errno != EINTR) break;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
+        return got;
+    }
+
+    // A request line split across reads is put back together, and one that
+    // grows past the limit is refused at once, before its newline arrives.
+    void ipcRequestsAreBounded() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/s.sock");
+        QVERIFY(server.listen());
+        QList<QByteArray> lines;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray& line) {
+            lines << line;
+            c->reply({{"ok", true}});
+        });
+
+        int fd = connectTo(server.path());
+        QVERIFY(fd >= 0);
+        QCOMPARE(::send(fd, "{\"a\"", 4, MSG_NOSIGNAL), ssize_t(4));
+        QTest::qWait(50);
+        QCOMPARE(::send(fd, ":1}\nrest", 9, MSG_NOSIGNAL), ssize_t(9));
+        QVERIFY(drain(fd).contains("\"ok\":true"));
+        ::close(fd);
+        QCOMPARE(lines, QList<QByteArray>{"{\"a\":1}"});
+
+        // 17 MiB with no newline: an error comes back while it's still
+        // being sent, and no request is ever handed on.
+        fd = connectTo(server.path());
+        QVERIFY(fd >= 0);
+        std::atomic<qint64> sent{0};
+        std::thread writer([fd, &sent] {
+            const QByteArray chunk(64 * 1024, 'x');
+            while (sent < 17 * 1024 * 1024) {
+                const ssize_t n = ::send(fd, chunk.constData(), size_t(chunk.size()), MSG_NOSIGNAL);
+                if (n <= 0) return;
+                sent += n;
+            }
+        });
+        QByteArray reply;
+        QElapsedTimer clock;
+        clock.start();
+        while (!reply.contains('\n') && clock.elapsed() < 10000) {
+            char buf[4096];
+            const ssize_t n = ::recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+            if (n > 0) reply.append(buf, n);
+            if (n == 0) break;
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        }
+        ::shutdown(fd, SHUT_RDWR);
+        writer.join();
+        ::close(fd);
+        QVERIFY2(reply.contains("exceeds maximum size"), reply.constData());
+        QCOMPARE(lines.size(), 1);
+    }
+
+    // Idle clients are dropped, and only so many may be connected at once.
+    void ipcConnectionsAreLimited() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/s.sock");
+        server.setLimits(2, 200);
+        QVERIFY(server.listen());
+        const int a = connectTo(server.path());
+        const int b = connectTo(server.path());
+        QTRY_COMPARE(server.connectionCount(), 2);
+        // A third is closed on accept.
+        const int c = connectTo(server.path());
+        QVERIFY(c >= 0);
+        QCOMPARE(drain(c, 2000), QByteArray());
+        QCOMPARE(server.connectionCount(), 2);
+        // Neither sent a request in time: both are let go.
+        QTRY_COMPARE_WITH_TIMEOUT(server.connectionCount(), 0, 3000);
+        QCOMPARE(drain(a, 1000), QByteArray());
+        for (int fd : {a, b, c}) ::close(fd);
+    }
+
     // --- dropped files and pasted images ---------------------------------------------------
 
     void dropPathsAreQuotedForTheShell() {
@@ -681,7 +811,40 @@ private slots:
         QVERIFY(!QFile::exists(a));
         QVERIFY(QFile::exists(b));
         QCOMPARE(droppaths::pruneOld(dir.path() + "/missing"), 0);
-        QVERIFY(droppaths::pasteDirectory().endsWith("/cortland-pastes"));
+        // Private to this user, not a shared /tmp folder.
+        const QString pastes = droppaths::pasteDirectory();
+        QVERIFY(pastes.endsWith("/cortland/pastes"));
+        QVERIFY2(!pastes.startsWith(QDir::tempPath() + "/"), qPrintable(pastes));
+        // Not even when $XDG_RUNTIME_DIR is unset (Qt's fallback is in /tmp).
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR");
+        qunsetenv("XDG_RUNTIME_DIR");
+        const QString unset = droppaths::pasteDirectory();
+        if (!runtime.isEmpty()) qputenv("XDG_RUNTIME_DIR", runtime);
+        QVERIFY(unset.endsWith("/cortland/pastes"));
+        QVERIFY2(!unset.startsWith(QDir::tempPath() + "/"), qPrintable(unset));
+    }
+
+    // The folder is owner-only and each paste a new owner-only file, never
+    // written through something already at its name.
+    void pastedImagesArePrivate() {
+        QTemporaryDir dir;
+        const QString folder = dir.path() + "/pastes";
+        QDir().mkpath(folder);
+        QFile::setPermissions(folder, QFileDevice::Permissions(0x7777));  // world-writable to start
+        const QString a = droppaths::storePng("\x89PNG fake", folder);
+        QVERIFY(!a.isEmpty());
+        const auto owner = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+        QCOMPARE(QFileInfo(a).permissions() & ~(QFileDevice::ReadUser | QFileDevice::WriteUser), owner);
+        const QFileDevice::Permissions folderPerms = QFileInfo(folder).permissions();
+        QVERIFY(!(folderPerms & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                                 QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther)));
+        QVERIFY(droppaths::ensurePrivateDirectory(dir.path() + "/fresh/pastes"));
+        QCOMPARE(QFileInfo(dir.path() + "/fresh/pastes").permissions() & 0x0077, QFileDevice::Permissions());
+        // A folder that is a link is refused, not followed.
+        QDir().mkpath(dir.path() + "/elsewhere");
+        QVERIFY(QFile::link(dir.path() + "/elsewhere", dir.path() + "/linked"));
+        QVERIFY(droppaths::storePng("\x89PNG", dir.path() + "/linked").isEmpty());
+        QVERIFY(QDir(dir.path() + "/elsewhere").isEmpty());
     }
 
     // --- session --------------------------------------------------------------------------
@@ -1623,6 +1786,77 @@ private slots:
         QVERIFY(Sandbox::ensureProtectedPlaceholders(o).isEmpty());
     }
 
+    // Every protected agent path either gets a stand-in or is one whose mere
+    // presence would change the agent; ~/.npm stays out; ~/.antigravity's
+    // configuration is protected; the workspace gets no stand-in files.
+    void sandboxStandInsMatchProtectedConfig() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = dir.path() + "/proj";
+        for (const char* d : {"/.claude", "/.codex", "/.gemini/config", "/.gemini/antigravity-cli", "/.pi/agent",
+                              "/.antigravity", "/.npm/_npx"})
+            QDir().mkpath(home + d);
+        QDir().mkpath(ws + "/.git");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        const QStringList created = Sandbox::ensureProtectedPlaceholders(o);
+        for (const char* p : {"/.claude/hooks", "/.claude/plugins", "/.claude/themes", "/.gemini/extensions",
+                              "/.gemini/skills", "/.pi/agent/AGENTS.md", "/.pi/agent/prompts", "/.antigravity/hooks.json",
+                              "/.antigravity/settings.json", "/.antigravity/mcp_config.json", "/.antigravity/extensions"})
+            QVERIFY2(created.contains(home + p), p);
+        // Never created: their presence alone changes what the agent does.
+        for (const char* p : {"/.pi/agent/SYSTEM.md", "/.codex/AGENTS.override.md", "/.claude/local",
+                              "/.claude/keybindings.json", "/.gemini/antigravity-cli/bin"})
+            QVERIFY2(!QFileInfo::exists(home + p), p);
+        // A workspace .mcp.json or .envrc would show in git status (and trip
+        // direnv): protected only when present.
+        QVERIFY(!QFileInfo::exists(ws + "/.mcp.json"));
+        QVERIFY(!QFileInfo::exists(ws + "/.envrc"));
+        const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+        const QString joined = args.join(' ');
+        // Whatever was created is mounted read-only.
+        for (const QString& p : created)
+            QVERIFY2(joined.contains("--ro-bind " + p + " " + p), qPrintable(p));
+        QVERIFY(joined.contains("--bind " + home + "/.antigravity " + home + "/.antigravity"));
+        // A sandbox's npm cache is its own tmpfs one, never the real ~/.npm.
+        QVERIFY(!joined.contains(home + "/.npm"));
+        write(ws + "/.envrc", "use flake\n");
+        QVERIFY(Sandbox::buildArgs("/bin/sh", {}, o).join(' ').contains("--ro-bind " + ws + "/.envrc " + ws + "/.envrc"));
+    }
+
+    // A linked worktree's .git file is the workspace's to write: its gitdir
+    // is mounted read-write only inside the common dir or the workspace.
+    void sandboxWorktreeGitDirMustBeContained() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home";
+        const QString ws = base + "/wt";
+        const QString common = base + "/repo/.git";
+        const QString secret = base + "/secret";
+        for (const QString& d : {home, ws, common + "/objects", common + "/worktrees/wt", secret}) QDir().mkpath(d);
+        write(common + "/HEAD", "ref: refs/heads/main\n");
+        write(secret + "/commondir", (common + "\n").toUtf8());
+        write(ws + "/.git", ("gitdir: " + secret + "\n").toUtf8());
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        o.gitCommonDir = common;
+        QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY(joined.contains("--bind " + common + " " + common));
+        QVERIFY2(!joined.contains(secret), qPrintable(joined));
+        // Through a link inside the common dir that leads out: still refused.
+        QVERIFY(QFile::link(secret, common + "/worktrees/escape"));
+        write(ws + "/.git", ("gitdir: " + common + "/worktrees/escape\n").toUtf8());
+        joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY(!joined.contains("--bind " + secret));
+        QVERIFY(!joined.contains("--bind " + common + "/worktrees/escape"));
+        // The real one, inside the common dir, is writable.
+        write(ws + "/.git", ("gitdir: " + common + "/worktrees/wt\n").toUtf8());
+        joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY(joined.contains("--bind " + common + "/worktrees/wt " + common + "/worktrees/wt"));
+    }
+
     // Nested repositories and submodules keep their config and hooks
     // read-only too: Cortland runs git in them.
     void sandboxProtectsNestedGitDirs() {
@@ -1840,6 +2074,10 @@ private slots:
         commit.start("git", {"commit", "-qam", "change"});
         commit.waitForFinished();
         QCOMPARE(worktree::commitsAhead(repo, "main", "feat/x"), 1);
+        // A name that git would take as an option counts nothing, runs nothing.
+        QCOMPARE(worktree::commitsAhead(repo, "--output=" + repo + "/x", "feat/x"), 0);
+        QCOMPARE(worktree::commitsAhead(repo, "main", "-p"), 0);
+        QVERIFY(!QFileInfo::exists(repo + "/x"));
         // The same count for every branch from one call.
         const QHash<QString, int> aheadOf = worktree::commitsAheadOf(repo, "main");
         QCOMPARE(aheadOf.value("feat/x"), 1);

@@ -28,6 +28,8 @@ HEADERS += \
     ../src/keymap.h \
     ../src/terminalcore.h \
     ../src/droppaths.h \
+    ../src/ipcserver.h \
+    ../src/ptyprocess.h \
     ../src/theme.h \
     ../src/translator.h \
     ../src/worktrees.h \
@@ -58,6 +60,8 @@ SOURCES += \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \
     ../src/droppaths.cpp \
+    ../src/ipcserver.cpp \
+    ../src/ptyprocess.cpp \
     ../src/theme.cpp \
     ../src/translator.cpp \
     ../src/worktrees.cpp \

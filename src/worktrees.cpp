@@ -365,7 +365,9 @@ Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly)
 
 int commitsAhead(const QString& directory, const QString& target, const QString& branch) {
     if (target.isEmpty() || branch.isEmpty() || target == branch) return 0;
-    const Git g = git(directory, {"rev-list", "--count", target + ".." + branch});
+    // Names that git would read as options aren't branches.
+    if (target.startsWith('-') || branch.startsWith('-')) return 0;
+    const Git g = git(directory, {"rev-list", "--count", "--end-of-options", target + ".." + branch});
     if (!g.ok) return 0;
     bool ok = false;
     const int n = g.out.trimmed().toInt(&ok);
@@ -440,7 +442,7 @@ Result<QString> merge(const QString& branch, const QString& directory) {
         return Result<QString>::fail(
             QStringLiteral("Nothing to merge: '%1' has no new commits ahead of '%2'.").arg(branch, targetRef));
     }
-    const Git g = git(primary, {"merge", "--no-stat", branch});
+    const Git g = git(primary, {"merge", "--no-stat", "--end-of-options", branch});
     if (!g.ok) {
         git(primary, {"merge", "--abort"});
         return Result<QString>::fail(trimmedOr(g.out + "\n" + g.err, "git merge failed"));
