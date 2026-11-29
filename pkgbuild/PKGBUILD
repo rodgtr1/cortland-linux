@@ -62,15 +62,29 @@ sha256sums=(
 )
 
 prepare() {
-  mkdir -p "$srcdir/cortland/pkgbuild"
-  cp -au "$startdir/../cortland.pro" \
-         "$startdir/../mise.toml" \
-         "$startdir/../LICENSE" \
-         "$startdir/../bin" \
-         "$startdir/../src" \
-         "$startdir/../tools" \
-         "$srcdir/cortland/"
-  cp -au "$srcdir/cortland.png" "$srcdir/cortland/pkgbuild/"
+  local dst="$srcdir/cortland"
+  mkdir -p "$dst/pkgbuild"
+  # Exact copy of tracked inputs; build/ and third_party/ survive for incremental builds.
+  rm -rf "$dst/src" "$dst/tools" "$dst/bin"
+  cp -a "$startdir/../cortland.pro" \
+        "$startdir/../mise.toml" \
+        "$startdir/../LICENSE" \
+        "$startdir/../bin" \
+        "$startdir/../src" \
+        "$startdir/../tools" \
+        "$dst/"
+  cp -a "$srcdir/cortland.png" "$dst/pkgbuild/"
+
+  # Rebuild vendored libs automatically if their pinned inputs change.
+  local stamp
+  stamp="$(sha256sum "$startdir/../bin/fetch-ghostty-vt" \
+                     "$startdir/../bin/fetch-tree-sitter-grammars" \
+                     "$startdir/../mise.toml" | sha256sum | cut -d' ' -f1)"
+  if [ "$(cat "$dst/third_party/.stamp" 2>/dev/null)" != "$stamp" ]; then
+    rm -rf "$dst/third_party"
+    mkdir -p "$dst/third_party"
+    echo "$stamp" > "$dst/third_party/.stamp"
+  fi
 }
 
 build() {
