@@ -568,12 +568,31 @@ Item {
         property var row: null
         property string message: ""
         property bool force: false
+        property bool checking: false
+        // Opens at once and fills in when the status read (off the GUI
+        // thread) comes back; Remove waits for it.
         function ask(r) {
             row = r
-            const check = worktreeModel.removeCheck(r.path, r.branch, r.hasPane)
-            message = check.message
-            force = check.force
+            checking = true
+            force = false
+            message = qsTr("Checking '%1'…").arg(r.branch)
+            worktreeModel.removeCheck(r.path, r.branch, r.hasPane)
             open()
+            syncOkButton()
+        }
+        function syncOkButton() {
+            const ok = standardButton(Dialog.Ok)
+            if (ok) ok.enabled = !checking
+        }
+        Connections {
+            target: worktreeModel
+            function onRemoveChecked(check) {
+                if (!removeDialog.row || check.path !== removeDialog.row.path || check.branch !== removeDialog.row.branch) return
+                removeDialog.message = check.message
+                removeDialog.force = check.force
+                removeDialog.checking = false
+                removeDialog.syncOkButton()
+            }
         }
         parent: Overlay.overlay
         anchors.centerIn: parent
@@ -590,8 +609,9 @@ Item {
         onAboutToShow: {
             standardButton(Dialog.Ok).text = qsTr("Remove Anyway")
             standardButton(Dialog.Apply).text = qsTr("Open Diff")
+            syncOkButton()
         }
         onApplied: { close(); win.openChanges(row.path, {}) }
-        onAccepted: worktreeModel.remove(row.branch, force)
+        onAccepted: if (!checking) worktreeModel.remove(row.branch, force)
     }
 }

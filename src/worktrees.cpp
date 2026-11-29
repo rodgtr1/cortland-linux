@@ -684,9 +684,19 @@ void WorktreeModel::prune() {
                     });
 }
 
-QVariantMap WorktreeModel::removeCheck(const QString& path, const QString& name, bool hasPane) const {
-    const auto summary = worktree::statusSummary(path);
-    return {{"message", worktree::removeMessage(name, summary, hasPane)}, {"force", !summary || !summary->clean()}};
+void WorktreeModel::removeCheck(const QString& path, const QString& name, bool hasPane) {
+    auto* watcher = new QFutureWatcher<QVariantMap>(this);
+    connect(watcher, &QFutureWatcher<QVariantMap>::finished, this, [this, watcher] {
+        emit removeChecked(watcher->result());
+        watcher->deleteLater();
+    });
+    watcher->setFuture(QtConcurrent::run([path, name, hasPane] {
+        const auto summary = worktree::statusSummary(path);
+        return QVariantMap{{"path", path},
+                           {"branch", name},
+                           {"message", worktree::removeMessage(name, summary, hasPane)},
+                           {"force", !summary || !summary->clean()}};
+    }));
 }
 
 void WorktreeModel::checkMerge(const QString& path, const QString& branch, const QString& target) {

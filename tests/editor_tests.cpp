@@ -591,6 +591,65 @@ private slots:
         QCOMPARE(doc.text(), QString("// agent\n// x\npackage a\n"));
     }
 
+    // edit()'s points come from the line table it keeps, and match a scan of
+    // the text after every kind of edit.
+    void treeSitterLineTableFollowsEdits() {
+        auto scan = [](const QString& text, int offset) {
+            syntax::TreeSitterDocument::Point p;
+            for (int i = 0; i < offset; ++i)
+                if (text[i] == u'\n') {
+                    ++p.row;
+                    p.column = 0;
+                } else {
+                    ++p.column;
+                }
+            return p;
+        };
+        syntax::TreeSitterDocument doc(syntax::grammarFor("py"));
+        doc.reset("def a():\n    return 1\n\nx = 'é'\n");
+        QRandomGenerator rng(42);
+        const QStringList pieces{"\n", "ab", "\n\n", "x\ny", "", "    ", "# c\n", "é\n"};
+        for (int round = 0; round < 300; ++round) {
+            const int size = int(doc.text().size());
+            const int at = int(rng.bounded(size + 1));
+            const int removed = int(rng.bounded(std::min(size - at, 6) + 1));
+            doc.edit(at, removed, pieces[int(rng.bounded(int(pieces.size())))]);
+            const QString& text = doc.text();
+            for (int o = 0; o <= text.size(); ++o)
+                if (doc.pointAt(o) != scan(text, o))
+                    QFAIL(qPrintable(QStringLiteral("round %1 offset %2").arg(round).arg(o)));
+        }
+        // The incremental parse still matches a fresh one.
+        syntax::TreeSitterDocument fresh(syntax::grammarFor("py"));
+        fresh.reset(doc.text());
+        QCOMPARE(doc.spans(0, int(doc.text().size())), fresh.spans(0, int(fresh.text().size())));
+    }
+
+    // Reload has open()'s size limit: a file grown past it is refused and
+    // the buffer is left as it was.
+    void reloadRefusesAnOversizeFile() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "small\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        doc.setLiveReload(false);
+        {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QByteArray line(1023, 'x');
+            for (qint64 i = 0; i <= editorfile::kMaxFileSize / 1024; ++i) f.write(line + '\n');
+        }
+        QVERIFY(QFileInfo(path).size() > editorfile::kMaxFileSize);
+        QVERIFY(!doc.reload());
+        QCOMPARE(doc.text(), QString("small\n"));
+        writeFile(path, "back\n");
+        QVERIFY(doc.reload());
+        QCOMPARE(doc.text(), QString("back\n"));
+    }
+
     void liveReloadAsksAboutADirtyBuffer() {
         QTemporaryDir dir;
         const QString path = dir.path() + "/a.txt";

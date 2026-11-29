@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
 // Preferences → Integrations: the optional desktop pieces, each offered only
 // where it applies and installed only when the person asks. Nothing here
@@ -34,6 +35,8 @@ class Integrations : public QObject {
     Q_PROPERTY(bool offerPending READ offerPending NOTIFY changed)
     // Whether any integration applies here (for the palette entry).
     Q_PROPERTY(bool anyAvailable READ anyAvailable NOTIFY changed)
+    // An Add to Bar or Remove is running Omarchy's commands.
+    Q_PROPERTY(bool barWidgetBusy READ barWidgetBusy NOTIFY changed)
 
 public:
     // `home` and `ctlPath` are for tests; by default the real home and the
@@ -52,6 +55,7 @@ public:
     QString message() const { return m_message; }
     bool offerPending() const;
     bool anyAvailable() const { return m_omarchyShell || m_waybar || m_hyprland || m_terminalChooser; }
+    bool barWidgetBusy() const { return m_barWidgetBusy; }
 
     static inline const QString kDesktopId = QStringLiteral("cortland.desktop");
     static inline const QString kPluginId = QStringLiteral("cortland.agents");
@@ -61,11 +65,26 @@ public:
 
     // Looks again at what is installed and running.
     Q_INVOKABLE void refresh();
+    // Writes the plugin, then (without blocking: Omarchy's commands run in
+    // the background, each killed after commandTimeout()) asks the shell to
+    // rescan and enable it, retrying while the rescan settles. Returns false
+    // when it couldn't start (files unwritable, or already busy);
+    // barWidgetFinished reports the outcome, at once when no commands run.
     Q_INVOKABLE bool installBarWidget();
+    // Disables the plugin, then removes its files and rescans; the same
+    // contract as installBarWidget.
     Q_INVOKABLE bool removeBarWidget();
     // An installed widget gets this build's files (and cortland-ctl's path);
-    // returns whether anything changed. Called at launch.
+    // returns whether anything changed. Called at launch; the rescan that
+    // follows runs in the background.
     bool refreshBarWidget();
+    // For tests: run Omarchy's commands (found on PATH) even with a test
+    // home, and how long each may take.
+    void setRunsCommands(bool on) { m_runsCommands = on; }
+    void setCommandTimeout(int ms) { m_commandTimeoutMs = ms; }
+    int commandTimeout() const { return m_commandTimeoutMs; }
+    static constexpr int kEnableAttempts = 20;
+    static constexpr int kEnableRetryMs = 250;
     Q_INVOKABLE bool makeDefaultTerminal();
     // Remembers that the card was answered, so it never comes back.
     Q_INVOKABLE void dismissOffer();
@@ -80,12 +99,19 @@ public:
 
 signals:
     void changed();
+    void barWidgetFinished(bool ok);
 
 private:
     bool writePlugin();
-    // Runs an Omarchy command (when Omarchy is here): its exit code, -1 when
-    // it didn't finish, 0 when there's no Omarchy; `output` gets what it said.
-    int runOmarchy(const QStringList& args, QString* output = nullptr);
+    // Runs an Omarchy command in the background (when Omarchy is here) and
+    // calls `done` with its exit code (-1 when it failed to start, crashed or
+    // was killed for taking too long; 0 at once when there's no Omarchy) and
+    // what it said.
+    using CommandDone = std::function<void(int code, const QString& output)>;
+    void runOmarchy(const QStringList& args, CommandDone done = {});
+    bool runsCommands() const { return m_omarchyShell && m_runsCommands; }
+    void tryEnable(int attempt);
+    void finishBarWidget(bool ok, const QString& error, const QString& message);
     void setResult(const QString& error, const QString& message);
 
     QString m_home;
@@ -93,6 +119,8 @@ private:
     // Omarchy's commands act on the desktop of whoever runs them, so only
     // the real home (not a test's) ever calls them.
     bool m_runsCommands = true;
+    bool m_barWidgetBusy = false;
+    int m_commandTimeoutMs = 8000;
     bool m_omarchyShell = false;
     bool m_waybar = false;
     bool m_hyprland = false;

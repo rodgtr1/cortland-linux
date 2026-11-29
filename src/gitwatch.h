@@ -51,6 +51,14 @@ bool isUnderIgnoredDirectory(const QString& path, const QString& root, const QSe
 // one entry ending in '/'.
 git::Result<QSet<QString>> loadIgnoredEntries(const QString& root, const git::Service& service = git::Service());
 
+// The directories under `start` (itself included) a status watcher would
+// watch: depth first, no symlinks, nothing `statusDecision` drops (ignored
+// directories, git's objects/ and logs/), at most `limit` of them. Sets
+// `*truncated` when it stopped at the limit. Pure file-system reads, so it
+// can run on any thread.
+QStringList statusDirectories(const QString& start, const QString& root, const QString& linkedGitDir,
+                              const QSet<QString>& ignoredDirectories, int limit, bool* truncated = nullptr);
+
 // For a linked worktree whose `.git` is a file, the git directory it points
 // at; empty for a normal repository.
 QString linkedWorktreeGitDir(const QString& root);
@@ -69,8 +77,11 @@ public:
 
     // For the Git panel and the changes pane: the whole working tree, minus
     // ignored directories and git's object writes, plus a linked worktree's
-    // git directory. Watching starts once the ignore list has loaded
-    // (`ready`), so a large node_modules/ is never walked.
+    // git directory. Watching starts once the ignore list has loaded and the
+    // tree has been walked, both off the GUI thread (`ready`), so a large
+    // node_modules/ is never walked. At most watchLimit() directories are
+    // watched; past it the rest go unwatched (watchesTruncated()) and the
+    // panel's own refreshes cover them.
     void watchStatus(const QString& root);
     // For a pane's branch label: the git directory's HEAD (and reftable/) only.
     void watchBranch(const QString& root);
@@ -82,6 +93,12 @@ public:
     int watchedDirectoryCount() const { return m_watches.size(); }
     // The watched directories, for tests.
     QSet<QString> watchedDirectories() const { return m_watchedPaths; }
+    // Whether the watch limit (or the system's inotify limit) left some
+    // directories unwatched.
+    bool watchesTruncated() const { return m_truncated; }
+    static constexpr int kDefaultWatchLimit = 8192;
+    int watchLimit() const { return m_watchLimit; }
+    void setWatchLimit(int limit) { m_watchLimit = std::max(1, limit); }
     // The ignored directories in use (root-relative), for tests.
     QSet<QString> ignoredDirectories() const { return m_ignoredDirectories; }
 
@@ -108,6 +125,9 @@ private:
     bool accepts(const QString& path);
     void reloadIgnores();
     void ignoresLoaded();
+    void startInitialWalk();
+    void initialWalkDone();
+    void noteTruncated();
     void fire();
 
     Mode m_mode = Mode::None;
@@ -123,6 +143,14 @@ private:
     bool m_reloadPending = false;
     QElapsedTimer m_ignoresLoadedAt;
     QFutureWatcher<QSet<QString>> m_ignoreLoad;
+    struct Walk {
+        QStringList directories;
+        bool truncated = false;
+    };
+    QFutureWatcher<Walk> m_walk;
+    quint64 m_walkGeneration = 0;
+    int m_watchLimit = kDefaultWatchLimit;
+    bool m_truncated = false;
     // Bumped by stop(), so an ignore list loaded for the previous root is
     // never applied to the next one.
     quint64 m_generation = 0;

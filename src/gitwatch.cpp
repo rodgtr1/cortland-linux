@@ -58,6 +58,31 @@ git::Result<QSet<QString>> loadIgnoredEntries(const QString& root, const git::Se
     return git::Result<QSet<QString>>::success(out);
 }
 
+QStringList statusDirectories(const QString& start, const QString& root, const QString& linkedGitDir,
+                              const QSet<QString>& ignoredDirectories, int limit, bool* truncated) {
+    QStringList out;
+    if (truncated) *truncated = false;
+    QStringList stack{start};
+    while (!stack.isEmpty()) {
+        const QString dir = stack.takeLast();
+        if (dir != root && dir != linkedGitDir
+            && statusDecision(dir, root, linkedGitDir,
+                              [&](const QString& p) { return isUnderIgnoredDirectory(p, root, ignoredDirectories); })
+                   == StatusDecision::Drop)
+            continue;
+        if (out.size() >= limit) {
+            if (truncated) *truncated = true;
+            break;
+        }
+        out << dir;
+        // NoSymLinks: a link to a directory elsewhere is not part of the tree.
+        const QStringList children =
+            QDir(dir).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks | QDir::System);
+        for (const QString& child : children) stack << dir + '/' + child;
+    }
+    return out;
+}
+
 QString linkedWorktreeGitDir(const QString& root) {
     const QFileInfo dotGit(root + QStringLiteral("/.git"));
     if (!dotGit.exists() || dotGit.isDir()) return {};
@@ -82,12 +107,14 @@ RepositoryWatcher::RepositoryWatcher(QObject* parent, int debounceMs, int minimu
     m_pending.setSingleShot(true);
     connect(&m_pending, &QTimer::timeout, this, &RepositoryWatcher::fire);
     connect(&m_ignoreLoad, &QFutureWatcher<QSet<QString>>::finished, this, &RepositoryWatcher::ignoresLoaded);
+    connect(&m_walk, &QFutureWatcher<Walk>::finished, this, &RepositoryWatcher::initialWalkDone);
 }
 
 RepositoryWatcher::~RepositoryWatcher() {
     // A load still running only fills its own shared promise, so nothing
     // waits for it; its result just never arrives.
     m_ignoreLoad.disconnect(this);
+    m_walk.disconnect(this);
     stop();
 }
 
@@ -119,6 +146,7 @@ void RepositoryWatcher::stop() {
     m_ignoredDirectories.clear();
     m_ignoresLoaded = false;
     m_reloadPending = false;
+    m_truncated = false;
     // A load still running belongs to the old repository: its result is
     // dropped when it lands (ignoresLoaded).
     ++m_generation;
@@ -184,25 +212,74 @@ void RepositoryWatcher::ignoresLoaded() {
     m_ignoresLoadedAt.restart();
     const bool first = !m_ignoresLoaded;
     m_ignoresLoaded = true;
-    if (first) {
-        addTree(m_root, true);
-        if (!m_linkedGitDir.isEmpty()) addTree(m_linkedGitDir, true);
-        emit ready();
-    }
+    if (first) startInitialWalk();
     if (m_reloadPending) {
         m_reloadPending = false;
         reloadIgnores();
     }
 }
 
+// The first walk of the tree, which can be tens of thousands of directories,
+// runs on the thread pool; only adding the watches (a syscall each, at most
+// watchLimit()) happens here. Directories made later are walked where their
+// event arrives: they are usually small, and the limit bounds them too.
+void RepositoryWatcher::startInitialWalk() {
+    auto promise = std::make_shared<QPromise<Walk>>();
+    QFuture<Walk> future = promise->future();
+    promise->start();
+    const QString root = m_root, linked = m_linkedGitDir;
+    const QSet<QString> ignored = m_ignoredDirectories;
+    const int limit = m_watchLimit;
+    m_walkGeneration = m_generation;
+    QThreadPool::globalInstance()->start([promise, root, linked, ignored, limit] {
+        Walk w;
+        w.directories = statusDirectories(root, root, linked, ignored, limit, &w.truncated);
+        if (!linked.isEmpty() && !w.truncated) {
+            bool more = false;
+            w.directories += statusDirectories(linked, root, linked, ignored, limit - int(w.directories.size()), &more);
+            w.truncated = more;
+        }
+        promise->addResult(w);
+        promise->finish();
+    });
+    m_walk.setFuture(future);
+}
+
+void RepositoryWatcher::initialWalkDone() {
+    // Walked for a repository (or a watch) since stopped.
+    if (m_mode != Mode::Status || m_walkGeneration != m_generation) return;
+    const QFuture<Walk> future = m_walk.future();
+    if (future.resultCount()) {
+        const Walk w = future.result();
+        for (const QString& dir : w.directories) addDirectory(dir);
+        if (w.truncated) noteTruncated();
+    }
+    emit ready();
+}
+
+void RepositoryWatcher::noteTruncated() {
+    if (m_truncated) return;
+    m_truncated = true;
+    qWarning("gitwatch: watching %lld directories of %s, the most allowed; changes deeper in go unnoticed until the "
+             "next refresh",
+             static_cast<long long>(m_watches.size()), qPrintable(m_root));
+}
+
 void RepositoryWatcher::addDirectory(const QString& directory) {
     if (m_fd < 0 || m_watchedPaths.contains(directory)) return;
+    if (m_watches.size() >= m_watchLimit) {
+        noteTruncated();
+        return;
+    }
     const uint32_t mask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB
                           | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK;
     const int wd = inotify_add_watch(m_fd, QFile::encodeName(directory).constData(), mask);
     // ENOSPC (the per-user watch limit) leaves the rest unwatched; the panel's
     // own refreshes still cover them.
-    if (wd < 0) return;
+    if (wd < 0) {
+        if (errno == ENOSPC) noteTruncated();
+        return;
+    }
     // The same inode is the same watch: a directory that was renamed and
     // seen again under its new name gives back its old descriptor.
     const auto known = m_watches.constFind(wd);
@@ -225,21 +302,20 @@ void RepositoryWatcher::forgetTree(const QString& directory) {
 }
 
 void RepositoryWatcher::addTree(const QString& directory, bool recursive) {
-    QStringList stack{directory};
-    while (!stack.isEmpty()) {
-        const QString dir = stack.takeLast();
-        if (m_mode == Mode::Status && dir != m_root && dir != m_linkedGitDir
-            && statusDecision(dir, m_root, m_linkedGitDir,
-                              [this](const QString& p) { return isUnderIgnoredDirectory(p, m_root, m_ignoredDirectories); })
-                   == StatusDecision::Drop)
-            continue;
-        addDirectory(dir);
-        if (!recursive) continue;
-        // NoSymLinks: a link to a directory elsewhere is not part of the tree.
-        const QStringList children =
-            QDir(dir).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::NoSymLinks | QDir::System);
-        for (const QString& child : children) stack << dir + '/' + child;
+    if (!recursive || m_mode != Mode::Status) {
+        addDirectory(directory);
+        return;
     }
+    const int room = m_watchLimit - int(m_watches.size());
+    if (room <= 0) {
+        if (!m_watchedPaths.contains(directory)) noteTruncated();
+        return;
+    }
+    bool truncated = false;
+    for (const QString& dir :
+         statusDirectories(directory, m_root, m_linkedGitDir, m_ignoredDirectories, room, &truncated))
+        addDirectory(dir);
+    if (truncated) noteTruncated();
 }
 
 bool RepositoryWatcher::accepts(const QString& path) {

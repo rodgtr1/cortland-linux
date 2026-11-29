@@ -19,15 +19,24 @@ public:
     IpcConnection(int fd, QObject* parent, int requestTimeoutMs = 0);
     ~IpcConnection() override;
 
-    // Sends one reply line and closes.
+    // Sends one reply line and closes. Never waits: what the socket can't
+    // take at once is sent as the client reads it, and the connection closes
+    // when it's all gone, or after kWriteTimeoutMs with no progress.
     void reply(const QJsonObject& response);
     // Turns the connection into an event stream. Returns false if the
     // client is gone.
     bool beginStream();
-    // Writes one line to a stream; false if the client was dropped for being
-    // slow or gone.
+    // Queues one line on a stream; false if the client was dropped for being
+    // gone, for falling more than kMaxStreamBacklog behind, or for reading
+    // nothing for kWriteTimeoutMs.
     bool streamLine(const QJsonObject& event);
-    bool closed() const { return m_fd < 0; }
+    // Gone, or replied to (and only draining that reply).
+    bool closed() const { return m_fd < 0 || m_replied; }
+    // Bytes queued for the client that it hasn't read yet.
+    qsizetype pendingWrite() const { return m_outbox.size() - m_outboxOffset; }
+    static constexpr int kWriteTimeoutMs = 10000;
+    static constexpr qsizetype kMaxStreamBacklog = 4 * 1024 * 1024;
+    void setWriteTimeout(int ms) { m_writeTimeoutMs = ms; }
     // For a request that waits on a person: emits hungUp when the client
     // closes the connection fully. A half-close (both edit-gate clients send
     // their request and then shut their write side) doesn't count, only
@@ -49,7 +58,16 @@ signals:
 private:
     void onReadable();
     void close();
-    bool writeAll(const QByteArray& data, int timeoutMs);
+    // Queues `data` and sends what the socket takes now; false on an error.
+    bool writeAll(const QByteArray& data);
+    // Sends queued bytes; false on an error (the client is gone).
+    bool flush();
+    void onWritable();
+    void onWriteStalled();
+    // A reply is all sent (or can't be): close and go.
+    void finish();
+    // A stream subscriber that's gone or too slow.
+    void drop();
 
     int m_fd = -1;
     qint64 m_peerPid = 0;
@@ -58,6 +76,12 @@ private:
     QByteArray m_buffer;
     bool m_gotRequest = false;
     bool m_streaming = false;
+    bool m_replied = false;
+    QSocketNotifier* m_writeNotifier = nullptr;
+    QByteArray m_outbox;
+    qsizetype m_outboxOffset = 0;
+    int m_writeTimeoutMs = kWriteTimeoutMs;
+    class QTimer* m_writeStall = nullptr;
     class QTimer* m_hangupTimer = nullptr;
     class QTimer* m_deadline = nullptr;
 };

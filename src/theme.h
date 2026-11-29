@@ -24,7 +24,10 @@ struct TerminalPalette {
 
 // Follows the Omarchy theme live: the accent and window colors for the UI,
 // the terminal palette for panes, and Hyprland's window rounding as `radius`.
-// Tests construct it with a temp directory and a fake `hyprctl`.
+// Rounding is read with `hyprctl` at startup, on a theme change, and when
+// Hyprland's event socket (socket2) says its config reloaded; nothing polls.
+// Tests construct it with a temp directory, a fake `hyprctl`, and their own
+// event socket.
 class Theme : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString accent READ accent NOTIFY changed)
@@ -51,8 +54,10 @@ class Theme : public QObject {
     Q_PROPERTY(QColor error READ error NOTIFY changed)
 
 public:
+    // `eventSocket`: Hyprland's socket2; by default found from
+    // HYPRLAND_INSTANCE_SIGNATURE when hyprctl is used.
     explicit Theme(const QString& currentDirectory = {}, QObject* parent = nullptr,
-                   const QString& hyprctl = {});
+                   const QString& hyprctl = {}, const QString& eventSocket = {});
     ~Theme() override;
 
     QString accent() const { return m_accent; }
@@ -79,6 +84,10 @@ public:
     Q_INVOKABLE QColor palette(int index) const { return m_palette.ansi.value(index, m_palette.foreground); }
 
     static QString readAccent(const QString& path);
+    // Whether the event socket is connected (for tests).
+    bool followingHyprland() const { return m_eventFd >= 0; }
+    // How many times hyprctl has been started (for tests).
+    int roundingQueries() const { return m_roundingQueries; }
     // The window background moved `amount` (0..1) of the way to `target`.
     QColor toward(const QColor& target, double amount) const {
         const QColor b = m_palette.background;
@@ -95,6 +104,9 @@ signals:
 private:
     void reload();
     void refreshRounding();
+    void connectEvents();
+    void onEvents();
+    void closeEvents();
 
     QString m_directory;
     QString m_accent = "#FFD60A";
@@ -107,5 +119,12 @@ private:
     QString m_hyprctl;
     int m_radius = 0;
     QProcess m_roundingProcess;
-    QTimer m_roundingPoll, m_roundingTimeout;
+    QTimer m_roundingTimeout;
+    // Hyprland's event socket, and a retry while it isn't there.
+    QString m_eventSocket;
+    int m_eventFd = -1;
+    class QSocketNotifier* m_eventNotifier = nullptr;
+    QByteArray m_eventBuffer;
+    QTimer m_eventRetry;
+    int m_roundingQueries = 0;
 };

@@ -11,7 +11,8 @@
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
-#include <QThread>
+#include <QTimer>
+#include <memory>
 
 
 Integrations::Integrations(const QString& home, const QString& ctlPath, QObject* parent)
@@ -113,50 +114,87 @@ bool Integrations::writePlugin() {
     return wrote;
 }
 
-int Integrations::runOmarchy(const QStringList& args, QString* output) {
-    if (!m_omarchyShell || !m_runsCommands) return 0;
-    QProcess p;
-    p.setProcessChannelMode(QProcess::MergedChannels);
-    p.start(args.first(), args.mid(1));
-    if (!p.waitForFinished(8000)) return -1;
-    if (output) *output = QString::fromUtf8(p.readAll()).trimmed();
-    return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+void Integrations::runOmarchy(const QStringList& args, CommandDone done) {
+    if (!runsCommands()) {
+        if (done) done(0, {});
+        return;
+    }
+    auto* p = new QProcess(this);
+    p->setProcessChannelMode(QProcess::MergedChannels);
+    auto* deadline = new QTimer(p);
+    deadline->setSingleShot(true);
+    // finished and errorOccurred can both fire (a crash); answer once.
+    auto answered = std::make_shared<bool>(false);
+    auto answer = [p, done, answered](int code) {
+        if (*answered) return;
+        *answered = true;
+        if (done) done(code, QString::fromUtf8(p->readAll()).trimmed());
+        p->deleteLater();
+    };
+    connect(deadline, &QTimer::timeout, p, [p] { p->kill(); });
+    connect(p, &QProcess::finished, this, [p, answer](int code, QProcess::ExitStatus status) {
+        answer(status == QProcess::NormalExit ? code : -1);
+    });
+    connect(p, &QProcess::errorOccurred, this, [answer](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) answer(-1);
+    });
+    deadline->start(m_commandTimeoutMs);
+    p->start(args.first(), args.mid(1));
+}
+
+void Integrations::finishBarWidget(bool ok, const QString& error, const QString& message) {
+    m_barWidgetBusy = false;
+    setResult(error, message);
+    emit barWidgetFinished(ok);
 }
 
 bool Integrations::installBarWidget() {
+    if (m_barWidgetBusy) return false;
     m_lastError.clear();
     writePlugin();
     if (!m_lastError.isEmpty()) {
         setResult(m_lastError, {});
         return false;
     }
-    runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
-    // The shell rescans in the background, so the new plugin isn't known
-    // for a moment; keep asking until it is.
-    QString output;
-    int code = -1;
-    for (int attempt = 0; attempt < 20 && code != 0; ++attempt) {
-        if (attempt > 0) QThread::msleep(250);
-        code = runOmarchy({"omarchy", "plugin", "enable", kPluginId, "right"}, &output);
+    if (!runsCommands()) {
+        finishBarWidget(true, {}, tr("Added to the right side of your bar."));
+        return true;
     }
-    if (code != 0) {
-        setResult(tr("The widget is installed but Omarchy didn't enable it (%1). Run: omarchy plugin enable %2")
-                      .arg(output.isEmpty() ? tr("no answer") : output, kPluginId),
-                  {});
-        return false;
-    }
-    setResult({}, tr("Added to the right side of your bar."));
+    m_barWidgetBusy = true;
+    emit changed();
+    runOmarchy({"omarchy-shell", "shell", "rescanPlugins"}, [this](int, const QString&) { tryEnable(0); });
     return true;
 }
 
+void Integrations::tryEnable(int attempt) {
+    // The shell rescans in the background, so the new plugin isn't known
+    // for a moment; keep asking until it is.
+    runOmarchy({"omarchy", "plugin", "enable", kPluginId, "right"}, [this, attempt](int code, const QString& output) {
+        if (code == 0) {
+            finishBarWidget(true, {}, tr("Added to the right side of your bar."));
+        } else if (attempt + 1 < kEnableAttempts) {
+            QTimer::singleShot(kEnableRetryMs, this, [this, attempt] { tryEnable(attempt + 1); });
+        } else {
+            finishBarWidget(false,
+                            tr("The widget is installed but Omarchy didn't enable it (%1). Run: omarchy plugin enable %2")
+                                .arg(output.isEmpty() ? tr("no answer") : output, kPluginId),
+                            {});
+        }
+    });
+}
+
 bool Integrations::removeBarWidget() {
-    runOmarchy({"omarchy", "plugin", "disable", kPluginId});
-    if (!QDir(pluginDirectory()).removeRecursively()) {
-        setResult(tr("Couldn't remove %1").arg(pluginDirectory()), {});
-        return false;
-    }
-    runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
-    setResult({}, tr("The Cortland widget is removed from the bar."));
+    if (m_barWidgetBusy) return false;
+    m_barWidgetBusy = true;
+    emit changed();
+    runOmarchy({"omarchy", "plugin", "disable", kPluginId}, [this](int, const QString&) {
+        if (!QDir(pluginDirectory()).removeRecursively()) {
+            finishBarWidget(false, tr("Couldn't remove %1").arg(pluginDirectory()), {});
+            return;
+        }
+        runOmarchy({"omarchy-shell", "shell", "rescanPlugins"});
+        finishBarWidget(true, {}, tr("The Cortland widget is removed from the bar."));
+    });
     return true;
 }
 

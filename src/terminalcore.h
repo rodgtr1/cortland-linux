@@ -105,6 +105,10 @@ public:
     void selectionClear();
     bool hasSelection() const;
     QString selectionText() const;
+    // Bumped by every selection change made here (gestures, clear, find), so
+    // a caller can keep a selection's text until it changes. Output can
+    // still change what it covers.
+    quint64 selectionGeneration() const { return m_selectionGeneration; }
 
     // Find in scrollback and screen. direction > 0 moves to the next match
     // upward from the bottom (newest first), < 0 back down; both wrap. The
@@ -181,6 +185,7 @@ private:
     GhosttySelectionGesture m_gesture = nullptr;
     GhosttySelectionGestureEvent m_press = nullptr, m_drag = nullptr, m_release = nullptr;
     QRgb m_selectionColor = qRgb(0x29, 0x2e, 0x42);
+    quint64 m_selectionGeneration = 0;
     bool m_boldIsBright = false;
     bool m_forceFull = false;
     bool m_held = false;

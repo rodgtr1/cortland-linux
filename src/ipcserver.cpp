@@ -1,7 +1,6 @@
 #include "ipcserver.h"
 
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -54,6 +53,10 @@ IpcConnection::~IpcConnection() { close(); }
 void IpcConnection::close() {
     if (m_fd < 0) return;
     if (m_notifier) m_notifier->setEnabled(false);
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+    if (m_writeStall) m_writeStall->stop();
+    m_outbox.clear();
+    m_outboxOffset = 0;
     ::close(m_fd);
     m_fd = -1;
 }
@@ -112,33 +115,93 @@ void IpcConnection::onReadable() {
     }
 }
 
-bool IpcConnection::writeAll(const QByteArray& data, int timeoutMs) {
-    QElapsedTimer clock;
-    clock.start();
-    qsizetype off = 0;
-    while (m_fd >= 0 && off < data.size()) {
-        const ssize_t n = ::send(m_fd, data.constData() + off, size_t(data.size() - off), MSG_NOSIGNAL);
+bool IpcConnection::flush() {
+    while (m_fd >= 0 && pendingWrite() > 0) {
+        const ssize_t n =
+            ::send(m_fd, m_outbox.constData() + m_outboxOffset, size_t(pendingWrite()), MSG_NOSIGNAL);
         if (n > 0) {
-            off += n;
+            m_outboxOffset += n;
+            if (m_writeStall && m_writeStall->isActive()) m_writeStall->start();  // progress
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && errno == EAGAIN) {
-            const int left = timeoutMs - int(clock.elapsed());
-            if (left <= 0) return false;
-            pollfd p{m_fd, POLLOUT, 0};
-            if (::poll(&p, 1, left) <= 0) return false;
-            continue;
-        }
+        if (n < 0 && errno == EAGAIN) break;
         return false;
     }
-    return off == data.size();
+    if (m_fd < 0) return false;
+    if (pendingWrite() == 0) {
+        m_outbox.clear();
+        m_outboxOffset = 0;
+        if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+        if (m_writeStall) m_writeStall->stop();
+        return true;
+    }
+    if (m_outboxOffset > (1 << 20)) {
+        m_outbox.remove(0, m_outboxOffset);
+        m_outboxOffset = 0;
+    }
+    if (!m_writeNotifier) {
+        m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
+        connect(m_writeNotifier, &QSocketNotifier::activated, this, &IpcConnection::onWritable);
+    }
+    m_writeNotifier->setEnabled(true);
+    if (!m_writeStall) {
+        m_writeStall = new QTimer(this);
+        m_writeStall->setSingleShot(true);
+        connect(m_writeStall, &QTimer::timeout, this, &IpcConnection::onWriteStalled);
+    }
+    if (!m_writeStall->isActive()) m_writeStall->start(m_writeTimeoutMs);
+    return true;
+}
+
+bool IpcConnection::writeAll(const QByteArray& data) {
+    if (m_fd < 0) return false;
+    m_outbox.append(data);
+    return flush();
+}
+
+void IpcConnection::onWritable() {
+    const bool ok = flush();
+    if (m_replied) {
+        if (!ok || pendingWrite() == 0) finish();
+    } else if (!ok) {
+        drop();
+    }
+}
+
+void IpcConnection::onWriteStalled() {
+    // Nothing read for the whole timeout.
+    if (m_replied) finish();
+    else drop();
+}
+
+void IpcConnection::finish() {
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+    if (m_writeStall) m_writeStall->stop();
+    close();
+    deleteLater();
+}
+
+void IpcConnection::drop() {
+    if (m_fd < 0) return;
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+    if (m_writeStall) m_writeStall->stop();
+    ::shutdown(m_fd, SHUT_RDWR);
+    close();
+    emit hungUp(this);
+    deleteLater();
 }
 
 void IpcConnection::reply(const QJsonObject& response) {
-    if (m_fd >= 0) writeAll(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n', 10000);
-    close();
-    deleteLater();
+    if (m_replied) return;
+    m_replied = true;
+    if (m_hangupTimer) m_hangupTimer->stop();
+    if (m_notifier) m_notifier->setEnabled(false);  // nothing more to read
+    if (m_fd < 0 || !writeAll(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n') ||
+        pendingWrite() == 0) {
+        finish();
+    }
+    // Otherwise onWritable finishes once the client has read it all.
 }
 
 void IpcConnection::watchForHangup() {
@@ -170,16 +233,12 @@ bool IpcConnection::beginStream() {
 }
 
 bool IpcConnection::streamLine(const QJsonObject& event) {
-    if (m_fd < 0) return false;
-    // A subscriber that can't take a line right now is dropped rather than
-    // allowed to hold up every other subscriber.
-    pollfd p{m_fd, POLLOUT, 0};
+    if (m_fd < 0 || m_replied) return false;
+    // A subscriber that falls too far behind is dropped rather than allowed
+    // to hold memory (or, before, the whole GUI thread) for every event.
     const QByteArray line = QJsonDocument(event).toJson(QJsonDocument::Compact) + '\n';
-    if (::poll(&p, 1, 0) <= 0 || !writeAll(line, 0)) {
-        ::shutdown(m_fd, SHUT_RDWR);
-        close();
-        emit hungUp(this);
-        deleteLater();
+    if (pendingWrite() + line.size() > kMaxStreamBacklog || !writeAll(line)) {
+        drop();
         return false;
     }
     return true;

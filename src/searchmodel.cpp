@@ -271,11 +271,18 @@ void SearchModel::stop() {
     QProcess* p = m_process;
     m_process = nullptr;
     p->disconnect(this);
-    if (p->state() != QProcess::NotRunning) {
-        p->kill();
-        p->waitForFinished(500);
+    // Never wait for it here: stop() runs on every keystroke. A killed
+    // process is reaped and deleted when it reports finishing (or with the
+    // model, whose child it is).
+    if (p->state() == QProcess::NotRunning) {
+        p->deleteLater();
+        return;
     }
-    p->deleteLater();
+    connect(p, &QProcess::finished, p, &QObject::deleteLater);
+    connect(p, &QProcess::errorOccurred, p, [p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) p->deleteLater();
+    });
+    p->kill();
 }
 
 void SearchModel::readOutput() {

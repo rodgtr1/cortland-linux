@@ -2056,6 +2056,44 @@ private slots:
         QVERIFY2(changed.wait(3000), "a write in the re-created directory never fired");
     }
 
+    // The walk is bounded: past the watch limit the rest goes unwatched and
+    // it says so, and the walk itself skips ignored and git-internal trees.
+    void watcherCapsItsWatches() {
+        Repo r;
+        r.write(".gitignore", "gen/\n");
+        for (int i = 0; i < 30; ++i) r.write(QString("d%1/sub/f.txt").arg(i), "x\n");
+        r.write("gen/a/b.txt", "x\n");
+        r.commitAll("init");
+        bool truncated = true;
+        const QStringList all = gitwatch::statusDirectories(r.path, r.path, {}, {"gen/"}, 10000, &truncated);
+        QVERIFY(!truncated);
+        QVERIFY(all.contains(r.path));
+        QVERIFY(all.contains(r.path + "/d3/sub"));
+        QVERIFY(!all.contains(r.path + "/gen"));
+        QVERIFY(!all.contains(r.path + "/.git/objects"));
+        QCOMPARE(gitwatch::statusDirectories(r.path, r.path, {}, {"gen/"}, 5, &truncated).size(), 5);
+        QVERIFY(truncated);
+
+        gitwatch::RepositoryWatcher watcher(nullptr, 50, 200);
+        watcher.setWatchLimit(12);
+        QSignalSpy ready(&watcher, &gitwatch::RepositoryWatcher::ready);
+        watcher.watchStatus(r.path);
+        QVERIFY(ready.wait(5000));
+        QCOMPARE(watcher.watchedDirectoryCount(), 12);
+        QVERIFY(watcher.watchesTruncated());
+        // A directory made later doesn't go past it either.
+        r.write("late/x.txt", "x\n");
+        QTest::qWait(300);
+        QCOMPARE(watcher.watchedDirectoryCount(), 12);
+
+        gitwatch::RepositoryWatcher roomy(nullptr, 50, 200);
+        QSignalSpy roomyReady(&roomy, &gitwatch::RepositoryWatcher::ready);
+        roomy.watchStatus(r.path);
+        QVERIFY(roomyReady.wait(5000));
+        QVERIFY(!roomy.watchesTruncated());
+        QVERIFY(roomy.watchedDirectories().contains(r.path + "/d29/sub"));
+    }
+
     void branchWatcherFiresOnCheckoutOnly() {
         Repo r;
         r.write("tracked.txt", "one\n");
@@ -3487,6 +3525,37 @@ private slots:
         // A new query drops the old rows at once.
         m.setQuery("");
         QCOMPARE(m.rowCount(), 0);
+    }
+
+    // A new keystroke stops the running search without waiting on it; the
+    // old process is killed and reaped in the background.
+    void searchModelStopsWithoutWaiting() {
+        QTemporaryDir bin;
+        const QString pidFile = bin.path() + "/pid";
+        const QString slow = bin.path() + "/slow-search";
+        {
+            QFile f(slow);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QStringLiteral("#!/bin/sh\necho $$ >> '%1'\nexec sleep 30\n").arg(pidFile).toUtf8());
+        }
+        QFile::setPermissions(slow, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Repo r(false);
+        SearchModel m;
+        m.setProgram(slow, true);
+        m.setDirectory(r.path);
+        m.setQuery("one");
+        m.searchNow();
+        QTRY_VERIFY(QFileInfo(pidFile).size() > 0);
+        QFile f(pidFile);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString first = QString::fromLatin1(f.readAll().trimmed());
+        QElapsedTimer clock;
+        clock.start();
+        m.setQuery("two");
+        m.searchNow();
+        QVERIFY2(clock.elapsed() < 300, qPrintable(QString::number(clock.elapsed())));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists("/proc/" + first), 5000);
+        QVERIFY(m.searching());
     }
 
     // --- quick open and the command palette ------------------------------------------------

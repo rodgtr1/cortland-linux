@@ -33,6 +33,12 @@ public:
     static QString collapseCarriageReturns(const QString& s);
     // CSI and OSC removed, carriage returns collapsed.
     static QString transcript(const QString& s);
+    // The bytes `s` takes as UTF-8 (what toUtf8().size() gives; it drops a
+    // lone surrogate), without encoding it.
+    static qsizetype utf8Length(QStringView s);
+    // Where to cut `s` so at most `keep` characters remain after the cut,
+    // never between the halves of a surrogate pair.
+    static qsizetype tailStart(QStringView s, qsizetype keep);
 
 private:
     QByteArray m_carry;

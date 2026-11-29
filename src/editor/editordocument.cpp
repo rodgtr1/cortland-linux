@@ -167,10 +167,15 @@ void EditorDocument::replaceAll(const QString& newText) {
 bool EditorDocument::reload() {
     QTextDocument* doc = document();
     if (!doc || m_path.isEmpty()) return false;
+    // The same limits as open(): an agent can grow (or replace) the file
+    // while it's open, and reading it all would stall the window. The read is
+    // capped too, for a file that grows between the stat and the read.
+    const QFileInfo info(m_path);
+    if (!info.isFile() || info.size() > editorfile::kMaxFileSize) return false;
     QFile f(m_path);
     if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray bytes = f.readAll();
-    if (editorfile::looksBinary(bytes)) return false;
+    const QByteArray bytes = f.read(editorfile::kMaxFileSize + 1);
+    if (bytes.size() > editorfile::kMaxFileSize || editorfile::looksBinary(bytes)) return false;
     m_contents = editorfile::decode(bytes);
     m_stamp = editorfile::stamp(m_path);
     m_dismissed = {};

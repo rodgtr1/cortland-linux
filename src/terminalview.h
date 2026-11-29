@@ -15,6 +15,8 @@
 #include <QStringDecoder>
 
 #include "agentstate.h"
+#include "gitbranch.h"
+#include <QFutureWatcher>
 #include "streamscanner.h"
 #include "terminalcore.h"
 
@@ -313,6 +315,9 @@ private:
     static constexpr qint64 kOutputFrameMs = 16;
     QString m_repoRoot;
     QString m_branch;
+    // The branch read in flight, and whether another was asked for meanwhile.
+    QFutureWatcher<git::HeadInfo>* m_branchWatcher = nullptr;
+    bool m_branchPending = false;
     bool m_inWorktree = false;
     void applyTheme();
     void resetBlink();
@@ -422,6 +427,14 @@ private:
     // every UTF-8 byte ever appended, `m_dropped` the bytes trimmed off the
     // front, so m_dropped + utf8(m_raw) == m_total.
     QString m_raw;
+    // The selection's text as of the last output check, while
+    // selectionGeneration() still matches.
+    QString m_selectionCheckText;
+    // Bumped whenever m_frame is replaced; the paint node rebuilds the grid's
+    // geometry only when it (or the metrics) changed.
+    quint64 m_frameSerial = 0;
+    quint64 m_selectionCheckGeneration = 0;
+    bool m_selectionCheckValid = false;
     qint64 m_total = 0;
     qint64 m_dropped = 0;
     // Main-screen text saved when a full-screen program switched to the

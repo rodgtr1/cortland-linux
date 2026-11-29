@@ -278,6 +278,7 @@ bool TerminalCore::gridRef(QPoint cell, GhosttyGridRef& out) const {
 }
 
 void TerminalCore::selectionPress(QPoint cell, QPointF position, quint64 timeNs) {
+    ++m_selectionGeneration;
     GhosttyGridRef ref;
     if (!gridRef(cell, ref)) return;
     GhosttySurfacePosition pos{position.x(), position.y()};
@@ -293,6 +294,7 @@ void TerminalCore::selectionPress(QPoint cell, QPointF position, quint64 timeNs)
 }
 
 void TerminalCore::selectionDrag(QPoint cell, QPointF position, int cellWidth, int padding, int screenHeight) {
+    ++m_selectionGeneration;
     GhosttyGridRef ref;
     if (!gridRef(cell, ref)) return;
     GhosttySurfacePosition pos{position.x(), position.y()};
@@ -312,6 +314,7 @@ void TerminalCore::selectionDrag(QPoint cell, QPointF position, int cellWidth, i
 }
 
 void TerminalCore::selectionRelease(QPoint cell) {
+    ++m_selectionGeneration;
     GhosttyGridRef ref;
     if (gridRef(cell, ref))
         ghostty_selection_gesture_event_set(m_release, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, &ref);
@@ -321,6 +324,7 @@ void TerminalCore::selectionRelease(QPoint cell) {
 }
 
 void TerminalCore::selectionClear() {
+    ++m_selectionGeneration;
     ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_SELECTION, nullptr);
 }
 
@@ -330,6 +334,7 @@ bool TerminalCore::hasSelection() const {
 }
 
 TerminalCore::FindResult TerminalCore::find(const QString& needle, int direction) {
+    ++m_selectionGeneration;
     FindResult result;
     if (needle.isEmpty()) {
         endFind();
@@ -358,6 +363,7 @@ TerminalCore::FindResult TerminalCore::find(const QString& needle, int direction
 }
 
 void TerminalCore::endFind() {
+    ++m_selectionGeneration;
     // Freeing releases the search's tracked state inside the terminal; the
     // last match stays selected, so it can still be copied.
     ghostty_search_free(m_search);

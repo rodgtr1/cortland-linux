@@ -736,6 +736,7 @@ Dialog {
                             Button {
                                 text: integrations.barWidgetInstalled ? qsTr("Remove") : qsTr("Add to Bar")
                                 flat: integrations.barWidgetInstalled
+                                enabled: !integrations.barWidgetBusy
                                 onClicked: integrations.barWidgetInstalled ? integrations.removeBarWidget() : integrations.installBarWidget()
                             }
                         }

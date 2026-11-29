@@ -87,6 +87,67 @@ private slots:
         QCOMPARE(theme.palette().background, QColor("#010203"));
     }
 
+    // colors.toml is read once per reload; the accent keeps its spelling and
+    // the first one wins, a later palette key wins, and mode picks light.
+    void themeParsesColorsInOnePass() {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("theme");
+        write(dir.path() + "/theme/colors.toml",
+              "mode = \"light\"\naccent = \"#AABBCC\"\naccent = \"#000000\"\nred = \"#110000\"\nred = \"#220000\"\n");
+        Theme theme(dir.path());
+        QCOMPARE(theme.accent(), QString("#AABBCC"));
+        QCOMPARE(theme.palette().ansi[1], QColor("#220000"));
+        QVERIFY(!theme.dark());
+        QCOMPARE(Theme::readAccent(dir.path() + "/theme/colors.toml"), QString("#AABBCC"));
+    }
+
+    // Rounding is asked of hyprctl at start and when Hyprland's event socket
+    // says the config reloaded, never on a timer.
+    void themeFollowsHyprlandReloadsWithoutPolling() {
+        QTemporaryDir dir, bin;  // the fakes apart from the watched theme folder
+        const QString value = bin.path() + "/rounding", calls = bin.path() + "/calls";
+        write(value, "4");
+        const QString hyprctl = bin.path() + "/hyprctl";
+        write(hyprctl, QStringLiteral("#!/bin/sh\necho x >> '%1'\nprintf '{\"int\": %s}' \"$(cat '%2')\"\n")
+                           .arg(calls, value).toUtf8());
+        QFile::setPermissions(hyprctl, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        auto callCount = [&] {
+            QFile f(calls);
+            return f.open(QIODevice::ReadOnly) ? int(f.readAll().count('\n')) : 0;
+        };
+        const QString sock = bin.path() + "/.socket2.sock";
+        const int server = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray sp = QFile::encodeName(sock);
+        QVERIFY(size_t(sp.size()) < sizeof addr.sun_path);
+        memcpy(addr.sun_path, sp.constData(), size_t(sp.size()));
+        QCOMPARE(::bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof addr), 0);
+        QCOMPARE(::listen(server, 4), 0);
+
+        Theme theme(dir.path(), nullptr, hyprctl, sock);
+        QVERIFY(theme.followingHyprland());
+        QTRY_COMPARE(theme.radius(), 4);
+        const int client = ::accept(server, nullptr, nullptr);
+        QVERIFY(client >= 0);
+        // Nothing asks again while Hyprland says nothing.
+        write(value, "9");
+        const int before = callCount();
+        QTest::qWait(1500);
+        QCOMPARE(callCount(), before);
+        QCOMPARE(theme.radius(), 4);
+        // Other events don't count; a reload split across writes does.
+        QVERIFY(::send(client, "workspace>>2\nconfigre", 21, MSG_NOSIGNAL) == 21);
+        QTest::qWait(200);
+        QCOMPARE(theme.radius(), 4);
+        QVERIFY(::send(client, "loaded>>\n", 9, MSG_NOSIGNAL) == 9);
+        QTRY_COMPARE(theme.radius(), 9);
+        // Hyprland going away isn't an error; it's tried again later.
+        ::close(client);
+        QTRY_VERIFY(!theme.followingHyprland());
+        ::close(server);
+    }
+
     void translatorFallsBackToEnglish() {
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language", dir.path());
@@ -162,6 +223,48 @@ private slots:
         QVERIFY(f.rows_[0].cells[1].spacer);
         QCOMPARE(f.rows_[0].cells[0].text, QString::fromUtf8("\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD"));
         QCOMPARE(f.rows_[0].cells[2].text, QString("!"));
+    }
+
+    // pane_read's byte cursor is counted without encoding, and trimming
+    // never splits a surrogate pair.
+    void streamScannerCountsUtf8WithoutEncoding() {
+        const QString mixed = QStringLiteral("abc é ✓ ") + QString::fromUcs4(U"\U0001F600\U0001F680", 2) + "\n";
+        QCOMPARE(StreamScanner::utf8Length(mixed), mixed.toUtf8().size());
+        QCOMPARE(StreamScanner::utf8Length(QString()), qsizetype(0));
+        // toUtf8() drops a lone surrogate; so does the count.
+        for (const char16_t bad : {u'\xD800', u'\xDC00'}) {
+            QString lone;
+            lone += QChar(bad);
+            lone += 'a';
+            lone += QChar(bad);
+            QCOMPARE(StreamScanner::utf8Length(lone), lone.toUtf8().size());
+        }
+        const QString pairs = QString::fromUcs4(U"\U0001F600\U0001F600\U0001F600", 3);  // 6 code units
+        // Keeping 3 would start on a low surrogate: keep 2 instead.
+        QCOMPARE(StreamScanner::tailStart(pairs, 3), qsizetype(4));
+        QCOMPARE(StreamScanner::tailStart(pairs, 4), qsizetype(2));
+        QCOMPARE(StreamScanner::tailStart(pairs, 10), qsizetype(0));
+        QCOMPARE(StreamScanner::tailStart(QStringLiteral("abcdef"), 2), qsizetype(4));
+        // A ring trimmed this way stays in step with the UTF-8 it stands for.
+        QString ring;
+        qint64 total = 0, dropped = 0;
+        for (int i = 0; i < 500; ++i) {
+            const QString chunk = QStringLiteral("line %1 ").arg(i) + pairs + QStringLiteral(" ü\n");
+            ring += chunk;
+            total += StreamScanner::utf8Length(chunk);
+            if (ring.size() > 800) {
+                const qsizetype cut = StreamScanner::tailStart(ring, 640);
+                dropped += StreamScanner::utf8Length(QStringView(ring).left(cut));
+                ring.remove(0, cut);
+                QVERIFY(!ring.front().isLowSurrogate());
+            }
+            QCOMPARE(dropped + ring.toUtf8().size(), total);
+        }
+        // Every selection change made through the core is counted.
+        TerminalCore core(20, 4);
+        const quint64 g = core.selectionGeneration();
+        core.selectionClear();
+        QVERIFY(core.selectionGeneration() > g);
     }
 
     void coreReportsEscapes() {
@@ -779,6 +882,36 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(QStringLiteral("/proc/%1").arg(pid)), 5000);
     }
 
+    // A write the pty can't take at once is queued, not spun on: the call
+    // returns at once, and the child still gets every byte, in order.
+    void ptyQueuesWritesWithoutBlocking() {
+        QTemporaryDir dir;
+        const QString out = dir.path() + "/got";
+        constexpr int kBytes = 1 << 20;
+        Pty pty;
+        QByteArray seen;
+        connect(&pty, &Pty::output, this, [&](const QByteArray& d) { seen += d; });
+        QVERIFY(pty.start("/bin/sh",
+                          {"-c", QStringLiteral("stty raw -echo; echo READY; sleep 0.5; head -c %1 > '%2'; echo DONE")
+                                     .arg(kBytes)
+                                     .arg(out)},
+                          dir.path(), {}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(seen.contains("READY"), 5000);
+        QByteArray data(kBytes, Qt::Uninitialized);
+        for (int i = 0; i < kBytes; ++i) data[i] = char('a' + i % 26);
+        QElapsedTimer clock;
+        clock.start();
+        pty.write(data.left(10));
+        pty.write(data.mid(10));
+        QVERIFY2(clock.elapsed() < 200, "write() waited for the child");
+        QVERIFY(pty.pendingWrite() > 0);
+        QTRY_VERIFY_WITH_TIMEOUT(seen.contains("DONE"), 10000);
+        QCOMPARE(pty.pendingWrite(), qsizetype(0));
+        QFile f(out);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QVERIFY(f.readAll() == data);
+    }
+
     // --- control socket ---------------------------------------------------------------
 
     static int connectTo(const QString& path) {
@@ -880,6 +1013,70 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(server.connectionCount(), 0, 3000);
         QCOMPARE(drain(a, 1000), QByteArray());
         for (int fd : {a, b, c}) ::close(fd);
+    }
+
+    // A big reply to a client that isn't reading yet doesn't hold the GUI
+    // thread: reply() returns at once and the rest goes out as it reads.
+    void ipcReplyDoesNotWaitForTheClient() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/s.sock");
+        QVERIFY(server.listen());
+        const QString big(8 * 1024 * 1024, QLatin1Char('x'));
+        qint64 replyMs = -1;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray&) {
+            QElapsedTimer clock;
+            clock.start();
+            c->reply({{"ok", true}, {"data", big}});
+            replyMs = clock.elapsed();
+        });
+        const int fd = connectTo(server.path());
+        QVERIFY(fd >= 0);
+        QCOMPARE(::send(fd, "{}\n", 3, MSG_NOSIGNAL), ssize_t(3));
+        QTRY_VERIFY(replyMs >= 0);
+        QVERIFY2(replyMs < 500, qPrintable(QString::number(replyMs)));
+        QTest::qWait(100);  // still not reading: nothing is lost
+        const QByteArray got = drain(fd, 10000);
+        ::close(fd);
+        const QJsonObject o = QJsonDocument::fromJson(got.trimmed()).object();
+        QCOMPARE(o.value("data").toString().size(), big.size());
+        QTRY_COMPARE(server.connectionCount(), 0);
+    }
+
+    // A subscriber that stops reading is dropped once it falls too far
+    // behind, without the server ever waiting on it; one that never reads a
+    // queued reply is let go after the write timeout.
+    void ipcSlowReadersAreDropped() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/s.sock");
+        QVERIFY(server.listen());
+        QPointer<IpcConnection> stream;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray& line) {
+            if (line.contains("stream")) {
+                QVERIFY(c->beginStream());
+                stream = c;
+            } else {
+                c->setWriteTimeout(300);
+                c->reply({{"data", QString(8 * 1024 * 1024, QLatin1Char('y'))}});
+            }
+        });
+        const int fd = connectTo(server.path());
+        QCOMPARE(::send(fd, "stream\n", 7, MSG_NOSIGNAL), ssize_t(7));
+        QTRY_VERIFY(stream);
+        QSignalSpy hungUp(stream.data(), &IpcConnection::hungUp);
+        const QJsonObject event{{"type", "x"}, {"pad", QString(64 * 1024, QLatin1Char('e'))}};
+        QElapsedTimer clock;
+        clock.start();
+        int sent = 0;
+        while (stream && stream->streamLine(event)) ++sent;
+        QVERIFY2(clock.elapsed() < 2000, "streamLine waited on the subscriber");
+        QVERIFY(sent > 0);
+        QCOMPARE(hungUp.count(), 1);
+        ::close(fd);
+
+        const int slow = connectTo(server.path());
+        QCOMPARE(::send(slow, "{}\n", 3, MSG_NOSIGNAL), ssize_t(3));
+        QTRY_COMPARE_WITH_TIMEOUT(server.connectionCount(), 0, 5000);
+        ::close(slow);
     }
 
     // --- dropped files and pasted images ---------------------------------------------------
@@ -2493,6 +2690,69 @@ private slots:
         QCOMPARE(manifest().value("entryPoints").toObject().value("barWidget").toString(), widgets().first());
         QVERIFY(i.removeBarWidget());
         QVERIFY(!QFileInfo::exists(i.pluginDirectory()));
+    }
+
+    // Adding the widget never blocks: Omarchy's commands run in the
+    // background, enable is retried while the rescan settles, and a command
+    // that hangs is killed at the timeout.
+    void barWidgetInstallRunsInTheBackground() {
+        QTemporaryDir home, bin;
+        const QString calls = bin.path() + "/enable-calls", hung = bin.path() + "/hung-pid";
+        auto script = [&](const QString& name, const QString& body) {
+            write(bin.path() + "/" + name, ("#!/bin/sh\n" + body).toUtf8());
+            QFile::setPermissions(bin.path() + "/" + name, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        };
+        // The rescan hangs; enable fails twice, then works.
+        script("omarchy-shell", QStringLiteral("echo $$ > '%1'\nexec sleep 30\n").arg(hung));
+        script("omarchy", QStringLiteral("echo x >> '%1'\n[ \"$(wc -l < '%1')\" -ge 3 ]\n").arg(calls));
+        // The fakes stay first on PATH until the test ends: the commands are
+        // looked up by name when each one starts, and the real Omarchy's
+        // must never run from a test.
+        const QByteArray path = qgetenv("PATH");
+        qputenv("PATH", QFile::encodeName(bin.path()) + ":/usr/bin:/bin");
+        const auto restore = qScopeGuard([path] { qputenv("PATH", path); });
+        Integrations i(home.path(), "/opt/x/cortland-ctl");
+        QVERIFY(i.omarchyShell());
+        i.setRunsCommands(true);
+        i.setCommandTimeout(300);
+        QSignalSpy finished(&i, &Integrations::barWidgetFinished);
+        QElapsedTimer clock;
+        clock.start();
+        QVERIFY(i.installBarWidget());
+        QVERIFY2(clock.elapsed() < 200, "installBarWidget waited on Omarchy");
+        QVERIFY(i.barWidgetBusy());
+        QVERIFY(!i.installBarWidget());  // one at a time
+        QVERIFY(finished.wait(10000));
+        QCOMPARE(finished.first().first().toBool(), true);
+        QVERIFY(!i.barWidgetBusy());
+        QVERIFY(i.lastError().isEmpty());
+        QFile c(calls);
+        QVERIFY(c.open(QIODevice::ReadOnly));
+        QCOMPARE(c.readAll().count('\n'), 3);
+        QFile h(hung);
+        QVERIFY(h.open(QIODevice::ReadOnly));
+        const QByteArray pid = h.readAll().trimmed();
+        QTRY_VERIFY(!QFile::exists("/proc/" + QString::fromLatin1(pid)));
+    }
+
+    // The Remove dialog's status read runs off the GUI thread.
+    void worktreeRemoveCheckIsAsynchronous() {
+        QTemporaryDir dir;
+        WorktreeModel model;
+        QSignalSpy checked(&model, &WorktreeModel::removeChecked);
+        model.removeCheck(dir.path() + "/not-a-repo", "x", false);
+        QVERIFY(checked.wait(5000));
+        const QVariantMap m = checked.first().first().toMap();
+        QCOMPARE(m.value("path").toString(), dir.path() + "/not-a-repo");
+        QCOMPARE(m.value("branch").toString(), QString("x"));
+        QCOMPARE(m.value("force").toBool(), true);
+        QCOMPARE(m.value("message").toString(), QString("x's status could not be read. Removing it may delete local work."));
+        QProcess init;
+        init.start("git", {"init", "-q", dir.path()});
+        QVERIFY(init.waitForFinished());
+        model.removeCheck(dir.path(), "main", true);
+        QVERIFY(checked.wait(5000));
+        QCOMPARE(checked.last().first().toMap().value("force").toBool(), false);
     }
 
     void defaultTerminalWritesThroughAStowedList() {

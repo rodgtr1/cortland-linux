@@ -199,6 +199,7 @@ void TreeSitterDocument::parse(TSTree* old) {
 
 void TreeSitterDocument::reset(const QString& text) {
     m_text = text;
+    rebuildLineStarts();
     if (m_tree) {
         ts_tree_delete(m_tree);
         m_tree = nullptr;
@@ -206,20 +207,42 @@ void TreeSitterDocument::reset(const QString& text) {
     parse(nullptr);
 }
 
-// The point (row, byte column) of a UTF-16 offset: the parser reads UTF-16LE,
-// so a column is twice the offset into its line.
-static TSPoint pointAt(const QString& text, int offset) {
-    const QChar* data = text.constData();
-    uint32_t row = 0;
-    int lineStart = 0;
-    for (int i = 0; i < offset; ++i) {
-        if (data[i] == u'\n') {
-            ++row;
-            lineStart = i + 1;
-        }
-    }
-    return TSPoint{row, uint32_t(offset - lineStart) * 2};
+void TreeSitterDocument::rebuildLineStarts() {
+    m_lineStarts.assign(1, 0);
+    const QChar* data = m_text.constData();
+    for (int i = 0, n = int(m_text.size()); i < n; ++i)
+        if (data[i] == u'\n') m_lineStarts.push_back(i + 1);
 }
+
+TreeSitterDocument::Point TreeSitterDocument::pointAt(int offset) const {
+    // The last line starting at or before `offset`.
+    const auto after = std::upper_bound(m_lineStarts.begin(), m_lineStarts.end(), offset);
+    const int row = int(after - m_lineStarts.begin()) - 1;
+    return Point{row, offset - m_lineStarts[size_t(row)]};
+}
+
+void TreeSitterDocument::editLineStarts(int position, int removed, const QString& added) {
+    // Lines starting inside the removed text go; those after it move by the
+    // size change; the added text's newlines start new ones.
+    auto first = std::upper_bound(m_lineStarts.begin(), m_lineStarts.end(), position);
+    auto last = std::upper_bound(first, m_lineStarts.end(), position + removed);
+    const int delta = int(added.size()) - removed;
+    for (auto it = last; it != m_lineStarts.end(); ++it) *it += delta;
+    std::vector<int> fresh;
+    const QChar* data = added.constData();
+    for (int i = 0, n = int(added.size()); i < n; ++i)
+        if (data[i] == u'\n') fresh.push_back(position + i + 1);
+    if (fresh.size() == size_t(last - first)) {
+        std::copy(fresh.begin(), fresh.end(), first);  // the common case: as many as before
+    } else {
+        const auto at = m_lineStarts.erase(first, last);
+        m_lineStarts.insert(at, fresh.begin(), fresh.end());
+    }
+}
+
+// The tree-sitter point (row, byte column) of a UTF-16 offset: the parser
+// reads UTF-16LE, so a column is twice the offset into its line.
+static TSPoint toTs(TreeSitterDocument::Point p) { return TSPoint{uint32_t(p.row), uint32_t(p.column) * 2}; }
 
 QList<Range> TreeSitterDocument::edit(int position, int removed, const QString& added) {
     if (position < 0 || removed < 0 || position + removed > m_text.size()) {
@@ -229,6 +252,7 @@ QList<Range> TreeSitterDocument::edit(int position, int removed, const QString& 
     }
     if (!m_tree) {
         m_text.replace(position, removed, added);
+        rebuildLineStarts();
         parse(nullptr);
         return {Range{0, int(m_text.size())}};
     }
@@ -236,10 +260,11 @@ QList<Range> TreeSitterDocument::edit(int position, int removed, const QString& 
     e.start_byte = uint32_t(position) * 2;
     e.old_end_byte = uint32_t(position + removed) * 2;
     e.new_end_byte = uint32_t(position + added.size()) * 2;
-    e.start_point = pointAt(m_text, position);
-    e.old_end_point = pointAt(m_text, position + removed);
+    e.start_point = toTs(pointAt(position));
+    e.old_end_point = toTs(pointAt(position + removed));
+    editLineStarts(position, removed, added);
     m_text.replace(position, removed, added);
-    e.new_end_point = pointAt(m_text, position + int(added.size()));
+    e.new_end_point = toTs(pointAt(position + int(added.size())));
     ts_tree_edit(m_tree, &e);
 
     TSTree* old = m_tree;

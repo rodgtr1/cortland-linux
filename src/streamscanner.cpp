@@ -124,3 +124,25 @@ QString StreamScanner::collapseCarriageReturns(const QString& s) {
 }
 
 QString StreamScanner::transcript(const QString& s) { return collapseCarriageReturns(stripOsc(stripCsi(s))); }
+
+qsizetype StreamScanner::utf8Length(QStringView s) {
+    qsizetype bytes = 0;
+    const qsizetype n = s.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const char16_t c = s[i].unicode();
+        if (c < 0x80) bytes += 1;
+        else if (c < 0x800) bytes += 2;
+        else if (QChar::isHighSurrogate(c) && i + 1 < n && QChar::isLowSurrogate(s[i + 1].unicode())) {
+            bytes += 4;
+            ++i;
+        } else if (!QChar::isSurrogate(c)) bytes += 3;  // a lone surrogate encodes to nothing
+    }
+    return bytes;
+}
+
+qsizetype StreamScanner::tailStart(QStringView s, qsizetype keep) {
+    if (keep >= s.size()) return 0;
+    qsizetype cut = s.size() - std::max<qsizetype>(keep, 0);
+    if (cut > 0 && cut < s.size() && s[cut].isLowSurrogate() && s[cut - 1].isHighSurrogate()) ++cut;
+    return cut;
+}

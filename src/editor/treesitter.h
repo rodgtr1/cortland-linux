@@ -3,6 +3,7 @@
 #include <QList>
 #include <QString>
 #include <memory>
+#include <vector>
 
 struct TSParser;
 struct TSTree;
@@ -66,6 +67,15 @@ public:
     const QString& text() const { return m_text; }
     bool parsed() const { return m_tree != nullptr; }
 
+    // The row and UTF-16 column of `offset`, from the line-start table kept
+    // up to date by edit() (a binary search, not a scan of the text).
+    struct Point {
+        int row = 0;
+        int column = 0;
+        bool operator==(const Point&) const = default;
+    };
+    Point pointAt(int offset) const;
+
     // The colored spans inside [start, end): each character takes the first
     // query pattern that captures it with a role, the tree-sitter convention
     // that earlier, more specific patterns win. Captures whose predicates
@@ -79,11 +89,16 @@ public:
 
 private:
     void parse(TSTree* old);
+    void rebuildLineStarts();
+    // Applies the edit to m_lineStarts (before m_text changes).
+    void editLineStarts(int position, int removed, const QString& added);
 
     const Grammar* m_grammar;
     TSParser* m_parser = nullptr;
     TSTree* m_tree = nullptr;
     QString m_text;
+    // The offset each line starts at; [0] is 0.
+    std::vector<int> m_lineStarts{0};
 };
 
 } // namespace syntax

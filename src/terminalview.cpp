@@ -8,6 +8,8 @@
 #include <QCoreApplication>
 #include <QStandardPaths>
 #include <QMetaMethod>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include "automation.h"
 #include "boxdrawing.h"
@@ -37,6 +39,7 @@
 #include <QSGVertexColorMaterial>
 #include <QTextLayout>
 #include <QUrl>
+#include <bit>
 #include <cmath>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -91,11 +94,21 @@ public:
         QSGTextNode* node = nullptr;
         quint64 key = 0;
     };
+    // Back to front: cell backgrounds, a focused block cursor, text, glyph
+    // decorations, the other cursors (and the cursor cell's decorations), the
+    // inactive-pane dimming. The cursor has nodes of its own so a blink
+    // redraws a quad or two, not the whole grid.
     QSGGeometryNode* background = nullptr;
+    QSGGeometryNode* cursorBack = nullptr;
     QSGNode* text = nullptr;
     QSGGeometryNode* foreground = nullptr;
+    QSGGeometryNode* cursorFront = nullptr;
+    QSGGeometryNode* dim = nullptr;
     QSGTextNode* preedit = nullptr;
     std::vector<Row> rows;
+    // What the background and foreground geometry were built from.
+    quint64 gridKey = 0;
+    bool dimmed = false;
 };
 
 quint64 mix(quint64 h, quint64 v) {
@@ -169,6 +182,9 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
 
     m_core = new TerminalCore(m_cols, m_rows, this);
     m_core->setPalette(TerminalPalette{});
+    // The setters skip a value they already hold, so start the engine on
+    // the view's defaults.
+    m_core->setDefaultCursor(m_cursorShape, m_cursorBlinkEnabled);
     m_pty = new Pty(this);
 
     m_agent = new AgentStateDetector(this);
@@ -207,7 +223,12 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
             [this](const QByteArray& c) { emit unknownOsc(QString::fromUtf8(c)); });
     connect(m_core, &TerminalCore::semanticPrompt, this, &TerminalView::semanticPrompt);
     connect(this, &TerminalView::workingDirectoryChanged, this, &TerminalView::refreshBranch);
-    connect(m_core, &TerminalCore::semanticPrompt, this, &TerminalView::refreshBranch);
+    // A command can switch branches or directories, so the branch is read
+    // again when one ends (D) and at the next prompt (A); B and C (input and
+    // output starting) change nothing.
+    connect(m_core, &TerminalCore::semanticPrompt, this, [this](int kind, int, bool) {
+        if (kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START || kind == GHOSTTY_SEMANTIC_PROMPT_COMMAND_END) refreshBranch();
+    });
     connect(m_core, &TerminalCore::desktopNotification, this, &TerminalView::desktopNotification);
     connect(m_core, &TerminalCore::renderHoldChanged, this, [this](bool held) {
         if (!held) requestFrame();
@@ -245,7 +266,9 @@ void TerminalView::setFontFamily(const QString& f) {
 }
 
 void TerminalView::setFontSize(qreal s) {
-    if (s <= 0) return;
+    // Config::changed() fires for any setting; the same size again must not
+    // undo the pane's zoom or rebuild every row.
+    if (s <= 0 || qFuzzyCompare(s, m_baseFontSize)) return;
     m_baseFontSize = s;
     m_font.setPointSizeF(s);
     updateMetrics();
@@ -282,19 +305,23 @@ void TerminalView::setBoldIsBright(bool on) {
 }
 
 void TerminalView::setCursorBlink(bool on) {
+    if (on == m_cursorBlinkEnabled) return;
     m_cursorBlinkEnabled = on;
     m_core->setDefaultCursor(m_cursorShape, on);
     resetBlink();
 }
 
 void TerminalView::setCursorShape(const QString& shape) {
+    if (shape == m_cursorShape) return;
     m_cursorShape = shape;
     m_core->setDefaultCursor(shape, m_cursorBlinkEnabled);
     requestFrame();
 }
 
 void TerminalView::setBackgroundOpacity(qreal o) {
-    m_opacity = std::clamp(o, 0.0, 1.0);
+    const qreal clamped = std::clamp(o, 0.0, 1.0);
+    if (clamped == m_opacity) return;
+    m_opacity = clamped;
     update();
 }
 
@@ -441,6 +468,7 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
 QString TerminalView::foregroundProcess() const { return m_running ? m_pty->foregroundProcessName() : QString(); }
 
 void TerminalView::setScrollbackLines(qint64 lines) {
+    if (lines == m_scrollbackLines) return;
     m_scrollbackLines = lines;
     m_core->setScrollbackLines(lines);
 }
@@ -619,6 +647,7 @@ void TerminalView::updatePolish() {
     // however much output arrived since the last one.
     if (m_frameDirty && m_core->snapshot(m_frame)) {
         m_frameDirty = false;
+        ++m_frameSerial;
         m_lastFrame.start();
         const bool sel = m_core->hasSelection();
         if (sel != m_hasSelection) {
@@ -653,11 +682,17 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     if (!root) {
         root = new RootNode;
         root->background = newGeometryNode();
+        root->cursorBack = newGeometryNode();
         root->text = new QSGNode;
         root->foreground = newGeometryNode();
+        root->cursorFront = newGeometryNode();
+        root->dim = newGeometryNode();
         root->appendChildNode(root->background);
+        root->appendChildNode(root->cursorBack);
         root->appendChildNode(root->text);
         root->appendChildNode(root->foreground);
+        root->appendChildNode(root->cursorFront);
+        root->appendChildNode(root->dim);
     }
     QQuickWindow* win = window();
     const Frame& f = m_frame;
@@ -667,75 +702,96 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     const bool cursorShown = f.cursorVisible && (!blinking || m_blinkOn) && m_preedit.isEmpty();
     const bool blockCursor = cursorShown && focused && f.cursorStyle == GHOSTTY_CURSOR_STYLE_BLOCK;
     const int cursorW = f.cursorWide ? 2 : 1;
+    auto atCursor = [&](int x, int y) { return y == f.cursorY && x >= f.cursorX && x < f.cursorX + cursorW; };
 
-    std::vector<Quad> back;
-    std::vector<Quad> front;
-    back.reserve(512);
-    back.push_back({QRectF(0, 0, width(), height()), f.background, m_opacity});
-
+    // A cell's box-drawing pieces, underline and strikethrough.
     QVector<boxdrawing::Piece> pieces;
-    for (int y = 0; y < f.rows_.size(); ++y) {
-        const auto& cells = f.rows_[y].cells;
-        const qreal top = oy + y * m_cellH;
-        // Backgrounds, merged into runs of one color.
-        for (int x = 0; x < cells.size();) {
-            const FrameCell& c = cells[x];
-            if (!c.hasBg && !c.selected) { ++x; continue; }
-            const QRgb color = c.selected ? f.selection : c.bg;
-            const int start = x;
-            while (x < cells.size() && (cells[x].hasBg || cells[x].selected) &&
-                   (cells[x].selected ? f.selection : cells[x].bg) == color)
-                ++x;
-            back.push_back({QRectF(ox + start * m_cellW, top, (x - start) * m_cellW, m_cellH), color,
-                            color == f.background ? m_opacity : 1.0});
+    auto decorate = [&](std::vector<Quad>& out, const FrameCell& c, int x, int y, QRgb fg) {
+        const qreal alpha = (c.flags & GHOSTTY_STYLE_FLAG_FAINT) ? 0.6 : 1.0;
+        const qreal left = ox + x * m_cellW, top = oy + y * m_cellH;
+        if (c.codepoint && boxdrawing::handles(c.codepoint) && !(c.flags & GHOSTTY_STYLE_FLAG_INVISIBLE)) {
+            pieces.clear();
+            boxdrawing::pieces(c.codepoint, m_cellW, m_cellH, m_line, pieces);
+            for (const auto& p : pieces)
+                out.push_back({p.rect.translated(left, top), fg, p.alpha * alpha});
         }
-        // Procedural glyphs and decorations.
-        for (int x = 0; x < cells.size(); ++x) {
-            const FrameCell& c = cells[x];
-            const bool underCursor = blockCursor && y == f.cursorY && x >= f.cursorX && x < f.cursorX + cursorW;
-            const QRgb fg = underCursor ? f.background : c.fg;
-            const qreal alpha = (c.flags & GHOSTTY_STYLE_FLAG_FAINT) ? 0.6 : 1.0;
-            const qreal left = ox + x * m_cellW;
-            if (c.codepoint && boxdrawing::handles(c.codepoint) && !(c.flags & GHOSTTY_STYLE_FLAG_INVISIBLE)) {
-                pieces.clear();
-                boxdrawing::pieces(c.codepoint, m_cellW, m_cellH, m_line, pieces);
-                for (const auto& p : pieces)
-                    front.push_back({p.rect.translated(left, top), fg, p.alpha * alpha});
+        if (c.underline)
+            out.push_back({QRectF(left, top + m_underlineY, m_cellW * (c.wide ? 2 : 1), m_line), fg, alpha});
+        if (c.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH)
+            out.push_back({QRectF(left, top + std::round(m_ascent * 0.68), m_cellW * (c.wide ? 2 : 1), m_line), fg, alpha});
+    };
+
+    // The grid's geometry depends on the frame and the metrics, never on the
+    // blink: the cursor cell's decorations are left to the cursor node.
+    quint64 gridKey = mix(m_frameSerial, quint64(m_renderGeneration));
+    for (const qreal v : {width(), height(), m_opacity, qreal(m_padding), m_cellW, m_cellH, m_line, m_underlineY, m_ascent})
+        gridKey = mix(gridKey, std::bit_cast<quint64>(double(v)));
+    gridKey = mix(gridKey, quint64(f.cursorX) | quint64(f.cursorY) << 20 | quint64(cursorW) << 40);
+    if (gridKey != root->gridKey || !root->gridKey) {
+        root->gridKey = gridKey ? gridKey : 1;
+        std::vector<Quad> back;
+        std::vector<Quad> front;
+        back.reserve(512);
+        back.push_back({QRectF(0, 0, width(), height()), f.background, m_opacity});
+        for (int y = 0; y < f.rows_.size(); ++y) {
+            const auto& cells = f.rows_[y].cells;
+            const qreal top = oy + y * m_cellH;
+            // Backgrounds, merged into runs of one color.
+            for (int x = 0; x < cells.size();) {
+                const FrameCell& c = cells[x];
+                if (!c.hasBg && !c.selected) { ++x; continue; }
+                const QRgb color = c.selected ? f.selection : c.bg;
+                const int start = x;
+                while (x < cells.size() && (cells[x].hasBg || cells[x].selected) &&
+                       (cells[x].selected ? f.selection : cells[x].bg) == color)
+                    ++x;
+                back.push_back({QRectF(ox + start * m_cellW, top, (x - start) * m_cellW, m_cellH), color,
+                                color == f.background ? m_opacity : 1.0});
             }
-            if (c.underline)
-                front.push_back({QRectF(left, top + m_underlineY, m_cellW * (c.wide ? 2 : 1), m_line), fg, alpha});
-            if (c.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH)
-                front.push_back({QRectF(left, top + std::round(m_ascent * 0.68), m_cellW * (c.wide ? 2 : 1), m_line), fg, alpha});
+            // Procedural glyphs and decorations.
+            for (int x = 0; x < cells.size(); ++x)
+                if (!atCursor(x, y)) decorate(front, cells[x], x, y, cells[x].fg);
         }
+        fillGeometry(root->background, back);
+        fillGeometry(root->foreground, front);
     }
 
     // The cursor: a filled block behind the text when focused, an outline when
-    // not, or a bar or underline in front.
+    // not, or a bar or underline in front; the cells under it keep their
+    // decorations here, in the text color behind a block.
+    std::vector<Quad> cursorBack, cursorFront;
+    if (f.cursorY >= 0 && f.cursorY < f.rows_.size()) {
+        const auto& cells = f.rows_[f.cursorY].cells;
+        for (int x = std::max(0, f.cursorX); x < std::min<int>(cells.size(), f.cursorX + cursorW); ++x)
+            decorate(cursorFront, cells[x], x, f.cursorY, blockCursor ? f.background : cells[x].fg);
+    }
     if (cursorShown && f.cursorY < f.rows_.size()) {
         const QRectF cell(ox + f.cursorX * m_cellW, oy + f.cursorY * m_cellH, m_cellW * cursorW, m_cellH);
         const qreal thick = std::max(m_line, std::round(1.5 * m_dpr) / m_dpr);
         switch (f.cursorStyle) {
         case GHOSTTY_CURSOR_STYLE_BAR:
-            front.push_back({QRectF(cell.left(), cell.top(), thick * 1.4, cell.height()), f.cursorColor});
+            cursorFront.push_back({QRectF(cell.left(), cell.top(), thick * 1.4, cell.height()), f.cursorColor});
             break;
         case GHOSTTY_CURSOR_STYLE_UNDERLINE:
-            front.push_back({QRectF(cell.left(), cell.bottom() - thick, cell.width(), thick), f.cursorColor});
+            cursorFront.push_back({QRectF(cell.left(), cell.bottom() - thick, cell.width(), thick), f.cursorColor});
             break;
         default:
             if (focused) {
-                back.push_back({cell, f.cursorColor});
+                cursorBack.push_back({cell, f.cursorColor});
             } else {
-                front.push_back({QRectF(cell.left(), cell.top(), cell.width(), m_line), f.cursorColor});
-                front.push_back({QRectF(cell.left(), cell.bottom() - m_line, cell.width(), m_line), f.cursorColor});
-                front.push_back({QRectF(cell.left(), cell.top(), m_line, cell.height()), f.cursorColor});
-                front.push_back({QRectF(cell.right() - m_line, cell.top(), m_line, cell.height()), f.cursorColor});
+                cursorFront.push_back({QRectF(cell.left(), cell.top(), cell.width(), m_line), f.cursorColor});
+                cursorFront.push_back({QRectF(cell.left(), cell.bottom() - m_line, cell.width(), m_line), f.cursorColor});
+                cursorFront.push_back({QRectF(cell.left(), cell.top(), m_line, cell.height()), f.cursorColor});
+                cursorFront.push_back({QRectF(cell.right() - m_line, cell.top(), m_line, cell.height()), f.cursorColor});
             }
         }
     }
+    fillGeometry(root->cursorBack, cursorBack);
+    fillGeometry(root->cursorFront, cursorFront);
     // Inactive panes recede slightly, so the focused one is easy to find.
-    if (m_dimmed) front.push_back({QRectF(0, 0, width(), height()), f.background, 0.35});
-    fillGeometry(root->background, back);
-    fillGeometry(root->foreground, front);
+    std::vector<Quad> dim;
+    if (m_dimmed) dim.push_back({QRectF(0, 0, width(), height()), f.background, 0.35});
+    fillGeometry(root->dim, dim);
 
     // Text, one node per row, rebuilt only when the row changed.
     const int rowCount = int(f.rows_.size());
@@ -787,6 +843,15 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
         };
         struct Loose { int x; const FrameCell* cell; };
         std::vector<Loose> loose;
+        // The last run's look, so a cell like its neighbour extends the run
+        // without building a QTextCharFormat to compare.
+        struct Look {
+            QRgb fg;
+            quint32 flags;
+            bool operator==(const Look&) const = default;
+        };
+        constexpr quint32 lookFlags = GHOSTTY_STYLE_FLAG_BOLD | GHOSTTY_STYLE_FLAG_ITALIC | GHOSTTY_STYLE_FLAG_FAINT;
+        Look lastLook{0, 0xFFFFFFFFu};
 
         for (int x = 0; x < row.cells.size(); ++x) {
             const FrameCell& c = row.cells[x];
@@ -794,14 +859,17 @@ QSGNode* TerminalView::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
                                   !boxdrawing::handles(c.codepoint);
             if (drawable && !c.wide && c.text.size() == 1 && isGridSafe(c.codepoint)) {
                 line += c.text;
-                QTextCharFormat fmt;
-                fmt.setForeground(colorFor(x, c));
-                fmt.setFont(fontFor(c), QTextCharFormat::FontPropertiesAll);
-                if (!formats.isEmpty() && formats.last().start + formats.last().length == x &&
-                    formats.last().format == fmt)
+                const bool underCursor = cursorRow && x >= f.cursorX && x < f.cursorX + cursorW;
+                const Look look{underCursor ? f.background : c.fg, quint32(c.flags) & lookFlags};
+                if (!formats.isEmpty() && formats.last().start + formats.last().length == x && look == lastLook) {
                     formats.last().length++;
-                else
+                } else {
+                    QTextCharFormat fmt;
+                    fmt.setForeground(colorFor(x, c));
+                    fmt.setFont(fontFor(c), QTextCharFormat::FontPropertiesAll);
                     formats.append({x, 1, fmt});
+                    lastLook = look;
+                }
             } else {
                 line += QLatin1Char(' ');
                 if (drawable) loose.push_back({x, &c});
@@ -1286,12 +1354,29 @@ void TerminalView::scrollPage(int direction) {
 }
 
 void TerminalView::refreshBranch() {
-    const git::HeadInfo head = git::headAt(workingDirectory());
-    if (head.root == m_repoRoot && head.branch == m_branch && head.linkedWorktree == m_inWorktree) return;
-    m_repoRoot = head.root;
-    m_branch = head.branch;
-    m_inWorktree = head.linkedWorktree;
-    emit branchChanged();
+    // headAt reads files up the directory tree, which can stall on a slow
+    // or network mount, so it runs off the GUI thread. One read at a time;
+    // asks while it runs fold into one more read when it's done.
+    if (m_branchWatcher) {
+        m_branchPending = true;
+        return;
+    }
+    m_branchPending = false;
+    m_branchWatcher = new QFutureWatcher<git::HeadInfo>(this);
+    connect(m_branchWatcher, &QFutureWatcher<git::HeadInfo>::finished, this, [this] {
+        const git::HeadInfo head = m_branchWatcher->result();
+        m_branchWatcher->deleteLater();
+        m_branchWatcher = nullptr;
+        if (head.root != m_repoRoot || head.branch != m_branch || head.linkedWorktree != m_inWorktree) {
+            m_repoRoot = head.root;
+            m_branch = head.branch;
+            m_inWorktree = head.linkedWorktree;
+            emit branchChanged();
+        }
+        if (m_branchPending) refreshBranch();
+    });
+    const QString dir = workingDirectory();
+    m_branchWatcher->setFuture(QtConcurrent::run([dir] { return git::headAt(dir); }));
 }
 
 QVariantMap TerminalView::find(const QString& needle, int direction) {
@@ -1360,8 +1445,14 @@ void TerminalView::handleOutput(const QByteArray& data) {
     // a program redrawing those cells in place (an agent's TUI) leaves it
     // over text it no longer matches, and it goes. It was copied to the
     // primary selection when the mouse let go.
+    // The text is kept from the last check while the selection itself
+    // hasn't changed, so each chunk formats it once, not twice.
     const bool hadSelection = !m_selecting && m_core->hasSelection();
-    const QString selectedBefore = hadSelection ? m_core->selectionText() : QString();
+    QString selectedBefore;
+    if (hadSelection)
+        selectedBefore = m_selectionCheckGeneration == m_core->selectionGeneration() && m_selectionCheckValid
+                             ? m_selectionCheckText
+                             : m_core->selectionText();
     // A switch to the alternate screen hides the main screen from the
     // engine's formatter, so its text is saved at the switch.
     qsizetype cut = -1;
@@ -1377,17 +1468,29 @@ void TerminalView::handleOutput(const QByteArray& data) {
         m_core->feed(data);
     }
     if (m_scrollOnOutput && !m_scroll.atBottom()) m_core->scrollToBottom();
-    if (hadSelection && (!m_core->hasSelection() || m_core->selectionText() != selectedBefore)) {
-        m_core->selectionClear();
-        m_frameDirty = true;
+    m_selectionCheckValid = false;
+    if (hadSelection) {
+        const bool still = m_core->hasSelection();
+        QString after = still ? m_core->selectionText() : QString();
+        if (!still || after != selectedBefore) {
+            m_core->selectionClear();
+            m_frameDirty = true;
+        } else {
+            m_selectionCheckText = std::move(after);
+            m_selectionCheckGeneration = m_core->selectionGeneration();
+            m_selectionCheckValid = true;
+        }
     }
 
+    // Counted, not encoded: the chunk's UTF-8 length, and on a trim only the
+    // dropped head's (cut between characters, never inside a pair).
     const QString text = m_decoder(data);
     m_raw += text;
-    m_total += text.toUtf8().size();
+    m_total += StreamScanner::utf8Length(text);
     if (m_raw.size() > 80000) {
-        m_raw = m_raw.right(64000);
-        m_dropped = m_total - m_raw.toUtf8().size();
+        const qsizetype cut = StreamScanner::tailStart(m_raw, 64000);
+        m_dropped += StreamScanner::utf8Length(QStringView(m_raw).left(cut));
+        m_raw.remove(0, cut);
     }
 
     // Walk the marks in order, so a command's output is exactly the bytes
@@ -1426,7 +1529,8 @@ void TerminalView::handleOutput(const QByteArray& data) {
     // check keeps only a few thousand characters), so a flood is cut to its
     // tail before it is lowercased and scanned.
     if (!m_agent->hookAuthoritative())
-        m_agent->handleOutput(StreamScanner::transcript(text.size() > 16384 ? text.right(16384) : text));
+        m_agent->handleOutput(StreamScanner::transcript(
+            text.size() > 16384 ? text.sliced(StreamScanner::tailStart(text, 16384)) : text));
     // Only a pending wait_output listens; don't strip a flood for nobody.
     if (isSignalConnected(QMetaMethod::fromSignal(&TerminalView::matcherOutput)))
         emit matcherOutput(StreamScanner::stripCsi(text));
@@ -1578,11 +1682,18 @@ void TerminalView::ringBell() {
     static QElapsedTimer last;
     if (last.isValid() && last.elapsed() < 250) return;
     last.start();
-    static const QString file = QStringLiteral("/usr/share/sounds/freedesktop/stereo/bell.oga");
-    if (!QStandardPaths::findExecutable("canberra-gtk-play").isEmpty())
-        QProcess::startDetached("canberra-gtk-play", {"-i", "bell", "-d", "Cortland"});
-    else if (QFileInfo::exists(file) && !QStandardPaths::findExecutable("pw-play").isEmpty())
-        QProcess::startDetached("pw-play", {file});
-    else if (QFileInfo::exists(file) && !QStandardPaths::findExecutable("paplay").isEmpty())
-        QProcess::startDetached("paplay", {file});
+    // Which player (and its arguments) is looked up once: a PATH walk per
+    // bell added up when a program rings it in a loop.
+    static const QStringList player = [] {
+        const QString file = QStringLiteral("/usr/share/sounds/freedesktop/stereo/bell.oga");
+        const QString canberra = QStandardPaths::findExecutable("canberra-gtk-play");
+        if (!canberra.isEmpty()) return QStringList{canberra, "-i", "bell", "-d", "Cortland"};
+        if (!QFileInfo::exists(file)) return QStringList{};
+        for (const char* name : {"pw-play", "paplay"}) {
+            const QString exe = QStandardPaths::findExecutable(name);
+            if (!exe.isEmpty()) return QStringList{exe, file};
+        }
+        return QStringList{};
+    }();
+    if (!player.isEmpty()) QProcess::startDetached(player.first(), player.mid(1));
 }

@@ -125,6 +125,10 @@ Pty::~Pty() {
             }).detach();
         }
     }
+    // Notifiers go before the descriptors they watch.
+    delete m_writeNotifier;
+    delete m_notifier;
+    delete m_exitNotifier;
     if (m_pidfd >= 0) close(m_pidfd);
     if (m_fd >= 0) close(m_fd);
 }
@@ -218,20 +222,60 @@ void Pty::onExited() {
     // Whatever the shell printed last is still in the pty; show it.
     if (m_notifier && m_notifier->isEnabled()) onReadable();
     if (m_notifier) m_notifier->setEnabled(false);
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+    m_outbox.clear();
+    m_outboxOffset = 0;
     emit finished(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 }
 
 void Pty::write(const QByteArray& data) { write(data.constData(), size_t(data.size())); }
 
 void Pty::write(const char* data, size_t len) {
-    // The master fd is non-blocking; for the prototype a short spin on EAGAIN
-    // is fine (real input is tiny; large pastes are the only case).
-    while (len > 0 && m_fd >= 0) {
-        ssize_t n = ::write(m_fd, data, len);
-        if (n > 0) { data += n; len -= size_t(n); continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) { usleep(1000); continue; }
-        break;
+    if (m_fd < 0 || len == 0) return;
+    // Behind queued bytes: append, so the order holds.
+    if (pendingWrite() == 0) {
+        while (len > 0) {
+            const ssize_t n = ::write(m_fd, data, len);
+            if (n > 0) { data += n; len -= size_t(n); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) break;
+            return;  // EIO and the like: the child is gone
+        }
+        if (len == 0) return;
     }
+    if (pendingWrite() + qsizetype(len) > kMaxPendingWrite) {
+        qWarning("pty: %zu bytes dropped, %lld already waiting for the child", len,
+                 static_cast<long long>(pendingWrite()));
+        return;
+    }
+    m_outbox.append(data, qsizetype(len));
+    if (!m_writeNotifier) {
+        m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
+        connect(m_writeNotifier, &QSocketNotifier::activated, this, &Pty::onWritable);
+    }
+    m_writeNotifier->setEnabled(true);
+}
+
+void Pty::onWritable() { flushOutbox(); }
+
+void Pty::flushOutbox() {
+    while (m_fd >= 0 && pendingWrite() > 0) {
+        const ssize_t n = ::write(m_fd, m_outbox.constData() + m_outboxOffset, size_t(pendingWrite()));
+        if (n > 0) { m_outboxOffset += n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) {
+            // Compact now and then, so a long paste doesn't hold every byte.
+            if (m_outboxOffset > (1 << 20)) {
+                m_outbox.remove(0, m_outboxOffset);
+                m_outboxOffset = 0;
+            }
+            return;
+        }
+        break;  // the child is gone: drop the rest
+    }
+    m_outbox.clear();
+    m_outboxOffset = 0;
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
 }
 
 void Pty::resize(int cols, int rows, int pixelWidth, int pixelHeight) {

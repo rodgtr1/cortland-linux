@@ -131,8 +131,9 @@ public:
     Q_INVOKABLE void generateCommitMessage(const QString& path);
     Q_INVOKABLE void prune();
     // A fresh status read for the Remove dialog (the row's is from the
-    // last refresh): {message, force}.
-    Q_INVOKABLE QVariantMap removeCheck(const QString& path, const QString& name, bool hasPane) const;
+    // last refresh), off the GUI thread: emits
+    // removeChecked({path, branch, message, force}).
+    Q_INVOKABLE void removeCheck(const QString& path, const QString& name, bool hasPane);
     // A fresh status read for the Merge dialog, off the GUI thread: emits
     // mergeChecked({path, branch, canMerge, message, ahead, uncommitted, files}).
     Q_INVOKABLE void checkMerge(const QString& path, const QString& branch, const QString& target);
@@ -147,6 +148,7 @@ signals:
     // dialog opened since for another one.
     void commitMessageGenerated(const QString& path, const QString& message, const QString& error);
     void mergeChecked(const QVariantMap& check);
+    void removeChecked(const QVariantMap& check);
     // A merge landed; the panel offers to remove the worktree.
     void mergeSucceeded(const QString& branch, const QString& path);
     // A worktree to open in a tab, running `command` when it isn't empty.
