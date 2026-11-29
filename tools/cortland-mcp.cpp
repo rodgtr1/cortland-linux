@@ -11,9 +11,15 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -71,6 +77,68 @@ void callTool(const QJsonValue& id, const QJsonObject& params) {
     }
 }
 
+// Tool calls run on their own threads (a wait can block for an hour), and
+// every one is tracked so none is left running into static destruction,
+// where it would reply through freed state. The list is the read loop's
+// alone; finished threads are joined as it goes.
+struct Worker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+};
+std::list<Worker> g_workers;
+std::mutex g_doneMutex;
+std::condition_variable g_doneChanged;
+
+void joinFinished() {
+    for (auto it = g_workers.begin(); it != g_workers.end();) {
+        if (it->done->load()) {
+            it->thread.join();
+            it = g_workers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void startCall(const QJsonValue& id, const QJsonObject& params) {
+    joinFinished();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread thread([id, params, done] {
+        callTool(id, params);
+        {
+            std::lock_guard<std::mutex> lock(g_doneMutex);
+            done->store(true);
+        }
+        g_doneChanged.notify_all();
+    });
+    g_workers.push_back({std::move(thread), done});
+}
+
+// At end of input: calls about to finish get a moment to reply, then all are
+// joined. One still blocked (a long wait) has no client left to reply to and
+// can't be interrupted, so the process ends without running static
+// destructors under it.
+int finish() {
+    constexpr auto kGrace = std::chrono::seconds(2);
+    bool allDone;
+    {
+        std::unique_lock<std::mutex> lock(g_doneMutex);
+        allDone = g_doneChanged.wait_for(lock, kGrace, [] {
+            for (const Worker& w : g_workers)
+                if (!w.done->load()) return false;
+            return true;
+        });
+    }
+    if (!allDone) {
+        std::lock_guard<std::mutex> lock(g_stdout);
+        fflush(stdout);
+        std::_Exit(0);
+    }
+    for (Worker& w : g_workers) w.thread.join();
+    g_workers.clear();
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -113,10 +181,10 @@ int main() {
             // A wait can block for up to an hour; run it off the read loop so
             // ping and tools/list stay responsive (clients health-check with
             // them). Replies carry their id, so finishing out of order is fine.
-            if (hasId) std::thread([id, params] { callTool(id, params); }).detach();
+            if (hasId) startCall(id, params);
         } else if (hasId) {
             respondError(id, -32601, "Method not found: " + (method.isEmpty() ? QStringLiteral("<none>") : method));
         }
     }
-    return 0;
+    return finish();
 }

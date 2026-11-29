@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <thread>
+#include <poll.h>
 #include <fcntl.h>
 #include <pty.h>
 #include <sys/prctl.h>
@@ -44,6 +46,53 @@ void closeInheritedFds() {
     for (int fd = 3; fd < max; ++fd) close(fd);
 }
 
+// The child's whole environment, built before forking: setenv()/putenv()
+// allocate, and a forked child of a multithreaded process may only make
+// async-signal-safe calls. The inherited environment, then TERM and
+// COLORTERM, then `extra` ("NAME=value" sets, a bare "NAME" unsets, as
+// putenv did); a later entry wins.
+QList<QByteArray> childEnvironment(const QStringList& extra) {
+    QList<QByteArray> env;
+    auto set = [&env](const QByteArray& entry) {
+        const qsizetype eq = entry.indexOf('=');
+        const QByteArray name = eq < 0 ? entry : entry.left(eq);
+        if (name.isEmpty()) return;
+        for (qsizetype i = 0; i < env.size(); ++i) {
+            if (env[i].startsWith(name) && env[i].size() > name.size() && env[i][name.size()] == '=') {
+                env.removeAt(i);
+                break;
+            }
+        }
+        if (eq >= 0) env << entry;
+    };
+    for (char** e = environ; e && *e; ++e) env << QByteArray(*e);
+    set("TERM=xterm-256color");
+    set("COLORTERM=truecolor");
+    for (const QString& e : extra) set(e.toLocal8Bit());
+    return env;
+}
+
+QByteArray lookup(const QList<QByteArray>& env, const QByteArray& name) {
+    for (const QByteArray& e : env)
+        if (e.startsWith(name + '=')) return e.mid(name.size() + 1);
+    return {};
+}
+
+// The program as execvp would find it on the child's PATH (execvpe searches
+// the parent's). Unchanged when it has a slash or isn't found, so execvpe
+// still reports the failure the usual way.
+QByteArray resolveProgram(const QByteArray& program, const QList<QByteArray>& env) {
+    if (program.isEmpty() || program.contains('/')) return program;
+    QByteArray path = lookup(env, "PATH");
+    if (path.isNull()) path = "/usr/local/bin:/usr/bin:/bin";
+    for (const QByteArray& dir : path.split(':')) {
+        const QByteArray candidate = (dir.isEmpty() ? QByteArray(".") : dir) + '/' + program;
+        if (access(candidate.constData(), X_OK) == 0 && QFileInfo(QFile::decodeName(candidate)).isFile())
+            return candidate;
+    }
+    return program;
+}
+
 } // namespace
 
 bool Pty::canScopeToSelf() {
@@ -59,8 +108,22 @@ Pty::Pty(QObject* parent) : QObject(parent) {}
 Pty::~Pty() {
     if (m_pid > 0 && !m_exited) {
         kill(m_pid, SIGHUP);
-        // Reap it so it doesn't linger as a zombie for the app's lifetime.
-        waitpid(m_pid, nullptr, WNOHANG);
+        // Reap it so it doesn't linger as a zombie for the app's lifetime. A
+        // shell exits on the hangup almost at once; give it a moment, then
+        // leave the wait to a thread that holds nothing but the pid, so a
+        // child that ignores SIGHUP never blocks the window.
+        bool reaped = waitpid(m_pid, nullptr, WNOHANG) == m_pid;
+        if (!reaped && m_pidfd >= 0) {
+            pollfd p{m_pidfd, POLLIN, 0};
+            if (poll(&p, 1, 50) > 0) reaped = waitpid(m_pid, nullptr, WNOHANG) == m_pid;
+        }
+        if (!reaped) {
+            const pid_t pid = m_pid;
+            std::thread([pid] {
+                while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+                }
+            }).detach();
+        }
     }
     if (m_pidfd >= 0) close(m_pidfd);
     if (m_fd >= 0) close(m_fd);
@@ -85,27 +148,28 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     for (QByteArray& a : argStorage) argv.push_back(a.data());
     argv.push_back(nullptr);
 
-    QList<QByteArray> envStorage;
-    for (const QString& e : environment) envStorage << e.toLocal8Bit();
+    // The environment too: no setenv/putenv/getenv in the child.
+    QList<QByteArray> envStorage = childEnvironment(environment);
+    std::vector<char*> envp;
+    for (QByteArray& e : envStorage) envp.push_back(e.data());
+    envp.push_back(nullptr);
+    const QByteArray home = lookup(envStorage, "HOME");
+    const QByteArray exe = resolveProgram(shell, envStorage);
     const QByteArray cwd = workingDirectory.toLocal8Bit();
 
     pid_t pid = forkpty(&m_fd, nullptr, nullptr, &ws);
     if (pid < 0) return false;
     if (pid == 0) {
-        setenv("TERM", "xterm-256color", 1);
-        setenv("COLORTERM", "truecolor", 1);
-        for (QByteArray& e : envStorage) putenv(e.data());
         if (!cwd.isEmpty() && chdir(cwd.constData()) != 0) {
-            const char* home = getenv("HOME");
             // Where the shell starts if even home is gone doesn't matter.
-            if (home) [[maybe_unused]] const int ignored = chdir(home);
+            if (!home.isEmpty()) [[maybe_unused]] const int ignored = chdir(home.constData());
         }
         // Children start with default signal handling, whatever Qt set up.
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
         closeInheritedFds();
         if (m_scoped) scopeToSelf();
-        execvp(argv[0], argv.data());
+        execvpe(exe.constData(), argv.data(), envp.data());
         _exit(127);
     }
     m_pid = pid;

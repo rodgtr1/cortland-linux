@@ -198,6 +198,12 @@ int main(int argc, char* argv[]) {
     // so a scripted run started from a pane gets a private socket unless it
     // was given one of its own; otherwise it would take over the running
     // app's socket and delete it on quit.
+    // Automation keeps plain pointers to these two, and the control sockets
+    // below hand it requests until they close, so both are declared first
+    // and destroyed after it and the sockets.
+    // Titles for the Agents panel's rows (sessionrecall::LiveTitleQueue).
+    sessionrecall::LiveTitleQueue liveTitles;
+    ApprovalDesk desk;
     Automation automation;
     QString socketPath = qEnvironmentVariable("CORTLAND_SOCKET_PATH");
     QTemporaryDir scriptSocketDir(QDir::tempPath() + "/cortland-script-XXXXXX");
@@ -221,8 +227,6 @@ int main(int argc, char* argv[]) {
     };
     QObject::connect(&config, &Config::changed, &automation, applyCommitMessage);
     applyCommitMessage();
-    // Titles for the Agents panel's rows (sessionrecall::LiveTitleQueue).
-    sessionrecall::LiveTitleQueue liveTitles;
     auto applySessionTitles = [&] {
         sessionrecall::Titler::setPreferredModel(config.sessionTitlesOllamaModel());
         automation.setSessionTitles(config.sessionTitlesEnabled() ? &liveTitles : nullptr);
@@ -248,7 +252,6 @@ int main(int argc, char* argv[]) {
                          [&turnCoordinator, id] { turnCoordinator.paneClosed(id); });
     });
 
-    ApprovalDesk desk;
     automation.setApprovalDesk(&desk);
     auto applyApproval = [&] {
         const QVariantMap a = config.section("approval");

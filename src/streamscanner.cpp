@@ -16,7 +16,12 @@ QVector<StreamScanner::Event> StreamScanner::feed(const QByteArray& chunk) {
     qsizetype i = 0;
     while (true) {
         const qsizetype start = data.indexOf("\x1b]", i);
-        if (start < 0) break;
+        if (start < 0) {
+            // A read can end between the ESC and the ']': keep the ESC so
+            // the sequence is found when the rest arrives.
+            if (data.size() > i && data.endsWith('\x1b')) m_carry = QByteArray(1, '\x1b');
+            break;
+        }
         // Find the terminator: BEL or ESC backslash.
         qsizetype end = -1, termLen = 0;
         for (qsizetype j = start + 2; j < data.size(); ++j) {
@@ -58,7 +63,10 @@ QVector<StreamScanner::Event> StreamScanner::feed(const QByteArray& chunk) {
 // flood of colored output. Each removes exactly what its pattern describes
 // and keeps an ESC that doesn't start a complete sequence.
 
-// CSI: ESC [ params [0-9;?]* intermediates [ -/]* final [@-~]
+// CSI: ESC [ params [0-?]* intermediates [ -/]* final [@-~]. The parameter
+// bytes are ECMA-48's whole 0x30-0x3F range: digits and ';', and also ':'
+// (colon SGR, as in 38:2::r:g:b) and '<', '=', '>', '?' (private modes and
+// the kitty keyboard protocol, as in CSI = 0;1 u and CSI > 1 u).
 QString StreamScanner::stripCsi(const QString& s) {
     if (!s.contains(QChar(0x1b))) return s;
     QString out;
@@ -68,7 +76,7 @@ QString StreamScanner::stripCsi(const QString& s) {
     for (qsizetype i = 0; i < n; ++i) {
         if (s[i] != QChar(0x1b) || i + 1 >= n || s[i + 1] != QChar('[')) continue;
         qsizetype j = i + 2;
-        while (j < n && ((s[j] >= QChar('0') && s[j] <= QChar('9')) || s[j] == QChar(';') || s[j] == QChar('?'))) ++j;
+        while (j < n && s[j] >= QChar('0') && s[j] <= QChar('?')) ++j;
         while (j < n && s[j] >= QChar(' ') && s[j] <= QChar('/')) ++j;
         if (j >= n || s[j] < QChar('@') || s[j] > QChar('~')) continue;
         out.append(QStringView(s).sliced(kept, i - kept));

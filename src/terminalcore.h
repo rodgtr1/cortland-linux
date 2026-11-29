@@ -83,7 +83,7 @@ public:
                          GhosttyMods consumedMods = 0);
     QByteArray encodePaste(const QString& text);
     // Mouse reporting to the program, when it asked for it. Positions are in
-    // pixels relative to the view.
+    // device pixels relative to the view, the units resize() takes.
     QByteArray encodeMouse(GhosttyMouseAction action, GhosttyMouseButton button, GhosttyMods mods,
                            QPointF position, bool anyButtonPressed);
     QByteArray encodeFocus(bool focused);
@@ -119,8 +119,10 @@ public:
 
     // The OSC 8 hyperlink under a viewport cell, if any.
     QString hyperlinkAt(QPoint cell) const;
-    // The text of one viewport row, for URL detection.
-    QString rowText(int row) const;
+    // The text of one viewport row, for URL detection. `cellStarts`, when
+    // given, gets each cell's offset into the text: a wide character, an
+    // emoji or a combining mark is not one QChar per cell.
+    QString rowText(int row, QList<int>* cellStarts = nullptr) const;
     // Whether viewport row `row` soft-wraps into the next one.
     bool rowWraps(int row) const;
 

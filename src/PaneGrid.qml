@@ -13,8 +13,15 @@ Item {
     property string activePane: ""
     property string customTitle: ""
     property bool current: false
-    // Pane views by id, filled as delegates are created.
+    // Pane views by id, filled as delegates are created. Always replaced,
+    // never changed in place, so bindings on it (activeView, title) update.
     property var views: ({})
+    function setView(id, view) {
+        const next = Object.assign({}, views)
+        if (view) next[id] = view
+        else delete next[id]
+        views = next
+    }
     readonly property int gap: 1
     readonly property var rects: paneLayout.rects(tree, width, height, gap)
     readonly property var dividerList: paneLayout.dividers(tree, width, height, gap)
@@ -175,7 +182,7 @@ Item {
         const next = paneLayout.remove(tree, paneId)
         const ids = paneLayout.panes(tree)
         const fallback = paneLayout.cycle(tree, paneId, -1)
-        delete views[paneId]
+        setView(paneId, null)
         tree = next
         if (paneLayout.count(next) === 0) {
             emptied()
@@ -298,7 +305,7 @@ Item {
             shellIntegration: config.shellIntegration
 
             Component.onCompleted: {
-                grid.views[entryId] = view
+                grid.setView(entryId, view)
                 if (grid.activePane.length === 0) grid.activePane = entryId
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
@@ -608,7 +615,7 @@ Item {
                 if (followedPane.length > 0) model.showTurn(followedPane, focusPath)
                 else if (focusPath.length > 0) model.focusFile(focusPath)
                 model.repositoryRoot = root
-                grid.views[entryId] = changesView
+                grid.setView(entryId, changesView)
                 if (grid.activePane.length === 0) grid.activePane = entryId
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
@@ -643,7 +650,7 @@ Item {
             Component.onCompleted: {
                 openPath(path, line, column)
                 if (term.length > 0) document.searchTerm = term
-                grid.views[entryId] = editorView
+                grid.setView(entryId, editorView)
                 if (grid.activePane.length === 0) grid.activePane = entryId
                 if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
             }
@@ -654,10 +661,16 @@ Item {
     }
 
     // Dividers between panes: a hairline, with a wider grab area for dragging.
+    // The model is the count, not the list: the list is rebuilt on every
+    // resize, and a list model would recreate the delegates, destroying the
+    // MouseArea mid-drag. Delegates read their divider by index instead.
     Repeater {
-        model: grid.dividerList
+        model: grid.dividerList.length
         delegate: Item {
-            required property var modelData
+            required property int index
+            readonly property var modelData: grid.dividerList[index] || ({ x: 0, y: 0, width: 0, height: 0,
+                                                                            vertical: false, parentStart: 0,
+                                                                            parentExtent: 0, path: [], index: 0 })
             x: modelData.x
             y: modelData.y
             width: modelData.width
@@ -674,7 +687,7 @@ Item {
                 cursorShape: modelData.vertical ? Qt.SplitHCursor : Qt.SplitVCursor
                 preventStealing: true
                 onPositionChanged: (mouse) => {
-                    if (!pressed) return
+                    if (!pressed || !(modelData.parentExtent > 0)) return
                     const p = mapToItem(grid, mouse.x, mouse.y)
                     const along = modelData.vertical ? p.x : p.y
                     const fraction = (along - modelData.parentStart) / modelData.parentExtent

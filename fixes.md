@@ -41,24 +41,42 @@ Tracks the findings from the codebase review. Status legend: `[ ]` pending, `[~]
 
 ## 2. Bugs & Correctness
 
-- [ ] **Scrollback silently capped at 10,000 bytes** — `src/terminalcore.cpp:123-132`
-- [ ] **Dragging pane divider destroys active `MouseArea` & `std::clamp` UB in `PaneLayout::resize`** — `src/PaneGrid.qml:20, 657-685`, `src/panelayout.cpp:138-145`
-- [ ] **Wide-character cursor width inverted & unguarded `viewport_x`/`viewport_y`** — `src/terminalcore.cpp:556-560`, `src/terminalview.cpp:646, 844, 958`
-- [ ] **Mouse reporting & selection drag drift on HiDPI** — `src/terminalview.cpp:467-495, 1004-1080`
-- [ ] **Premature PTY launch before `componentComplete()`** — `src/terminalview.cpp:478-488`
-- [ ] **Async-signal-unsafe `setenv`/`putenv` after `forkpty()` & zombie leak in `~Pty()`** — `src/ptyprocess.cpp:46-54, 79-85`
-- [ ] **`RepositoryWatcher` repo-switch ignore race & directory rename stale `m_watchedPaths`** — `src/gitwatch.cpp:124-255`
-- [ ] **Stale tab index in `Main.qml` `closeTab(i)`** — `src/Main.qml:216-221`
-- [ ] **In-place `views` mutation in `PaneGrid.qml`** — `src/PaneGrid.qml:17-21`
-- [ ] **Focus trap in Markdown read mode when closing `askDialog`** — `src/EditorPane.qml:755`
-- [ ] **Stale `m_bulkSpans` & missing `rehighlight()` on `kMaxLength` crossing** — `src/editor/syntaxhighlighter.cpp:66-84`
-- [ ] **Symlink loop stack overflow in `collectCodexLogs()` & `grep -R` fallback** — `src/sessionrecall_scan.cpp:342-348`, `src/searchmodel.cpp:237`
-- [ ] **OSC 7 `$PWD` not URL-encoded** — `src/shellintegration.cpp:101, 152`, `src/terminalview.cpp:195-196`
-- [ ] **`StreamScanner` split `ESC ]` drop & colon-SGR / Kitty keyboard leak** — `src/streamscanner.cpp:18-35, 71`
-- [ ] **`linkTargetAt()` offset after wide chars & split UTF-8 in `CommandRecord::output`** — `src/terminalview.cpp:1010-1030, 1371-1375`
-- [ ] **Destruction-order dangling pointers in `main.cpp`** — `src/main.cpp:201-252`
-- [ ] **Detached thread UAF on exit in `cortland-mcp`** — `tools/cortland-mcp.cpp:112-116`
-- [ ] **Memory leak in `HandoffCoordinator`** — `src/handoffcoordinator.h:40`
+- [x] **Scrollback silently capped at 10,000 bytes** — `src/terminalcore.cpp:123-132`
+  _Fixed:_ a line limit now also lifts `SCROLLBACK_MAX_BYTES` to `SIZE_MAX`, so lines are the only limit. Test: `coreKeepsScrollbackToTheLineLimit`.
+- [x] **Dragging pane divider destroys active `MouseArea` & `std::clamp` UB in `PaneLayout::resize`** — `src/PaneGrid.qml:20, 657-685`, `src/panelayout.cpp:138-145`
+  _Fixed:_ the divider Repeater's model is now the count (`dividerList.length`) and each delegate reads `dividerList[index]`, so a resize no longer rebuilds the delegates mid-drag. A drag with `parentExtent <= 0` is ignored. `resizeAt` returns the node unchanged for a non-finite fraction or pair, and `minShare` is `min(0.08, pair/2)`, so the clamp bounds never cross. Test: `layoutResizesNarrowPairsAndIgnoresNaN`.
+- [x] **Wide-character cursor width inverted & unguarded `viewport_x`/`viewport_y`** — `src/terminalcore.cpp:556-560`, `src/terminalview.cpp:646, 844, 958`
+  _Fixed:_ `viewport_x/y/wide_tail` are read only when `viewport_has_value` is set. The cursor is two cells wide when it sits on a wide head, and on a tail it moves back to the head and is two wide. This is resolved after the rows are copied, including the clean-frame early return. The view reads only the guarded `Frame` fields. Test: `coreCursorCoversWideCharacters`.
+- [x] **Mouse reporting & selection drag drift on HiDPI** — `src/terminalview.cpp:467-495, 1004-1080`
+  _Fixed:_ the engine is sized in device pixels (cells are whole device pixels already) through a new `TerminalView::resizeCore()`, which also re-sizes it when only the scale changes. Mouse reports, wheel reports, selection press and drag positions, cell width, padding and screen height are all `* m_dpr`. View-only change (no `TerminalView` test harness); covered by the build.
+- [x] **Premature PTY launch before `componentComplete()`** — `src/terminalview.cpp:478-488`
+  _Fixed:_ `relayout()` records the size but doesn't `start()` until `isComponentComplete()`; `componentComplete()` already calls `relayout()`. View-only (no harness).
+- [x] **Async-signal-unsafe `setenv`/`putenv` after `forkpty()` & zombie leak in `~Pty()`** — `src/ptyprocess.cpp:46-54, 79-85`
+  _Fixed:_ the full envp is built in the parent: inherited env, then TERM/COLORTERM, then the pane's entries (later wins, a bare `NAME` unsets, as putenv did). HOME for the chdir fallback and the program's path on the *pane's* PATH are resolved in the parent too. The child calls `execvpe` with that envp. `~Pty()` sends SIGHUP and waits up to 50 ms on the pidfd. A child still alive after that is reaped by a detached thread that holds only the pid, so the window never blocks and no zombie is left. Tests: `ptyEnvironmentIsBuiltBeforeFork`, `ptyReapsItsChildOnDestruction`.
+- [x] **`RepositoryWatcher` repo-switch ignore race & directory rename stale `m_watchedPaths`** — `src/gitwatch.cpp:124-255`
+  _Fixed:_ `stop()` bumps a generation, and each ignore load records the generation it started under. A result from an older generation is dropped and the pending reload starts instead. A directory `IN_MOVED_FROM` removes its watches (`inotify_rm_watch`) and paths, including descendants; the new name is added on `IN_MOVED_TO`. `addDirectory` also drops a stale path when inotify returns an existing wd. Tests: `watcherSwitchDropsTheOldIgnoreList`, `watcherFollowsDirectoryRenames`.
+- [x] **Stale tab index in `Main.qml` `closeTab(i)`** — `src/Main.qml:216-221`
+  _Fixed:_ the confirm action captures `tabId` and looks up its current index (`tabIndexOf`) when it runs. QML only, no harness.
+- [x] **In-place `views` mutation in `PaneGrid.qml`** — `src/PaneGrid.qml:17-21`
+  _Fixed:_ `setView(id, view)` replaces `views` with a copy (adds, or deletes on `null`). It's used by all three delegates and `removePane`, so `activeView`/`title` bindings update. QML only, no harness.
+- [x] **Focus trap in Markdown read mode when closing `askDialog`** — `src/EditorPane.qml:755`
+  _Fixed:_ `askDialog.onClosed` focuses `reader` in read mode, else `edit`. QML only, no harness.
+- [x] **Stale `m_bulkSpans` & missing `rehighlight()` on `kMaxLength` crossing** — `src/editor/syntaxhighlighter.cpp:66-84`
+  _Fixed:_ `resync()` drops the bulk spans. Crossing `kMaxLength` in either direction queues a `rehighlight()`, deferred out of `contentsChange`. The mismatch-resync path uses the same `queueRehighlight()` with its own flag, so a queued `flushChanged` no longer swallows it. Tests: `highlighterRecolorsAcrossTheSizeLimit`, `highlighterDropsBulkSpansOnResync`.
+- [x] **Symlink loop stack overflow in `collectCodexLogs()` & `grep -R` fallback** — `src/sessionrecall_scan.cpp:342-348`, `src/searchmodel.cpp:237`
+  _Fixed:_ subdirectories are listed with `QDir::NoSymLinks`, and the walk stops at depth 8 (the layout is YYYY/MM/DD). The grep fallback uses `-r`. Test: `codexDiscoverySkipsSymlinkLoops` (the old code hangs on it).
+- [x] **OSC 7 `$PWD` not URL-encoded** — `src/shellintegration.cpp:101, 152`, `src/terminalview.cpp:195-196`
+  _Fixed:_ bash and zsh percent-encode the path byte by byte (`LC_ALL=C`; unreserved chars and `/` kept), with a fast path for plain paths. The view already decodes it (`QUrl::FullyDecoded`). Test: `bashReportsAnEncodedDirectory` runs the real bash script and feeds its output to the engine. zsh isn't installed here, so the zsh version is untested.
+- [x] **`StreamScanner` split `ESC ]` drop & colon-SGR / Kitty keyboard leak** — `src/streamscanner.cpp:18-35, 71`
+  _Fixed:_ a chunk that ends in a lone ESC carries it into the next feed. `stripCsi` accepts the full ECMA-48 parameter range `0x30-0x3F` (`: ; < = > ?`). Tests: `scannerJoinsASplitIntroducer`, more asserts in `scannerTextHelpers`.
+- [x] **`linkTargetAt()` offset after wide chars & split UTF-8 in `CommandRecord::output`** — `src/terminalview.cpp:1010-1030, 1371-1375`
+  _Fixed:_ `TerminalCore::rowText(row, &cellStarts)` returns each cell's QChar offset. A wide char's tail adds no text and maps to its head. `linkTargetAt` uses those offsets. `CommandRecord::output` is decoded through a stateful `m_outputDecoder`, reset on each C mark and whenever bytes are skipped. Test: `coreRowTextMapsCellsToText` (CJK, emoji, combining mark).
+- [x] **Destruction-order dangling pointers in `main.cpp`** — `src/main.cpp:201-252`
+  _Fixed:_ `LiveTitleQueue` and `ApprovalDesk` are declared before `Automation` and the two `IpcServer`s, so they outlive both. No harness; build only.
+- [x] **Detached thread UAF on exit in `cortland-mcp`** — `tools/cortland-mcp.cpp:112-116`
+  _Fixed:_ tool calls are tracked (`std::list<Worker>`), and finished ones are joined as new calls start. At EOF, calls get 2 s to finish and are then joined. If one is still blocked (an hour-long wait has no client left to reply to), the process `fflush`es and `_Exit(0)`s, so static destructors never run under it. Checked by hand: a call blocked on a silent fake socket exits 0 after the grace period, and a fast call replies before exit.
+- [x] **Memory leak in `HandoffCoordinator`** — `src/handoffcoordinator.h:40`
+  _Fixed:_ added a destructor that frees the `Running` entries still waiting (their timers are children). No harness (needs `Automation`).
 
 ---
 

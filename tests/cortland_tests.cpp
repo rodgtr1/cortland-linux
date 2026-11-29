@@ -26,6 +26,7 @@
 #include "ipcserver.h"
 #include "ptyprocess.h"
 #include "streamscanner.h"
+#include "shellintegration.h"
 #include "config.h"
 #include "handoff.h"
 #include "panelayout.h"
@@ -245,6 +246,51 @@ private slots:
         QVERIFY(core.hyperlinkAt(QPoint(6, 0)).isEmpty());
     }
 
+    // A line limit is the only limit: the engine's small default byte cap
+    // used to end scrollback after a few hundred lines.
+    void coreKeepsScrollbackToTheLineLimit() {
+        TerminalCore core(80, 10);
+        core.setScrollbackLines(5000);
+        QByteArray lines;
+        for (int i = 0; i < 2000; ++i) lines += QByteArray(70, 'x') + "\r\n";
+        core.feed(lines);
+        QVERIFY2(core.scrollState().total >= 2000, QByteArray::number(core.scrollState().total).constData());
+    }
+
+    // Link detection maps a clicked cell to its place in the row's text:
+    // a wide character is one QChar over two cells, an emoji two QChars over
+    // two cells, a letter with a combining mark two QChars in one cell.
+    void coreRowTextMapsCellsToText() {
+        TerminalCore core(10, 2);
+        core.feed("\xe4\xb8\xad" "\xf0\x9f\x98\x80" "e\xcc\x81" "x");
+        QList<int> starts;
+        const QString row = core.rowText(0, &starts);
+        QVERIFY(row.startsWith(QString::fromUtf8("\xe4\xb8\xad\xf0\x9f\x98\x80" "e\xcc\x81" "x")));
+        QCOMPARE(starts.size(), 10);
+        QCOMPARE(starts.mid(0, 7), (QList<int>{0, 0, 1, 1, 3, 5, 6}));
+        QCOMPARE(row.mid(starts[5], 1), QString("x"));
+        QCOMPARE(core.rowText(0), row);
+    }
+
+    // The cursor on either half of a wide character covers both cells, from
+    // the head; on a narrow one it is one cell.
+    void coreCursorCoversWideCharacters() {
+        TerminalCore core(20, 2);
+        Frame f;
+        core.feed("\xe4\xb8\xad" "a\x1b[1G");  // on the head of 中
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(f.cursorX, 0);
+        QVERIFY(f.cursorWide);
+        core.feed("\x1b[2G");  // on its tail
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(f.cursorX, 0);
+        QVERIFY(f.cursorWide);
+        core.feed("\x1b[3G");  // on the narrow "a"
+        QVERIFY(core.snapshot(f));
+        QCOMPARE(f.cursorX, 2);
+        QVERIFY(!f.cursorWide);
+    }
+
 
     // --- pane layout -------------------------------------------------------------------
 
@@ -291,6 +337,24 @@ private slots:
         QCOMPARE(PaneLayout::neighbor(t, "a", "right"), QString("b"));
         QCOMPARE(PaneLayout::neighbor(t, "a", "left"), QString());
         QCOMPARE(PaneLayout::cycle(t, "b", 1), QString("a"));
+    }
+
+    // Two panes sharing less than 16% between them still resize within their
+    // pair (std::clamp with crossed bounds was undefined), and a NaN fraction
+    // (a zero-extent drag) changes nothing.
+    void layoutResizesNarrowPairsAndIgnoresNaN() {
+        QVariantMap t{{"split", "row"},
+                      {"children", QVariantList{PaneLayout::leaf("a"), PaneLayout::leaf("b"), PaneLayout::leaf("c")}},
+                      {"sizes", QVariantList{0.9, 0.05, 0.05}}};
+        for (qreal fraction : {0.0, 0.92, 0.95, 1.0}) {
+            const QVariantList sizes = PaneLayout::resize(t, {}, 1, fraction)["sizes"].toList();
+            const qreal b = sizes[1].toDouble(), c = sizes[2].toDouble();
+            QVERIFY(b >= 0.05 - 1e-9 && c >= 0.05 - 1e-9);
+            QVERIFY(qAbs(b + c - 0.1) < 1e-9);
+            QCOMPARE(sizes[0].toDouble(), 0.9);
+        }
+        QCOMPARE(PaneLayout::resize(t, {}, 1, std::numeric_limits<qreal>::quiet_NaN()), t);
+        QCOMPARE(PaneLayout::resize(t, {}, 1, std::numeric_limits<qreal>::infinity()), t);
     }
 
     void layoutRejectsBadTrees() {
@@ -679,6 +743,42 @@ private slots:
         ::close(leaked);
     }
 
+    // The child's environment is built before the fork: the inherited one,
+    // TERM and COLORTERM, then the pane's entries (a later one wins, a bare
+    // name unsets), and the program is found on the pane's own PATH.
+    void ptyEnvironmentIsBuiltBeforeFork() {
+        QTemporaryDir bin;
+        QVERIFY(bin.isValid());
+        QFile tool(bin.filePath("cortland-env-probe"));
+        QVERIFY(tool.open(QIODevice::WriteOnly));
+        tool.write("#!/bin/sh\necho \"T=$TERM C=$COLORTERM A=$PROBE_A B=${PROBE_B-unset} H=${HOME:+set}\"; echo END\n");
+        tool.close();
+        tool.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("PROBE_B", "inherited");
+        Pty pty;
+        QByteArray out;
+        connect(&pty, &Pty::output, this, [&](const QByteArray& d) { out += d; });
+        QVERIFY(pty.start("cortland-env-probe", {}, QDir::tempPath(),
+                          {"PATH=" + bin.path() + ":/usr/bin:/bin", "PROBE_A=one", "PROBE_A=two", "PROBE_B"}, 80, 24,
+                          0, 0));
+        qunsetenv("PROBE_B");
+        QTRY_VERIFY_WITH_TIMEOUT(out.contains("END"), 5000);
+        QVERIFY2(out.contains("T=xterm-256color C=truecolor A=two B=unset H=set"), out.constData());
+    }
+
+    // A pane closed while its shell still runs leaves no zombie behind.
+    void ptyReapsItsChildOnDestruction() {
+        pid_t pid = 0;
+        {
+            Pty pty;
+            QVERIFY(pty.start("/bin/sh", {"-c", "sleep 30"}, QDir::tempPath(), {}, 80, 24, 0, 0));
+            pid = pty.pid();
+            QVERIFY(pid > 0);
+            QTest::qWait(100);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!QFile::exists(QStringLiteral("/proc/%1").arg(pid)), 5000);
+    }
+
     // --- control socket ---------------------------------------------------------------
 
     static int connectTo(const QString& path) {
@@ -903,8 +1003,61 @@ private slots:
         QCOMPARE(done[0].value, QString("ready"));
     }
 
+    // The bash integration percent-encodes the directory in OSC 7, and the
+    // engine reads it back as the same path.
+    void bashReportsAnEncodedDirectory() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString odd = tmp.filePath(QString::fromUtf8("a b#c?d%e\xc3\xa9"));
+        QVERIFY(QDir().mkpath(odd));
+        QFile script(tmp.filePath("integration.bash"));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write(shellintegration::bashScript().toUtf8());
+        script.close();
+        QProcess bash;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("TERM_PROGRAM", "Cortland");
+        env.remove("CORTLAND_SHELL_INTEGRATION_ACTIVE");
+        env.insert("LANG", "C.UTF-8");
+        bash.setProcessEnvironment(env);
+        bash.start("bash", {"--norc", "-c", "source \"$1\"; cd \"$2\" && __cortland_report_cwd", "-",
+                            script.fileName(), odd});
+        QVERIFY(bash.waitForFinished(5000));
+        const QByteArray out = bash.readAllStandardOutput();
+        const QByteArray encoded = QUrl::toPercentEncoding(odd, "/");
+        QVERIFY2(out.contains("file://"), out.constData());
+        QVERIFY2(out.contains(encoded + "\x1b\\"), out.constData());
+        TerminalCore core(40, 2);
+        QSignalSpy pwd(&core, &TerminalCore::pwdChanged);
+        core.feed(out);
+        QCOMPARE(pwd.count(), 1);
+        QCOMPARE(QUrl(core.pwd()).path(QUrl::FullyDecoded), odd);
+    }
+
+    // A read that ends right after the ESC of "ESC ]" still finds the
+    // sequence once the rest arrives.
+    void scannerJoinsASplitIntroducer() {
+        StreamScanner s;
+        QVERIFY(s.feed("output\x1b").isEmpty());
+        const auto ev = s.feed("]666;vte.ext.cortland.agent=busy\x07more");
+        QCOMPARE(ev.size(), 1);
+        QCOMPARE(ev[0].value, QString("busy"));
+        QCOMPARE(ev[0].start, 0);
+        // A trailing ESC that starts something else is let go.
+        QVERIFY(s.feed("x\x1b").isEmpty());
+        QVERIFY(s.feed("[0m").isEmpty());
+        const auto mark = s.feed("\x1b]133;A\x07");
+        QCOMPARE(mark.size(), 1);
+        QCOMPARE(mark[0].start, 0);
+    }
+
     void scannerTextHelpers() {
         QCOMPARE(StreamScanner::stripCsi("a\x1b[1;31mb\x1b[0mc"), QString("abc"));
+        // Colon SGR and the kitty keyboard protocol's private parameters.
+        QCOMPARE(StreamScanner::stripCsi("a\x1b[38:2::255:0:0mb\x1b[4:3mc"), QString("abc"));
+        QCOMPARE(StreamScanner::stripCsi("a\x1b[=0;1ub\x1b[>1uc\x1b[<ud\x1b[?2004h"), QString("abcd"));
+        // An ESC that starts nothing is kept.
+        QCOMPARE(StreamScanner::stripCsi(QString("a\x1b") + "b"), QString("a\x1b" "b"));
         QCOMPARE(StreamScanner::stripOsc("a\x1b]0;title\x07" "b"), QString("ab"));
         QCOMPARE(StreamScanner::collapseCarriageReturns("10%\r50%\r100%\ndone"), QString("100%\ndone"));
     }

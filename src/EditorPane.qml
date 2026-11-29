@@ -752,6 +752,7 @@ FocusScope {
             width: askDialog.availableWidth
         }
         onAccepted: if (action) Qt.callLater(action)
-        onClosed: edit.forceActiveFocus()
+        // Back to whichever is showing: the editor is hidden in read mode.
+        onClosed: if (pane.readMode) reader.forceActiveFocus(); else edit.forceActiveFocus()
     }
 }

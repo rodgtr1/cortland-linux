@@ -138,7 +138,10 @@ QVariantMap resizeAt(const QVariantMap& node, const QVariantList& path, int dept
     qreal before = 0;
     for (int i = 0; i < index; ++i) before += sizes[i].toDouble();
     const qreal pair = sizes[index].toDouble() + sizes[index + 1].toDouble();
-    const qreal minShare = 0.08;
+    if (!std::isfinite(fraction) || !std::isfinite(pair) || pair <= 0) return node;
+    // Each keeps at least 8% of the whole, or half the pair when the pair is
+    // smaller than 16%, so the bounds never cross (std::clamp requires lo <= hi).
+    const qreal minShare = std::min<qreal>(0.08, pair / 2);
     const qreal first = std::clamp(fraction - before, minShare, pair - minShare);
     sizes[index] = first;
     sizes[index + 1] = pair - first;

@@ -127,8 +127,12 @@ void TerminalCore::setScrollbackLines(qint64 lines) {
         ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &unlimited);
         return;
     }
+    // The engine's byte cap (10,000 by default) would end scrollback long
+    // before the line limit, so lift it: lines are the only limit.
     size_t n = size_t(lines);
     ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &n);
+    size_t unlimited = SIZE_MAX;
+    ghostty_terminal_set(m_term, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &unlimited);
 }
 
 void TerminalCore::setDefaultCursor(const QString& shape, bool blink) {
@@ -399,14 +403,26 @@ QString TerminalCore::hyperlinkAt(QPoint cell) const {
     return QString::fromUtf8(uri.left(qsizetype(len)));
 }
 
-QString TerminalCore::rowText(int row) const {
+QString TerminalCore::rowText(int row, QList<int>* cellStarts) const {
     uint16_t cols = 0;
     ghostty_terminal_get(m_term, GHOSTTY_TERMINAL_DATA_COLS, &cols);
     QString line;
+    if (cellStarts) cellStarts->clear();
     uint32_t cps[16];
     for (int x = 0; x < cols; ++x) {
         GhosttyGridRef ref;
         if (!gridRef(QPoint(x, row), ref)) break;
+        // A wide character's tail is part of its head: no text of its own,
+        // and a click on it lands on the head.
+        GhosttyCell cell = 0;
+        GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW;
+        if (ghostty_grid_ref_cell(&ref, &cell) == GHOSTTY_SUCCESS) ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL && cellStarts && !cellStarts->isEmpty()) {
+            cellStarts->append(cellStarts->last());
+            continue;
+        }
+        if (cellStarts) cellStarts->append(int(line.size()));
+        if (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL) continue;
         size_t n = 0;
         if (ghostty_grid_ref_graphemes(&ref, cps, 16, &n) != GHOSTTY_SUCCESS || n == 0) {
             line += QLatin1Char(' ');
@@ -555,13 +571,32 @@ bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool inc
     frame.selection = m_selectionColor;
     frame.cursorVisible = cursor.visible && cursor.viewport_has_value;
     frame.cursorBlinking = cursor.blinking;
-    frame.cursorX = cursor.viewport_x;
-    frame.cursorY = cursor.viewport_y;
-    frame.cursorWide = cursor.wide_tail;
+    // viewport_x/y and wide_tail are undefined without viewport_has_value
+    // (the cursor is scrolled out of view).
+    const bool cursorTail = cursor.viewport_has_value && cursor.wide_tail;
+    frame.cursorX = cursor.viewport_has_value ? cursor.viewport_x : 0;
+    frame.cursorY = cursor.viewport_has_value ? cursor.viewport_y : 0;
+    frame.cursorWide = false;
     frame.cursorStyle = cursor.visual_style;
     frame.rows_.resize(rows);
 
+    // The cursor covers a whole wide character: two cells from its head,
+    // whether it sits on the head or on the tail.
+    auto resolveCursorWidth = [&] {
+        if (!cursor.viewport_has_value) return;
+        if (cursorTail && frame.cursorX > 0) {
+            --frame.cursorX;
+            frame.cursorWide = true;
+            return;
+        }
+        if (frame.cursorY < frame.rows_.size()) {
+            const auto& cells = frame.rows_[frame.cursorY].cells;
+            frame.cursorWide = frame.cursorX < cells.size() && cells[frame.cursorX].wide;
+        }
+    };
+
     if (!full && dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE) {
+        resolveCursorWidth();
         ghostty_render_state_clean(state);
         return true;
     }
@@ -634,6 +669,7 @@ bool TerminalCore::snapshotInto(GhosttyRenderState state, Frame& frame, bool inc
         }
         row.hash = hash;
     }
+    resolveCursorWidth();
     ghostty_render_state_clean(state);
     return true;
 }

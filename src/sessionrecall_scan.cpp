@@ -342,12 +342,19 @@ std::optional<AgySummary> agySummary(const QString& root, const QString& convers
     return out;
 }
 
-void collectCodexLogs(const QString& dir, QStringList& out) {
+// Codex files logs by date (YYYY/MM/DD), three levels down. Linked
+// directories are not followed, and the walk stops at a depth no layout
+// reaches, so a symlink loop or a runaway tree can't recurse forever.
+constexpr int kCodexMaxDepth = 8;
+
+void collectCodexLogs(const QString& dir, QStringList& out, int depth = 0) {
     for (const QString& name : visibleEntries(dir, QDir::Files)) {
         if (name.startsWith(QLatin1String("rollout-")) && name.endsWith(QLatin1String(".jsonl")))
             out << dir + QLatin1Char('/') + name;
     }
-    for (const QString& sub : visibleEntries(dir, QDir::Dirs)) collectCodexLogs(dir + QLatin1Char('/') + sub, out);
+    if (depth >= kCodexMaxDepth) return;
+    for (const QString& sub : visibleEntries(dir, QDir::Dirs | QDir::NoSymLinks))
+        collectCodexLogs(dir + QLatin1Char('/') + sub, out, depth + 1);
 }
 
 } // namespace

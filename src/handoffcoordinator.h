@@ -12,6 +12,8 @@ class HandoffCoordinator : public QObject {
     Q_OBJECT
 public:
     explicit HandoffCoordinator(Automation* automation, QObject* parent = nullptr);
+    // Frees the handoffs still waiting (their timers are children).
+    ~HandoffCoordinator() override;
     void setConfiguredPrompt(const QString& prompt) { m_prompt = prompt; }
 
     // Starts a handoff for a pane; problems are reported through alert().
@@ -37,5 +39,5 @@ private:
 
     Automation* m_automation;
     QString m_prompt;
-    QHash<QString, Running*> m_running;
+    QHash<QString, Running*> m_running;  // owned
 };

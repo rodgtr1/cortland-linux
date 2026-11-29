@@ -1999,6 +1999,63 @@ private slots:
         QVERIFY(changed.wait(3000));
     }
 
+    // Switching repositories while the first one's ignore list is still
+    // loading never applies that list to the second: here it would hide
+    // b's tracked big/ directory.
+    void watcherSwitchDropsTheOldIgnoreList() {
+        Repo a;
+        a.write(".gitignore", "big/\n");
+        a.write("big/out.o", "o\n");
+        a.write("tracked.txt", "a\n");
+        a.commitAll("init");
+        Repo b;
+        b.write(".gitignore", "gen/\n");
+        b.write("big/src.txt", "b\n");
+        b.write("gen/out.o", "o\n");
+        b.commitAll("init");
+        gitwatch::RepositoryWatcher watcher(nullptr, 50, 200);
+        QSignalSpy ready(&watcher, &gitwatch::RepositoryWatcher::ready);
+        watcher.watchStatus(a.path);
+        watcher.watchStatus(b.path);
+        QVERIFY(ready.wait(5000));
+        QCOMPARE(watcher.root(), b.path);
+        QCOMPARE(watcher.ignoredDirectories(), QSet<QString>{"gen/"});
+        QVERIFY(watcher.watchedDirectories().contains(b.path + "/big"));
+        QVERIFY(!watcher.watchedDirectories().contains(b.path + "/gen"));
+        QTest::qWait(300);
+        QCOMPARE(ready.count(), 1);
+    }
+
+    // A renamed directory is watched under its new name only, and a new
+    // directory made at the old name is watched again.
+    void watcherFollowsDirectoryRenames() {
+        Repo r;
+        r.write("old/sub/a.txt", "a\n");
+        r.commitAll("init");
+        gitwatch::RepositoryWatcher watcher(nullptr, 50, 200);
+        QSignalSpy ready(&watcher, &gitwatch::RepositoryWatcher::ready);
+        QSignalSpy changed(&watcher, &gitwatch::RepositoryWatcher::changed);
+        watcher.watchStatus(r.path);
+        QVERIFY(ready.wait(5000));
+        QVERIFY(watcher.watchedDirectories().contains(r.path + "/old/sub"));
+        QVERIFY(QDir(r.path).rename("old", "new"));
+        QVERIFY(changed.wait(3000));
+        const QSet<QString> afterRename = watcher.watchedDirectories();
+        QVERIFY(afterRename.contains(r.path + "/new"));
+        QVERIFY(afterRename.contains(r.path + "/new/sub"));
+        QVERIFY(!afterRename.contains(r.path + "/old"));
+        QVERIFY(!afterRename.contains(r.path + "/old/sub"));
+        QTest::qWait(300);
+        changed.clear();
+        r.write("old/sub/b.txt", "b\n");
+        QVERIFY(changed.wait(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(watcher.watchedDirectories().contains(r.path + "/old/sub"), 3000);
+        QTest::qWait(300);
+        changed.clear();
+        r.write("old/sub/b.txt", "c\n");
+        QVERIFY2(changed.wait(3000), "a write in the re-created directory never fired");
+    }
+
     void branchWatcherFiresOnCheckoutOnly() {
         Repo r;
         r.write("tracked.txt", "one\n");

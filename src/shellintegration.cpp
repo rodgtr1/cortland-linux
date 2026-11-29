@@ -97,8 +97,27 @@ const char* kBash = R"SH(# Cortland shell integration (bash)
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 CORTLAND_SHELL_INTEGRATION_ACTIVE=1
 
+# OSC 7 carries a URL, so the path is percent-encoded: a space, '#', '?',
+# '%' or a non-ASCII name would otherwise be read as something else. Byte by
+# byte (LC_ALL=C), and only when the path needs it.
+__cortland_urlencode() {
+    local LC_ALL=C s="$1" out="" c i
+    if [[ "$s" != *[!a-zA-Z0-9/._~-]* ]]; then
+        printf '%s' "$s"
+        return
+    fi
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9/._~-]) out+="$c" ;;
+            *) printf -v c '%%%02X' "'$c"; out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
 __cortland_report_cwd() {
-    printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$PWD"
+    printf '\e]7;file://%s%s\e\\' "${HOSTNAME:-localhost}" "$(__cortland_urlencode "$PWD")"
 }
 
 # Command start goes through PS0 (bash 4.4+), which bash expands after reading
@@ -148,8 +167,29 @@ const char* kZsh = R"SH(# Cortland shell integration (zsh)
 [[ -n "$CORTLAND_SHELL_INTEGRATION_ACTIVE" ]] && return
 typeset -g CORTLAND_SHELL_INTEGRATION_ACTIVE=1
 
+# OSC 7 carries a URL, so the path is percent-encoded (see the bash note),
+# byte by byte, and only when the path needs it.
+__cortland_urlencode() {
+    emulate -L zsh
+    setopt no_multibyte
+    local LC_ALL=C s="$1" out="" c hex
+    local -i i
+    if [[ "$s" != *[^a-zA-Z0-9/._~-]* ]]; then
+        printf '%s' "$s"
+        return
+    fi
+    for (( i = 1; i <= ${#s}; i++ )); do
+        c="${s[i]}"
+        case "$c" in
+            [a-zA-Z0-9/._~-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' $(( #c & 255 )); out+="$hex" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
 __cortland_report_cwd() {
-    printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$PWD"
+    printf '\e]7;file://%s%s\e\\' "${HOST:-localhost}" "$(__cortland_urlencode "$PWD")"
 }
 
 __cortland_preexec() {

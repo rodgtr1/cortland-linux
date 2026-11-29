@@ -230,6 +230,51 @@ private slots:
         QVERIFY(colored(1500));
     }
 
+    // Crossing the size limit recolors every line: past it the colors go,
+    // back under it they return.
+    void highlighterRecolorsAcrossTheSizeLimit() {
+        QTextDocument doc;
+        doc.setPlainText("x = 1\n");
+        SyntaxHighlighter h;
+        h.setColors({Qt::white, Qt::gray, Qt::magenta, Qt::green, Qt::cyan, Qt::blue, Qt::yellow, {}});
+        h.setExtension("py");
+        h.attach(&doc);
+        QTest::qWait(20);
+        const auto colored = [&](int blockNumber) {
+            return !doc.findBlockByNumber(blockNumber).layout()->formats().isEmpty();
+        };
+        QVERIFY(colored(0));
+        QTextCursor c(&doc);
+        c.movePosition(QTextCursor::End);
+        c.insertText(QString(SyntaxHighlighter::kMaxLength, u'a'));
+        QTest::qWait(20);
+        QVERIFY2(!colored(0), "a line kept its colors past the size limit");
+        c.setPosition(6);
+        c.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+        c.removeSelectedText();
+        QTest::qWait(20);
+        QVERIFY2(colored(0), "the colors never came back under the size limit");
+    }
+
+    // Spans saved from one big insertion's query belong to that parse: a
+    // grammar change right after must not color from them.
+    void highlighterDropsBulkSpansOnResync() {
+        QTextDocument doc;
+        SyntaxHighlighter h;
+        h.setColors({Qt::white, Qt::gray, Qt::magenta, Qt::green, Qt::cyan, Qt::blue, Qt::yellow, {}});
+        h.setExtension("go");
+        h.attach(&doc);
+        QString text;
+        for (int i = 0; i < 1000; ++i) text += "func f() int { return 1 }\n";
+        QTextCursor c(&doc);
+        c.insertText(text);
+        h.setExtension("txt");  // same event-loop turn: the bulk spans are still held
+        const QTextBlock b = doc.findBlockByNumber(0);
+        for (const QTextLayout::FormatRange& r : b.layout()->formats())
+            QVERIFY2(r.format.foreground().color() != QColor(Qt::magenta) || r.start > 4,
+                     "a Go keyword color survived the switch to plain text");
+    }
+
     void highlighterKeepsTheMirrorThroughBlockEdits() {
         QTextDocument doc;
         SyntaxHighlighter h;

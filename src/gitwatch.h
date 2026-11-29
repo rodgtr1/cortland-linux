@@ -80,6 +80,10 @@ public:
     bool isWatching() const { return m_fd >= 0 && !m_watches.isEmpty(); }
     // How many directories are watched, for diagnostics.
     int watchedDirectoryCount() const { return m_watches.size(); }
+    // The watched directories, for tests.
+    QSet<QString> watchedDirectories() const { return m_watchedPaths; }
+    // The ignored directories in use (root-relative), for tests.
+    QSet<QString> ignoredDirectories() const { return m_ignoredDirectories; }
 
     // Schedules a firing as an event would; public for tests.
     void scheduleChange();
@@ -99,6 +103,7 @@ private:
     bool openInotify();
     void addTree(const QString& directory, bool recursive);
     void addDirectory(const QString& directory);
+    void forgetTree(const QString& directory);
     void readEvents();
     bool accepts(const QString& path);
     void reloadIgnores();
@@ -118,6 +123,10 @@ private:
     bool m_reloadPending = false;
     QElapsedTimer m_ignoresLoadedAt;
     QFutureWatcher<QSet<QString>> m_ignoreLoad;
+    // Bumped by stop(), so an ignore list loaded for the previous root is
+    // never applied to the next one.
+    quint64 m_generation = 0;
+    quint64 m_ignoreLoadGeneration = 0;
     int m_debounceMs;
     int m_minimumIntervalMs;
     QTimer m_pending;

@@ -18,6 +18,7 @@ HEADERS += \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/streamscanner.h \
+    ../src/shellintegration.h \
     ../src/config.h \
     ../src/handoff.h \
     ../src/panelayout.h \
@@ -50,6 +51,7 @@ SOURCES += \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/streamscanner.cpp \
+    ../src/shellintegration.cpp \
     ../src/config.cpp \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \

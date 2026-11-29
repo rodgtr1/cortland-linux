@@ -119,6 +119,9 @@ void RepositoryWatcher::stop() {
     m_ignoredDirectories.clear();
     m_ignoresLoaded = false;
     m_reloadPending = false;
+    // A load still running belongs to the old repository: its result is
+    // dropped when it lands (ignoresLoaded).
+    ++m_generation;
 }
 
 void RepositoryWatcher::watchStatus(const QString& root) {
@@ -151,6 +154,7 @@ void RepositoryWatcher::reloadIgnores() {
     QFuture<QSet<QString>> future = promise->future();
     promise->start();
     const QString root = m_root;
+    m_ignoreLoadGeneration = m_generation;
     QThreadPool::globalInstance()->start([promise, root] {
         const auto loaded = loadIgnoredEntries(root);
         // A failed load forgets the old list rather than keep hiding
@@ -167,6 +171,14 @@ void RepositoryWatcher::reloadIgnores() {
 
 void RepositoryWatcher::ignoresLoaded() {
     if (m_mode != Mode::Status) return;
+    // Loaded for a repository watched before this one: another root's list
+    // would hide the wrong directories. The load this one asked for while
+    // that ran starts now.
+    if (m_ignoreLoadGeneration != m_generation) {
+        m_reloadPending = false;
+        reloadIgnores();
+        return;
+    }
     const QFuture<QSet<QString>> future = m_ignoreLoad.future();
     m_ignoredDirectories = future.resultCount() ? future.result() : QSet<QString>{};
     m_ignoresLoadedAt.restart();
@@ -191,8 +203,25 @@ void RepositoryWatcher::addDirectory(const QString& directory) {
     // ENOSPC (the per-user watch limit) leaves the rest unwatched; the panel's
     // own refreshes still cover them.
     if (wd < 0) return;
+    // The same inode is the same watch: a directory that was renamed and
+    // seen again under its new name gives back its old descriptor.
+    const auto known = m_watches.constFind(wd);
+    if (known != m_watches.constEnd() && *known != directory) m_watchedPaths.remove(*known);
     m_watches.insert(wd, directory);
     m_watchedPaths.insert(directory);
+}
+
+void RepositoryWatcher::forgetTree(const QString& directory) {
+    const QString prefix = directory + '/';
+    for (auto it = m_watches.begin(); it != m_watches.end();) {
+        if (*it == directory || it->startsWith(prefix)) {
+            inotify_rm_watch(m_fd, it.key());
+            m_watchedPaths.remove(*it);
+            it = m_watches.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void RepositoryWatcher::addTree(const QString& directory, bool recursive) {
@@ -251,6 +280,12 @@ void RepositoryWatcher::readEvents() {
             const QString path = name.isEmpty() ? directory : directory + '/' + name;
             // A new directory is watched from now on (its own contents
             // written before this point are covered by its creation event).
+            // A directory moved away (renamed, or out of the tree) drops its
+            // watches and paths: they would report under the old name, and
+            // a new directory made at the old name would never be watched.
+            // Its new name, if inside, arrives as IN_MOVED_TO.
+            if (m_mode == Mode::Status && (event->mask & IN_ISDIR) && (event->mask & IN_MOVED_FROM))
+                forgetTree(path);
             if (m_mode == Mode::Status && (event->mask & IN_ISDIR) && (event->mask & (IN_CREATE | IN_MOVED_TO)))
                 addTree(path, true);
             // Every path goes through the filter, even after one passes,

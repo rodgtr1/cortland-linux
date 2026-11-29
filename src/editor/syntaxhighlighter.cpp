@@ -66,6 +66,10 @@ void SyntaxHighlighter::setSearchTerm(const QString& term) {
 void SyntaxHighlighter::resync() {
     m_tree.reset();
     m_pendingChanged.clear();
+    // Spans from the old parse (another grammar, or before a replace) would
+    // color the next lines wrongly.
+    m_bulkValid = false;
+    m_bulkSpans.clear();
     if (!m_document) return;
     m_tooLarge = m_document->characterCount() > kMaxLength;
     if (m_tooLarge) return;
@@ -79,7 +83,11 @@ void SyntaxHighlighter::onContentsChange(int position, int removed, int added) {
     const bool wasTooLarge = m_tooLarge;
     m_tooLarge = m_document->characterCount() > kMaxLength;
     if (m_tooLarge != wasTooLarge) {
+        // Every line changes: past the limit the old colors go, back under
+        // it the whole document is colored again. Not from inside this
+        // notice; QSyntaxHighlighter is still working through it.
         resync();
+        queueRehighlight();
         return;
     }
     if (!m_tree) return;
@@ -98,13 +106,7 @@ void SyntaxHighlighter::onContentsChange(int position, int removed, int added) {
     const int removedClamped = std::min(removed, expectedOld - position);
     if (position > expectedOld || expectedOld - removedClamped + text.size() != length) {
         resync();
-        if (!m_flushQueued) {
-            m_flushQueued = true;
-            QTimer::singleShot(0, this, [this] {
-                m_flushQueued = false;
-                rehighlight();
-            });
-        }
+        queueRehighlight();
         return;
     }
     const QList<syntax::Range> changed = m_tree->edit(position, removedClamped, text);
@@ -126,6 +128,15 @@ void SyntaxHighlighter::onContentsChange(int position, int removed, int added) {
         m_flushQueued = true;
         QTimer::singleShot(0, this, &SyntaxHighlighter::flushChanged);
     }
+}
+
+void SyntaxHighlighter::queueRehighlight() {
+    if (m_rehighlightQueued) return;
+    m_rehighlightQueued = true;
+    QTimer::singleShot(0, this, [this] {
+        m_rehighlightQueued = false;
+        if (document()) rehighlight();
+    });
 }
 
 void SyntaxHighlighter::flushChanged() {

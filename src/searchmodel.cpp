@@ -234,7 +234,9 @@ void SearchModel::start() {
         args << "--json" << "--line-number" << "--column" << "--fixed-strings" << "--max-count" << "10"
              << "--max-filesize" << "2M" << "--" << query << m_directory;
     else
-        args << "-R" << "-n" << "-I" << "-F" << "-Z" << "-m" << "1000" << "--exclude-dir=.git"
+        // -r, not -R: a symlinked directory isn't followed (a loop, or a
+        // link out of the folder), as ripgrep doesn't by default.
+        args << "-r" << "-n" << "-I" << "-F" << "-Z" << "-m" << "1000" << "--exclude-dir=.git"
              << "--exclude-dir=node_modules" << "--exclude-dir=.build" << "--exclude-dir=target" << "--" << query
              << m_directory;
 

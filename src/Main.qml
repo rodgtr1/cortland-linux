@@ -213,10 +213,20 @@ ApplicationWindow {
         confirm.open()
     }
 
+    function tabIndexOf(tabId) {
+        for (let i = 0; i < tabs.count; ++i)
+            if (tabs.get(i).entryTabId === tabId) return i
+        return -1
+    }
+
     function closeTab(i) {
         const g = grids.itemAt(i)
         if (!g) return
-        confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."), () => removeTab(i),
+        // The tab by id: while the dialog is up, tabs can be moved or closed,
+        // and the index would then name another tab.
+        const tabId = g.tabId
+        confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."),
+                    () => { const at = tabIndexOf(tabId); if (at >= 0) removeTab(at) },
                     g.unsavedFiles(), qsTr("Close this tab? Unsaved changes to %1 will be lost."))
     }
 

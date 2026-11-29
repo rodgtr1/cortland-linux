@@ -319,6 +319,7 @@ private:
     void refreshScroll();
     bool sendKey(QKeyEvent* event, GhosttyKeyAction action);
     QPoint cellAt(QPointF pos) const;
+    void resizeCore();
     bool reportMouse(GhosttyMouseAction action, Qt::MouseButton button, Qt::KeyboardModifiers mods,
                      QPointF pos, Qt::MouseButtons held);
     // What Ctrl+click on `cell` opens: an OSC 8 link, else the path or URL
@@ -342,6 +343,9 @@ private:
     QString m_title;
     qreal m_cellW = 8, m_cellH = 16, m_ascent = 12, m_line = 1, m_underlineY = 14;
     qreal m_dpr = 1;
+    // What the engine was last sized to (device pixels), so a scale change
+    // alone resizes it too.
+    int m_coreCols = -1, m_coreRows = -1, m_coreCellW = -1, m_coreCellH = -1, m_corePadding = -1;
     int m_cols = 80, m_rows = 24;
     int m_padding = 8;
     bool m_running = false;
@@ -412,6 +416,8 @@ private:
     AgentStateDetector* m_agent = nullptr;
     StreamScanner m_scanner;
     QStringDecoder m_decoder{QStringDecoder::Utf8};
+    // For the command being recorded (CommandRecord::output).
+    QStringDecoder m_outputDecoder{QStringDecoder::Utf8};
     // The rolling raw output buffer behind pane_read's cursor: `m_total` is
     // every UTF-8 byte ever appended, `m_dropped` the bytes trimmed off the
     // front, so m_dropped + utf8(m_raw) == m_total.

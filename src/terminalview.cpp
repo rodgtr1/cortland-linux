@@ -475,6 +475,24 @@ void TerminalView::updateMetrics() {
     emit metricsChanged();
 }
 
+// The engine works in device pixels: cells are whole device pixels (see
+// updateMetrics), so mouse reports and selection drags land on the right
+// cell at any scale, where rounded logical sizes drifted across a row.
+void TerminalView::resizeCore() {
+    const int cellW = int(std::lround(m_cellW * m_dpr));
+    const int cellH = int(std::lround(m_cellH * m_dpr));
+    const int padding = int(std::lround(m_padding * m_dpr));
+    if (m_coreCols == m_cols && m_coreRows == m_rows && m_coreCellW == cellW && m_coreCellH == cellH &&
+        m_corePadding == padding)
+        return;
+    m_coreCols = m_cols;
+    m_coreRows = m_rows;
+    m_coreCellW = cellW;
+    m_coreCellH = cellH;
+    m_corePadding = padding;
+    m_core->resize(m_cols, m_rows, cellW, cellH, padding);
+}
+
 void TerminalView::relayout() {
     if (width() <= 0 || height() <= 0) return;
     const int cols = std::max(2, int((width() - 2 * m_padding) / m_cellW));
@@ -482,17 +500,22 @@ void TerminalView::relayout() {
     if (!m_started) {
         m_cols = cols;
         m_rows = rows;
-        m_core->resize(cols, rows, int(std::round(m_cellW)), int(std::round(m_cellH)), m_padding);
+        resizeCore();
+        // QML sets properties (the command, the directory, the sandbox) in
+        // any order, and a size can arrive before the rest: start only once
+        // they are all in. componentComplete() lays out again.
+        if (!isComponentComplete()) return;
         start();
         return;
     }
     if (cols == m_cols && rows == m_rows) {
+        resizeCore();  // the scale may have changed
         requestFrame();
         return;
     }
     m_cols = cols;
     m_rows = rows;
-    m_core->resize(cols, rows, int(std::round(m_cellW)), int(std::round(m_cellH)), m_padding);
+    resizeCore();
     m_pty->resize(cols, rows, int(cols * m_cellW * m_dpr), int(rows * m_cellH * m_dpr));
     emit gridChanged();
     requestFrame();
@@ -1002,7 +1025,7 @@ bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button
     // pixel of pointer motion flickers.
     if (action == GHOSTTY_MOUSE_ACTION_MOTION && held == Qt::NoButton) return true;
     const QByteArray bytes =
-        m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos, held != Qt::NoButton);
+        m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos * m_dpr, held != Qt::NoButton);
     if (!bytes.isEmpty()) m_pty->write(bytes);
     return true;
 }
@@ -1019,13 +1042,14 @@ std::optional<links::Target> TerminalView::linkTargetAt(QPoint cell) const {
     QString text;
     int offset = 0;
     for (int y = top; y <= bottom; ++y) {
-        const QString row = m_core->rowText(y);
-        if (y < cell.y()) offset += int(row.size());
+        QList<int> starts;
+        const QString row = m_core->rowText(y, &starts);
+        if (y == cell.y())
+            offset = int(text.size()) + (cell.x() < starts.size() ? starts[cell.x()] : int(row.size()));
         // Only the last row's trailing blanks are padding; a wrapped row is
         // full by definition.
         text += row;
     }
-    offset += cell.x();
     return links::targetAt(text, offset, cwd, links::isRegularFile);
 }
 
@@ -1061,7 +1085,7 @@ void TerminalView::mousePressEvent(QMouseEvent* e) {
     }
     if (e->button() == Qt::LeftButton) {
         m_selecting = true;
-        m_core->selectionPress(cell, e->position(), quint64(e->timestamp()) * 1000000ULL);
+        m_core->selectionPress(cell, e->position() * m_dpr, quint64(e->timestamp()) * 1000000ULL);
         requestFrame();
     }
 }
@@ -1077,8 +1101,8 @@ void TerminalView::mouseMoveEvent(QMouseEvent* e) {
     if (reportMouse(GHOSTTY_MOUSE_ACTION_MOTION, Qt::NoButton, e->modifiers(), e->position(), e->buttons()))
         return;
     if (m_selecting && (e->buttons() & Qt::LeftButton)) {
-        m_core->selectionDrag(cellAt(e->position()), e->position(), int(std::round(m_cellW)), m_padding,
-                              int(height()));
+        m_core->selectionDrag(cellAt(e->position()), e->position() * m_dpr, int(std::lround(m_cellW * m_dpr)),
+                              int(std::lround(m_padding * m_dpr)), int(std::lround(height() * m_dpr)));
         requestFrame();
     }
 }
@@ -1143,7 +1167,8 @@ void TerminalView::wheelEvent(QWheelEvent* e) {
         const GhosttyMouseButton b = whole < 0 ? GHOSTTY_MOUSE_BUTTON_FOUR : GHOSTTY_MOUSE_BUTTON_FIVE;
         for (int i = 0; i < std::abs(whole); ++i) {
             const QByteArray bytes = m_core->encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, b,
-                                                         keymap::mods(e->modifiers()), e->position(), false);
+                                                         keymap::mods(e->modifiers()), e->position() * m_dpr,
+                                                         false);
             m_pty->write(bytes);
         }
         return;
@@ -1369,8 +1394,13 @@ void TerminalView::handleOutput(const QByteArray& data) {
     // between its C and D marks, even when both arrive in one chunk.
     qsizetype pos = 0;
     auto capture = [&](qsizetype upTo) {
-        if (m_recording && upTo > pos && !m_core->alternateScreen() && m_current.output.size() < 256000)
-            m_current.output += QString::fromUtf8(data.mid(pos, upTo - pos)).left(256000 - m_current.output.size());
+        // A stateful decoder: a character split across two reads stays whole.
+        if (m_recording && upTo > pos) {
+            if (!m_core->alternateScreen() && m_current.output.size() < 256000)
+                m_current.output += QString(m_outputDecoder(data.mid(pos, upTo - pos))).left(256000 - m_current.output.size());
+            else
+                m_outputDecoder.resetState();
+        }
         pos = std::max(pos, upTo);
     };
     for (const StreamScanner::Event& ev : m_scanner.feed(data)) {
@@ -1381,6 +1411,7 @@ void TerminalView::handleOutput(const QByteArray& data) {
         } else if (ev.value == "C") {
             m_recording = true;
             m_current = CommandRecord{};
+            m_outputDecoder.resetState();
             m_current.command = QString::fromUtf8(QByteArray::fromBase64(ev.param.toLatin1())).trimmed();
             m_commandClock.start();
         } else if (ev.value == "D") {

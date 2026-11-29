@@ -185,6 +185,22 @@ private slots:
         m_tmp = nullptr;
     }
 
+    // MARK: - Discovery
+
+    // A symlink loop under the Codex sessions folder is not followed (it
+    // recursed until the stack overflowed), and logs beside it are found.
+    void codexDiscoverySkipsSymlinkLoops() {
+        const QString day = tmp("home/.codex/sessions/2026/11/28");
+        QVERIFY(QDir().mkpath(day));
+        QVERIFY(writeFile(day + "/rollout-a.jsonl", "{}\n"));
+        QVERIFY(QFile::link(tmp("home/.codex/sessions"), day + "/loop"));
+        QVERIFY(QFile::link(tmp("home/.codex/sessions/2026"), tmp("home/.codex/sessions/2026/11/again")));
+        const QList<scanner::DiscoveredLog> logs = scanner::discoverLogs(roots());
+        QCOMPARE(logs.size(), 1);
+        QCOMPARE(logs[0].path, day + "/rollout-a.jsonl");
+        QVERIFY(logs[0].agent == Agent::Codex);
+    }
+
     // MARK: - Parser: golden contract
 
     void allFixturesMatchGoldenContract() {

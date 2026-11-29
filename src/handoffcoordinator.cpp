@@ -8,6 +8,11 @@
 HandoffCoordinator::HandoffCoordinator(Automation* automation, QObject* parent)
     : QObject(parent), m_automation(automation) {}
 
+HandoffCoordinator::~HandoffCoordinator() {
+    qDeleteAll(m_running);
+    m_running.clear();
+}
+
 void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     if (m_running.contains(paneId)) return;  // one at a time per pane
     TerminalView* view = m_automation->pane(paneId);
