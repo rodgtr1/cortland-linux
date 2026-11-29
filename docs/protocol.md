@@ -2035,7 +2035,9 @@ and `cortland-ctl approval reject <id>` send `approval_resolve`.
 `cortland-api` is an optional helper (off by default, managed by the
 `cortland-api.service` systemd user unit) that exposes the control socket over
 HTTP/1.1 on a private Unix socket, intended to be published over a tailnet with
-`tailscale serve --bg --https=8443 unix:$XDG_RUNTIME_DIR/cortland/api.sock`.
+`sudo tailscale serve --bg --https=8443 unix:$XDG_RUNTIME_DIR/cortland/api.sock`
+(with the path expanded; Tailscale only lets root, or an operator who can run
+`sudo tailscale`, publish a Unix socket).
 
 **Socket and peer check.** Listens on `$XDG_RUNTIME_DIR/cortland/api.sock`
 (mode `0600`, parent folder `0700`; exits with an error if `XDG_RUNTIME_DIR` is

@@ -860,11 +860,11 @@ Dialog {
 
                         Heading { text: qsTr("Publish over Tailscale") }
                         Help {
-                            text: qsTr("Run this once in a terminal to expose the API on your tailnet over HTTPS. Cortland doesn't run it for you because tailscale serve changes your machine's Tailscale config.")
+                            text: qsTr("Run this once in a terminal to expose the API on your tailnet over HTTPS. It needs sudo: Tailscale only lets root publish a Unix socket. Tailscale keeps the setting across restarts. Cortland doesn't run it for you because it changes your machine's Tailscale config.")
                         }
                         Snippet {
                             readonly property string runtimeDir: desktop.runtimeDir()
-                            text: "tailscale serve --bg --https=8443 unix:" + (runtimeDir.length > 0 ? runtimeDir : "$XDG_RUNTIME_DIR") + "/cortland/api.sock"
+                            text: "sudo tailscale serve --bg --https=8443 unix:" + (runtimeDir.length > 0 ? runtimeDir : "$XDG_RUNTIME_DIR") + "/cortland/api.sock"
                         }
 
                         Heading { text: qsTr("Allowed logins") }
