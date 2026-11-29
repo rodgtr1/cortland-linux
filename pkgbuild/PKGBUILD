@@ -3,6 +3,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='A terminal built for AI agents'
 arch=('x86_64' 'aarch64')
+url='https://github.com/rodgtr1/cortland-linux'
 license=('MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'tree-sitter' 'git' 'ttf-jetbrains-mono-nerd' 'noto-fonts-emoji')
 optdepends=('qt6-svg: preview changed SVG images in the changes pane'
@@ -14,23 +15,77 @@ optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'bubblewrap: sandboxed panes'
             'ollama: local commit messages and Session Recall titles')
 install=cortland.install
-makedepends=('gcc' 'make' 'tomlplusplus' 'zig' 'minisign' 'curl')
-source=()
-sha256sums=()
+makedepends=('gcc' 'make' 'tomlplusplus' 'zig' 'minisign')
+_ghostty_ver=1.0.2
+_ghostty_base="https://release.files.ghostty.org/libghostty-vt/$_ghostty_ver"
+source=(
+  'cortland.png'
+  'cortland.desktop'
+  "$_ghostty_base/libghostty-vt-$_ghostty_ver.tar.gz"
+  "$_ghostty_base/libghostty-vt-$_ghostty_ver.tar.gz.minisig"
+  "$_ghostty_base/libghostty-vt-$_ghostty_ver-deps.tar.gz"
+  "$_ghostty_base/libghostty-vt-$_ghostty_ver-deps.tar.gz.minisig"
+  "$_ghostty_base/SHA256SUMS"
+  "$_ghostty_base/SHA256SUMS.minisig"
+  'tree-sitter-go-1547678a9da59885853f5f5cc8a99cc203fa2e2c.tar.gz::https://github.com/tree-sitter/tree-sitter-go/archive/1547678a9da59885853f5f5cc8a99cc203fa2e2c.tar.gz'
+  'tree-sitter-markdown-c3570720f7f7bbad22fe96603f106276618e0cf5.tar.gz::https://github.com/tree-sitter-grammars/tree-sitter-markdown/archive/c3570720f7f7bbad22fe96603f106276618e0cf5.tar.gz'
+  'tree-sitter-python-293fdc02038ee2bf0e2e206711b69c90ac0d413f.tar.gz::https://github.com/tree-sitter/tree-sitter-python/archive/293fdc02038ee2bf0e2e206711b69c90ac0d413f.tar.gz'
+  'tree-sitter-rust-77a3747266f4d621d0757825e6b11edcbf991ca5.tar.gz::https://github.com/tree-sitter/tree-sitter-rust/archive/77a3747266f4d621d0757825e6b11edcbf991ca5.tar.gz'
+  'tree-sitter-swift-31d17fe7e818a2048c808b5c6fdc2dc792f4f5b5.tar.gz::https://github.com/alex-pinkus/tree-sitter-swift/archive/31d17fe7e818a2048c808b5c6fdc2dc792f4f5b5.tar.gz'
+  'tree-sitter-typescript-f975a621f4e7f532fe322e13c4f79495e0a7b2e7.tar.gz::https://github.com/tree-sitter/tree-sitter-typescript/archive/f975a621f4e7f532fe322e13c4f79495e0a7b2e7.tar.gz'
+)
+noextract=(
+  "libghostty-vt-$_ghostty_ver.tar.gz"
+  "libghostty-vt-$_ghostty_ver-deps.tar.gz"
+  'tree-sitter-go-1547678a9da59885853f5f5cc8a99cc203fa2e2c.tar.gz'
+  'tree-sitter-markdown-c3570720f7f7bbad22fe96603f106276618e0cf5.tar.gz'
+  'tree-sitter-python-293fdc02038ee2bf0e2e206711b69c90ac0d413f.tar.gz'
+  'tree-sitter-rust-77a3747266f4d621d0757825e6b11edcbf991ca5.tar.gz'
+  'tree-sitter-swift-31d17fe7e818a2048c808b5c6fdc2dc792f4f5b5.tar.gz'
+  'tree-sitter-typescript-f975a621f4e7f532fe322e13c4f79495e0a7b2e7.tar.gz'
+)
+sha256sums=(
+  'SKIP'
+  'SKIP'
+  '1dcafa8a3357f3a6bbf4f2696e61de611400c5469518716793dfffd35f008b3e'
+  '9bc3b5a10ee0f76da2b0b96a22a0f3d20799e89534d4d1e9b6ebea35a61ce391'
+  'c56156dbea82fdf71f13bf0d704cdf4393b6a04208d7f9691e0d7f60c7f9ca4d'
+  'da0522b449dd1313bc3549fd86103b6c3ea365d3287bdf4d1ec298cf38a96636'
+  '1d898a3addba3e69014768eddbb3450eed242c87c563e2f43eaf573acc449f62'
+  'f61c37a02188af078ee59091b138c4c13b62b810625912500ff2cfb1a1296e5d'
+  'a71543d63f82b917457f47a3f6dbecd8087592fabc49a757da82c3e00c0e93de'
+  '6cced46ca19907c5d255a21540686e83720a8fa6218e25e9c7d8c6d5a2b18915'
+  'b74d8ba6730535354175436208fe1452fd464f235263959ca40b8bf32cb23dc6'
+  'dee82ddfd01bfc3a8ed201cc03b56448107d3217a4b3a7a8fc7fa6bc32b2405b'
+  '6be61819aca68710dce8a83dae147474d6c2cba37c48a84daa9f442de96f0be8'
+  '4de2e82e557810eecb93cb3b31fbb3bd28ba4c91ba9a6c6164bcaa074125b7b5'
+)
+
+prepare() {
+  rm -rf "$srcdir/cortland"
+  mkdir -p "$srcdir/cortland"
+  cp -a "$startdir/../cortland.pro" \
+        "$startdir/../mise.toml" \
+        "$startdir/../LICENSE" \
+        "$startdir/../bin" \
+        "$startdir/../src" \
+        "$startdir/../tools" \
+        "$srcdir/cortland/"
+}
 
 build() {
-  cd "$startdir/.."
-  ./bin/build
+  cd "$srcdir/cortland"
+  CORTLAND_DOWNLOAD_DIR="$srcdir" ./bin/build
 }
 
 package() {
-  cd "$startdir/.."
+  cd "$srcdir/cortland"
   install -Dm755 build/cortland "$pkgdir/usr/bin/cortland"
   install -Dm755 build/tools/cortland-ctl "$pkgdir/usr/bin/cortland-ctl"
   install -Dm755 build/tools/cortland-agent-status "$pkgdir/usr/bin/cortland-agent-status"
   install -Dm755 build/tools/cortland-telemetry "$pkgdir/usr/bin/cortland-telemetry"
   install -Dm755 build/tools/cortland-mcp "$pkgdir/usr/bin/cortland-mcp"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 "$startdir/cortland.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
-  install -Dm644 "$startdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"
+  install -Dm644 "$srcdir/cortland.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
+  install -Dm644 "$srcdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"
 }

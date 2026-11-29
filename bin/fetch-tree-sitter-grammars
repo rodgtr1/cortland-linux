@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TP="$ROOT/third_party"
-DL="$TP/download"
+DL="${CORTLAND_DOWNLOAD_DIR:-$TP/download}"
 OUT="$TP/tree-sitter-grammars"
 
 # repository, revision, sha256 of GitHub's archive of that revision, and the
@@ -32,10 +32,14 @@ for entry in "${GRAMMARS[@]}"; do
   read -r repo rev sum dirs <<<"$entry"
   name="$(basename "$repo")"
   archive="$DL/$name-$rev.tar.gz"
-  [ -f "$archive" ] || curl -fsSL -o "$archive" "https://github.com/$repo/archive/$rev.tar.gz"
+  if [ ! -f "$archive" ]; then
+    curl -fsSL -o "$archive.tmp" "https://github.com/$repo/archive/$rev.tar.gz"
+    mv -f "$archive.tmp" "$archive"
+  fi
   echo "$sum  $archive" | sha256sum -c --quiet
   tar -xzf "$archive" -C "$OUT/src"
-  for dir in ${dirs//,/ }; do
+  IFS=',' read -ra dir_list <<<"$dirs"
+  for dir in "${dir_list[@]}"; do
     src="$OUT/src/$name-$rev/$dir/src"
     tag="$name-$(basename "$(cd "$src/.." && pwd)")"
     for c in parser.c scanner.c; do

@@ -1,5 +1,7 @@
 #include "sandbox.h"
 
+#include "pathutil.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -140,18 +142,10 @@ const char* const kEnvKeep[] = {
 };
 const char* const kEnvKeepPrefixes[] = {"LC_", "CORTLAND_", "TERM_PROGRAM"};
 
-QString expandHome(const QString& path, const QString& home) {
-    if (path == "~") return home;
-    if (path.startsWith("~/")) return home + path.mid(1);
-    return path;
-}
+QString expandHome(const QString& path, const QString& home) { return pathutil::expandHome(path, home); }
 
 // Whether `path` is `root` or inside it, by whole components.
-bool within(const QString& path, const QString& root) {
-    if (root.isEmpty() || path.isEmpty()) return false;
-    if (root == "/") return true;
-    return path == root || path.startsWith(root + '/');
-}
+bool within(const QString& path, const QString& root) { return pathutil::isWithin(path, root); }
 
 struct Bind {
     QString source;

@@ -9,7 +9,7 @@ PUBKEY="RWQlAjJC23149WL2sEpT/l0QKy7hMIFhYdQOFy0Z7z7PbneUgvlsnYcV"
 BASE="https://release.files.ghostty.org/libghostty-vt/$VERSION"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TP="$ROOT/third_party"
-DL="$TP/download"
+DL="${CORTLAND_DOWNLOAD_DIR:-$TP/download}"
 
 # libghostty-vt needs the Zig version pinned in mise.toml. The system's zig
 # (Arch's `zig` package) is used when it is that version; otherwise mise
@@ -32,11 +32,18 @@ if ! command -v minisign >/dev/null 2>&1; then
   fi
 fi
 
+fetch() {
+  local file="$1"
+  [ -f "$file" ] && return 0
+  curl -fsSL -o "$file.tmp" "$BASE/$file"
+  mv -f "$file.tmp" "$file"
+}
+
 mkdir -p "$DL"
 cd "$DL"
 for f in "libghostty-vt-$VERSION.tar.gz" "libghostty-vt-$VERSION-deps.tar.gz" SHA256SUMS; do
-  [ -f "$f" ] || curl -fsSLO "$BASE/$f"
-  [ -f "$f.minisig" ] || curl -fsSLO "$BASE/$f.minisig"
+  fetch "$f"
+  fetch "$f.minisig"
   minisign -Vq -P "$PUBKEY" -m "$f"
 done
 grep 'tar.gz$' SHA256SUMS | sha256sum -c --ignore-missing --quiet

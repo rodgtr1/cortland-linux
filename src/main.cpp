@@ -206,13 +206,15 @@ int main(int argc, char* argv[]) {
     ApprovalDesk desk;
     Automation automation;
     QString socketPath = qEnvironmentVariable("CORTLAND_SOCKET_PATH");
-    QTemporaryDir scriptSocketDir(QDir::tempPath() + "/cortland-script-XXXXXX");
+    std::optional<QTemporaryDir> scriptSocketDir;
     // (Paths compared as text: QFileInfo's == counts any two missing files
     // as equal, which sent every scripted run to the private socket.)
     const auto absolute = [](const QString& p) { return QDir::cleanPath(QFileInfo(p).absoluteFilePath()); };
     if (parser.isSet(scriptOpt)
-        && (socketPath.isEmpty() || absolute(socketPath) == absolute(QDir::homePath() + "/.config/cortland/cortland.sock")))
-        socketPath = scriptSocketDir.filePath("cortland.sock");
+        && (socketPath.isEmpty() || absolute(socketPath) == absolute(QDir::homePath() + "/.config/cortland/cortland.sock"))) {
+        scriptSocketDir.emplace(QDir::tempPath() + "/cortland-script-XXXXXX");
+        socketPath = scriptSocketDir->filePath("cortland.sock");
+    }
     IpcServer server(socketPath);
     Automation::setSocketPath(server.path());
     QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);

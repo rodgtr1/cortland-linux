@@ -176,7 +176,6 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     m_blinkTimer.setInterval(600);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
         m_blinkOn = !m_blinkOn;
-        ++m_cursorBlinkGeneration;
         update();
     });
 
@@ -1056,7 +1055,6 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery q) const {
 
 void TerminalView::resetBlink() {
     m_blinkOn = true;
-    ++m_cursorBlinkGeneration;
     if (hasActiveFocus() && m_cursorBlinkEnabled) m_blinkTimer.start();
     update();
 }

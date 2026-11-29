@@ -1,5 +1,6 @@
 #include "approvals.h"
 
+#include "pathutil.h"
 #include "textdiff.h"
 
 #include <QDir>
@@ -8,12 +9,6 @@
 
 namespace approval {
 namespace {
-
-QString expandTilde(const QString& p) {
-    if (p == "~") return QDir::homePath();
-    if (p.startsWith("~/")) return QDir::homePath() + p.mid(1);
-    return p;
-}
 
 // A glob as a regex body, without anchors.
 QString regexBody(const QString& pattern) {
@@ -49,7 +44,7 @@ QString regexBody(const QString& pattern) {
 } // namespace
 
 QString canonical(const QString& path) {
-    const QString expanded = expandTilde(path);
+    const QString expanded = pathutil::expandHome(path);
     if (!expanded.startsWith('/')) return expanded;
     // The file may not exist yet (a new file): resolve the deepest existing
     // parent and keep the rest as written.
@@ -63,14 +58,11 @@ QString canonical(const QString& path) {
     return QDir::cleanPath((resolved.isEmpty() ? existing : resolved) + rest);
 }
 
-bool isWithin(const QString& path, const QString& root) {
-    if (path == root) return true;
-    return path.startsWith(root.endsWith('/') ? root : root + "/");
-}
+bool isWithin(const QString& path, const QString& root) { return pathutil::isWithin(path, root); }
 
 GlobResult globMatch(const QString& pattern, const QString& canonicalPath, bool caseInsensitive) {
     if (pattern.trimmed().isEmpty()) return GlobResult::NoMatch;
-    const QString p = expandTilde(pattern.trimmed());
+    const QString p = pathutil::expandHome(pattern.trimmed());
     const QString prefix = p.startsWith('/') ? "^" : "(^|/)";
     QRegularExpression re(prefix + regexBody(p) + "$",
                           caseInsensitive ? QRegularExpression::CaseInsensitiveOption : QRegularExpression::NoPatternOption);

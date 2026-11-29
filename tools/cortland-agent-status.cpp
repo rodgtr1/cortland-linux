@@ -7,6 +7,7 @@
 // the edit gate prints nothing when it can't get a decision, so the agent
 // falls back to its own permission prompt.
 
+#include "../src/pathutil.h"
 #include "ipcclient.h"
 
 #include <QDir>
@@ -95,11 +96,7 @@ int runStatus(const QString& arg) {
     return 0;
 }
 
-QString expandTilde(const QString& p) {
-    if (p == "~") return QDir::homePath();
-    if (p.startsWith("~/")) return QDir::homePath() + p.mid(1);
-    return p;
-}
+QString expandTilde(const QString& p) { return pathutil::expandHome(p); }
 
 // One proposed edit in agent-neutral terms. Claude Code and agy name the
 // same things differently (protocol §6.1, §7.5).

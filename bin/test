@@ -2,12 +2,18 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
+    "$ROOT/bin/fetch-ghostty-vt"
+fi
+if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
+    "$ROOT/bin/fetch-tree-sitter-grammars"
+fi
 mkdir -p "$ROOT/build/tests"
 cd "$ROOT/build/tests"
 
 qmake6 "$ROOT/tests/cortland_tests.pro"
 make -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen ./cortland_tests
+QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= ./cortland_tests
 
 mkdir -p "$ROOT/build/telemetry-tests"
 cd "$ROOT/build/telemetry-tests"
@@ -31,4 +37,4 @@ mkdir -p "$ROOT/build/editor-tests"
 cd "$ROOT/build/editor-tests"
 qmake6 "$ROOT/tests/editor_tests.pro"
 make -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen ./editor_tests
+QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= ./editor_tests

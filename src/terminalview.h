@@ -377,7 +377,6 @@ private:
     // Keys whose press reached the program; a release is sent only for these,
     // so a key that triggered an app shortcut never reports a stray release.
     QSet<int> m_pressedKeys;
-    quint64 m_cursorBlinkGeneration = 0;
     QString m_cursorShape = "block";
     qreal m_opacity = 1.0;
     bool m_dimmed = false;

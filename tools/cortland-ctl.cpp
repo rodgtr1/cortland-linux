@@ -2,6 +2,7 @@
 // socket. Same commands, arguments, output, and exit codes as the macOS
 // helper (docs/protocol.md).
 
+#include "../src/pathutil.h"
 #include "barstatus.h"
 #include "ipcclient.h"
 
@@ -40,11 +41,7 @@ void printJson(const QJsonValue& v) {
 
 // A leading ~ expanded before server-side validation, which only accepts
 // absolute paths.
-QString expandTilde(const QString& path) {
-    if (path == "~") return QDir::homePath();
-    if (path.startsWith("~/")) return QDir::homePath() + path.mid(1);
-    return path;
-}
+QString expandTilde(const QString& path) { return pathutil::expandHome(path); }
 
 struct CliError {
     QString message;

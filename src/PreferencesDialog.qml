@@ -31,6 +31,13 @@ Dialog {
     }
 
     property int page: 0
+    // Bumped on every config.toml reload so controls reading Q_INVOKABLE
+    // config.value(...) stay in sync with external edits.
+    property int configRevision: 0
+    Connections {
+        target: config
+        function onChanged() { dialog.configRevision++ }
+    }
     readonly property var pages: [
         { title: qsTr("General"), icon: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>' },
         { title: qsTr("Terminal"), icon: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>' },
@@ -77,14 +84,17 @@ Dialog {
     }
 
     function num(section, key, fallback) {
+        void dialog.configRevision
         const v = Number(config.value(section, key, fallback))
         return isNaN(v) ? fallback : v
     }
     function flag(section, key, fallback) {
+        void dialog.configRevision
         const v = config.value(section, key, fallback)
         return typeof v === "boolean" ? v : fallback
     }
     function list(section, key) {
+        void dialog.configRevision
         const v = config.value(section, key, [])
         return Array.isArray(v) ? v.join(", ") : ""
     }
@@ -118,6 +128,12 @@ Dialog {
         Layout.bottomMargin: -4
         checked: dialog.flag(section, key, fallback)
         onToggled: config.setBool(section, key, checked)
+        Connections {
+            target: dialog
+            function onConfigRevisionChanged() {
+                check.checked = dialog.flag(check.section, check.key, check.fallback)
+            }
+        }
     }
     // A slider with its value beside it. Writes once the value stops
     // changing, so dragging doesn't rewrite the file at every step.
@@ -156,6 +172,12 @@ Dialog {
             interval: 250
             onTriggered: config.setNumber(sr.section, sr.key, Number(slider.value.toFixed(Math.max(2, sr.decimals))))
         }
+        Connections {
+            target: dialog
+            function onConfigRevisionChanged() {
+                if (!slider.pressed && !save.running) slider.value = dialog.num(sr.section, sr.key, sr.fallback)
+            }
+        }
     }
     component Choice: ComboBox {
         id: choice
@@ -171,12 +193,18 @@ Dialog {
         textRole: "text"
         valueRole: "value"
         model: options
-        currentIndex: {
+        function indexForConfig() {
+            void dialog.configRevision
             const v = String(config.value(section, key, fallback))
             const i = options.findIndex(o => o.value === v)
             return i >= 0 ? i : options.findIndex(o => o.value === fallback)
         }
+        currentIndex: indexForConfig()
         onActivated: config.setString(section, key, currentValue)
+        Connections {
+            target: dialog
+            function onConfigRevisionChanged() { choice.currentIndex = choice.indexForConfig() }
+        }
     }
     // An Ollama model from the installed ones, or "" for the automatic pick.
     // A configured model that isn't installed stays listed, marked, so the
@@ -184,6 +212,7 @@ Dialog {
     component ModelChoice: Choice {
         property string automaticText
         options: {
+            void dialog.configRevision
             const current = String(config.value(section, key, ""))
             const list = [{ value: "", text: automaticText }]
             for (const m of ollama.models) list.push({ value: m, text: m })
@@ -207,6 +236,12 @@ Dialog {
         validator: IntValidator { bottom: nf.minimum }
         text: String(dialog.num(section, key, fallback))
         onEditingFinished: if (acceptableInput) config.setNumber(section, key, Number(text))
+        Connections {
+            target: dialog
+            function onConfigRevisionChanged() {
+                if (!nf.activeFocus) nf.text = String(dialog.num(nf.section, nf.key, nf.fallback))
+            }
+        }
     }
     component GlobField: TextField {
         id: gf
@@ -218,6 +253,12 @@ Dialog {
         bottomPadding: 8
         text: dialog.list(section, key)
         onEditingFinished: config.setStringList(section, key, dialog.splitList(text))
+        Connections {
+            target: dialog
+            function onConfigRevisionChanged() {
+                if (!gf.activeFocus) gf.text = dialog.list(gf.section, gf.key)
+            }
+        }
     }
 
     // --- layout: the page list, then the page ----------------------------------------------

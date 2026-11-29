@@ -99,7 +99,11 @@ Tracks the findings from the codebase review. Status legend: `[ ]` pending, `[~]
 
 ## 4. Packaging, Scripts & Cleanups
 
-- [ ] **`pkgbuild/PKGBUILD` network download & `$startdir/..` mutation** — `pkgbuild/PKGBUILD:17-35`
-- [ ] **Non-atomic `curl` downloads in `bin/fetch-*`** — `bin/fetch-ghostty-vt:38-40`, `bin/fetch-tree-sitter-grammars:35-36`
-- [ ] **Headless `bin/test` `QT_QPA_PLATFORMTHEME=` & `-Wunused-result` warning** — `bin/test:10`, `tests/cortland_tests.cpp:2082`
-- [ ] **Deduplicate `expandHome`/`within`, remove unused `m_cursorBlinkGeneration`, lazy `scriptSocketDir`, reactive `PreferencesDialog.qml`**
+- [x] **`pkgbuild/PKGBUILD` network download & `$startdir/..` mutation** — `pkgbuild/PKGBUILD:17-35`
+  _Fixed:_ added `url=`, listed `cortland.png`, `cortland.desktop`, `libghostty-vt` tarballs/sigs/`SHA256SUMS`, and all 6 pinned tree-sitter grammar tarballs in `source=()` / `noextract=()` with verified `sha256sums=()`, copied the repo into `$srcdir/cortland` in `prepare()`, and built offline in `$srcdir/cortland` with `CORTLAND_DOWNLOAD_DIR="$srcdir"`. `package()` installs solely from `$srcdir`.
+- [x] **Non-atomic `curl` downloads in `bin/fetch-*`** — `bin/fetch-ghostty-vt:38-40`, `bin/fetch-tree-sitter-grammars:35-36`
+  _Fixed:_ downloads write to `.tmp` and `mv -f` on completion, both scripts honor `CORTLAND_DOWNLOAD_DIR`, and `bin/fetch-tree-sitter-grammars` splits `dirs` safely via `IFS=',' read -ra`.
+- [x] **Headless `bin/test` `QT_QPA_PLATFORMTHEME=` & `-Wunused-result` warning** — `bin/test:10`, `tests/cortland_tests.cpp:2082`
+  _Fixed:_ `bin/test` ensures `libghostty-vt.a` and `libgrammars.a` exist on a fresh checkout and sets `QT_QPA_PLATFORMTHEME=` alongside `QT_QPA_PLATFORM=offscreen`. Checked `f.open()` return value in `cortland_tests.cpp` to clear the `-Wunused-result` warning.
+- [x] **Deduplicate `expandHome`/`within`, remove unused `m_cursorBlinkGeneration`, lazy `scriptSocketDir`, reactive `PreferencesDialog.qml`**
+  _Fixed:_ added header-only `src/pathutil.h` (`expandHome`, `isWithin` with empty-root guard) used by `approvals.cpp`, `sandbox.cpp`, `cortland-ctl.cpp`, and `cortland-agent-status.cpp`; removed unused `m_cursorBlinkGeneration` from `TerminalView`; made `scriptSocketDir` lazy (`std::optional<QTemporaryDir>`) in `main.cpp`; added `configRevision` + `Connections` in `PreferencesDialog.qml` so controls stay in sync with external `config.toml` edits.

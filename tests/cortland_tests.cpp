@@ -2667,7 +2667,7 @@ private slots:
         auto widgets = [&] { return QDir(i.pluginDirectory()).entryList({"BarWidget*.qml"}, QDir::Files); };
         auto manifest = [&] {
             QFile f(i.pluginDirectory() + "/manifest.json");
-            f.open(QIODevice::ReadOnly);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonObject{};
             return QJsonDocument::fromJson(f.readAll()).object();
         };
         QCOMPARE(widgets().size(), 1);

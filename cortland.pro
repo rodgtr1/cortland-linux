@@ -53,6 +53,7 @@ HEADERS += \
     src/config.h \
     src/panelayout.h \
     src/panenames.h \
+    src/pathutil.h \
     src/agentmail.h \
     src/taskboard.h \
     src/sessionstore.h \
