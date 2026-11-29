@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include "pathutil.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -33,7 +35,7 @@ QVariant toVariant(const toml::node& node) {
 
 Config::Config(const QString& path, QObject* parent)
     : QObject(parent),
-      m_path(path.isEmpty() ? QDir::homePath() + "/.config/cortland/config.toml" : path) {
+      m_path(path.isEmpty() ? pathutil::configPath() : path) {
     if (!QFileInfo::exists(m_path)) {
         QDir().mkpath(QFileInfo(m_path).absolutePath());
         QSaveFile f(m_path);
@@ -325,6 +327,14 @@ command_failed = false
 long_running_command = false
 long_running_threshold_seconds = 30
 background_grace_seconds = 0
+
+[remote]
+# Remote HTTP API (cortland-api, Linux only), published through Tailscale Serve.
+# Off by default. allowed_logins empty = the desktop's own Tailscale login.
+# allowed_origins: browser origins (e.g. "https://homelab.example.ts.net").
+enabled = false
+allowed_logins = []
+allowed_origins = []
 )");
 }
 

@@ -21,4 +21,16 @@ inline bool isWithin(const QString& path, const QString& root) {
     return path.startsWith(root.endsWith(QLatin1Char('/')) ? root : root + QLatin1Char('/'));
 }
 
+inline QString configDir(const QString& home = QDir::homePath()) {
+    return home + QStringLiteral("/.config/cortland");
+}
+
+inline QString configPath(const QString& home = QDir::homePath()) {
+    return configDir(home) + QStringLiteral("/config.toml");
+}
+
+inline QString stateDir(const QString& home = QDir::homePath()) {
+    return home + QStringLiteral("/.local/state/cortland");
+}
+
 }  // namespace pathutil

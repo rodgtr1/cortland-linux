@@ -50,6 +50,9 @@ class Config : public QObject {
     Q_PROPERTY(QStringList sandboxEnv READ sandboxEnv NOTIFY changed)
     Q_PROPERTY(QVariantList sandboxProfiles READ sandboxProfiles NOTIFY changed)
     Q_PROPERTY(QString commitMessageProvider READ commitMessageProvider NOTIFY changed)
+    Q_PROPERTY(bool remoteEnabled READ remoteEnabled NOTIFY changed)
+    Q_PROPERTY(QStringList remoteAllowedLogins READ remoteAllowedLogins NOTIFY changed)
+    Q_PROPERTY(QStringList remoteAllowedOrigins READ remoteAllowedOrigins NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -128,6 +131,10 @@ public:
     // else the first one installed.
     bool sessionTitlesEnabled() const { return flag("session_titles", "enabled", true); }
     QString sessionTitlesOllamaModel() const { return str("session_titles", "ollama_model", ""); }
+    // [remote] (Linux only): cortland-api HTTP server over Tailscale Serve.
+    bool remoteEnabled() const { return flag("remote", "enabled", false); }
+    QStringList remoteAllowedLogins() const { return stringList("remote", "allowed_logins"); }
+    QStringList remoteAllowedOrigins() const { return stringList("remote", "allowed_origins"); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

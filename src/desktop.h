@@ -23,4 +23,8 @@ public:
     Q_INVOKABLE void raise(QWindow* window) const;
     // The home folder, for showing paths as ~/...
     Q_INVOKABLE QString homePath() const;
+    // $XDG_RUNTIME_DIR, for expanding the api.sock path in Preferences -> Remote.
+    Q_INVOKABLE QString runtimeDir() const;
+    // Enables/starts or disables/stops the cortland-api user service asynchronously.
+    Q_INVOKABLE void setRemoteApiEnabled(bool enabled) const;
 };

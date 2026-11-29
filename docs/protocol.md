@@ -2029,3 +2029,65 @@ without parking) and `approval_pane_id` (string, omitted when unscoped) to
 CLI: `cortland-ctl approval list [--pane <pane>]` prints the `approvals`
 array as JSON; `cortland-ctl approval accept <id> [--remember file|folder|session]`
 and `cortland-ctl approval reject <id>` send `approval_resolve`.
+
+### 13.5 HTTP API (`cortland-api`)
+
+`cortland-api` is an optional helper (off by default, managed by the
+`cortland-api.service` systemd user unit) that exposes the control socket over
+HTTP/1.1 on a private Unix socket, intended to be published over a tailnet with
+`tailscale serve --bg --https=8443 unix:$XDG_RUNTIME_DIR/cortland/api.sock`.
+
+**Socket and peer check.** Listens on `$XDG_RUNTIME_DIR/cortland/api.sock`
+(mode `0600`, parent folder `0700`; exits with an error if `XDG_RUNTIME_DIR` is
+unset, never falling back to `~/.config/cortland/`). Unlinks a stale socket on
+startup and unlinks on clean shutdown. Every connection is checked with
+`SO_PEERCRED`: any peer whose uid is not `0` (`tailscaled`) is closed
+immediately with no response.
+
+**Request framing and limits.** HTTP/1.1 with `Connection: close`, supporting
+both `Content-Length` and `Transfer-Encoding: chunked` request bodies. Request
+bodies are capped at 4 MiB (`413`), and incomplete requests time out after 10 s.
+
+**Security checks (before any route).**
+
+- `Tailscale-User-Login` must be present and match `[remote] allowed_logins`
+  (compared trimmed and lowercased), else `403`. When `allowed_logins` is
+  empty, the desktop owner's login is resolved asynchronously via
+  `tailscale status --json` (retried every 10 s until it succeeds); all
+  requests are refused (`403`) until resolved.
+- `Origin`: if present, must match an entry in `[remote] allowed_origins`, else
+  `403`. `Origin: null` is never allowed, even if listed. When
+  `allowed_origins` is empty, any request carrying `Origin` is refused;
+  requests without `Origin` are allowed.
+- CORS: for an allowed `Origin`, `OPTIONS` preflights return `204` with
+  `Access-Control-Allow-Origin: <origin>`, `Access-Control-Allow-Methods: GET, POST`,
+  `Access-Control-Allow-Headers: Content-Type`, and `Vary: Origin`. All other
+  replies carry `Access-Control-Allow-Origin: <origin>` and `Vary: Origin`.
+- `POST` requests must have media type `application/json` (before any `;`,
+  trimmed and lowercased), else `415`.
+
+**Routes.**
+
+| Route | Behavior |
+|---|---|
+| `POST /v1/command` | Body is one control-socket JSON request; forwarded asynchronously on its own connection to `cortland.sock` (`$CORTLAND_SOCKET_PATH` or `~/.config/cortland/cortland.sock`) and the socket's reply is returned unchanged (`200`). `events` and `show_diff` are refused (`400`). `wait_*` actions have `timeout_ms` capped at 600000 ms (10 minutes). |
+| `GET /v1/events` | Server-Sent Events (`text/event-stream`). Opens a dedicated upstream `events` subscription per client (cap: 16 concurrent streams, else `503`), forwarding optional `pane_id` and `type` query parameters. Sends one `data: <json>\n\n` message per event and `: keepalive\n\n` every 20 s. |
+| `GET /v1/health` | Returns `200` `{"ok":true,"cortland_running":true|false}`. |
+| anything else | `404` `{"ok":false,"error":"Not found"}`. |
+
+**Errors.** When Cortland is not running or refuses `cortland.sock`,
+`/v1/command` and `/v1/events` return `503`
+`{"ok":false,"error":"Cortland is not running"}`.
+
+**Configuration and audit log.** Configured in `~/.config/cortland/config.toml`
+under `[remote]`:
+
+```toml
+[remote]
+enabled = false
+allowed_logins = []
+allowed_origins = []
+```
+
+Every forwarded `/v1/command` request is appended to
+`~/.local/state/cortland/api.log` with UTC timestamp, login, action, and pane.

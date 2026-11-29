@@ -38,6 +38,15 @@ QStringList Desktop::monospaceFamilies() const {
 
 QString Desktop::homePath() const { return QDir::homePath(); }
 
+QString Desktop::runtimeDir() const { return qEnvironmentVariable("XDG_RUNTIME_DIR"); }
+
+void Desktop::setRemoteApiEnabled(bool enabled) const {
+    QProcess::startDetached(
+        QStringLiteral("systemctl"),
+        {QStringLiteral("--user"), enabled ? QStringLiteral("enable") : QStringLiteral("disable"),
+         QStringLiteral("--now"), QStringLiteral("cortland-api")});
+}
+
 void Desktop::raise(QWindow* window) const {
     if (!window) return;
     window->requestActivate();

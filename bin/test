@@ -38,3 +38,9 @@ cd "$ROOT/build/editor-tests"
 qmake6 "$ROOT/tests/editor_tests.pro"
 make -j"$(nproc)"
 QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= ./editor_tests
+
+mkdir -p "$ROOT/build/api-tests"
+cd "$ROOT/build/api-tests"
+qmake6 "$ROOT/tests/api_tests.pro"
+make -j"$(nproc)"
+./api_tests

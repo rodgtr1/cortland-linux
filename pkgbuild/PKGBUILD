@@ -21,6 +21,7 @@ _ghostty_base="https://release.files.ghostty.org/libghostty-vt/$_ghostty_ver"
 source=(
   'cortland.png'
   'cortland.desktop'
+  'cortland-api.service'
   "$_ghostty_base/libghostty-vt-$_ghostty_ver.tar.gz"
   "$_ghostty_base/libghostty-vt-$_ghostty_ver.tar.gz.minisig"
   "$_ghostty_base/libghostty-vt-$_ghostty_ver-deps.tar.gz"
@@ -45,6 +46,7 @@ noextract=(
   'tree-sitter-typescript-f975a621f4e7f532fe322e13c4f79495e0a7b2e7.tar.gz'
 )
 sha256sums=(
+  'SKIP'
   'SKIP'
   'SKIP'
   '1dcafa8a3357f3a6bbf4f2696e61de611400c5469518716793dfffd35f008b3e'
@@ -99,6 +101,8 @@ package() {
   install -Dm755 build/tools/cortland-agent-status "$pkgdir/usr/bin/cortland-agent-status"
   install -Dm755 build/tools/cortland-telemetry "$pkgdir/usr/bin/cortland-telemetry"
   install -Dm755 build/tools/cortland-mcp "$pkgdir/usr/bin/cortland-mcp"
+  install -Dm755 build/tools/cortland-api "$pkgdir/usr/bin/cortland-api"
+  install -Dm644 "$srcdir/cortland-api.service" "$pkgdir/usr/lib/systemd/user/cortland-api.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$srcdir/cortland.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
   install -Dm644 "$srcdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"

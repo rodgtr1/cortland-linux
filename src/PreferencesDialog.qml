@@ -45,7 +45,8 @@ Dialog {
         { title: qsTr("Agents"), icon: '<path d="M10 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z"/><path d="M18.5 14.5c.3 1.9 1 2.6 2.9 2.9-1.9.3-2.6 1-2.9 2.9-.3-1.9-1-2.6-2.9-2.9 1.9-.3 2.6-1 2.9-2.9z"/>' },
         { title: qsTr("Approvals"), icon: '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>' },
         { title: qsTr("Notifications"), icon: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/>' },
-        { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' }
+        { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' },
+        { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' }
     ]
     onAboutToShow: { integrations.refresh(); ollama.refresh() }
 
@@ -823,6 +824,67 @@ Dialog {
                             wrapMode: Text.WordWrap
                             color: integrations.lastError.length > 0 ? appTheme.error : appTheme.foreground
                             text: integrations.lastError.length > 0 ? integrations.lastError : integrations.message
+                        }
+                    }
+
+                    // --- Remote ----------------------------------------------------------------
+                    ColumnLayout {
+                        spacing: 6
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 14
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Enable remote API")
+                                font.pixelSize: 13
+                                font.weight: Font.DemiBold
+                            }
+                            Switch {
+                                id: remoteSwitch
+                                checked: dialog.flag("remote", "enabled", false)
+                                onToggled: {
+                                    config.setBool("remote", "enabled", checked)
+                                    desktop.setRemoteApiEnabled(checked)
+                                }
+                                Connections {
+                                    target: dialog
+                                    function onConfigRevisionChanged() {
+                                        remoteSwitch.checked = dialog.flag("remote", "enabled", false)
+                                    }
+                                }
+                            }
+                        }
+                        Help {
+                            text: qsTr("Runs cortland-api on a private Unix socket accessible only to tailscaled (root). Off by default. Every command is logged to ~/.local/state/cortland/api.log.")
+                        }
+
+                        Heading { text: qsTr("Publish over Tailscale") }
+                        Help {
+                            text: qsTr("Run this once in a terminal to expose the API on your tailnet over HTTPS. Cortland doesn't run it for you because tailscale serve changes your machine's Tailscale config.")
+                        }
+                        Snippet {
+                            readonly property string runtimeDir: desktop.runtimeDir()
+                            text: "tailscale serve --bg --https=8443 unix:" + (runtimeDir.length > 0 ? runtimeDir : "$XDG_RUNTIME_DIR") + "/cortland/api.sock"
+                        }
+
+                        Heading { text: qsTr("Allowed logins") }
+                        GlobField {
+                            section: "remote"
+                            key: "allowed_logins"
+                            placeholderText: qsTr("Empty = this machine's Tailscale owner")
+                        }
+                        Help {
+                            text: qsTr("Comma-separated Tailscale logins allowed to send requests. Leave empty to allow only the desktop owner's Tailscale login.")
+                        }
+
+                        Heading { text: qsTr("Allowed origins") }
+                        GlobField {
+                            section: "remote"
+                            key: "allowed_origins"
+                            placeholderText: qsTr("e.g. https://homelab.example.ts.net")
+                        }
+                        Help {
+                            text: qsTr("Comma-separated browser origins (for a PWA). Leave empty to refuse all browser Origin headers while still allowing curl and backend clients.")
                         }
                     }
                 }
