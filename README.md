@@ -133,6 +133,18 @@ Then hook up your agents in Preferences (`Ctrl+,`) → Agents, or run
 leaving the rest of their settings alone. Installed hooks are refreshed every
 time Cortland starts.
 
+### Shipped skills
+
+- **`cortland-panes`** (always installed with an agent integration): teaches
+  the agent to open and read panes, run workers, and coordinate tasks through
+  `cortland-ctl`.
+- **`delegate`** (opt-in, off by default; turn on in Preferences → Agents or
+  `[skills] delegate = true`): hands a task to one worker agent in a split pane
+  as a Cortland task, then independently reviews the diff and checks before
+  accepting. Only runs when you ask; each delegation starts a second agent
+  session. Cortland marks the copies it installs and never overwrites or
+  removes a `delegate` skill directory you already have.
+
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
 `bubblewrap` (sandboxed panes), `ollama` (local commit messages), `qt6-svg`
 and `qt6-imageformats` (more image types in diffs), and Prettier, ruff,

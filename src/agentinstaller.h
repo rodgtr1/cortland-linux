@@ -20,6 +20,10 @@ class AgentInstaller : public QObject {
     // [{id, name, detected, installed}] for Preferences.
     Q_PROPERTY(QVariantList agents READ agents NOTIFY changed)
     Q_PROPERTY(QString lastError READ lastError NOTIFY changed)
+    Q_PROPERTY(bool delegateSkillEnabled READ delegateSkillEnabled NOTIFY changed)
+    // Display names of agents where a user-owned (unmarked or symlinked)
+    // delegate skill directory exists and is left alone by Cortland.
+    Q_PROPERTY(QStringList userDelegateAgents READ userDelegateAgents NOTIFY changed)
 
 public:
     // `home` and `helperSource` are injectable for tests. helperSource is the
@@ -28,6 +32,9 @@ public:
 
     QVariantList agents() const;
     QString lastError() const { return m_lastError; }
+    bool delegateSkillEnabled() const { return m_delegateSkillEnabled; }
+    void setDelegateSkillEnabled(bool enabled);
+    QStringList userDelegateAgents() const;
 
     // Every agent id the installer knows, in Preferences order.
     static QStringList agentIds();
@@ -56,6 +63,12 @@ private:
     // through cortland-ctl and the MCP tools. A refresh only updates a copy
     // that is already there.
     void installSkill(const QString& agent, bool refreshOnly);
+    // The opt-in delegate skill. Only installs/updates/removes directories
+    // created by Cortland (marked with .cortland-installed); symlinks and
+    // unmarked user directories are never modified.
+    void syncDelegateSkill(const QString& agent, bool refreshOnly);
+    bool copySkillFiles(const QString& skillName, const QString& dir);
+    bool isUserDelegateSkill(const QString& agent) const;
     QString skillRoot(const QString& agent) const;
     bool writeIfChanged(const QString& path, const QByteArray& content);
     QString helper(const QString& name) const;
@@ -64,4 +77,5 @@ private:
     QString m_home;
     QString m_helperSource;
     QString m_lastError;
+    bool m_delegateSkillEnabled = false;
 };

@@ -151,9 +151,6 @@ int main(int argc, char* argv[]) {
         case singleinstance::Result::NotRunning: break;
         }
     }
-    // At launch, bring existing integrations up to this build (never create one).
-    if (!parser.isSet(scriptOpt)) agentInstaller.refresh();
-
     // Installed before anything is translated, and every qsTr() binding is
     // re-evaluated when the Omarchy language changes.
     Translator translator;
@@ -163,6 +160,16 @@ int main(int argc, char* argv[]) {
     shellintegration::install();
     // Tests point these at temporary files so they never touch the real ones.
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+    // At launch, bring existing integrations up to this build (never create one)
+    // and keep optional skills in sync with [skills] in config.toml.
+    if (!parser.isSet(scriptOpt)) {
+        agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
+        agentInstaller.refresh();
+        QObject::connect(&config, &Config::changed, &agentInstaller, [&] {
+            if (agentInstaller.delegateSkillEnabled() != config.skillsDelegate())
+                agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
+        });
+    }
     // Pasted and dropped images older than a day go, so they never pile up.
     (void)QtConcurrent::run([] { droppaths::pruneOld(); });
     // `[window] ui_scale` scales the whole window through Qt's own high-DPI

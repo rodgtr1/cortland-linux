@@ -335,6 +335,12 @@ background_grace_seconds = 0
 enabled = false
 allowed_logins = []
 allowed_origins = []
+
+[skills]
+# Optional skills Cortland installs alongside cortland-panes for each
+# integrated agent. Off by default.
+# delegate: hand a task to a worker agent in a split pane and review it.
+delegate = false
 )");
 }
 

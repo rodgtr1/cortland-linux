@@ -53,6 +53,7 @@ class Config : public QObject {
     Q_PROPERTY(bool remoteEnabled READ remoteEnabled NOTIFY changed)
     Q_PROPERTY(QStringList remoteAllowedLogins READ remoteAllowedLogins NOTIFY changed)
     Q_PROPERTY(QStringList remoteAllowedOrigins READ remoteAllowedOrigins NOTIFY changed)
+    Q_PROPERTY(bool skillsDelegate READ skillsDelegate NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -135,6 +136,8 @@ public:
     bool remoteEnabled() const { return flag("remote", "enabled", false); }
     QStringList remoteAllowedLogins() const { return stringList("remote", "allowed_logins"); }
     QStringList remoteAllowedOrigins() const { return stringList("remote", "allowed_origins"); }
+    // [skills]: optional skills Cortland can install alongside cortland-panes.
+    bool skillsDelegate() const { return flag("skills", "delegate", false); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

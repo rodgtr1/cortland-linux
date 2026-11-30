@@ -1,0 +1,4 @@
+interface:
+  display_name: "Delegate"
+  short_description: "Delegate a task to a worker agent in a Cortland pane and review it"
+  default_prompt: "Use $delegate to hand this task to a worker agent in a Cortland pane, review the result, and report back."

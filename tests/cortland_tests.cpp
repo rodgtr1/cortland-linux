@@ -1369,6 +1369,120 @@ private slots:
         QVERIFY(!QFileInfo::exists(home + "/.claude/skills/cortland-panes"));
     }
 
+    void installerManagesOptionalDelegateSkill() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        QDir().mkpath(home + "/.claude");
+        QDir().mkpath(home + "/.codex");
+        QDir().mkpath(home + "/.pi");
+        QDir().mkpath(home + "/.gemini/antigravity-cli");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+            write(helpers + "/" + h, "#!/bin/sh\n");
+
+        // Config defaults to off.
+        Config cfg(dir.path() + "/config.toml");
+        QVERIFY(!cfg.skillsDelegate());
+
+        // Off by default: installing all four agents installs cortland-panes, never delegate.
+        AgentInstaller installer(home, helpers);
+        QVERIFY(!installer.delegateSkillEnabled());
+        for (const QString& agent : AgentInstaller::agentIds()) QVERIFY(installer.install(agent));
+        const QString claudeDir = home + "/.claude/skills/delegate";
+        const QString codexDir = home + "/.codex/skills/delegate";
+        const QString piDir = home + "/.pi/agent/skills/delegate";
+        const QString agyDir = home + "/.gemini/config/skills/delegate";
+        for (const QString& d : {claudeDir, codexDir, piDir, agyDir})
+            QVERIFY(!QFileInfo::exists(d));
+
+        // Turning it on installs delegate for every installed agent root.
+        installer.setDelegateSkillEnabled(true);
+        for (const QString& d : {claudeDir, codexDir, piDir, agyDir}) {
+            QFile skill(d + "/SKILL.md");
+            QVERIFY(skill.open(QIODevice::ReadOnly));
+            const QByteArray text = skill.readAll();
+            QVERIFY(text.contains("name: delegate"));
+            QVERIFY(text.contains("cortland-palette: true"));
+            QVERIFY(text.contains("command -v"));
+            QVERIFY(!text.contains("usage credits only"));
+            QVERIFY(QFileInfo::exists(d + "/agents/openai.yaml"));
+            QVERIFY(QFileInfo::exists(d + "/.cortland-installed"));
+        }
+        QVERIFY(installer.userDelegateAgents().isEmpty());
+
+        // refresh() updates a stale managed copy and restores missing files (e.g. after a partial copy).
+        write(claudeDir + "/SKILL.md", "stale");
+        QDir(claudeDir + "/agents").removeRecursively();
+        QFile::remove(codexDir + "/SKILL.md");
+        QDir(codexDir + "/agents").removeRecursively();
+        installer.refresh();
+        {
+            QFile again(claudeDir + "/SKILL.md");
+            QVERIFY(again.open(QIODevice::ReadOnly));
+            QVERIFY(again.readAll().contains("name: delegate"));
+            QVERIFY(QFileInfo::exists(claudeDir + "/agents/openai.yaml"));
+
+            QFile restored(codexDir + "/SKILL.md");
+            QVERIFY(restored.open(QIODevice::ReadOnly));
+            QVERIFY(restored.readAll().contains("name: delegate"));
+            QVERIFY(QFileInfo::exists(codexDir + "/agents/openai.yaml"));
+        }
+
+        // Turning it off removes every Cortland-managed copy.
+        installer.setDelegateSkillEnabled(false);
+        for (const QString& d : {claudeDir, codexDir, piDir, agyDir})
+            QVERIFY(!QFileInfo::exists(d));
+
+        // Pre-existing unmarked user dir (claude) and symlink (codex) are never overwritten or removed.
+        write(claudeDir + "/SKILL.md", "my own delegate skill");
+        const QString elsewhere = dir.path() + "/my-delegate";
+        write(elsewhere + "/SKILL.md", "my symlinked delegate skill");
+        QDir().mkpath(home + "/.codex/skills");
+        QFile::link(elsewhere, codexDir);
+
+        QCOMPARE(installer.userDelegateAgents(), QStringList({"Claude Code", "Codex"}));
+
+        // Enabling installs only for agents without a user copy (pi, agy).
+        installer.setDelegateSkillEnabled(true);
+        installer.refresh();
+        {
+            QFile userCopy(claudeDir + "/SKILL.md");
+            QVERIFY(userCopy.open(QIODevice::ReadOnly));
+            QCOMPARE(userCopy.readAll(), QByteArray("my own delegate skill"));
+            QVERIFY(!QFileInfo::exists(claudeDir + "/.cortland-installed"));
+
+            QVERIFY(QFileInfo(codexDir).isSymLink());
+            QFile linkCopy(elsewhere + "/SKILL.md");
+            QVERIFY(linkCopy.open(QIODevice::ReadOnly));
+            QCOMPARE(linkCopy.readAll(), QByteArray("my symlinked delegate skill"));
+            QVERIFY(!QFileInfo::exists(elsewhere + "/.cortland-installed"));
+
+            QVERIFY(QFileInfo::exists(piDir + "/SKILL.md"));
+            QVERIFY(QFileInfo::exists(piDir + "/.cortland-installed"));
+            QVERIFY(QFileInfo::exists(agyDir + "/SKILL.md"));
+            QVERIFY(QFileInfo::exists(agyDir + "/.cortland-installed"));
+        }
+
+        // Disabling removes only Cortland-managed copies (pi, agy); user dir and symlink stay untouched.
+        installer.setDelegateSkillEnabled(false);
+        QVERIFY(!QFileInfo::exists(piDir));
+        QVERIFY(!QFileInfo::exists(agyDir));
+        QVERIFY(QFileInfo::exists(claudeDir + "/SKILL.md"));
+        QVERIFY(QFileInfo(codexDir).isSymLink());
+        {
+            QFile userCopy(claudeDir + "/SKILL.md");
+            QVERIFY(userCopy.open(QIODevice::ReadOnly));
+            QCOMPARE(userCopy.readAll(), QByteArray("my own delegate skill"));
+        }
+
+        // With option off, install() and refresh() do not create delegate, and leave user copies alone.
+        QVERIFY(installer.install("pi"));
+        QVERIFY(installer.install("claude"));
+        installer.refresh();
+        QVERIFY(!QFileInfo::exists(piDir));
+        QVERIFY(QFileInfo::exists(claudeDir + "/SKILL.md"));
+    }
+
     void installerWritesClaudeAndCodexHooks() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";

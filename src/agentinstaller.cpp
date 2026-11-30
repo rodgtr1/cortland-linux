@@ -19,6 +19,23 @@ const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "co
 // file holds named hook sets side by side, so Cortland rewrites only its own.
 const QString kAgyHookSet = QStringLiteral("cortland");
 
+// Marker file written inside opt-in skill directories that Cortland created,
+// so Cortland never overwrites or removes a user's own skill directory.
+const QString kManagedMarker = QStringLiteral(".cortland-installed");
+const QByteArray kManagedMarkerContent =
+    "Installed by Cortland. Remove this file to keep Cortland from updating or removing this skill.\n";
+
+struct AgentInfo {
+    const char* id;
+    const char* name;
+};
+const AgentInfo kAgents[] = {
+    {"claude", "Claude Code"},
+    {"codex", "Codex"},
+    {"pi", "Pi"},
+    {"agy", "Antigravity (Gemini)"},
+};
+
 // The status hooks, the same table as the Mac installer (protocol §7).
 struct Hook {
     const char* event;
@@ -119,10 +136,29 @@ bool AgentInstaller::installed(const QString& agent) const {
 
 QVariantList AgentInstaller::agents() const {
     QVariantList out;
-    for (const auto& [id, name] :
-         {std::pair{"claude", "Claude Code"}, {"codex", "Codex"}, {"pi", "Pi"}, {"agy", "Antigravity (Gemini)"}})
-        out << QVariantMap{{"id", id}, {"name", name}, {"detected", detected(id)}, {"installed", installed(id)}};
+    for (const AgentInfo& a : kAgents)
+        out << QVariantMap{{"id", a.id}, {"name", a.name}, {"detected", detected(a.id)}, {"installed", installed(a.id)}};
     return out;
+}
+
+bool AgentInstaller::isUserDelegateSkill(const QString& agent) const {
+    const QString dir = skillRoot(agent) + "/delegate";
+    const QFileInfo info(dir);
+    if (info.isSymLink()) return true;
+    return info.exists() && !QFileInfo::exists(dir + "/" + kManagedMarker);
+}
+
+QStringList AgentInstaller::userDelegateAgents() const {
+    QStringList out;
+    for (const AgentInfo& a : kAgents)
+        if (isUserDelegateSkill(a.id)) out << QString::fromLatin1(a.name);
+    return out;
+}
+
+void AgentInstaller::setDelegateSkillEnabled(bool enabled) {
+    m_delegateSkillEnabled = enabled;
+    for (const QString& agent : agentIds()) syncDelegateSkill(agent, false);
+    emit changed();
 }
 
 QString AgentInstaller::shellQuotedIfNeeded(const QString& path) {
@@ -331,6 +367,21 @@ QString AgentInstaller::skillRoot(const QString& agent) const {
     return m_home + "/.claude/skills";
 }
 
+bool AgentInstaller::copySkillFiles(const QString& skillName, const QString& dir) {
+    bool wroteAny = false;
+    for (const QString& file : {QStringLiteral("SKILL.md"), QStringLiteral("agents/openai.yaml")}) {
+        QFile res(":/agents/" + skillName + "/" + file);
+        if (!res.open(QIODevice::ReadOnly)) continue;
+        // Best effort: the hooks are what the install promises, and a skill
+        // that failed to copy must not undo wiring that landed.
+        if (writeIfChanged(dir + "/" + file, res.readAll()))
+            wroteAny = true;
+        else
+            qWarning().noquote() << "Could not install the" << skillName << "skill:" << m_lastError;
+    }
+    return wroteAny;
+}
+
 void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
     const QString root = skillRoot(agent);
     const QString dir = root + "/cortland-panes";
@@ -339,18 +390,35 @@ void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
     if (QFileInfo(dir).isSymLink()) return;
     // A refresh is not an install: only maintain a copy an install put there.
     if (refreshOnly && !QFileInfo(dir).isDir()) return;
-    for (const QString& file : {QStringLiteral("SKILL.md"), QStringLiteral("agents/openai.yaml")}) {
-        QFile res(":/agents/cortland-panes/" + file);
-        if (!res.open(QIODevice::ReadOnly)) continue;
-        // Best effort: the hooks are what the install promises, and a skill
-        // that failed to copy must not undo wiring that landed.
-        if (!writeIfChanged(dir + "/" + file, res.readAll()))
-            qWarning().noquote() << "Could not install the cortland-panes skill:" << m_lastError;
-    }
+    copySkillFiles("cortland-panes", dir);
     // The skill's name before the Cortland rename; two skills describing the
     // same panes, one naming binaries that no longer exist, is worse than one.
     const QString legacy = root + "/sidekick-panes";
     if (QFileInfo(legacy).isDir() && !QFileInfo(legacy).isSymLink()) QDir(legacy).removeRecursively();
+}
+
+void AgentInstaller::syncDelegateSkill(const QString& agent, bool refreshOnly) {
+    const QString dir = skillRoot(agent) + "/delegate";
+    const QFileInfo info(dir);
+    // Never overwrite or remove a symlinked or unmarked user skill directory.
+    if (info.isSymLink()) return;
+    const bool managed = info.isDir() && QFileInfo::exists(dir + "/" + kManagedMarker);
+    if (info.exists() && !managed) return;
+
+    if (!m_delegateSkillEnabled) {
+        if (managed) QDir(dir).removeRecursively();
+        return;
+    }
+    if (!installed(agent)) return;
+    if (refreshOnly && !managed) return;
+    // Write the marker first so a directory Cortland created is never left
+    // unmarked (and mistaken for a user copy) if a later file copy fails.
+    if (!writeIfChanged(dir + "/" + kManagedMarker, kManagedMarkerContent)) {
+        if (!managed) QDir().rmdir(dir);
+        qWarning().noquote() << "Could not mark the delegate skill:" << m_lastError;
+        return;
+    }
+    copySkillFiles("delegate", dir);
 }
 
 bool AgentInstaller::install(const QString& agent) {
@@ -365,7 +433,10 @@ bool AgentInstaller::install(const QString& agent) {
             m_lastError = tr("Unknown agent %1").arg(agent);
             ok = false;
         }
-        if (ok) installSkill(agent, false);
+        if (ok) {
+            installSkill(agent, false);
+            syncDelegateSkill(agent, false);
+        }
     }
     if (ok) m_lastError.clear();  // a skill copy failure is only logged
     emit changed();
@@ -386,7 +457,11 @@ void AgentInstaller::refresh() {
     if (installed("codex")) installCodex();
     if (installed("pi")) installPi();
     if (installed("agy")) installAgy();
-    for (const QString& agent : agentIds())
-        if (installed(agent)) installSkill(agent, true);
+    for (const QString& agent : agentIds()) {
+        if (installed(agent)) {
+            installSkill(agent, true);
+            syncDelegateSkill(agent, true);
+        }
+    }
     emit changed();
 }
