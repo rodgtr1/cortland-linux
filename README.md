@@ -19,19 +19,34 @@ open an issue when you hit one.
 ## What it does
 
 - **Agents at a glance.** The Agents panel shows each agent's state (working,
-  waiting for you, done), context usage, and cost. `Ctrl+Shift+J` jumps to the
-  next agent that needs you, and a desktop notification focuses that pane when
-  you click it. A command that fails in a pane you aren't looking at joins the
-  same cycle.
+  waiting for you, done), context usage, and cost, under a title for the
+  session: the agent's own, or one made by your local Ollama (never a cloud
+  model). `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
+  notification focuses that pane when you click it. A command that fails in a
+  pane you aren't looking at joins the same cycle. What each closed tab's
+  agents cost is kept in `~/.config/cortland/session-costs.jsonl`.
 - **Review agent edits.** Choose to approve each edit, review them in the
-  changes pane, or let them through (Preferences → Approvals). After a turn
-  that changed files, the changes pane opens with the turn's diff: review it
-  with the keyboard (`j`/`k`, `v` Viewed, `s` stage, `c` comment), send
-  comments back to the agent, or rewind the turn.
+  changes pane, or let them through (Preferences → Approvals). A pending
+  approval can also be answered from outside the window with `cortland-ctl
+  approval list | accept <id> | reject <id>`, over SSH or the remote API
+  (below), but never from a sandboxed pane. After a turn that changed files,
+  the changes pane opens with the turn's diff: review it with the keyboard
+  (`j`/`k`, `v` Viewed, `s` stage, `c` comment), send comments back to the
+  agent, or rewind the turn. Merge conflicts get Accept Current / Incoming /
+  Both per conflict.
 - **Panes and workers.** Up to four splits per tab, and session restore.
-  Agents can start and drive other panes through `cortland-ctl` (`run`,
-  `wait`, `pane read`, `task …`), and the `cortland-panes` skill teaches them
-  how.
+  Every pane has a short id (`#482`) on its tab or header, accepted anywhere a
+  pane is named. Agents can start and drive other panes through `cortland-ctl`
+  (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
+  how. A worker started with `run` reports back to the pane that started it,
+  and agents can message each other with `send`; Cortland writes the sender on
+  each message, so it can be trusted. `task …` goes further: a lead pane
+  splits a request among workers, each briefed with the request verbatim and
+  its part, and the task file under `.cortland/tasks/` logs their questions
+  and reports.
+- **Continue in Fresh Session** (right-click a tab): the agent writes a
+  handoff file, and a new tab starts a fresh session of the same CLI that
+  picks up from it. The original tab is left alone.
 - **Worktrees.** Open a branch as a worktree in a new pane, see each one's
   agent and changes, then merge and remove it from the Worktrees panel. A
   commit message can be drafted locally with Ollama, or by the Claude or Codex
@@ -162,6 +177,47 @@ the same file, and the palette's "Edit Config File" opens it. Logs go to
 The control socket is `~/.config/cortland/cortland.sock`. Run `cortland-ctl`
 with no arguments for its commands. `docs/protocol.md` describes the protocol,
 and `cortland-mcp` exposes the same tools as an MCP server.
+
+## Remote control
+
+`cortland-api` lets an app on your phone, a homelab service, or a script
+watch and drive Cortland over [Tailscale](https://tailscale.com). It's off by
+default. It speaks the control socket's own protocol over HTTP, so there's no
+second API to learn:
+
+| Route | What it does |
+|---|---|
+| `POST /v1/command` | One control-socket request as JSON (`{"action":"agent_summary"}`); the reply is the socket's, unchanged. |
+| `GET /v1/events` | Server-sent events: agent state changes, commands, edit approvals. Optional `pane_id` and `type` filters. |
+| `GET /v1/health` | Whether Cortland is running. |
+
+`agent_summary` is the call meant for a phone: each agent's state, session
+title, repo and branch, last reply, and, while it's waiting, its question with
+the numbered choices and what it's asking to run. Answer it with
+`pane_send_key` or `pane_send_text`, and answer edit approvals with
+`approval_list` and `approval_resolve`.
+
+There are no tokens; Tailscale handles identity. The API listens only on
+`$XDG_RUNTIME_DIR/cortland/api.sock` (mode `0600`, out of reach of sandboxed
+panes), accepts connections only from root (`tailscaled`), and answers only
+the Tailscale logins in `[remote] allowed_logins`, by default the desktop's
+own. Browser requests must come from an origin in `[remote] allowed_origins`.
+Every command is logged to `~/.local/state/cortland/api.log`.
+
+To turn it on, switch it on in Preferences → Remote (that starts the
+`cortland-api` systemd user service), then publish it on your tailnet once,
+with the command that page shows (the package installs the service; on a
+source build, copy `pkgbuild/cortland-api.service` to
+`~/.config/systemd/user/` and point its `ExecStart` at `build/tools/cortland-api`):
+
+```sh
+sudo tailscale serve --bg --https=8443 unix:/run/user/1000/cortland/api.sock
+curl https://<your-machine>.<tailnet>.ts.net:8443/v1/health
+```
+
+Any device signed in to Tailscale as you can then run commands, which
+includes starting programs, so keep those devices locked. `docs/protocol.md`
+§13.5 and §13.6 have the details.
 
 ## Credits
 
