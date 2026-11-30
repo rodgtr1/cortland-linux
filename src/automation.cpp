@@ -3,6 +3,7 @@
 #include <QQuickWindow>
 
 #include "approvals.h"
+#include "agentquestion.h"
 #include "ipcserver.h"
 #include "agentmail.h"
 #include "panenames.h"
@@ -294,6 +295,20 @@ QJsonObject Automation::paneInfo(TerminalView* v) const {
     }
     if (const QString tab = m_tabTitles.value(v->tabId()); !tab.isEmpty()) o["tab"] = tab;
     return o;
+}
+
+QJsonObject Automation::agentListItem(TerminalView* v, const QDateTime& now) const {
+    QJsonObject a{{"pane_id", v->paneId()}, {"tab_id", v->tabId()},
+                  {"tab", m_tabTitles.value(v->tabId())}, {"state", v->agentState()},
+                  {"since_s", qMax<qint64>(0, v->agent()->changedAt().secsTo(now))}};
+    if (const auto u = usageFrom(m_telemetry.value(v->paneId()))) {
+        if (u->model) a["agent"] = telemetry::shortModel(*u->model);
+        if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) a["cost_usd"] = *cost;
+    }
+    if (!v->paneName().isEmpty()) a["name"] = v->paneName();
+    // The branch of a linked worktree the agent works in, as on the Mac.
+    if (v->inWorktree() && !v->branch().isEmpty()) a["worktree"] = v->branch();
+    return a;
 }
 
 void Automation::tabTitleChanged(const QString& tabId, const QString& title, bool custom) {
@@ -1471,7 +1486,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
                                          "pane_rename",  "events",      "wait_agent_status", "wait_output",
                                          "pane_message", "wait_children", "task_accept", "task_close",
-                                         "pane_sandbox_info", "approval_list"};
+                                         "pane_sandbox_info", "approval_list", "agent_summary"};
     if (targeted.contains(action) && !(c->restricted() && action == "approval_list") && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
@@ -1506,6 +1521,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (driving.contains(action) && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
         if (seeing.contains(action) && isUuid(paneId) && !maySee(c, pane(paneId))) return refuse();
         if (action == "pane_current" && r.contains("pane_id") && isUuid(paneId) && !maySee(c, pane(paneId)))
+            return refuse();
+        if (action == "agent_summary" && r.contains("pane_id") && isUuid(paneId) && !maySee(c, pane(paneId)))
             return refuse();
         if (action == "wait_children" && r.contains("pane_id") && isUuid(paneId) && !mayDrive(c, pane(paneId)))
             return refuse();
@@ -1607,21 +1624,107 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
 
     if (action == "agent_list") {
         QJsonArray list;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
         for (TerminalView* v : panes()) {
             if (v->agentState() == "idle" || !maySee(c, v)) continue;
-            QJsonObject a{{"pane_id", v->paneId()}, {"tab_id", v->tabId()},
-                          {"tab", m_tabTitles.value(v->tabId())}, {"state", v->agentState()},
-                          {"since_s", qMax<qint64>(0, v->agent()->changedAt().secsTo(QDateTime::currentDateTimeUtc()))}};
-            if (const auto u = usageFrom(m_telemetry.value(v->paneId()))) {
-                if (u->model) a["agent"] = telemetry::shortModel(*u->model);
-                if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) a["cost_usd"] = *cost;
-            }
-            if (!v->paneName().isEmpty()) a["name"] = v->paneName();
-            // The branch of a linked worktree the agent works in, as on the Mac.
-            if (v->inWorktree() && !v->branch().isEmpty()) a["worktree"] = v->branch();
-            list << a;
+            list << agentListItem(v, now);
         }
         return c->reply(ok({{"agents", list}}));
+    }
+
+    if (action == "agent_summary") {
+        QList<TerminalView*> targets;
+        if (r.contains("pane_id")) {
+            if (!isUuid(paneId)) return invalid();
+            TerminalView* v = pane(paneId);
+            if (!v) return c->reply(fail("Pane not found"));
+            targets << v;
+        } else {
+            for (TerminalView* v : panes()) {
+                if (v->agentState() == "idle" || !maySee(c, v)) continue;
+                targets << v;
+            }
+        }
+
+        struct PendingSummary {
+            QJsonObject item;
+            QString logPath;
+        };
+        QList<PendingSummary> pending;
+        pending.reserve(targets.size());
+        bool needsLogRead = false;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (TerminalView* v : targets) {
+            QJsonObject a = agentListItem(v, now);
+            const QString logPath = m_paneLog.value(v->paneId());
+            if (!logPath.isEmpty()) needsLogRead = true;
+            if (const QString title = m_sessionTitles.value(logPath); !title.isEmpty()) a["title"] = title;
+            const QString cwd = v->workingDirectory();
+            if (!cwd.isEmpty() && cwd != "~") a["cwd"] = cwd;
+            const QString repoSource = !v->repoRoot().isEmpty() ? v->repoRoot() : (cwd != "~" ? cwd : QString());
+            if (!repoSource.isEmpty()) {
+                const QString repo = QFileInfo(QDir::cleanPath(repoSource)).fileName();
+                if (!repo.isEmpty()) a["repo"] = repo;
+            }
+            if (!v->branch().isEmpty()) a["branch"] = v->branch();
+            if (v->agentState() == "ready") {
+                if (const auto q = agentquestion::parse(v->visibleText())) {
+                    QJsonArray choices;
+                    for (const auto& ch : q->choices)
+                        choices << QJsonObject{{"key", ch.key}, {"label", ch.label}};
+                    QJsonObject qObj{{"text", q->text}, {"choices", choices}};
+                    if (!q->detail.isEmpty()) qObj["detail"] = q->detail;
+                    a["question"] = qObj;
+                }
+            }
+            pending << PendingSummary{std::move(a), logPath};
+        }
+
+        if (!needsLogRead) {
+            QJsonArray list;
+            for (const PendingSummary& p : pending) list << p.item;
+            return c->reply(ok({{"agents", list}}));
+        }
+
+        QPointer<IpcConnection> conn(c);
+        inBackground(this,
+                     [pending]() {
+                         constexpr qsizetype kMaxLastMessageChars = 8000;
+                         QHash<QString, QString> lastByLog;
+                         QJsonArray list;
+                         for (const PendingSummary& p : pending) {
+                             QJsonObject item = p.item;
+                             if (!p.logPath.isEmpty()) {
+                                 auto it = lastByLog.constFind(p.logPath);
+                                 if (it == lastByLog.constEnd()) {
+                                     QString last;
+                                     const QList<sessionrecall::transcript::Turn> turns =
+                                         sessionrecall::transcript::turns(p.logPath);
+                                     for (qsizetype i = turns.size() - 1; i >= 0; --i) {
+                                         if (turns[i].role != sessionrecall::transcript::Role::Assistant) continue;
+                                         const QString text = turns[i].text.trimmed();
+                                         if (!text.isEmpty()) {
+                                             last = text;
+                                             break;
+                                         }
+                                     }
+                                     if (last.size() > kMaxLastMessageChars) {
+                                         qsizetype cut = kMaxLastMessageChars;
+                                         if (last.at(cut - 1).isHighSurrogate()) --cut;
+                                         last.truncate(cut);
+                                     }
+                                     it = lastByLog.insert(p.logPath, last);
+                                 }
+                                 if (!it.value().isEmpty()) item["last_message"] = it.value();
+                             }
+                             list << item;
+                         }
+                         return list;
+                     },
+                     [conn](const QJsonArray& list) {
+                         if (conn) conn->reply(ok({{"agents", list}}));
+                     });
+        return;
     }
 
     if (action == "pane_current") {

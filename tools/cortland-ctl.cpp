@@ -405,6 +405,12 @@ QJsonObject makeRequest(const QStringList& args) {
         return {{"action", "show_diff"}, {"path", expandTilde(args[1])}, {"old", ""}, {"new", ""}};
     }
     if (cmd == "agent-list") return {{"action", "agent_list"}};
+    if (cmd == "agent-summary") {
+        if (args.size() > 2) throw CliError{"agent-summary takes at most one pane"};
+        QJsonObject r{{"action", "agent_summary"}};
+        if (args.size() == 2) r["pane_id"] = args[1];
+        return r;
+    }
     if (cmd == "attention") return {{"action", "focus_attention"}};
     if (cmd == "agent-ready") return {{"action", "agent_ready"}};
     if (cmd == "agent-busy") return {{"action", "agent_busy"}};
@@ -433,6 +439,7 @@ QJsonObject makeRequest(const QStringList& args) {
   ping | new-tab [cwd] | open-diff <file>
   agent-ready | agent-busy | agent-done | agent-idle
   agent-list                                       fleet status for every agent pane as JSON
+  agent-summary [pane]                             detailed status (title, repo, last message, question) as JSON
   status [--follow]                                agents working and needing you, as Waybar-style JSON
                                                    (one line; --follow prints a line per change)
   attention                                        raise Cortland on the next agent needing you
@@ -638,7 +645,7 @@ int main(int argc, char** argv) {
         if (!result.value("matched").toBool()) return 1;
     } else if (a0 == "wait" && (a1 == "agent-status" || a1 == "output")) {
         if (!result.value("matched").toBool()) return 1;
-    } else if (a0 == "agent-list") {
+    } else if (a0 == "agent-list" || a0 == "agent-summary") {
         printJson(result.value("agents").isArray() ? result.value("agents") : QJsonValue(QJsonArray()));
     } else if (a0 == "worktree" && a1 == "list") {
         printJson(result.value("worktrees").isArray() ? result.value("worktrees") : QJsonValue(QJsonArray()));

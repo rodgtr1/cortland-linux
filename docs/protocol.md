@@ -2093,3 +2093,40 @@ allowed_origins = []
 
 Every forwarded `/v1/command` request is appended to
 `~/.local/state/cortland/api.log` with UTC timestamp, login, action, and pane.
+
+### 13.6 Agent summary (`agent_summary`)
+
+`agent_summary` extends `agent_list` with the context a remote UI needs to
+render an agent's status, last reply, and pending prompt in one call.
+
+**Request:**
+
+```json
+{"action":"agent_summary"}
+{"action":"agent_summary","pane_id":"<pane>"}
+```
+
+`pane_id` is optional and accepts a pane UUID, short id, pane name, or unique
+tab title (§13.1). Without `pane_id`, `agent_summary` returns the same non-idle
+agent panes as `agent_list`. With `pane_id`, it returns that single pane (or
+fails with `"Pane not found"`).
+
+**Reply:** `{"ok":true,"result":{"agents":[…]}}`. Each entry carries every
+`agent_list` field (`pane_id`, `tab_id`, `tab`, `state`, `since_s`, and when
+present `agent`, `cost_usd`, `name`, `worktree`) plus:
+
+| Field | Value | Omitted when |
+|---|---|---|
+| `title` | Session title computed for the pane's reported session log. | No title is known for the pane's log. |
+| `cwd` | The pane's working directory. | Empty or `"~"`. |
+| `repo` | Basename of the pane's git repository root, else basename of `cwd`. | Neither yields a basename. |
+| `branch` | The pane's current git branch. | Outside a repository or branch is empty. |
+| `last_message` | Text of the last non-empty `Assistant` turn in the pane's reported session log (read asynchronously off the GUI thread), trimmed and cut to 8000 characters. | The pane has no reported session log, or the log has no assistant turn. |
+| `question` | `{"text":"…","detail":"…","choices":[{"key":"1","label":"…"},…]}` parsed conservatively from the pane's visible screen: box-drawing borders stripped, last contiguous `1, 2, …` block with one cursor marker (`❯`, `›`, `>`). `text` is the question line(s); `detail` (omitted when empty) is the context block being approved (between the question and choices, or above the question when the question sits directly on the choices, up to 12 lines with internal blank lines collapsed to one, stopping at a border-only top line). | `state` is not `"ready"`, or the visible screen does not clearly match a prompt with numbered choices. |
+
+**Sandbox socket.** Follows `agent_list` visibility (`maySee`): without
+`pane_id`, only panes the caller may see are included; with `pane_id`, requests
+targeting a pane the caller may not see are refused.
+
+**CLI.** `cortland-ctl agent-summary [pane]` sends `agent_summary` and prints
+the `agents` array as formatted JSON.

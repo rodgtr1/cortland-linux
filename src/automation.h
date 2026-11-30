@@ -161,6 +161,7 @@ signals:
 
 private:
     QJsonObject paneInfo(TerminalView* view) const;
+    QJsonObject agentListItem(TerminalView* view, const QDateTime& now) const;
     // Every pane with its name and tab title, for finding one by name.
     QList<panenames::Pane> paneDirectory() const;
     // Whether a pane can take a message: it runs a program (a worker, or

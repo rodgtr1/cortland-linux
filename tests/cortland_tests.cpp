@@ -17,9 +17,12 @@
 #include <unistd.h>
 
 #include "agentinstaller.h"
+#include "agentquestion.h"
 #include "agentstate.h"
 #include "approvals.h"
 #include "automation.h"
+#include "sessionrecall.h"
+#include "terminalview.h"
 #include "sandbox.h"
 #include "textdiff.h"
 #include "boxdrawing.h"
@@ -3056,6 +3059,352 @@ private slots:
         QVERIFY(b.open(QIODevice::WriteOnly));
         b.close();
         QVERIFY(i.keybinding().startsWith("o.bind(\"SUPER + SHIFT + J\""));
+    }
+
+    // --- agent_summary & question parser -----------------------------------------
+
+    void agentQuestionParserFixtures() {
+        // Claude Code permission prompt inside box-drawing borders.
+        const QString claudeScreen = QString::fromUtf8(
+            "╭──────────────────────────────────────────────────────────────────╮\n"
+            "│ Bash command                                                     │\n"
+            "│                                                                  │\n"
+            "│   rm -rf build/                                                  │\n"
+            "│   Remove build directory                                         │\n"
+            "│                                                                  │\n"
+            "│ Do you want to proceed?                                          │\n"
+            "│ ❯ 1. Yes                                                         │\n"
+            "│   2. Yes, and don't ask again for rm commands in /repo           │\n"
+            "│   3. No                                                          │\n"
+            "│                                                                  │\n"
+            "│ Esc to cancel · Tab to amend                                     │\n"
+            "╰──────────────────────────────────────────────────────────────────╯\n");
+        const auto claude = agentquestion::parse(claudeScreen);
+        QVERIFY(claude.has_value());
+        QCOMPARE(claude->text, QString("Do you want to proceed?"));
+        QCOMPARE(claude->detail, QString("Bash command\n\nrm -rf build/\nRemove build directory"));
+        QCOMPARE(claude->choices.size(), 3);
+        QCOMPARE(claude->choices[0], (agentquestion::Choice{"1", "Yes"}));
+        QCOMPARE(claude->choices[1],
+                 (agentquestion::Choice{"2", "Yes, and don't ask again for rm commands in /repo"}));
+        QCOMPARE(claude->choices[2], (agentquestion::Choice{"3", "No"}));
+
+        // Codex approval prompt: detail sits between the question and choices.
+        const QString codexScreen = QString::fromUtf8(
+            "Would you like to run the following command?\n"
+            "\n"
+            "  $ git push origin main\n"
+            "\n"
+            "› 1. Yes, proceed (y)\n"
+            "  2. Yes, and don't ask again for commands that start with `git push` (p)\n"
+            "  3. No, and tell Codex what to do differently (esc)\n"
+            "\n"
+            "Press enter to confirm or esc to cancel\n");
+        const auto codex = agentquestion::parse(codexScreen);
+        QVERIFY(codex.has_value());
+        QCOMPARE(codex->text, QString("Would you like to run the following command?"));
+        QCOMPARE(codex->detail, QString("$ git push origin main"));
+        QCOMPARE(codex->choices.size(), 3);
+        QCOMPARE(codex->choices[0], (agentquestion::Choice{"1", "Yes, proceed (y)"}));
+        QCOMPARE(codex->choices[1],
+                 (agentquestion::Choice{"2", "Yes, and don't ask again for commands that start with `git push` (p)"}));
+        QCOMPARE(codex->choices[2],
+                 (agentquestion::Choice{"3", "No, and tell Codex what to do differently (esc)"}));
+
+        // Multi-line detail spanning several lines with double blank lines
+        // collapsed to one and stopping at the top border (ignoring scrollback
+        // above the box).
+        const QString multiLineDetail = QString::fromUtf8(
+            "Earlier scrollback that must not leak into detail\n"
+            "╭──────────────────────────────────────────────────────────────────╮\n"
+            "│ Bash command                                                     │\n"
+            "│                                                                  │\n"
+            "│                                                                  │\n"
+            "│   git add -A                                                     │\n"
+            "│   git commit -m \"ship it\"                                        │\n"
+            "│   git push origin main                                           │\n"
+            "│                                                                  │\n"
+            "│   Stage, commit, and push all changes                            │\n"
+            "│                                                                  │\n"
+            "│ Do you want to proceed?                                          │\n"
+            "│ ❯ 1. Yes                                                         │\n"
+            "│   2. No                                                          │\n"
+            "╰──────────────────────────────────────────────────────────────────╯\n");
+        const auto multi = agentquestion::parse(multiLineDetail);
+        QVERIFY(multi.has_value());
+        QCOMPARE(multi->text, QString("Do you want to proceed?"));
+        QCOMPARE(multi->detail,
+                 QString("Bash command\n\ngit add -A\ngit commit -m \"ship it\"\ngit push origin main\n\n"
+                         "Stage, commit, and push all changes"));
+        QCOMPARE(multi->choices.size(), 2);
+
+        // Prompt directly under a top border has no detail (omitted in JSON).
+        const QString noDetailScreen = QString::fromUtf8(
+            "╭─────────────────────────╮\n"
+            "│ Do you want to proceed? │\n"
+            "│ ❯ 1. Yes                │\n"
+            "│   2. No                 │\n"
+            "╰─────────────────────────╯\n");
+        const auto noDetail = agentquestion::parse(noDetailScreen);
+        QVERIFY(noDetail.has_value());
+        QCOMPARE(noDetail->text, QString("Do you want to proceed?"));
+        QVERIFY(noDetail->detail.isEmpty());
+
+        // Negative case: numbered list in ordinary output while state is ready,
+        // with no interactive choice cursor.
+        const QString ordinaryOutput = QString::fromUtf8(
+            "What changed?\n"
+            "1. Added the parser in src/agentquestion.cpp\n"
+            "2. Wired agent_summary into src/automation.cpp\n"
+            "3. Added unit and socket tests\n"
+            "\n"
+            "❯ \n");
+        QVERIFY(!agentquestion::parse(ordinaryOutput).has_value());
+
+        // Negative case: markdown blockquote numbered list (cursor on every line).
+        const QString blockquoteList = QString::fromUtf8(
+            "Notes:\n"
+            "> 1. First item\n"
+            "> 2. Second item\n");
+        QVERIFY(!agentquestion::parse(blockquoteList).has_value());
+
+        // Negative case: non-sequential numbering.
+        const QString skippedNumbers = QString::fromUtf8(
+            "Proceed?\n"
+            "❯ 1. Yes\n"
+            "  3. No\n");
+        QVERIFY(!agentquestion::parse(skippedNumbers).has_value());
+
+        // Negative case: choices without any prompt text above them.
+        const QString noPrompt = QString::fromUtf8(
+            "❯ 1. Yes\n"
+            "  2. No\n");
+        QVERIFY(!agentquestion::parse(noPrompt).has_value());
+    }
+
+    void agentSummarySocketAction() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        // Point HOME at the temp dir so report_telemetry accepts fixture logs
+        // under ~/.claude/projects and ~/.codex/sessions.
+        const QByteArray oldHome = qgetenv("HOME");
+        qputenv("HOME", dir.path().toLocal8Bit());
+        auto restoreHome = qScopeGuard([&] {
+            if (oldHome.isNull()) qunsetenv("HOME");
+            else qputenv("HOME", oldHome);
+        });
+
+        // Repo fixture: pane cwd is nested inside demo-repo; repo must be "demo-repo".
+        const QString repoRoot = dir.path() + "/demo-repo";
+        const QString nestedCwd = repoRoot + "/src/sub";
+        QVERIFY(QDir().mkpath(repoRoot + "/.git"));
+        QVERIFY(QDir().mkpath(nestedCwd));
+        write(repoRoot + "/.git/HEAD", "ref: refs/heads/feature/summary\n");
+
+        // Non-repo directory: repo falls back to basename of cwd.
+        const QString plainDir = dir.path() + "/plain-dir";
+        QVERIFY(QDir().mkpath(plainDir));
+
+        // Claude fixture session log with two assistant turns.
+        const QString claudeLog = dir.path() + "/.claude/projects/demo/sess1.jsonl";
+        QVERIFY(QDir().mkpath(QFileInfo(claudeLog).absolutePath()));
+        const QByteArray claudeLines =
+            QJsonDocument(
+                QJsonObject{{"type", "user"},
+                            {"message", QJsonObject{{"role", "user"},
+                                                    {"content", "Please investigate and fix the flaky retry test"}}}})
+                .toJson(QJsonDocument::Compact) +
+            "\n" +
+            QJsonDocument(QJsonObject{{"type", "assistant"},
+                                      {"message", QJsonObject{{"role", "assistant"}, {"content", "Looking into it."}}}})
+                .toJson(QJsonDocument::Compact) +
+            "\n" +
+            QJsonDocument(QJsonObject{
+                              {"type", "assistant"},
+                              {"message", QJsonObject{{"role", "assistant"},
+                                                      {"content", "Fixed the retry backoff and all tests pass."}}}})
+                .toJson(QJsonDocument::Compact) +
+            "\n";
+        write(claudeLog, claudeLines);
+
+        // Codex fixture session log with a >8000-character assistant reply.
+        const QString codexLog = dir.path() + "/.codex/sessions/2026/11/rollout-codex.jsonl";
+        QVERIFY(QDir().mkpath(QFileInfo(codexLog).absolutePath()));
+        const QString longReply = QString(8500, QLatin1Char('x'));
+        const QByteArray codexLines =
+            QJsonDocument(QJsonObject{
+                              {"type", "event_msg"},
+                              {"payload", QJsonObject{{"type", "user_message"}, {"message", "Summarize logs"}}}})
+                .toJson(QJsonDocument::Compact) +
+            "\n" +
+            QJsonDocument(QJsonObject{
+                              {"type", "event_msg"},
+                              {"payload", QJsonObject{{"type", "agent_message"}, {"message", longReply}}}})
+                .toJson(QJsonDocument::Compact) +
+            "\n";
+        write(codexLog, codexLines);
+
+        IpcServer server(dir.path() + "/cortland.sock");
+        IpcServer sandboxServer(dir.path() + "/cortland-sandbox.sock", nullptr, true);
+        QVERIFY(server.listen());
+        QVERIFY(sandboxServer.listen());
+
+        Automation automation;
+        sessionrecall::LiveTitleQueue titles(
+            dir.path() + "/titles.json",
+            sessionrecall::Titler([](const QString&) { return std::optional<QString>("Fix flaky retry test"); }));
+        automation.setSessionTitles(&titles);
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        connect(&sandboxServer, &IpcServer::request, &automation, &Automation::handle);
+
+        const QString paneA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        const QString paneB = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        const QString paneC = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        const QString tabA = "11111111-1111-1111-1111-111111111111";
+        const QString tabB = "22222222-2222-2222-2222-222222222222";
+
+        TerminalView viewA;
+        viewA.setPaneId(paneA);
+        viewA.setTabId(tabA);
+        viewA.setPaneName("impl");
+        viewA.setWorkingDirectory(nestedCwd);
+        viewA.refreshBranch();
+        viewA.reportAgentStatus("ready", 2);
+        automation.registerPane(&viewA);
+        automation.tabTitleChanged(tabA, "demo-repo");
+
+        TerminalView viewB;
+        viewB.setPaneId(paneB);
+        viewB.setTabId(tabB);
+        viewB.setWorkingDirectory(plainDir);
+        viewB.refreshBranch();
+        viewB.reportAgentStatus("working", 2);
+        automation.registerPane(&viewB);
+        automation.tabTitleChanged(tabB, "plain");
+
+        TerminalView viewC;
+        viewC.setPaneId(paneC);
+        viewC.setTabId(tabB);
+        viewC.setWorkingDirectory(plainDir);
+        automation.registerPane(&viewC);
+
+        QTRY_COMPARE(viewA.branch(), QString("feature/summary"));
+        QCOMPARE(viewA.repoRoot(), repoRoot);
+
+        auto sendReq = [&](const QString& sockPath, const QJsonObject& req) -> QJsonObject {
+            const int fd = connectTo(sockPath);
+            if (fd < 0) return {};
+            const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+            if (::send(fd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL) != payload.size()) {
+                ::close(fd);
+                return {};
+            }
+            const QByteArray raw = drain(fd, 5000);
+            ::close(fd);
+            return QJsonDocument::fromJson(raw.trimmed()).object();
+        };
+
+        // Report telemetry + log paths for paneA and paneB.
+        telemetry::TranscriptUsage claudeUsage;
+        claudeUsage.model = QStringLiteral("claude-opus-4-6");
+        claudeUsage.inputTokens = 1000;
+        claudeUsage.outputTokens = 200;
+        claudeUsage.assistantResponses = 2;
+        claudeUsage.userPrompts = 1;
+        const QString claudeTelemetry =
+            QString::fromUtf8(QJsonDocument(claudeUsage.toJson()).toJson(QJsonDocument::Compact));
+        QVERIFY(sendReq(server.path(), {{"action", "report_telemetry"},
+                                        {"pane_id", paneA},
+                                        {"agent", "claude"},
+                                        {"log_path", claudeLog},
+                                        {"telemetry", claudeTelemetry}})
+                    .value("ok")
+                    .toBool());
+
+        telemetry::TranscriptUsage codexUsage;
+        codexUsage.model = QStringLiteral("gpt-5.3-codex");
+        codexUsage.inputTokens = 500;
+        codexUsage.outputTokens = 100;
+        codexUsage.assistantResponses = 1;
+        codexUsage.userPrompts = 1;
+        const QString codexTelemetry =
+            QString::fromUtf8(QJsonDocument(codexUsage.toJson()).toJson(QJsonDocument::Compact));
+        QVERIFY(sendReq(server.path(), {{"action", "report_telemetry"},
+                                        {"pane_id", paneB},
+                                        {"agent", "codex"},
+                                        {"log_path", codexLog},
+                                        {"telemetry", codexTelemetry}})
+                    .value("ok")
+                    .toBool());
+
+        QVERIFY(titles.waitForDone(5000));
+        QCoreApplication::processEvents();
+
+        // 1. agent_summary without pane_id: returns non-idle panes (A and B, not idle C).
+        const QJsonObject allResp = sendReq(server.path(), {{"action", "agent_summary"}});
+        QVERIFY(allResp.value("ok").toBool());
+        const QJsonArray agents = allResp.value("result").toObject().value("agents").toArray();
+        QCOMPARE(agents.size(), 2);
+
+        const QJsonObject a = agents[0].toObject();
+        QCOMPARE(a.value("pane_id").toString(), paneA);
+        QCOMPARE(a.value("tab_id").toString(), tabA);
+        QCOMPARE(a.value("tab").toString(), QString("demo-repo"));
+        QCOMPARE(a.value("state").toString(), QString("ready"));
+        QVERIFY(a.contains("since_s"));
+        QCOMPARE(a.value("name").toString(), QString("impl"));
+        QVERIFY(!a.value("agent").toString().isEmpty());
+        QVERIFY(a.contains("cost_usd"));
+        QCOMPARE(a.value("title").toString(), QString("Fix flaky retry test"));
+        QCOMPARE(a.value("cwd").toString(), nestedCwd);
+        QCOMPARE(a.value("repo").toString(), QString("demo-repo"));
+        QCOMPARE(a.value("branch").toString(), QString("feature/summary"));
+        QCOMPARE(a.value("last_message").toString(), QString("Fixed the retry backoff and all tests pass."));
+        // Visible screen is empty, so question is omitted.
+        QVERIFY(!a.contains("question"));
+
+        const QJsonObject b = agents[1].toObject();
+        QCOMPARE(b.value("pane_id").toString(), paneB);
+        QCOMPARE(b.value("state").toString(), QString("working"));
+        QCOMPARE(b.value("cwd").toString(), plainDir);
+        QCOMPARE(b.value("repo").toString(), QString("plain-dir"));
+        QVERIFY(!b.contains("branch"));
+        QCOMPARE(b.value("last_message").toString().size(), 8000);
+        QVERIFY(!b.contains("question"));
+
+        // 2. agent_summary with pane_id addressed by pane name ("impl").
+        const QJsonObject byName = sendReq(server.path(), {{"action", "agent_summary"}, {"pane_id", "impl"}});
+        QVERIFY(byName.value("ok").toBool());
+        const QJsonArray byNameAgents = byName.value("result").toObject().value("agents").toArray();
+        QCOMPARE(byNameAgents.size(), 1);
+        QCOMPARE(byNameAgents[0].toObject().value("pane_id").toString(), paneA);
+
+        // 3. agent_summary with an explicit idle pane_id returns that pane (omitting log/title fields).
+        const QJsonObject idleResp = sendReq(server.path(), {{"action", "agent_summary"}, {"pane_id", paneC}});
+        QVERIFY(idleResp.value("ok").toBool());
+        const QJsonArray idleAgents = idleResp.value("result").toObject().value("agents").toArray();
+        QCOMPARE(idleAgents.size(), 1);
+        const QJsonObject cObj = idleAgents[0].toObject();
+        QCOMPARE(cObj.value("pane_id").toString(), paneC);
+        QCOMPARE(cObj.value("state").toString(), QString("idle"));
+        QVERIFY(!cObj.contains("title"));
+        QVERIFY(!cObj.contains("last_message"));
+        QVERIFY(!cObj.contains("question"));
+
+        // 4. Unknown pane_id fails.
+        const QJsonObject missing =
+            sendReq(server.path(), {{"action", "agent_summary"}, {"pane_id", "00000000-0000-0000-0000-000000000000"}});
+        QVERIFY(!missing.value("ok").toBool());
+
+        // 5. Sandbox socket filtering: caller outside any sandboxed pane sees no
+        // panes on list and is refused when naming a pane directly.
+        const QJsonObject sbAll = sendReq(sandboxServer.path(), {{"action", "agent_summary"}});
+        QVERIFY(sbAll.value("ok").toBool());
+        QCOMPARE(sbAll.value("result").toObject().value("agents").toArray().size(), 0);
+
+        const QJsonObject sbOne = sendReq(sandboxServer.path(), {{"action", "agent_summary"}, {"pane_id", paneA}});
+        QVERIFY(!sbOne.value("ok").toBool());
     }
 };
 
