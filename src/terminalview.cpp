@@ -173,6 +173,8 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     m_outputFrameTimer.setSingleShot(true);
     m_outputFrameTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_outputFrameTimer, &QTimer::timeout, this, [this] { if (m_frameDirty) polish(); });
+    m_fallbackStartTimer.setSingleShot(true);
+    connect(&m_fallbackStartTimer, &QTimer::timeout, this, &TerminalView::startAtFallbackSize);
     m_blinkTimer.setInterval(600);
     connect(&m_blinkTimer, &QTimer::timeout, this, [this] {
         m_blinkOn = !m_blinkOn;
@@ -550,6 +552,7 @@ void TerminalView::relayout() {
 
 void TerminalView::start() {
     if (m_started) return;
+    m_fallbackStartTimer.stop();
     m_started = true;
     QStringList args = m_shellArgs;
     QString program = m_shellProgram;
@@ -593,9 +596,33 @@ void TerminalView::start() {
     if (m_running && !m_argv.isEmpty()) sessionrecall::ledger::record(m_argv, dir.isEmpty() ? QDir::homePath() : dir);
 }
 
+void TerminalView::startAtFallbackSize() {
+    if (m_started || !isComponentComplete()) return;
+    if (width() > 0 && height() > 0) {
+        relayout();
+        return;
+    }
+    int cols = 80;
+    int rows = 24;
+    if (QQuickWindow* win = window(); win && win->width() > 0 && win->height() > 0) {
+        cols = std::max(2, int((win->width() - 2 * m_padding) / m_cellW));
+        rows = std::max(1, int((win->height() - 2 * m_padding) / m_cellH));
+    }
+    m_cols = cols;
+    m_rows = rows;
+    resizeCore();
+    start();
+}
+
 void TerminalView::componentComplete() {
     QQuickItem::componentComplete();
     relayout();
+    // An undrawn window (for instance when the screen is off) never lays out
+    // a newly opened tab, so geometryChange won't arrive until the screen
+    // wakes. Start at a fallback size shortly after componentComplete() so
+    // the pane's process still runs; relayout() resizes the PTY once real
+    // geometry arrives.
+    if (!m_started) m_fallbackStartTimer.start(kFallbackStartMs);
 }
 
 void TerminalView::geometryChange(const QRectF& g, const QRectF& old) {

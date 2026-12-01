@@ -298,6 +298,7 @@ protected:
 
 private:
     void start();
+    void startAtFallbackSize();
     void handleOutput(const QByteArray& data);
     void userInput(const QByteArray& bytes);
     void finishRecord(int exitCode);
@@ -313,6 +314,7 @@ private:
     // requestFrame for new output: at most one frame every kOutputFrameMs.
     void requestOutputFrame();
     static constexpr qint64 kOutputFrameMs = 16;
+    static constexpr int kFallbackStartMs = 200;
     QString m_repoRoot;
     QString m_branch;
     // The branch read in flight, and whether another was asked for meanwhile.
@@ -371,6 +373,7 @@ private:
     bool m_blinkOn = true;
     QTimer m_blinkTimer;
     QTimer m_outputFrameTimer;
+    QTimer m_fallbackStartTimer;
     QElapsedTimer m_lastFrame;
     QString m_preedit;
     QHash<char32_t, bool> m_safeCache;

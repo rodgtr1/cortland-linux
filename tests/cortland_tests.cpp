@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QQuickWindow>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QJsonArray>
@@ -3519,6 +3520,85 @@ private slots:
 
         const QJsonObject sbOne = sendReq(sandboxServer.path(), {{"action", "agent_summary"}, {"pane_id", paneA}});
         QVERIFY(!sbOne.value("ok").toBool());
+    }
+
+    void terminalViewStartsWithoutGeometry() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+
+        // 1. A zero-size TerminalView with no window starts its command after
+        // componentComplete() at the 80x24 fallback grid, and resizes when real
+        // geometry later arrives.
+        {
+            TestTerminalView view;
+            view.classBegin();
+            view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            view.setProperty("shellIntegration", false);
+            view.setCommand(QStringLiteral("printf 'UNDRAWN_OK\\n'; read -r _"));
+            QVERIFY(!view.running());
+            QCOMPARE(view.processId(), qint64(0));
+
+            view.componentComplete();
+            QCOMPARE(view.width(), 0.0);
+            QCOMPARE(view.height(), 0.0);
+
+            QTRY_VERIFY_WITH_TIMEOUT(view.running(), 3000);
+            QVERIFY(view.processId() > 0);
+            QCOMPARE(view.columns(), 80);
+            QCOMPARE(view.rows(), 24);
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("UNDRAWN_OK")), 3000);
+
+            QSignalSpy gridSpy(&view, &TerminalView::gridChanged);
+            view.setSize(QSizeF(1200, 720));
+            QVERIFY(gridSpy.count() >= 1);
+            const int expectedCols = std::max(2, int((1200 - 2 * view.padding()) / view.cellWidth()));
+            const int expectedRows = std::max(1, int((720 - 2 * view.padding()) / view.cellHeight()));
+            QCOMPARE(view.columns(), expectedCols);
+            QCOMPARE(view.rows(), expectedRows);
+        }
+
+        // 2. A zero-size TerminalView in an undrawn window uses the window's
+        // size as its fallback grid.
+        {
+            QQuickWindow win;
+            win.resize(1200, 720);
+
+            TestTerminalView winView;
+            winView.classBegin();
+            winView.setParentItem(win.contentItem());
+            winView.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            winView.setProperty("shellIntegration", false);
+            winView.setCommand(QStringLiteral("printf 'WINDOW_FALLBACK_OK\\n'; read -r _"));
+            winView.componentComplete();
+
+            QTRY_VERIFY_WITH_TIMEOUT(winView.running(), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(winView.outputContains(QStringLiteral("WINDOW_FALLBACK_OK")), 3000);
+            const int expectedCols = std::max(2, int((win.width() - 2 * winView.padding()) / winView.cellWidth()));
+            const int expectedRows = std::max(1, int((win.height() - 2 * winView.padding()) / winView.cellHeight()));
+            QCOMPARE(winView.columns(), expectedCols);
+            QCOMPARE(winView.rows(), expectedRows);
+        }
+
+        // 3. Existing guarantee: start() never runs before componentComplete(),
+        // even when non-zero geometry arrives first, and starts immediately once
+        // componentComplete() runs.
+        {
+            TestTerminalView earlyView;
+            earlyView.classBegin();
+            earlyView.setSize(QSizeF(800, 500));
+            earlyView.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            earlyView.setProperty("shellIntegration", false);
+            earlyView.setCommand(QStringLiteral("printf 'EARLY_GEOM_OK\\n'; read -r _"));
+            QTest::qWait(300);
+            QVERIFY(!earlyView.running());
+            QCOMPARE(earlyView.processId(), qint64(0));
+
+            earlyView.componentComplete();
+            QVERIFY(earlyView.running());
+            QTRY_VERIFY_WITH_TIMEOUT(earlyView.outputContains(QStringLiteral("EARLY_GEOM_OK")), 3000);
+        }
     }
 };
 
