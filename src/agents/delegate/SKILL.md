@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Delegate an implementation task to a worker agent in a visible Cortland pane, supervise it, then independently review the result and iterate with feedback until it passes. Runs as a one-worker Cortland task, so the worker gets the user's request verbatim and reports back on its own. Defaults to the supervising CLI's family; say "cheap" for a lighter model, or name a provider or model explicitly (e.g. "delegate sonnet", "delegate codex terra", "delegate neon"). Use when the user says "delegate this", "have opus do this", "send this to a worker", "spin up a worker for this", or wants the calling agent to hand off build work and act as the reviewer. The worker is a separate interactive CLI process driven via cortland-ctl; the caller stays as supervisor.
+description: Delegate an implementation task to a worker agent in a visible Cortland pane, supervise it, then independently review the result and iterate with feedback until it passes. Runs as a one-worker Cortland task, so the worker gets the user's request verbatim and reports back on its own. The worker defaults to the supervisor's own model; say "cheap" for the smaller model in the same family, or name any Claude, Codex or Gemini model ("delegate sonnet", "delegate hydrogen", "delegate codex astra"), which is looked up from the CLIs' own model lists. Use when the user says "delegate this", "have opus do this", "send this to a worker", "spin up a worker for this", or wants the calling agent to hand off build work and act as the reviewer. The worker is a separate interactive CLI process driven via cortland-ctl; the caller stays as supervisor.
 cortland-palette: true
 cortland-palette-label: Delegate to Worker
 ---
@@ -37,49 +37,46 @@ full, ask before closing anything.
 
 ## 1. Pick the worker
 
-Argument form: `[provider] [model] <task>`.
+Argument form: `[provider] [model] <task>`. Don't keep a list of model names
+in your head: model names change. Look them up each time from the CLIs.
 
-**No model given:** default by who is supervising. You know which CLI you are.
-The model ids below are examples and may change as providers update them.
+**No model given:** use your own model. Opus supervising gets an Opus worker,
+Gemini 4 Neon gets Neon, a Codex model gets the same Codex model. Same-tier
+supervision is normal: the point is a clean context for the build, your
+independent review, and the user's main conversation staying free.
 
-| Supervisor | Default worker |
-|---|---|
-| claude | `claude --model opus` |
-| claude, when the user said "cheap" | `claude --model sonnet` |
-| codex | `codex -m terra` |
-| pi | Claude model: `claude --model opus`; OpenAI model: `codex -m terra` |
-| agy (Antigravity / Gemini) | `agy --model gemini-4-neon-medium -i` |
+**"cheap":** the smaller model in your own family: Sonnet under a Claude
+supervisor, Hydrogen under Gemini, Luna under Codex (look it up as below; if
+your family has no smaller model, say so and use your own). You may suggest
+cheap for mechanical, fully specified work, but use it only when the user
+says so.
 
-Same-tier supervision (for example, Opus supervising Opus) is normal: the value
-is a clean context for the build, an independent review, and the user's main
-conversation staying free, not a bigger model on top. A smaller model like
-Sonnet suits work that is mechanical and fully specified; suggest it when
-that's the case, but use it only when the user agrees.
+**A model named** (`delegate hydrogen`, `delegate astra`, `delegate codex sol`,
+`delegate sonnet`): find it in the providers' model lists:
 
-**Named explicitly** (examples; pass whatever model id the user names through
-verbatim):
+| Provider | List its models | Launch |
+|---|---|---|
+| `claude` | short names `fable`, `opus`, `sonnet`, `haiku` always mean the latest; a full id like `claude-opus-5-5` also works | `claude --model <name>` |
+| `agy` | `agy models` (id, then a display name) | `agy --model <id> -i` |
+| `codex` | `codex debug models \| jq -r '.models[] \| select(.visibility=="list") \| .slug'` (newest first) | `codex -m <slug>` |
 
-- `delegate sonnet <task>` / `delegate claude sonnet <task>`: `claude --model sonnet`
-- `delegate opus <task>`: `claude --model opus`
-- `delegate codex terra <task>`: `codex -m terra`; `delegate codex sol <task>`: `codex -m sol`
-- `delegate neon <task>` / `delegate gemini <task>` / `delegate agy <task>`: `agy --model gemini-4-neon-medium -i` (`agy models` lists available ids and levels; pass one only when the user names it).
+Skip a provider whose CLI isn't installed (`command -v`), and skip a list
+command that fails.
 
-A bare model infers the provider: e.g. `opus`, `sonnet`, `haiku` are `claude`;
-`sol`, `terra` are `codex`; `neon`, `gemini` are `agy`. Pass the model through
-exactly as given; do not expand ids yourself (a wrong id is the most common
-launch failure). If the CLI rejects it (the pane exits at once with a model
-error), report that and offer the provider's default.
+- Match the name against ids and display names, ignoring case. If the user
+  named a provider too, look only there.
+- One family matches: take the newest matching model. Lists are newest first,
+  or compare the version numbers in the ids. For agy, pick the `-medium`
+  level unless the user named one (`hydrogen high` → `gemini-4-hydrogen-high`).
+  If they wrote an exact id (`gpt-6-sol`), use it as written.
+- Several families match, or none do: don't guess. Show the user what you
+  found and ask.
+- If the `codex debug models` command isn't there (it is a debug command and
+  may change), pass the name to `codex -m` as the user wrote it.
 
-**Check the chosen CLI is installed before spawning:**
-
-```sh
-command -v claude   # or codex, agy, pi — whichever CLI you picked
-```
-
-If the chosen CLI is missing from `PATH`, do not spawn a pane that dies on
-startup. Tell the user it isn't installed, check which of `claude`, `codex`,
-`agy`, and `pi` are available (`for c in claude codex agy pi; do command -v "$c"; done`),
-and offer an installed one instead.
+Say which exact model you picked before spawning, e.g. "Delegating to
+gemini-4-hydrogen-medium (agy)." If the pane exits at once with a model error,
+report it and offer the closest id from the list.
 
 The model flag is `--model` for `claude` and `agy` but `-m` for `codex`. `agy`
 needs `-i` last: Cortland appends the brief as the final argument, and `-i`
@@ -88,11 +85,11 @@ flags: workers started as `claude`, `codex` or `agy` get Cortland's.
 
 **Second opinion (optional).** If the user asks for one ("delegate with
 review"), add a reviewer from a different installed family once the builder has
-reported, so it reviews finished work (check `command -v` first):
+reported, so it reviews finished work. Pick its model the same way:
 
 ```sh
 cortland-ctl task spawn <task> --role reviewer --part "review the impl worker's diff; don't edit" \
-  --done-when "each problem listed with file:line, or none found" -- agy --model gemini-4-neon-medium -i
+  --done-when "each problem listed with file:line, or none found" -- agy --model <id> -i
 ```
 
 ## 2. Start the task
@@ -119,7 +116,7 @@ cortland-ctl task note tk3f9 "Checks: bun test && bun run typecheck. No commits.
 cortland-ctl task spawn tk3f9 --role impl \
   --part "<what to build, in a few sentences; name the files. Implement it directly: don't delegate, split panes, or start other agents.>" \
   --done-when "<checkable criteria: the exact commands that must pass, and what must hold>" \
-  -- claude --model opus
+  -- <worker command from step 1, e.g. claude --model opus>
 # {"worker":"tk3f9.1","name":"impl","pane_id":"…"}
 ```
 
