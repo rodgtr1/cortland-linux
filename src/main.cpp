@@ -22,6 +22,7 @@
 #include <QResizeEvent>
 #include <csignal>
 #include <fcntl.h>
+#include <memory>
 #include <unistd.h>
 
 #include "agentinstaller.h"
@@ -29,6 +30,7 @@
 #include "automation.h"
 #include "changesmodel.h"
 #include "config.h"
+#include "daemoncontrolclient.h"
 #include "daemonpty.h"
 #include "desktop.h"
 #include "droppaths.h"
@@ -155,13 +157,15 @@ int main(int argc, char* argv[]) {
         }
         return failures ? 1 : 0;
     }
-    // One Cortland per socket: with one already running, this launch becomes
-    // a new tab there (singleinstance.h). Scripted runs always stand alone.
+    // One Cortland per socket: with one already running (or starting up), this
+    // launch forwards a new tab and exits (singleinstance.h). Scripted runs
+    // always stand alone in their own temp socket dir.
+    singleinstance::InstanceLock instanceLock;
     if (!parser.isSet(scriptOpt)) {
         const QString path = qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH")
                                  ? qEnvironmentVariable("CORTLAND_SOCKET_PATH")
                                  : QDir::homePath() + "/.config/cortland/cortland.sock";
-        switch (singleinstance::forwardNewTab(path, parser.value(dirOpt), command)) {
+        switch (singleinstance::acquireOrForward(path, parser.value(dirOpt), command, instanceLock)) {
         case singleinstance::Result::Forwarded: return 0;
         case singleinstance::Result::Refused: return 1;
         case singleinstance::Result::NotRunning: break;
@@ -238,16 +242,176 @@ int main(int argc, char* argv[]) {
         scriptSocketDir.emplace(QDir::tempPath() + "/cortland-script-XXXXXX");
         socketPath = scriptSocketDir->filePath("cortland.sock");
     }
-    IpcServer server(socketPath);
-    Automation::setSocketPath(server.path());
-    DaemonPty::setSocketPathOverride(cortlandd::resolveSocketPath(server.path()));
-    QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
-    server.listen();
-    // Sandboxed panes get this one, mounted where the real socket would be;
-    // what arrives on it is limited to the pane's own sandbox (Automation).
-    IpcServer sandboxServer(Automation::sandboxSocketPath(), nullptr, true);
-    QObject::connect(&sandboxServer, &IpcServer::request, &automation, &Automation::handle);
-    sandboxServer.listen();
+    const QString resolvedControlSock =
+        socketPath.isEmpty() ? cortlandd::defaultControlSocketPath(QString()) : socketPath;
+    Automation::setSocketPath(resolvedControlSock);
+    const QString daemonSock = cortlandd::resolveSocketPath(resolvedControlSock);
+    DaemonPty::setSocketPathOverride(daemonSock);
+    DaemonPty::setControlSocketPathOverride(resolvedControlSock);
+
+    // Try attaching to cortlandd's window control channel (Milestone 2): when
+    // cortlandd owns the control socket, the GUI acts as a client of daemon
+    // state and does not bind IpcServer in-process. If cortlandd is unavailable,
+    // legacy v1, or Step-1 v2 (rejects WindowAttach), fall back cleanly to
+    // binding IpcServer in-process.
+    DaemonControlClient daemonControl;
+    std::unique_ptr<IpcServer> localServer;
+    std::unique_ptr<IpcServer> localSandboxServer;
+
+    const QVariantMap daemonCheck = session.checkDaemonOnStartup(daemonSock);
+    bool daemonOwnsControl = false;
+    if (!daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
+        DaemonPty::ensureDaemonRunning(daemonSock);
+        daemonOwnsControl = daemonControl.attach(daemonSock, resolvedControlSock, desk.sessionAutoApprove(), 1000);
+        if (!daemonOwnsControl) {
+            if (daemonControl.alreadyAttached()) {
+                cortlandd::logMessage(QStringLiteral("cortland"),
+                                      QStringLiteral("exiting: another Cortland window is already attached to cortlandd"));
+                fprintf(stderr, "cortland: another Cortland window is already attached\n");
+                return 1;
+            }
+            if (daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
+                cortlandd::logMessage(
+                    QStringLiteral("cortland"),
+                    QStringLiteral("WindowAttach timed out against live cortlandd; retrying in background"));
+                daemonOwnsControl = true;
+                daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
+            } else {
+                cortlandd::logMessage(QStringLiteral("cortland"),
+                                      QStringLiteral("falling back to in-process control socket (%1)")
+                                          .arg(daemonControl.lastError()));
+            }
+        }
+    }
+
+    auto startLocalIpc = [&] {
+        if (localServer) return;
+        desk.setRemoteMode(false);
+        desk.setRemoteResolver(nullptr);
+        localServer = std::make_unique<IpcServer>(resolvedControlSock);
+        QObject::connect(localServer.get(), &IpcServer::request, &automation, &Automation::handle);
+        localServer->listen();
+        // Sandboxed panes get this one, mounted where the real socket would be;
+        // what arrives on it is limited to the pane's own sandbox (Automation).
+        localSandboxServer = std::make_unique<IpcServer>(Automation::sandboxSocketPath(), nullptr, true);
+        QObject::connect(localSandboxServer.get(), &IpcServer::request, &automation, &Automation::handle);
+        localSandboxServer->listen();
+    };
+
+    if (daemonOwnsControl) {
+        desk.setRemoteMode(true);
+        auto hydrateSnapshot = [&](const QJsonObject& snap) {
+            QVariantList approvals;
+            for (const QJsonValue& v : snap.value(QStringLiteral("approvals")).toArray())
+                approvals << v.toObject().toVariantMap();
+            desk.setRemotePending(approvals);
+            desk.setRemoteSessionAutoApprove(snap.value(QStringLiteral("sessionAutoApprove")).toBool(false));
+            automation.applyDaemonSnapshot(snap);
+        };
+        hydrateSnapshot(daemonControl.snapshot());
+
+        desk.setRemoteResolver([&daemonControl](int id, bool accepted, const QString& remember) {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                                            {QStringLiteral("id"), id},
+                                            {QStringLiteral("accepted"), accepted},
+                                            {QStringLiteral("remember"), remember}});
+            return true;
+        });
+        QObject::connect(&desk, &ApprovalDesk::sessionAutoApproveChanged, &daemonControl, [&] {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("session_auto_approve")},
+                                            {QStringLiteral("enabled"), desk.sessionAutoApprove()}});
+        });
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation, hydrateSnapshot);
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &automation, [&] {
+            if (daemonControl.alreadyAttached()) return;
+            if (DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
+                daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
+                return;
+            }
+            cortlandd::logMessage(QStringLiteral("cortland"),
+                                  QStringLiteral("lost connection to cortlandd; attempting restart"));
+            if (daemonControl.attemptRestartAndReattach(2000)) {
+                cortlandd::logMessage(QStringLiteral("cortland"),
+                                      QStringLiteral("reattached to restarted cortlandd"));
+                return;
+            }
+            if (daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
+                daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
+                return;
+            }
+            cortlandd::logMessage(
+                QStringLiteral("cortland"),
+                QStringLiteral("cortlandd restart failed (%1); falling back to in-process control socket")
+                    .arg(daemonControl.lastError()));
+            startLocalIpc();
+        });
+        QObject::connect(&daemonControl, &DaemonControlClient::stateEvent, &automation, [&](const QJsonObject& ev) {
+            const QString kind = ev.value(QStringLiteral("kind")).toString();
+            if (kind == QLatin1String("approvals")) {
+                QVariantList approvals;
+                for (const QJsonValue& v : ev.value(QStringLiteral("approvals")).toArray())
+                    approvals << v.toObject().toVariantMap();
+                desk.setRemotePending(approvals);
+                desk.setRemoteSessionAutoApprove(ev.value(QStringLiteral("sessionAutoApprove")).toBool(false));
+                return;
+            }
+            if (kind == QLatin1String("diff")) {
+                emit desk.decision(ev.value(QStringLiteral("id")).toInt(),
+                                   ev.value(QStringLiteral("paneId")).toString(),
+                                   ev.value(QStringLiteral("path")).toString(),
+                                   ev.value(QStringLiteral("decision")).toString());
+                return;
+            }
+            automation.applyDaemonStateEvent(ev);
+        });
+        QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
+                         [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                             auto* conn = new IpcConnection(
+                                 [&daemonControl, reqId](const QJsonObject& resp) {
+                                     daemonControl.sendForwardResponse(reqId, resp);
+                                 },
+                                 &automation);
+                             conn->setRestricted(restricted);
+                             conn->setPeerPid(peerPid);
+                             automation.handle(conn, QJsonDocument(req).toJson(QJsonDocument::Compact));
+                         });
+        QObject::connect(&automation, &Automation::currentPaneIdChanged, &daemonControl, [&] {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
+                                            {QStringLiteral("paneId"), automation.property("currentPaneId").toString()}});
+        });
+        QObject::connect(&automation, &Automation::paneRegistered, &daemonControl, [&](TerminalView* view) {
+            auto pushMeta = [&daemonControl, view] {
+                if (!view || view->daemonSessionId().isEmpty()) return;
+                QJsonObject meta;
+                if (!view->paneId().isEmpty()) meta[QStringLiteral("paneId")] = view->paneId();
+                if (!view->tabId().isEmpty()) meta[QStringLiteral("tabId")] = view->tabId();
+                if (!view->paneName().isEmpty()) meta[QStringLiteral("name")] = view->paneName();
+                if (!view->title().isEmpty()) meta[QStringLiteral("title")] = view->title();
+                daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("pane_meta")},
+                                                {QStringLiteral("sessionId"), view->daemonSessionId()},
+                                                {QStringLiteral("paneId"), view->paneId()},
+                                                {QStringLiteral("meta"), meta}});
+            };
+            QObject::connect(view, &TerminalView::daemonSessionIdChanged, &daemonControl, pushMeta);
+            QObject::connect(view, &TerminalView::paneNameChanged, &daemonControl, pushMeta);
+            QObject::connect(view, &TerminalView::titleChanged, &daemonControl, pushMeta);
+            QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &daemonControl,
+                             [&daemonControl, view](AgentStateDetector::State s) {
+                                 if (!view || view->daemonSessionId().isEmpty() || view->agent()->hookAuthoritative())
+                                     return;
+                                 daemonControl.sendWindowUpdate({
+                                     {QStringLiteral("kind"), QStringLiteral("heuristic_state")},
+                                     {QStringLiteral("sessionId"), view->daemonSessionId()},
+                                     {QStringLiteral("paneId"), view->paneId()},
+                                     {QStringLiteral("state"), AgentStateDetector::name(s)},
+                                     {QStringLiteral("changedAtMs"), view->agent()->changedAt().toMSecsSinceEpoch()},
+                                 });
+                             });
+            pushMeta();
+        });
+    } else {
+        startLocalIpc();
+    }
     auto applyCommitMessage = [&] {
         worktree::setCommitMessageSettings({config.commitMessageProvider(), config.commitMessageOllamaModel()});
     };
@@ -362,6 +526,7 @@ int main(int argc, char* argv[]) {
     launch["scripted"] = parser.isSet(scriptOpt);
     // A scripted run saves and restores sessions only when given its own file.
     launch["sessionTest"] = qEnvironmentVariableIsSet("CORTLAND_SESSION_FILE");
+    launch["daemonCheck"] = daemonCheck;
 
     // Declared before the engine so it outlives every binding that reads it.
     WorktreeModel worktreeModel;

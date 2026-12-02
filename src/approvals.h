@@ -111,7 +111,18 @@ public:
     void withdraw(int id);
     // Resolves every parked request as Cortland closes: normal paths are
     // accepted (fail open), always_ask paths rejected (fail closed).
+    // No-op in daemon-proxy mode (cortlandd keeps approvals queued).
     void drainAll();
+
+    // Daemon-proxy mode (when cortlandd owns ApprovalDesk): hydrate pending
+    // cards from daemon snapshots/events and forward UI resolve() calls.
+    void setRemoteMode(bool on);
+    bool remoteMode() const { return m_remoteMode; }
+    void setRemotePending(const QVariantList& entries);
+    void setRemoteResolver(std::function<bool(int id, bool accepted, const QString& remember)> resolver) {
+        m_remoteResolver = std::move(resolver);
+    }
+    void setRemoteSessionAutoApprove(bool on);
 
     // Resolves a parked request; returns false when `id` isn't pending or
     // `remember` isn't a known scope.
@@ -120,7 +131,7 @@ public:
     Q_INVOKABLE void resolveFirst(bool accepted);
 
     QVariantList pending() const;
-    int count() const { return int(m_entries.size()); }
+    int count() const { return m_remoteMode ? int(m_remotePending.size()) : int(m_entries.size()); }
     int countForPane(const QString& paneId) const;
 
 signals:
@@ -148,6 +159,9 @@ private:
 
     approval::Policy m_policy;
     bool m_sessionAutoApprove = false;
+    bool m_remoteMode = false;
+    QVariantList m_remotePending;
+    std::function<bool(int, bool, const QString&)> m_remoteResolver;
     QHash<QString, approval::SessionApprovals> m_session;
     QList<Entry> m_entries;
     std::function<QString(const QString&)> m_worktreeRoot;

@@ -17,7 +17,16 @@ make -j"$(nproc)"
 # The command-line helpers (cortland-ctl, cortland-agent-status).
 mkdir -p "$ROOT/build/tools"
 cd "$ROOT/build/tools"
-qmake6 "$ROOT/tools/tools.pro"
+qmake6 -r "$ROOT/tools/tools.pro"
 make -j"$(nproc)"
 
-echo "Built $ROOT/build/cortland and the helpers in $ROOT/build/tools"
+# Verify cortland and cortlandd carry the identical, non-dev build id so an
+# incremental build can never ship mismatched binaries that loop on --takeover.
+gui_id="$(strings -el "$ROOT/build/cortland" | grep -m1 '^0\.1\.0-' || true)"
+daemon_id="$(strings -el "$ROOT/build/tools/cortlandd" | grep -m1 '^0\.1\.0-' || true)"
+if [ -z "$gui_id" ] || [ -z "$daemon_id" ] || [ "$gui_id" = "0.1.0-dev" ] || [ "$daemon_id" = "0.1.0-dev" ] || [ "$gui_id" != "$daemon_id" ]; then
+    echo "error: build id mismatch or missing (cortland='$gui_id', cortlandd='$daemon_id')" >&2
+    exit 1
+fi
+
+echo "Built $ROOT/build/cortland and the helpers in $ROOT/build/tools (build id: $gui_id)"

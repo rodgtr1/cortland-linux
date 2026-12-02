@@ -589,6 +589,16 @@ void TerminalView::start() {
             m_reattachedExited = daemon->attachedExited();
             m_attachFailed = false;
             m_running = true;
+            const QJsonObject agentObj = daemon->attachedAgentState();
+            if (!agentObj.isEmpty() && m_agent) {
+                AgentStateDetector::State st = AgentStateDetector::Idle;
+                if (AgentStateDetector::stateFromName(agentObj.value(QStringLiteral("state")).toString(), st)) {
+                    const qint64 ms = qint64(agentObj.value(QStringLiteral("changedAtMs")).toInteger(0));
+                    const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
+                                                : QDateTime::currentDateTimeUtc();
+                    m_agent->restoreState(st, at, agentObj.value(QStringLiteral("hookAuthoritative")).toBool(false));
+                }
+            }
             if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
                 m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
                 m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
@@ -655,6 +665,7 @@ void TerminalView::start() {
     daemon->setScopedToSelf(m_scopedToSelf);
     QJsonObject meta;
     if (!m_paneId.isEmpty()) meta[QStringLiteral("paneId")] = m_paneId;
+    if (!m_tabId.isEmpty()) meta[QStringLiteral("tabId")] = m_tabId;
     if (!dir.isEmpty()) meta[QStringLiteral("cwd")] = dir;
     if (!m_paneName.isEmpty()) meta[QStringLiteral("name")] = m_paneName;
     if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;

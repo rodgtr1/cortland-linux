@@ -4,28 +4,46 @@ include(../cortland_build_id.pri)
 TARGET = daemon_tests
 TEMPLATE = app
 
-INCLUDEPATH += ../src ../tools/daemon
+INCLUDEPATH += ../src ../tools ../tools/daemon
 LIBS += -lutil
 
 HEADERS += \
-    ../src/ptybackend.h \
-    ../src/ptyprocess.h \
+    ../src/agentmail.h \
+    ../src/agentstate.h \
+    ../src/approvals.h \
+    ../src/config.h \
+    ../src/daemoncontrolclient.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
+    ../src/ipcserver.h \
     ../src/panelayout.h \
     ../src/panenames.h \
-    ../src/sessionstore.h \
+    ../src/pathutil.h \
+    ../src/ptybackend.h \
+    ../src/ptyprocess.h \
     ../src/sandbox.h \
-    ../src/config.h \
+    ../src/sessionstore.h \
+    ../src/singleinstance.h \
+    ../src/textdiff.h \
+    ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h
 
 SOURCES += \
     daemon_tests.cpp \
-    ../src/ptyprocess.cpp \
+    ../src/agentmail.cpp \
+    ../src/agentstate.cpp \
+    ../src/approvals.cpp \
+    ../src/config.cpp \
+    ../src/daemoncontrolclient.cpp \
     ../src/daemonpty.cpp \
+    ../src/ipcserver.cpp \
     ../src/panelayout.cpp \
     ../src/panenames.cpp \
-    ../src/sessionstore.cpp \
+    ../src/ptyprocess.cpp \
     ../src/sandbox.cpp \
-    ../src/config.cpp \
-    ../tools/daemon/daemonserver.cpp
+    ../src/sessionstore.cpp \
+    ../src/singleinstance.cpp \
+    ../src/textdiff.cpp \
+    ../tools/telemetrycore.cpp \
+    ../tools/daemon/daemonserver.cpp \
+    ../tools/daemon/daemoncontrol.cpp

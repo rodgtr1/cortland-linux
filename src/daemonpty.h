@@ -52,6 +52,7 @@ public:
     bool versionMismatch() const { return m_versionMismatch; }
     bool legacyDaemon() const { return m_legacyDaemon; }
     bool attachedExited() const { return m_attachedExited; }
+    QJsonObject attachedAgentState() const { return m_attachedAgentState; }
     bool reconnecting() const { return m_reconnecting; }
     QString lastError() const { return m_lastError; }
     void setSpawnMetadata(const QJsonObject& meta) { m_spawnMeta = meta; }
@@ -60,6 +61,9 @@ public:
 
     static QString socketPath();
     static void setSocketPathOverride(const QString& path);
+    static QString controlSocketPathOverride();
+    static void setControlSocketPathOverride(const QString& path);
+    static bool ensureDaemonRunning(const QString& socketPathOverride = {}, QString* error = nullptr);
     static bool autoStartEnabled();
     static void setAutoStartEnabled(bool on);
     static QString daemonBinaryPath();
@@ -69,8 +73,9 @@ public:
     // List to populate legacySessionCount.
     static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {});
     // Launches `cortlandd --socket <path> --takeover` and waits for the new
-    // daemon (with our buildId) to answer on the socket.
+    // daemon to finish taking over on the socket.
     static bool takeoverDaemon(const QString& socketPathOverride = {}, QString* error = nullptr);
+    static void resetTakeoverStateForTest();
 
     // Sends KillAll to cortlandd (used by "Stop All Sessions" and quit when
     // keep_running_on_quit is false). Returns true if the daemon answered OK
@@ -112,6 +117,7 @@ private:
     QString m_sessionId;
     QString m_lastError;
     QJsonObject m_spawnMeta;
+    QJsonObject m_attachedAgentState;
     QByteArray m_inbuf;
     QByteArray m_outbox;
     qsizetype m_outboxOffset = 0;

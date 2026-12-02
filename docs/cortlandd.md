@@ -198,3 +198,218 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
   retained) and zero connected clients, it starts an idle timer (default 30 s,
   overridable with `--idle-timeout` or `CORTLAND_DAEMON_IDLE_MS`) and exits
   cleanly when the timer expires.
+
+---
+
+# Milestone 2 (Step 2): Daemon-Owned State, Approvals & Control Socket
+
+In Milestone 1, `cortlandd` owned only PTYs while the GUI window owned the
+control socket (`cortland.sock`), `AgentStateDetector`, `ApprovalDesk`,
+telemetry, and `taskboard`. As a result, a reattached agent's status was blank
+until its next hook, and `cortland-ctl`, `cortland-api`, and `cortland-mcp`
+stopped working whenever no window was open.
+
+In Milestone 2, `cortlandd` becomes the source of truth for agent state, hooks,
+approvals, telemetry, and the control socket. The GUI window becomes a client
+of `cortlandd` for that state and only handles GUI-bound commands forwarded
+from the daemon.
+
+## Proposed Sub-Steps
+
+- **Step 2a (this pass):** Control sockets (`cortland.sock` +
+  `cortland-sandbox.sock`), per-session `AgentStateDetector` & hooks
+  (`agent_status`), telemetry (`report_telemetry`/`reset_telemetry`),
+  `ApprovalDesk` (`show_diff` approvals, `approval_list`, `approval_resolve`),
+  direct headless commands (`ping`, `pane_list`, `agent_list`, `agent_summary`,
+  `status_summary`, `pane_current`, `pane_rename`, `pane_send_text`,
+  `pane_run`, `pane_send_key`, `pane_sandbox_info`, `wait_agent_status`,
+  `events`), and the window control channel (`WindowAttach`, `StateSnapshot`,
+  `StateEvent`, `WindowUpdate`, `ForwardRequest`/`ForwardResponse`).
+  - With no window open, `cortland-ctl agent-list`, `pane list`, `approval
+    list`, `approval accept/reject`, `agent-status`, `pane send/run`,
+    `wait agent-status`, `events`, `cortland-api`, and `cortland-mcp` all work
+    against `cortlandd`.
+  - On window detach/reattach, every reattached pane immediately shows its
+    hook-reported agent status, timestamp, telemetry, and any pending approvals.
+- **Step 2b (follow-up):** Move `taskboard` (`task_*`), `agentmail`
+  (`pane_message`, `wait_children`), headless `task_spawn`, git worktree
+  commands (`worktree_list`/`remove`/`prune`), and daemon-side `pane_read` /
+  `wait_output` from the replay ring buffer into `cortlandd` so multi-agent
+  task orchestration and screen reads also run with no window attached. (During
+  Step 2a, these commands continue to work identically whenever a window is
+  attached via `ForwardRequest` → `Automation`, and return `no_window: true`
+  when detached.)
+
+## What Moves into `cortlandd` vs. What Stays in the Window
+
+| Component / Command | Owner in Step 2a | Behavior with No Window Attached |
+|---|---|---|
+| Control sockets (`cortland.sock`, `cortland-sandbox.sock`) | `cortlandd` | Always listening while `cortlandd` runs |
+| `AgentStateDetector` per session (`agent_status`, PTY input, exit, parked approval) | `cortlandd` | Updated live; survives detach/reattach |
+| Telemetry (`report_telemetry`, `reset_telemetry`) & rate card | `cortlandd` | Updated live; included in `agent_list` / `agent_summary` |
+| `ApprovalDesk` (`show_diff` approval path, `approval_list`, `approval_resolve`) | `cortlandd` | Parked approvals stay queued across window close; resolvable via `cortland-ctl` / `cortland-api` / `cortland-mcp` |
+| `ping`, `pane_list`, `agent_list`, `agent_summary`, `status_summary`, `pane_current` (by `pane_id`), `pane_rename`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_sandbox_info`, `wait_agent_status`, `events` | `cortlandd` | Answered directly by `cortlandd` |
+| `pane_close` | `cortlandd` (forwarded when window attached) | Kills daemon session directly when detached; forwards to window when attached so QML removes the split/tab |
+| `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
+| `pane_read`, `wait_output`, non-hook text heuristics & `gated` screen polling | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
+| `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
+| `TurnCoordinator`, `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
+
+## Control Socket Path, Ownership & Single-Instance Launch
+
+- **Ownership:** `cortlandd` accepts `--control-socket <path>` (default:
+  `$CORTLAND_SOCKET_PATH` if set, else `~/.config/cortland/cortland.sock`; pass
+  `--no-control-socket` to disable in isolated PTY-only tests). When enabled,
+  `cortlandd` binds both `<control-socket>` and its restricted sibling
+  `cortland-sandbox.sock` in the same directory (`0700` dir, `0600` socket,
+  `SO_PEERCRED` uid check).
+- **Auto-start from the GUI:** When the GUI auto-starts `cortlandd`, it passes
+  `--socket <daemonSock> --control-socket <controlSock>` (and `--config
+  <configPath>` when `CORTLAND_CONFIG_FILE` is set).
+- **Sandbox isolation (unchanged):** Sandboxed panes still get
+  `cortland-sandbox.sock` bind-mounted at `CORTLAND_SOCKET_PATH` and
+  `cortlandd.sock` masked with `--ro-bind /dev/null <daemonSocketPath>`, with
+  `CORTLAND_DAEMON_SOCKET` / `CORTLAND_DAEMON_BIN` unset. `cortlandd` enforces
+  the same `SO_PEERCRED` → `/proc/<pid>/stat` caller lookup and
+  `Sandbox::mayDrive` / `maySee` checks on restricted connections.
+- **Single-instance relaunch (`singleinstance::forwardNewTab`):** When a user
+  closes the window while `cortlandd` stays alive, `cortland.sock` is still
+  listening. A subsequent `cortland` launch sends `{"action":"new_tab","raise":true}`:
+  - If a window **is** attached, `cortlandd` forwards `new_tab` to it, the
+    window opens a tab and raises itself, and the second launch exits `0`.
+  - If **no** window is attached, `cortlandd` replies
+    `{"ok":false,"error":"No window attached","no_window":true}`.
+    `singleinstance::forwardNewTab` treats `no_window: true` as
+    `Result::NotRunning`, so the new `cortland` process launches normally,
+    attaches to `cortlandd`, and reopens all running sessions.
+- **Control-socket protocol compatibility:** Every request/response format in
+  `docs/protocol.md` stays wire-compatible with the macOS app, `cortland-ctl`,
+  `cortland-agent-status`, `cortland-telemetry`, `cortland-api`, and
+  `cortland-mcp`. `no_window` is an optional boolean field on error responses.
+
+## Daemon Wire Protocol Additions (Backward-Compatible, Protocol v2)
+
+All additions are additive optional JSON fields or new frame types; existing
+v2 PTY clients continue to work unchanged, so `kProtocolVersion` remains `2`.
+
+### Optional Fields on Existing Frames
+
+- **`Attached` (`0x06`)** and **`SessionList` (`0x10`)** entries include an
+  optional `agentState` object:
+  ```json
+  {
+    "state": "working",
+    "changedAtMs": 1796234400000,
+    "hookAuthoritative": true,
+    "staleHelper": false,
+    "name": "impl",
+    "tabId": "...",
+    "tabTitle": "cortland (main)",
+    "telemetry": { "model": "...", "cost_usd": 0.12 }
+  }
+  ```
+- **`HandoffSession` (`0x13`)** includes the same optional `agentState` object
+  so live upgrades preserve hook-reported agent state and telemetry.
+
+### Window Control Channel Frames
+
+The GUI maintains one persistent control connection to `cortlandd.sock`
+(separate from per-pane `DaemonPty` connections) using these frames:
+
+| Type | Code | Direction | Payload |
+|---|---|---|---|
+| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?}` |
+| `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
+| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed", ...}` |
+| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload", ...}` |
+| `ForwardRequest` | `0x24` | S → W | UTF-8 JSON: `{reqId, restricted, peerPid, callerPane?, request: <IPC JSON object>}` |
+| `ForwardResponse` | `0x25` | W → S | UTF-8 JSON: `{reqId, response: <IPC JSON object>}` |
+
+## Window Sync on Attach & Detach
+
+1. **Startup:** The GUI probes `cortlandd` (auto-starting it with
+   `--control-socket` if not running, or upgrading a stale v2+ daemon via
+   `--takeover`).
+2. **Control channel attach:** The GUI connects to `cortlandd.sock` and sends
+   `WindowAttach`. `cortlandd` replies with `WindowAttachAck` containing
+   `ownsControlSocket: true` and a full `snapshot`:
+   - `sessions`: map of `sessionId` / `paneId` → `agentState` (state,
+     `changedAtMs`, `hookAuthoritative`, `telemetry`, `name`, `tabId`,
+     `tabTitle`).
+   - `approvals`: current pending approval entries (same shape as
+     `ApprovalDesk::pending()`) and `sessionAutoApprove`.
+3. **Immediate UI hydration:**
+   - `ApprovalDesk` (in daemon-client mode) hydrates its `pending` list from
+     `snapshot.approvals` and forwards `resolve()` / `setSessionAutoApprove()`
+     calls to `cortlandd` via `WindowUpdate`.
+   - Each `TerminalView` that reattaches to a daemon session reads
+     `Attached.agentState` (or `snapshot.sessions`) and calls
+     `AgentStateDetector::restoreState(state, changedAt, hookAuthoritative)` so
+     the tab badge and Agents panel immediately show `working`/`ready`/`done`
+     without waiting for the next hook.
+   - `Automation` hydrates `m_telemetry` and emits `agentStatesChanged()` /
+     `agentRowsChanged()`.
+4. **Live updates while attached:**
+   - Hooks (`agent_status`), telemetry (`report_telemetry`), and approvals
+     (`show_diff`, `approval_resolve`) arrive at `cortlandd`'s control socket,
+     mutate daemon state, and push `StateEvent` to the window.
+   - GUI-originated metadata changes (tab rename, focused pane change, OSC 133
+     `commandFinished`, non-hook text heuristic transitions) are sent to
+     `cortlandd` via `WindowUpdate`.
+   - GUI-only control-socket requests (`new_tab`, `pane_split`, `pane_read`,
+     `wait_output`, `pane_focus`, `focus_attention`, `task_*`, etc.) are
+     forwarded to the window via `ForwardRequest` and answered via
+     `ForwardResponse`.
+5. **Window detach (quit or crash) & idle exit:**
+   - Closing the window disconnects the `WindowAttach` connection.
+   - `cortlandd` fails any in-flight `ForwardRequest`s with `"No window
+     attached"`, keeps all running sessions, agent states, telemetry, and
+     parked approvals intact, and continues serving `cortland.sock` directly.
+   - **Idle exit rule:** Control-socket connections (`cortland-ctl status
+     --follow` from Waybar, `events --follow`, `wait_*`, `cortland-api`'s
+     long-lived connection) do **not** keep `cortlandd` alive. Once there are
+     zero sessions (active or retained), zero parked approvals, and no
+     `WindowAttach` / PTY clients on `cortlandd.sock`, the idle timer runs and
+     `cortlandd` exits cleanly when it expires (draining any parked approvals
+     if shutting down via signal, closing control-socket followers, and
+     unlinking `cortland.sock` / `cortland-sandbox.sock`).
+
+## Fallback When `cortlandd` Is Unavailable or Legacy
+
+- If `cortlandd` cannot be started, is a legacy v1 daemon, or is an older v2
+  daemon (Step 1 `cortlandd`, which replies `FrameType::Error("unknown frame
+  type")` and leaves the connection open), or does not respond to
+  `WindowAttach` within a bounded timeout (2 s), or reports
+  `ownsControlSocket: false`, the GUI closes the control connection and falls
+  back cleanly to its Milestone 1 behavior: it binds `IpcServer` on
+  `cortland.sock` and `cortland-sandbox.sock` in-process and runs `Automation`
+  and `ApprovalDesk` locally. The startup wait is always bounded so the window
+  never hangs.
+- **Isolation:** Tests and dev builds never bind or unlink the real
+  `~/.config/cortland/cortland.sock` or
+  `$XDG_RUNTIME_DIR/cortland/cortlandd.sock`. `DaemonServer` leaves its
+  control socket disabled unless explicitly passed a path, and dev/`--script`
+  launches derive isolated temp/sibling socket paths.
+- Existing unit tests that instantiate `IpcServer`, `Automation`, and
+  `ApprovalDesk` directly without a daemon continue to work unchanged.
+
+## Migration & Live Upgrade (`--takeover`)
+
+- When a Step-2 GUI encounters a Milestone-1 v2 `cortlandd` (different
+  `buildId`), startup runs `cortlandd --socket <daemonSock> --control-socket
+  <controlSock> --takeover`:
+  - The old v2 daemon hands off all live/exited PTY sessions over `SCM_RIGHTS`
+    (with no `agentState` field, which the new daemon defaults to `idle`).
+  - The new `cortlandd` binds both `cortlandd.sock` and `cortland.sock` /
+    `cortland-sandbox.sock`.
+- When a newer Step-2+ `cortlandd` takes over from an existing Step-2
+  `cortlandd`:
+  - `HandoffSession` includes `agentState` (state, `changedAtMs`,
+    `hookAuthoritative`, telemetry, name, tab metadata), so agent status
+    survives daemon upgrades too.
+  - At `HandoffCommit`, the old daemon unlinks `cortland.sock` and
+    `cortland-sandbox.sock` alongside `cortlandd.sock` (and drains any parked
+    in-flight `show_diff` connections, since their client fds belong to the old
+    daemon), and the new daemon immediately binds all three sockets.
+  - The GUI's `DaemonControlClient` reconnects with exponential backoff (same
+    pattern as `DaemonPty`) and re-sends `WindowAttach`.

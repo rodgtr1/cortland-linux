@@ -15,12 +15,17 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "agentstate.h"
+#include "approvals.h"
 #include "config.h"
+#include "daemoncontrolclient.h"
 #include "daemonprotocol.h"
 #include "daemonpty.h"
 #include "daemonserver.h"
+#include "ipcserver.h"
 #include "sandbox.h"
 #include "sessionstore.h"
+#include "singleinstance.h"
 
 namespace {
 
@@ -37,9 +42,10 @@ struct TestDaemon {
 
     explicit TestDaemon(const QString& sock, int idleMs = 30000,
                         int exitedRetentionMs = cortlandd::kDefaultExitedRetentionMs,
-                        int maxRetainedExited = cortlandd::kMaxRetainedExitedSessions) {
+                        int maxRetainedExited = cortlandd::kMaxRetainedExitedSessions,
+                        const QString& controlSock = {}, const QString& configPath = {}) {
         server = new cortlandd::DaemonServer(sock, idleMs, cortlandd::kDefaultReplayCapacity,
-                                             exitedRetentionMs, maxRetainedExited);
+                                             exitedRetentionMs, maxRetainedExited, nullptr, controlSock, configPath);
         server->moveToThread(&thread);
         thread.start();
     }
@@ -72,6 +78,22 @@ struct TestDaemon {
         QMetaObject::invokeMethod(server, [this, id] { server->setBuildIdForTest(id); },
                                   Qt::BlockingQueuedConnection);
     }
+    void setRejectWindowAttachForTest(bool on) {
+        QMetaObject::invokeMethod(server, [this, on] { server->setRejectWindowAttachForTest(on); },
+                                  Qt::BlockingQueuedConnection);
+    }
+    bool ownsControlSocket() {
+        bool v = false;
+        QMetaObject::invokeMethod(server, [this, &v] { v = server->ownsControlSocket(); },
+                                  Qt::BlockingQueuedConnection);
+        return v;
+    }
+    bool hasAttachedWindow() {
+        bool v = false;
+        QMetaObject::invokeMethod(server, [this, &v] { v = server->hasAttachedWindow(); },
+                                  Qt::BlockingQueuedConnection);
+        return v;
+    }
     QString lastError() {
         QString err;
         QMetaObject::invokeMethod(server, [this, &err] { err = server->lastError(); }, Qt::BlockingQueuedConnection);
@@ -86,12 +108,16 @@ class DaemonTests : public QObject {
 
 private slots:
     void init() {
+        DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setAutoStartEnabled(false);
         DaemonPty::setSocketPathOverride({});
+        DaemonPty::setControlSocketPathOverride({});
     }
 
     void cleanup() {
+        DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setSocketPathOverride({});
+        DaemonPty::setControlSocketPathOverride({});
         DaemonPty::setAutoStartEnabled(true);
     }
 
@@ -1202,6 +1228,890 @@ private slots:
         const QString mixed = SessionStore::quitPromptText(1, {}, true, {QStringLiteral("notes.md")});
         QVERIFY(mixed.contains(QStringLiteral("1 agent will keep running in the background.")));
         QVERIFY(mixed.contains(QStringLiteral("Unsaved changes to notes.md will be lost.")));
+    }
+
+    // --- Milestone 2 (Step 2a) tests -----------------------------------------
+
+    static QJsonObject sendIpcSync(const QString& sockPath, const QJsonObject& req, int timeoutMs = 3000) {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return {};
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(sockPath);
+        if (enc.size() >= qsizetype(sizeof(addr.sun_path))) {
+            ::close(fd);
+            return {};
+        }
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return {};
+        }
+        const QByteArray line = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
+        if (!cortlandd::writeAllFd(fd, line.constData(), line.size(), timeoutMs)) {
+            ::close(fd);
+            return {};
+        }
+        ::shutdown(fd, SHUT_WR);
+        QByteArray buf;
+        QElapsedTimer timer;
+        timer.start();
+        while (!buf.contains('\n')) {
+            const int left = timeoutMs - int(timer.elapsed());
+            if (left <= 0) break;
+            pollfd p{fd, POLLIN, 0};
+            const int rc = ::poll(&p, 1, left);
+            if (rc <= 0) break;
+            char tmp[4096];
+            const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
+            if (n > 0) buf.append(tmp, n);
+            else break;
+        }
+        ::close(fd);
+        const qsizetype nl = buf.indexOf('\n');
+        return QJsonDocument::fromJson(nl >= 0 ? buf.left(nl) : buf).object();
+    }
+
+    void statusSurvivesWindowDetachAndReattach() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-state-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock, cfgPath);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        DaemonPty::setSocketPathOverride(sock);
+        const QString paneId = QStringLiteral("11111111-2222-4333-8444-555555555555");
+        QString sid;
+
+        // Window 1: attach control channel, spawn session, receive hook status, then detach!
+        {
+            DaemonControlClient win1;
+            QVERIFY2(win1.attach(sock, ctrlSock, false, 2000), qPrintable(win1.lastError()));
+            QVERIFY(win1.isAttached());
+
+            QSignalSpy eventSpy(&win1, &DaemonControlClient::stateEvent);
+
+            DaemonPty pty1;
+            pty1.setSpawnMetadata({{QStringLiteral("paneId"), paneId},
+                                   {QStringLiteral("tabId"), QStringLiteral("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")},
+                                   {QStringLiteral("title"), QStringLiteral("repo (main)")}});
+            QVERIFY2(pty1.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                                dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty1.lastError()));
+            sid = pty1.sessionId();
+
+            const QJsonObject rep = sendIpcSync(ctrlSock, {
+                {QStringLiteral("action"), QStringLiteral("agent_status")},
+                {QStringLiteral("pane_id"), paneId},
+                {QStringLiteral("status"), QStringLiteral("ready")},
+                {QStringLiteral("protocol_version"), 2},
+            });
+            QVERIFY(rep.value(QStringLiteral("ok")).toBool());
+
+            // Live StateEvent pushed to Window 1.
+            QTRY_VERIFY_WITH_TIMEOUT(eventSpy.count() >= 1, 2000);
+            const QJsonObject ev = eventSpy.last().first().toJsonObject();
+            QCOMPARE(ev.value(QStringLiteral("kind")).toString(), QStringLiteral("agent_state"));
+            QCOMPARE(ev.value(QStringLiteral("paneId")).toString(), paneId);
+            QCOMPARE(ev.value(QStringLiteral("agentState")).toObject().value(QStringLiteral("state")).toString(),
+                     QStringLiteral("ready"));
+
+            // Window 1 closes (both DaemonPty and DaemonControlClient detach without killing session).
+            win1.detach();
+        }
+
+        // While NO window is attached, a new hook arrives and flips the state to working.
+        {
+            const QJsonObject rep = sendIpcSync(ctrlSock, {
+                {QStringLiteral("action"), QStringLiteral("agent_status")},
+                {QStringLiteral("pane_id"), paneId},
+                {QStringLiteral("status"), QStringLiteral("busy")},
+                {QStringLiteral("protocol_version"), 2},
+            });
+            QVERIFY(rep.value(QStringLiteral("ok")).toBool());
+        }
+
+        // Window 2 reopens: reattaches control channel + DaemonPty and sees "working" IMMEDIATELY!
+        {
+            DaemonControlClient win2;
+            QVERIFY2(win2.attach(sock, ctrlSock, false, 2000), qPrintable(win2.lastError()));
+            const QJsonObject snapSess =
+                win2.snapshot().value(QStringLiteral("sessions")).toObject().value(sid).toObject();
+            QCOMPARE(snapSess.value(QStringLiteral("state")).toString(), QStringLiteral("working"));
+            QCOMPARE(snapSess.value(QStringLiteral("hookAuthoritative")).toBool(), true);
+
+            DaemonPty pty2;
+            QVERIFY2(pty2.attach(sid, 80, 24, 0, 0), qPrintable(pty2.lastError()));
+            const QJsonObject attState = pty2.attachedAgentState();
+            QCOMPARE(attState.value(QStringLiteral("state")).toString(), QStringLiteral("working"));
+            QCOMPARE(attState.value(QStringLiteral("hookAuthoritative")).toBool(), true);
+            QVERIFY(attState.value(QStringLiteral("changedAtMs")).toInteger(0) > 0);
+
+            pty2.closeSession();
+            win2.detach();
+        }
+    }
+
+    void cortlandCtlWorksWithNoWindowAttached() {
+        const QString ctlBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-headless-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[approval]\nmode = \"ask\"\n");
+        }
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock, cfgPath);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString paneId = QStringLiteral("22222222-3333-4444-8555-666666666666");
+        QString sid;
+        // Spawn a session and immediately detach — NO window attached at all.
+        {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), paneId},
+                                  {QStringLiteral("tabId"), QStringLiteral("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff")},
+                                  {QStringLiteral("title"), QStringLiteral("headless-repo")}});
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            sid = pty.sessionId();
+        }
+
+        // Report agent status via control socket with no window open.
+        QVERIFY(sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                       {QStringLiteral("pane_id"), paneId},
+                                       {QStringLiteral("status"), QStringLiteral("busy")},
+                                       {QStringLiteral("protocol_version"), 2}})
+                    .value(QStringLiteral("ok"))
+                    .toBool());
+
+        // Park a show_diff approval asynchronously (stays open until approved).
+        const int diffFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(diffFd >= 0);
+        auto closeDiffFd = qScopeGuard([&] {
+            if (diffFd >= 0) ::close(diffFd);
+        });
+        {
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray enc = QFile::encodeName(ctrlSock);
+            std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+            QCOMPARE(::connect(diffFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+            const QString targetFile = dir.filePath(QStringLiteral("hello.txt"));
+            const QByteArray line = QJsonDocument(QJsonObject{
+                                        {QStringLiteral("action"), QStringLiteral("show_diff")},
+                                        {QStringLiteral("pane_id"), paneId},
+                                        {QStringLiteral("path"), targetFile},
+                                        {QStringLiteral("old"), QStringLiteral("old\n")},
+                                        {QStringLiteral("new"), QStringLiteral("new\n")},
+                                    })
+                                        .toJson(QJsonDocument::Compact) +
+                                    '\n';
+            QVERIFY(cortlandd::writeAllFd(diffFd, line.constData(), line.size(), 2000));
+            ::shutdown(diffFd, SHUT_WR);
+        }
+
+        auto runCtl = [&](const QStringList& args, QByteArray& stdoutOut) -> int {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), ctrlSock);
+            env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+            p.setProcessEnvironment(env);
+            p.start(ctlBin, args);
+            if (!p.waitForFinished(5000)) return -1;
+            stdoutOut = p.readAllStandardOutput();
+            return p.exitCode();
+        };
+
+        // 1. cortland-ctl approval list answers with the parked approval!
+        QByteArray approvalOut;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            if (runCtl({QStringLiteral("approval"), QStringLiteral("list")}, approvalOut) != 0) return false;
+            return !QJsonDocument::fromJson(approvalOut).array().isEmpty();
+        }()), 3000);
+        const QJsonArray approvals = QJsonDocument::fromJson(approvalOut).array();
+        QCOMPARE(approvals.size(), 1);
+        const int approvalId = approvals.first().toObject().value(QStringLiteral("id")).toInt();
+        QVERIFY(approvalId > 0);
+        QCOMPARE(approvals.first().toObject().value(QStringLiteral("pane_id")).toString(), paneId);
+
+        // 2. cortland-ctl agent-list answers with no window attached (state == ready while approval parked).
+        QByteArray agentOut;
+        QCOMPARE(runCtl({QStringLiteral("agent-list")}, agentOut), 0);
+        const QJsonArray agents = QJsonDocument::fromJson(agentOut).array();
+        QCOMPARE(agents.size(), 1);
+        QCOMPARE(agents.first().toObject().value(QStringLiteral("pane_id")).toString(), paneId);
+        QCOMPARE(agents.first().toObject().value(QStringLiteral("state")).toString(), QStringLiteral("ready"));
+
+        // 3. cortland-ctl pane list answers with no window attached.
+        QByteArray paneOut;
+        QCOMPARE(runCtl({QStringLiteral("pane"), QStringLiteral("list")}, paneOut), 0);
+        const QJsonObject paneResp = QJsonDocument::fromJson(paneOut).object();
+        QVERIFY(paneResp.value(QStringLiteral("ok")).toBool());
+        const QJsonArray panes = paneResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray();
+        QCOMPARE(panes.size(), 1);
+        QCOMPARE(panes.first().toObject().value(QStringLiteral("pane_id")).toString(), paneId);
+        QCOMPARE(panes.first().toObject().value(QStringLiteral("agent_status")).toString(), QStringLiteral("ready"));
+
+        // 4. cortland-ctl approval accept <id> resolves the parked show_diff!
+        QByteArray acceptOut;
+        QCOMPARE(runCtl({QStringLiteral("approval"), QStringLiteral("accept"), QString::number(approvalId)}, acceptOut), 0);
+
+        QByteArray diffReply;
+        QElapsedTimer waitReply;
+        waitReply.start();
+        while (!diffReply.contains('\n') && waitReply.elapsed() < 3000) {
+            pollfd p{diffFd, POLLIN, 0};
+            if (::poll(&p, 1, 200) > 0) {
+                char tmp[1024];
+                const ssize_t n = ::recv(diffFd, tmp, sizeof tmp, 0);
+                if (n > 0) diffReply.append(tmp, n);
+                else break;
+            }
+        }
+        const QJsonObject diffObj = QJsonDocument::fromJson(diffReply.trimmed()).object();
+        QVERIFY(diffObj.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(diffObj.value(QStringLiteral("accepted")).toBool(), true);
+
+        // 5. singleinstance::forwardNewTab treats no_window as NotRunning so relaunch opens GUI!
+        QCOMPARE(singleinstance::forwardNewTab(ctrlSock, {}, {}, 2000), singleinstance::Result::NotRunning);
+
+        DaemonPty::killSession(sid, sock);
+    }
+
+    void controlSocketSubscribersDoNotBlockIdleExit() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-idle-ctrl-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 250, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QSignalSpy idle(server.server, &cortlandd::DaemonServer::idleTimeout);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        // Connect a long-lived `events` follower on the control socket (like Waybar / cortland-api).
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(fd >= 0);
+        auto closeFd = qScopeGuard([&] { ::close(fd); });
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(ctrlSock);
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        QCOMPARE(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        const QByteArray sub = QByteArrayLiteral("{\"action\":\"events\",\"backlog\":true}\n");
+        QVERIFY(cortlandd::writeAllFd(fd, sub.constData(), sub.size(), 1000));
+
+        // Despite the open control-socket subscriber, idleTimeout MUST fire with
+        // 0 sessions, 0 parked approvals, and no WindowAttach client.
+        QVERIFY2(idle.wait(2000), "control-socket subscriber kept cortlandd alive past idle timeout");
+    }
+
+    void fallbackWhenStep1DaemonRejectsWindowAttach() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-fallback-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        // Simulate Step-1 v2 cortlandd: replies FrameType::Error("unknown frame type")
+        // to WindowAttach and leaves the connection open.
+        TestDaemon server(sock, 30000);
+        server.setRejectWindowAttachForTest(true);
+        QVERIFY(server.listen());
+        QVERIFY(!server.ownsControlSocket());
+
+        DaemonControlClient client;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        const bool ok = client.attach(sock, ctrlSock, false, 1500);
+        QVERIFY(!ok);
+        QVERIFY(!client.isAttached());
+        QVERIFY(!client.ownsControlSocket());
+        QVERIFY2(elapsed.elapsed() < 1000, "fallback should return immediately on Error frame without hanging");
+        QVERIFY2(client.lastError().contains(QStringLiteral("unknown frame type")), qPrintable(client.lastError()));
+    }
+
+    void windowRecoversWhenDaemonDies() {
+        // Part 1: cortlandd dies while window is attached -> restarts cortlandd,
+        // reattaches WindowAttach, and ping on control socket answers.
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-recov-restart-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+            const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+            QProcess daemon;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.remove(QStringLiteral("CORTLAND_SOCKET_PATH"));
+            daemon.setProcessEnvironment(env);
+            daemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrlSock,
+                               QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+            QVERIFY(daemon.waitForStarted(3000));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrlSock), 3000);
+
+            qputenv("CORTLAND_DAEMON_BIN", QFile::encodeName(bin));
+            qputenv("CORTLAND_DAEMON_IDLE_MS", "300");
+            auto restoreEnv = qScopeGuard([&] {
+                qunsetenv("CORTLAND_DAEMON_BIN");
+                qunsetenv("CORTLAND_DAEMON_IDLE_MS");
+                DaemonPty::setAutoStartEnabled(false);
+                DaemonPty::setControlSocketPathOverride({});
+            });
+            DaemonPty::setSocketPathOverride(sock);
+            DaemonPty::setControlSocketPathOverride(ctrlSock);
+            DaemonPty::setAutoStartEnabled(true);
+
+            DaemonControlClient client;
+            client.setReconnectTimeoutMs(250);
+            QVERIFY2(client.attach(sock, ctrlSock, false, 2000), qPrintable(client.lastError()));
+
+            QSignalSpy reattachedSpy(&client, &DaemonControlClient::reattached);
+            std::unique_ptr<IpcServer> fallbackServer;
+            connect(&client, &DaemonControlClient::disconnected, this, [&] {
+                if (client.attemptRestartAndReattach(2000)) return;
+                fallbackServer = std::make_unique<IpcServer>(ctrlSock);
+                connect(fallbackServer.get(), &IpcServer::request, this, [](IpcConnection* c, const QByteArray&) {
+                    c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("fallback"), true}});
+                });
+                fallbackServer->listen();
+            });
+
+            // Kill cortlandd abruptly (simulating crash or pkill -x cortlandd).
+            daemon.kill();
+            QVERIFY(daemon.waitForFinished(3000));
+
+            // Window recovers by restarting cortlandd and reattaching!
+            QTRY_VERIFY_WITH_TIMEOUT(reattachedSpy.count() >= 1, 5000);
+            QVERIFY(client.isAttached());
+            QVERIFY(!fallbackServer);
+            const QJsonObject pingResp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("ping")}});
+            QVERIFY(pingResp.value(QStringLiteral("ok")).toBool());
+
+            // Detach and let the restarted daemon exit cleanly on idle (or stop it).
+            client.detach();
+            // Spawn a short-lived idle timeout isn't needed; clean up via KillAll + detach.
+            DaemonPty::killAllSessions(sock);
+        }
+
+        // Part 2: cortlandd dies and cannot be restarted -> falls back to in-process IpcServer.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-recov-fallback-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+            const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+            auto server = std::make_unique<TestDaemon>(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                       cortlandd::kMaxRetainedExitedSessions, ctrlSock);
+            QVERIFY(server->listen());
+
+            DaemonPty::setAutoStartEnabled(false);
+            DaemonPty::setSocketPathOverride(sock);
+            DaemonPty::setControlSocketPathOverride(ctrlSock);
+
+            DaemonControlClient client;
+            client.setReconnectTimeoutMs(200);
+            QVERIFY2(client.attach(sock, ctrlSock, false, 2000), qPrintable(client.lastError()));
+
+            std::unique_ptr<IpcServer> fallbackServer;
+            connect(&client, &DaemonControlClient::disconnected, this, [&] {
+                if (client.attemptRestartAndReattach(500)) return;
+                fallbackServer = std::make_unique<IpcServer>(ctrlSock);
+                connect(fallbackServer.get(), &IpcServer::request, this, [](IpcConnection* c, const QByteArray&) {
+                    c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("fallback"), true}});
+                });
+                fallbackServer->listen();
+            });
+
+            // Destroy cortlandd while window is attached.
+            server.reset();
+
+            // Window falls back to binding in-process IpcServer and ping answers!
+            QTRY_VERIFY_WITH_TIMEOUT(fallbackServer != nullptr, 3000);
+            QJsonObject pingResp;
+            QThread* caller = QThread::create([&] {
+                pingResp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("ping")}});
+            });
+            caller->start();
+            QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 3000);
+            delete caller;
+            QVERIFY(pingResp.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(pingResp.value(QStringLiteral("fallback")).toBool(), true);
+        }
+    }
+
+    void daemonDoesNotStealLiveControlSocket() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-nosteal-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        // Live in-process window already listening on cortland.sock.
+        IpcServer liveWindowServer(ctrlSock);
+        connect(&liveWindowServer, &IpcServer::request, this, [](IpcConnection* c, const QByteArray&) {
+            c->reply({{QStringLiteral("ok"), true}, {QStringLiteral("from"), QStringLiteral("live-window")}});
+        });
+        QVERIFY(liveWindowServer.listen());
+
+        // A new cortlandd starts pointed at the same control socket path.
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        // cortlandd must NOT take over the live control socket.
+        QVERIFY(!server.ownsControlSocket());
+
+        // WindowAttach sees ownsControlSocket == false.
+        DaemonControlClient client;
+        QVERIFY(!client.attach(sock, ctrlSock, false, 1000));
+        QVERIFY(!client.ownsControlSocket());
+
+        // Live window listener on ctrlSock is untouched and still answers ping.
+        QJsonObject pingResp;
+        QThread* caller = QThread::create([&] {
+            pingResp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("ping")}});
+        });
+        caller->start();
+        QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 3000);
+        delete caller;
+        QVERIFY(pingResp.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(pingResp.value(QStringLiteral("from")).toString(), QStringLiteral("live-window"));
+    }
+
+    void buildMismatchAttemptsTakeoverAtMostOncePerProcess() {
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-mismatch-once-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString countFile = dir.filePath(QStringLiteral("takeover.count"));
+        const QString wrapper = dir.filePath(QStringLiteral("cortlandd-wrapper.sh"));
+        {
+            QFile f(wrapper);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            const QByteArray script =
+                QByteArrayLiteral("#!/bin/sh\n") +
+                QByteArrayLiteral("echo 1 >> \"") + QFile::encodeName(countFile) + QByteArrayLiteral("\"\n") +
+                QByteArrayLiteral("export CORTLAND_DAEMON_BUILD_ID=bin-mismatch\n") +
+                QByteArrayLiteral("exec \"") + QFile::encodeName(bin) + QByteArrayLiteral("\" \"$@\"\n");
+            f.write(script);
+            f.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+
+        QProcess oldDaemon;
+        QProcessEnvironment oldEnv = QProcessEnvironment::systemEnvironment();
+        oldEnv.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("old-daemon"));
+        oldDaemon.setProcessEnvironment(oldEnv);
+        oldDaemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(oldDaemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+
+        qputenv("CORTLAND_DAEMON_BIN", QFile::encodeName(wrapper));
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "wanted-gui-id");
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty::setAutoStartEnabled(true);
+        const auto cleanupEnv = qScopeGuard([&] {
+            qunsetenv("CORTLAND_DAEMON_BIN");
+            qunsetenv("CORTLAND_DAEMON_BUILD_ID");
+            DaemonPty::killAllSessions(sock);
+            if (oldDaemon.state() != QProcess::NotRunning) {
+                oldDaemon.kill();
+                oldDaemon.waitForFinished(2000);
+            }
+        });
+
+        // First startup check attempts takeover once, detects the mismatched
+        // new daemon quickly (well under 2 s), and remembers the failure.
+        QElapsedTimer elapsed;
+        elapsed.start();
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        const QVariantMap res = store.checkDaemonOnStartup(sock);
+        QCOMPARE(res.value(QStringLiteral("upgraded")).toBool(), false);
+        QVERIFY2(elapsed.elapsed() < 2000, qPrintable(QStringLiteral("takeover took %1 ms").arg(elapsed.elapsed())));
+
+        // Subsequent pane spawns must NOT retry takeover even though the daemon
+        // still reports "bin-mismatch" != "wanted-gui-id".
+        elapsed.restart();
+        for (int i = 0; i < 3; ++i) {
+            DaemonPty pty;
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exit 0")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            pty.closeSession();
+        }
+        QVERIFY2(elapsed.elapsed() < 2000, qPrintable(QStringLiteral("3 spawns took %1 ms").arg(elapsed.elapsed())));
+
+        QFile cf(countFile);
+        QVERIFY(cf.open(QIODevice::ReadOnly));
+        const int invocations = cf.readAll().trimmed().split('\n').size();
+        QCOMPARE(invocations, 1);
+    }
+
+    void sameBuildTakeoverIsNoOp() {
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-samebuild-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("same-build-id"));
+        daemon.setProcessEnvironment(env);
+        daemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(daemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+        const qint64 origPid = daemon.processId();
+        const auto cleanupProc = qScopeGuard([&] {
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.kill();
+                daemon.waitForFinished(2000);
+            }
+        });
+
+        QProcess takeover;
+        takeover.setProcessEnvironment(env);
+        takeover.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--takeover"),
+                             QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(takeover.waitForFinished(3000));
+        QCOMPARE(takeover.exitCode(), 0);
+
+        // Original daemon must still be alive and serving untouched.
+        QCOMPARE(daemon.state(), QProcess::Running);
+        QVERIFY(processAlive(pid_t(origPid)));
+        const DaemonProbeResult probe = DaemonPty::probeDaemon(sock);
+        QVERIFY(probe.running);
+        QCOMPARE(probe.buildId, QStringLiteral("same-build-id"));
+    }
+
+    void secondWindowAttachRejectedWithAlreadyAttached() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-dupwin-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        DaemonControlClient first;
+        QVERIFY2(first.attach(sock, ctrlSock, false, 1500), qPrintable(first.lastError()));
+        QVERIFY(first.isAttached());
+        QVERIFY(!first.alreadyAttached());
+
+        // Second live WindowAttach must be rejected with already_attached.
+        DaemonControlClient second;
+        QVERIFY(!second.attach(sock, ctrlSock, false, 1500));
+        QVERIFY(!second.isAttached());
+        QVERIFY(second.alreadyAttached());
+
+        // First window remains the active window and still receives forwarded requests.
+        int forwardedCount = 0;
+        connect(&first, &DaemonControlClient::forwardRequest, this,
+                [&](int reqId, bool, qint64, const QString&, const QJsonObject&) {
+                    ++forwardedCount;
+                    first.sendForwardResponse(reqId, {{QStringLiteral("ok"), true}});
+                });
+        singleinstance::Result fwdRes = singleinstance::Result::NotRunning;
+        QThread* caller = QThread::create([&] {
+            fwdRes = singleinstance::forwardNewTab(ctrlSock, dir.path(), {}, 2000);
+        });
+        caller->start();
+        QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 3000);
+        delete caller;
+        QCOMPARE(fwdRes, singleinstance::Result::Forwarded);
+        QCOMPARE(forwardedCount, 1);
+
+        // Once the first window detaches, a new window can attach cleanly.
+        first.detach();
+        QTRY_VERIFY_WITH_TIMEOUT(!server.hasAttachedWindow(), 2000);
+        QVERIFY2(second.attach(sock, ctrlSock, false, 1500), qPrintable(second.lastError()));
+        QVERIFY(second.isAttached());
+        QVERIFY(!second.alreadyAttached());
+    }
+
+    void instanceLockContentionForwardsAndNeverOpensSecondWindow() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-lock-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        // Case 1: Holder acquires lock before its IPC server is ready; contender
+        // retries and forwards once the server comes up, never acquiring the lock.
+        singleinstance::InstanceLock holder;
+        QVERIFY(holder.tryAcquire(ctrlSock));
+
+        singleinstance::InstanceLock contenderLock;
+        singleinstance::Result contenderRes = singleinstance::Result::NotRunning;
+        QThread* contender = QThread::create([&] {
+            contenderRes = singleinstance::acquireOrForward(ctrlSock, dir.path(), QStringLiteral("echo hi"),
+                                                            contenderLock, 3000);
+        });
+        contender->start();
+
+        // Delay starting the IPC server so the contender hits lock contention first.
+        IpcServer server(ctrlSock);
+        int newTabs = 0;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray&) {
+            ++newTabs;
+            c->reply({{QStringLiteral("ok"), true}});
+        });
+        QTimer::singleShot(250, &server, [&] { QVERIFY(server.listen()); });
+
+        QTRY_VERIFY_WITH_TIMEOUT(contender->isFinished(), 4000);
+        delete contender;
+        QCOMPARE(contenderRes, singleinstance::Result::Forwarded);
+        QVERIFY(!contenderLock.isLocked());
+        QCOMPARE(newTabs, 1);
+
+        // Case 2: Holder holds lock on a dead/unresponsive socket; contender
+        // times out and returns Refused (never opens a second window).
+        const QString deadSock = dir.filePath(QStringLiteral("dead.sock"));
+        singleinstance::InstanceLock deadHolder;
+        QVERIFY(deadHolder.tryAcquire(deadSock));
+        singleinstance::InstanceLock contenderLock2;
+        const singleinstance::Result r2 =
+            singleinstance::acquireOrForward(deadSock, {}, {}, contenderLock2, 350);
+        QCOMPARE(r2, singleinstance::Result::Refused);
+        QVERIFY(!contenderLock2.isLocked());
+    }
+
+    void windowReattachesAndForwardsRightAfterTakeover() {
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-takeover-win-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        QProcess oldDaemon;
+        QProcessEnvironment oldEnv = QProcessEnvironment::systemEnvironment();
+        oldEnv.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("win-takeover-old"));
+        oldDaemon.setProcessEnvironment(oldEnv);
+        oldDaemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrlSock,
+                              QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(oldDaemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrlSock), 3000);
+
+        QProcess newDaemon;
+        const auto cleanupProcs = qScopeGuard([&] {
+            if (oldDaemon.state() != QProcess::NotRunning) {
+                oldDaemon.kill();
+                oldDaemon.waitForFinished(2000);
+            }
+            if (newDaemon.state() != QProcess::NotRunning) {
+                newDaemon.kill();
+                newDaemon.waitForFinished(2000);
+            }
+        });
+
+        DaemonControlClient winClient;
+        int newTabCount = 0;
+        connect(&winClient, &DaemonControlClient::forwardRequest, this,
+                [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                    if (req.value(QStringLiteral("action")).toString() == QLatin1String("new_tab")) ++newTabCount;
+                    winClient.sendForwardResponse(reqId, {{QStringLiteral("ok"), true}});
+                });
+        QVERIFY2(winClient.attach(sock, ctrlSock, false, 1500), qPrintable(winClient.lastError()));
+        QSignalSpy reattachedSpy(&winClient, &DaemonControlClient::reattached);
+
+        // Trigger live takeover to a new build id while window is attached.
+        QProcessEnvironment newEnv = QProcessEnvironment::systemEnvironment();
+        newEnv.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("win-takeover-new"));
+        newDaemon.setProcessEnvironment(newEnv);
+        newDaemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrlSock,
+                              QStringLiteral("--takeover"), QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(newDaemon.waitForStarted(3000));
+        QVERIFY2(oldDaemon.waitForFinished(5000), "old daemon did not exit after handoff");
+
+        // Window must transparently reattach to the new daemon.
+        QTRY_VERIFY_WITH_TIMEOUT(reattachedSpy.count() >= 1, 3000);
+        QVERIFY(winClient.isAttached());
+
+        // Single-instance forwarding must work immediately after takeover.
+        singleinstance::Result fwdRes = singleinstance::Result::NotRunning;
+        QThread* caller = QThread::create([&] {
+            fwdRes = singleinstance::forwardNewTab(ctrlSock, dir.path(), {}, 2000);
+        });
+        caller->start();
+        QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 3000);
+        delete caller;
+        QCOMPARE(fwdRes, singleinstance::Result::Forwarded);
+        QCOMPARE(newTabCount, 1);
+    }
+
+    void namedPaneTargetsWithAndWithoutWindow() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-namedtarget-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty pty;
+        const QString paneUuid = QStringLiteral("11111111-1111-4111-8111-111111111482");
+        pty.setSpawnMetadata(QJsonObject{
+            {QStringLiteral("paneId"), paneUuid},
+            {QStringLiteral("name"), QStringLiteral("worker-alpha")},
+            {QStringLiteral("tabId"), QStringLiteral("tab-1")},
+            {QStringLiteral("tabTitle"), QStringLiteral("SoloTab")},
+            {QStringLiteral("cwd"), dir.path()},
+        });
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                           dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+        const auto cleanupPty = qScopeGuard([&] { pty.closeSession(); });
+
+        auto callCtrl = [&](const QJsonObject& req) -> QJsonObject {
+            QJsonObject resp;
+            QThread* caller = QThread::create([&] { resp = sendIpcSync(ctrlSock, req); });
+            caller->start();
+            QElapsedTimer t;
+            t.start();
+            while (!caller->isFinished() && t.elapsed() < 3000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            caller->wait(1000);
+            delete caller;
+            return resp;
+        };
+
+        // 1. With a window attached: non-UUID targets (including task worker ids
+        //    like "t7q4a.1" known only to Automation) are forwarded to the window.
+        DaemonControlClient winClient;
+        QStringList forwardedTargets;
+        connect(&winClient, &DaemonControlClient::forwardRequest, this,
+                [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                    forwardedTargets << (req.value(QStringLiteral("action")).toString() + QLatin1Char(':') +
+                                         req.value(QStringLiteral("pane_id")).toString());
+                    winClient.sendForwardResponse(
+                        reqId, {{QStringLiteral("ok"), true},
+                                {QStringLiteral("result"), QJsonObject{{QStringLiteral("matched"), true}}}});
+                });
+        QVERIFY2(winClient.attach(sock, ctrlSock, false, 1500), qPrintable(winClient.lastError()));
+
+        const QJsonObject fwdWait = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_agent_status")},
+                                              {QStringLiteral("pane_id"), QStringLiteral("t7q4a.1")},
+                                              {QStringLiteral("status"), QStringLiteral("working")},
+                                              {QStringLiteral("timeout_ms"), 500}});
+        QVERIFY2(fwdWait.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(fwdWait).toJson(QJsonDocument::Compact))));
+        QCOMPARE(fwdWait.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+
+        const QJsonObject fwdSend = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_send_text")},
+                                              {QStringLiteral("pane_id"), QStringLiteral("worker-alpha")},
+                                              {QStringLiteral("text"), QStringLiteral("hi")}});
+        QVERIFY(fwdSend.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(forwardedTargets,
+                 (QStringList{QStringLiteral("wait_agent_status:t7q4a.1"), QStringLiteral("pane_send_text:worker-alpha")}));
+
+        // 2. With no window attached: daemon resolves pane name, short id, and
+        //    single-pane tab title itself, and replies like Automation on no match.
+        winClient.detach();
+        QTRY_VERIFY_WITH_TIMEOUT(!server.hasAttachedWindow(), 2000);
+
+        const QJsonObject stResp = callCtrl({{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                             {QStringLiteral("pane_id"), paneUuid},
+                                             {QStringLiteral("status"), QStringLiteral("working")},
+                                             {QStringLiteral("protocol_version"), 2}});
+        QVERIFY(stResp.value(QStringLiteral("ok")).toBool());
+
+        for (const QString& target : {QStringLiteral("worker-alpha"), QStringLiteral("482"), QStringLiteral("SoloTab")}) {
+            const QJsonObject r = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_agent_status")},
+                                            {QStringLiteral("pane_id"), target},
+                                            {QStringLiteral("status"), QStringLiteral("working")},
+                                            {QStringLiteral("timeout_ms"), 500}});
+            QVERIFY2(r.value(QStringLiteral("ok")).toBool(),
+                     qPrintable(QStringLiteral("target=%1 resp=%2")
+                                    .arg(target, QString::fromUtf8(QJsonDocument(r).toJson(QJsonDocument::Compact)))));
+            QCOMPARE(r.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+        }
+
+        const QJsonObject infoResp = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_sandbox_info")},
+                                               {QStringLiteral("pane_id"), QStringLiteral("worker-alpha")}});
+        QVERIFY(infoResp.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(infoResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane_id")).toString(),
+                 paneUuid);
+
+        const QJsonObject missResp = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_agent_status")},
+                                               {QStringLiteral("pane_id"), QStringLiteral("no-such-pane")},
+                                               {QStringLiteral("status"), QStringLiteral("working")},
+                                               {QStringLiteral("timeout_ms"), 500}});
+        QVERIFY(!missResp.value(QStringLiteral("ok")).toBool());
+        const QString missErr = missResp.value(QStringLiteral("error")).toString();
+        QVERIFY2(missErr.contains(QStringLiteral("no-such-pane")), qPrintable(missErr));
+        QVERIFY2(!missErr.contains(QStringLiteral("Invalid arguments")), qPrintable(missErr));
+    }
+
+    void windowAttachTimeoutRetriesInBackgroundWithoutStealingControlSocket() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-attach-timeout-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        // Briefly stall the daemon's event loop so the initial WindowAttach times out
+        // while the daemon is still alive and owns cortland.sock.
+        QMetaObject::invokeMethod(server.server, [] { QThread::msleep(350); }, Qt::QueuedConnection);
+
+        DaemonControlClient client;
+        QSignalSpy reattachedSpy(&client, &DaemonControlClient::reattached);
+        const bool ok = client.attach(sock, ctrlSock, false, 120);
+        QVERIFY(!ok);
+        QVERIFY(!client.isAttached());
+        QVERIFY(!client.alreadyAttached());
+        QVERIFY2(client.timedOut(), qPrintable(client.lastError()));
+        QVERIFY(DaemonControlClient::isControlSocketAlive(ctrlSock));
+
+        // Do NOT fall back to startLocalIpc(); retry in the background instead.
+        QElapsedTimer nonBlocking;
+        nonBlocking.start();
+        client.startBackgroundAttach(sock, ctrlSock, false);
+        QVERIFY(nonBlocking.elapsed() < 50);
+
+        QTRY_VERIFY_WITH_TIMEOUT(reattachedSpy.count() >= 1, 3000);
+        QVERIFY(client.isAttached());
+        QVERIFY(client.ownsControlSocket());
+        QVERIFY(server.hasAttachedWindow());
+
+        // Daemon still owns cortland.sock and answers ping cleanly.
+        QJsonObject pingResp;
+        QThread* caller = QThread::create([&] {
+            pingResp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("ping")}});
+        });
+        caller->start();
+        QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 3000);
+        delete caller;
+        QVERIFY(pingResp.value(QStringLiteral("ok")).toBool());
     }
 };
 
