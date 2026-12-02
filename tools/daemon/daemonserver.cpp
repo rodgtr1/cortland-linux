@@ -2,6 +2,9 @@
 
 #include "agentstate.h"
 #include "approvals.h"
+#include "config.h"
+#include "panelaunch.h"
+#include "panenames.h"
 #include "ptyprocess.h"
 
 #include <QDateTime>
@@ -686,6 +689,13 @@ void DaemonServer::onAccept() {
             if (errno == EINTR) continue;
             break;
         }
+        struct ucred cred{};
+        socklen_t credLen = sizeof(cred);
+        if (::getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &credLen) != 0 || credLen != sizeof(cred) ||
+            cred.uid != ::getuid()) {
+            ::close(cfd);
+            continue;
+        }
         auto* client = new DaemonClient(cfd, this);
         m_clients.insert(client);
         connect(client, &DaemonClient::frameReceived, this, &DaemonServer::onFrame);
@@ -698,6 +708,7 @@ void DaemonServer::onClientDisconnected(DaemonClient* client) {
     if (!m_clients.remove(client)) return;
     if (m_windowClient == client) {
         m_windowClient = nullptr;
+        m_windowToken.clear();
         failPendingForwards(QStringLiteral("No window attached"), true);
     }
     const QString sid = client->attachedSessionId();
@@ -771,28 +782,91 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     QString sessionId = obj.value(QStringLiteral("sessionId")).toString().trimmed();
     if (sessionId.isEmpty() || m_sessions.contains(sessionId)) sessionId = generateSessionId();
 
-    const QString program = obj.value(QStringLiteral("program")).toString();
+    QString program = obj.value(QStringLiteral("program")).toString();
     QStringList args;
     for (const QJsonValue& v : obj.value(QStringLiteral("args")).toArray()) args << v.toString();
-    const QString cwd = obj.value(QStringLiteral("cwd")).toString();
+    QString cwd = obj.value(QStringLiteral("cwd")).toString();
     QStringList env;
     for (const QJsonValue& v : obj.value(QStringLiteral("env")).toArray()) env << v.toString();
     const int cols = std::max(1, obj.value(QStringLiteral("cols")).toInt(80));
     const int rows = std::max(1, obj.value(QStringLiteral("rows")).toInt(24));
     const int pixelWidth = std::max(0, obj.value(QStringLiteral("pixelWidth")).toInt(0));
     const int pixelHeight = std::max(0, obj.value(QStringLiteral("pixelHeight")).toInt(0));
-    const bool scopedToSelf = obj.value(QStringLiteral("scopedToSelf")).toBool(false);
-    const bool replaceEnv = obj.value(QStringLiteral("replaceEnv")).toBool(false);
+    bool scopedToSelf = obj.value(QStringLiteral("scopedToSelf")).toBool(false);
+    bool replaceEnv = obj.value(QStringLiteral("replaceEnv")).toBool(false);
     const qsizetype replayCap = obj.contains(QStringLiteral("replayCapacity"))
                                     ? qsizetype(std::max<qint64>(0, obj.value(QStringLiteral("replayCapacity")).toInteger(m_defaultReplayCapacity)))
                                     : m_defaultReplayCapacity;
+    QJsonObject meta = obj.value(QStringLiteral("meta")).isObject() ? obj.value(QStringLiteral("meta")).toObject() : QJsonObject{};
+
+    // Step 3 (Remote Attach): when serverPrepare is true, prepare the shell/argv,
+    // environment, control socket path, and bwrap sandbox on the remote host
+    // instead of trusting local laptop paths or environment.
+    if (obj.value(QStringLiteral("serverPrepare")).toBool(false)) {
+        panelaunch::Request req;
+        QString paneId = meta.value(QStringLiteral("paneId")).toString().trimmed();
+        if (paneId.isEmpty()) paneId = obj.value(QStringLiteral("paneId")).toString().trimmed();
+        if (paneId.isEmpty()) {
+            QStringList taken;
+            taken.reserve(m_sessions.size());
+            for (const DaemonSession* s : m_sessions) taken << s->paneId();
+            paneId = panenames::newPaneId(taken);
+        }
+        meta[QStringLiteral("paneId")] = paneId;
+        req.paneId = paneId;
+        if (obj.value(QStringLiteral("argv")).isArray()) {
+            for (const QJsonValue& v : obj.value(QStringLiteral("argv")).toArray()) req.argv << v.toString();
+        } else if (!program.isEmpty()) {
+            req.argv << program;
+            req.argv += args;
+        }
+        req.startDirectory = cwd.isEmpty() ? QDir::homePath() : cwd;
+        // Remote serverPrepare always bases the pane environment on this remote
+        // daemon's own process environment (never a local laptop window's env).
+        req.baseEnv = {};
+        req.extraEnv = env;
+        req.controlSocketPath = m_controlSocketPath;
+        req.sandboxSocketPath = m_sandboxControlSocketPath;
+        req.daemonSocketPath = m_socketPath;
+        const bool defaultSandbox = m_config ? m_config->sandboxEnabled() : false;
+        req.sandboxed = obj.contains(QStringLiteral("sandbox"))
+                            ? obj.value(QStringLiteral("sandbox")).toBool(defaultSandbox)
+                            : meta.value(QStringLiteral("sandbox")).toBool(defaultSandbox);
+        const bool defaultNet = m_config ? m_config->sandboxAllowNetwork() : true;
+        req.sandboxAllowNetwork = obj.contains(QStringLiteral("sandboxAllowNetwork"))
+                                      ? obj.value(QStringLiteral("sandboxAllowNetwork")).toBool(defaultNet)
+                                      : meta.value(QStringLiteral("sandboxAllowNetwork")).toBool(defaultNet);
+        if (obj.value(QStringLiteral("sandboxConfine")).isObject())
+            req.sandboxConfine = obj.value(QStringLiteral("sandboxConfine")).toObject().toVariantMap();
+
+        const panelaunch::Spec spec = panelaunch::buildSpec(panelaunch::configFields(m_config), req);
+        const panelaunch::Result launch = panelaunch::prepare(spec);
+        if (!launch.ok) {
+            client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), launch.error}});
+            return;
+        }
+        program = launch.program;
+        args = launch.args;
+        cwd = launch.workingDirectory;
+        env = launch.mergedEnv;
+        scopedToSelf = launch.scopedToSelf;
+        replaceEnv = true;
+        meta[QStringLiteral("cwd")] = cwd;
+        if (!req.argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(req.argv);
+        const bool isSandboxed = req.sandboxed.value_or(false);
+        meta[QStringLiteral("sandbox")] = isSandboxed;
+        if (isSandboxed) {
+            meta[QStringLiteral("sandboxRoot")] = launch.sandboxRoot;
+            meta[QStringLiteral("sandboxGitCommonDir")] = launch.sandboxGitCommonDir;
+            meta[QStringLiteral("sandboxAllowNetwork")] = launch.sandboxAllowNetwork;
+            meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
+        }
+    }
 
     auto* session = new DaemonSession(replayCap);
     session->id = sessionId;
     session->spawnCwd = cwd;
-    if (obj.value(QStringLiteral("meta")).isObject()) {
-        session->meta = obj.value(QStringLiteral("meta")).toObject();
-    }
+    session->meta = meta;
     session->createdAtMs = QDateTime::currentMSecsSinceEpoch();
     session->lastCols = cols;
     session->lastRows = rows;
@@ -828,11 +902,15 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     reloadOpenTasksFromSessions();
     updateIdleTimer();
 
-    client->sendJson(FrameType::Spawned, {
+    QJsonObject spawnedReply{
         {QStringLiteral("ok"), true},
         {QStringLiteral("sessionId"), sessionId},
         {QStringLiteral("pid"), qint64(session->pty->pid())},
-    });
+    };
+    if (!cwd.isEmpty()) spawnedReply[QStringLiteral("cwd")] = cwd;
+    if (!session->paneId().isEmpty()) spawnedReply[QStringLiteral("paneId")] = session->paneId();
+    if (session->isSandboxed()) spawnedReply[QStringLiteral("sandbox")] = true;
+    client->sendJson(FrameType::Spawned, spawnedReply);
 }
 
 void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload) {

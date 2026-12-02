@@ -39,6 +39,8 @@ public:
     bool ownsControlSocket() const { return m_ownsControlSocket; }
     bool alreadyAttached() const { return m_alreadyAttached; }
     bool timedOut() const { return m_timedOut; }
+    QString windowToken() const { return m_windowToken; }
+    void setWindowToken(const QString& token) { m_windowToken = token; }
     QJsonObject snapshot() const { return m_snapshot; }
     QString lastError() const { return m_lastError; }
 
@@ -102,10 +104,12 @@ private:
     bool m_sessionAutoApprove = false;
     bool m_reconnectInFlight = false;
     bool m_restarting = false;
+    bool m_remoteReconnectHooked = false;
     uint64_t m_asyncGen = 0;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
     QString m_daemonSocketPath;
     QString m_controlSocketPath;
+    QString m_windowToken;
     QString m_lastError;
     QJsonObject m_snapshot;
     QByteArray m_inbuf;

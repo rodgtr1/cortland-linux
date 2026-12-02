@@ -646,7 +646,7 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, const QString& err) {
     const PendingLaunch pending = m_pendingLaunch.value_or(PendingLaunch{});
     m_pendingLaunch.reset();
 
-    if (isVersionMismatch) {
+    if (isVersionMismatch || DaemonPty::isRemoteMode()) {
         qWarning("cortlandd: %s", qPrintable(err));
         cortlandd::logMessage(QStringLiteral("terminalview"), err);
         attachBackend(nullptr);
@@ -705,7 +705,52 @@ void TerminalView::start() {
         connect(daemon, &DaemonPty::attached, this, [this, daemon] { onDaemonAttached(daemon); });
         connect(daemon, &DaemonPty::attachFailed, this,
                 [this, daemon, targetSid](const QString& err) { onDaemonAttachFailed(daemon, targetSid, err); });
+        connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
+            if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
+        });
         daemon->attachAsync(targetSid, m_cols, m_rows, pxW, pxH);
+        emit runningChanged();
+        emit gridChanged();
+        return;
+    }
+
+    if (DaemonPty::isRemoteMode()) {
+        m_connecting = true;
+        auto* daemon = new DaemonPty(this);
+        daemon->setServerPrepare(true);
+        QJsonObject spawnOpts;
+        spawnOpts[QStringLiteral("sandbox")] = m_sandboxed;
+        spawnOpts[QStringLiteral("sandboxAllowNetwork")] = m_sandboxAllowNetwork;
+        if (!m_sandboxConfine.isEmpty())
+            spawnOpts[QStringLiteral("sandboxConfine")] = QJsonObject::fromVariantMap(m_sandboxConfine);
+        daemon->setServerSpawnOptions(spawnOpts);
+        QJsonObject meta;
+        if (!m_paneId.isEmpty()) meta[QStringLiteral("paneId")] = m_paneId;
+        if (!m_tabId.isEmpty()) meta[QStringLiteral("tabId")] = m_tabId;
+        if (!m_startDirectory.isEmpty()) meta[QStringLiteral("cwd")] = m_startDirectory;
+        if (!m_paneName.isEmpty()) meta[QStringLiteral("name")] = m_paneName;
+        if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
+        if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
+        if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+        meta[QStringLiteral("sandbox")] = m_sandboxed;
+        daemon->setSpawnMetadata(meta);
+        attachBackend(daemon);
+        connect(daemon, &DaemonPty::started, this, [this, daemon] { onDaemonStarted(daemon); });
+        connect(daemon, &DaemonPty::startFailed, this,
+                [this, daemon](const QString& err) { onDaemonStartFailed(daemon, err); });
+        connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
+            if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
+        });
+        QString prog;
+        QStringList args;
+        if (!m_argv.isEmpty()) {
+            prog = m_argv.first();
+            args = m_argv.mid(1);
+        } else if (!m_command.isEmpty()) {
+            prog = QStringLiteral("/bin/sh");
+            args = {QStringLiteral("-c"), m_command};
+        }
+        daemon->startAsync(prog, args, m_startDirectory, m_environment, m_cols, m_rows, pxW, pxH);
         emit runningChanged();
         emit gridChanged();
         return;

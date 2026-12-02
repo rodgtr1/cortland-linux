@@ -585,3 +585,288 @@ frames (`kProtocolVersion` remains `2`):
     against the new daemon on `"cortlandd upgrading"` (or reconnect on EOF
     during takeover) so a lead waiting on workers survives an upgrade without
     failing.
+
+---
+
+# Milestone 3 (Step 3): Remote Attach
+
+Step 3 lets a Cortland GUI window on a laptop attach to a `cortlandd` running on
+another machine (home server, build box, VM) so coding agents run there and keep
+working when the laptop closes or switches networks.
+
+## Threat Model & Security
+
+`cortlandd.sock` and `cortland.sock` grant full command execution as the owning
+user (spawning shells/agents, injecting keystrokes, resolving edit approvals).
+Remote attach must never weaken that boundary:
+
+| Threat | Mitigation |
+|---|---|
+| **Unauthenticated network exposure** | `cortlandd` **never** listens on TCP or any network address. All remote access travels over an authenticated, encrypted byte-stream transport the user already trusts (v1: SSH, including Tailscale SSH; future: an E2E-encrypted relay). |
+| **Privilege escalation / cross-user access on remote host** | Remote `cortlandd.sock` lives in a `0700` directory with mode `0600`. `DaemonServer::onAccept()` verifies `SO_PEERCRED` (`cred.uid == getuid()`) on every connection (matching `IpcServer`), so only processes authenticated as the same remote user via SSH can connect. |
+| **Local sandboxed pane reaching a remote daemon** | The local window does **not** bind a local TCP port or a local Unix socket file for the remote tunnel. `RemoteTransport` bridges each virtual channel over an anonymous `socketpair(AF_UNIX, SOCK_STREAM \| SOCK_NONBLOCK \| SOCK_CLOEXEC, 0)` inside the window process. There is no filesystem path, no loopback port, and no inherited fd for a local `bwrap` sandbox to discover or connect to. |
+| **Remote sandboxed pane escaping to remote `cortlandd`** | Remote panes are prepared on the remote host by `cortlandd` via `panelaunch::buildSpec` + `panelaunch::prepare`. Sandboxed remote panes get the remote `cortland-sandbox.sock` bind-mounted at `CORTLAND_SOCKET_PATH`, the remote `cortlandd.sock` masked with `--ro-bind /dev/null`, and `CORTLAND_DAEMON_SOCKET` / `CORTLAND_DAEMON_BIN` unset—identical to local sandboxing. |
+| **Host-key spoofing / MITM / interactive hangs** | The SSH transport runs with `-o BatchMode=yes` (respecting the user's `~/.ssh/config`, `known_hosts`, and `ssh-agent`). Unknown host keys or missing auth fail immediately with the SSH error text rather than bypassing verification or hanging on a non-TTY prompt. |
+| **Argument injection via host names** | Host names are validated (`sshhosts::isPlausibleHost` or `user@host` with safe characters, never starting with `-`) and passed after `--` to `ssh`, never interpolated through a local shell. |
+| **Accidental local fallback / local state clobbering** | A remote window never falls back to an in-process `IpcServer` or local `Pty` on disconnect, never writes `~/.config/cortland/approval-mode`, never refreshes local agent hooks, and never overwrites local `session.json`. |
+| **Remote `SCM_RIGHTS` / takeover abuse** | `--takeover` is never initiated over a remote transport, and `cortlandd --bridge` only forwards byte streams (never ancillary `SCM_RIGHTS` fds). |
+
+## (a) Transport Architecture (v1 SSH & Future Relay)
+
+Remote attach uses a **transport-agnostic multiplexed byte stream** between the
+local Cortland window (`RemoteTransport`) and a remote stdio bridge
+(`cortlandd --bridge`):
+
+```text
+  Local Cortland Window                       Remote Machine (same user)
+  ┌─────────────────────────┐                 ┌──────────────────────────────┐
+  │ DaemonControlClient     │                 │                              │
+  │ DaemonPty (pane 1..N)   │                 │  cortlandd --bridge (stdio)  │
+  │   │  anonymous          │   SSH stdin/    │    │  AF_UNIX (0600,         │
+  │   ▼  socketpair()       │ ◄── stdout ───► │    ▼  SO_PEERCRED uid check) │
+  │ RemoteTransport (mux)   │   (1 SSH conn)  │  cortlandd (cortlandd.sock)  │
+  └─────────────────────────┘                 │    └── PTYs, hooks, tasks    │
+                                              └──────────────────────────────┘
+```
+
+### Why `cortlandd --bridge` over stdio instead of `ssh -L`?
+
+1. **Works everywhere SSH works:** does not require `AllowStreamLocalForwarding`
+   on the SSH server and does not need the client to guess the remote
+   `$XDG_RUNTIME_DIR` or UID.
+2. **Single SSH connection:** one TCP connection, one authentication, and one
+   keepalive carries the control channel plus all pane PTY streams—no
+   `ControlMaster` temp sockets and no per-pane SSH handshakes.
+3. **Auto-starts `cortlandd`:** `cortlandd --bridge` ensures `cortlandd` is
+   running on the remote host before opening channels, avoiding races with the
+   30 s idle timeout.
+4. **Zero local listening sockets:** the client uses anonymous `socketpair()`
+   fds internally, so local sandboxed panes have nothing to reach.
+5. **Ready for a future paid relay (`monetization.md`):** a future Cortland
+   Remote relay (or Tailscale-free E2E-encrypted transport) simply provides the
+   same bidirectional byte stream to `RemoteTransport` (via a helper command or
+   in-process E2E-encrypted stream) without changing `cortlandd`, `DaemonPty`,
+   `DaemonControlClient`, or the wire protocol.
+
+### Stdio Mux Framing (`cortlandd --bridge`)
+
+Every packet over stdin/stdout uses a 9-byte header:
+
+```text
++-------------------+------------------+------------+----------------------+
+| length (uint32 BE)| channel (uint32) | op (uint8) | payload (length - 5) |
++-------------------+------------------+------------+----------------------+
+```
+
+- `length`: `5 + payload.size()`, bounded at 16 MiB.
+- `channel`: client-assigned `uint32` channel id (`0` for transport-level
+  `Ping`/`Pong`).
+- `op`:
+  - `0x01 Open` (C → S): empty payload (**carries no path**). Opens a local
+    `AF_UNIX` connection strictly to the bridge's own `cortlandd.sock` (never
+    `cortland.sock`, any other socket, or a client-supplied path), auto-starting
+    `cortlandd` if needed.
+  - `0x02 OpenAck` (S → C): `uint8 ok` (`1`/`0`) + optional UTF-8 error.
+  - `0x03 Data` (bidirectional): raw `cortlandd` wire bytes for `channel`
+    (opaque to the bridge; payload bytes are never interpreted or inspected by
+    the bridge).
+  - `0x04 Close` (bidirectional): close `channel` cleanly.
+  - `0x05 Ping` / `0x06 Pong` (bidirectional, `channel == 0`): 8-byte payload
+    for fast stall/wake detection and RTT measurement.
+  - `0x07 Notice` (S → C, `channel == 0`): UTF-8 warning from the remote bridge
+    (e.g. systemd lingering disabled on the remote host), displayed once by the
+    window.
+
+When SSH exits or stdin hits EOF, `cortlandd --bridge` closes its local sockets
+to `cortlandd.sock` and exits cleanly; `cortlandd` and all remote sessions keep
+running untouched.
+
+### SSH Command (v1)
+
+```text
+ssh -T -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+    -o ConnectTimeout=10 -- <host> <remote_bin> --bridge
+```
+
+Custom transports (e.g. a future relay helper or test harness) can supply an
+explicit `command = [...]` argv list speaking the same stdio mux protocol.
+
+## (b) Window Model & Choosing a Remote Host
+
+- **One window = one daemon:** a Cortland window is bound to either the local
+  daemon or one remote host (never mixing local and remote panes in one window).
+  Each remote host opens its own window with:
+  - Window title `Cortland — <name>` and a distinct remote host pill/badge in
+    the tab bar so local and remote windows are never confused.
+  - Its own per-target single-instance lock (`~/.local/state/cortland/remote-<hash>.lock`),
+    so launching `cortland --remote buildbox` again raises/opens a tab on that
+    window without touching the local Cortland window.
+  - No writes to the local `session.json`; remote sessions are discovered live
+    from the remote `cortlandd` via `reconcileOrphanSessions` on attach.
+- **How a remote is chosen:**
+  1. **CLI:** `cortland --remote <name-or-host>` (matches a `[[remote.hosts]]`
+     `name`, an `~/.ssh/config` alias, or a direct `user@host`).
+  2. **`config.toml` (all keys optional, Mac-compatible):**
+     ```toml
+     [[remote.hosts]]
+     name = "buildbox"
+     transport = "ssh"          # default "ssh"; also "command" (for relay/tests)
+     host = "buildbox"          # SSH host, user@host, or ~/.ssh/config alias
+     # remote_bin = "cortlandd" # optional remote binary path
+     # command = [...]          # when transport = "command"
+     ```
+  3. **Command palette:** **Connect to Remote Host…** lists configured
+     `[[remote.hosts]]` and `~/.ssh/config` hosts and spawns a new
+     `cortland --remote <name>` window. (The existing SSH hosts sidebar is left
+     untouched in this step; removing it is MASTER-PLAN item 11.)
+
+## (c) Window-Only Features & Graceful Degradation
+
+| Feature | Behavior in a Remote Window (Step 3a) |
+|---|---|
+| Terminal panes, splits, tabs, replay, reopen | **Works fully** (via remote `cortlandd`). |
+| Agents panel (states, timestamps, telemetry, tasks, worker badges, `Ctrl+Shift+J`, desktop notifications) | **Works fully** (pushed via `StateEvent` from remote `cortlandd`). |
+| Edit approvals (`show_diff` with `old`/`new`) | **Works fully** (`old` and `new` travel inline in the approval event; Accept/Reject resolves on remote `cortlandd`). |
+| `cortland-ctl`, hooks, tasks, agent mail, `worktree_*` CLI | **Works fully** inside remote panes against remote `cortlandd`. |
+| File tree, Search, Quick Open | **Degraded:** disabled in remote windows with a clear empty-state message (*"Not available in remote windows — files live on `<host>`"*). Never shows laptop files. |
+| Built-in Editor & `show_diff` open-file (empty `old` & `new`) | **Degraded:** local file open is disabled in remote windows and returns a clear error/notice; `show_diff` approvals still work. |
+| Git panel, Changes pane, Turn snapshots (`TurnCoordinator`), Worktrees sidebar | **Degraded:** `TurnCoordinator` is disabled so it never snapshots local paths; sidebar panels show the remote-unavailable notice. |
+| Session Recall | **Degraded:** disabled in remote windows (remote agent logs live on `<host>`). |
+| File / image drops | **Degraded:** local temp-image drops are disabled in remote windows (remote agents cannot read laptop `/tmp`); plain text paste works normally. |
+
+Bringing File Tree, Git, Changes, and Editor to remote windows via remote
+filesystem/git RPCs is deferred to a follow-up (Step 3b).
+
+## (d) Connection Loss, Reconnect & Laptop Sleep
+
+1. **Detection:** OpenSSH `ServerAliveInterval=15` × `ServerAliveCountMax=3`
+   plus mux-level `Ping`/`Pong` (every 10 s, 15 s timeout) detect dead links
+   and laptop sleep/wake quickly.
+2. **While disconnected:**
+   - The window displays a persistent banner: *"Disconnected from `<host>` —
+     reconnecting… Keystrokes are ignored until reconnected."* with a
+     **Reconnect Now** action.
+   - Keystrokes typed while disconnected are **dropped** (never buffered across
+     a disconnect or sleep, so stale input is never replayed into an agent
+     minutes later).
+   - Open panes stay visible with their last screen contents (never closed,
+     never marked exited, never falling back to a local `Pty` or local
+     `IpcServer`).
+3. **Reconnect & stale-attach takeover:**
+   - `RemoteTransport` retries with capped exponential backoff (1 s → 2 s → 4 s
+     → 8 s → 15 s → 30 s) indefinitely while the window is open, or immediately
+     when the user clicks **Reconnect Now**.
+   - **Stale attach after sleep:** when a laptop sleeps, the old remote bridge's
+     connection to `cortlandd` may linger for minutes until `sshd` notices,
+     which would otherwise reject the reconnecting window with
+     `alreadyAttached`. To handle this, `WindowAttachAck` returns a random
+     `windowToken`; when the same window reconnects, it passes that
+     `windowToken` in `WindowAttach`, and `cortlandd` closes the stale
+     attachment and replaces it seamlessly (while a *different* window without
+     the matching token is still refused with `alreadyAttached: true`).
+   - Once the bridge is back, `DaemonControlClient` re-sends `WindowAttach`
+     (with its saved `windowToken`) to hydrate fresh agent states, telemetry,
+     tasks, and pending approvals.
+   - Each live `DaemonPty` re-attaches to its `sessionId` (replaying output
+     produced while the laptop was closed, resetting the local VT before replay
+     so output is clean and duplicate-free) and `reconcileOrphanSessions` opens
+     any new headless sessions spawned remotely while disconnected.
+
+## (e) Version Skew Handling
+
+`--takeover` cannot run remotely. Remote attach distinguishes protocol version
+from `buildId`:
+
+- **Incompatible protocol version** (remote rejects `Hello` with `ok == 0`, or
+  remote reports protocol `< 2` / legacy v1): refuse to attach, never touch or
+  kill the remote daemon, and show a clear error banner naming both protocol
+  versions and telling the user to upgrade `cortlandd` on `<host>`.
+- **Same protocol version (`2`), different `buildId`:** **allowed** without
+  running `--takeover`. Because v2 additions are backward-compatible optional
+  JSON fields, the window attaches normally and logs/shows a non-blocking notice
+  if `buildId` differs. If a remote v2 daemon is too old to support
+  `WindowAttach` (Step-1 v2 returning `Error: unknown frame type`), the window
+  surfaces a clear upgrade notice instead of falling back to a local
+  `IpcServer`.
+
+## (f) Remote Installation & Auto-Start
+
+- `cortlandd` (plus `cortland-ctl` / `cortland-agent-status` for agent hooks)
+  must already be installed on the remote host (on `PATH`, or pointed to by
+  `remote_bin` in `config.toml`). Cortland never uploads binaries over SSH.
+  Note that `cortlandd` links only `Qt6::Core` and `libghostty-vt`—no Wayland
+  or GUI libraries are required on a headless server.
+- Auto-start is automatic: `cortlandd --bridge` starts `cortlandd` on the remote
+  host if its socket is not yet listening. When running on the default user
+  socket, it prefers `systemd-run --user --unit=cortlandd ...` so `cortlandd`
+  runs in the user's systemd manager scope rather than inside the SSH session
+  scope (falling back to detached `fork` + `setsid` + double-fork when
+  `systemd-run` is unavailable or fails). If `cortlandd` is missing on the
+  remote (`exit 127` / `command not found`), the window shows a clear
+  installation hint.
+- **Systemd lingering on the remote host:** when the last SSH session ends,
+  `systemd-logind` may tear down `/run/user/<uid>` (removing `cortlandd.sock`)
+  and stop user processes if lingering is disabled (`KillUserProcesses=yes` or
+  no linger). On startup, `cortlandd --bridge` checks
+  `loginctl show-user <user> -p Linger` and, if lingering is off (`Linger=no`),
+  emits a `Notice` frame so the window warns the user once:
+  *"Lingering is off on `<host>`; sessions may stop when SSH disconnects.
+  Enable with: `loginctl enable-linger`."*
+
+## (g) Latency & Flow Control
+
+- **Input:** `DaemonPty::write()` sends raw `Input` frames asynchronously over
+  the persistent mux stream with no per-keystroke round-trip. (No predictive
+  local echo in v1, since agent TUIs like Claude Code/Codex/Pi manage their own
+  input line and cursor.)
+- **Output:** `cortlandd --bridge` forwards channel output in 16–32 KiB chunks
+  round-robin across channels so a noisy build pane cannot starve keystrokes or
+  `StateEvent`s on other channels. `TerminalView` coalesces redraws to the
+  display refresh rate.
+- **Replay:** initial 4 MiB ring-buffer replay streams asynchronously off the UI
+  thread while the pane displays `"Connecting…"`.
+
+## (h) `cortland-ctl`, Hooks & Sandboxes Inside Remote Panes
+
+Remote panes are spawned on the remote host using `Spawn` with
+`serverPrepare: true` (additive optional field on protocol v2 `Spawn`):
+
+- Instead of sending local laptop paths, local `$SHELL`, or local `bwrap`
+  arguments, the remote window sends `{serverPrepare: true, cwd?, argv?,
+  sandbox?, sandboxAllowNetwork?, cols, rows, pixelWidth, pixelHeight, meta?}`.
+- `cortlandd` runs `panelaunch::buildSpec` + `panelaunch::prepare` on the
+  remote host using the remote user's `config.toml`, `$HOME`, `$SHELL`,
+  `m_controlSocketPath`, `m_sandboxControlSocketPath`, `m_socketPath`, and
+  `bwrap`.
+- `WindowAttach` adds optional `remote: true` so a remote window does not
+  overwrite the remote daemon's `m_windowEnv` with the laptop's environment.
+- Inside remote panes, `CORTLAND_SOCKET_PATH` points directly to the remote
+  `cortland.sock` (or `cortland-sandbox.sock` when sandboxed), so agent hooks,
+  `cortland-ctl`, `cortland-mcp`, and `cortland-api` work natively on the remote
+  host even while the laptop is closed.
+- In remote mode, `DaemonPty` never reads local `/proc/<pid>` (since `pid`
+  belongs to the remote host); working directory and titles come from OSC 7 /
+  OSC 0/2 and daemon metadata.
+
+## Proposed Sub-Steps
+
+- **Step 3a (this pass):**
+  1. `SO_PEERCRED` uid verification on `DaemonServer::onAccept()`.
+  2. `cortlandd --bridge` stdio multiplexer with remote auto-start.
+  3. Additive v2 protocol support: `Spawn` `serverPrepare: true` and
+     `WindowAttach` `remote: true`.
+  4. `RemoteTransport` client (SSH + custom `command` transport, anonymous
+     `socketpair` channels, `Ping`/`Pong`, exponential-backoff reconnect).
+  5. `DaemonPty`, `DaemonControlClient`, `SessionStore`, `main.cpp`, and QML
+     integration (`--remote`, `[[remote.hosts]]`, Command Palette entry, remote
+     window title/badge, disconnected/reconnect banner, no local `/proc` reads,
+     no remote `--takeover`, no local fallback, graceful degradation of
+     local-only panels).
+  6. Automated tests covering: attach via `RemoteTransport` + `cortlandd --bridge`,
+     output/input round-trip, disconnect and reconnect, protocol version
+     mismatch and `buildId` skew, and sandbox isolation (local and remote).
+- **Step 3b (follow-up):**
+  - Remote filesystem/git RPCs for File Tree, Search, Git Panel, Changes/Diffs,
+    and built-in Editor.
+  - E2E-encrypted relay transport (for Cortland Remote).
+  - Removing the legacy SSH hosts sidebar (MASTER-PLAN item 11).

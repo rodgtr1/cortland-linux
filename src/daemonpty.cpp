@@ -1,6 +1,7 @@
 #include "daemonpty.h"
 
 #include "ptyprocess.h"
+#include "remotetransport.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -36,6 +37,7 @@ namespace {
 QString g_socketPathOverride;
 QString g_controlSocketPathOverride;
 bool g_autoStartEnabled = true;
+std::atomic<RemoteTransport*> g_remoteTransport{nullptr};
 QMutex g_takeoverMutex;
 QSet<QPair<QString, QString>> g_failedTakeovers;
 std::atomic<int> g_ioTimeoutMs{5000};
@@ -133,6 +135,21 @@ int connectUnixSocket(const QString& path, int& outErrno, int timeoutMs = 1000,
         }
     }
     return fd;
+}
+
+int connectDaemonFd(const QString& path, int& outErrno, int timeoutMs = 1000,
+                    const std::atomic<bool>* cancel = nullptr, QString* remoteErr = nullptr) {
+    if (RemoteTransport* rt = g_remoteTransport.load(std::memory_order_acquire)) {
+        outErrno = 0;
+        QString err;
+        const int fd = rt->openChannel(timeoutMs, &err, cancel);
+        if (fd < 0) {
+            outErrno = ECONNREFUSED;
+            if (remoteErr) *remoteErr = err;
+        }
+        return fd;
+    }
+    return connectUnixSocket(path, outErrno, timeoutMs, cancel);
 }
 
 void closeInheritedFdsForDaemon(bool keepStderr) {
@@ -475,9 +492,11 @@ ConnectResult connectAndHandshakeWorker(const QString& sock, const QString& ctrl
                                         uint32_t protocolVersion, int ioTimeoutMs,
                                         const std::atomic<bool>* cancel = nullptr) {
     ConnectResult res;
+    const bool remote = g_remoteTransport.load(std::memory_order_acquire) != nullptr;
     int err = 0;
-    int fd = connectUnixSocket(sock, err, std::min(ioTimeoutMs, 2000), cancel);
-    if (fd < 0 && !isCancelled(cancel) && allowAutoStart && autoStartEnabled) {
+    QString remoteErr;
+    int fd = connectDaemonFd(sock, err, std::min(ioTimeoutMs, 2000), cancel, &remoteErr);
+    if (fd < 0 && !remote && !isCancelled(cancel) && allowAutoStart && autoStartEnabled) {
         if (bin.isEmpty()) {
             res.error = QStringLiteral("cortlandd binary not found");
             return res;
@@ -495,8 +514,10 @@ ConnectResult connectAndHandshakeWorker(const QString& sock, const QString& ctrl
         }
     }
     if (fd < 0) {
-        res.error = QStringLiteral("cannot connect to cortlandd at %1: %2")
-                        .arg(sock, QString::fromLocal8Bit(std::strerror(err)));
+        res.error = !remoteErr.isEmpty()
+                        ? remoteErr
+                        : QStringLiteral("cannot connect to cortlandd at %1: %2")
+                              .arg(sock, QString::fromLocal8Bit(std::strerror(err)));
         return res;
     }
     OwnedFd owned(fd);
@@ -506,6 +527,12 @@ ConnectResult connectAndHandshakeWorker(const QString& sock, const QString& ctrl
         res.legacyDaemon = hs.legacyDaemon;
         res.versionMismatch = hs.versionMismatch;
         res.error = hs.error;
+        return res;
+    }
+    if (remote) {
+        res.ok = true;
+        res.fd = std::move(owned);
+        res.inbuf = std::move(inbuf);
         return res;
     }
     bool failedBefore = false;
@@ -631,12 +658,34 @@ QString DaemonPty::controlSocketPathOverride() { return g_controlSocketPathOverr
 
 void DaemonPty::setControlSocketPathOverride(const QString& path) { g_controlSocketPathOverride = path; }
 
+RemoteTransport* DaemonPty::remoteTransport() { return g_remoteTransport.load(std::memory_order_acquire); }
+
+void DaemonPty::setRemoteTransport(RemoteTransport* transport) {
+    g_remoteTransport.store(transport, std::memory_order_release);
+}
+
+bool DaemonPty::isRemoteMode() { return g_remoteTransport.load(std::memory_order_acquire) != nullptr; }
+
 bool DaemonPty::ensureDaemonRunningCancellable(const QString& socketPathOverride,
                                                const QString& controlSocketOverride,
                                                const QString& daemonBinOverride,
                                                bool allowAutoStart,
                                                QString* error,
                                                const std::atomic<bool>* cancel) {
+    if (RemoteTransport* rt = g_remoteTransport.load(std::memory_order_acquire)) {
+        if (!rt->isConnected()) {
+            if (error) *error = rt->lastError().isEmpty() ? QStringLiteral("remote transport not connected") : rt->lastError();
+            return false;
+        }
+        QString rErr;
+        const int fd = rt->openChannel(2000, &rErr, cancel);
+        if (fd < 0) {
+            if (error) *error = rErr;
+            return false;
+        }
+        ::close(fd);
+        return true;
+    }
     const QString sock = socketPathOverride.isEmpty() ? cortlandd::defaultSocketPath() : socketPathOverride;
     int err = 0;
     int fd = connectUnixSocket(sock, err, 500, cancel);
@@ -709,11 +758,15 @@ QString DaemonPty::daemonBinaryPath() {
 
 DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
     DaemonProbeResult res;
+    const bool remote = isRemoteMode();
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     int err = 0;
-    const int fd = connectUnixSocket(sock, err);
+    QString remoteErr;
+    const int fd = connectDaemonFd(sock, err, remote ? 5000 : 1000, nullptr, &remoteErr);
     if (fd < 0) {
-        if (err != ENOENT && err != ECONNREFUSED) {
+        if (!remoteErr.isEmpty()) {
+            res.error = remoteErr;
+        } else if (err != ENOENT && err != ECONNREFUSED) {
             res.error = QStringLiteral("cannot connect to cortlandd at %1: %2")
                             .arg(sock, QString::fromLocal8Bit(std::strerror(err)));
         }
@@ -728,7 +781,7 @@ DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
     res.legacyV1 = hs.legacyDaemon;
     res.error = hs.error;
     if (hs.legacyDaemon) {
-        res.legacySessionCount = queryLegacyV1SessionCount(sock);
+        if (!remote) res.legacySessionCount = queryLegacyV1SessionCount(sock);
         cortlandd::logMessage(QStringLiteral("cortland"),
                               QStringLiteral("detected legacy v1 cortlandd on %1 with %2 sessions")
                                   .arg(sock)
@@ -747,6 +800,10 @@ void DaemonPty::resetTakeoverStateForTest() {
 }
 
 bool DaemonPty::takeoverDaemon(const QString& socketPathOverride, QString* error) {
+    if (isRemoteMode()) {
+        if (error) *error = QStringLiteral("cannot run --takeover on a remote daemon");
+        return false;
+    }
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     return takeoverDaemonImpl(sock, g_controlSocketPathOverride, daemonBinaryPath(), cortlandd::buildId(), error,
                               nullptr);
@@ -755,11 +812,15 @@ bool DaemonPty::takeoverDaemon(const QString& socketPathOverride, QString* error
 bool DaemonPty::killAllSessions(const QString& socketPathOverride, QString* error) {
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     int err = 0;
-    const int fd = connectUnixSocket(sock, err);
+    QString remoteErr;
+    const int fd = connectDaemonFd(sock, err, 2000, nullptr, &remoteErr);
     if (fd < 0) {
         // Daemon not running: nothing to kill.
-        if (err == ENOENT || err == ECONNREFUSED) return true;
-        if (error) *error = QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
+        if (!isRemoteMode() && (err == ENOENT || err == ECONNREFUSED)) return true;
+        if (error)
+            *error = !remoteErr.isEmpty()
+                         ? remoteErr
+                         : QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
         return false;
     }
     QByteArray inbuf;
@@ -785,10 +846,14 @@ bool DaemonPty::killSession(const QString& sessionId, const QString& socketPathO
     if (sessionId.isEmpty()) return true;
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     int err = 0;
-    const int fd = connectUnixSocket(sock, err);
+    QString remoteErr;
+    const int fd = connectDaemonFd(sock, err, 2000, nullptr, &remoteErr);
     if (fd < 0) {
-        if (err == ENOENT || err == ECONNREFUSED) return true;
-        if (error) *error = QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
+        if (!isRemoteMode() && (err == ENOENT || err == ECONNREFUSED)) return true;
+        if (error)
+            *error = !remoteErr.isEmpty()
+                         ? remoteErr
+                         : QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
         return false;
     }
     QByteArray inbuf;
@@ -814,9 +879,13 @@ bool DaemonPty::listSessions(QJsonArray& out, const QString& socketPathOverride,
     out = {};
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     int err = 0;
-    const int fd = connectUnixSocket(sock, err);
+    QString remoteErr;
+    const int fd = connectDaemonFd(sock, err, 2000, nullptr, &remoteErr);
     if (fd < 0) {
-        if (error) *error = QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
+        if (error)
+            *error = !remoteErr.isEmpty()
+                         ? remoteErr
+                         : QStringLiteral("cannot connect to cortlandd: %1").arg(QString::fromLocal8Bit(std::strerror(err)));
         return false;
     }
     QByteArray inbuf;
@@ -895,19 +964,32 @@ bool DaemonPty::start(const QString& program, const QStringList& args, const QSt
     if (!connectAndHandshake(true)) return false;
 
     QJsonObject req;
-    req[QStringLiteral("program")] = program;
-    req[QStringLiteral("args")] = QJsonArray::fromStringList(args);
-    req[QStringLiteral("cwd")] = workingDirectory;
-    // Send the GUI's complete merged environment so children inherit the
-    // current GUI session's PATH, SSH_AUTH_SOCK, WAYLAND_DISPLAY, DISPLAY, etc.,
-    // not cortlandd's potentially stale startup environment.
-    req[QStringLiteral("env")] = QJsonArray::fromStringList(Pty::buildEnvironment(environment));
-    req[QStringLiteral("replaceEnv")] = true;
+    if (m_serverPrepare || isRemoteMode()) {
+        req[QStringLiteral("serverPrepare")] = true;
+        if (!program.isEmpty()) {
+            QStringList argv{program};
+            argv += args;
+            req[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+        }
+        if (!workingDirectory.isEmpty()) req[QStringLiteral("cwd")] = workingDirectory;
+        if (!environment.isEmpty()) req[QStringLiteral("env")] = QJsonArray::fromStringList(environment);
+        for (auto it = m_serverSpawnOpts.constBegin(); it != m_serverSpawnOpts.constEnd(); ++it)
+            req[it.key()] = it.value();
+    } else {
+        req[QStringLiteral("program")] = program;
+        req[QStringLiteral("args")] = QJsonArray::fromStringList(args);
+        req[QStringLiteral("cwd")] = workingDirectory;
+        // Send the GUI's complete merged environment so children inherit the
+        // current GUI session's PATH, SSH_AUTH_SOCK, WAYLAND_DISPLAY, DISPLAY, etc.,
+        // not cortlandd's potentially stale startup environment.
+        req[QStringLiteral("env")] = QJsonArray::fromStringList(Pty::buildEnvironment(environment));
+        req[QStringLiteral("replaceEnv")] = true;
+        req[QStringLiteral("scopedToSelf")] = m_scoped;
+    }
     req[QStringLiteral("cols")] = cols;
     req[QStringLiteral("rows")] = rows;
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
-    req[QStringLiteral("scopedToSelf")] = m_scoped;
     if (!m_spawnMeta.isEmpty()) req[QStringLiteral("meta")] = m_spawnMeta;
 
     if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req), std::min(ioTimeoutMs(), 2000))) {
@@ -1017,16 +1099,29 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
     const int timeoutMs = ioTimeoutMs();
 
     QJsonObject req;
-    req[QStringLiteral("program")] = program;
-    req[QStringLiteral("args")] = QJsonArray::fromStringList(args);
-    req[QStringLiteral("cwd")] = workingDirectory;
-    req[QStringLiteral("env")] = QJsonArray::fromStringList(Pty::buildEnvironment(environment));
-    req[QStringLiteral("replaceEnv")] = true;
+    if (m_serverPrepare || isRemoteMode()) {
+        req[QStringLiteral("serverPrepare")] = true;
+        if (!program.isEmpty()) {
+            QStringList argv{program};
+            argv += args;
+            req[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+        }
+        if (!workingDirectory.isEmpty()) req[QStringLiteral("cwd")] = workingDirectory;
+        if (!environment.isEmpty()) req[QStringLiteral("env")] = QJsonArray::fromStringList(environment);
+        for (auto it = m_serverSpawnOpts.constBegin(); it != m_serverSpawnOpts.constEnd(); ++it)
+            req[it.key()] = it.value();
+    } else {
+        req[QStringLiteral("program")] = program;
+        req[QStringLiteral("args")] = QJsonArray::fromStringList(args);
+        req[QStringLiteral("cwd")] = workingDirectory;
+        req[QStringLiteral("env")] = QJsonArray::fromStringList(Pty::buildEnvironment(environment));
+        req[QStringLiteral("replaceEnv")] = true;
+        req[QStringLiteral("scopedToSelf")] = m_scoped;
+    }
     req[QStringLiteral("cols")] = cols;
     req[QStringLiteral("rows")] = rows;
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
-    req[QStringLiteral("scopedToSelf")] = m_scoped;
     if (!m_spawnMeta.isEmpty()) req[QStringLiteral("meta")] = m_spawnMeta;
     const QByteArray spawnFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req);
 
@@ -1315,6 +1410,26 @@ void DaemonPty::beginReconnect() {
     m_reconnecting = true;
     m_reconnectDeadline.start();
     m_reconnectBackoffMs = 20;
+    if (RemoteTransport* rt = remoteTransport()) {
+        // Remote mode: drop any buffered input and wait for RemoteTransport::connected()
+        // rather than timing out after 5s during laptop sleep.
+        m_reconnectPendingInput.clear();
+        if (!m_remoteReconnectHooked) {
+            m_remoteReconnectHooked = true;
+            connect(rt, &RemoteTransport::connected, this, [this] {
+                if (m_reconnecting && !m_exited && !m_closingSession) attemptReconnect();
+            });
+        }
+        if (rt->isConnected()) {
+            if (!m_reconnectTimer) {
+                m_reconnectTimer = new QTimer(this);
+                m_reconnectTimer->setSingleShot(true);
+                connect(m_reconnectTimer, &QTimer::timeout, this, &DaemonPty::attemptReconnect);
+            }
+            m_reconnectTimer->start(m_reconnectBackoffMs);
+        }
+        return;
+    }
     if (!m_reconnectTimer) {
         m_reconnectTimer = new QTimer(this);
         m_reconnectTimer->setSingleShot(true);
@@ -1325,6 +1440,8 @@ void DaemonPty::beginReconnect() {
 
 void DaemonPty::attemptReconnect() {
     if (!m_reconnecting || m_reconnectInFlight || m_exited || m_closingSession) return;
+    const bool remote = isRemoteMode();
+    if (remote && !remoteTransport()->isConnected()) return;
     m_reconnectInFlight = true;
     const QString sock = socketPath();
     const QString sid = m_sessionId;
@@ -1334,7 +1451,7 @@ void DaemonPty::attemptReconnect() {
     const int pxW = m_lastPixelWidth;
     const int pxH = m_lastPixelHeight;
     const pid_t fallbackPid = m_pid;
-    const int timeoutMs = std::min(2000, ioTimeoutMs());
+    const int timeoutMs = std::min(remote ? 5000 : 2000, ioTimeoutMs());
 
     if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
     const uint64_t gen = ++m_asyncGen;
@@ -1347,11 +1464,12 @@ void DaemonPty::attemptReconnect() {
     req[QStringLiteral("rows")] = rows;
     req[QStringLiteral("pixelWidth")] = pxW;
     req[QStringLiteral("pixelHeight")] = pxH;
-    req[QStringLiteral("replay")] = false;
+    // Remote reconnect replays output produced while the laptop was closed.
+    req[QStringLiteral("replay")] = remote;
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req);
 
     auto* watcher = new QFutureWatcher<ReconnectResult>(this);
-    connect(watcher, &QFutureWatcher<ReconnectResult>::finished, this, [this, watcher, gen] {
+    connect(watcher, &QFutureWatcher<ReconnectResult>::finished, this, [this, watcher, gen, remote] {
         watcher->deleteLater();
         m_reconnectInFlight = false;
         ReconnectResult res = watcher->result();
@@ -1362,12 +1480,13 @@ void DaemonPty::attemptReconnect() {
             m_inbuf = std::move(res.inbuf);
             m_pid = res.pid;
             m_reconnecting = false;
+            if (remote) emit reconnectedWithReplay();
             startAsyncIO();
             if (m_lastCols != res.initialCols || m_lastRows != res.initialRows ||
                 m_lastPixelWidth != res.initialPixelWidth || m_lastPixelHeight != res.initialPixelHeight) {
                 sendAsync(cortlandd::encodeResize(m_lastCols, m_lastRows, m_lastPixelWidth, m_lastPixelHeight));
             }
-            if (!m_reconnectPendingInput.isEmpty()) {
+            if (!remote && !m_reconnectPendingInput.isEmpty()) {
                 const QByteArray queued = std::move(m_reconnectPendingInput);
                 m_reconnectPendingInput.clear();
                 sendAsync(cortlandd::encodeFrame(cortlandd::FrameType::Input, queued));
@@ -1383,6 +1502,18 @@ void DaemonPty::attemptReconnect() {
             cortlandd::logMessage(QStringLiteral("daemonpty"),
                                   QStringLiteral("reconnect rejected for %1: %2").arg(m_sessionId, res.reason));
             emit finished(-1);
+            return;
+        }
+        if (remote) {
+            if (remoteTransport() && remoteTransport()->isConnected()) {
+                m_reconnectBackoffMs = std::min(m_reconnectBackoffMs * 2, 1000);
+                if (!m_reconnectTimer) {
+                    m_reconnectTimer = new QTimer(this);
+                    m_reconnectTimer->setSingleShot(true);
+                    connect(m_reconnectTimer, &QTimer::timeout, this, &DaemonPty::attemptReconnect);
+                }
+                m_reconnectTimer->start(m_reconnectBackoffMs);
+            }
             return;
         }
         if (m_reconnectDeadline.elapsed() < kReconnectTimeoutMs) {
@@ -1407,11 +1538,11 @@ void DaemonPty::attemptReconnect() {
         out.initialPixelHeight = pxH;
         out.pid = fallbackPid;
         int err = 0;
-        const int fd = connectUnixSocket(sock, err, 500, cancel.get());
+        const int fd = connectDaemonFd(sock, err, std::min(timeoutMs, 2000), cancel.get());
         if (fd < 0) return out;
         OwnedFd owned(fd);
         QByteArray inbuf;
-        const HandshakeInfo hs = performHandshake(owned.get(), inbuf, protoVer, std::min(timeoutMs, 1000), cancel.get());
+        const HandshakeInfo hs = performHandshake(owned.get(), inbuf, protoVer, std::min(timeoutMs, 2000), cancel.get());
         if (!hs.ok) return out;
         if (!writeAllSyncFd(owned.get(), attachFrame, timeoutMs, cancel.get())) return out;
         cortlandd::Frame reply;
@@ -1495,13 +1626,19 @@ void DaemonPty::write(const QByteArray& data) { write(data.constData(), size_t(d
 
 void DaemonPty::write(const char* data, size_t len) {
     if (len == 0) return;
+    if (m_reconnecting && isRemoteMode()) {
+        // Drop keystrokes typed while a remote window is disconnected so stale
+        // input is never replayed into an agent minutes later.
+        return;
+    }
     if (m_connecting || m_reconnecting) {
         if (m_reconnectPendingInput.size() + qsizetype(len) <= kMaxPendingWrite)
             m_reconnectPendingInput.append(data, qsizetype(len));
         return;
     }
     if (m_fd < 0) return;
-    if (!sendAsync(cortlandd::encodeFrame(cortlandd::FrameType::Input, data, qsizetype(len))) && m_reconnecting) {
+    if (!sendAsync(cortlandd::encodeFrame(cortlandd::FrameType::Input, data, qsizetype(len))) && m_reconnecting &&
+        !isRemoteMode()) {
         if (m_reconnectPendingInput.size() + qsizetype(len) <= kMaxPendingWrite)
             m_reconnectPendingInput.append(data, qsizetype(len));
     }
@@ -1560,12 +1697,17 @@ void DaemonPty::closeSocket() {
     m_outboxOffset = 0;
 }
 
-pid_t DaemonPty::foregroundPgrp() const { return ptyutil::foregroundPgrpForPid(m_pid); }
+pid_t DaemonPty::foregroundPgrp() const {
+    if (isRemoteMode()) return -1;
+    return ptyutil::foregroundPgrpForPid(m_pid);
+}
 
 QString DaemonPty::foregroundWorkingDirectory() const {
+    if (isRemoteMode()) return {};
     return ptyutil::workingDirectoryForPgrp(foregroundPgrp(), m_pid);
 }
 
 QString DaemonPty::foregroundProcessName() const {
+    if (isRemoteMode()) return {};
     return ptyutil::processNameForPgrp(foregroundPgrp(), m_pid);
 }

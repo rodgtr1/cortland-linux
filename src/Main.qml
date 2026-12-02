@@ -11,7 +11,10 @@ ApplicationWindow {
     minimumWidth: 400
     minimumHeight: 240
     visible: true
-    title: currentGrid && currentGrid.title.length > 0 ? currentGrid.title + " - Cortland" : "Cortland"
+    title: {
+        const base = remoteHelper.isRemote ? ("Cortland — " + remoteHelper.hostName) : "Cortland"
+        return currentGrid && currentGrid.title.length > 0 ? currentGrid.title + " - " + base : base
+    }
     // Transparent only when the config asks for translucency, so Hyprland's
     // own opacity rules aren't doubled by default.
     color: config.opacity < 1 ? "transparent" : appTheme.background
@@ -293,6 +296,7 @@ ApplicationWindow {
     }
 
     function saveSession() {
+        if (remoteHelper.isRemote) return
         if (config.restoreSession && (!launch.scripted || launch.sessionTest)) session.save(sessionState())
     }
 
@@ -356,19 +360,29 @@ ApplicationWindow {
             win.legacyDaemonDetected = true
             win.reopenNoticePersistent = true
             win.reopenNotice = daemonCheck.notice || ""
+        } else if (daemonCheck.buildMismatch && daemonCheck.notice) {
+            win.reopenNotice = daemonCheck.notice
+        }
+        if (remoteHelper.isRemote && remoteHelper.notice.length > 0 && win.reopenNotice.length === 0) {
+            win.reopenNoticePersistent = true
+            win.reopenNotice = remoteHelper.notice
         }
         const explicitFresh = launch.command.length > 0 || launch.directory.length > 0
-        const skipRestore = explicitFresh || (launch.scripted && !launch.sessionTest)
+        const skipRestore = remoteHelper.isRemote || explicitFresh || (launch.scripted && !launch.sessionTest)
         const claimed = (!skipRestore && config.restoreSession) ? restoreSession() : []
         if (explicitFresh)
             openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
         if (!win.legacyDaemonDetected)
             reopenOrphanSessions(claimed)
         if (tabs.count === 0)
-            openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
+            openTab(null,
+                    launch.directory.length > 0 ? launch.directory
+                                                : (remoteHelper.isRemote ? "" : expandHome(config.defaultCwd)),
+                    launch.command)
     }
 
     function quitPromptForCurrentState() {
+        if (remoteHelper.isRemote) return ""
         let daemonCount = 0
         let localRunning = []
         let unsaved = []
@@ -494,6 +508,38 @@ ApplicationWindow {
                 Layout.preferredWidth: rail.width + (win.sidebarVisible ? win.sidebarWidth : 0)
                 Layout.fillHeight: true
                 color: appTheme.mantle
+            }
+            Rectangle {
+                visible: remoteHelper.isRemote
+                Layout.preferredHeight: 36
+                Layout.preferredWidth: remoteBadgeRow.implicitWidth + 20
+                color: appTheme.mantle
+                Rectangle {
+                    anchors.centerIn: parent
+                    height: 22
+                    width: remoteBadgeRow.implicitWidth + 14
+                    radius: 11
+                    color: remoteHelper.connected ? appTheme.surface0 : appTheme.error
+                    border.color: remoteHelper.connected ? appTheme.accent : appTheme.error
+                    Row {
+                        id: remoteBadgeRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        Rectangle {
+                            width: 7
+                            height: 7
+                            radius: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: remoteHelper.connected ? appTheme.success : appTheme.background
+                        }
+                        Text {
+                            text: remoteHelper.hostName
+                            color: remoteHelper.connected ? appTheme.foreground : appTheme.background
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                }
             }
             TabStrip {
                 Layout.fillWidth: true
@@ -799,6 +845,12 @@ ApplicationWindow {
             { title: qsTr("Stop All Sessions"), shortcut: "", icon: icon.close,
               run: () => win.stopAllSessions() }
         ]
+        for (const rh of remoteHelper.availableHosts()) {
+            const target = rh.name
+            list.push({ title: qsTr("Connect to Remote Host: %1").arg(target),
+                        shortcut: rh.detail || "", icon: icon.hosts,
+                        run: () => remoteHelper.openRemoteWindow(target) })
+        }
         // Linux addition: the desktop integrations, where any apply.
         if (integrations.anyAvailable)
             list.push({ title: qsTr("Set Up Desktop Integrations"), shortcut: "", icon: icon.gear,
@@ -1099,6 +1151,61 @@ ApplicationWindow {
         preferences.open()
     }
 
+    Connections {
+        target: remoteHelper
+        function onNoticeChanged(msg) {
+            if (msg && msg.length > 0) {
+                win.reopenNoticePersistent = true
+                win.reopenNotice = msg
+            }
+        }
+    }
+
+    Rectangle {
+        id: remoteDisconnectBanner
+        visible: remoteHelper.isRemote && !remoteHelper.connected
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: 44
+        z: 60
+        width: Math.min(remoteDisconnectRow.implicitWidth + 28, win.width - 32)
+        height: remoteDisconnectRow.implicitHeight + 16
+        radius: Math.min(8, appTheme.radius)
+        color: appTheme.mantle
+        border.color: appTheme.error
+        Row {
+            id: remoteDisconnectRow
+            anchors.centerIn: parent
+            spacing: 12
+            Label {
+                text: qsTr("Disconnected from %1 — reconnecting… Keystrokes are ignored until reconnected.")
+                          .arg(remoteHelper.hostName)
+                color: appTheme.foreground
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                width: Math.min(implicitWidth, win.width - 180)
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Rectangle {
+                width: reconnectBtnLabel.implicitWidth + 16
+                height: 24
+                radius: 4
+                color: appTheme.accent
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                    id: reconnectBtnLabel
+                    anchors.centerIn: parent
+                    text: qsTr("Reconnect Now")
+                    color: appTheme.accentForeground
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: remoteHelper.reconnectNow() }
+            }
+        }
+    }
+
     Rectangle {
         id: reopenBanner
         visible: win.reopenNotice.length > 0
@@ -1223,14 +1330,16 @@ ApplicationWindow {
     Connections {
         target: Qt.application
         function onAboutToQuit() {
-            if (!config.keepRunningOnQuit) {
-                for (let i = 0; i < grids.count; ++i) {
-                    const g = grids.itemAt(i)
-                    if (g) g.closeAllSessions()
+            if (!remoteHelper.isRemote) {
+                if (!config.keepRunningOnQuit) {
+                    for (let i = 0; i < grids.count; ++i) {
+                        const g = grids.itemAt(i)
+                        if (g) g.closeAllSessions()
+                    }
+                    win.stopAllSessions()
+                } else {
+                    win.closeIdleSessions()
                 }
-                win.stopAllSessions()
-            } else {
-                win.closeIdleSessions()
             }
             win.saveSession()
             if (win.recordsCosts) automation.recordAllCosts()

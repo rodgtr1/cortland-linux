@@ -14,6 +14,7 @@
 
 class QSocketNotifier;
 class QTimer;
+class RemoteTransport;
 
 struct DaemonProbeResult {
     bool running = false;
@@ -71,7 +72,13 @@ public:
     QString lastError() const { return m_lastError; }
     void setSpawnMetadata(const QJsonObject& meta) { m_spawnMeta = meta; }
     QJsonObject spawnMetadata() const { return m_spawnMeta; }
+    void setServerPrepare(bool on) { m_serverPrepare = on; }
+    void setServerSpawnOptions(const QJsonObject& opts) { m_serverSpawnOpts = opts; }
     void setProtocolVersionForTest(uint32_t v) { m_protocolVersion = v; }
+
+    static RemoteTransport* remoteTransport();
+    static void setRemoteTransport(RemoteTransport* transport);
+    static bool isRemoteMode();
 
     static QString socketPath();
     static void setSocketPathOverride(const QString& path);
@@ -112,6 +119,7 @@ signals:
     void startFailed(const QString& error);
     void attached();
     void attachFailed(const QString& error);
+    void reconnectedWithReplay();
 
 private:
     bool connectAndHandshake(bool allowAutoStart);
@@ -139,6 +147,8 @@ private:
     bool m_connecting = false;
     bool m_reconnecting = false;
     bool m_reconnectInFlight = false;
+    bool m_serverPrepare = false;
+    bool m_remoteReconnectHooked = false;
     uint64_t m_asyncGen = 0;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
     uint32_t m_protocolVersion = cortlandd::kProtocolVersion;
@@ -149,6 +159,7 @@ private:
     QString m_sessionId;
     QString m_lastError;
     QJsonObject m_spawnMeta;
+    QJsonObject m_serverSpawnOpts;
     QJsonObject m_attachedAgentState;
     QByteArray m_inbuf;
     QByteArray m_outbox;

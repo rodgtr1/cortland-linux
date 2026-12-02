@@ -1,5 +1,6 @@
 // cortlandd: per-user persistent PTY daemon for Cortland.
 
+#include "daemonbridge.h"
 #include "daemonserver.h"
 
 #include <QCommandLineParser>
@@ -53,7 +54,12 @@ int main(int argc, char* argv[]) {
     QCommandLineOption configOpt(QStringLiteral("config"),
                                  QStringLiteral("Config file path (config.toml)."),
                                  QStringLiteral("path"));
-    parser.addOptions({socketOpt, idleOpt, replayOpt, exitedTtlOpt, takeoverOpt, controlSocketOpt, noControlSocketOpt, configOpt});
+    QCommandLineOption bridgeOpt(QStringLiteral("bridge"),
+                                 QStringLiteral("Run as a stdio multiplexer bridging stdin/stdout to cortlandd.sock."));
+    QCommandLineOption noLingerCheckOpt(QStringLiteral("no-linger-check"),
+                                        QStringLiteral("Skip systemd loginctl linger check in --bridge mode."));
+    parser.addOptions({socketOpt, idleOpt, replayOpt, exitedTtlOpt, takeoverOpt, controlSocketOpt, noControlSocketOpt,
+                       configOpt, bridgeOpt, noLingerCheckOpt});
     parser.process(app);
 
     const QString defaultDaemonSock = cortlandd::defaultSocketPath();
@@ -74,6 +80,11 @@ int main(int argc, char* argv[]) {
         }
     }
     const QString configPath = parser.isSet(configOpt) ? parser.value(configOpt) : qEnvironmentVariable("CORTLAND_CONFIG_FILE");
+
+    if (parser.isSet(bridgeOpt)) {
+        return cortlandd::runBridge(socketPath, controlSocketPath, configPath, customDaemonSock,
+                                    parser.isSet(noLingerCheckOpt));
+    }
 
     int idleMs = cortlandd::kDefaultIdleTimeoutMs;
     if (parser.isSet(idleOpt)) {

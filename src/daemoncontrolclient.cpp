@@ -1,6 +1,7 @@
 #include "daemoncontrolclient.h"
 
 #include "daemonpty.h"
+#include "remotetransport.h"
 
 #include <QFile>
 #include <QFutureWatcher>
@@ -177,6 +178,7 @@ struct ControlAttachResult {
     OwnedControlFd fd;
     QByteArray inbuf;
     QJsonObject snapshot;
+    QString windowToken;
     bool alreadyAttached = false;
     bool timedOut = false;
     QString error;
@@ -184,17 +186,29 @@ struct ControlAttachResult {
 
 ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, const QString& controlSocketPath,
                                                bool sessionAutoApprove, const QStringList& windowEnv,
-                                               const QJsonObject& initialTasks, int timeoutMs,
-                                               const std::atomic<bool>* cancel = nullptr) {
+                                               const QJsonObject& initialTasks, const QString& windowToken,
+                                               int timeoutMs, const std::atomic<bool>* cancel = nullptr) {
     ControlAttachResult res;
     const int budget = std::max(100, timeoutMs);
     QElapsedTimer clock;
     clock.start();
     auto remaining = [&] { return std::max(1, budget - int(clock.elapsed())); };
 
+    const bool remote = DaemonPty::isRemoteMode();
     QString connErr;
     bool stepTimedOut = false;
-    const int rawFd = connectUnixBounded(daemonSocketPath, remaining(), connErr, &stepTimedOut, cancel);
+    int rawFd = -1;
+    if (remote) {
+        RemoteTransport* rt = DaemonPty::remoteTransport();
+        if (!rt || !rt->isConnected()) {
+            res.error = (rt && !rt->lastError().isEmpty()) ? rt->lastError()
+                                                           : QStringLiteral("remote transport is not connected");
+            return res;
+        }
+        rawFd = rt->openChannel(remaining(), &connErr, cancel);
+    } else {
+        rawFd = connectUnixBounded(daemonSocketPath, remaining(), connErr, &stepTimedOut, cancel);
+    }
     if (rawFd < 0) {
         res.timedOut = stepTimedOut;
         res.error = connErr;
@@ -227,15 +241,19 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
 
     // 2. WindowAttach with bounded timeout.
     QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove}};
-    if (!controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
-    req[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(windowEnv);
-    if (initialTasks.value(QStringLiteral("tasks")).isArray() &&
-        !initialTasks.value(QStringLiteral("tasks")).toArray().isEmpty()) {
-        req[QStringLiteral("initialTasks")] = initialTasks.value(QStringLiteral("tasks")).toArray();
-    }
-    if (initialTasks.value(QStringLiteral("parentOf")).isObject() &&
-        !initialTasks.value(QStringLiteral("parentOf")).toObject().isEmpty()) {
-        req[QStringLiteral("initialParentOf")] = initialTasks.value(QStringLiteral("parentOf")).toObject();
+    if (remote) req[QStringLiteral("remote")] = true;
+    if (!windowToken.isEmpty()) req[QStringLiteral("windowToken")] = windowToken;
+    if (!remote && !controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
+    if (!remote) {
+        req[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(windowEnv);
+        if (initialTasks.value(QStringLiteral("tasks")).isArray() &&
+            !initialTasks.value(QStringLiteral("tasks")).toArray().isEmpty()) {
+            req[QStringLiteral("initialTasks")] = initialTasks.value(QStringLiteral("tasks")).toArray();
+        }
+        if (initialTasks.value(QStringLiteral("parentOf")).isObject() &&
+            !initialTasks.value(QStringLiteral("parentOf")).toObject().isEmpty()) {
+            req[QStringLiteral("initialParentOf")] = initialTasks.value(QStringLiteral("parentOf")).toObject();
+        }
     }
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, req);
     if (!writeAllFdCancellable(owned.get(), attachFrame, remaining(), cancel))
@@ -254,13 +272,14 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
         res.alreadyAttached = ackObj.value(QStringLiteral("already_attached")).toBool(false);
         return fail(ackObj.value(QStringLiteral("error")).toString(QStringLiteral("WindowAttach rejected")));
     }
-    if (!ackObj.value(QStringLiteral("ownsControlSocket")).toBool(false))
+    if (!remote && !ackObj.value(QStringLiteral("ownsControlSocket")).toBool(false))
         return fail(QStringLiteral("cortlandd does not own control socket"));
 
     res.ok = true;
     res.fd = std::move(owned);
     res.inbuf = std::move(inbuf);
     res.snapshot = ackObj.value(QStringLiteral("snapshot")).toObject();
+    res.windowToken = ackObj.value(QStringLiteral("windowToken")).toString();
     return res;
 }
 
@@ -293,7 +312,7 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
     ControlAttachResult res = performControlAttachWorker(daemonSocketPath, controlSocketPath, sessionAutoApprove,
-                                                         windowEnv, initTasks, timeoutMs, nullptr);
+                                                         windowEnv, initTasks, m_windowToken, timeoutMs, nullptr);
     if (!res.ok) {
         m_alreadyAttached = res.alreadyAttached;
         m_timedOut = res.timedOut;
@@ -305,6 +324,7 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     m_inbuf = std::move(res.inbuf);
     m_attached = true;
     m_ownsControlSocket = true;
+    if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
     m_snapshot = std::move(res.snapshot);
     startAsyncIO();
     return true;
@@ -504,6 +524,23 @@ void DaemonControlClient::beginReconnect() {
     m_attached = false;
     m_reconnectDeadline.start();
     m_reconnectBackoffMs = 30;
+    if (RemoteTransport* rt = DaemonPty::remoteTransport()) {
+        if (!m_remoteReconnectHooked) {
+            m_remoteReconnectHooked = true;
+            connect(rt, &RemoteTransport::connected, this, [this] {
+                if (!m_detaching && !m_attached) attemptReconnect();
+            });
+        }
+        if (rt->isConnected()) {
+            if (!m_reconnectTimer) {
+                m_reconnectTimer = new QTimer(this);
+                m_reconnectTimer->setSingleShot(true);
+                connect(m_reconnectTimer, &QTimer::timeout, this, &DaemonControlClient::attemptReconnect);
+            }
+            m_reconnectTimer->start(m_reconnectBackoffMs);
+        }
+        return;
+    }
     if (!m_reconnectTimer) {
         m_reconnectTimer = new QTimer(this);
         m_reconnectTimer->setSingleShot(true);
@@ -551,6 +588,7 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
     const bool sessionAutoApprove = m_sessionAutoApprove;
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
+    const QString token = m_windowToken;
 
     auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
     connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen] {
@@ -568,6 +606,7 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
             m_alreadyAttached = false;
             m_timedOut = false;
             m_lastError.clear();
+            if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
             m_snapshot = std::move(res.snapshot);
             startAsyncIO();
             emit reattached(m_snapshot);
@@ -580,20 +619,22 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
         emit restartFinished(false);
     });
     watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, ctrlOverride, bin, autoStart, sessionAutoApprove,
-                                          windowEnv, initTasks, timeoutMs, cancel]() -> ControlAttachResult {
+                                          windowEnv, initTasks, token, timeoutMs, cancel]() -> ControlAttachResult {
         QString err;
         if (!DaemonPty::ensureDaemonRunningCancellable(daemonSock, ctrlOverride, bin, autoStart, &err, cancel.get())) {
             ControlAttachResult out;
             out.error = err.isEmpty() ? QStringLiteral("failed to restart cortlandd") : err;
             return out;
         }
-        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, timeoutMs,
-                                          cancel.get());
+        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
+                                          timeoutMs, cancel.get());
     }));
 }
 
 void DaemonControlClient::attemptReconnect() {
     if (m_detaching || m_reconnectInFlight || m_restarting) return;
+    const bool remote = DaemonPty::isRemoteMode();
+    if (remote && !DaemonPty::remoteTransport()->isConnected()) return;
     m_reconnectInFlight = true;
     if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
     const uint64_t gen = ++m_asyncGen;
@@ -605,9 +646,10 @@ void DaemonControlClient::attemptReconnect() {
     const bool sessionAutoApprove = m_sessionAutoApprove;
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
+    const QString token = m_windowToken;
 
     auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
-    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen] {
+    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen, remote] {
         watcher->deleteLater();
         m_reconnectInFlight = false;
         ControlAttachResult res = watcher->result();
@@ -622,6 +664,7 @@ void DaemonControlClient::attemptReconnect() {
             m_alreadyAttached = false;
             m_timedOut = false;
             m_lastError.clear();
+            if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
             m_snapshot = std::move(res.snapshot);
             startAsyncIO();
             if (m_reconnectTimer) {
@@ -644,6 +687,18 @@ void DaemonControlClient::attemptReconnect() {
             emit disconnected();
             return;
         }
+        if (remote) {
+            if (DaemonPty::remoteTransport() && DaemonPty::remoteTransport()->isConnected()) {
+                m_reconnectBackoffMs = std::min(1000, m_reconnectBackoffMs * 2);
+                if (!m_reconnectTimer) {
+                    m_reconnectTimer = new QTimer(this);
+                    m_reconnectTimer->setSingleShot(true);
+                    connect(m_reconnectTimer, &QTimer::timeout, this, &DaemonControlClient::attemptReconnect);
+                }
+                m_reconnectTimer->start(m_reconnectBackoffMs);
+            }
+            return;
+        }
         if (m_reconnectDeadline.elapsed() >= m_reconnectTimeoutMs) {
             if (!m_controlSocketPath.isEmpty() && isControlSocketAlive(m_controlSocketPath)) {
                 // Daemon still owns the live control socket; keep retrying in the
@@ -664,9 +719,9 @@ void DaemonControlClient::attemptReconnect() {
         m_reconnectBackoffMs = std::min(500, m_reconnectBackoffMs * 2);
         if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
     });
-    watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks,
-                                          cancel]() -> ControlAttachResult {
-        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, 500,
-                                          cancel.get());
+    watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
+                                          remote, cancel]() -> ControlAttachResult {
+        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
+                                          remote ? 2000 : 500, cancel.get());
     }));
 }

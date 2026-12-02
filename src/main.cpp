@@ -1,6 +1,7 @@
 // Cortland: a terminal built for AI agents.
 
 #include <QCommandLineParser>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QSaveFile>
@@ -32,6 +33,7 @@
 #include "config.h"
 #include "daemoncontrolclient.h"
 #include "daemonpty.h"
+#include "remotetransport.h"
 #include "desktop.h"
 #include "droppaths.h"
 #include "editor/editordocument.h"
@@ -120,7 +122,10 @@ int main(int argc, char* argv[]) {
     QCommandLineOption scriptOpt("script", "Drive the window with a test script (developer option).", "file");
     QCommandLineOption hooksOpt("install-agent-hooks",
                                 "Install Cortland's hooks for each agent CLI found (claude, codex, pi, agy), then exit.");
-    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt});
+    QCommandLineOption remoteOpt("remote",
+                                 "Connect this window to a remote cortlandd host (config name, SSH alias, or user@host).",
+                                 "host");
+    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt});
 
     // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
     // everything after -e is the command, never Cortland's own options, so
@@ -158,14 +163,29 @@ int main(int argc, char* argv[]) {
         }
         return failures ? 1 : 0;
     }
+    const QString remoteTarget = parser.value(remoteOpt).trimmed();
+    const bool isRemote = !remoteTarget.isEmpty();
+    QString remoteInstanceSock;
+    if (isRemote) {
+        const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");
+        const QString base = xdg.isEmpty() ? QStringLiteral("/tmp/cortland-%1").arg(quint64(::getuid()))
+                                           : (xdg + QStringLiteral("/cortland"));
+        const QByteArray hash =
+            QCryptographicHash::hash(remoteTarget.toUtf8(), QCryptographicHash::Sha256).toHex().left(12);
+        remoteInstanceSock = QDir::cleanPath(base + QStringLiteral("/remote-%1.sock").arg(QString::fromLatin1(hash)));
+    }
+
     // One Cortland per socket: with one already running (or starting up), this
     // launch forwards a new tab and exits (singleinstance.h). Scripted runs
-    // always stand alone in their own temp socket dir.
+    // always stand alone in their own temp socket dir. Remote windows use a
+    // per-host lock/socket so each remote host gets its own single window.
     singleinstance::InstanceLock instanceLock;
     if (!parser.isSet(scriptOpt)) {
-        const QString path = qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH")
-                                 ? qEnvironmentVariable("CORTLAND_SOCKET_PATH")
-                                 : QDir::homePath() + "/.config/cortland/cortland.sock";
+        const QString path = isRemote
+                                 ? remoteInstanceSock
+                                 : (qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH")
+                                        ? qEnvironmentVariable("CORTLAND_SOCKET_PATH")
+                                        : QDir::homePath() + "/.config/cortland/cortland.sock");
         switch (singleinstance::acquireOrForward(path, parser.value(dirOpt), command, instanceLock)) {
         case singleinstance::Result::Forwarded: return 0;
         case singleinstance::Result::Refused: return 1;
@@ -183,7 +203,7 @@ int main(int argc, char* argv[]) {
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
     // At launch, bring existing integrations up to this build (never create one)
     // and keep optional skills in sync with [skills] in config.toml.
-    if (!parser.isSet(scriptOpt)) {
+    if (!parser.isSet(scriptOpt) && !isRemote) {
         agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
         agentInstaller.refresh();
         QObject::connect(&config, &Config::changed, &agentInstaller, [&] {
@@ -245,34 +265,73 @@ int main(int argc, char* argv[]) {
     }
     const QString resolvedControlSock =
         socketPath.isEmpty() ? cortlandd::defaultControlSocketPath(QString()) : socketPath;
-    Automation::setSocketPath(resolvedControlSock);
+    if (!isRemote) Automation::setSocketPath(resolvedControlSock);
     const QString daemonSock = cortlandd::resolveSocketPath(resolvedControlSock);
-    DaemonPty::setSocketPathOverride(daemonSock);
-    DaemonPty::setControlSocketPathOverride(resolvedControlSock);
+    if (!isRemote) {
+        DaemonPty::setSocketPathOverride(daemonSock);
+        DaemonPty::setControlSocketPathOverride(resolvedControlSock);
+    }
+
+    std::unique_ptr<RemoteTransport> remoteTransport;
+    if (isRemote) {
+        const RemoteHostSpec spec = RemoteTransport::resolveHost(remoteTarget, config.remoteHosts());
+        remoteTransport = std::make_unique<RemoteTransport>(spec);
+        QString remoteErr;
+        if (!remoteTransport->start(10000, &remoteErr)) {
+            cortlandd::logMessage(QStringLiteral("cortland"),
+                                  QStringLiteral("remote connect to %1 failed: %2").arg(remoteTarget, remoteErr));
+            fprintf(stderr, "cortland: failed to connect to remote host '%s': %s\n", qPrintable(remoteTarget),
+                    qPrintable(remoteErr));
+            return 1;
+        }
+        DaemonPty::setRemoteTransport(remoteTransport.get());
+    }
 
     // Try attaching to cortlandd's window control channel (Milestone 2): when
     // cortlandd owns the control socket, the GUI acts as a client of daemon
     // state and does not bind IpcServer in-process. If cortlandd is unavailable,
     // legacy v1, or Step-1 v2 (rejects WindowAttach), fall back cleanly to
-    // binding IpcServer in-process.
+    // binding IpcServer in-process (local mode only — never in remote mode).
     DaemonControlClient daemonControl;
-    daemonControl.setInitialTasksProvider([&automation] { return automation.exportTasksState(); });
+    if (!isRemote) {
+        daemonControl.setInitialTasksProvider([&automation] { return automation.exportTasksState(); });
+    }
     std::unique_ptr<IpcServer> localServer;
     std::unique_ptr<IpcServer> localSandboxServer;
+    std::unique_ptr<IpcServer> remoteRaiseServer;
 
-    const QVariantMap daemonCheck = session.checkDaemonOnStartup(daemonSock);
+    if (isRemote && !remoteInstanceSock.isEmpty() && !parser.isSet(scriptOpt)) {
+        remoteRaiseServer = std::make_unique<IpcServer>(remoteInstanceSock);
+        QObject::connect(remoteRaiseServer.get(), &IpcServer::request, &automation,
+                         [&automation](IpcConnection* conn, const QByteArray& raw) {
+                             const QJsonObject obj = QJsonDocument::fromJson(raw).object();
+                             if (obj.value(QStringLiteral("action")).toString() != QLatin1String("new_tab")) {
+                                 conn->reply({{QStringLiteral("ok"), false},
+                                              {QStringLiteral("error"),
+                                               QStringLiteral("only new_tab is accepted on remote window socket")}});
+                                 return;
+                             }
+                             automation.handle(conn, raw);
+                         });
+        remoteRaiseServer->listen();
+    }
+
+    const QVariantMap daemonCheck = session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
     bool daemonOwnsControl = false;
     if (!daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
-        DaemonPty::ensureDaemonRunning(daemonSock);
-        daemonOwnsControl = daemonControl.attach(daemonSock, resolvedControlSock, desk.sessionAutoApprove(), 1000);
+        if (!isRemote) DaemonPty::ensureDaemonRunning(daemonSock);
+        daemonOwnsControl = daemonControl.attach(isRemote ? QString() : daemonSock,
+                                                 isRemote ? QString() : resolvedControlSock,
+                                                 desk.sessionAutoApprove(), isRemote ? 5000 : 1000);
         if (!daemonOwnsControl) {
             if (daemonControl.alreadyAttached()) {
                 cortlandd::logMessage(QStringLiteral("cortland"),
                                       QStringLiteral("exiting: another Cortland window is already attached to cortlandd"));
                 fprintf(stderr, "cortland: another Cortland window is already attached\n");
+                DaemonPty::setRemoteTransport(nullptr);
                 return 1;
             }
-            if (daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
+            if (!isRemote && daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
                 cortlandd::logMessage(
                     QStringLiteral("cortland"),
                     QStringLiteral("WindowAttach timed out against live cortlandd; retrying in background"));
@@ -280,14 +339,16 @@ int main(int argc, char* argv[]) {
                 daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
             } else {
                 cortlandd::logMessage(QStringLiteral("cortland"),
-                                      QStringLiteral("falling back to in-process control socket (%1)")
-                                          .arg(daemonControl.lastError()));
+                                      QStringLiteral("%1 (%2)")
+                                          .arg(isRemote ? QStringLiteral("remote WindowAttach failed")
+                                                        : QStringLiteral("falling back to in-process control socket"),
+                                               daemonControl.lastError()));
             }
         }
     }
 
     auto startLocalIpc = [&] {
-        if (localServer) return;
+        if (isRemote || localServer) return;
         desk.setRemoteMode(false);
         desk.setRemoteResolver(nullptr);
         localServer = std::make_unique<IpcServer>(resolvedControlSock);
@@ -325,7 +386,7 @@ int main(int argc, char* argv[]) {
         });
         QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation, hydrateSnapshot);
         QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &automation, [&] {
-            if (daemonControl.alreadyAttached()) return;
+            if (isRemote || daemonControl.alreadyAttached()) return;
             if (DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
                 daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
                 return;
@@ -443,17 +504,19 @@ int main(int argc, char* argv[]) {
     // Turn snapshots: each pane's working tree as its agent starts a turn,
     // for the changes pane's This turn / This session scopes and Rewind.
     TurnCoordinator turnCoordinator;
-    QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator](TerminalView* view) {
-        const QString id = view->paneId();
-        QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &turnCoordinator,
-                         [&turnCoordinator, view, id](AgentStateDetector::State state) {
-                             turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
-                                                               view->agent()->hookAuthoritative(),
-                                                               view->workingDirectory());
-                         });
-        QObject::connect(view, &QObject::destroyed, &turnCoordinator,
-                         [&turnCoordinator, id] { turnCoordinator.paneClosed(id); });
-    });
+    if (!isRemote) {
+        QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator](TerminalView* view) {
+            const QString id = view->paneId();
+            QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &turnCoordinator,
+                             [&turnCoordinator, view, id](AgentStateDetector::State state) {
+                                 turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
+                                                                   view->agent()->hookAuthoritative(),
+                                                                   view->workingDirectory());
+                             });
+            QObject::connect(view, &QObject::destroyed, &turnCoordinator,
+                             [&turnCoordinator, id] { turnCoordinator.paneClosed(id); });
+        });
+    }
 
     automation.setApprovalDesk(&desk);
     auto applyApproval = [&] {
@@ -470,10 +533,12 @@ int main(int argc, char* argv[]) {
         // The shell wrappers and worker shims read the mode from this file
         // each time an agent starts (protocol §8.1). Sandboxed panes read
         // their own, raised to auto by [sandbox] auto_approve.
-        writeApprovalModeFile(mode);
-        writeApprovalModeFile(ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(),
-                                                          config.sandboxAutoApprove()),
-                              QStringLiteral("approval-mode-sandbox"));
+        if (!isRemote) {
+            writeApprovalModeFile(mode);
+            writeApprovalModeFile(ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(),
+                                                              config.sandboxAutoApprove()),
+                                  QStringLiteral("approval-mode-sandbox"));
+        }
     };
     QObject::connect(&config, &Config::changed, &desk, applyApproval);
     QObject::connect(&desk, &ApprovalDesk::sessionAutoApproveChanged, &desk, applyApproval);
@@ -550,6 +615,7 @@ int main(int argc, char* argv[]) {
     Palette paletteHelper;
     SshHosts sshHosts;
     QuickOpenModel quickOpenModel;
+    RemoteHelper remoteHelper(remoteTransport.get(), &config);
     // Preferences → Integrations. An installed Omarchy bar widget follows
     // this build, as the agent hooks do (never installed from here).
     Integrations integrations;
@@ -582,6 +648,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("paletteHelper", &paletteHelper);
     engine.rootContext()->setContextProperty("sshHosts", &sshHosts);
     engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
+    engine.rootContext()->setContextProperty("remoteHelper", &remoteHelper);
     engine.rootContext()->setContextProperty("integrations", &integrations);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
@@ -607,6 +674,9 @@ int main(int argc, char* argv[]) {
         new ScriptRunner(window, QString::fromUtf8(f.readAll()).split('\n'));
     }
     const int rc = app.exec();
+    daemonControl.detach();
+    DaemonPty::setRemoteTransport(nullptr);
+    if (remoteTransport) remoteTransport->stop();
     if (g_sigPipe[0] >= 0) ::close(g_sigPipe[0]);
     if (g_sigPipe[1] >= 0) ::close(g_sigPipe[1]);
     return rc;

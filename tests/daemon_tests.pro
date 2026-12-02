@@ -25,10 +25,13 @@ HEADERS += \
     ../src/pathutil.h \
     ../src/ptybackend.h \
     ../src/ptyprocess.h \
+    ../src/remotemux.h \
+    ../src/remotetransport.h \
     ../src/sandbox.h \
     ../src/sessionstore.h \
     ../src/shellintegration.h \
     ../src/singleinstance.h \
+    ../src/sshhosts.h \
     ../src/taskboard.h \
     ../src/textdiff.h \
     ../src/worktrees.h \
@@ -51,10 +54,12 @@ SOURCES += \
     ../src/panelayout.cpp \
     ../src/panenames.cpp \
     ../src/ptyprocess.cpp \
+    ../src/remotetransport.cpp \
     ../src/sandbox.cpp \
     ../src/sessionstore.cpp \
     ../src/shellintegration.cpp \
     ../src/singleinstance.cpp \
+    ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
     ../src/textdiff.cpp \
     ../src/worktrees.cpp \

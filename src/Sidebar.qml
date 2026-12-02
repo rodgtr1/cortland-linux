@@ -58,19 +58,19 @@ Rectangle {
             onActivated: (paneId) => sidebar.activated(paneId)
         }
         GitPanel {
-            directory: sidebar.directory
-            shown: sidebar.shown && sidebar.panel === "git"
+            directory: remoteHelper.isRemote ? "" : sidebar.directory
+            shown: !remoteHelper.isRemote && sidebar.shown && sidebar.panel === "git"
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onShowChanges: (root, sourceKind, defaultBranch, path) =>
                 sidebar.showChanges(root, sourceKind, defaultBranch, path)
         }
         WorktreesPanel {
-            directory: sidebar.directory
+            directory: remoteHelper.isRemote ? "" : sidebar.directory
         }
         FilesPanel {
             id: filesPanel
-            directory: sidebar.directory
-            shown: sidebar.shown && sidebar.panel === "files"
+            directory: remoteHelper.isRemote ? "" : sidebar.directory
+            shown: !remoteHelper.isRemote && sidebar.shown && sidebar.panel === "files"
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onOpenTerminal: (directory) => sidebar.openTerminal(directory)
         }
@@ -81,6 +81,26 @@ Rectangle {
         HostsPanel {
             shown: sidebar.shown && sidebar.panel === "hosts"
             onConnect: (command, title) => sidebar.connectHost(command, title)
+        }
+    }
+
+    Rectangle {
+        visible: remoteHelper.isRemote && (sidebar.panel === "git" || sidebar.panel === "worktrees"
+                                           || sidebar.panel === "files" || sidebar.panel === "search")
+        anchors.top: header.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        color: appTheme.mantle
+        Text {
+            anchors.centerIn: parent
+            width: parent.width - 28
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+            text: qsTr("Not available in remote windows — files live on %1.").arg(remoteHelper.hostName)
+            color: appTheme.foreground
+            opacity: 0.65
+            font.pixelSize: Math.round(12 * config.sidebarTextScale)
         }
     }
 }

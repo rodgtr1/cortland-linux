@@ -304,6 +304,7 @@ private:
     QHash<QString, DaemonSession*> m_sessions;
     QSet<DaemonClient*> m_clients;
     DaemonClient* m_windowClient = nullptr;
+    QString m_windowToken;
     IpcServer* m_controlServer = nullptr;
     IpcServer* m_sandboxControlServer = nullptr;
     Config* m_config = nullptr;

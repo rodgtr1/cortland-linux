@@ -70,6 +70,8 @@ HEADERS += \
     src/daemonprotocol.h \
     src/daemonpty.h \
     src/daemoncontrolclient.h \
+    src/remotemux.h \
+    src/remotetransport.h \
     src/terminalcore.h \
     src/terminalview.h \
     src/textdiff.h \
@@ -138,6 +140,7 @@ SOURCES += \
     src/ptyprocess.cpp \
     src/daemonpty.cpp \
     src/daemoncontrolclient.cpp \
+    src/remotetransport.cpp \
     src/terminalcore.cpp \
     src/terminalview.cpp \
     src/textdiff.cpp \

@@ -118,30 +118,54 @@ QString SessionStore::quitPromptText(int daemonCount, const QStringList& localPr
 
 QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride) {
     const DaemonProbeResult probe = DaemonPty::probeDaemon(socketPathOverride);
+    const bool remote = DaemonPty::isRemoteMode();
     if (!probe.running) {
         return {
             {QStringLiteral("legacyDaemon"), false},
             {QStringLiteral("upgraded"), false},
+            {QStringLiteral("error"), probe.error},
             {QStringLiteral("notice"), QString()},
         };
     }
-    if (probe.legacyV1) {
+    if (probe.legacyV1 || (remote && !probe.error.isEmpty())) {
+        const QString notice =
+            remote ? tr("Protocol mismatch with remote cortlandd (local v%1, remote v%2%3). "
+                        "Upgrade cortlandd on the remote host.")
+                         .arg(cortlandd::kProtocolVersion)
+                         .arg(probe.protocolVersion)
+                         .arg(probe.error.isEmpty() ? QString() : QStringLiteral(": ") + probe.error)
+                   : legacyDaemonNoticeText(probe.legacySessionCount);
         return {
             {QStringLiteral("legacyDaemon"), true},
+            {QStringLiteral("versionMismatch"), true},
             {QStringLiteral("legacySessionCount"), probe.legacySessionCount},
             {QStringLiteral("upgraded"), false},
-            {QStringLiteral("notice"), legacyDaemonNoticeText(probe.legacySessionCount)},
+            {QStringLiteral("error"), probe.error},
+            {QStringLiteral("notice"), notice},
         };
     }
-    if (probe.buildMismatch && DaemonPty::autoStartEnabled()) {
-        QString err;
-        const bool ok = DaemonPty::takeoverDaemon(socketPathOverride, &err);
-        return {
-            {QStringLiteral("legacyDaemon"), false},
-            {QStringLiteral("upgraded"), ok},
-            {QStringLiteral("error"), err},
-            {QStringLiteral("notice"), QString()},
-        };
+    if (probe.buildMismatch) {
+        if (remote) {
+            return {
+                {QStringLiteral("legacyDaemon"), false},
+                {QStringLiteral("upgraded"), false},
+                {QStringLiteral("buildMismatch"), true},
+                {QStringLiteral("remoteBuildId"), probe.buildId},
+                {QStringLiteral("notice"),
+                 tr("Remote cortlandd is running a different build (%1); some newer features may be unavailable.")
+                     .arg(probe.buildId)},
+            };
+        }
+        if (DaemonPty::autoStartEnabled()) {
+            QString err;
+            const bool ok = DaemonPty::takeoverDaemon(socketPathOverride, &err);
+            return {
+                {QStringLiteral("legacyDaemon"), false},
+                {QStringLiteral("upgraded"), ok},
+                {QStringLiteral("error"), err},
+                {QStringLiteral("notice"), QString()},
+            };
+        }
     }
     return {
         {QStringLiteral("legacyDaemon"), false},
@@ -180,7 +204,7 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
         const QString command = meta.value(QStringLiteral("command")).toString();
 
         QString cwd = s.value(QStringLiteral("cwd")).toString();
-        if (cwd.isEmpty() && !exited && pid > 0) {
+        if (cwd.isEmpty() && !exited && pid > 0 && !DaemonPty::isRemoteMode()) {
             const pid_t shell = ptyutil::shellPidForRoot(pid);
             const pid_t fg = ptyutil::foregroundPgrpForPid(pid);
             cwd = ptyutil::workingDirectoryForPgrp(fg, shell > 0 ? shell : pid);

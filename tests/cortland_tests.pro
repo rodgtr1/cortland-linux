@@ -45,6 +45,9 @@ HEADERS += \
     ../src/ptyprocess.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
+    ../src/remotemux.h \
+    ../src/remotetransport.h \
+    ../src/sshhosts.h \
     ../src/theme.h \
     ../src/translator.h \
     ../src/worktrees.h \
@@ -90,6 +93,8 @@ SOURCES += \
     ../src/ipcserver.cpp \
     ../src/ptyprocess.cpp \
     ../src/daemonpty.cpp \
+    ../src/remotetransport.cpp \
+    ../src/sshhosts.cpp \
     ../src/theme.cpp \
     ../src/translator.cpp \
     ../src/worktrees.cpp \

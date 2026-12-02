@@ -13,8 +13,10 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
     ../../src/streamscanner.h \
+    daemonbridge.h \
     daemonserver.h \
     headlessvt.h \
+    ../../src/remotemux.h \
     ../../src/agentmail.h \
     ../../src/agentstate.h \
     ../../src/approvals.h \
@@ -37,6 +39,7 @@ HEADERS += \
 SOURCES += \
     ../../src/streamscanner.cpp \
     main.cpp \
+    daemonbridge.cpp \
     daemonserver.cpp \
     daemoncontrol.cpp \
     daemontasks.cpp \

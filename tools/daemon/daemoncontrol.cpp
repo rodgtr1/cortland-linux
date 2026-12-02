@@ -19,6 +19,7 @@
 #include <QRegularExpression>
 #include <QTimeZone>
 #include <QTimer>
+#include <QUuid>
 
 #include <algorithm>
 #include <cerrno>
@@ -251,28 +252,43 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
 
 void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& payload) {
     const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+    const QString presentedToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
     if (m_windowClient && m_windowClient != client && !m_windowClient->isClosed()) {
-        client->sendJson(FrameType::WindowAttachAck, {
-            {QStringLiteral("ok"), false},
-            {QStringLiteral("already_attached"), true},
-            {QStringLiteral("error"), QStringLiteral("Another window is already attached")},
-        });
-        return;
+        if (!presentedToken.isEmpty() && presentedToken == m_windowToken) {
+            // Same window reconnecting (e.g. after laptop sleep while the stale
+            // remote bridge connection is still open): replace the old client.
+            DaemonClient* stale = m_windowClient;
+            m_windowClient = nullptr;
+            stale->setWindowClient(false);
+            stale->closeNow();
+        } else {
+            client->sendJson(FrameType::WindowAttachAck, {
+                {QStringLiteral("ok"), false},
+                {QStringLiteral("already_attached"), true},
+                {QStringLiteral("error"), QStringLiteral("Another window is already attached")},
+            });
+            return;
+        }
     }
     m_windowClient = client;
     client->setWindowClient(true);
+    m_windowToken = !presentedToken.isEmpty()
+                        ? presentedToken
+                        : QUuid::createUuid().toString(QUuid::WithoutBraces);
 
+    const bool isRemote = obj.value(QStringLiteral("remote")).toBool(false);
     if (obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
         m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("sessionAutoApprove")).toBool());
     }
-    if (obj.value(QStringLiteral("windowEnv")).isArray()) {
+    if (!isRemote && obj.value(QStringLiteral("windowEnv")).isArray()) {
         QStringList env;
         for (const QJsonValue& v : obj.value(QStringLiteral("windowEnv")).toArray()) env << v.toString();
         if (!env.isEmpty()) m_windowEnv = env;
     }
-    // 2a -> 2b upgrade migration: if the attaching window carries in-flight
+    // 2a -> 2b upgrade migration: if the attaching local window carries in-flight
     // tasks/parentOf from in-process mode and the daemon has none yet, adopt them.
-    if (obj.value(QStringLiteral("initialTasks")).isArray() || obj.value(QStringLiteral("initialParentOf")).isObject()) {
+    if (!isRemote &&
+        (obj.value(QStringLiteral("initialTasks")).isArray() || obj.value(QStringLiteral("initialParentOf")).isObject())) {
         QJsonObject initState;
         if (obj.value(QStringLiteral("initialTasks")).isArray())
             initState[QStringLiteral("tasks")] = obj.value(QStringLiteral("initialTasks")).toArray();
@@ -286,6 +302,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         {QStringLiteral("ok"), true},
         {QStringLiteral("ownsControlSocket"), m_controlServer != nullptr},
         {QStringLiteral("controlSocketPath"), m_controlSocketPath},
+        {QStringLiteral("windowToken"), m_windowToken},
         {QStringLiteral("snapshot"), buildStateSnapshot()},
     });
 }

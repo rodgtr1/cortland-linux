@@ -24,6 +24,8 @@
 #include "daemonserver.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
+#include "remotemux.h"
+#include "remotetransport.h"
 #include "sandbox.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
@@ -111,6 +113,7 @@ class DaemonTests : public QObject {
 
 private slots:
     void init() {
+        DaemonPty::setRemoteTransport(nullptr);
         DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setAutoStartEnabled(false);
         DaemonPty::setSocketPathOverride({});
@@ -118,6 +121,7 @@ private slots:
     }
 
     void cleanup() {
+        DaemonPty::setRemoteTransport(nullptr);
         DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setSocketPathOverride({});
         DaemonPty::setControlSocketPathOverride({});
@@ -2980,6 +2984,641 @@ private slots:
             QVERIFY2(startCallMs >= 0 && startCallMs < 50,
                      qPrintable(QStringLiteral("startRestartAndReattach blocked %1 ms").arg(startCallMs)));
         }
+    }
+
+    // --- Step 3: Remote Attach tests -----------------------------------------
+
+    static QString findBuiltCortlanddBin() {
+        const QString env = qEnvironmentVariable("CORTLAND_DAEMON_BIN");
+        if (!env.isEmpty() && QFileInfo(env).isExecutable()) return env;
+        const QDir appDir(QCoreApplication::applicationDirPath());
+        const QStringList candidates = {
+            QDir::cleanPath(appDir.filePath(QStringLiteral("../tools/cortlandd"))),
+            QDir::cleanPath(appDir.filePath(QStringLiteral("../../build/tools/cortlandd"))),
+            DaemonPty::daemonBinaryPath(),
+        };
+        for (const QString& c : candidates) {
+            if (!c.isEmpty() && QFileInfo(c).isExecutable()) return c;
+        }
+        return {};
+    }
+
+    void remoteMuxFramingAndHostValidation() {
+        QByteArray wire = cortlandd::encodeMux(7, cortlandd::MuxOp::Data, QByteArrayLiteral("hello\x00world"));
+        wire += cortlandd::encodeMuxOpenAck(7, true);
+        wire += cortlandd::encodeMuxOpenAck(8, false, QStringLiteral("boom"));
+        wire += cortlandd::encodeMux(0, cortlandd::MuxOp::Notice, QByteArrayLiteral("linger off"));
+
+        QByteArray partial;
+        QList<cortlandd::MuxPacket> packets;
+        for (char c : wire) {
+            partial.append(c);
+            cortlandd::MuxPacket pkt;
+            const auto r = cortlandd::decodeMux(partial, pkt);
+            QVERIFY(r != cortlandd::MuxDecodeResult::Invalid);
+            if (r == cortlandd::MuxDecodeResult::Ok) packets << pkt;
+        }
+        QCOMPARE(packets.size(), 4);
+        QCOMPARE(packets[0].channel, uint32_t(7));
+        QCOMPARE(packets[0].op, cortlandd::MuxOp::Data);
+        QCOMPARE(packets[0].payload, QByteArrayLiteral("hello\x00world"));
+
+        bool ok = false;
+        QString err;
+        QVERIFY(cortlandd::decodeMuxOpenAck(packets[1].payload, ok, err));
+        QVERIFY(ok);
+        QVERIFY(cortlandd::decodeMuxOpenAck(packets[2].payload, ok, err));
+        QVERIFY(!ok);
+        QCOMPARE(err, QStringLiteral("boom"));
+        QCOMPARE(packets[3].op, cortlandd::MuxOp::Notice);
+        QCOMPARE(packets[3].payload, QByteArrayLiteral("linger off"));
+
+        // Host & remote_bin validation prevents SSH option / shell injection.
+        QVERIFY(RemoteTransport::isValidRemoteHost(QStringLiteral("buildbox")));
+        QVERIFY(RemoteTransport::isValidRemoteHost(QStringLiteral("alice@buildbox.local")));
+        QVERIFY(!RemoteTransport::isValidRemoteHost(QStringLiteral("-oProxyCommand=id")));
+        QVERIFY(!RemoteTransport::isValidRemoteHost(QStringLiteral("host;rm -rf /")));
+        QVERIFY(!RemoteTransport::isValidRemoteHost(QStringLiteral("a@b@c")));
+        QVERIFY(RemoteTransport::isValidRemoteBin(QStringLiteral("/usr/local/bin/cortlandd")));
+        QVERIFY(!RemoteTransport::isValidRemoteBin(QStringLiteral("cortlandd; id")));
+
+        QString cmdErr;
+        RemoteHostSpec sshSpec;
+        sshSpec.name = QStringLiteral("box");
+        sshSpec.transport = QStringLiteral("ssh");
+        sshSpec.host = QStringLiteral("alice@box");
+        const QStringList cmd = RemoteTransport::buildTransportCommand(sshSpec, &cmdErr);
+        QVERIFY2(!cmd.isEmpty(), qPrintable(cmdErr));
+        QCOMPARE(cmd.first(), QStringLiteral("ssh"));
+        QVERIFY(cmd.contains(QStringLiteral("BatchMode=yes")));
+        QVERIFY(cmd.contains(QStringLiteral("--")));
+        QCOMPARE(cmd.last(), QStringLiteral("cortlandd --bridge"));
+    }
+
+    void remoteAttachInputOutputRoundTrip() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-io-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY2(remoteDaemon.listen(), qPrintable(remoteDaemon.lastError()));
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("test-remote");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        QVERIFY(transport.isConnected());
+        DaemonPty::setRemoteTransport(&transport);
+
+        // Control channel attaches through RemoteTransport and receives a windowToken.
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+        QVERIFY(control.isAttached());
+        QVERIFY(!control.windowToken().isEmpty());
+
+        // Spawn a remote PTY session using serverPrepare and verify input/output round-trip.
+        DaemonPty pty;
+        QByteArray received;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& chunk) { received.append(chunk); });
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("stty -echo; cat")},
+                           dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+        // Remote DaemonPty must never inspect local /proc/<pid>.
+        QVERIFY(pty.foregroundWorkingDirectory().isEmpty());
+        QVERIFY(pty.foregroundProcessName().isEmpty());
+        QCOMPARE(pty.foregroundPgrp(), pid_t(-1));
+
+        pty.write("hello-remote-step3\n");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("hello-remote-step3"), 5000);
+
+        pty.closeSession();
+        control.detach();
+        DaemonPty::setRemoteTransport(nullptr);
+        transport.stop();
+    }
+
+    void remoteDisconnectAndReconnect() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-reconn-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY2(remoteDaemon.listen(), qPrintable(remoteDaemon.lastError()));
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("test-remote-reconn");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(50);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+        const QString savedToken = control.windowToken();
+        QVERIFY(!savedToken.isEmpty());
+
+        DaemonPty pty;
+        QByteArray received;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& chunk) { received.append(chunk); });
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("stty -echo; cat")},
+                           dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+        const QString sid = pty.sessionId();
+
+        pty.write("before-drop\n");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("before-drop"), 5000);
+
+        QSignalSpy disconnectedSpy(&transport, &RemoteTransport::disconnected);
+        QSignalSpy connectedSpy(&transport, &RemoteTransport::connected);
+        QSignalSpy controlReattachedSpy(&control, &DaemonControlClient::reattached);
+        QSignalSpy ptyReconnectedSpy(&pty, &DaemonPty::reconnectedWithReplay);
+
+        // Simulate network drop / laptop sleep by killing the bridge child.
+        const pid_t bridgePid = transport.transportPidForTest();
+        QVERIFY(bridgePid > 0);
+        ::kill(bridgePid, SIGKILL);
+
+        QTRY_VERIFY_WITH_TIMEOUT(disconnectedSpy.count() >= 1, 3000);
+        // Keystrokes typed while disconnected must be dropped, never replayed later.
+        pty.write("SHOULD_BE_DROPPED\n");
+
+        // Transport auto-reconnects, control channel re-attaches, and PTY re-attaches.
+        QTRY_VERIFY_WITH_TIMEOUT(connectedSpy.count() >= 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(controlReattachedSpy.count() >= 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(ptyReconnectedSpy.count() >= 1, 5000);
+        QCOMPARE(control.windowToken(), savedToken);
+        QCOMPARE(pty.sessionId(), sid);
+
+        received.clear();
+        pty.write("after-reconnect\n");
+        QTRY_VERIFY_WITH_TIMEOUT(received.contains("after-reconnect"), 5000);
+        QVERIFY(!received.contains("SHOULD_BE_DROPPED"));
+
+        pty.closeSession();
+        control.detach();
+        DaemonPty::setRemoteTransport(nullptr);
+        transport.stop();
+    }
+
+    void remoteStaleAttachTokenTakeover() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-token-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY(daemon.listen());
+
+        DaemonControlClient win1;
+        QVERIFY2(win1.attach(sock, ctrl, false, 2000), qPrintable(win1.lastError()));
+        const QString token = win1.windowToken();
+        QVERIFY(!token.isEmpty());
+
+        // A different window (no token or wrong token) is refused with alreadyAttached.
+        DaemonControlClient intruder;
+        QVERIFY(!intruder.attach(sock, ctrl, false, 2000));
+        QVERIFY(intruder.alreadyAttached());
+        intruder.setWindowToken(QStringLiteral("wrong-token"));
+        QVERIFY(!intruder.attach(sock, ctrl, false, 2000));
+        QVERIFY(intruder.alreadyAttached());
+
+        // The same window reconnecting after sleep while win1's stale socket is
+        // still open presents the matching windowToken and replaces win1 cleanly.
+        DaemonControlClient win1Reconnect;
+        win1Reconnect.setWindowToken(token);
+        QVERIFY2(win1Reconnect.attach(sock, ctrl, false, 2000), qPrintable(win1Reconnect.lastError()));
+        QCOMPARE(win1Reconnect.windowToken(), token);
+
+        win1.detach();
+        win1Reconnect.detach();
+    }
+
+    void remoteVersionMismatchAndBuildSkew() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        // Part A: protocol v1 remote daemon is rejected cleanly without being killed.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-v1-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+
+            TestDaemon remoteV1(remoteSock);
+            remoteV1.setProtocolVersionForTest(1);
+            QVERIFY(remoteV1.listen());
+
+            RemoteHostSpec spec;
+            spec.name = QStringLiteral("remote-v1");
+            spec.transport = QStringLiteral("command");
+            spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                            QStringLiteral("--no-control-socket"), QStringLiteral("--no-linger-check")};
+
+            RemoteTransport transport(spec);
+            QVERIFY(transport.start(5000));
+            DaemonPty::setRemoteTransport(&transport);
+
+            SessionStore store(dir.filePath(QStringLiteral("session.json")));
+            const QVariantMap check = store.checkDaemonOnStartup();
+            QCOMPARE(check.value(QStringLiteral("legacyDaemon")).toBool(), true);
+            QCOMPARE(check.value(QStringLiteral("versionMismatch")).toBool(), true);
+            QVERIFY(check.value(QStringLiteral("notice")).toString().contains(QStringLiteral("Protocol mismatch")));
+
+            QString takeErr;
+            QVERIFY(!DaemonPty::takeoverDaemon({}, &takeErr));
+
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        }
+
+        // Part B: protocol v2 with different buildId is allowed without --takeover.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-skew-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+            const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+            TestDaemon remoteSkew(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                  cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+            remoteSkew.setBuildIdForTest(QStringLiteral("0.0.0-other-remote-build"));
+            QVERIFY(remoteSkew.listen());
+
+            RemoteHostSpec spec;
+            spec.name = QStringLiteral("remote-skew");
+            spec.transport = QStringLiteral("command");
+            spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                            QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+            RemoteTransport transport(spec);
+            QVERIFY(transport.start(5000));
+            DaemonPty::setRemoteTransport(&transport);
+
+            SessionStore store(dir.filePath(QStringLiteral("session.json")));
+            const QVariantMap check = store.checkDaemonOnStartup();
+            QCOMPARE(check.value(QStringLiteral("legacyDaemon")).toBool(), false);
+            QCOMPARE(check.value(QStringLiteral("upgraded")).toBool(), false);
+            QCOMPARE(check.value(QStringLiteral("buildMismatch")).toBool(), true);
+
+            // Spawning a session still works cleanly across buildId skew.
+            DaemonPty pty;
+            QByteArray out;
+            connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo skew-ok")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("skew-ok"), 5000);
+            pty.closeSession();
+
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        }
+    }
+
+    void remoteSandboxCannotReachDaemon() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-sbx-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString workspace = dir.filePath(QStringLiteral("repo"));
+        QVERIFY(QDir().mkpath(workspace));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY(remoteDaemon.listen());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("remote-sbx");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        // 1. Local sandbox isolation: RemoteTransport uses anonymous socketpair()s
+        //    (no local socket file created) and Sandbox::envToUnset strips daemon env vars.
+        const int chFd = transport.openChannel(2000);
+        QVERIFY(chFd >= 0);
+        sockaddr_un peerAddr{};
+        socklen_t peerLen = sizeof(peerAddr);
+        QCOMPARE(::getpeername(chFd, reinterpret_cast<sockaddr*>(&peerAddr), &peerLen), 0);
+        // Anonymous socketpair has no filesystem path (sun_path[0] == '\0').
+        QCOMPARE(peerAddr.sun_path[0], '\0');
+        ::close(chFd);
+
+        const QStringList unset = Sandbox::envToUnset(
+            {QStringLiteral("CORTLAND_DAEMON_SOCKET"), QStringLiteral("CORTLAND_DAEMON_BIN"), QStringLiteral("PATH")},
+            {});
+        QVERIFY(unset.contains(QStringLiteral("CORTLAND_DAEMON_SOCKET")));
+        QVERIFY(unset.contains(QStringLiteral("CORTLAND_DAEMON_BIN")));
+
+        // 2. Remote sandbox isolation: Sandbox::buildArgs masks remote cortlandd.sock
+        //    with /dev/null even if its parent directory is exposed via extra_rw.
+        Sandbox::Options opts;
+        opts.workspaceRoot = workspace;
+        opts.workingDirectory = workspace;
+        opts.extraReadWrite = {dir.path()};
+        opts.socketPath = remoteCtrl;
+        opts.sandboxSocketPath = cortlandd::sandboxControlSocketPath(remoteCtrl);
+        opts.daemonSocketPath = remoteSock;
+        opts.unsetEnv = unset;
+        const QStringList bwrapArgs = Sandbox::buildArgs(QStringLiteral("/bin/sh"), {}, opts);
+        bool maskedDaemonSock = false;
+        for (int i = 0; i + 2 < bwrapArgs.size(); ++i) {
+            if (bwrapArgs[i] == QLatin1String("--ro-bind") && bwrapArgs[i + 1] == QLatin1String("/dev/null") &&
+                bwrapArgs[i + 2] == remoteSock) {
+                maskedDaemonSock = true;
+                break;
+            }
+        }
+        QVERIFY(maskedDaemonSock);
+
+        // If bwrap works on this machine, also verify end-to-end that a remote
+        // sandboxed pane spawned through RemoteTransport cannot see/connect to
+        // remoteSock and has CORTLAND_DAEMON_SOCKET unset.
+        const QString bwrap = Sandbox::bwrapPath();
+        if (!bwrap.isEmpty()) {
+            QProcess probe;
+            probe.start(bwrap, {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
+                                QStringLiteral("--"), QStringLiteral("/bin/true")});
+            if (probe.waitForFinished(2000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+                DaemonPty sbxPty;
+                sbxPty.setServerPrepare(true);
+                sbxPty.setServerSpawnOptions({{QStringLiteral("sandbox"), true},
+                                              {QStringLiteral("sandboxAllowNetwork"), false}});
+                QByteArray out;
+                connect(&sbxPty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+                const QString checkCmd = QStringLiteral(
+                    "echo ENV=$CORTLAND_DAEMON_SOCKET; "
+                    "if [ -S '%1' ]; then echo SOCK=VISIBLE; else echo SOCK=BLOCKED; fi")
+                                             .arg(remoteSock);
+                QVERIFY2(sbxPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), checkCmd}, workspace, {}, 80,
+                                      24, 0, 0),
+                         qPrintable(sbxPty.lastError()));
+                QTRY_VERIFY_WITH_TIMEOUT(out.contains("SOCK="), 5000);
+                QVERIFY2(out.contains("ENV=\r\n") || out.contains("ENV=\n"), qPrintable(QString::fromUtf8(out)));
+                QVERIFY2(out.contains("SOCK=BLOCKED"), qPrintable(QString::fromUtf8(out)));
+                sbxPty.closeSession();
+            }
+        }
+
+        DaemonPty::setRemoteTransport(nullptr);
+        transport.stop();
+    }
+
+    static QString findBuiltCortlandGuiBin() {
+        const QDir appDir(QCoreApplication::applicationDirPath());
+        const QStringList candidates = {
+            QDir::cleanPath(appDir.filePath(QStringLiteral("../cortland"))),
+            QDir::cleanPath(appDir.filePath(QStringLiteral("../../build/cortland"))),
+        };
+        for (const QString& c : candidates) {
+            if (!c.isEmpty() && QFileInfo(c).isExecutable()) return c;
+        }
+        return {};
+    }
+
+    void remoteServerPrepareEnvAndShellIntegration() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-env-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY2(remoteDaemon.listen(), qPrintable(remoteDaemon.lastError()));
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("remote-env");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        DaemonPty::setRemoteTransport(&transport);
+
+        // Attach remote control channel (remote: true leaves daemon m_windowEnv empty).
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+
+        // 0. Verify systemd-run env forwarding keeps login/user vars and drops
+        //    session-scoped vars that go stale when the SSH session ends.
+        QVERIFY(cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("HOME")));
+        QVERIFY(cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("PATH")));
+        QVERIFY(cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("USER")));
+        QVERIFY(cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("SHELL")));
+        QVERIFY(cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("LANG")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("SSH_AUTH_SOCK")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("SSH_CONNECTION")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("SSH_CLIENT")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("SSH_TTY")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("SSH_ORIGINAL_COMMAND")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("XDG_SESSION_ID")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("XDG_SESSION_TYPE")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("MOTD_SHOWN")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("TERM")));
+        QVERIFY(!cortlandd::shouldForwardSystemdEnvVar(QStringLiteral("CORTLAND_SOCKET_PATH")));
+
+        // 1. Verify serverPrepare pane inherits HOME, PATH, USER, SHELL, LANG, TERM, CORTLAND_SOCKET_PATH.
+        {
+            DaemonPty pty;
+            pty.setServerPrepare(true);
+            QByteArray out;
+            connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            const QString cmd = QStringLiteral(
+                "printf 'HOME=%s\\nPATH=%s\\nUSER=%s\\nSHELL=%s\\nLANG=%s\\nTERM=%s\\nSOCK=%s\\nDONE\\n' "
+                "\"$HOME\" \"$PATH\" \"$USER\" \"$SHELL\" \"$LANG\" \"$TERM\" \"$CORTLAND_SOCKET_PATH\"");
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), cmd}, dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("DONE"), 5000);
+
+            const QString text = QString::fromUtf8(out).replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+            const QProcessEnvironment daemonEnv = QProcessEnvironment::systemEnvironment();
+            QVERIFY2(text.contains(QStringLiteral("HOME=") + daemonEnv.value(QStringLiteral("HOME")) + QLatin1Char('\n')),
+                     qPrintable(text));
+            QVERIFY2(text.contains(QStringLiteral("PATH=")) &&
+                         !text.contains(QStringLiteral("PATH=\n")),
+                     qPrintable(text));
+            QVERIFY2(text.contains(QStringLiteral("USER=") + daemonEnv.value(QStringLiteral("USER")) + QLatin1Char('\n')),
+                     qPrintable(text));
+            if (!daemonEnv.value(QStringLiteral("SHELL")).isEmpty()) {
+                QVERIFY2(text.contains(QStringLiteral("SHELL=") + daemonEnv.value(QStringLiteral("SHELL")) +
+                                       QLatin1Char('\n')),
+                         qPrintable(text));
+            }
+            if (!daemonEnv.value(QStringLiteral("LANG")).isEmpty()) {
+                QVERIFY2(text.contains(QStringLiteral("LANG=") + daemonEnv.value(QStringLiteral("LANG")) +
+                                       QLatin1Char('\n')),
+                         qPrintable(text));
+            }
+            QVERIFY2(text.contains(QStringLiteral("TERM=xterm-256color\n")), qPrintable(text));
+            QVERIFY2(text.contains(QStringLiteral("SOCK=") + remoteCtrl + QLatin1Char('\n')), qPrintable(text));
+            pty.closeSession();
+        }
+
+        // 2. Verify a default shell started via serverPrepare (empty program/args)
+        //    resolves its shell-integration rc file without "No such file or directory".
+        {
+            DaemonPty shellPty;
+            shellPty.setServerPrepare(true);
+            QByteArray out;
+            connect(&shellPty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            QVERIFY2(shellPty.start(QString(), {}, dir.path(), {}, 80, 24, 0, 0), qPrintable(shellPty.lastError()));
+            shellPty.write("echo SHELL_INTEGRATION_OK\n");
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("SHELL_INTEGRATION_OK"), 5000);
+            QVERIFY2(!out.contains("cortland.bash: No such file or directory") &&
+                         !out.contains("/.config/cortland/shell-integration"),
+                     qPrintable(QString::fromUtf8(out)));
+            shellPty.closeSession();
+        }
+
+        control.detach();
+        DaemonPty::setRemoteTransport(nullptr);
+        transport.stop();
+    }
+
+    void remoteWindowQuitDetachesAndReopenReattaches() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        const QString guiBin = findBuiltCortlandGuiBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        if (guiBin.isEmpty()) QSKIP("built cortland GUI binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-quit-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("d.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("c.sock"));
+        const QString runDir = dir.filePath(QStringLiteral("run"));
+        QVERIFY(QDir().mkpath(runDir));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY2(remoteDaemon.listen(), qPrintable(remoteDaemon.lastError()));
+
+        // Configure loopback remote host via transport = "command", and set
+        // keep_running_on_quit = false to verify remote windows STILL detach
+        // (never kill remote sessions) on quit.
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        {
+            QFile cfg(cfgPath);
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QString content = QStringLiteral(
+                "[behavior]\n"
+                "confirm_close = false\n"
+                "restore_session = false\n\n"
+                "[sessions]\n"
+                "keep_running_on_quit = false\n\n"
+                "[[remote.hosts]]\n"
+                "name = \"loopback\"\n"
+                "transport = \"command\"\n"
+                "command = [\"%1\", \"--bridge\", \"--socket\", \"%2\", \"--control-socket\", \"%3\", \"--no-linger-check\"]\n")
+                                        .arg(daemonBin, remoteSock, remoteCtrl);
+            cfg.write(content.toUtf8());
+        }
+
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QString());
+        env.insert(QStringLiteral("CORTLAND_CONFIG_FILE"), cfgPath);
+        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runDir);
+
+        // 1. Launch remote window #1 with a shell running a marker + sleep.
+        QProcess win1;
+        win1.setProcessEnvironment(env);
+        win1.setProcessChannelMode(QProcess::MergedChannels);
+        win1.start(guiBin, {QStringLiteral("--remote"), QStringLiteral("loopback"), QStringLiteral("-e"),
+                            QStringLiteral("sh -c 'echo REMOTE_QUIT_MARKER_99; exec sleep 60'")});
+        QVERIFY2(win1.waitForStarted(5000), qPrintable(win1.errorString()));
+
+        // Wait until the remote daemon has the session attached and has buffered the marker output.
+        QString firstSessionId;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                                     QJsonArray sessions;
+                                     if (!DaemonPty::listSessions(sessions, remoteSock) || sessions.size() != 1)
+                                         return false;
+                                     const QJsonObject s = sessions.first().toObject();
+                                     if (!s.value(QStringLiteral("attached")).toBool(false)) return false;
+                                     if (s.value(QStringLiteral("replayBytes")).toInt(0) < 10) return false;
+                                     firstSessionId = s.value(QStringLiteral("sessionId")).toString();
+                                     return !firstSessionId.isEmpty();
+                                 })(),
+                                 10000);
+
+        // 2. Quit window #1 via SIGTERM (triggers main.cpp signal handler -> app.quit() -> Main.qml onAboutToQuit()).
+        ::kill(pid_t(win1.processId()), SIGTERM);
+        QVERIFY2(win1.waitForFinished(5000), qPrintable(QString::fromUtf8(win1.readAll())));
+        QCOMPARE(win1.exitCode(), 0);
+
+        // 3. Verify the remote session survived quit: still 1 live, unattached session with the same sessionId.
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                                     QJsonArray sessions;
+                                     if (!DaemonPty::listSessions(sessions, remoteSock)) return false;
+                                     if (sessions.size() != 1) return false;
+                                     const QJsonObject s = sessions.first().toObject();
+                                     return s.value(QStringLiteral("sessionId")).toString() == firstSessionId &&
+                                            !s.value(QStringLiteral("exited")).toBool(true) &&
+                                            !s.value(QStringLiteral("attached")).toBool(true);
+                                 })(),
+                                 5000);
+
+        // 4. Reopen remote window #2 (no -e): must reattach to firstSessionId, NOT spawn a fresh shell.
+        QProcess win2;
+        win2.setProcessEnvironment(env);
+        win2.setProcessChannelMode(QProcess::MergedChannels);
+        win2.start(guiBin, {QStringLiteral("--remote"), QStringLiteral("loopback")});
+        QVERIFY2(win2.waitForStarted(5000), qPrintable(win2.errorString()));
+
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                                     QJsonArray sessions;
+                                     if (!DaemonPty::listSessions(sessions, remoteSock)) return false;
+                                     if (sessions.size() != 1) return false;
+                                     const QJsonObject s = sessions.first().toObject();
+                                     return s.value(QStringLiteral("sessionId")).toString() == firstSessionId &&
+                                            s.value(QStringLiteral("attached")).toBool(false);
+                                 })(),
+                                 10000);
+
+        // Quit window #2 cleanly.
+        ::kill(pid_t(win2.processId()), SIGTERM);
+        QVERIFY2(win2.waitForFinished(5000), qPrintable(QString::fromUtf8(win2.readAll())));
+        QCOMPARE(win2.exitCode(), 0);
+
+        // Verify the earlier output is still in the session's replay buffer by attaching directly.
+        DaemonPty verifyPty;
+        QByteArray replayed;
+        connect(&verifyPty, &PtyBackend::output, this, [&](const QByteArray& d) { replayed.append(d); });
+        DaemonPty::setSocketPathOverride(remoteSock);
+        QVERIFY2(verifyPty.attach(firstSessionId, 80, 24, 0, 0), qPrintable(verifyPty.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(replayed.contains("REMOTE_QUIT_MARKER_99"), 5000);
+        verifyPty.closeSession();
     }
 };
 
