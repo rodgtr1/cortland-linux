@@ -55,6 +55,9 @@ public:
     // Builds the full child environment from the caller's `environ` plus
     // TERM/COLORTERM and `extra` ("NAME=value" sets, bare "NAME" unsets).
     static QStringList buildEnvironment(const QStringList& extra);
+    // Same, starting from an explicit `base` environment ("NAME=value" entries)
+    // instead of the current process's `environ`.
+    static QStringList buildEnvironment(const QStringList& base, const QStringList& extra);
     // When true, `environment` passed to start() is used as the child's
     // complete environment instead of merging onto this process's `environ`.
     void setReplaceEnvironment(bool on) { m_replaceEnv = on; }

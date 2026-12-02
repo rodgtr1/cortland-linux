@@ -3,9 +3,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QTimeZone>
 
 namespace taskboard {
 
@@ -132,6 +135,12 @@ QString render(const Task& t) {
     }
     if (!any) out += QStringLiteral("Nothing yet.\n");
     if (!t.summary.isEmpty()) out += QStringLiteral("\n## Outcome\n\n") + t.summary.trimmed() + QLatin1Char('\n');
+    // Hidden machine-readable block so cortlandd can reload open tasks and
+    // rebind live lead/worker panes across a 2a->2b upgrade or daemon restart
+    // without changing the visible Markdown.
+    QString encoded = QString::fromUtf8(QJsonDocument(toJson(t)).toJson(QJsonDocument::Compact));
+    encoded.replace(QStringLiteral("-->"), QStringLiteral("--\\u003e"));
+    out += QStringLiteral("\n<!-- cortland-task:") + encoded + QStringLiteral(" -->\n");
     return out;
 }
 
@@ -157,6 +166,118 @@ QString brief(const Task& t, const Worker& w) {
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n")
                .arg(t.file);
+    return out;
+}
+
+QJsonObject toJson(const Task& task) {
+    QJsonArray workers;
+    for (const Worker& w : task.workers) {
+        workers.append(QJsonObject{
+            {QStringLiteral("id"), w.id},
+            {QStringLiteral("paneId"), w.paneId},
+            {QStringLiteral("role"), w.role},
+            {QStringLiteral("part"), w.part},
+            {QStringLiteral("doneWhen"), w.doneWhen},
+            {QStringLiteral("command"), w.command},
+            {QStringLiteral("status"), w.status},
+        });
+    }
+    QJsonArray log;
+    for (const Entry& e : task.log) {
+        log.append(QJsonObject{
+            {QStringLiteral("atMs"), e.at.toMSecsSinceEpoch()},
+            {QStringLiteral("from"), e.from},
+            {QStringLiteral("to"), e.to},
+            {QStringLiteral("kind"), e.kind},
+            {QStringLiteral("text"), e.text},
+        });
+    }
+    return {
+        {QStringLiteral("id"), task.id},
+        {QStringLiteral("title"), task.title},
+        {QStringLiteral("request"), task.request},
+        {QStringLiteral("leadPane"), task.leadPane},
+        {QStringLiteral("file"), task.file},
+        {QStringLiteral("createdMs"), task.created.toMSecsSinceEpoch()},
+        {QStringLiteral("summary"), task.summary},
+        {QStringLiteral("done"), task.done},
+        {QStringLiteral("nextWorker"), task.nextWorker},
+        {QStringLiteral("workers"), workers},
+        {QStringLiteral("log"), log},
+    };
+}
+
+Task fromJson(const QJsonObject& obj) {
+    Task t;
+    t.id = obj.value(QStringLiteral("id")).toString();
+    t.title = obj.value(QStringLiteral("title")).toString();
+    t.request = obj.value(QStringLiteral("request")).toString();
+    t.leadPane = obj.value(QStringLiteral("leadPane")).toString();
+    t.file = obj.value(QStringLiteral("file")).toString();
+    const qint64 createdMs = qint64(obj.value(QStringLiteral("createdMs")).toInteger(0));
+    t.created = createdMs > 0 ? QDateTime::fromMSecsSinceEpoch(createdMs, QTimeZone::utc())
+                              : QDateTime::currentDateTimeUtc();
+    t.summary = obj.value(QStringLiteral("summary")).toString();
+    t.done = obj.value(QStringLiteral("done")).toBool(false);
+    t.nextWorker = obj.value(QStringLiteral("nextWorker")).toInt(1);
+    for (const QJsonValue& v : obj.value(QStringLiteral("workers")).toArray()) {
+        const QJsonObject wo = v.toObject();
+        Worker w;
+        w.id = wo.value(QStringLiteral("id")).toString();
+        w.paneId = wo.value(QStringLiteral("paneId")).toString();
+        w.role = wo.value(QStringLiteral("role")).toString();
+        w.part = wo.value(QStringLiteral("part")).toString();
+        w.doneWhen = wo.value(QStringLiteral("doneWhen")).toString();
+        w.command = wo.value(QStringLiteral("command")).toString();
+        w.status = wo.value(QStringLiteral("status")).toString();
+        t.workers << w;
+    }
+    for (const QJsonValue& v : obj.value(QStringLiteral("log")).toArray()) {
+        const QJsonObject eo = v.toObject();
+        Entry e;
+        const qint64 atMs = qint64(eo.value(QStringLiteral("atMs")).toInteger(0));
+        e.at = atMs > 0 ? QDateTime::fromMSecsSinceEpoch(atMs, QTimeZone::utc()) : QDateTime::currentDateTimeUtc();
+        e.from = eo.value(QStringLiteral("from")).toString();
+        e.to = eo.value(QStringLiteral("to")).toString();
+        e.kind = eo.value(QStringLiteral("kind")).toString();
+        e.text = eo.value(QStringLiteral("text")).toString();
+        t.log << e;
+    }
+    return t;
+}
+
+std::optional<Task> parse(const QString& markdown) {
+    static const QString prefix = QStringLiteral("<!-- cortland-task:");
+    static const QString suffix = QStringLiteral("-->");
+    const qsizetype start = markdown.lastIndexOf(prefix);
+    if (start < 0) return std::nullopt;
+    const qsizetype jsonStart = start + prefix.size();
+    const qsizetype end = markdown.indexOf(suffix, jsonStart);
+    if (end < 0) return std::nullopt;
+    const QByteArray raw = markdown.mid(jsonStart, end - jsonStart).trimmed().toUtf8();
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) return std::nullopt;
+    Task t = fromJson(doc.object());
+    if (t.id.isEmpty()) return std::nullopt;
+    return t;
+}
+
+QList<Task> loadOpenTasks(const QString& tasksDir) {
+    QList<Task> out;
+    if (tasksDir.isEmpty()) return out;
+    QDir d(tasksDir);
+    if (!d.exists()) return out;
+    const QFileInfoList files = d.entryInfoList({QStringLiteral("*.md")}, QDir::Files | QDir::Readable, QDir::Name);
+    for (const QFileInfo& fi : files) {
+        QFile f(fi.absoluteFilePath());
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const auto parsed = parse(QString::fromUtf8(f.readAll()));
+        if (!parsed || parsed->done) continue;
+        Task t = *parsed;
+        t.file = fi.absoluteFilePath();
+        out << std::move(t);
+    }
     return out;
 }
 

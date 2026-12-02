@@ -8,6 +8,8 @@
 #include <QObject>
 #include <QString>
 
+#include <functional>
+
 class QSocketNotifier;
 class QTimer;
 
@@ -56,6 +58,11 @@ public:
 
     void sendWindowUpdate(const QJsonObject& update);
     void sendForwardResponse(int reqId, const QJsonObject& response);
+    // Optional provider returning {tasks: [...], parentOf: {...}} for migrating
+    // in-flight local tasks to a freshly upgraded 2b daemon during WindowAttach.
+    void setInitialTasksProvider(std::function<QJsonObject()> provider) {
+        m_initialTasksProvider = std::move(provider);
+    }
 
 signals:
     void stateEvent(const QJsonObject& event);
@@ -98,5 +105,6 @@ private:
     QElapsedTimer m_reconnectDeadline;
     int m_reconnectBackoffMs = 30;
     int m_reconnectTimeoutMs = kReconnectTimeoutMs;
+    std::function<QJsonObject()> m_initialTasksProvider;
     static constexpr int kReconnectTimeoutMs = 5000;
 };

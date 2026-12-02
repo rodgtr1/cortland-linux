@@ -1,0 +1,237 @@
+#include "panelaunch.h"
+
+#include "config.h"
+#include "droppaths.h"
+#include "ptyprocess.h"
+#include "sandbox.h"
+#include "shellintegration.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcessEnvironment>
+#include <QStandardPaths>
+
+#include <sys/stat.h>
+
+namespace panelaunch {
+namespace {
+
+QString envLookup(const QStringList& env, const QString& key) {
+    const QString prefix = key + QLatin1Char('=');
+    for (qsizetype i = env.size() - 1; i >= 0; --i) {
+        if (env[i].startsWith(prefix)) return env[i].mid(prefix.size());
+    }
+    return {};
+}
+
+QStringList envKeys(const QStringList& env) {
+    QStringList keys;
+    keys.reserve(env.size());
+    for (const QString& e : env) {
+        const qsizetype eq = e.indexOf(QLatin1Char('='));
+        if (eq > 0) keys << e.left(eq);
+    }
+    return keys;
+}
+
+} // namespace
+
+ConfigFields configFields(const Config* config) {
+    ConfigFields cfg;
+    if (!config) return cfg;
+    cfg.shellProgram = config->shellProgram();
+    cfg.shellArgs = config->shellArgs();
+    cfg.shellIntegration = config->shellIntegration();
+    cfg.sandboxEnabled = config->sandboxEnabled();
+    cfg.sandboxAllowNetwork = config->sandboxAllowNetwork();
+    cfg.sandboxProfiles = config->sandboxProfiles();
+    cfg.sandboxExtraRw = config->sandboxExtraRw();
+    cfg.sandboxExtraRo = config->sandboxExtraRo();
+    cfg.sandboxEnv = config->sandboxEnv();
+    return cfg;
+}
+
+Spec buildSpec(const ConfigFields& cfg, const Request& req) {
+    Spec spec;
+    spec.paneId = req.paneId;
+    spec.shellProgram = cfg.shellProgram;
+    spec.shellArgs = cfg.shellArgs;
+    spec.argv = req.argv;
+    spec.command = req.command;
+    spec.startDirectory = req.startDirectory;
+    spec.baseEnv = req.baseEnv;
+    spec.extraEnv = req.extraEnv;
+    spec.controlSocketPath = req.controlSocketPath;
+    spec.sandboxSocketPath = req.sandboxSocketPath;
+    spec.daemonSocketPath = req.daemonSocketPath;
+    spec.appVersion = req.appVersion;
+    spec.shellIntegration = cfg.shellIntegration;
+    spec.sandboxed = req.sandboxed.value_or(cfg.sandboxEnabled);
+    spec.sandboxAllowNetwork = req.sandboxAllowNetwork.value_or(cfg.sandboxAllowNetwork);
+    spec.sandboxConfine = req.sandboxConfine;
+    spec.sandboxProfiles = cfg.sandboxProfiles;
+    spec.sandboxExtraRw = cfg.sandboxExtraRw;
+    spec.sandboxExtraRo = cfg.sandboxExtraRo;
+    spec.sandboxEnv = cfg.sandboxEnv;
+    return spec;
+}
+
+bool isGitConfigProtected(const QString& workspaceRoot, const QString& gitCommonDir, const QStringList& sandboxArgs) {
+    if (workspaceRoot.isEmpty()) return false;
+    const QString config = QFileInfo(workspaceRoot + QStringLiteral("/.git")).isDir()
+                               ? workspaceRoot + QStringLiteral("/.git/config")
+                               : !gitCommonDir.isEmpty() ? gitCommonDir + QStringLiteral("/config") : QString();
+    if (config.isEmpty()) return false;
+    for (int i = 0; i + 2 < sandboxArgs.size() && sandboxArgs[i] != QLatin1String("--"); ++i) {
+        if (sandboxArgs[i] == QLatin1String("--ro-bind") && sandboxArgs[i + 1] == config &&
+            sandboxArgs[i + 2] == config) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Result prepare(const Spec& spec) {
+    Result out;
+    const QStringList baseEnv =
+        spec.baseEnv.isEmpty() ? QProcessEnvironment::systemEnvironment().toStringList() : spec.baseEnv;
+
+    QString program = spec.shellProgram;
+    if (program.isEmpty()) program = envLookup(baseEnv, QStringLiteral("SHELL"));
+    if (program.isEmpty()) program = QStringLiteral("/bin/bash");
+
+    QStringList args = spec.shellArgs;
+    if (!spec.argv.isEmpty()) {
+        // A worker (pane_split / task_spawn with a command): argv is passed as
+        // positional parameters to an interactive shell and never re-parsed,
+        // with Cortland's shim directory first on PATH (protocol §8.2).
+        const QString shellName = program.section(QLatin1Char('/'), -1);
+        args = {QStringLiteral("-i"), QStringLiteral("-c"),
+                QStringLiteral("[ -n \"$CORTLAND_SHIM_DIR\" ] && PATH=\"$CORTLAND_SHIM_DIR:$PATH\"; exec \"$@\""),
+                QStringLiteral("-") + shellName};
+        args += spec.argv;
+    } else if (!spec.command.isEmpty()) {
+        args = {QStringLiteral("-lc"), spec.command};
+    }
+
+    const QString home = QDir::homePath();
+    const QString config = home + QStringLiteral("/.config/cortland");
+    const QString appVer = spec.appVersion.isEmpty() ? QCoreApplication::applicationVersion() : spec.appVersion;
+
+    QStringList env = spec.extraEnv;
+    env << QStringLiteral("TERM_PROGRAM=Cortland")
+        << QStringLiteral("TERM_PROGRAM_VERSION=") + appVer
+        << QStringLiteral("CORTLAND_ENV=1")
+        << QStringLiteral("CORTLAND_SOCKET_PATH=") + spec.controlSocketPath
+        << QStringLiteral("CORTLAND_APPROVAL_MODE=ask")
+        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode")
+        << QStringLiteral("CORTLAND_SHIM_DIR=") + config + QStringLiteral("/shims");
+    if (!spec.paneId.isEmpty()) env << QStringLiteral("CORTLAND_PANE_ID=") + spec.paneId;
+
+    if (spec.argv.isEmpty() && spec.command.isEmpty() && spec.shellIntegration) {
+        shellintegration::prepare(program, args, env);
+    }
+
+    QString dir = spec.startDirectory;
+    if (dir.startsWith(QLatin1Char('~'))) dir = home + dir.mid(1);
+
+    out.sandboxAllowNetwork = spec.sandboxAllowNetwork;
+
+    if (spec.sandboxed) {
+        if (!Sandbox::available()) {
+            out.ok = false;
+            out.error = QStringLiteral(
+                "This pane didn't start: sandboxing needs bubblewrap. Install the bubblewrap package "
+                "(it provides bwrap), then open a new sandboxed pane.");
+            out.notice = out.error;
+            return out;
+        }
+        const Sandbox::Placement placement = Sandbox::place(dir, spec.sandboxConfine);
+        Sandbox::Options opts;
+        opts.workspaceRoot = placement.workspaceRoot;
+        opts.gitCommonDir = placement.gitCommonDir;
+        opts.workingDirectory = placement.workingDirectory;
+        dir = placement.workingDirectory;
+        opts.socketPath = spec.controlSocketPath;
+        opts.sandboxSocketPath = spec.sandboxSocketPath;
+        opts.daemonSocketPath = spec.daemonSocketPath;
+
+        const QString mainRepo =
+            opts.gitCommonDir.isEmpty() ? opts.workspaceRoot : QFileInfo(opts.gitCommonDir).absolutePath();
+        const QList<Sandbox::Profile> profiles = Sandbox::parseProfiles(spec.sandboxProfiles);
+        const Sandbox::Profile* profile = Sandbox::matchProfile(profiles, opts.workspaceRoot, mainRepo);
+        if (profile && !profile->allowNetwork && out.sandboxAllowNetwork) {
+            out.sandboxAllowNetwork = false;
+        }
+        opts.allowNetwork = out.sandboxAllowNetwork;
+        opts.extraReadWrite = spec.sandboxExtraRw + (profile ? profile->extraReadWrite : QStringList{});
+        droppaths::ensurePrivateDirectory(droppaths::pasteDirectory());
+        opts.extraReadOnly = spec.sandboxExtraRo + (profile ? profile->extraReadOnly : QStringList{}) +
+                             QStringList{droppaths::pasteDirectory()};
+
+        const QString state = home + QStringLiteral("/.claude.json");
+        if (QFileInfo(state).isFile()) {
+            const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+            const QString folder =
+                (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
+            QDir().mkpath(folder);
+            QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            const QString owner = !spec.paneId.isEmpty()
+                                      ? spec.paneId
+                                      : QString::number(QCoreApplication::applicationPid());
+            const QString copy = folder + QLatin1Char('/') + owner + QStringLiteral(".claude.json");
+            QFile::remove(copy);
+            if (QFile::copy(state, copy)) {
+                QFile::setPermissions(copy, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+                opts.claudeStateCopy = copy;
+                out.claudeStateCopy = copy;
+            }
+        }
+
+        const QStringList names = envKeys(baseEnv);
+        QStringList keep = spec.sandboxEnv + (profile ? profile->env : QStringList{});
+        for (const QString& e : env) keep << e.section(QLatin1Char('='), 0, 0);
+        opts.unsetEnv = Sandbox::envToUnset(names, keep);
+
+        Sandbox::ensureProtectedPlaceholders(opts);
+        args = Sandbox::buildArgs(program, args, opts);
+        program = Sandbox::bwrapPath();
+        out.sandboxArgs = args;
+
+        struct stat st {};
+        out.scopedToSelf = ::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID);
+        out.sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
+        out.sandboxGitCommonDir = out.sandboxRoot.isEmpty() ? QString() : opts.gitCommonDir;
+        out.sandboxGitConfigProtected =
+            isGitConfigProtected(out.sandboxRoot, out.sandboxGitCommonDir, out.sandboxArgs);
+
+        env << QStringLiteral("CORTLAND_SANDBOX=1")
+            << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + out.sandboxRoot
+            << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
+
+        QStringList notices;
+        if (out.sandboxRoot.isEmpty()) {
+            notices << QStringLiteral(
+                "Sandboxed with an empty home: your home folder can't be a sandbox's workspace. Open the "
+                "pane in a project folder to work on its files.");
+        }
+        if (opts.allowNetwork && !(out.scopedToSelf && Pty::canScopeToSelf())) {
+            notices << QStringLiteral(
+                "This kernel can't keep the sandbox from abstract sockets outside it, such as X11's (that needs "
+                "Linux 6.12 or later, and bwrap without setuid). An offline sandboxed pane is fully isolated.");
+        }
+        if (!notices.isEmpty()) out.notice = notices.join(QLatin1Char(' '));
+    }
+
+    out.ok = true;
+    out.program = program;
+    out.args = args;
+    out.workingDirectory = dir;
+    out.env = env;
+    out.mergedEnv = Pty::buildEnvironment(baseEnv, env);
+    return out;
+}
+
+} // namespace panelaunch

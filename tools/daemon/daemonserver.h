@@ -1,6 +1,8 @@
 #pragma once
 
 #include "daemonprotocol.h"
+#include "panenames.h"
+#include "taskboard.h"
 #include "telemetrycore.h"
 
 #include <QByteArray>
@@ -11,8 +13,11 @@
 #include <QPointer>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QVariantMap>
+
+#include <functional>
 
 class AgentStateDetector;
 class ApprovalDesk;
@@ -90,6 +95,9 @@ struct DaemonSession {
     bool exited = false;
     int exitCode = -1;
     qint64 exitedAtMs = 0;
+    quint64 totalOutputBytes = 0;
+    qint64 lastUserInputMs = 0;
+    pid_t initialPid = 0;
 
     explicit DaemonSession(qsizetype replayCap);
     ~DaemonSession();
@@ -99,10 +107,13 @@ struct DaemonSession {
     QString tabTitle() const;
     QString name() const;
     QString currentCwd() const;
+    QString repoRoot() const;
     bool isWorker() const;
+    bool acceptsMessages() const;
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
     QString sandboxRoot() const;
+    bool sandboxGitConfigProtected() const;
     QJsonObject agentStateJson() const;
     void applyAgentStateJson(const QJsonObject& obj);
 };
@@ -179,10 +190,12 @@ private:
     void handleWindowUpdate(DaemonClient* client, const QByteArray& payload);
     void handleForwardResponse(DaemonClient* client, const QByteArray& payload);
     void handleControlRequest(IpcConnection* conn, const QByteArray& line);
-    void forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
+    void forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane,
+                         std::function<void(const QJsonObject&)> onResponse = {});
     void failPendingForwards(const QString& error, bool noWindow);
     void pushStateEvent(const QJsonObject& event);
     void pushApprovalsChanged();
+    void pushTasksState();
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
     void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
@@ -196,6 +209,47 @@ private:
     QJsonObject sessionPaneInfo(const DaemonSession* s) const;
     QJsonObject sessionAgentListItem(const DaemonSession* s, const QDateTime& now) const;
 
+    // Step 2b: tasks, agent mail, worktrees, headless spawn, pane_read, wait_output (daemontasks.cpp).
+    QList<panenames::Pane> paneDirectory(IpcConnection* conn, const DaemonSession* caller) const;
+    QString shortIdOf(const QString& paneId) const;
+    QString senderLabel(const QString& paneId) const;
+    taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);
+    const taskboard::Task* taskOfWorkerConst(const QString& paneId, const taskboard::Worker** worker = nullptr) const;
+    void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
+                   const QString& text);
+    void saveTask(const taskboard::Task& task);
+    QJsonObject taskJson(const taskboard::Task& task) const;
+    QString closeBlocker(const taskboard::Worker& worker) const;
+    void deliverMail(const QString& paneId, const QString& envelope);
+    void flushOutbox(const QString& paneId);
+    void workerEvent(const QString& childId, QJsonObject event);
+    void onWorkerSessionExited(DaemonSession* session, int exitCode);
+    void handleTask(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& paneId,
+                    const QString& callerPane, const DaemonSession* callerSession);
+    void handlePaneMessage(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
+                           const DaemonSession* callerSession);
+    void handleWaitChildren(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
+                            const DaemonSession* callerSession);
+    void handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& workerKey,
+                            const QString& callerPane, const DaemonSession* callerSession);
+    DaemonSession* spawnHeadlessSession(const QString& paneId, const QString& cwd, const QStringList& argv,
+                                        const QString& name, const QStringList& extraEnv, bool sandboxed,
+                                        bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
+                                        const QString& worktreeBranch, QString* error);
+    void reloadOpenTasksFromSessions();
+    void handleWorktree(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
+                        const DaemonSession* callerSession);
+    void handlePaneRead(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
+                        const DaemonSession* callerSession);
+    void handleWaitOutput(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
+                          const DaemonSession* callerSession);
+    void checkOutputWaiters(const QString& sessionId, const QByteArray& chunk);
+    void resolveOutputWaitersOnClose(const QString& sessionId);
+    void failAllWaiters(const QString& error);
+    QJsonObject serializeTasksSnapshot() const;
+    QJsonObject serializeHandoffState() const;
+    void applyHandoffState(const QJsonObject& state, bool onlyIfEmpty = false);
+
     struct EventSubscriber {
         QPointer<IpcConnection> connection;
         QString paneId;
@@ -208,6 +262,22 @@ private:
         QString sessionId;
         QString targetState;
         QPointer<QTimer> timer;
+    };
+    struct OutputWaiter {
+        QPointer<IpcConnection> connection;
+        QString sessionId;
+        QString match;
+        QString carry;
+        QPointer<QTimer> timer;
+    };
+    struct ChildWaiter {
+        QPointer<IpcConnection> connection;
+        QString lead;
+        QPointer<QTimer> timer;
+    };
+    struct PendingForward {
+        QPointer<IpcConnection> connection;
+        std::function<void(const QJsonObject&)> onResponse;
     };
 
     QString m_socketPath;
@@ -238,7 +308,15 @@ private:
     QList<EventSubscriber> m_subscribers;
     QHash<QString, QJsonObject> m_lastAgentEvent;
     QList<StatusWaiter> m_statusWaiters;
-    QHash<int, QPointer<IpcConnection>> m_pendingForwards;
+    QList<OutputWaiter> m_outputWaiters;
+    QHash<QString, taskboard::Task> m_tasks;
+    QHash<QString, QString> m_parentOf;
+    QHash<QString, QStringList> m_outbox;
+    QSet<QString> m_flushing;
+    QHash<QString, QList<QJsonObject>> m_childEvents;
+    QList<ChildWaiter> m_childWaiters;
+    QStringList m_windowEnv;
+    QHash<int, PendingForward> m_pendingForwards;
     int m_nextForwardReqId = 1;
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;

@@ -54,6 +54,7 @@ HEADERS += \
     src/streamscanner.h \
     src/config.h \
     src/panelayout.h \
+    src/panelaunch.h \
     src/panenames.h \
     src/pathutil.h \
     src/agentmail.h \
@@ -124,6 +125,7 @@ SOURCES += \
     src/streamscanner.cpp \
     src/config.cpp \
     src/panelayout.cpp \
+    src/panelaunch.cpp \
     src/panenames.cpp \
     src/agentmail.cpp \
     src/taskboard.cpp \

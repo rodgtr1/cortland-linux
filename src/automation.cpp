@@ -2152,8 +2152,30 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
             }
         }
     }
+    if (snapshot.contains(QStringLiteral("tasks"))) {
+        m_tasks.clear();
+        for (const QJsonValue& v : snapshot.value(QStringLiteral("tasks")).toArray()) {
+            const taskboard::Task t = taskboard::fromJson(v.toObject());
+            if (!t.id.isEmpty()) m_tasks.insert(t.id, t);
+        }
+    }
+    if (snapshot.contains(QStringLiteral("parentOf"))) {
+        m_parentOf.clear();
+        const QJsonObject po = snapshot.value(QStringLiteral("parentOf")).toObject();
+        for (auto it = po.constBegin(); it != po.constEnd(); ++it) {
+            if (!it.value().toString().isEmpty()) m_parentOf.insert(it.key(), it.value().toString());
+        }
+    }
     emit agentStatesChanged();
     emit agentRowsChanged();
+}
+
+QJsonObject Automation::exportTasksState() const {
+    QJsonArray tasks;
+    for (auto it = m_tasks.cbegin(); it != m_tasks.cend(); ++it) tasks.append(taskboard::toJson(it.value()));
+    QJsonObject parentOf;
+    for (auto it = m_parentOf.cbegin(); it != m_parentOf.cend(); ++it) parentOf[it.key()] = it.value();
+    return {{QStringLiteral("tasks"), tasks}, {QStringLiteral("parentOf"), parentOf}};
 }
 
 void Automation::applyDaemonStateEvent(const QJsonObject& event) {
@@ -2197,6 +2219,29 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
             v->setPaneName(event.value(QStringLiteral("name")).toString());
         }
         emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("tasks")) {
+        if (event.value(QStringLiteral("tasks")).isArray()) {
+            m_tasks.clear();
+            for (const QJsonValue& v : event.value(QStringLiteral("tasks")).toArray()) {
+                const taskboard::Task t = taskboard::fromJson(v.toObject());
+                if (!t.id.isEmpty()) m_tasks.insert(t.id, t);
+            }
+        }
+        if (event.value(QStringLiteral("parentOf")).isObject()) {
+            m_parentOf.clear();
+            const QJsonObject po = event.value(QStringLiteral("parentOf")).toObject();
+            for (auto it = po.constBegin(); it != po.constEnd(); ++it) {
+                if (!it.value().toString().isEmpty()) m_parentOf.insert(it.key(), it.value().toString());
+            }
+        }
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("close_pane")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        if (TerminalView* v = pane(paneId); v && tabPaneCount(v->tabId()) > 1) emit closeRequested(paneId);
         return;
     }
 }

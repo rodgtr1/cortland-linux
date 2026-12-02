@@ -413,3 +413,148 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
     daemon), and the new daemon immediately binds all three sockets.
   - The GUI's `DaemonControlClient` reconnects with exponential backoff (same
     pattern as `DaemonPty`) and re-sends `WindowAttach`.
+
+---
+
+# Milestone 2, Step 2b: Tasks, Agent Mail, Worktrees & Headless Screen Reads
+
+Step 2b moves multi-agent task orchestration, agent mail, git worktree commands,
+headless worker spawning, and replay-backed `pane_read` / `wait_output` into
+`cortlandd` so full lead/worker workflows run with no GUI window open.
+
+## What Moves into `cortlandd`
+
+| Component / Command | Owner in Step 2b | Behavior with No Window Attached |
+|---|---|---|
+| `task_new`, `task_spawn`, `task_ask`, `task_report`, `task_note`, `task_status`, `task_accept`, `task_close`, `task_done` | `cortlandd` | Full lifecycle works headlessly; task `.md` files in `.cortland/tasks/` keep the same format |
+| `pane_message`, `wait_children`, worker exit reports (`onSessionExited`) | `cortlandd` | Envelopes delivered to PTY via per-pane outbox; `wait_children` wakes on message/question/report/exit |
+| `worktree_list`, `worktree_remove`, `worktree_prune` | `cortlandd` (background thread) | Runs git off the daemon event loop; enforces sandbox `gitConfigProtected` and confinement rules |
+| `pane_split` (headless fallback) & `task_spawn` | `cortlandd` (forwards visual split when window attached) | Spawns a daemon session directly with no tab yet; when a window attaches it reopens as a tab |
+| `pane_read`, `wait_output` | `cortlandd` (forwards attached panes when window attached) | Served from daemon's replay buffer + on-demand `libghostty-vt` rendering and live `StreamScanner` transcript matching |
+| Named target resolution (`panenames::resolve`) | `cortlandd` | Resolves UUIDs, task worker aliases (`tk3f9.2`), short ids, pane names, and single-pane tab titles directly |
+| `new_tab`, `pane_focus`, `focus_attention`, `show_diff` (open file), legacy `agent_*` tab badges | Window (forwarded) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
+
+All sandbox confinement rules (`Sandbox::mayDrive`, `Sandbox::maySee` including
+a worker's visibility of its lead, workspace confinement, `gitConfigProtected`,
+and task visibility) are enforced identically in `cortlandd`.
+
+## Headless Spawn (`task_spawn` and `pane_split`)
+
+- **With a window attached:** `task_spawn` validates arguments, creates the
+  `taskboard::Worker` entry (`status = "starting"`), resolves any `worktree` in
+  a background thread, and forwards a `pane_split` request to the window so QML
+  creates the visible split (preserving the 4-pane tab limit, split direction,
+  and focus). On `ForwardResponse`, `cortlandd` records `worker.paneId`, sets
+  `worker.status = "working"`, sets `m_parentOf[paneId] = leadPane`, saves the
+  task file, and pushes a `tasks` `StateEvent`. On split error, the worker entry
+  is rolled back and the task file re-saved.
+- **With no window attached:** `task_spawn` (and `pane_split`) spawns a
+  `DaemonSession` directly inside `cortlandd` with `tabId` empty:
+  - Allocates a unique `paneId` via `panenames::newPaneId`.
+  - Resolves `worktree` off the main thread if requested (applying sandbox
+    worktree confinement when restricted).
+  - Calls the shared `panelaunch::buildSpec` + `panelaunch::prepare` builder
+    used by both `TerminalView` and `cortlandd` so headless and window-spawned
+    panes cannot drift: starts
+    from the last attached window's environment (sent in `WindowAttach`, else
+    `cortlandd`'s own), merges `[terminal] env`, `TERM_PROGRAM`,
+    `TERM_PROGRAM_VERSION`, `CORTLAND_ENV`, `CORTLAND_SOCKET_PATH`,
+    `CORTLAND_APPROVAL_MODE`, `CORTLAND_APPROVAL_MODE_FILE`,
+    `CORTLAND_SHIM_DIR`, `CORTLAND_PANE_ID`, `TERM`, and `COLORTERM`; wraps
+    `argv` with `CORTLAND_SHIM_DIR` first on `PATH` (preserving approval-mode
+    wrapper shims for `claude`/`codex`/`agy`) or prepares shell integration for
+    bare shells; appends Cortland's worker brief; and applies
+    `Sandbox::buildArgs` + `CORTLAND_SANDBOX*` env when sandboxed (failing
+    cleanly if `bwrap` is unavailable).
+  - Stores full session metadata (`paneId`, `cwd`, `name`, `argv`, `sandbox*`,
+    `worktreeBranch`) so when a GUI window later attaches, the existing
+    `SessionStore::reopenUnattachedSessions` path automatically opens every
+    unattached live or exited session in its own tab.
+- **`task_close` / `task_done`:** When a window is attached, closes worker panes
+  via forwarded `pane_close` (preserving the single-pane tab rule); when
+  detached, terminates the worker's daemon session directly.
+
+## Daemon-Side `pane_read` & `wait_output`
+
+`cortlandd` links the existing static `libghostty-vt.a` (pure C, no `QtGui`
+dependency) via a small `HeadlessVt` helper:
+
+- **Attached panes with a window:** `pane_read` and `wait_output` continue to
+  forward to the window so live viewport scroll position and `TerminalView`
+  state stay exact.
+- **Detached / headless panes:**
+  - `pane_read` (`source: "visible"`): feeds `session->replay.snapshot()` into
+    an on-demand `GhosttyTerminal(lastCols, lastRows)`, reads viewport rows with
+    dim ghost-text marking, drops trailing blank rows, and returns the bottom 12
+    rows (or `lines` if smaller), matching `TerminalView::readVisible`.
+  - `pane_read` (`source: "recent"`): each `DaemonSession` tracks monotonic
+    `totalOutputBytes` (`dropped = totalOutputBytes - replay.size()`), emitting
+    cursors `<generation>:<totalOutputBytes>`. Valid incremental cursors slice
+    the unread tail through `StreamScanner::transcript` (or return the
+    alternate-screen frame when in alt-screen); missing/evicted cursors render
+    the replay buffer via `GhosttyTerminal` (`screenText`) with `truncated: true`
+    when `since` was non-empty.
+  - `pane_read` (`format: "json"`): scans `replay` with `StreamScanner` for
+    OSC 133 `C`/`D` marks to return `commands`.
+  - `wait_output`: checks `StreamScanner::transcript(replay)` and visible text
+    immediately; if unmatched, registers a per-session waiter that checks
+    incoming `onSessionOutput` chunks (with a `match.size() - 1` carry buffer)
+    until matched, timed out, or the session closes.
+  - Worker exit reports (`onSessionExited`) use the same on-demand visible
+    reader to populate `agentmail::exitReport`.
+
+## Window Sync for Tasks & Agent Mail
+
+All additions are optional JSON fields or new `kind` values on existing v2
+frames (`kProtocolVersion` remains `2`):
+
+- **`WindowAttach` (`0x20`, Window → Daemon):** adds optional `windowEnv`
+  (array of `KEY=VALUE` strings so headless spawns inherit the window's
+  session environment) and optional `initialTasks` / `initialParentOf` (for
+  migrating in-flight tasks from a Step-2a/in-process window to a freshly
+  upgraded Step-2b daemon whose task table is empty).
+- **`WindowAttachAck.snapshot`:** adds optional `tasks` (serialized
+  `taskboard::Task` list) and `parentOf` (`workerPaneId -> leadPaneId` map).
+- **`StateEvent` (`0x22`, Daemon → Window):** adds `kind: "tasks"` carrying
+  `{tasks, parentOf}` whenever task or worker state changes. `Automation`
+  hydrates its local `m_tasks` / `m_parentOf` mirror from the snapshot and
+  `tasks` events and emits `agentRowsChanged()`, keeping `paneTags`, worker
+  badges, and the Agents panel in sync across detach/reattach.
+- **`WindowUpdate` (`0x23`, Window → Daemon):** `pane_meta` adds optional
+  `repoRoot` and `sandboxGitConfigProtected` so daemon-side `task_new` and
+  sandboxed `worktree_*` have exact repository metadata for window-spawned
+  panes.
+- **Outbox delivery:** `cortlandd` maintains the per-pane mail outbox, pausing
+  briefly when `handleInput` saw recent user keystrokes, and writes envelopes +
+  150 ms `\r` directly to the target session's PTY.
+
+## Migration & Live Upgrade (`--takeover`)
+
+- **From a Step-2a daemon:** The old 2a daemon does not send task/mail state,
+  and the old window has already exited before the new window/daemon starts.
+  To prevent open tasks from being orphaned across the 2a → 2b upgrade (or a
+  daemon restart), `taskboard::render` appends a hidden trailing HTML comment
+  (`<!-- cortland-task:<json> -->`) carrying the task's `leadPane`, worker
+  `paneId`s, statuses, and log while leaving the visible Markdown unchanged.
+  Both the window and `cortlandd` write this block. At startup, session spawn,
+  and after takeover, `cortlandd` scans `<repoRoot or cwd>/.cortland/tasks/*.md`
+  for its live sessions, reloads any open (not `done`) task whose lead or
+  worker panes are still alive, and rebinds `m_parentOf[worker.paneId] =
+  leadPane` so `task status`, `report`, `ask`, and `wait children` continue
+  uninterrupted. (If an attaching window also sends `initialTasks` /
+  `initialParentOf`, those are adopted when the daemon has none.)
+- **Between Step-2b+ daemons:**
+  - Adds optional `HandoffState` frame (`0x18`, Old → New, sent right before
+    `HandoffEnd`) carrying `{tasks, parentOf, childEvents, outbox, windowEnv}`.
+  - `HandoffSession` adds optional `totalOutputBytes` so `pane_read` `since`
+    cursors survive takeover.
+  - **In-flight waiters:** Control-socket connections (`wait_children`,
+    `wait_output`, `wait_agent_status`, `events`) belong to the old daemon's
+    fds and cannot be transferred; at `HandoffCommit` the old daemon replies
+    `{"ok":false,"error":"cortlandd upgrading"}` (same as `ForwardRequest`)
+    while preserving any unconsumed `childEvents` in `HandoffState`.
+    `cortland-ctl`'s wait commands (`wait children`, `wait output`,
+    `wait agent-status`, `wait event`, and `events --follow`) retry once
+    against the new daemon on `"cortlandd upgrading"` (or reconnect on EOF
+    during takeover) so a lead waiting on workers survives an upgrade without
+    failing.

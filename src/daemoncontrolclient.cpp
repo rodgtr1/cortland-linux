@@ -3,7 +3,9 @@
 #include "daemonpty.h"
 
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QProcessEnvironment>
 #include <QSocketNotifier>
 #include <QTimer>
 
@@ -164,6 +166,18 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     //    daemon as control-socket owner and retry in the background.
     QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove}};
     if (!controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
+    req[QStringLiteral("windowEnv")] =
+        QJsonArray::fromStringList(QProcessEnvironment::systemEnvironment().toStringList());
+    if (m_initialTasksProvider) {
+        const QJsonObject init = m_initialTasksProvider();
+        if (init.value(QStringLiteral("tasks")).isArray() && !init.value(QStringLiteral("tasks")).toArray().isEmpty()) {
+            req[QStringLiteral("initialTasks")] = init.value(QStringLiteral("tasks")).toArray();
+        }
+        if (init.value(QStringLiteral("parentOf")).isObject() &&
+            !init.value(QStringLiteral("parentOf")).toObject().isEmpty()) {
+            req[QStringLiteral("initialParentOf")] = init.value(QStringLiteral("parentOf")).toObject();
+        }
+    }
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, req);
     if (!cortlandd::writeAllFd(fd, attachFrame.constData(), attachFrame.size(), remaining()))
         return fail(QStringLiteral("failed to send WindowAttach"), clock.elapsed() >= budget);

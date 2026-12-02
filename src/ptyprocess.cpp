@@ -51,8 +51,8 @@ void closeInheritedFds() {
 // async-signal-safe calls. The inherited environment, then TERM and
 // COLORTERM, then `extra` ("NAME=value" sets, a bare "NAME" unsets, as
 // putenv did); a later entry wins.
-QList<QByteArray> childEnvironment(const QStringList& extra) {
-    QList<QByteArray> env;
+QList<QByteArray> childEnvironmentFrom(const QList<QByteArray>& base, const QStringList& extra) {
+    QList<QByteArray> env = base;
     auto set = [&env](const QByteArray& entry) {
         const qsizetype eq = entry.indexOf('=');
         const QByteArray name = eq < 0 ? entry : entry.left(eq);
@@ -65,11 +65,16 @@ QList<QByteArray> childEnvironment(const QStringList& extra) {
         }
         if (eq >= 0) env << entry;
     };
-    for (char** e = environ; e && *e; ++e) env << QByteArray(*e);
     set("TERM=xterm-256color");
     set("COLORTERM=truecolor");
     for (const QString& e : extra) set(e.toLocal8Bit());
     return env;
+}
+
+QList<QByteArray> childEnvironment(const QStringList& extra) {
+    QList<QByteArray> base;
+    for (char** e = environ; e && *e; ++e) base << QByteArray(*e);
+    return childEnvironmentFrom(base, extra);
 }
 
 QByteArray lookup(const QList<QByteArray>& env, const QByteArray& name) {
@@ -106,6 +111,17 @@ bool Pty::canScopeToSelf() {
 QStringList Pty::buildEnvironment(const QStringList& extra) {
     QStringList out;
     const QList<QByteArray> merged = childEnvironment(extra);
+    out.reserve(merged.size());
+    for (const QByteArray& e : merged) out << QString::fromLocal8Bit(e);
+    return out;
+}
+
+QStringList Pty::buildEnvironment(const QStringList& base, const QStringList& extra) {
+    QList<QByteArray> rawBase;
+    rawBase.reserve(base.size());
+    for (const QString& e : base) rawBase << e.toLocal8Bit();
+    const QList<QByteArray> merged = childEnvironmentFrom(rawBase, extra);
+    QStringList out;
     out.reserve(merged.size());
     for (const QByteArray& e : merged) out << QString::fromLocal8Bit(e);
     return out;

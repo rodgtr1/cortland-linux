@@ -1,0 +1,102 @@
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <optional>
+
+class Config;
+
+// Shared pane launch builder used by both TerminalView (window-spawned panes)
+// and cortlandd (headless task_spawn / pane_split) so environment, argv
+// wrapping, shell integration, and sandbox confinement cannot drift.
+namespace panelaunch {
+
+struct ConfigFields {
+    QString shellProgram;
+    QStringList shellArgs;
+    bool shellIntegration = true;
+    bool sandboxEnabled = false;
+    bool sandboxAllowNetwork = true;
+    QVariantList sandboxProfiles;
+    QStringList sandboxExtraRw;
+    QStringList sandboxExtraRo;
+    QStringList sandboxEnv;
+};
+
+struct Request {
+    QString paneId;
+    QString startDirectory;
+    QStringList argv;      // worker command argv (empty for shell / -e)
+    QString command;       // -e command line (empty for shell / worker)
+    QStringList baseEnv;   // empty -> current process environment
+    QStringList extraEnv;  // per-pane / request env entries ("KEY=VALUE")
+    QString controlSocketPath;
+    QString sandboxSocketPath;
+    QString daemonSocketPath;
+    QString appVersion;
+    std::optional<bool> sandboxed;
+    std::optional<bool> sandboxAllowNetwork;
+    QVariantMap sandboxConfine;
+};
+
+struct Spec {
+    QString paneId;
+    QString shellProgram;
+    QStringList shellArgs;
+    QStringList argv;      // worker command argv (empty for shell / -e)
+    QString command;       // -e command line (empty for shell / worker)
+    QString startDirectory;
+    QStringList baseEnv;   // empty -> current process environment
+    QStringList extraEnv;  // per-pane / request env entries
+    QString controlSocketPath;
+    QString sandboxSocketPath;
+    QString daemonSocketPath;
+    QString appVersion;
+    bool shellIntegration = true;
+    bool sandboxed = false;
+    bool sandboxAllowNetwork = true;
+    QVariantMap sandboxConfine;
+    QVariantList sandboxProfiles;
+    QStringList sandboxExtraRw;
+    QStringList sandboxExtraRo;
+    QStringList sandboxEnv;
+};
+
+// Reads shell and sandbox settings from `config` (or defaults when null).
+ConfigFields configFields(const Config* config);
+
+// Builds a Launch Spec from config fields + per-pane request; shared by both
+// TerminalView and cortlandd so neither path can drift.
+Spec buildSpec(const ConfigFields& cfg, const Request& req);
+
+struct Result {
+    bool ok = false;
+    QString error;
+    QString notice;
+    QString program;
+    QStringList args;
+    QString workingDirectory;
+    QStringList env;        // Cortland + extra env entries (before base merge)
+    QStringList mergedEnv;  // Full merged env ready for Pty::setReplaceEnvironment(true)
+    bool scopedToSelf = false;
+    bool sandboxAllowNetwork = true;
+    QString sandboxRoot;
+    QString sandboxGitCommonDir;
+    QStringList sandboxArgs;
+    bool sandboxGitConfigProtected = false;
+    QString claudeStateCopy;
+};
+
+// Prepares program, args, workingDirectory, env, mergedEnv, and sandbox
+// settings for a new pane.
+Result prepare(const Spec& spec);
+
+// True when `sandboxArgs` mounts the repository's git config read-only so
+// host-side git commands (worktree_list/ensure) cannot read sandbox-written
+// git config.
+bool isGitConfigProtected(const QString& workspaceRoot, const QString& gitCommonDir, const QStringList& sandboxArgs);
+
+} // namespace panelaunch

@@ -48,6 +48,7 @@
 #include "notifier.h"
 #include "ollamamodels.h"
 #include "palette.h"
+#include "panelaunch.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
 #include "sessionstore.h"
@@ -255,6 +256,7 @@ int main(int argc, char* argv[]) {
     // legacy v1, or Step-1 v2 (rejects WindowAttach), fall back cleanly to
     // binding IpcServer in-process.
     DaemonControlClient daemonControl;
+    daemonControl.setInitialTasksProvider([&automation] { return automation.exportTasksState(); });
     std::unique_ptr<IpcServer> localServer;
     std::unique_ptr<IpcServer> localSandboxServer;
 
@@ -387,6 +389,13 @@ int main(int argc, char* argv[]) {
                 if (!view->tabId().isEmpty()) meta[QStringLiteral("tabId")] = view->tabId();
                 if (!view->paneName().isEmpty()) meta[QStringLiteral("name")] = view->paneName();
                 if (!view->title().isEmpty()) meta[QStringLiteral("title")] = view->title();
+                if (!view->repoRoot().isEmpty()) meta[QStringLiteral("repoRoot")] = view->repoRoot();
+                if (view->sandboxed()) {
+                    const QVariantMap scope = view->sandboxScope();
+                    meta[QStringLiteral("sandboxGitConfigProtected")] = panelaunch::isGitConfigProtected(
+                        scope.value(QStringLiteral("root")).toString(),
+                        scope.value(QStringLiteral("gitCommonDir")).toString(), view->sandboxArgs());
+                }
                 daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("pane_meta")},
                                                 {QStringLiteral("sessionId"), view->daemonSessionId()},
                                                 {QStringLiteral("paneId"), view->paneId()},

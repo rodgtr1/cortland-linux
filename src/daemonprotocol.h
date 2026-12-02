@@ -95,6 +95,7 @@ enum class FrameType : uint8_t {
     HandoffEnd = 0x15,
     HandoffCommit = 0x16,
     HandoffAck = 0x17,
+    HandoffState = 0x18,  // Step 2b: optional tasks/mail/outbox/windowEnv state before HandoffEnd
     // Milestone 2: Window control channel (protocol v2 additive frames).
     WindowAttach = 0x20,
     WindowAttachAck = 0x21,

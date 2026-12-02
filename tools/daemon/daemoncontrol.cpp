@@ -265,6 +265,22 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     if (obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
         m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("sessionAutoApprove")).toBool());
     }
+    if (obj.value(QStringLiteral("windowEnv")).isArray()) {
+        QStringList env;
+        for (const QJsonValue& v : obj.value(QStringLiteral("windowEnv")).toArray()) env << v.toString();
+        if (!env.isEmpty()) m_windowEnv = env;
+    }
+    // 2a -> 2b upgrade migration: if the attaching window carries in-flight
+    // tasks/parentOf from in-process mode and the daemon has none yet, adopt them.
+    if (obj.value(QStringLiteral("initialTasks")).isArray() || obj.value(QStringLiteral("initialParentOf")).isObject()) {
+        QJsonObject initState;
+        if (obj.value(QStringLiteral("initialTasks")).isArray())
+            initState[QStringLiteral("tasks")] = obj.value(QStringLiteral("initialTasks")).toArray();
+        if (obj.value(QStringLiteral("initialParentOf")).isObject())
+            initState[QStringLiteral("parentOf")] = obj.value(QStringLiteral("initialParentOf")).toObject();
+        applyHandoffState(initState, true);
+    }
+    reloadOpenTasksFromSessions();
 
     client->sendJson(FrameType::WindowAttachAck, {
         {QStringLiteral("ok"), true},
@@ -354,23 +370,32 @@ void DaemonServer::handleForwardResponse(DaemonClient* client, const QByteArray&
     if (client != m_windowClient) return;
     const QJsonObject obj = QJsonDocument::fromJson(payload).object();
     const int reqId = obj.value(QStringLiteral("reqId")).toInt();
-    QPointer<IpcConnection> conn = m_pendingForwards.take(reqId);
-    if (!conn || conn->closed()) return;
+    if (!m_pendingForwards.contains(reqId)) return;
+    PendingForward pf = m_pendingForwards.take(reqId);
     const QJsonObject resp = obj.value(QStringLiteral("response")).toObject();
-    conn->reply(resp.isEmpty() ? ipcFail(QStringLiteral("Invalid forwarded response")) : resp);
+    const QJsonObject finalResp = resp.isEmpty() ? ipcFail(QStringLiteral("Invalid forwarded response")) : resp;
+    if (pf.onResponse) {
+        pf.onResponse(finalResp);
+        return;
+    }
+    if (!pf.connection || pf.connection->closed()) return;
+    pf.connection->reply(finalResp);
 }
 
-void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane) {
+void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane,
+                                   std::function<void(const QJsonObject&)> onResponse) {
     if (!m_windowClient || m_windowClient->isClosed()) {
-        conn->reply(ipcFail(QStringLiteral("No window attached"), true));
+        const QJsonObject err = ipcFail(QStringLiteral("No window attached"), true);
+        if (onResponse) onResponse(err);
+        else if (conn && !conn->closed()) conn->reply(err);
         return;
     }
     const int reqId = m_nextForwardReqId++;
-    m_pendingForwards.insert(reqId, conn);
+    m_pendingForwards.insert(reqId, PendingForward{conn, std::move(onResponse)});
     QJsonObject msg{
         {QStringLiteral("reqId"), reqId},
-        {QStringLiteral("restricted"), conn->restricted()},
-        {QStringLiteral("peerPid"), qint64(conn->peerPid())},
+        {QStringLiteral("restricted"), conn ? conn->restricted() : false},
+        {QStringLiteral("peerPid"), qint64(conn ? conn->peerPid() : 0)},
         {QStringLiteral("request"), request},
     };
     if (!callerPane.isEmpty()) msg[QStringLiteral("callerPane")] = callerPane;
@@ -380,8 +405,10 @@ void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& reque
 void DaemonServer::failPendingForwards(const QString& error, bool noWindow) {
     const auto pending = m_pendingForwards;
     m_pendingForwards.clear();
+    const QJsonObject err = ipcFail(error, noWindow);
     for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
-        if (it.value() && !it.value()->closed()) it.value()->reply(ipcFail(error, noWindow));
+        if (it.value().onResponse) it.value().onResponse(err);
+        else if (it.value().connection && !it.value().connection->closed()) it.value().connection->reply(err);
     }
 }
 
@@ -405,10 +432,13 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         entry[QStringLiteral("paneId")] = s->paneId();
         sessionsObj[s->id] = entry;
     }
+    const QJsonObject taskSnap = serializeTasksSnapshot();
     QJsonObject snap{
         {QStringLiteral("sessions"), sessionsObj},
         {QStringLiteral("approvals"), pendingApprovalsJson(m_approvalDesk)},
         {QStringLiteral("sessionAutoApprove"), m_approvalDesk ? m_approvalDesk->sessionAutoApprove() : false},
+        {QStringLiteral("tasks"), taskSnap.value(QStringLiteral("tasks"))},
+        {QStringLiteral("parentOf"), taskSnap.value(QStringLiteral("parentOf"))},
     };
     return snap;
 }
@@ -451,13 +481,18 @@ bool DaemonServer::mayDrive(IpcConnection* conn, const DaemonSession* target, co
 }
 
 bool DaemonServer::maySee(IpcConnection* conn, const DaemonSession* target, const DaemonSession* caller) const {
-    return mayDrive(conn, target, caller);
+    if (mayDrive(conn, target, caller)) return true;
+    if (!caller || !target) return false;
+    if (m_parentOf.value(caller->paneId()) == target->paneId()) return true;
+    if (const taskboard::Task* t = taskOfWorkerConst(caller->paneId())) return t->leadPane == target->paneId();
+    return false;
 }
 
 QJsonObject DaemonServer::sessionPaneInfo(const DaemonSession* s) const {
     const QString pid = s->paneId();
     QJsonObject info{
         {QStringLiteral("pane_id"), pid},
+        {QStringLiteral("short_id"), shortIdOf(pid)},
         {QStringLiteral("tab_id"), s->tabId()},
         {QStringLiteral("type"), QStringLiteral("terminal")},
         {QStringLiteral("cwd"), s->currentCwd()},
@@ -469,6 +504,11 @@ QJsonObject DaemonServer::sessionPaneInfo(const DaemonSession* s) const {
     if (!s->name().isEmpty()) info[QStringLiteral("name")] = s->name();
     if (s->isSandboxed()) info[QStringLiteral("sandbox")] = true;
     if (s->exited) info[QStringLiteral("exited")] = true;
+    const taskboard::Worker* w = nullptr;
+    if (const taskboard::Task* t = taskOfWorkerConst(pid, &w); t && w) {
+        info[QStringLiteral("worker")] = w->id;
+        info[QStringLiteral("task")] = t->id;
+    }
     return info;
 }
 
@@ -611,8 +651,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     auto refuse = [&] { conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: %1").arg(action))); };
 
     const bool restricted = conn->restricted();
-    const QString callerPaneId = restricted ? callerPaneForConnection(conn) : QString();
-    const DaemonSession* callerSession = restricted ? findSessionByPaneId(callerPaneId) : nullptr;
+    const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
+                             action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
+                             action == QLatin1String("pane_split");
+    const QString callerPaneId = needsCaller ? callerPaneForConnection(conn) : QString();
+    const DaemonSession* callerSession = !callerPaneId.isEmpty() ? findSessionByPaneId(callerPaneId) : nullptr;
 
     if (restricted) {
         if (action == QLatin1String("focus_attention") || action == QLatin1String("approval_list") ||
@@ -625,35 +668,21 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     QJsonObject req = r;
     QString paneId = req.value(QStringLiteral("pane_id")).toString();
     static const QSet<QString> kNamedTargetActions = {
-        QStringLiteral("pane_current"),     QStringLiteral("pane_close"),      QStringLiteral("pane_send_text"),
-        QStringLiteral("pane_run"),         QStringLiteral("pane_send_key"),   QStringLiteral("pane_rename"),
-        QStringLiteral("events"),           QStringLiteral("wait_agent_status"),
-        QStringLiteral("pane_sandbox_info"), QStringLiteral("approval_list"),  QStringLiteral("agent_summary"),
+        QStringLiteral("pane_current"),     QStringLiteral("pane_close"),       QStringLiteral("pane_send_text"),
+        QStringLiteral("pane_run"),         QStringLiteral("pane_send_key"),    QStringLiteral("pane_rename"),
+        QStringLiteral("events"),           QStringLiteral("wait_agent_status"), QStringLiteral("pane_sandbox_info"),
+        QStringLiteral("approval_list"),    QStringLiteral("agent_summary"),    QStringLiteral("pane_split"),
+        QStringLiteral("pane_focus"),       QStringLiteral("pane_read"),        QStringLiteral("wait_output"),
+        QStringLiteral("pane_message"),     QStringLiteral("wait_children"),    QStringLiteral("task_accept"),
+        QStringLiteral("task_close"),
     };
     if (kNamedTargetActions.contains(action) && req.value(QStringLiteral("pane_id")).isString() && !paneId.isEmpty()) {
         if (isUuid(paneId)) {
             paneId = paneId.toLower();
             req[QStringLiteral("pane_id")] = paneId;
         } else {
-            // Non-UUID target (pane name, task worker id like "t7q4a.1", short id,
-            // or single-pane tab title). When a window is attached, forward non-streaming
-            // commands so Automation resolves everything (including task worker aliases)
-            // identically to in-process mode.
-            if (action != QLatin1String("events") && m_windowClient && !m_windowClient->isClosed()) {
-                return forwardToWindow(conn, req, callerPaneId);
-            }
-            // No window attached (or streaming `events`): resolve against what the
-            // daemon knows (pane name from pane_meta, short id, one-pane tab title).
-            QList<panenames::Pane> dir;
-            for (const DaemonSession* s : orderedSessions()) {
-                if (s->exited) continue;
-                if (restricted && !maySee(conn, s, callerSession)) continue;
-                QString tabTitle = s->tabTitle();
-                if (tabTitle.isEmpty() && !s->tabId().isEmpty()) tabTitle = m_tabTitles.value(s->tabId());
-                dir << panenames::Pane{s->paneId(), s->name(), s->tabId(), tabTitle, {}};
-            }
             QString resolveErr;
-            const QString resolved = panenames::resolve(paneId, dir, &resolveErr);
+            const QString resolved = panenames::resolve(paneId, paneDirectory(conn, callerSession), &resolveErr);
             if (resolved.isEmpty()) {
                 conn->reply(ipcFail(resolveErr));
                 return;
@@ -1048,7 +1077,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     if (action == QLatin1String("pane_close")) {
         if (!isUuid(paneId)) return invalid();
         if (m_windowClient && !m_windowClient->isClosed()) {
-            return forwardToWindow(conn, r, callerPaneId);
+            return forwardToWindow(conn, req, callerPaneId);
         }
         DaemonSession* s = findSessionByPaneId(paneId);
         if (!s || s->exited) {
@@ -1061,30 +1090,58 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         return;
     }
 
+    if (action.startsWith(QLatin1String("task_"))) {
+        handleTask(conn, action, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("pane_message")) {
+        handlePaneMessage(conn, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("wait_children")) {
+        handleWaitChildren(conn, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("pane_split")) {
+        handleSplitOrSpawn(conn, req, paneId, QString(), callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("worktree_list") || action == QLatin1String("worktree_remove") ||
+        action == QLatin1String("worktree_prune")) {
+        handleWorktree(conn, action, req, callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("pane_read")) {
+        handlePaneRead(conn, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("wait_output")) {
+        handleWaitOutput(conn, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
     // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
 
     static const QSet<QString> kWindowActions = {
         QStringLiteral("new_tab"),
-        QStringLiteral("pane_split"),
         QStringLiteral("pane_focus"),
         QStringLiteral("focus_attention"),
-        QStringLiteral("pane_read"),
-        QStringLiteral("wait_output"),
         QStringLiteral("agent_ready"),
         QStringLiteral("agent_busy"),
         QStringLiteral("agent_done"),
         QStringLiteral("agent_idle"),
-        QStringLiteral("pane_message"),
-        QStringLiteral("wait_children"),
-        QStringLiteral("worktree_list"),
-        QStringLiteral("worktree_remove"),
-        QStringLiteral("worktree_prune"),
         QStringLiteral("extension_validate"),
         QStringLiteral("extension_install"),
         QStringLiteral("extension_update"),
     };
-    if (kWindowActions.contains(action) || action.startsWith(QLatin1String("task_"))) {
-        forwardToWindow(conn, r, callerPaneId);
+    if (kWindowActions.contains(action)) {
+        forwardToWindow(conn, req, callerPaneId);
         return;
     }
 

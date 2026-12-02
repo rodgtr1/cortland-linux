@@ -226,6 +226,13 @@ QString DaemonSession::currentCwd() const {
 
 bool DaemonSession::isWorker() const { return !meta.value(QStringLiteral("argv")).toArray().isEmpty(); }
 
+QString DaemonSession::repoRoot() const { return meta.value(QStringLiteral("repoRoot")).toString(); }
+
+bool DaemonSession::acceptsMessages() const {
+    if (exited || !pty) return false;
+    return ptyutil::isProcessBusy(pty->pid(), pty->foregroundPgrp(), isWorker());
+}
+
 bool DaemonSession::isSandboxed() const { return meta.value(QStringLiteral("sandbox")).toBool(false); }
 
 bool DaemonSession::sandboxAllowNetwork() const {
@@ -233,6 +240,10 @@ bool DaemonSession::sandboxAllowNetwork() const {
 }
 
 QString DaemonSession::sandboxRoot() const { return meta.value(QStringLiteral("sandboxRoot")).toString(); }
+
+bool DaemonSession::sandboxGitConfigProtected() const {
+    return meta.value(QStringLiteral("sandboxGitConfigProtected")).toBool(false);
+}
 
 QJsonObject DaemonSession::agentStateJson() const {
     QJsonObject obj;
@@ -415,9 +426,12 @@ bool DaemonServer::takeoverAndListen() {
         int lastPixelWidth = 0;
         int lastPixelHeight = 0;
         qsizetype replayCapacity = kDefaultReplayCapacity;
+        quint64 totalOutputBytes = 0;
+        pid_t initialPid = 0;
         QByteArray replayData;
     };
     QList<StagedSession> staged;
+    QJsonObject stagedHandoffState;
     auto closeStagedFds = [&staged] {
         for (StagedSession& st : staged) {
             if (st.masterFd >= 0) {
@@ -504,6 +518,8 @@ bool DaemonServer::takeoverAndListen() {
         st.lastPixelWidth = std::max(0, sObj.value(QStringLiteral("lastPixelWidth")).toInt(0));
         st.lastPixelHeight = std::max(0, sObj.value(QStringLiteral("lastPixelHeight")).toInt(0));
         st.replayCapacity = qsizetype(std::max<qint64>(0, sObj.value(QStringLiteral("replayCapacity")).toInteger(m_defaultReplayCapacity)));
+        st.totalOutputBytes = quint64(std::max<qint64>(0, sObj.value(QStringLiteral("totalOutputBytes")).toInteger(0)));
+        st.initialPid = pid_t(sObj.value(QStringLiteral("initialPid")).toInteger(st.pid > 0 ? st.pid : 0));
         const qsizetype replayBytes = qsizetype(std::max<qint64>(0, sObj.value(QStringLiteral("replayBytes")).toInteger(0)));
         const int fdCount = sObj.value(QStringLiteral("fdCount")).toInt(0);
         const bool hasMaster = sObj.value(QStringLiteral("hasMasterFd")).toBool(false);
@@ -536,8 +552,12 @@ bool DaemonServer::takeoverAndListen() {
     }
 
     Frame endFrame;
-    if (!readFrameExactFd(fd, endFrame, 5000) || endFrame.type != FrameType::HandoffEnd)
-        return fail(QStringLiteral("did not receive HandoffEnd"));
+    if (!readFrameExactFd(fd, endFrame, 5000)) return fail(QStringLiteral("did not receive HandoffEnd"));
+    if (endFrame.type == FrameType::HandoffState) {
+        stagedHandoffState = QJsonDocument::fromJson(endFrame.payload).object();
+        if (!readFrameExactFd(fd, endFrame, 5000)) return fail(QStringLiteral("did not receive HandoffEnd"));
+    }
+    if (endFrame.type != FrameType::HandoffEnd) return fail(QStringLiteral("did not receive HandoffEnd"));
 
     // 4. Commit: old daemon will unlink m_socketPath, release all PTYs, and reply HandoffAck.
     const QByteArray commit = encodeFrame(FrameType::HandoffCommit);
@@ -582,7 +602,9 @@ bool DaemonServer::takeoverAndListen() {
         session->exited = st.exited;
         session->exitCode = st.exitCode;
         session->exitedAtMs = st.exitedAtMs;
+        session->initialPid = st.initialPid > 0 ? st.initialPid : st.pid;
         if (!st.replayData.isEmpty()) session->replay.append(st.replayData);
+        session->totalOutputBytes = std::max<quint64>(st.totalOutputBytes, quint64(st.replayData.size()));
 
         if (!st.exited && st.masterFd >= 0 && st.pid > 0) {
             session->pty = new Pty(this);
@@ -618,6 +640,8 @@ bool DaemonServer::takeoverAndListen() {
         connectSessionAgent(session);
     }
 
+    applyHandoffState(stagedHandoffState);
+    reloadOpenTasksFromSessions();
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();
@@ -629,6 +653,7 @@ bool DaemonServer::takeoverAndListen() {
 void DaemonServer::close() {
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    failAllWaiters(QStringLiteral("cortlandd shutting down"));
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd shutting down"), true);
@@ -798,7 +823,9 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     session->attached = client;
     client->setAttachedSessionId(sessionId);
     m_sessions.insert(sessionId, session);
+    session->initialPid = session->pty->pid();
     connectSessionAgent(session);
+    reloadOpenTasksFromSessions();
     updateIdleTimer();
 
     client->sendJson(FrameType::Spawned, {
@@ -897,6 +924,7 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
     const QString sid = client->attachedSessionId();
     if (sid.isEmpty() || payload.isEmpty()) return;
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
+        s->lastUserInputMs = QDateTime::currentMSecsSinceEpoch();
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
     }
@@ -1037,6 +1065,8 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
             {QStringLiteral("lastPixelHeight"), s->lastPixelHeight},
             {QStringLiteral("replayCapacity"), qint64(s->replay.capacity())},
             {QStringLiteral("replayBytes"), qint64(replay.size())},
+            {QStringLiteral("totalOutputBytes"), qint64(s->totalOutputBytes)},
+            {QStringLiteral("initialPid"), qint64(s->initialPid)},
             {QStringLiteral("fdCount"), fdCount},
             {QStringLiteral("hasMasterFd"), masterFd >= 0},
             {QStringLiteral("hasPidFd"), pidfd >= 0},
@@ -1063,6 +1093,12 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         }
     }
 
+    const QByteArray stateFrame = encodeJsonFrame(FrameType::HandoffState, serializeHandoffState());
+    if (!writeAllFd(hfd, stateFrame.constData(), stateFrame.size(), 5000)) {
+        abortHandoff(QStringLiteral("failed to send HandoffState"));
+        return;
+    }
+
     const QByteArray endFrame = encodeFrame(FrameType::HandoffEnd);
     if (!writeAllFd(hfd, endFrame.constData(), endFrame.size(), 5000)) {
         abortHandoff(QStringLiteral("failed to send HandoffEnd"));
@@ -1080,6 +1116,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     // so the new daemon can immediately bind them upon receiving HandoffAck.
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    failAllWaiters(QStringLiteral("cortlandd upgrading"));
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
@@ -1131,6 +1168,8 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s || data.isEmpty()) return;
     s->replay.append(data);
+    s->totalOutputBytes += quint64(data.size());
+    checkOutputWaiters(sessionId, data);
     if (s->attached && !s->attached->isClosed()) {
         s->attached->sendFrame(FrameType::Output, data);
     }
@@ -1140,6 +1179,8 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s) return;
     if (s->agent) s->agent->processExited(s->isWorker());
+    onWorkerSessionExited(s, exitCode);
+    resolveOutputWaitersOnClose(sessionId);
     if (s->attached && !s->attached->isClosed()) {
         s->attached->sendRaw(encodeExited(exitCode));
         s->attached->setAttachedSessionId({});
@@ -1211,6 +1252,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     if (!s) return;
     const QString pid = s->paneId();
     resolveStatusWaiters(sid, {}, true);
+    resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);
     if (s->attached) {
         if (s->attached->attachedSessionId() == sid) s->attached->setAttachedSessionId({});

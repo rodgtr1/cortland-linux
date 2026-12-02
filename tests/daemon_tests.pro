@@ -1,11 +1,12 @@
-QT = core testlib
+QT = core concurrent testlib
 CONFIG += c++20 testcase console
 include(../cortland_build_id.pri)
 TARGET = daemon_tests
 TEMPLATE = app
 
-INCLUDEPATH += ../src ../tools ../tools/daemon
-LIBS += -lutil
+GHOSTTY = $$PWD/../third_party/ghostty-vt
+INCLUDEPATH += ../src ../tools ../tools/daemon $$GHOSTTY/include
+LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
     ../src/agentmail.h \
@@ -15,7 +16,9 @@ HEADERS += \
     ../src/daemoncontrolclient.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
+    ../src/droppaths.h \
     ../src/ipcserver.h \
+    ../src/panelaunch.h \
     ../src/panelayout.h \
     ../src/panenames.h \
     ../src/pathutil.h \
@@ -23,10 +26,15 @@ HEADERS += \
     ../src/ptyprocess.h \
     ../src/sandbox.h \
     ../src/sessionstore.h \
+    ../src/shellintegration.h \
     ../src/singleinstance.h \
+    ../src/streamscanner.h \
+    ../src/taskboard.h \
     ../src/textdiff.h \
+    ../src/worktrees.h \
     ../tools/telemetrycore.h \
-    ../tools/daemon/daemonserver.h
+    ../tools/daemon/daemonserver.h \
+    ../tools/daemon/headlessvt.h
 
 SOURCES += \
     daemon_tests.cpp \
@@ -36,14 +44,22 @@ SOURCES += \
     ../src/config.cpp \
     ../src/daemoncontrolclient.cpp \
     ../src/daemonpty.cpp \
+    ../src/droppaths.cpp \
     ../src/ipcserver.cpp \
+    ../src/panelaunch.cpp \
     ../src/panelayout.cpp \
     ../src/panenames.cpp \
     ../src/ptyprocess.cpp \
     ../src/sandbox.cpp \
     ../src/sessionstore.cpp \
+    ../src/shellintegration.cpp \
     ../src/singleinstance.cpp \
+    ../src/streamscanner.cpp \
+    ../src/taskboard.cpp \
     ../src/textdiff.cpp \
+    ../src/worktrees.cpp \
     ../tools/telemetrycore.cpp \
     ../tools/daemon/daemonserver.cpp \
-    ../tools/daemon/daemoncontrol.cpp
+    ../tools/daemon/daemoncontrol.cpp \
+    ../tools/daemon/daemontasks.cpp \
+    ../tools/daemon/headlessvt.cpp

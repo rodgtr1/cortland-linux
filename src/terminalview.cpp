@@ -18,6 +18,7 @@
 #include "droppaths.h"
 #include "gitbranch.h"
 #include "keymap.h"
+#include "panelaunch.h"
 #include "sessionrecall.h"
 #include "daemonpty.h"
 #include "ptyprocess.h"
@@ -628,30 +629,34 @@ void TerminalView::start() {
         return;
     }
 
-    QStringList args = m_shellArgs;
-    QString program = m_shellProgram;
-    if (program.isEmpty()) program = QString::fromLocal8Bit(qgetenv("SHELL"));
-    if (program.isEmpty()) program = QStringLiteral("/bin/bash");
-    if (!m_argv.isEmpty()) {
-        // A worker (pane_split with a command): the argv is passed as
-        // positional parameters to an interactive shell and never re-parsed,
-        // with Cortland's shim directory first on PATH (protocol §8.2).
-        const QString shellName = program.section('/', -1);
-        args = {QStringLiteral("-i"), QStringLiteral("-c"),
-                QStringLiteral("[ -n \"$CORTLAND_SHIM_DIR\" ] && PATH=\"$CORTLAND_SHIM_DIR:$PATH\"; exec \"$@\""),
-                QStringLiteral("-") + shellName};
-        args += m_argv;
-    } else if (!m_command.isEmpty()) {
-        // A command line (cortland -e) runs through the login shell, so PATH
-        // and aliases match what the person gets when they type it.
-        args = {QStringLiteral("-lc"), m_command};
-    }
-    QStringList env = paneEnvironment();
-    if (m_argv.isEmpty() && m_command.isEmpty() && m_shellIntegration)
-        shellintegration::prepare(program, args, env);
-    QString dir = m_startDirectory;
-    if (dir.startsWith(QLatin1Char('~'))) dir = QDir::homePath() + dir.mid(1);
-    if (!applySandbox(program, args, env, dir)) {
+    panelaunch::ConfigFields launchCfg;
+    launchCfg.shellProgram = m_shellProgram;
+    launchCfg.shellArgs = m_shellArgs;
+    launchCfg.shellIntegration = m_shellIntegration;
+    launchCfg.sandboxEnabled = m_sandboxed;
+    launchCfg.sandboxAllowNetwork = m_sandboxAllowNetwork;
+    launchCfg.sandboxProfiles = m_sandboxProfiles;
+    launchCfg.sandboxExtraRw = m_sandboxExtraRw;
+    launchCfg.sandboxExtraRo = m_sandboxExtraRo;
+    launchCfg.sandboxEnv = m_sandboxEnv;
+
+    panelaunch::Request launchReq;
+    launchReq.paneId = m_paneId;
+    launchReq.argv = m_argv;
+    launchReq.command = m_command;
+    launchReq.startDirectory = m_startDirectory;
+    launchReq.extraEnv = m_environment;
+    launchReq.controlSocketPath = Automation::socketPath();
+    launchReq.sandboxSocketPath = Automation::sandboxSocketPath();
+    launchReq.daemonSocketPath = DaemonPty::socketPath();
+    launchReq.sandboxed = m_sandboxed;
+    launchReq.sandboxAllowNetwork = m_sandboxAllowNetwork;
+    launchReq.sandboxConfine = m_sandboxConfine;
+
+    const panelaunch::Spec launchSpec = panelaunch::buildSpec(launchCfg, launchReq);
+    const panelaunch::Result launch = panelaunch::prepare(launchSpec);
+    if (!launch.ok) {
+        if (!launch.notice.isEmpty()) setNotice(launch.notice);
         m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(m_notice).toUtf8());
         emit gridChanged();
         requestFrame();
@@ -659,6 +664,21 @@ void TerminalView::start() {
         // with the message.
         if (!m_argv.isEmpty()) emit finished(127);
         return;
+    }
+
+    QString program = launch.program;
+    QStringList args = launch.args;
+    QStringList env = launch.env;
+    QString dir = launch.workingDirectory;
+    if (m_sandboxed) {
+        m_sandboxAllowNetwork = launch.sandboxAllowNetwork;
+        m_sandboxArgs = launch.sandboxArgs;
+        m_scopedToSelf = launch.scopedToSelf;
+        m_sandboxRoot = launch.sandboxRoot;
+        m_sandboxGitCommonDir = launch.sandboxGitCommonDir;
+        m_claudeStateCopy = launch.claudeStateCopy;
+        emit sandboxedChanged();
+        if (!launch.notice.isEmpty()) setNotice(launch.notice);
     }
 
     auto* daemon = new DaemonPty(this);
@@ -676,6 +696,7 @@ void TerminalView::start() {
         meta[QStringLiteral("sandboxAllowNetwork")] = m_sandboxAllowNetwork;
         meta[QStringLiteral("sandboxRoot")] = m_sandboxRoot;
         meta[QStringLiteral("sandboxGitCommonDir")] = m_sandboxGitCommonDir;
+        meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
     }
     if (m_inWorktree && !m_branch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = m_branch;
     daemon->setSpawnMetadata(meta);

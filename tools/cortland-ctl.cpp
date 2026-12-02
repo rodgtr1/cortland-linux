@@ -512,10 +512,21 @@ int runEvents(const QStringList& args) {
             fail("Unknown events option: " + args[i]);
         }
     }
-    const bool connected = ipc::stream(r, [](const QByteArray& line) {
-        fwrite(line.constData(), 1, size_t(line.size()), stdout);
-        fflush(stdout);
-    });
+    auto runStream = [&] {
+        return ipc::stream(r, [](const QByteArray& line) {
+            fwrite(line.constData(), 1, size_t(line.size()), stdout);
+            fflush(stdout);
+        });
+    };
+    bool connected = runStream();
+    // If cortlandd disconnected during a live takeover, retry once against the
+    // new daemon after giving it a moment to rebind the control socket.
+    if (connected) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            ::usleep(100000);
+            if (runStream()) break;
+        }
+    }
     if (!connected) fail("Cortland is not responding");
     return 0;
 }
@@ -576,12 +587,24 @@ int runWaitEvent(const QStringList& args) {
         }
     }
     QByteArray matched;
-    const auto outcome = ipc::waitForLine(r, timeout, [&](const QByteArray& line) {
+    auto outcome = ipc::waitForLine(r, timeout, [&](const QByteArray& line) {
         const QJsonObject e = QJsonDocument::fromJson(line).object();
         if (e.isEmpty() || e.value("type").toString() == "hello") return false;
         matched = line;
         return true;
     });
+    if (outcome == ipc::WaitOutcome::Disconnected) {
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            ::usleep(100000);
+            outcome = ipc::waitForLine(r, timeout, [&](const QByteArray& line) {
+                const QJsonObject e = QJsonDocument::fromJson(line).object();
+                if (e.isEmpty() || e.value("type").toString() == "hello") return false;
+                matched = line;
+                return true;
+            });
+            if (outcome != ipc::WaitOutcome::Disconnected) break;
+        }
+    }
     if (outcome == ipc::WaitOutcome::TimedOut) return 1;
     if (outcome == ipc::WaitOutcome::Disconnected) fail("Cortland is not responding");
     fwrite(matched.constData(), 1, size_t(matched.size()), stdout);
@@ -604,7 +627,18 @@ int main(int argc, char** argv) {
     } catch (const CliError& e) {
         fail(e.message);
     }
-    const auto response = ipc::send(request);
+    auto response = ipc::send(request);
+    const QString action = request.value("action").toString();
+    const bool isWait = (action == "wait_children" || action == "wait_output" || action == "wait_agent_status");
+    if (isWait && response && !response->value("ok").toBool() &&
+        response->value("error").toString() == QLatin1String("cortlandd upgrading")) {
+        // Retry once against the new daemon after live takeover rebinds cortland.sock.
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            ::usleep(100000);
+            response = ipc::send(request);
+            if (response) break;
+        }
+    }
     if (!response) fail("Cortland is not responding");
     if (!response->value("ok").toBool()) {
         const QString error = response->value("error").toString();

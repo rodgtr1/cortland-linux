@@ -1,10 +1,12 @@
 #pragma once
 
 #include <QDateTime>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
 #include <functional>
+#include <optional>
 
 // Tasks: a lead agent's job, split among workers in panes. Each task has an
 // id (`tk3f9`), each worker an id under it (`tk3f9.2`), and the task keeps a
@@ -77,5 +79,16 @@ QString brief(const Task& task, const Worker& worker);
 
 // How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
 QString label(const Worker& worker);
+
+// Serialization for daemon/window sync, task file persistence, and live takeover handoff.
+QJsonObject toJson(const Task& task);
+Task fromJson(const QJsonObject& obj);
+
+// Parses a task file written by render() (reading the trailing hidden
+// `<!-- cortland-task:... -->` JSON block). Returns nullopt if not present or invalid.
+std::optional<Task> parse(const QString& markdown);
+
+// Loads all open (not done) tasks from `<tasksDir>/*.md`.
+QList<Task> loadOpenTasks(const QString& tasksDir);
 
 }  // namespace taskboard

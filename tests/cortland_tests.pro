@@ -32,6 +32,7 @@ HEADERS += \
     ../src/config.h \
     ../src/handoff.h \
     ../src/panelayout.h \
+    ../src/panelaunch.h \
     ../src/panenames.h \
     ../src/agentmail.h \
     ../src/taskboard.h \
@@ -78,6 +79,7 @@ SOURCES += \
     ../src/config.cpp \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \
+    ../src/panelaunch.cpp \
     ../src/panenames.cpp \
     ../src/agentmail.cpp \
     ../src/taskboard.cpp \

@@ -23,9 +23,12 @@
 #include "daemonpty.h"
 #include "daemonserver.h"
 #include "ipcserver.h"
+#include "panelaunch.h"
 #include "sandbox.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
+#include "taskboard.h"
+#include "worktrees.h"
 
 namespace {
 
@@ -2001,34 +2004,30 @@ private slots:
             return resp;
         };
 
-        // 1. With a window attached: non-UUID targets (including task worker ids
-        //    like "t7q4a.1" known only to Automation) are forwarded to the window.
+        // 1. With a window attached: Step 2b resolves named targets directly in
+        //    cortlandd (pane name, short id, single-pane tab title) without
+        //    requiring window forwarding.
         DaemonControlClient winClient;
-        QStringList forwardedTargets;
-        connect(&winClient, &DaemonControlClient::forwardRequest, this,
-                [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
-                    forwardedTargets << (req.value(QStringLiteral("action")).toString() + QLatin1Char(':') +
-                                         req.value(QStringLiteral("pane_id")).toString());
-                    winClient.sendForwardResponse(
-                        reqId, {{QStringLiteral("ok"), true},
-                                {QStringLiteral("result"), QJsonObject{{QStringLiteral("matched"), true}}}});
-                });
         QVERIFY2(winClient.attach(sock, ctrlSock, false, 1500), qPrintable(winClient.lastError()));
 
-        const QJsonObject fwdWait = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_agent_status")},
-                                              {QStringLiteral("pane_id"), QStringLiteral("t7q4a.1")},
-                                              {QStringLiteral("status"), QStringLiteral("working")},
-                                              {QStringLiteral("timeout_ms"), 500}});
-        QVERIFY2(fwdWait.value(QStringLiteral("ok")).toBool(),
-                 qPrintable(QString::fromUtf8(QJsonDocument(fwdWait).toJson(QJsonDocument::Compact))));
-        QCOMPARE(fwdWait.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+        const QJsonObject stRespAttach = callCtrl({{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                                   {QStringLiteral("pane_id"), paneUuid},
+                                                   {QStringLiteral("status"), QStringLiteral("working")},
+                                                   {QStringLiteral("protocol_version"), 2}});
+        QVERIFY(stRespAttach.value(QStringLiteral("ok")).toBool());
 
-        const QJsonObject fwdSend = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_send_text")},
-                                              {QStringLiteral("pane_id"), QStringLiteral("worker-alpha")},
-                                              {QStringLiteral("text"), QStringLiteral("hi")}});
-        QVERIFY(fwdSend.value(QStringLiteral("ok")).toBool());
-        QCOMPARE(forwardedTargets,
-                 (QStringList{QStringLiteral("wait_agent_status:t7q4a.1"), QStringLiteral("pane_send_text:worker-alpha")}));
+        const QJsonObject directWait = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_agent_status")},
+                                                 {QStringLiteral("pane_id"), QStringLiteral("worker-alpha")},
+                                                 {QStringLiteral("status"), QStringLiteral("working")},
+                                                 {QStringLiteral("timeout_ms"), 500}});
+        QVERIFY2(directWait.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(directWait).toJson(QJsonDocument::Compact))));
+        QCOMPARE(directWait.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+
+        const QJsonObject directSend = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_send_text")},
+                                                 {QStringLiteral("pane_id"), QStringLiteral("worker-alpha")},
+                                                 {QStringLiteral("text"), QStringLiteral("hi")}});
+        QVERIFY(directSend.value(QStringLiteral("ok")).toBool());
 
         // 2. With no window attached: daemon resolves pane name, short id, and
         //    single-pane tab title itself, and replies like Automation on no match.
@@ -2112,6 +2111,703 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 3000);
         delete caller;
         QVERIFY(pingResp.value(QStringLiteral("ok")).toBool());
+    }
+
+    // --- Step 2b tests: tasks, agent mail, worktrees, headless spawn, pane_read/wait_output, takeover ---
+
+    void paneLaunchParityBetweenWindowAndHeadless() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-launch-parity-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[shell]\nprogram = \"/bin/bash\"\n");
+        }
+        Config cfg(cfgPath);
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock, cfgPath);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        // Attach once so cortlandd records the window's environment, then detach.
+        {
+            DaemonControlClient winClient;
+            QVERIFY2(winClient.attach(sock, ctrlSock, false, 2000), qPrintable(winClient.lastError()));
+            winClient.detach();
+            QTRY_VERIFY_WITH_TIMEOUT(!server.hasAttachedWindow(), 2000);
+        }
+
+        // Start a source session so headless pane_split can split from it.
+        DaemonPty::setSocketPathOverride(sock);
+        const QString srcUuid = QStringLiteral("22222222-2222-4222-8222-222222222000");
+        {
+            DaemonPty srcPty;
+            srcPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), srcUuid}, {QStringLiteral("cwd"), dir.path()}});
+            QVERIFY2(srcPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 20")},
+                                  dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(srcPty.lastError()));
+        }
+
+        const QString headlessOut = dir.filePath(QStringLiteral("headless.out"));
+        const QString windowOut = dir.filePath(QStringLiteral("window.out"));
+        const QString script =
+            QStringLiteral("env | sort > \"$OUT_FILE\"; printf 'ARG:%s\\n' \"$@\" >> \"$OUT_FILE\"; exec sleep 10");
+
+        auto callCtrl = [&](const QJsonObject& req) -> QJsonObject {
+            QJsonObject resp;
+            QThread* caller = QThread::create([&] { resp = sendIpcSync(ctrlSock, req); });
+            caller->start();
+            QElapsedTimer t;
+            t.start();
+            while (!caller->isFinished() && t.elapsed() < 5000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            caller->wait(1000);
+            delete caller;
+            return resp;
+        };
+
+        // 1. Spawn worker headlessly through cortlandd (no window attached).
+        const QJsonObject splitResp = callCtrl({
+            {QStringLiteral("action"), QStringLiteral("pane_split")},
+            {QStringLiteral("pane_id"), srcUuid},
+            {QStringLiteral("direction"), QStringLiteral("right")},
+            {QStringLiteral("cwd"), dir.path()},
+            {QStringLiteral("env"), QJsonArray{QStringLiteral("PARITY_EXTRA=42"), QStringLiteral("OUT_FILE=") + headlessOut}},
+            {QStringLiteral("command"), QJsonArray{QStringLiteral("sh"), QStringLiteral("-c"), script,
+                                                   QStringLiteral("--"), QStringLiteral("a"), QStringLiteral("b")}},
+        });
+        QVERIFY2(splitResp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(splitResp).toJson(QJsonDocument::Compact))));
+
+        // 2. Spawn the same worker request through the window path's shared builder + DaemonPty.
+        const QString winPaneUuid = QStringLiteral("22222222-2222-4222-8222-222222222101");
+        panelaunch::Request winReq;
+        winReq.paneId = winPaneUuid;
+        winReq.startDirectory = dir.path();
+        winReq.argv = {QStringLiteral("sh"), QStringLiteral("-c"), script, QStringLiteral("--"),
+                       QStringLiteral("a"), QStringLiteral("b")};
+        winReq.extraEnv = {QStringLiteral("PARITY_EXTRA=42"), QStringLiteral("OUT_FILE=") + windowOut};
+        winReq.controlSocketPath = ctrlSock;
+        winReq.sandboxSocketPath = cortlandd::sandboxControlSocketPath(ctrlSock);
+        winReq.daemonSocketPath = sock;
+        const panelaunch::Spec winSpec = panelaunch::buildSpec(panelaunch::configFields(&cfg), winReq);
+        const panelaunch::Result winLaunch = panelaunch::prepare(winSpec);
+        QVERIFY(winLaunch.ok);
+
+        DaemonPty winPty;
+        winPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), winPaneUuid}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(winPty.start(winLaunch.program, winLaunch.args, winLaunch.workingDirectory, winLaunch.env, 80, 24, 0, 0),
+                 qPrintable(winPty.lastError()));
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(headlessOut) && QFileInfo::exists(windowOut), 5000);
+        QTest::qWait(100);
+
+        auto normalize = [](const QString& path) -> QStringList {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return {};
+            QStringList out;
+            for (const QString& line : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                if (line.startsWith(QStringLiteral("CORTLAND_PANE_ID="))) continue;
+                if (line.startsWith(QStringLiteral("OUT_FILE="))) continue;
+                if (line.startsWith(QStringLiteral("STARSHIP_SESSION_KEY="))) continue;
+                if (line.startsWith(QStringLiteral("_="))) continue;
+                out << line;
+            }
+            return out;
+        };
+
+        const QStringList headlessLines = normalize(headlessOut);
+        const QStringList windowLines = normalize(windowOut);
+        QVERIFY(!headlessLines.isEmpty());
+        QVERIFY(headlessLines.contains(QStringLiteral("ARG:a")));
+        QVERIFY(headlessLines.contains(QStringLiteral("ARG:b")));
+        QVERIFY(headlessLines.contains(QStringLiteral("PARITY_EXTRA=42")));
+        QVERIFY(headlessLines.contains(QStringLiteral("CORTLAND_ENV=1")));
+        QVERIFY(headlessLines.contains(QStringLiteral("TERM_PROGRAM=Cortland")));
+        QVERIFY(headlessLines.contains(QStringLiteral("COLORTERM=truecolor")));
+        QCOMPARE(headlessLines, windowLines);
+
+        winPty.closeSession();
+        DaemonPty::killAllSessions(sock);
+    }
+
+    void reloadOpenTasksFromTaskFileOnFreshDaemon() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-reload-tasks-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        // 1. Write an open task file on disk (the way a 2a/2b window writes it),
+        //    with leadPane and worker paneId recorded in the hidden JSON block.
+        const QString leadUuid = QStringLiteral("77777777-7777-4777-8777-777777777001");
+        const QString workerUuid = QStringLiteral("77777777-7777-4777-8777-777777777002");
+        const QString tasksFolder = taskboard::tasksDir({}, dir.path());
+        taskboard::Task persisted;
+        persisted.id = QStringLiteral("tu7cw");
+        persisted.title = QStringLiteral("survive-2a-to-2b");
+        persisted.request = QStringLiteral("keep open tasks alive across upgrade");
+        persisted.leadPane = leadUuid;
+        persisted.file = QDir(tasksFolder).filePath(QStringLiteral("tu7cw.md"));
+        persisted.created = QDateTime::currentDateTimeUtc();
+        persisted.workers << taskboard::Worker{QStringLiteral("tu7cw.1"), workerUuid, QStringLiteral("impl"),
+                                               QStringLiteral("implement it"), QStringLiteral("tests pass"),
+                                               QStringLiteral("worker"), QStringLiteral("working")};
+        persisted.nextWorker = 2;
+        QString writeErr;
+        QVERIFY2(taskboard::createNew(persisted.file, taskboard::render(persisted), &writeErr), qPrintable(writeErr));
+
+        // 2. Start a brand-new daemon with NO in-memory task state (simulating 2a->2b takeover).
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        // 3. Live lead and worker sessions exist in that directory.
+        DaemonPty::setSocketPathOverride(sock);
+        const QString workerScript = dir.filePath(QStringLiteral("reloaded-worker.sh"));
+        {
+            QFile f(workerScript);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QStringLiteral("#!/bin/sh\n"
+                                   "set -e\n"
+                                   "sleep 0.25\n"
+                                   "\"%1\" report \"reloaded worker reporting in\"\n"
+                                   "sleep 10\n")
+                        .arg(ctlBin)
+                        .toUtf8());
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        DaemonPty leadPty;
+        leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(leadPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 15")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(leadPty.lastError()));
+
+        DaemonPty workerPty;
+        workerPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerUuid}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(workerPty.start(QStringLiteral("/bin/sh"), {workerScript}, dir.path(),
+                                 {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+                                  QStringLiteral("CORTLAND_PANE_ID=") + workerUuid},
+                                 80, 24, 0, 0),
+                 qPrintable(workerPty.lastError()));
+
+        auto callCtrl = [&](const QJsonObject& req) -> QJsonObject {
+            QJsonObject resp;
+            QThread* caller = QThread::create([&] { resp = sendIpcSync(ctrlSock, req); });
+            caller->start();
+            QElapsedTimer t;
+            t.start();
+            while (!caller->isFinished() && t.elapsed() < 5000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            caller->wait(1000);
+            delete caller;
+            return resp;
+        };
+
+        // 4. task_status immediately shows the reloaded task and its worker!
+        const QJsonObject st = callCtrl({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                         {QStringLiteral("task"), QStringLiteral("tu7cw")}});
+        QVERIFY2(st.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(st).toJson(QJsonDocument::Compact))));
+        QCOMPARE(st.value(QStringLiteral("result")).toObject().value(QStringLiteral("task")).toString(),
+                 QStringLiteral("tu7cw"));
+        QCOMPARE(st.value(QStringLiteral("result")).toObject().value(QStringLiteral("lead")).toString(), leadUuid);
+
+        // 5. wait_children on the lead wakes when the reloaded worker runs `cortland-ctl report`!
+        const QJsonObject wc = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_children")},
+                                         {QStringLiteral("pane_id"), leadUuid},
+                                         {QStringLiteral("timeout_ms"), 4000}});
+        QVERIFY2(wc.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(wc).toJson(QJsonDocument::Compact))));
+        QCOMPARE(wc.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+        const QJsonArray evs = wc.value(QStringLiteral("result")).toObject().value(QStringLiteral("events")).toArray();
+        QVERIFY(!evs.isEmpty());
+        QCOMPARE(evs.first().toObject().value(QStringLiteral("type")).toString(), QStringLiteral("report"));
+        QCOMPARE(evs.first().toObject().value(QStringLiteral("worker")).toString(), QStringLiteral("tu7cw.1"));
+
+        workerPty.closeSession();
+        leadPty.closeSession();
+    }
+
+    void paneReadAndWaitOutputNoWindow() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-read-headless-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        DaemonPty::setSocketPathOverride(sock);
+        const QString paneUuid = QStringLiteral("33333333-3333-4333-8333-333333333001");
+        {
+            DaemonPty pty;
+            pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneUuid}, {QStringLiteral("cwd"), dir.path()}});
+            // Emit OSC 133 C/D command record, first line, then delayed second line.
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"),
+                               {QStringLiteral("-c"),
+                                QStringLiteral("printf '\\033]133;C;ZWNobyBvawo=\\007cmd-out\\n\\033]133;D;0\\007'; "
+                                               "echo FIRST_MARKER; sleep 0.35; echo SECOND_MARKER; exec sleep 10")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            // Detach immediately so no window or PTY client is attached.
+        }
+
+        auto callCtrl = [&](const QJsonObject& req) -> QJsonObject {
+            QJsonObject resp;
+            QThread* caller = QThread::create([&] { resp = sendIpcSync(ctrlSock, req); });
+            caller->start();
+            QElapsedTimer t;
+            t.start();
+            while (!caller->isFinished() && t.elapsed() < 5000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            caller->wait(1000);
+            delete caller;
+            return resp;
+        };
+
+        // 1. wait_output finds FIRST_MARKER (already buffered or arriving).
+        const QJsonObject w1 = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_output")},
+                                         {QStringLiteral("pane_id"), paneUuid},
+                                         {QStringLiteral("match"), QStringLiteral("FIRST_MARKER")},
+                                         {QStringLiteral("timeout_ms"), 3000}});
+        QVERIFY2(w1.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(w1).toJson(QJsonDocument::Compact))));
+        QCOMPARE(w1.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+
+        // 2. pane_read visible returns FIRST_MARKER with no window attached.
+        const QJsonObject rVis = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                           {QStringLiteral("pane_id"), paneUuid},
+                                           {QStringLiteral("source"), QStringLiteral("visible")}});
+        QVERIFY(rVis.value(QStringLiteral("ok")).toBool());
+        QVERIFY(rVis.value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString().contains(
+            QStringLiteral("FIRST_MARKER")));
+
+        // 3. pane_read recent gives a cursor, then wait_output waits live for SECOND_MARKER.
+        const QJsonObject rRec1 = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                            {QStringLiteral("pane_id"), paneUuid},
+                                            {QStringLiteral("source"), QStringLiteral("recent")}});
+        QVERIFY(rRec1.value(QStringLiteral("ok")).toBool());
+        const QString cursor = rRec1.value(QStringLiteral("result")).toObject().value(QStringLiteral("cursor")).toString();
+        QVERIFY(!cursor.isEmpty());
+
+        const QJsonObject w2 = callCtrl({{QStringLiteral("action"), QStringLiteral("wait_output")},
+                                         {QStringLiteral("pane_id"), paneUuid},
+                                         {QStringLiteral("match"), QStringLiteral("SECOND_MARKER")},
+                                         {QStringLiteral("timeout_ms"), 3000}});
+        QVERIFY(w2.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(w2.value(QStringLiteral("result")).toObject().value(QStringLiteral("matched")).toBool(), true);
+
+        // 4. pane_read recent with since cursor returns incremental tail without truncation.
+        const QJsonObject rRec2 = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                            {QStringLiteral("pane_id"), paneUuid},
+                                            {QStringLiteral("source"), QStringLiteral("recent")},
+                                            {QStringLiteral("since"), cursor}});
+        QVERIFY(rRec2.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!rRec2.value(QStringLiteral("result")).toObject().value(QStringLiteral("truncated")).toBool());
+        QVERIFY(rRec2.value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString().contains(
+            QStringLiteral("SECOND_MARKER")));
+
+        // 5. pane_read format=json parses OSC 133 command records.
+        const QJsonObject rJson = callCtrl({{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                            {QStringLiteral("pane_id"), paneUuid},
+                                            {QStringLiteral("format"), QStringLiteral("json")}});
+        QVERIFY(rJson.value(QStringLiteral("ok")).toBool());
+        const QJsonArray cmds = rJson.value(QStringLiteral("result")).toObject().value(QStringLiteral("commands")).toArray();
+        QCOMPARE(cmds.size(), 1);
+        QCOMPARE(cmds.first().toObject().value(QStringLiteral("exit_code")).toInt(), 0);
+        QVERIFY(cmds.first().toObject().value(QStringLiteral("output")).toString().contains(QStringLiteral("cmd-out")));
+
+        DaemonPty::killAllSessions(sock);
+    }
+
+    void worktreeListAndRemoveNoWindow() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-wt-headless-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        QVERIFY(QDir().mkpath(repo));
+
+        auto runGit = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start(QStringLiteral("git"), args);
+            QVERIFY(p.waitForFinished(5000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        runGit({QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")});
+        runGit({QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("test@example.com")});
+        runGit({QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("Test")});
+        {
+            QFile f(repo + QStringLiteral("/README.md"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello\n");
+        }
+        runGit({QStringLiteral("add"), QStringLiteral("README.md")});
+        runGit({QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("init")});
+
+        // Create a linked worktree via worktree::ensure.
+        const auto ensured = worktree::ensure(QStringLiteral("feat-headless"), repo);
+        QVERIFY2(ensured.value.has_value(), qPrintable(ensured.error));
+
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        auto callCtrl = [&](const QJsonObject& req) -> QJsonObject {
+            QJsonObject resp;
+            QThread* caller = QThread::create([&] { resp = sendIpcSync(ctrlSock, req); });
+            caller->start();
+            QElapsedTimer t;
+            t.start();
+            while (!caller->isFinished() && t.elapsed() < 5000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(10);
+            }
+            caller->wait(1000);
+            delete caller;
+            return resp;
+        };
+
+        // 1. worktree_list works with no window attached.
+        const QJsonObject listResp = callCtrl({{QStringLiteral("action"), QStringLiteral("worktree_list")},
+                                               {QStringLiteral("cwd"), repo}});
+        QVERIFY2(listResp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(listResp).toJson(QJsonDocument::Compact))));
+        const QJsonArray wts = listResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("worktrees")).toArray();
+        QCOMPARE(wts.size(), 2);
+
+        // 2. worktree_remove works with no window attached.
+        const QJsonObject rmResp = callCtrl({{QStringLiteral("action"), QStringLiteral("worktree_remove")},
+                                             {QStringLiteral("cwd"), repo},
+                                             {QStringLiteral("worktree"), QStringLiteral("feat-headless")}});
+        QVERIFY2(rmResp.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(rmResp).toJson(QJsonDocument::Compact))));
+
+        const QJsonObject listAfter = callCtrl({{QStringLiteral("action"), QStringLiteral("worktree_list")},
+                                                {QStringLiteral("cwd"), repo}});
+        QVERIFY(listAfter.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(listAfter.value(QStringLiteral("result")).toObject().value(QStringLiteral("worktrees")).toArray().size(), 1);
+    }
+
+    void taskLifecycleAndWaitChildrenNoWindow() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-tasks-headless-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        // Start a lead session (no window attached!) that creates a task, spawns a
+        // headless worker, waits on children, accepts the worker, and finishes the task.
+        const QString resultFile = dir.filePath(QStringLiteral("lead-result.txt"));
+        const QString workerScript = dir.filePath(QStringLiteral("worker.sh"));
+        {
+            QFile f(workerScript);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QStringLiteral("#!/bin/sh\n"
+                                   "set -e\n"
+                                   "\"%1\" ask \"need clarification\"\n"
+                                   "\"%1\" report \"all done\"\n"
+                                   "sleep 10\n")
+                        .arg(ctlBin)
+                        .toUtf8());
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        const QString leadScript = dir.filePath(QStringLiteral("lead.sh"));
+        {
+            QFile f(leadScript);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\n"
+                    "set -e\n"
+                    "TASK_JSON=$(\"$CTL\" task new \"build feature\" --title \"headless-test\")\n"
+                    "TASK_ID=$(printf '%s' \"$TASK_JSON\" | sed -n 's/.*\"task\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                    "TASK_FILE=$(printf '%s' \"$TASK_JSON\" | sed -n 's/.*\"file\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                    "SPAWN_JSON=$(\"$CTL\" task spawn \"$TASK_ID\" --role impl --part \"do it\" --no-brief -- \"$WORKER_SCRIPT\")\n"
+                    "WORKER_ID=$(printf '%s' \"$SPAWN_JSON\" | sed -n 's/.*\"worker\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                    "EVENTS=\"\"\n"
+                    "for _ in 1 2 3; do\n"
+                    "  EV=$(\"$CTL\" wait children --timeout 3000 || true)\n"
+                    "  EVENTS=\"$EVENTS$EV\"\n"
+                    "  case \"$EVENTS\" in *report*) break ;; esac\n"
+                    "done\n"
+                    "\"$CTL\" task accept \"$WORKER_ID\" \"looks good\" >/dev/null\n"
+                    "\"$CTL\" task done \"$TASK_ID\" --force --summary \"finished\" >/dev/null\n"
+                    "printf 'TASK=%s\\nFILE=%s\\nWORKER=%s\\nEVENTS=%s\\n' \"$TASK_ID\" \"$TASK_FILE\" \"$WORKER_ID\" \"$EVENTS\" > \"$RESULT_FILE\"\n"
+                    "sleep 10\n");
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+
+        DaemonPty::setSocketPathOverride(sock);
+        const QString leadUuid = QStringLiteral("44444444-4444-4444-8444-444444444001");
+        {
+            DaemonPty leadPty;
+            leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+            const QStringList env = {
+                QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+                QStringLiteral("CORTLAND_PANE_ID=") + leadUuid,
+                QStringLiteral("CTL=") + ctlBin,
+                QStringLiteral("WORKER_SCRIPT=") + workerScript,
+                QStringLiteral("RESULT_FILE=") + resultFile,
+            };
+            QVERIFY2(leadPty.start(QStringLiteral("/bin/sh"), {leadScript}, dir.path(), env, 80, 24, 0, 0),
+                     qPrintable(leadPty.lastError()));
+            // Detach immediately: zero windows, zero attached PTY clients!
+        }
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(resultFile), 8000);
+        QFile rf(resultFile);
+        QVERIFY(rf.open(QIODevice::ReadOnly));
+        const QString resText = QString::fromUtf8(rf.readAll());
+        QVERIFY2(resText.contains(QStringLiteral("TASK=t")), qPrintable(resText));
+        QVERIFY2(resText.contains(QStringLiteral("WORKER=t")), qPrintable(resText));
+        QVERIFY2(resText.contains(QStringLiteral("question")) || resText.contains(QStringLiteral("report")),
+                 qPrintable(resText));
+
+        // Task markdown file was written and contains the question, report, acceptance, and outcome.
+        QString taskFilePath;
+        for (const QString& line : resText.split(QLatin1Char('\n'))) {
+            if (line.startsWith(QStringLiteral("FILE="))) taskFilePath = line.mid(5);
+        }
+        QVERIFY2(!taskFilePath.isEmpty() && QFileInfo::exists(taskFilePath), qPrintable(resText));
+        QFile tf(taskFilePath);
+        QVERIFY(tf.open(QIODevice::ReadOnly));
+        const QString md = QString::fromUtf8(tf.readAll());
+        QVERIFY(md.contains(QStringLiteral("build feature")));
+        QVERIFY(md.contains(QStringLiteral("need clarification")));
+        QVERIFY(md.contains(QStringLiteral("all done")));
+        QVERIFY(md.contains(QStringLiteral("looks good")));
+        QVERIFY(md.contains(QStringLiteral("finished")));
+
+        DaemonPty::killAllSessions(sock);
+    }
+
+    void forwardedTaskSpawnWorksWithWindowAttached() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-tasks-win-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        // Attach a mock window that handles forwarded pane_split and tracks pushed tasks StateEvents.
+        DaemonControlClient winClient;
+        const QString workerPaneUuid = QStringLiteral("55555555-5555-4555-8555-555555555002");
+        int splitForwardCount = 0;
+        QList<QJsonObject> taskEvents;
+        connect(&winClient, &DaemonControlClient::forwardRequest, this,
+                [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                    if (req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split")) {
+                        ++splitForwardCount;
+                        winClient.sendForwardResponse(
+                            reqId, {{QStringLiteral("ok"), true},
+                                    {QStringLiteral("result"),
+                                     QJsonObject{{QStringLiteral("pane"),
+                                                  QJsonObject{{QStringLiteral("pane_id"), workerPaneUuid},
+                                                              {QStringLiteral("short_id"), QStringLiteral("002")}}}}}});
+                    }
+                });
+        connect(&winClient, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& ev) {
+            if (ev.value(QStringLiteral("kind")).toString() == QLatin1String("tasks")) taskEvents << ev;
+        });
+        QVERIFY2(winClient.attach(sock, ctrlSock, false, 2000), qPrintable(winClient.lastError()));
+
+        // Lead session stays attached to the window so task_spawn forwards visual pane_split.
+        DaemonPty::setSocketPathOverride(sock);
+        const QString leadUuid = QStringLiteral("55555555-5555-4555-8555-555555555001");
+        const QString outFile = dir.filePath(QStringLiteral("spawn-out.txt"));
+        const QString leadScript = dir.filePath(QStringLiteral("lead-win.sh"));
+        {
+            QFile f(leadScript);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\n"
+                    "set -e\n"
+                    "TASK_JSON=$(\"$CTL\" task new \"window task\")\n"
+                    "TASK_ID=$(printf '%s' \"$TASK_JSON\" | sed -n 's/.*\"task\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                    "SPAWN_JSON=$(\"$CTL\" task spawn \"$TASK_ID\" --role reviewer --part \"review it\" --no-brief -- echo hi)\n"
+                    "printf '%s\\n' \"$SPAWN_JSON\" > \"$OUT_FILE\"\n"
+                    "sleep 10\n");
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        DaemonPty leadPty;
+        leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+        const QStringList env = {
+            QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+            QStringLiteral("CORTLAND_PANE_ID=") + leadUuid,
+            QStringLiteral("CTL=") + ctlBin,
+            QStringLiteral("OUT_FILE=") + outFile,
+        };
+        QVERIFY2(leadPty.start(QStringLiteral("/bin/sh"), {leadScript}, dir.path(), env, 80, 24, 0, 0),
+                 qPrintable(leadPty.lastError()));
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(outFile), 5000);
+        QCOMPARE(splitForwardCount, 1);
+        QVERIFY(!taskEvents.isEmpty());
+        const QJsonArray syncedTasks = taskEvents.last().value(QStringLiteral("tasks")).toArray();
+        QCOMPARE(syncedTasks.size(), 1);
+        QCOMPARE(syncedTasks.first().toObject().value(QStringLiteral("workers")).toArray().first().toObject()
+                     .value(QStringLiteral("paneId")).toString(),
+                 workerPaneUuid);
+
+        winClient.detach();
+        leadPty.closeSession();
+    }
+
+    void takeoverPreservesTasksAndWaitChildrenRetriesOnUpgrade() {
+        const QString daemonBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(daemonBin).isExecutable() || !QFileInfo(ctlBin).isExecutable()) {
+            QSKIP("cortlandd or cortland-ctl binary not built in build/tools");
+        }
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-takeover-2b-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        // 1. Start old daemon with build-v1.
+        QProcess oldDaemon;
+        {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("2b-old-build"));
+            env.remove(QStringLiteral("CORTLAND_SOCKET_PATH"));
+            oldDaemon.setProcessEnvironment(env);
+            oldDaemon.start(daemonBin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrlSock,
+                                        QStringLiteral("--idle-timeout"), QStringLiteral("30000")});
+            QVERIFY(oldDaemon.waitForStarted(3000));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrlSock), 3000);
+        }
+
+        // 2. Spawn a lead session on old daemon, migrate an in-flight task via
+        //    WindowAttach initialTasks (testing 2a -> 2b migration too!).
+        DaemonPty::setSocketPathOverride(sock);
+        const QString leadUuid = QStringLiteral("66666666-6666-4666-8666-666666666001");
+        const QString workerUuid = QStringLiteral("66666666-6666-4666-8666-666666666002");
+        {
+            DaemonPty leadPty;
+            leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+            QVERIFY2(leadPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 20")},
+                                   dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(leadPty.lastError()));
+        }
+        {
+            DaemonPty workerPty;
+            workerPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerUuid}, {QStringLiteral("cwd"), dir.path()}});
+            QVERIFY2(workerPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 20")},
+                                     dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(workerPty.lastError()));
+        }
+
+        taskboard::Task migrated;
+        migrated.id = QStringLiteral("tmig1");
+        migrated.title = QStringLiteral("in-flight");
+        migrated.request = QStringLiteral("survive upgrade");
+        migrated.leadPane = leadUuid;
+        migrated.file = dir.filePath(QStringLiteral("tmig1.md"));
+        migrated.created = QDateTime::currentDateTimeUtc();
+        migrated.workers << taskboard::Worker{QStringLiteral("tmig1.1"), workerUuid, QStringLiteral("impl"),
+                                              QStringLiteral("work"), {}, QStringLiteral("sleep 20"),
+                                              QStringLiteral("working")};
+        migrated.nextWorker = 2;
+
+        {
+            DaemonControlClient initWin;
+            initWin.setInitialTasksProvider([&] {
+                return QJsonObject{
+                    {QStringLiteral("tasks"), QJsonArray{taskboard::toJson(migrated)}},
+                    {QStringLiteral("parentOf"), QJsonObject{{workerUuid, leadUuid}}},
+                };
+            });
+            QVERIFY2(initWin.attach(sock, ctrlSock, false, 2000), qPrintable(initWin.lastError()));
+            QCOMPARE(initWin.snapshot().value(QStringLiteral("tasks")).toArray().size(), 1);
+            initWin.detach();
+        }
+
+        // 3. Start `cortland-ctl wait children` against the old daemon (will block until upgrade).
+        QProcess waitProc;
+        {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), ctrlSock);
+            env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+            waitProc.setProcessEnvironment(env);
+            waitProc.start(ctlBin, {QStringLiteral("wait"), QStringLiteral("children"), QStringLiteral("--pane"),
+                                    leadUuid, QStringLiteral("--timeout"), QStringLiteral("5000")});
+            QVERIFY(waitProc.waitForStarted(3000));
+        }
+        QTest::qWait(150);
+
+        // 4. Launch new daemon with --takeover (build-v2). Old daemon sends HandoffState,
+        //    replies "cortlandd upgrading" to wait_children, and exits; new daemon binds sockets.
+        QProcess newDaemon;
+        {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("2b-new-build"));
+            env.remove(QStringLiteral("CORTLAND_SOCKET_PATH"));
+            newDaemon.setProcessEnvironment(env);
+            newDaemon.start(daemonBin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrlSock,
+                                        QStringLiteral("--takeover"), QStringLiteral("--idle-timeout"),
+                                        QStringLiteral("30000")});
+            QVERIFY(newDaemon.waitForStarted(3000));
+        }
+        QVERIFY2(oldDaemon.waitForFinished(5000), "old daemon did not exit after takeover");
+        QCOMPARE(oldDaemon.exitCode(), 0);
+
+        // 5. Verify the migrated task survived takeover into the new daemon!
+        QJsonObject statusResp;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            statusResp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                {QStringLiteral("task"), QStringLiteral("tmig1")}});
+            return statusResp.value(QStringLiteral("ok")).toBool();
+        }()), 3000);
+        QCOMPARE(statusResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("task")).toString(),
+                 QStringLiteral("tmig1"));
+
+        // 6. Kill the worker session so an exit child event fires on the NEW daemon ->
+        //    the retrying `cortland-ctl wait children` MUST receive it and exit 0!
+        QTest::qWait(300);
+        const QJsonObject closeResp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("pane_close")},
+                                                             {QStringLiteral("pane_id"), workerUuid}});
+        QVERIFY(closeResp.value(QStringLiteral("ok")).toBool());
+
+        // waitProc retried once on "cortlandd upgrading" and should finish cleanly
+        // (either matched exit or timed out, never failing with "cortlandd upgrading").
+        QVERIFY2(waitProc.waitForFinished(6000), "cortland-ctl wait children did not finish");
+        const QString waitErr = QString::fromUtf8(waitProc.readAllStandardError());
+        QVERIFY2(!waitErr.contains(QStringLiteral("cortlandd upgrading")), qPrintable(waitErr));
+
+        DaemonPty::killAllSessions(sock);
+        newDaemon.terminate();
+        newDaemon.waitForFinished(3000);
     }
 };
 
