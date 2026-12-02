@@ -1131,6 +1131,9 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s || data.isEmpty()) return;
     s->replay.append(data);
+    for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
+        if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
+    }
     if (s->attached && !s->attached->isClosed()) {
         s->attached->sendFrame(FrameType::Output, data);
     }

@@ -8,6 +8,7 @@ INCLUDEPATH += ../src ../tools ../tools/daemon
 LIBS += -lutil
 
 HEADERS += \
+    ../src/streamscanner.h \
     ../src/agentmail.h \
     ../src/agentstate.h \
     ../src/approvals.h \
@@ -29,6 +30,7 @@ HEADERS += \
     ../tools/daemon/daemonserver.h
 
 SOURCES += \
+    ../src/streamscanner.cpp \
     daemon_tests.cpp \
     ../src/agentmail.cpp \
     ../src/agentstate.cpp \

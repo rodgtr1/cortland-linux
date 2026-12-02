@@ -11,6 +11,7 @@ INCLUDEPATH += ../../src ..
 LIBS += -lutil
 
 HEADERS += \
+    ../../src/streamscanner.h \
     daemonserver.h \
     ../../src/agentmail.h \
     ../../src/agentstate.h \
@@ -27,6 +28,7 @@ HEADERS += \
     ../telemetrycore.h
 
 SOURCES += \
+    ../../src/streamscanner.cpp \
     main.cpp \
     daemonserver.cpp \
     daemoncontrol.cpp \
