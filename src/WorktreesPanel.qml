@@ -568,21 +568,28 @@ Item {
         property var row: null
         property string message: ""
         property bool force: false
+        // Whether the message warns of something to lose: only then is the
+        // button "Remove Anyway".
+        property bool warn: false
         property bool checking: false
+        readonly property string target: mergeDialog.target
         // Opens at once and fills in when the status read (off the GUI
         // thread) comes back; Remove waits for it.
         function ask(r) {
             row = r
             checking = true
             force = false
+            warn = false
             message = qsTr("Checking '%1'…").arg(r.branch)
-            worktreeModel.removeCheck(r.path, r.branch, r.hasPane)
+            worktreeModel.removeCheck(r.path, r.branch, r.hasPane, target)
             open()
             syncOkButton()
         }
         function syncOkButton() {
             const ok = standardButton(Dialog.Ok)
-            if (ok) ok.enabled = !checking
+            if (!ok) return
+            ok.enabled = !checking
+            ok.text = warn ? qsTr("Remove Anyway") : qsTr("Remove")
         }
         Connections {
             target: worktreeModel
@@ -590,6 +597,7 @@ Item {
                 if (!removeDialog.row || check.path !== removeDialog.row.path || check.branch !== removeDialog.row.branch) return
                 removeDialog.message = check.message
                 removeDialog.force = check.force
+                removeDialog.warn = check.warn
                 removeDialog.checking = false
                 removeDialog.syncOkButton()
             }
@@ -607,7 +615,6 @@ Item {
         }
         standardButtons: Dialog.Ok | Dialog.Apply | Dialog.Cancel
         onAboutToShow: {
-            standardButton(Dialog.Ok).text = qsTr("Remove Anyway")
             standardButton(Dialog.Apply).text = qsTr("Open Diff")
             syncOkButton()
         }

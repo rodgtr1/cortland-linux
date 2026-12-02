@@ -467,20 +467,30 @@ std::optional<StatusSummary> statusSummary(const QString& path) {
     return s;
 }
 
-QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane) {
-    if (!summary) return QCoreApplication::translate("Worktrees", "%1's status could not be read. Removing it may delete local work.").arg(name);
+QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane, int ahead,
+                      const QString& target) {
+    // The worktree goes; the branch and its commits don't.
+    QString kept;
+    if (ahead > 0 && !target.isEmpty())
+        kept = QLatin1Char(' ') +
+               (ahead == 1 ? QCoreApplication::translate("Worktrees", "The branch keeps its 1 commit not in %1.").arg(target)
+                           : QCoreApplication::translate("Worktrees", "The branch keeps its %1 commits not in %2.")
+                                 .arg(ahead)
+                                 .arg(target));
+    if (!summary)
+        return QCoreApplication::translate("Worktrees", "%1's status could not be read. Removing it may delete local work.").arg(name) + kept;
     QStringList clauses;
     if (summary->changed > 0)
         clauses << (summary->changed == 1 ? QCoreApplication::translate("Worktrees", "1 changed file")
                                           : QCoreApplication::translate("Worktrees", "%1 changed files").arg(summary->changed));
     if (summary->conflicted > 0) clauses << QCoreApplication::translate("Worktrees", "%1 conflicted").arg(summary->conflicted);
     if (hasPane) clauses << QCoreApplication::translate("Worktrees", "an active agent pane");
-    if (clauses.isEmpty()) return QCoreApplication::translate("Worktrees", "%1 is clean. Remove its worktree?").arg(name);
+    if (clauses.isEmpty()) return QCoreApplication::translate("Worktrees", "%1 is clean. Remove its worktree?").arg(name) + kept;
     QString joined;
     if (clauses.size() == 1) joined = clauses[0];
     else if (clauses.size() == 2) joined = clauses[0] + QCoreApplication::translate("Worktrees", " and ") + clauses[1];
     else joined = clauses.mid(0, clauses.size() - 1).join(", ") + QCoreApplication::translate("Worktrees", ", and ") + clauses.last();
-    return QCoreApplication::translate("Worktrees", "%1 has %2. Removing it may delete local work.").arg(name, joined);
+    return QCoreApplication::translate("Worktrees", "%1 has %2. Removing it may delete local work.").arg(name, joined) + kept;
 }
 
 } // namespace worktree
@@ -684,18 +694,22 @@ void WorktreeModel::prune() {
                     });
 }
 
-void WorktreeModel::removeCheck(const QString& path, const QString& name, bool hasPane) {
+void WorktreeModel::removeCheck(const QString& path, const QString& name, bool hasPane, const QString& target) {
+    const QString root = m_root.isEmpty() ? m_directory : m_root;
     auto* watcher = new QFutureWatcher<QVariantMap>(this);
     connect(watcher, &QFutureWatcher<QVariantMap>::finished, this, [this, watcher] {
         emit removeChecked(watcher->result());
         watcher->deleteLater();
     });
-    watcher->setFuture(QtConcurrent::run([path, name, hasPane] {
+    watcher->setFuture(QtConcurrent::run([root, path, name, hasPane, target] {
         const auto summary = worktree::statusSummary(path);
+        const int ahead = worktree::commitsAhead(root, target, name);
+        const bool dirty = !summary || !summary->clean();
         return QVariantMap{{"path", path},
                            {"branch", name},
-                           {"message", worktree::removeMessage(name, summary, hasPane)},
-                           {"force", !summary || !summary->clean()}};
+                           {"message", worktree::removeMessage(name, summary, hasPane, ahead, target)},
+                           {"force", dirty},
+                           {"warn", dirty || hasPane}};
     }));
 }
 

@@ -86,8 +86,10 @@ struct StatusSummary {
 };
 std::optional<StatusSummary> statusSummary(const QString& path);
 // The Remove dialog's text and whether Remove Anyway forces, as on the Mac:
-// only a worktree the dialog warned about is forced.
-QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane);
+// only a worktree the dialog warned about is forced. `ahead` commits on the
+// branch that `target` lacks are named, since the branch (and they) stay.
+QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane,
+                      int ahead = 0, const QString& target = {});
 
 } // namespace worktree
 
@@ -132,8 +134,9 @@ public:
     Q_INVOKABLE void prune();
     // A fresh status read for the Remove dialog (the row's is from the
     // last refresh), off the GUI thread: emits
-    // removeChecked({path, branch, message, force}).
-    Q_INVOKABLE void removeCheck(const QString& path, const QString& name, bool hasPane);
+    // removeChecked({path, branch, message, force, warn}); `warn` is whether
+    // the message is a warning (Remove Anyway) rather than a plain question.
+    Q_INVOKABLE void removeCheck(const QString& path, const QString& name, bool hasPane, const QString& target = {});
     // A fresh status read for the Merge dialog, off the GUI thread: emits
     // mergeChecked({path, branch, canMerge, message, ahead, uncommitted, files}).
     Q_INVOKABLE void checkMerge(const QString& path, const QString& branch, const QString& target);

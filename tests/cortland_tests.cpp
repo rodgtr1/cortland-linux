@@ -2759,6 +2759,14 @@ private slots:
                  QString("x has 1 changed file, 2 conflicted, and an active agent pane. Removing it may delete local work."));
         QCOMPARE(worktree::removeMessage("x", std::nullopt, false),
                  QString("x's status could not be read. Removing it may delete local work."));
+        // Commits the target lacks are named: the branch keeps them.
+        QCOMPARE(worktree::removeMessage("feat/x", worktree::StatusSummary{}, false, 1, "main"),
+                 QString("feat/x is clean. Remove its worktree? The branch keeps its 1 commit not in main."));
+        QCOMPARE(worktree::removeMessage("feat/x", worktree::StatusSummary{1, 0}, false, 3, "main"),
+                 QString("feat/x has 1 changed file. Removing it may delete local work. "
+                         "The branch keeps its 3 commits not in main."));
+        QCOMPARE(worktree::removeMessage("feat/x", worktree::StatusSummary{}, false, 2, ""),
+                 QString("feat/x is clean. Remove its worktree?"));
         QVERIFY(!worktree::statusSummary(dir.path() + "/not-a-repo"));
         QFile::remove(*made.value + "/b.txt");
         QProcess restore;
