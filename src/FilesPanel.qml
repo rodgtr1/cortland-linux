@@ -262,6 +262,9 @@ Item {
         TapHandler {
             acceptedButtons: Qt.RightButton
             onTapped: (point) => {
+                // A row's own handler already took this click; firing after it
+                // would wipe its target and point the menu at the root.
+                if (list.itemAt(point.position.x + list.contentX, point.position.y + list.contentY) !== null) return
                 menu.target = null
                 menu.popup(list, point.position.x, point.position.y)
             }
