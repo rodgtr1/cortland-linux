@@ -351,7 +351,7 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
-        const daemonCheck = session.checkDaemonOnStartup()
+        const daemonCheck = launch.daemonCheck || {}
         if (daemonCheck.legacyDaemon) {
             win.legacyDaemonDetected = true
             win.reopenNoticePersistent = true

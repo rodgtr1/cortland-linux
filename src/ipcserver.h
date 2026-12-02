@@ -17,6 +17,9 @@ public:
     // `requestTimeoutMs`: how long the client has to send its request line
     // before it's dropped; 0 for no limit.
     IpcConnection(int fd, QObject* parent, int requestTimeoutMs = 0);
+    // In-process virtual connection (used when cortlandd forwards a GUI-only
+    // request to Automation); `reply()` invokes `onReply` and deletes itself.
+    IpcConnection(std::function<void(const QJsonObject&)> onReply, QObject* parent);
     ~IpcConnection() override;
 
     // Sends one reply line and closes. Never waits: what the socket can't
@@ -31,7 +34,7 @@ public:
     // nothing for kWriteTimeoutMs.
     bool streamLine(const QJsonObject& event);
     // Gone, or replied to (and only draining that reply).
-    bool closed() const { return m_fd < 0 || m_replied; }
+    bool closed() const { return (m_fd < 0 && !m_replyCallback) || m_replied; }
     // Bytes queued for the client that it hasn't read yet.
     qsizetype pendingWrite() const { return m_outbox.size() - m_outboxOffset; }
     static constexpr int kWriteTimeoutMs = 10000;
@@ -70,6 +73,7 @@ private:
     void drop();
 
     int m_fd = -1;
+    std::function<void(const QJsonObject&)> m_replyCallback;
     qint64 m_peerPid = 0;
     bool m_restricted = false;
     QSocketNotifier* m_notifier = nullptr;

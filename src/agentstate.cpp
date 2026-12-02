@@ -56,6 +56,26 @@ QString AgentStateDetector::name(State s) {
     }
 }
 
+bool AgentStateDetector::stateFromName(const QString& raw, State& out) {
+    if (raw == QLatin1String("working")) {
+        out = Working;
+        return true;
+    }
+    if (raw == QLatin1String("ready")) {
+        out = Ready;
+        return true;
+    }
+    if (raw == QLatin1String("done")) {
+        out = Done;
+        return true;
+    }
+    if (raw == QLatin1String("idle")) {
+        out = Idle;
+        return true;
+    }
+    return false;
+}
+
 bool AgentStateDetector::stateForToken(const QString& raw, State& out) {
     const QString t = raw.trimmed().toLower();
     if (t == "busy" || t == "working" || t == "running" || t == "gated") out = Working;
@@ -86,6 +106,16 @@ QSet<QString> AgentStateDetector::promptMarkers(const QString& lowered, bool lin
         if (anyStarts(m)) out.insert(m);
     if (anyStarts("do you want to") && anyStarts("1. yes")) out.insert("do you want to");
     return out;
+}
+
+void AgentStateDetector::restoreState(State s, const QDateTime& changedAt, bool authoritative) {
+    m_quiet.stop();
+    m_gatedPoll.stop();
+    m_explicit = authoritative;
+    const bool changed = (s != m_state);
+    m_state = s;
+    if (changedAt.isValid()) m_changedAt = changedAt;
+    if (changed) emit stateChanged(s);
 }
 
 void AgentStateDetector::apply(State s, bool authoritative) {

@@ -48,6 +48,9 @@ IpcConnection::IpcConnection(int fd, QObject* parent, int requestTimeoutMs) : QO
     }
 }
 
+IpcConnection::IpcConnection(std::function<void(const QJsonObject&)> onReply, QObject* parent)
+    : QObject(parent), m_replyCallback(std::move(onReply)), m_gotRequest(true) {}
+
 IpcConnection::~IpcConnection() { close(); }
 
 void IpcConnection::close() {
@@ -195,6 +198,12 @@ void IpcConnection::drop() {
 void IpcConnection::reply(const QJsonObject& response) {
     if (m_replied) return;
     m_replied = true;
+    if (m_replyCallback) {
+        auto cb = std::exchange(m_replyCallback, nullptr);
+        cb(response);
+        deleteLater();
+        return;
+    }
     if (m_hangupTimer) m_hangupTimer->stop();
     if (m_notifier) m_notifier->setEnabled(false);  // nothing more to read
     if (m_fd < 0 || !writeAll(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n') ||

@@ -1,0 +1,102 @@
+#pragma once
+
+#include "daemonprotocol.h"
+
+#include <QByteArray>
+#include <QElapsedTimer>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+
+class QSocketNotifier;
+class QTimer;
+
+// Persistent window-level control channel between the Cortland GUI and
+// cortlandd (docs/cortlandd.md, Milestone 2). Receives live StateEvent pushes
+// and ForwardRequest GUI commands, and sends WindowUpdate and ForwardResponse
+// frames.
+class DaemonControlClient : public QObject {
+    Q_OBJECT
+public:
+    explicit DaemonControlClient(QObject* parent = nullptr);
+    ~DaemonControlClient() override;
+
+    // Connects to `daemonSocketPath`, completes the v2 handshake, and sends
+    // WindowAttach with a bounded timeout (`timeoutMs`). Returns true only
+    // when cortlandd replies WindowAttachAck with ok == true and
+    // ownsControlSocket == true. Returns false cleanly (closing the socket)
+    // on error, legacy v1 daemon, Step-1 v2 daemon (Error "unknown frame type"),
+    // or timeout so the caller can fall back to an in-process IpcServer.
+    bool attach(const QString& daemonSocketPath, const QString& controlSocketPath, bool sessionAutoApprove = false,
+                int timeoutMs = 2000);
+    void detach();
+
+    bool isAttached() const { return m_attached; }
+    bool ownsControlSocket() const { return m_ownsControlSocket; }
+    bool alreadyAttached() const { return m_alreadyAttached; }
+    bool timedOut() const { return m_timedOut; }
+    QJsonObject snapshot() const { return m_snapshot; }
+    QString lastError() const { return m_lastError; }
+
+    // Non-blocking check whether a live listener is currently accepting on `controlSocketPath`.
+    static bool isControlSocketAlive(const QString& controlSocketPath);
+
+    // Retries WindowAttach asynchronously in the background (without blocking
+    // the UI) when an initial attach timed out against a live daemon that owns
+    // the control socket. Emits reattached(snapshot) once attached.
+    void startBackgroundAttach(const QString& daemonSocketPath, const QString& controlSocketPath,
+                               bool sessionAutoApprove = false);
+
+    void setReconnectTimeoutMs(int ms) { m_reconnectTimeoutMs = std::max(50, ms); }
+    // Attempts to start cortlandd (via DaemonPty::ensureDaemonRunning) and
+    // re-attach the window control channel within `timeoutMs`. Emits
+    // reattached(snapshot) and returns true on success; returns false so the
+    // caller can fall back to an in-process IpcServer.
+    bool attemptRestartAndReattach(int timeoutMs = 2000);
+
+    void sendWindowUpdate(const QJsonObject& update);
+    void sendForwardResponse(int reqId, const QJsonObject& response);
+
+signals:
+    void stateEvent(const QJsonObject& event);
+    void forwardRequest(int reqId, bool restricted, qint64 peerPid, const QString& callerPane,
+                        const QJsonObject& request);
+    void reattached(const QJsonObject& snapshot);
+    void disconnected();
+
+private:
+    bool attachInternal(const QString& daemonSocketPath, const QString& controlSocketPath, bool sessionAutoApprove,
+                        int timeoutMs);
+    void startAsyncIO();
+    void drainBufferedFrames();
+    void processFrame(const cortlandd::Frame& frame);
+    bool sendAsync(const QByteArray& encoded);
+    void onReadable();
+    void onWritable();
+    void flushOutbox();
+    void closeSocket();
+    void beginReconnect();
+    void attemptReconnect();
+
+    int m_fd = -1;
+    bool m_attached = false;
+    bool m_ownsControlSocket = false;
+    bool m_alreadyAttached = false;
+    bool m_timedOut = false;
+    bool m_detaching = false;
+    bool m_sessionAutoApprove = false;
+    QString m_daemonSocketPath;
+    QString m_controlSocketPath;
+    QString m_lastError;
+    QJsonObject m_snapshot;
+    QByteArray m_inbuf;
+    QByteArray m_outbox;
+    qsizetype m_outboxOffset = 0;
+    QSocketNotifier* m_readNotifier = nullptr;
+    QSocketNotifier* m_writeNotifier = nullptr;
+    QTimer* m_reconnectTimer = nullptr;
+    QElapsedTimer m_reconnectDeadline;
+    int m_reconnectBackoffMs = 30;
+    int m_reconnectTimeoutMs = kReconnectTimeoutMs;
+    static constexpr int kReconnectTimeoutMs = 5000;
+};

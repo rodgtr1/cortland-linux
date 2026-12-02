@@ -172,9 +172,30 @@ void ApprovalDesk::finish(int index, bool accepted) {
     e.completion(accepted);
 }
 
+void ApprovalDesk::setRemoteMode(bool on) {
+    if (m_remoteMode == on) return;
+    m_remoteMode = on;
+    if (!on) m_remotePending.clear();
+    emit pendingChanged();
+}
+
+void ApprovalDesk::setRemotePending(const QVariantList& entries) {
+    m_remotePending = entries;
+    emit pendingChanged();
+}
+
+void ApprovalDesk::setRemoteSessionAutoApprove(bool on) {
+    if (on == m_sessionAutoApprove) return;
+    m_sessionAutoApprove = on;
+    emit sessionAutoApproveChanged();
+}
+
 bool ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
     const auto scope = approval::parseRemember(remember);
     if (!scope) return false;
+    if (m_remoteMode) {
+        return m_remoteResolver ? m_remoteResolver(id, accepted, remember) : false;
+    }
     for (int i = 0; i < m_entries.size(); ++i) {
         if (m_entries[i].id != id) continue;
         const QString paneId = m_entries[i].paneId, path = m_entries[i].path;
@@ -192,6 +213,10 @@ bool ApprovalDesk::resolve(int id, bool accepted, const QString& remember) {
 }
 
 void ApprovalDesk::resolveFirst(bool accepted) {
+    if (m_remoteMode) {
+        if (!m_remotePending.isEmpty()) resolve(m_remotePending.first().toMap().value("id").toInt(), accepted);
+        return;
+    }
     if (!m_entries.isEmpty()) resolve(m_entries.first().id, accepted);
 }
 
@@ -207,17 +232,24 @@ void ApprovalDesk::withdraw(int id) {
 }
 
 void ApprovalDesk::drainAll() {
+    if (m_remoteMode) return;
     while (!m_entries.isEmpty()) finish(0, !m_entries.first().alwaysAsk);
 }
 
 int ApprovalDesk::countForPane(const QString& paneId) const {
     int n = 0;
+    if (m_remoteMode) {
+        for (const QVariant& v : m_remotePending)
+            if (v.toMap().value("paneId").toString() == paneId) ++n;
+        return n;
+    }
     for (const Entry& e : m_entries)
         if (e.paneId == paneId) ++n;
     return n;
 }
 
 QVariantList ApprovalDesk::pending() const {
+    if (m_remoteMode) return m_remotePending;
     QVariantList out;
     for (const Entry& e : m_entries) {
         const textdiff::Result d = textdiff::diff(e.oldText, e.newText, m_context);

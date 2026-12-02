@@ -9,7 +9,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -65,9 +67,78 @@ Result forwardNewTab(const QString& socketPath, const QString& cwd, const QStrin
     if (nl < 0) return Result::NotRunning;
     const QJsonObject answer = QJsonDocument::fromJson(reply.left(nl)).object();
     if (answer.value("ok").toBool()) return Result::Forwarded;
+    // cortlandd owns the control socket when no window is open and replies
+    // no_window: true; launch the GUI normally so it attaches to cortlandd.
+    if (answer.value("no_window").toBool() || answer.value("error").toString() == QLatin1String("No window attached"))
+        return Result::NotRunning;
     // It's running but refused (the tab limit, say): say why, and don't start
     // a second instance that would take its socket.
     fprintf(stderr, "cortland: %s\n", qPrintable(answer.value("error").toString(QStringLiteral("the running Cortland refused a new tab"))));
+    return Result::Refused;
+}
+
+InstanceLock::~InstanceLock() { release(); }
+
+InstanceLock::InstanceLock(InstanceLock&& other) noexcept : m_fd(other.m_fd) { other.m_fd = -1; }
+
+InstanceLock& InstanceLock::operator=(InstanceLock&& other) noexcept {
+    if (this != &other) {
+        release();
+        m_fd = other.m_fd;
+        other.m_fd = -1;
+    }
+    return *this;
+}
+
+QString InstanceLock::lockPathFor(const QString& controlSocketPath) {
+    return controlSocketPath + QStringLiteral(".lock");
+}
+
+bool InstanceLock::tryAcquire(const QString& controlSocketPath) {
+    release();
+    if (controlSocketPath.isEmpty()) return false;
+    const QString lockPath = lockPathFor(controlSocketPath);
+    QDir().mkpath(QFileInfo(lockPath).absolutePath());
+    const QByteArray encoded = QFile::encodeName(lockPath);
+    const int fd = ::open(encoded.constData(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd);
+        return false;
+    }
+    m_fd = fd;
+    return true;
+}
+
+void InstanceLock::release() {
+    if (m_fd >= 0) {
+        ::close(m_fd);
+        m_fd = -1;
+    }
+}
+
+Result acquireOrForward(const QString& socketPath, const QString& cwd, const QString& command, InstanceLock& lockOut,
+                        int retryTimeoutMs) {
+    // Fast path: if a window is already serving, forward immediately.
+    const Result first = forwardNewTab(socketPath, cwd, command, std::min(1000, std::max(100, retryTimeoutMs)));
+    if (first != Result::NotRunning) return first;
+
+    if (lockOut.tryAcquire(socketPath)) return Result::NotRunning;
+
+    // Another GUI process holds the lock (still starting up or temporarily busy).
+    // Retry forwarding until it becomes ready or the budget expires; never open
+    // a second window while the lock is held.
+    QElapsedTimer clock;
+    clock.start();
+    while (clock.elapsed() < retryTimeoutMs) {
+        ::usleep(100000);
+        const int left = int(retryTimeoutMs - clock.elapsed());
+        if (left <= 0) break;
+        const Result r = forwardNewTab(socketPath, cwd, command, std::min(1000, left));
+        if (r != Result::NotRunning) return r;
+        if (lockOut.tryAcquire(socketPath)) return Result::NotRunning;
+    }
+    fprintf(stderr, "cortland: another Cortland window is already starting or not responding\n");
     return Result::Refused;
 }
 

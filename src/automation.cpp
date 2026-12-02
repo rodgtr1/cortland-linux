@@ -2129,3 +2129,74 @@ void Automation::setApprovalDesk(ApprovalDesk* desk) {
 }
 
 bool Automation::sandboxAvailable() const { return Sandbox::available(); }
+
+void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
+    const QJsonObject sessions = snapshot.value(QStringLiteral("sessions")).toObject();
+    for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
+        const QJsonObject st = it.value().toObject();
+        const QString paneId = st.value(QStringLiteral("paneId")).toString();
+        if (paneId.isEmpty()) continue;
+        if (st.value(QStringLiteral("telemetry")).isObject()) {
+            m_telemetry.insert(paneId, st.value(QStringLiteral("telemetry")).toObject().toVariantMap());
+        }
+        if (const QString lp = st.value(QStringLiteral("logPath")).toString(); !lp.isEmpty()) {
+            m_paneLog.insert(paneId, lp);
+        }
+        if (TerminalView* v = pane(paneId); v && v->agent()) {
+            AgentStateDetector::State s = AgentStateDetector::Idle;
+            if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
+                const qint64 ms = qint64(st.value(QStringLiteral("changedAtMs")).toInteger(0));
+                const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
+                                            : QDateTime::currentDateTimeUtc();
+                v->agent()->restoreState(s, at, st.value(QStringLiteral("hookAuthoritative")).toBool(false));
+            }
+        }
+    }
+    emit agentStatesChanged();
+    emit agentRowsChanged();
+}
+
+void Automation::applyDaemonStateEvent(const QJsonObject& event) {
+    const QString kind = event.value(QStringLiteral("kind")).toString();
+    if (kind == QLatin1String("agent_state")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        const QJsonObject st = event.value(QStringLiteral("agentState")).toObject();
+        if (TerminalView* v = pane(paneId); v && v->agent()) {
+            AgentStateDetector::State s = AgentStateDetector::Idle;
+            if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
+                const qint64 ms = qint64(st.value(QStringLiteral("changedAtMs")).toInteger(0));
+                const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
+                                            : QDateTime::currentDateTimeUtc();
+                v->agent()->restoreState(s, at, st.value(QStringLiteral("hookAuthoritative")).toBool(false));
+            }
+        }
+        emit agentStatesChanged();
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("telemetry")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        const QJsonObject tel = event.value(QStringLiteral("telemetry")).toObject();
+        if (tel.isEmpty()) m_telemetry.remove(paneId);
+        else m_telemetry.insert(paneId, tel.toVariantMap());
+        const QString logPath = event.value(QStringLiteral("logPath")).toString();
+        if (!logPath.isEmpty()) {
+            m_paneLog.insert(paneId, logPath);
+            if (const auto ag = sessionrecall::agentFromName(event.value(QStringLiteral("agent")).toString());
+                ag && m_titles) {
+                m_titles->request(logPath, *ag);
+            }
+        }
+        emit telemetryChanged(paneId);
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("pane_renamed")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        if (TerminalView* v = pane(paneId)) {
+            v->setPaneName(event.value(QStringLiteral("name")).toString());
+        }
+        emit agentRowsChanged();
+        return;
+    }
+}

@@ -10,6 +10,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPair>
+#include <QSet>
 #include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTimer>
@@ -28,7 +30,17 @@
 namespace {
 
 QString g_socketPathOverride;
+QString g_controlSocketPathOverride;
 bool g_autoStartEnabled = true;
+QSet<QPair<QString, QString>> g_failedTakeovers;
+
+pid_t peerPidForFd(int fd) {
+    struct ucred cred{};
+    socklen_t len = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0 && len == sizeof(cred))
+        return cred.pid;
+    return -1;
+}
 
 int connectUnixSocket(const QString& path, int& outErrno) {
     outErrno = 0;
@@ -81,34 +93,83 @@ void closeInheritedFdsForDaemon(bool keepStderr) {
 }
 
 // Launches cortlandd fully detached via double-fork + setsid so it outlives
-// the GUI window and never leaves a zombie in the GUI process.
-bool spawnDetachedDaemon(const QString& binPath, const QString& sockPath, bool takeover = false) {
+// the GUI window and never leaves a zombie in the GUI process. If
+// `outGrandchildPid` is non-null, writes the detached daemon's PID to it.
+bool spawnDetachedDaemon(const QString& binPath, const QString& sockPath, bool takeover = false,
+                         pid_t* outGrandchildPid = nullptr) {
+    if (outGrandchildPid) *outGrandchildPid = -1;
     const QByteArray bin = QFile::encodeName(binPath);
     const QByteArray sockArg = QByteArrayLiteral("--socket");
     const QByteArray sock = QFile::encodeName(sockPath);
+    const QByteArray ctrlArg = QByteArrayLiteral("--control-socket");
+    const QByteArray ctrl = QFile::encodeName(g_controlSocketPathOverride);
+    const QByteArray cfgArg = QByteArrayLiteral("--config");
+    const QByteArray cfg = QFile::encodeName(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
     const QByteArray takeoverArg = QByteArrayLiteral("--takeover");
     const bool keepStderr = qEnvironmentVariableIntValue("CORTLAND_DAEMON_LOG_STDERR") != 0;
 
-    char* argv[5] = {
-        const_cast<char*>(bin.constData()),
-        const_cast<char*>(sockArg.constData()),
-        const_cast<char*>(sock.constData()),
-        takeover ? const_cast<char*>(takeoverArg.constData()) : nullptr,
-        nullptr,
-    };
+    char* argv[10]{};
+    int argc = 0;
+    argv[argc++] = const_cast<char*>(bin.constData());
+    argv[argc++] = const_cast<char*>(sockArg.constData());
+    argv[argc++] = const_cast<char*>(sock.constData());
+    if (!ctrl.isEmpty()) {
+        argv[argc++] = const_cast<char*>(ctrlArg.constData());
+        argv[argc++] = const_cast<char*>(ctrl.constData());
+    }
+    if (!cfg.isEmpty()) {
+        argv[argc++] = const_cast<char*>(cfgArg.constData());
+        argv[argc++] = const_cast<char*>(cfg.constData());
+    }
+    if (takeover) {
+        argv[argc++] = const_cast<char*>(takeoverArg.constData());
+    }
+    argv[argc] = nullptr;
+
+    int pidPipe[2] = {-1, -1};
+    if (outGrandchildPid) {
+        if (::pipe2(pidPipe, O_CLOEXEC) != 0) {
+            pidPipe[0] = pidPipe[1] = -1;
+        }
+    }
 
     const pid_t mid = ::fork();
-    if (mid < 0) return false;
+    if (mid < 0) {
+        if (pidPipe[0] >= 0) ::close(pidPipe[0]);
+        if (pidPipe[1] >= 0) ::close(pidPipe[1]);
+        return false;
+    }
     if (mid == 0) {
+        if (pidPipe[0] >= 0) ::close(pidPipe[0]);
         ::setsid();
         const pid_t grand = ::fork();
         if (grand < 0) _exit(127);
-        if (grand > 0) _exit(0);
+        if (grand > 0) {
+            if (pidPipe[1] >= 0) {
+                [[maybe_unused]] const ssize_t ignored = ::write(pidPipe[1], &grand, sizeof(grand));
+                ::close(pidPipe[1]);
+            }
+            _exit(0);
+        }
+        if (pidPipe[1] >= 0) ::close(pidPipe[1]);
         ::signal(SIGPIPE, SIG_DFL);
         ::signal(SIGCHLD, SIG_DFL);
         closeInheritedFdsForDaemon(keepStderr);
         ::execv(bin.constData(), argv);
         _exit(127);
+    }
+    if (pidPipe[1] >= 0) ::close(pidPipe[1]);
+    if (pidPipe[0] >= 0) {
+        pid_t grand = -1;
+        ssize_t got = 0;
+        while (got < ssize_t(sizeof(grand))) {
+            const ssize_t n = ::read(pidPipe[0], reinterpret_cast<char*>(&grand) + got, sizeof(grand) - size_t(got));
+            if (n > 0) got += n;
+            else if (n < 0 && errno == EINTR) continue;
+            else break;
+        }
+        ::close(pidPipe[0]);
+        if (got == ssize_t(sizeof(grand)) && outGrandchildPid) *outGrandchildPid = grand;
     }
     int status = 0;
     while (::waitpid(mid, &status, 0) < 0 && errno == EINTR) {}
@@ -180,12 +241,12 @@ struct HandshakeInfo {
 
 HandshakeInfo performHandshake(int fd, QByteArray& inbuf, uint32_t clientVersion) {
     HandshakeInfo info;
-    if (!writeAllSyncFd(fd, cortlandd::encodeHello(clientVersion), 2000)) {
+    if (!writeAllSyncFd(fd, cortlandd::encodeHello(clientVersion), 500)) {
         info.error = QStringLiteral("failed to send Hello to cortlandd");
         return info;
     }
     cortlandd::Frame ack;
-    if (!readFrameSyncFd(fd, inbuf, ack, 2000) || ack.type != cortlandd::FrameType::HelloAck) {
+    if (!readFrameSyncFd(fd, inbuf, ack, 500) || ack.type != cortlandd::FrameType::HelloAck) {
         info.error = QStringLiteral("did not receive HelloAck from cortlandd");
         return info;
     }
@@ -250,6 +311,45 @@ QString DaemonPty::socketPath() {
 
 void DaemonPty::setSocketPathOverride(const QString& path) { g_socketPathOverride = path; }
 
+QString DaemonPty::controlSocketPathOverride() { return g_controlSocketPathOverride; }
+
+void DaemonPty::setControlSocketPathOverride(const QString& path) { g_controlSocketPathOverride = path; }
+
+bool DaemonPty::ensureDaemonRunning(const QString& socketPathOverride, QString* error) {
+    const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
+    int err = 0;
+    int fd = connectUnixSocket(sock, err);
+    if (fd >= 0) {
+        ::close(fd);
+        return true;
+    }
+    if (!g_autoStartEnabled) {
+        if (error) *error = QStringLiteral("cortlandd auto-start disabled");
+        return false;
+    }
+    const QString bin = daemonBinaryPath();
+    if (bin.isEmpty()) {
+        if (error) *error = QStringLiteral("cortlandd binary not found");
+        return false;
+    }
+    if (!spawnDetachedDaemon(bin, sock, /*takeover=*/false)) {
+        if (error) *error = QStringLiteral("failed to launch cortlandd (%1)").arg(bin);
+        return false;
+    }
+    QElapsedTimer wait;
+    wait.start();
+    while (wait.elapsed() < 1000) {
+        fd = connectUnixSocket(sock, err);
+        if (fd >= 0) {
+            ::close(fd);
+            return true;
+        }
+        ::usleep(20000);
+    }
+    if (error) *error = QStringLiteral("timed out waiting for cortlandd on %1").arg(sock);
+    return false;
+}
+
 bool DaemonPty::autoStartEnabled() { return g_autoStartEnabled; }
 
 void DaemonPty::setAutoStartEnabled(bool on) { g_autoStartEnabled = on; }
@@ -301,44 +401,103 @@ DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
     return res;
 }
 
+void DaemonPty::resetTakeoverStateForTest() { g_failedTakeovers.clear(); }
+
 bool DaemonPty::takeoverDaemon(const QString& socketPathOverride, QString* error) {
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
+    const QString wantBuild = cortlandd::buildId();
+    const QPair<QString, QString> key{sock, wantBuild};
+    if (g_failedTakeovers.contains(key)) {
+        const QString msg = QStringLiteral("skipping cortlandd --takeover on %1 (previous attempt for build %2 did not match)")
+                                .arg(sock, wantBuild);
+        if (error) *error = msg;
+        return false;
+    }
     const QString bin = daemonBinaryPath();
     if (bin.isEmpty()) {
         const QString msg = QStringLiteral("cortlandd binary not found for takeover");
         cortlandd::logMessage(QStringLiteral("cortland"), msg);
+        g_failedTakeovers.insert(key);
         if (error) *error = msg;
         return false;
     }
+
+    pid_t oldPeerPid = -1;
+    {
+        int err = 0;
+        const int oldFd = connectUnixSocket(sock, err);
+        if (oldFd >= 0) {
+            oldPeerPid = peerPidForFd(oldFd);
+            ::close(oldFd);
+        }
+    }
+
     cortlandd::logMessage(QStringLiteral("cortland"),
                           QStringLiteral("starting cortlandd --takeover on %1 (target build %2)")
-                              .arg(sock, cortlandd::buildId()));
-    if (!spawnDetachedDaemon(bin, sock, /*takeover=*/true)) {
+                              .arg(sock, wantBuild));
+    pid_t grandPid = -1;
+    if (!spawnDetachedDaemon(bin, sock, /*takeover=*/true, &grandPid)) {
         const QString msg = QStringLiteral("failed to launch cortlandd --takeover (%1)").arg(bin);
         cortlandd::logMessage(QStringLiteral("cortland"), msg);
+        g_failedTakeovers.insert(key);
         if (error) *error = msg;
         return false;
     }
-    const QString wantBuild = cortlandd::buildId();
-    QElapsedTimer wait;
-    wait.start();
-    while (wait.elapsed() < 5000) {
+
+    auto probeOnce = [&](pid_t& peerPidOut, HandshakeInfo& hsOut) -> bool {
+        peerPidOut = -1;
+        hsOut = {};
         int err = 0;
         const int fd = connectUnixSocket(sock, err);
-        if (fd >= 0) {
-            QByteArray inbuf;
-            const HandshakeInfo hs = performHandshake(fd, inbuf, cortlandd::kProtocolVersion);
-            ::close(fd);
-            if (hs.ok && hs.serverVersion >= 2 && hs.serverBuildId == wantBuild) {
+        if (fd < 0) return false;
+        peerPidOut = peerPidForFd(fd);
+        QByteArray inbuf;
+        hsOut = performHandshake(fd, inbuf, cortlandd::kProtocolVersion);
+        ::close(fd);
+        return hsOut.ok && hsOut.serverVersion >= 2;
+    };
+
+    QElapsedTimer wait;
+    wait.start();
+    while (wait.elapsed() < 1500) {
+        pid_t peerPid = -1;
+        HandshakeInfo hs;
+        if (probeOnce(peerPid, hs)) {
+            if (hs.serverBuildId == wantBuild) {
                 cortlandd::logMessage(QStringLiteral("cortland"),
                                       QStringLiteral("takeover verified on %1 (build %2)").arg(sock, wantBuild));
                 return true;
             }
+            if (oldPeerPid > 0 && peerPid > 0 && peerPid != oldPeerPid) {
+                const QString msg =
+                    QStringLiteral("takeover finished on %1 with mismatched build id (wanted %2, got %3)")
+                        .arg(sock, wantBuild, hs.serverBuildId);
+                cortlandd::logMessage(QStringLiteral("cortland"), msg);
+                g_failedTakeovers.insert(key);
+                if (error) *error = msg;
+                return false;
+            }
         }
-        ::usleep(25000);
+        if (grandPid > 0 && ::kill(grandPid, 0) < 0 && errno == ESRCH) {
+            // Spawned cortlandd --takeover exited (no-op or failure); check once more.
+            if (probeOnce(peerPid, hs) && hs.serverBuildId == wantBuild) {
+                cortlandd::logMessage(QStringLiteral("cortland"),
+                                      QStringLiteral("takeover verified on %1 (build %2)").arg(sock, wantBuild));
+                return true;
+            }
+            const QString msg =
+                QStringLiteral("cortlandd --takeover exited on %1 without matching build id (wanted %2, got %3)")
+                    .arg(sock, wantBuild, hs.serverBuildId.isEmpty() ? QStringLiteral("<none>") : hs.serverBuildId);
+            cortlandd::logMessage(QStringLiteral("cortland"), msg);
+            g_failedTakeovers.insert(key);
+            if (error) *error = msg;
+            return false;
+        }
+        ::usleep(20000);
     }
     const QString msg = QStringLiteral("timed out waiting for cortlandd takeover on %1").arg(sock);
     cortlandd::logMessage(QStringLiteral("cortland"), msg);
+    g_failedTakeovers.insert(key);
     if (error) *error = msg;
     return false;
 }
@@ -469,7 +628,7 @@ bool DaemonPty::connectAndHandshake(bool allowAutoStart) {
         }
         QElapsedTimer wait;
         wait.start();
-        while (wait.elapsed() < 2000) {
+        while (wait.elapsed() < 1000) {
             fd = connectUnixSocket(sock, err);
             if (fd >= 0) break;
             ::usleep(15000);
@@ -491,9 +650,11 @@ bool DaemonPty::connectAndHandshake(bool allowAutoStart) {
         return false;
     }
     // If connected to a v2+ daemon with a different build id, trigger live
-    // takeover once (when auto-start is enabled) and reconnect to the new daemon.
+    // takeover once per process (when auto-start is enabled) and reconnect to
+    // the new daemon. Never retry after a failed/mismatched takeover.
+    const QString wantBuild = cortlandd::buildId();
     if (g_autoStartEnabled && hs.serverVersion >= 2 && !hs.serverBuildId.isEmpty() &&
-        hs.serverBuildId != cortlandd::buildId()) {
+        hs.serverBuildId != wantBuild && !g_failedTakeovers.contains({sock, wantBuild})) {
         closeSocket();
         QString takeErr;
         if (takeoverDaemon(sock, &takeErr)) {
@@ -556,13 +717,13 @@ bool DaemonPty::start(const QString& program, const QStringList& args, const QSt
     req[QStringLiteral("scopedToSelf")] = m_scoped;
     if (!m_spawnMeta.isEmpty()) req[QStringLiteral("meta")] = m_spawnMeta;
 
-    if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req), 2000)) {
+    if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req), 500)) {
         m_lastError = QStringLiteral("failed to send Spawn to cortlandd");
         closeSocket();
         return false;
     }
     cortlandd::Frame reply;
-    if (!readFrameSync(reply, 3000) || reply.type != cortlandd::FrameType::Spawned) {
+    if (!readFrameSync(reply, 1000) || reply.type != cortlandd::FrameType::Spawned) {
         m_lastError = QStringLiteral("did not receive Spawned from cortlandd");
         closeSocket();
         return false;
@@ -597,13 +758,13 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
 
-    if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req), 2000)) {
+    if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req), 500)) {
         m_lastError = QStringLiteral("failed to send Attach to cortlandd");
         closeSocket();
         return false;
     }
     cortlandd::Frame reply;
-    if (!readFrameSync(reply, 3000) || reply.type != cortlandd::FrameType::Attached) {
+    if (!readFrameSync(reply, 1000) || reply.type != cortlandd::FrameType::Attached) {
         m_lastError = QStringLiteral("did not receive Attached from cortlandd");
         closeSocket();
         return false;
@@ -621,6 +782,7 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     m_lastPixelWidth = pixelWidth;
     m_lastPixelHeight = pixelHeight;
     m_attachedExited = obj.value(QStringLiteral("exited")).toBool(false);
+    m_attachedAgentState = obj.value(QStringLiteral("agentState")).toObject();
     m_exited = false;
     startAsyncIO();
     return true;

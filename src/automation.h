@@ -132,6 +132,10 @@ public:
     // Emits a `diff` event (used by the approval desk).
     void emitDiffEvent(int id, const QString& paneId, const QString& path, const QString& decision);
 
+    // Syncs agent state & telemetry pushed from cortlandd (Milestone 2).
+    void applyDaemonSnapshot(const QJsonObject& snapshot);
+    void applyDaemonStateEvent(const QJsonObject& event);
+
 signals:
     void currentPaneIdChanged();
     // A pane joined (or rejoined under a new id), for listeners that follow

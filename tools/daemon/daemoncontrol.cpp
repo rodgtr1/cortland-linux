@@ -1,0 +1,1094 @@
+#include "daemonserver.h"
+
+#include "agentmail.h"
+#include "agentstate.h"
+#include "approvals.h"
+#include "config.h"
+#include "ipcserver.h"
+#include "panenames.h"
+#include "ptyprocess.h"
+#include "sandbox.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QTimeZone>
+#include <QTimer>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <limits>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace cortlandd {
+namespace {
+
+QJsonObject ipcOk(const QJsonObject& result = {}) {
+    QJsonObject r{{QStringLiteral("ok"), true}};
+    if (!result.isEmpty()) r[QStringLiteral("result")] = result;
+    return r;
+}
+
+QJsonObject ipcFail(const QString& error, bool noWindow = false) {
+    QJsonObject r{{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
+    if (noWindow) r[QStringLiteral("no_window")] = true;
+    return r;
+}
+
+QString isoNow(const QDateTime& at = QDateTime::currentDateTimeUtc()) {
+    return at.toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+}
+
+bool isUuid(const QString& s) {
+    static const QRegularExpression re(
+        QStringLiteral("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"));
+    return re.match(s).hasMatch();
+}
+
+std::optional<telemetry::TranscriptUsage> usageFrom(const QVariantMap& m) {
+    if (m.isEmpty()) return std::nullopt;
+    return telemetry::TranscriptUsage::fromJson(QJsonObject::fromVariantMap(m));
+}
+
+QByteArray keyBytes(const QString& key) {
+    const QString k = key.toLower();
+    if (k == QLatin1String("enter") || k == QLatin1String("return")) return QByteArrayLiteral("\r");
+    if (k == QLatin1String("tab")) return QByteArrayLiteral("\t");
+    if (k == QLatin1String("escape") || k == QLatin1String("esc")) return QByteArrayLiteral("\x1b");
+    if (k == QLatin1String("backspace")) return QByteArrayLiteral("\x7f");
+    if (k == QLatin1String("ctrl-c") || k == QLatin1String("control-c")) return QByteArrayLiteral("\x03");
+    if (k == QLatin1String("ctrl-d") || k == QLatin1String("control-d")) return QByteArrayLiteral("\x04");
+    if (k == QLatin1String("up")) return QByteArrayLiteral("\x1b[A");
+    if (k == QLatin1String("down")) return QByteArrayLiteral("\x1b[B");
+    if (k == QLatin1String("right")) return QByteArrayLiteral("\x1b[C");
+    if (k == QLatin1String("left")) return QByteArrayLiteral("\x1b[D");
+    return {};
+}
+
+bool isControlSocketAlive(const QString& path) {
+    const QByteArray encoded = QFile::encodeName(path);
+    sockaddr_un addr{};
+    if (encoded.isEmpty() || encoded.size() >= qsizetype(sizeof(addr.sun_path))) return false;
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
+    const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int err = errno;
+    ::close(fd);
+    return rc == 0 || err == EINPROGRESS;
+}
+
+QJsonArray pendingApprovalsJson(const ApprovalDesk* desk) {
+    QJsonArray out;
+    if (!desk) return out;
+    for (const QVariant& v : desk->pending()) {
+        out.append(QJsonObject::fromVariantMap(v.toMap()));
+    }
+    return out;
+}
+
+} // namespace
+
+void DaemonServer::initStateSubsystem() {
+    m_approvalDesk = new ApprovalDesk(this);
+    m_approvalDesk->setSandboxResolver([this](const QString& paneId) -> QString {
+        if (DaemonSession* s = findSessionByPaneId(paneId); s && s->isSandboxed()) return s->sandboxRoot();
+        return {};
+    });
+    m_approvalDesk->setWorktreeResolver([this](const QString& paneId) -> QString {
+        if (DaemonSession* s = findSessionByPaneId(paneId)) {
+            if (!s->meta.value(QStringLiteral("worktreeBranch")).toString().isEmpty()) return s->currentCwd();
+        }
+        return {};
+    });
+
+    connect(m_approvalDesk, &ApprovalDesk::decision, this,
+            [this](int id, const QString& paneId, const QString& path, const QString& dec) {
+                QJsonObject ev{{QStringLiteral("type"), QStringLiteral("diff")},
+                               {QStringLiteral("path"), path},
+                               {QStringLiteral("decision"), dec},
+                               {QStringLiteral("at"), isoNow()}};
+                if (id > 0) ev[QStringLiteral("id")] = id;
+                if (!paneId.isEmpty()) ev[QStringLiteral("pane_id")] = paneId;
+                broadcastIpcEvent(ev);
+                pushStateEvent({{QStringLiteral("kind"), QStringLiteral("diff")},
+                                {QStringLiteral("id"), id},
+                                {QStringLiteral("paneId"), paneId},
+                                {QStringLiteral("path"), path},
+                                {QStringLiteral("decision"), dec}});
+            });
+    connect(m_approvalDesk, &ApprovalDesk::parkedChanged, this, [this](const QString& paneId, bool parked) {
+        if (DaemonSession* s = findSessionByPaneId(paneId); s && s->agent) {
+            s->agent->approvalParked(parked);
+        }
+    });
+    connect(m_approvalDesk, &ApprovalDesk::pendingChanged, this, [this] {
+        pushApprovalsChanged();
+        updateIdleTimer();
+    });
+    connect(m_approvalDesk, &ApprovalDesk::sessionAutoApproveChanged, this, [this] {
+        applyConfig();
+        pushApprovalsChanged();
+    });
+}
+
+void DaemonServer::applyConfig() {
+    if (!m_config || !m_approvalDesk) return;
+    const QVariantMap a = m_config->section(QStringLiteral("approval"));
+    const QString mode = ApprovalDesk::effectiveMode(m_config->approvalMode(), m_approvalDesk->sessionAutoApprove());
+    approval::Policy policy;
+    policy.globalAuto = (mode != QLatin1String("ask"));
+    for (const QVariant& v : a.value(QStringLiteral("auto_allow")).toList()) policy.autoAllow << v.toString();
+    for (const QVariant& v : a.value(QStringLiteral("always_ask")).toList()) policy.alwaysAsk << v.toString();
+    policy.worktreeAutoApprove = a.value(QStringLiteral("worktree_auto_approve")).toBool();
+    policy.sandboxAutoApprove = m_config->sandboxAutoApprove();
+    m_approvalDesk->setPolicy(policy);
+    m_approvalDesk->setContextLines(m_config->value(QStringLiteral("diff"), QStringLiteral("context_lines"), 3).toInt());
+
+    m_rates = telemetry::defaultRates();
+    const QVariantMap overrides = m_config->value(QStringLiteral("telemetry"), QStringLiteral("rates")).toMap();
+    for (auto it = overrides.cbegin(); it != overrides.cend(); ++it) {
+        const QVariantMap r = it.value().toMap();
+        telemetry::Rate mr;
+        mr.inputPerMTok = r.value(QStringLiteral("input")).toDouble();
+        mr.outputPerMTok = r.value(QStringLiteral("output")).toDouble();
+        if (r.contains(QStringLiteral("cache_read"))) mr.cacheReadPerMTok = r.value(QStringLiteral("cache_read")).toDouble();
+        m_rates.insert(it.key(), mr);
+    }
+}
+
+bool DaemonServer::startControlSockets() {
+    if (m_controlSocketPath.isEmpty()) return true;
+    stopControlSockets();
+    if (QFileInfo::exists(m_controlSocketPath) && isControlSocketAlive(m_controlSocketPath)) {
+        m_lastError =
+            QStringLiteral("control socket %1 already has a live listener; not taking over").arg(m_controlSocketPath);
+        logMessage(QStringLiteral("cortlandd"), m_lastError);
+        return false;
+    }
+    if (!m_config) {
+        m_config = new Config(m_configPath, this);
+        connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
+        applyConfig();
+    }
+
+    m_controlServer = new IpcServer(m_controlSocketPath, this, false);
+    connect(m_controlServer, &IpcServer::request, this, &DaemonServer::handleControlRequest);
+    if (!m_controlServer->listen()) {
+        m_lastError = QStringLiteral("control socket listen failed on %1").arg(m_controlSocketPath);
+        delete m_controlServer;
+        m_controlServer = nullptr;
+        return false;
+    }
+
+    if (!m_sandboxControlSocketPath.isEmpty()) {
+        m_sandboxControlServer = new IpcServer(m_sandboxControlSocketPath, this, true);
+        connect(m_sandboxControlServer, &IpcServer::request, this, &DaemonServer::handleControlRequest);
+        if (!m_sandboxControlServer->listen()) {
+            logMessage(QStringLiteral("cortlandd"),
+                       QStringLiteral("warning: sandbox control socket listen failed on %1").arg(m_sandboxControlSocketPath));
+            delete m_sandboxControlServer;
+            m_sandboxControlServer = nullptr;
+        }
+    }
+    logMessage(QStringLiteral("cortlandd"), QStringLiteral("control socket listening on %1").arg(m_controlSocketPath));
+    return true;
+}
+
+void DaemonServer::stopControlSockets() {
+    m_subscribers.clear();
+    for (const StatusWaiter& w : m_statusWaiters) {
+        if (w.timer) w.timer->stop();
+    }
+    m_statusWaiters.clear();
+    if (m_sandboxControlServer) {
+        delete m_sandboxControlServer;
+        m_sandboxControlServer = nullptr;
+    }
+    if (m_controlServer) {
+        delete m_controlServer;
+        m_controlServer = nullptr;
+    }
+}
+
+void DaemonServer::connectSessionAgent(DaemonSession* session) {
+    if (!session || !session->agent) return;
+    const QString sid = session->id;
+    connect(session->agent, &AgentStateDetector::stateChanged, this, [this, sid](AgentStateDetector::State) {
+        onSessionAgentStateChanged(sid);
+    });
+}
+
+void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
+    DaemonSession* s = m_sessions.value(sessionId, nullptr);
+    if (!s || !s->agent) return;
+    const QString pid = s->paneId();
+    const QString state = s->agent->stateName();
+
+    QJsonObject ev{{QStringLiteral("type"), QStringLiteral("agent_state")},
+                   {QStringLiteral("pane_id"), pid},
+                   {QStringLiteral("state"), state},
+                   {QStringLiteral("at"), isoNow(s->agent->changedAt())}};
+    if (!s->tabId().isEmpty()) ev[QStringLiteral("tab_id")] = s->tabId();
+    m_lastAgentEvent.insert(pid, ev);
+    broadcastIpcEvent(ev);
+    resolveStatusWaiters(sessionId, state, false);
+
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("agent_state")},
+                    {QStringLiteral("sessionId"), sessionId},
+                    {QStringLiteral("paneId"), pid},
+                    {QStringLiteral("agentState"), s->agentStateJson()}});
+}
+
+void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& payload) {
+    const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+    if (m_windowClient && m_windowClient != client && !m_windowClient->isClosed()) {
+        client->sendJson(FrameType::WindowAttachAck, {
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("already_attached"), true},
+            {QStringLiteral("error"), QStringLiteral("Another window is already attached")},
+        });
+        return;
+    }
+    m_windowClient = client;
+    client->setWindowClient(true);
+
+    if (obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
+        m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("sessionAutoApprove")).toBool());
+    }
+
+    client->sendJson(FrameType::WindowAttachAck, {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("ownsControlSocket"), m_controlServer != nullptr},
+        {QStringLiteral("controlSocketPath"), m_controlSocketPath},
+        {QStringLiteral("snapshot"), buildStateSnapshot()},
+    });
+}
+
+void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& payload) {
+    if (client != m_windowClient) return;
+    const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+    const QString kind = obj.value(QStringLiteral("kind")).toString();
+
+    if (kind == QLatin1String("pane_meta")) {
+        const QString sid = obj.value(QStringLiteral("sessionId")).toString();
+        const QString pid = obj.value(QStringLiteral("paneId")).toString();
+        DaemonSession* s = !sid.isEmpty() ? m_sessions.value(sid, nullptr) : findSessionByPaneId(pid);
+        if (!s) return;
+        const QJsonObject meta = obj.value(QStringLiteral("meta")).toObject();
+        for (auto it = meta.constBegin(); it != meta.constEnd(); ++it) {
+            s->meta[it.key()] = it.value();
+        }
+        return;
+    }
+
+    if (kind == QLatin1String("focus")) {
+        m_focusedPaneId = obj.value(QStringLiteral("paneId")).toString();
+        return;
+    }
+
+    if (kind == QLatin1String("tab_titles")) {
+        const QJsonObject titles = obj.value(QStringLiteral("titles")).toObject();
+        for (auto it = titles.constBegin(); it != titles.constEnd(); ++it) {
+            m_tabTitles.insert(it.key(), it.value().toString());
+            for (DaemonSession* s : m_sessions) {
+                if (s->tabId() == it.key()) s->meta[QStringLiteral("tabTitle")] = it.value().toString();
+            }
+        }
+        return;
+    }
+
+    if (kind == QLatin1String("heuristic_state")) {
+        const QString sid = obj.value(QStringLiteral("sessionId")).toString();
+        const QString pid = obj.value(QStringLiteral("paneId")).toString();
+        DaemonSession* s = !sid.isEmpty() ? m_sessions.value(sid, nullptr) : findSessionByPaneId(pid);
+        if (!s || !s->agent || s->agent->hookAuthoritative()) return;
+        AgentStateDetector::State st = AgentStateDetector::Idle;
+        if (AgentStateDetector::stateFromName(obj.value(QStringLiteral("state")).toString(), st)) {
+            const qint64 ms = qint64(obj.value(QStringLiteral("changedAtMs")).toInteger(0));
+            const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::utc())
+                                        : QDateTime::currentDateTimeUtc();
+            s->agent->restoreState(st, at, false);
+        }
+        return;
+    }
+
+    if (kind == QLatin1String("command_finished")) {
+        const QString sid = obj.value(QStringLiteral("sessionId")).toString();
+        const QString pid = obj.value(QStringLiteral("paneId")).toString();
+        DaemonSession* s = !sid.isEmpty() ? m_sessions.value(sid, nullptr) : findSessionByPaneId(pid);
+        if (s && s->agent) s->agent->commandFinished();
+        return;
+    }
+
+    if (kind == QLatin1String("approval_resolve")) {
+        if (!m_approvalDesk) return;
+        const int id = obj.value(QStringLiteral("id")).toInt();
+        const bool accepted = obj.value(QStringLiteral("accepted")).toBool();
+        const QString remember = obj.value(QStringLiteral("remember")).toString();
+        m_approvalDesk->resolve(id, accepted, remember);
+        return;
+    }
+
+    if (kind == QLatin1String("session_auto_approve")) {
+        if (m_approvalDesk) m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("enabled")).toBool());
+        return;
+    }
+
+    if (kind == QLatin1String("config_reload")) {
+        applyConfig();
+        return;
+    }
+}
+
+void DaemonServer::handleForwardResponse(DaemonClient* client, const QByteArray& payload) {
+    if (client != m_windowClient) return;
+    const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+    const int reqId = obj.value(QStringLiteral("reqId")).toInt();
+    QPointer<IpcConnection> conn = m_pendingForwards.take(reqId);
+    if (!conn || conn->closed()) return;
+    const QJsonObject resp = obj.value(QStringLiteral("response")).toObject();
+    conn->reply(resp.isEmpty() ? ipcFail(QStringLiteral("Invalid forwarded response")) : resp);
+}
+
+void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane) {
+    if (!m_windowClient || m_windowClient->isClosed()) {
+        conn->reply(ipcFail(QStringLiteral("No window attached"), true));
+        return;
+    }
+    const int reqId = m_nextForwardReqId++;
+    m_pendingForwards.insert(reqId, conn);
+    QJsonObject msg{
+        {QStringLiteral("reqId"), reqId},
+        {QStringLiteral("restricted"), conn->restricted()},
+        {QStringLiteral("peerPid"), qint64(conn->peerPid())},
+        {QStringLiteral("request"), request},
+    };
+    if (!callerPane.isEmpty()) msg[QStringLiteral("callerPane")] = callerPane;
+    m_windowClient->sendJson(FrameType::ForwardRequest, msg);
+}
+
+void DaemonServer::failPendingForwards(const QString& error, bool noWindow) {
+    const auto pending = m_pendingForwards;
+    m_pendingForwards.clear();
+    for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
+        if (it.value() && !it.value()->closed()) it.value()->reply(ipcFail(error, noWindow));
+    }
+}
+
+void DaemonServer::pushStateEvent(const QJsonObject& event) {
+    if (!m_windowClient || m_windowClient->isClosed()) return;
+    m_windowClient->sendJson(FrameType::StateEvent, event);
+}
+
+void DaemonServer::pushApprovalsChanged() {
+    if (!m_windowClient || m_windowClient->isClosed() || !m_approvalDesk) return;
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("approvals")},
+                    {QStringLiteral("approvals"), pendingApprovalsJson(m_approvalDesk)},
+                    {QStringLiteral("sessionAutoApprove"), m_approvalDesk->sessionAutoApprove()}});
+}
+
+QJsonObject DaemonServer::buildStateSnapshot() const {
+    QJsonObject sessionsObj;
+    for (const DaemonSession* s : orderedSessions()) {
+        QJsonObject entry = s->agentStateJson();
+        entry[QStringLiteral("sessionId")] = s->id;
+        entry[QStringLiteral("paneId")] = s->paneId();
+        sessionsObj[s->id] = entry;
+    }
+    QJsonObject snap{
+        {QStringLiteral("sessions"), sessionsObj},
+        {QStringLiteral("approvals"), pendingApprovalsJson(m_approvalDesk)},
+        {QStringLiteral("sessionAutoApprove"), m_approvalDesk ? m_approvalDesk->sessionAutoApprove() : false},
+    };
+    return snap;
+}
+
+QList<DaemonSession*> DaemonServer::orderedSessions() const {
+    QList<DaemonSession*> out;
+    out.reserve(m_sessions.size());
+    for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it) out << it.value();
+    std::stable_sort(out.begin(), out.end(), [](const DaemonSession* a, const DaemonSession* b) {
+        if (a->createdAtMs != b->createdAtMs) return a->createdAtMs < b->createdAtMs;
+        return a->id < b->id;
+    });
+    return out;
+}
+
+DaemonSession* DaemonServer::findSessionByPaneId(const QString& paneId) const {
+    if (paneId.isEmpty()) return nullptr;
+    if (DaemonSession* direct = m_sessions.value(paneId, nullptr)) return direct;
+    for (DaemonSession* s : m_sessions) {
+        if (s->paneId() == paneId) return s;
+    }
+    return nullptr;
+}
+
+QString DaemonServer::callerPaneForConnection(IpcConnection* conn) const {
+    if (!conn || conn->peerPid() <= 0) return {};
+    QHash<qint64, QString> panePids;
+    for (DaemonSession* s : m_sessions) {
+        if (s->pty && s->pty->pid() > 0) panePids.insert(qint64(s->pty->pid()), s->paneId());
+    }
+    return agentmail::paneForPid(conn->peerPid(), panePids, agentmail::procParent);
+}
+
+bool DaemonServer::mayDrive(IpcConnection* conn, const DaemonSession* target, const DaemonSession* caller) const {
+    if (!conn || !conn->restricted()) return true;
+    if (!caller || !caller->isSandboxed() || !target) return false;
+    if (caller == target) return true;
+    return Sandbox::mayDrive({caller->isSandboxed(), caller->sandboxRoot(), caller->sandboxAllowNetwork()},
+                             {target->isSandboxed(), target->sandboxRoot(), target->sandboxAllowNetwork()});
+}
+
+bool DaemonServer::maySee(IpcConnection* conn, const DaemonSession* target, const DaemonSession* caller) const {
+    return mayDrive(conn, target, caller);
+}
+
+QJsonObject DaemonServer::sessionPaneInfo(const DaemonSession* s) const {
+    const QString pid = s->paneId();
+    QJsonObject info{
+        {QStringLiteral("pane_id"), pid},
+        {QStringLiteral("tab_id"), s->tabId()},
+        {QStringLiteral("type"), QStringLiteral("terminal")},
+        {QStringLiteral("cwd"), s->currentCwd()},
+        {QStringLiteral("focused"), !m_focusedPaneId.isEmpty() && pid == m_focusedPaneId},
+        {QStringLiteral("agent_status"), s->agent ? s->agent->stateName() : QStringLiteral("idle")},
+        {QStringLiteral("process_id"), qint64(s->pty ? s->pty->pid() : 0)},
+        {QStringLiteral("session_id"), s->id},
+    };
+    if (!s->name().isEmpty()) info[QStringLiteral("name")] = s->name();
+    if (s->isSandboxed()) info[QStringLiteral("sandbox")] = true;
+    if (s->exited) info[QStringLiteral("exited")] = true;
+    return info;
+}
+
+QJsonObject DaemonServer::sessionAgentListItem(const DaemonSession* s, const QDateTime& now) const {
+    const QString pid = s->paneId();
+    const QString tid = s->tabId();
+    QString tab = m_tabTitles.value(tid);
+    if (tab.isEmpty()) tab = s->tabTitle();
+    if (tab.isEmpty()) tab = QFileInfo(s->currentCwd()).fileName();
+    const QDateTime changedAt = s->agent ? s->agent->changedAt() : QDateTime::fromMSecsSinceEpoch(s->createdAtMs, QTimeZone::utc());
+    QJsonObject item{
+        {QStringLiteral("pane_id"), pid},
+        {QStringLiteral("tab_id"), tid},
+        {QStringLiteral("tab"), tab},
+        {QStringLiteral("state"), s->agent ? s->agent->stateName() : QStringLiteral("idle")},
+        {QStringLiteral("since_s"), qMax<qint64>(0, changedAt.secsTo(now))},
+    };
+    if (!s->name().isEmpty()) item[QStringLiteral("name")] = s->name();
+    if (const auto u = usageFrom(s->telemetry)) {
+        if (u->model) item[QStringLiteral("agent")] = telemetry::shortModel(*u->model);
+        if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) item[QStringLiteral("cost_usd")] = *cost;
+    }
+    const QString wt = s->meta.value(QStringLiteral("worktreeBranch")).toString();
+    if (!wt.isEmpty()) item[QStringLiteral("worktree")] = wt;
+    return item;
+}
+
+void DaemonServer::broadcastIpcEvent(const QJsonObject& event) {
+    const QString evType = event.value(QStringLiteral("type")).toString();
+    const QString evPane = event.value(QStringLiteral("pane_id")).toString();
+    const DaemonSession* target = !evPane.isEmpty() ? findSessionByPaneId(evPane) : nullptr;
+    for (int i = m_subscribers.size() - 1; i >= 0; --i) {
+        const EventSubscriber& sub = m_subscribers[i];
+        if (!sub.connection || sub.connection->closed()) {
+            m_subscribers.removeAt(i);
+            continue;
+        }
+        if (!sub.type.isEmpty() && sub.type != evType) continue;
+        if (!sub.paneId.isEmpty() && sub.paneId != evPane) continue;
+        if (sub.restricted && target) {
+            const DaemonSession* caller = findSessionByPaneId(sub.callerPane);
+            if (!caller || !maySee(sub.connection, target, caller)) continue;
+        }
+        if (!sub.connection->streamLine(event)) m_subscribers.removeAt(i);
+    }
+}
+
+void DaemonServer::handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane) {
+    if (m_subscribers.size() >= 64) {
+        conn->reply(ipcFail(QStringLiteral("Too many event subscribers")));
+        return;
+    }
+    const QString paneFilter = request.value(QStringLiteral("pane_id")).toString();
+    const QString typeFilter = request.value(QStringLiteral("type")).toString();
+    if (!paneFilter.isEmpty() && !isUuid(paneFilter)) {
+        conn->reply(ipcFail(QStringLiteral("Invalid arguments for command: events")));
+        return;
+    }
+    if (!conn->beginStream()) return;
+
+    const bool restricted = conn->restricted();
+    const DaemonSession* caller = restricted ? findSessionByPaneId(callerPane) : nullptr;
+    if (request.value(QStringLiteral("backlog")).toBool(false)) {
+        for (const DaemonSession* s : orderedSessions()) {
+            const QString pid = s->paneId();
+            if (!paneFilter.isEmpty() && paneFilter != pid) continue;
+            if (!typeFilter.isEmpty() && typeFilter != QLatin1String("agent_state")) continue;
+            if (restricted && !maySee(conn, s, caller)) continue;
+            if (m_lastAgentEvent.contains(pid)) {
+                if (!conn->streamLine(m_lastAgentEvent.value(pid))) return;
+            }
+        }
+    }
+    m_subscribers.append(EventSubscriber{conn, paneFilter, typeFilter, restricted, callerPane});
+}
+
+void DaemonServer::handleWaitAgentStatus(IpcConnection* conn, DaemonSession* session, const QString& status, int timeoutMs) {
+    if (!session || !session->agent) {
+        conn->reply(ipcFail(QStringLiteral("Pane not found")));
+        return;
+    }
+    if (session->agent->stateName() == status) {
+        conn->reply(ipcOk({{QStringLiteral("matched"), true}}));
+        return;
+    }
+    auto* timer = new QTimer(this);
+    timer->setSingleShot(true);
+    QPointer<IpcConnection> cptr(conn);
+    const QString sid = session->id;
+    connect(timer, &QTimer::timeout, this, [this, cptr, timer] {
+        for (int i = m_statusWaiters.size() - 1; i >= 0; --i) {
+            if (m_statusWaiters[i].timer == timer) m_statusWaiters.removeAt(i);
+        }
+        timer->deleteLater();
+        if (cptr && !cptr->closed()) cptr->reply(ipcOk({{QStringLiteral("matched"), false}}));
+    });
+    m_statusWaiters.append(StatusWaiter{conn, sid, status, timer});
+    timer->start(timeoutMs);
+}
+
+void DaemonServer::resolveStatusWaiters(const QString& sessionId, const QString& newState, bool closed) {
+    for (int i = m_statusWaiters.size() - 1; i >= 0; --i) {
+        const StatusWaiter& w = m_statusWaiters[i];
+        if (w.sessionId != sessionId) continue;
+        if (!closed && w.targetState != newState) continue;
+        QPointer<IpcConnection> conn = w.connection;
+        QPointer<QTimer> timer = w.timer;
+        m_statusWaiters.removeAt(i);
+        if (timer) {
+            timer->stop();
+            timer->deleteLater();
+        }
+        if (conn && !conn->closed()) {
+            if (closed) conn->reply(ipcFail(QStringLiteral("Pane closed while waiting")));
+            else conn->reply(ipcOk({{QStringLiteral("matched"), true}}));
+        }
+    }
+}
+
+void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& line) {
+    const QByteArray trimmed = line.trimmed();
+    if (trimmed.isEmpty()) {
+        conn->reply(ipcFail(QStringLiteral("Empty or invalid request")));
+        return;
+    }
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(trimmed, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        conn->reply(ipcFail(QStringLiteral("Invalid JSON command")));
+        return;
+    }
+    const QJsonObject r = doc.object();
+    const QString action = r.value(QStringLiteral("action")).toString();
+    if (action.isEmpty()) {
+        conn->reply(ipcFail(QStringLiteral("Invalid JSON command")));
+        return;
+    }
+
+    auto invalid = [&] { conn->reply(ipcFail(QStringLiteral("Invalid arguments for command: %1").arg(action))); };
+    auto refuse = [&] { conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: %1").arg(action))); };
+
+    const bool restricted = conn->restricted();
+    const QString callerPaneId = restricted ? callerPaneForConnection(conn) : QString();
+    const DaemonSession* callerSession = restricted ? findSessionByPaneId(callerPaneId) : nullptr;
+
+    if (restricted) {
+        if (action == QLatin1String("focus_attention") || action == QLatin1String("approval_list") ||
+            action == QLatin1String("approval_resolve") || action == QLatin1String("worktree_remove") ||
+            action == QLatin1String("worktree_prune")) {
+            return refuse();
+        }
+    }
+
+    QJsonObject req = r;
+    QString paneId = req.value(QStringLiteral("pane_id")).toString();
+    static const QSet<QString> kNamedTargetActions = {
+        QStringLiteral("pane_current"),     QStringLiteral("pane_close"),      QStringLiteral("pane_send_text"),
+        QStringLiteral("pane_run"),         QStringLiteral("pane_send_key"),   QStringLiteral("pane_rename"),
+        QStringLiteral("events"),           QStringLiteral("wait_agent_status"),
+        QStringLiteral("pane_sandbox_info"), QStringLiteral("approval_list"),  QStringLiteral("agent_summary"),
+    };
+    if (kNamedTargetActions.contains(action) && req.value(QStringLiteral("pane_id")).isString() && !paneId.isEmpty()) {
+        if (isUuid(paneId)) {
+            paneId = paneId.toLower();
+            req[QStringLiteral("pane_id")] = paneId;
+        } else {
+            // Non-UUID target (pane name, task worker id like "t7q4a.1", short id,
+            // or single-pane tab title). When a window is attached, forward non-streaming
+            // commands so Automation resolves everything (including task worker aliases)
+            // identically to in-process mode.
+            if (action != QLatin1String("events") && m_windowClient && !m_windowClient->isClosed()) {
+                return forwardToWindow(conn, req, callerPaneId);
+            }
+            // No window attached (or streaming `events`): resolve against what the
+            // daemon knows (pane name from pane_meta, short id, one-pane tab title).
+            QList<panenames::Pane> dir;
+            for (const DaemonSession* s : orderedSessions()) {
+                if (s->exited) continue;
+                if (restricted && !maySee(conn, s, callerSession)) continue;
+                QString tabTitle = s->tabTitle();
+                if (tabTitle.isEmpty() && !s->tabId().isEmpty()) tabTitle = m_tabTitles.value(s->tabId());
+                dir << panenames::Pane{s->paneId(), s->name(), s->tabId(), tabTitle, {}};
+            }
+            QString resolveErr;
+            const QString resolved = panenames::resolve(paneId, dir, &resolveErr);
+            if (resolved.isEmpty()) {
+                conn->reply(ipcFail(resolveErr));
+                return;
+            }
+            paneId = resolved;
+            req[QStringLiteral("pane_id")] = paneId;
+        }
+    } else if (isUuid(paneId)) {
+        paneId = paneId.toLower();
+        req[QStringLiteral("pane_id")] = paneId;
+    }
+
+    if (restricted && action == QLatin1String("show_diff")) {
+        const DaemonSession* target = isUuid(paneId) ? findSessionByPaneId(paneId) : nullptr;
+        const QString path = approval::canonical(req.value(QStringLiteral("path")).toString());
+        if (!callerSession || !target || !mayDrive(conn, target, callerSession) ||
+            callerSession->sandboxRoot().isEmpty() || !approval::isWithin(path, callerSession->sandboxRoot())) {
+            return refuse();
+        }
+    }
+
+    // --- Direct daemon-handled actions (work with or without a window) ---
+
+    if (action == QLatin1String("ping")) {
+        conn->reply(ipcOk());
+        return;
+    }
+
+    if (action == QLatin1String("events")) {
+        handleEventsSubscribe(conn, req, callerPaneId);
+        return;
+    }
+
+    if (action == QLatin1String("agent_status")) {
+        AgentStateDetector::State s;
+        const QString statusTok = r.value(QStringLiteral("status")).toString();
+        if (!isUuid(paneId) || !AgentStateDetector::stateForToken(statusTok, s)) return invalid();
+        DaemonSession* sess = findSessionByPaneId(paneId);
+        if (!sess) {
+            if (m_windowClient) return forwardToWindow(conn, r, callerPaneId);
+            conn->reply(ipcFail(QStringLiteral("Terminal pane not found")));
+            return;
+        }
+        if (restricted && !mayDrive(conn, sess, callerSession)) return refuse();
+        const int protoVer = r.value(QStringLiteral("protocol_version")).toInt(0);
+        if (protoVer < 2) sess->staleHelper = true;
+        if (sess->agent) sess->agent->handleToken(statusTok);
+        conn->reply(ipcOk());
+        return;
+    }
+
+    if (action == QLatin1String("pane_list")) {
+        QJsonArray list;
+        for (const DaemonSession* s : orderedSessions()) {
+            if (s->exited) continue;
+            if (restricted && !maySee(conn, s, callerSession)) continue;
+            list.append(sessionPaneInfo(s));
+        }
+        conn->reply(ipcOk({{QStringLiteral("panes"), list}}));
+        return;
+    }
+
+    if (action == QLatin1String("agent_list")) {
+        QJsonArray list;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const DaemonSession* s : orderedSessions()) {
+            if (s->exited) continue;
+            if (!s->agent || s->agent->state() == AgentStateDetector::Idle) continue;
+            if (restricted && !maySee(conn, s, callerSession)) continue;
+            list.append(sessionAgentListItem(s, now));
+        }
+        conn->reply(ipcOk({{QStringLiteral("agents"), list}}));
+        return;
+    }
+
+    if (action == QLatin1String("agent_summary")) {
+        QJsonArray list;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        if (r.contains(QStringLiteral("pane_id"))) {
+            if (!isUuid(paneId)) return invalid();
+            DaemonSession* s = findSessionByPaneId(paneId);
+            if (!s || s->exited) {
+                conn->reply(ipcFail(QStringLiteral("Pane not found")));
+                return;
+            }
+            if (restricted && !maySee(conn, s, callerSession)) return refuse();
+            QJsonObject item = sessionAgentListItem(s, now);
+            const QString cwd = s->currentCwd();
+            if (!cwd.isEmpty()) item[QStringLiteral("cwd")] = cwd;
+            list.append(item);
+        } else {
+            for (const DaemonSession* s : orderedSessions()) {
+                if (s->exited) continue;
+                if (!s->agent || s->agent->state() == AgentStateDetector::Idle) continue;
+                if (restricted && !maySee(conn, s, callerSession)) continue;
+                QJsonObject item = sessionAgentListItem(s, now);
+                const QString cwd = s->currentCwd();
+                if (!cwd.isEmpty()) item[QStringLiteral("cwd")] = cwd;
+                list.append(item);
+            }
+        }
+        conn->reply(ipcOk({{QStringLiteral("agents"), list}}));
+        return;
+    }
+
+    if (action == QLatin1String("status_summary")) {
+        int working = 0, ready = 0, done = 0;
+        QJsonArray agents;
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        for (const DaemonSession* s : orderedSessions()) {
+            if (s->exited || !s->agent) continue;
+            const QString state = s->agent->stateName();
+            if (state == QLatin1String("idle")) continue;
+            if (restricted && !maySee(conn, s, callerSession)) continue;
+            if (state == QLatin1String("working")) ++working;
+            else if (state == QLatin1String("ready")) ++ready;
+            else if (state == QLatin1String("done")) ++done;
+            agents.append(sessionAgentListItem(s, now));
+        }
+        const int approvals = m_approvalDesk ? m_approvalDesk->count() : 0;
+        conn->reply(ipcOk({{QStringLiteral("working"), working},
+                           {QStringLiteral("ready"), ready},
+                           {QStringLiteral("done"), done},
+                           {QStringLiteral("failed"), 0},
+                           {QStringLiteral("approvals"), approvals},
+                           {QStringLiteral("attention"), ready + approvals},
+                           {QStringLiteral("agents"), agents}}));
+        return;
+    }
+
+    if (action == QLatin1String("pane_current")) {
+        if (r.contains(QStringLiteral("pane_id")) && !isUuid(paneId)) return invalid();
+        const DaemonSession* s = r.contains(QStringLiteral("pane_id"))
+                                     ? findSessionByPaneId(paneId)
+                                     : (restricted ? callerSession : findSessionByPaneId(m_focusedPaneId));
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("Pane not found")));
+            return;
+        }
+        if (restricted && !maySee(conn, s, callerSession)) return refuse();
+        conn->reply(ipcOk({{QStringLiteral("pane"), sessionPaneInfo(s)}}));
+        return;
+    }
+
+    if (action == QLatin1String("pane_rename")) {
+        if (!isUuid(paneId) || !r.value(QStringLiteral("name")).isString()) return invalid();
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("Pane not found")));
+            return;
+        }
+        if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        const QString newName = r.value(QStringLiteral("name")).toString().trimmed();
+        s->meta[QStringLiteral("name")] = newName;
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("pane_renamed")},
+                        {QStringLiteral("sessionId"), s->id},
+                        {QStringLiteral("paneId"), s->paneId()},
+                        {QStringLiteral("name"), newName}});
+        conn->reply(ipcOk({{QStringLiteral("pane"), sessionPaneInfo(s)}}));
+        return;
+    }
+
+    if (action == QLatin1String("pane_send_text") || action == QLatin1String("pane_run")) {
+        if (!isUuid(paneId) || !r.value(QStringLiteral("text")).isString()) return invalid();
+        const QString text = r.value(QStringLiteral("text")).toString();
+        if (text.size() > 1000000) return invalid();
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited || !s->pty) {
+            conn->reply(ipcFail(QStringLiteral("Terminal pane not found")));
+            return;
+        }
+        if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        const QByteArray bytes = text.toUtf8();
+        if (s->agent) s->agent->handleInput(bytes);
+        s->pty->write(bytes);
+        if (action == QLatin1String("pane_send_text")) {
+            conn->reply(ipcOk());
+            return;
+        }
+        QPointer<IpcConnection> cptr(conn);
+        const QString sid = s->id;
+        QTimer::singleShot(150, this, [this, cptr, sid] {
+            if (DaemonSession* target = m_sessions.value(sid, nullptr); target && !target->exited && target->pty) {
+                if (target->agent) target->agent->handleInput(QByteArrayLiteral("\r"));
+                target->pty->write(QByteArrayLiteral("\r"));
+            }
+            if (cptr && !cptr->closed()) cptr->reply(ipcOk());
+        });
+        return;
+    }
+
+    if (action == QLatin1String("pane_send_key")) {
+        if (!isUuid(paneId) || !r.value(QStringLiteral("key")).isString()) return invalid();
+        const QString key = r.value(QStringLiteral("key")).toString();
+        if (key.isEmpty()) return invalid();
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited || !s->pty) {
+            conn->reply(ipcFail(QStringLiteral("Terminal pane not found")));
+            return;
+        }
+        if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        const QByteArray bytes = keyBytes(key);
+        if (bytes.isEmpty()) {
+            conn->reply(ipcFail(QStringLiteral("Unsupported key: %1").arg(key)));
+            return;
+        }
+        if (s->agent) s->agent->handleInput(bytes);
+        s->pty->write(bytes);
+        conn->reply(ipcOk());
+        return;
+    }
+
+    if (action == QLatin1String("pane_sandbox_info")) {
+        if (r.contains(QStringLiteral("pane_id")) && !isUuid(paneId)) return invalid();
+        const DaemonSession* s = r.contains(QStringLiteral("pane_id"))
+                                     ? findSessionByPaneId(paneId)
+                                     : (restricted ? callerSession : findSessionByPaneId(m_focusedPaneId));
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("Terminal pane not found")));
+            return;
+        }
+        if (restricted && !maySee(conn, s, callerSession)) return refuse();
+        QJsonObject info{{QStringLiteral("pane_id"), s->paneId()}, {QStringLiteral("sandboxed"), s->isSandboxed()}};
+        if (s->isSandboxed()) {
+            info[QStringLiteral("network")] = s->sandboxAllowNetwork();
+            if (!s->sandboxRoot().isEmpty()) info[QStringLiteral("root")] = s->sandboxRoot();
+            info[QStringLiteral("mounts")] = QJsonArray{};
+        }
+        conn->reply(ipcOk(info));
+        return;
+    }
+
+    if (action == QLatin1String("wait_agent_status")) {
+        const QString status = r.value(QStringLiteral("status")).toString();
+        int t = 30000;
+        if (r.contains(QStringLiteral("timeout_ms"))) {
+            if (!r.value(QStringLiteral("timeout_ms")).isDouble()) return invalid();
+            t = r.value(QStringLiteral("timeout_ms")).toInt(-1);
+        }
+        if (!isUuid(paneId) || !QStringList{QStringLiteral("idle"), QStringLiteral("working"), QStringLiteral("ready"), QStringLiteral("done")}.contains(status) || t < 1 || t > 3600000) {
+            return invalid();
+        }
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("Pane not found")));
+            return;
+        }
+        if (restricted && !maySee(conn, s, callerSession)) return refuse();
+        handleWaitAgentStatus(conn, s, status, t);
+        return;
+    }
+
+    if (action == QLatin1String("report_telemetry") || action == QLatin1String("reset_telemetry")) {
+        if (!isUuid(paneId)) return invalid();
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (restricted && (!s || !mayDrive(conn, s, callerSession))) return refuse();
+        QVariantMap usage;
+        if (action == QLatin1String("report_telemetry")) {
+            const auto parsed = telemetry::TranscriptUsage::fromJsonString(r.value(QStringLiteral("telemetry")).toString().toUtf8());
+            if (!parsed) return invalid();
+            usage = parsed->toJson().toVariantMap();
+            if (s) s->telemetry = usage;
+        } else {
+            if (s) s->telemetry.clear();
+        }
+        const QString logPath = r.value(QStringLiteral("log_path")).toString();
+        if (s) {
+            if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
+            else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();
+        }
+        QJsonObject ev{{QStringLiteral("type"), QStringLiteral("telemetry")},
+                       {QStringLiteral("pane_id"), paneId},
+                       {QStringLiteral("at"), isoNow()},
+                       {QStringLiteral("input_tokens"),
+                        qint64(usage.value(QStringLiteral("inputTokens")).toLongLong() +
+                               usage.value(QStringLiteral("cacheCreation5mTokens")).toLongLong() +
+                               usage.value(QStringLiteral("cacheCreation1hTokens")).toLongLong() +
+                               usage.value(QStringLiteral("cacheReadTokens")).toLongLong())},
+                       {QStringLiteral("output_tokens"), qint64(usage.value(QStringLiteral("outputTokens")).toLongLong())},
+                       {QStringLiteral("turns"), qint64(usage.value(QStringLiteral("userPrompts")).toLongLong())}};
+        if (s && !s->tabId().isEmpty()) ev[QStringLiteral("tab_id")] = s->tabId();
+        if (usage.contains(QStringLiteral("model"))) ev[QStringLiteral("model")] = usage.value(QStringLiteral("model")).toString();
+        if (const auto u = usageFrom(usage)) {
+            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) ev[QStringLiteral("cost_usd")] = *cost;
+        }
+        broadcastIpcEvent(ev);
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("telemetry")},
+                        {QStringLiteral("paneId"), paneId},
+                        {QStringLiteral("telemetry"), QJsonObject::fromVariantMap(usage)},
+                        {QStringLiteral("logPath"), logPath},
+                        {QStringLiteral("agent"), r.value(QStringLiteral("agent")).toString()}});
+        conn->reply(ipcOk());
+        return;
+    }
+
+    if (action == QLatin1String("show_diff")) {
+        const QString raw = r.value(QStringLiteral("path")).toString();
+        if (!raw.startsWith(QLatin1Char('/')) || !r.value(QStringLiteral("old")).isString() ||
+            !r.value(QStringLiteral("new")).isString()) {
+            return invalid();
+        }
+        const QString path = approval::canonical(raw);
+        if (QFileInfo(path).isDir()) return invalid();
+        const QString oldText = r.value(QStringLiteral("old")).toString();
+        const QString newText = r.value(QStringLiteral("new")).toString();
+        if (oldText.isEmpty() && newText.isEmpty()) {
+            return forwardToWindow(conn, r, callerPaneId);
+        }
+        const QString scope = isUuid(paneId) ? paneId : QString();
+        if (!m_approvalDesk) {
+            conn->reply(ipcFail(QStringLiteral("The approval desk is not available")));
+            return;
+        }
+        QPointer<IpcConnection> cptr(conn);
+        const int id = m_approvalDesk->request(scope, path, oldText, newText, [cptr](bool accepted) {
+            if (cptr && !cptr->closed()) cptr->reply({{QStringLiteral("ok"), true}, {QStringLiteral("accepted"), accepted}});
+        });
+        if (id > 0 && cptr) {
+            connect(conn, &IpcConnection::hungUp, this, [this, id] {
+                if (m_approvalDesk) m_approvalDesk->withdraw(id);
+            });
+            conn->watchForHangup();
+        }
+        return;
+    }
+
+    if (action == QLatin1String("approval_list")) {
+        if (!m_approvalDesk) {
+            conn->reply(ipcFail(QStringLiteral("The approval desk is not available")));
+            return;
+        }
+        QJsonArray list;
+        for (const QVariant& item : m_approvalDesk->pending()) {
+            const QVariantMap m = item.toMap();
+            const QString entryPane = m.value(QStringLiteral("paneId")).toString();
+            if (!paneId.isEmpty() && entryPane != paneId) continue;
+            QJsonArray lines;
+            for (const QVariant& lv : m.value(QStringLiteral("lines")).toList()) {
+                const QVariantMap l = lv.toMap();
+                lines.append(QJsonObject{{QStringLiteral("kind"), l.value(QStringLiteral("kind")).toString()},
+                                         {QStringLiteral("text"), l.value(QStringLiteral("text")).toString()},
+                                         {QStringLiteral("old_line"), l.value(QStringLiteral("oldLine")).toInt()},
+                                         {QStringLiteral("new_line"), l.value(QStringLiteral("newLine")).toInt()}});
+            }
+            const QDateTime requestedAt =
+                QDateTime::fromMSecsSinceEpoch(m.value(QStringLiteral("requestedAt")).toLongLong(), QTimeZone::utc());
+            QJsonObject card{{QStringLiteral("id"), m.value(QStringLiteral("id")).toInt()},
+                             {QStringLiteral("path"), m.value(QStringLiteral("path")).toString()},
+                             {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
+                             {QStringLiteral("directory"), m.value(QStringLiteral("directory")).toString()},
+                             {QStringLiteral("is_new"), m.value(QStringLiteral("isNew")).toBool()},
+                             {QStringLiteral("added"), m.value(QStringLiteral("added")).toInt()},
+                             {QStringLiteral("removed"), m.value(QStringLiteral("removed")).toInt()},
+                             {QStringLiteral("lines"), lines},
+                             {QStringLiteral("always_ask"), m.value(QStringLiteral("alwaysAsk")).toBool()},
+                             {QStringLiteral("requested_at"), isoNow(requestedAt)}};
+            if (!entryPane.isEmpty()) card[QStringLiteral("pane_id")] = entryPane;
+            list.append(card);
+        }
+        conn->reply(ipcOk({{QStringLiteral("approvals"), list}}));
+        return;
+    }
+
+    if (action == QLatin1String("approval_resolve")) {
+        if (!r.contains(QStringLiteral("id")) || !r.value(QStringLiteral("id")).isDouble() ||
+            !r.contains(QStringLiteral("accepted")) || !r.value(QStringLiteral("accepted")).isBool()) {
+            return invalid();
+        }
+        const double rawId = r.value(QStringLiteral("id")).toDouble();
+        if (rawId < double(std::numeric_limits<int>::min()) || rawId > double(std::numeric_limits<int>::max()))
+            return invalid();
+        const int id = int(rawId);
+        const bool accepted = r.value(QStringLiteral("accepted")).toBool();
+        const QString remember = r.value(QStringLiteral("remember")).toString();
+        if (!approval::parseRemember(remember)) {
+            conn->reply(ipcFail(
+                QStringLiteral("Invalid remember value \"%1\": expected none, file, folder, or session").arg(remember)));
+            return;
+        }
+        if (!m_approvalDesk) {
+            conn->reply(ipcFail(QStringLiteral("The approval desk is not available")));
+            return;
+        }
+        if (!m_approvalDesk->resolve(id, accepted, remember)) {
+            conn->reply(ipcFail(QStringLiteral("No pending approval %1").arg(id)));
+            return;
+        }
+        conn->reply(ipcOk());
+        return;
+    }
+
+    if (action == QLatin1String("pane_close")) {
+        if (!isUuid(paneId)) return invalid();
+        if (m_windowClient && !m_windowClient->isClosed()) {
+            return forwardToWindow(conn, r, callerPaneId);
+        }
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("Pane not found or cannot close the last pane")));
+            return;
+        }
+        if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        destroySession(s->id, true);
+        conn->reply(ipcOk());
+        return;
+    }
+
+    // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
+
+    static const QSet<QString> kWindowActions = {
+        QStringLiteral("new_tab"),
+        QStringLiteral("pane_split"),
+        QStringLiteral("pane_focus"),
+        QStringLiteral("focus_attention"),
+        QStringLiteral("pane_read"),
+        QStringLiteral("wait_output"),
+        QStringLiteral("agent_ready"),
+        QStringLiteral("agent_busy"),
+        QStringLiteral("agent_done"),
+        QStringLiteral("agent_idle"),
+        QStringLiteral("pane_message"),
+        QStringLiteral("wait_children"),
+        QStringLiteral("worktree_list"),
+        QStringLiteral("worktree_remove"),
+        QStringLiteral("worktree_prune"),
+        QStringLiteral("extension_validate"),
+        QStringLiteral("extension_install"),
+        QStringLiteral("extension_update"),
+    };
+    if (kWindowActions.contains(action) || action.startsWith(QLatin1String("task_"))) {
+        forwardToWindow(conn, r, callerPaneId);
+        return;
+    }
+
+    conn->reply(ipcFail(QStringLiteral("Unknown command: %1").arg(action)));
+}
+
+} // namespace cortlandd

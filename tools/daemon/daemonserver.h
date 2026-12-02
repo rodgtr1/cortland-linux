@@ -1,14 +1,24 @@
 #pragma once
 
 #include "daemonprotocol.h"
+#include "telemetrycore.h"
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonObject>
+#include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QTimer>
+#include <QVariantMap>
 
+class AgentStateDetector;
+class ApprovalDesk;
+class Config;
+class IpcConnection;
+class IpcServer;
 class Pty;
 class QSocketNotifier;
 
@@ -36,6 +46,8 @@ public:
     void setHandshaked(bool ok) { m_handshaked = ok; }
     QString attachedSessionId() const { return m_attachedSessionId; }
     void setAttachedSessionId(const QString& id) { m_attachedSessionId = id; }
+    bool isWindowClient() const { return m_isWindowClient; }
+    void setWindowClient(bool on) { m_isWindowClient = on; }
 
 signals:
     void frameReceived(DaemonClient* client, Frame frame);
@@ -54,6 +66,7 @@ private:
     qsizetype m_outboxOffset = 0;
     bool m_closing = false;
     bool m_handshaked = false;
+    bool m_isWindowClient = false;
     QString m_attachedSessionId;
     static constexpr qsizetype kMaxOutbox = 32 * 1024 * 1024;
 };
@@ -61,10 +74,14 @@ private:
 struct DaemonSession {
     QString id;
     Pty* pty = nullptr;
+    AgentStateDetector* agent = nullptr;
     ReplayBuffer replay;
     DaemonClient* attached = nullptr;
     QString spawnCwd;
     QJsonObject meta;
+    QVariantMap telemetry;
+    QString logPath;
+    bool staleHelper = false;
     qint64 createdAtMs = 0;
     int lastCols = 80;
     int lastRows = 24;
@@ -74,8 +91,20 @@ struct DaemonSession {
     int exitCode = -1;
     qint64 exitedAtMs = 0;
 
-    explicit DaemonSession(qsizetype replayCap) : replay(replayCap) {}
+    explicit DaemonSession(qsizetype replayCap);
     ~DaemonSession();
+
+    QString paneId() const;
+    QString tabId() const;
+    QString tabTitle() const;
+    QString name() const;
+    QString currentCwd() const;
+    bool isWorker() const;
+    bool isSandboxed() const;
+    bool sandboxAllowNetwork() const;
+    QString sandboxRoot() const;
+    QJsonObject agentStateJson() const;
+    void applyAgentStateJson(const QJsonObject& obj);
 };
 
 class DaemonServer : public QObject {
@@ -84,7 +113,8 @@ public:
     explicit DaemonServer(const QString& socketPath = {}, int idleTimeoutMs = kDefaultIdleTimeoutMs,
                           qsizetype defaultReplayCapacity = kDefaultReplayCapacity,
                           int exitedRetentionMs = kDefaultExitedRetentionMs,
-                          int maxRetainedExited = kMaxRetainedExitedSessions, QObject* parent = nullptr);
+                          int maxRetainedExited = kMaxRetainedExitedSessions, QObject* parent = nullptr,
+                          const QString& controlSocketPath = {}, const QString& configPath = {});
     ~DaemonServer() override;
 
     bool listen();
@@ -94,16 +124,24 @@ public:
     // listening at m_socketPath, falls through to listen(). Returns false if
     // takeover fails (e.g. legacy v1 daemon or protocol error).
     bool takeoverAndListen();
+    bool takeoverNoOp() const { return m_takeoverNoOp; }
     void close();
     QString socketPath() const { return m_socketPath; }
+    QString controlSocketPath() const { return m_controlSocketPath; }
+    QString sandboxControlSocketPath() const { return m_sandboxControlSocketPath; }
+    bool ownsControlSocket() const { return m_controlServer != nullptr; }
+    bool hasAttachedWindow() const { return m_windowClient != nullptr; }
+    ApprovalDesk* approvalDesk() const { return m_approvalDesk; }
     QString buildId() const { return m_buildId; }
     QString lastError() const { return m_lastError; }
     int sessionCount() const { return int(m_sessions.size()); }
     int clientCount() const { return int(m_clients.size()); }
 
-    // For unit tests: override the protocol version or build id advertised in HelloAck.
+    // For unit tests: override the protocol version, build id, or simulate a
+    // Step-1 v2 daemon that does not recognize WindowAttach.
     void setProtocolVersionForTest(uint32_t version) { m_protocolVersion = version; }
     void setBuildIdForTest(const QString& id) { m_buildId = id; }
+    void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
 
 signals:
     void idleTimeout();
@@ -130,7 +168,52 @@ private:
     void updateIdleTimer();
     QString generateSessionId() const;
 
+    // Control socket, agent state, approvals, and window sync (daemoncontrol.cpp).
+    void initStateSubsystem();
+    bool startControlSockets();
+    void stopControlSockets();
+    void applyConfig();
+    void connectSessionAgent(DaemonSession* session);
+    void onSessionAgentStateChanged(const QString& sessionId);
+    void handleWindowAttach(DaemonClient* client, const QByteArray& payload);
+    void handleWindowUpdate(DaemonClient* client, const QByteArray& payload);
+    void handleForwardResponse(DaemonClient* client, const QByteArray& payload);
+    void handleControlRequest(IpcConnection* conn, const QByteArray& line);
+    void forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
+    void failPendingForwards(const QString& error, bool noWindow);
+    void pushStateEvent(const QJsonObject& event);
+    void pushApprovalsChanged();
+    QJsonObject buildStateSnapshot() const;
+    void broadcastIpcEvent(const QJsonObject& event);
+    void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
+    void handleWaitAgentStatus(IpcConnection* conn, DaemonSession* session, const QString& status, int timeoutMs);
+    void resolveStatusWaiters(const QString& sessionId, const QString& newState, bool closed);
+    DaemonSession* findSessionByPaneId(const QString& paneId) const;
+    QList<DaemonSession*> orderedSessions() const;
+    QString callerPaneForConnection(IpcConnection* conn) const;
+    bool mayDrive(IpcConnection* conn, const DaemonSession* target, const DaemonSession* caller) const;
+    bool maySee(IpcConnection* conn, const DaemonSession* target, const DaemonSession* caller) const;
+    QJsonObject sessionPaneInfo(const DaemonSession* s) const;
+    QJsonObject sessionAgentListItem(const DaemonSession* s, const QDateTime& now) const;
+
+    struct EventSubscriber {
+        QPointer<IpcConnection> connection;
+        QString paneId;
+        QString type;
+        bool restricted = false;
+        QString callerPane;
+    };
+    struct StatusWaiter {
+        QPointer<IpcConnection> connection;
+        QString sessionId;
+        QString targetState;
+        QPointer<QTimer> timer;
+    };
+
     QString m_socketPath;
+    QString m_controlSocketPath;
+    QString m_sandboxControlSocketPath;
+    QString m_configPath;
     int m_idleTimeoutMs = kDefaultIdleTimeoutMs;
     qsizetype m_defaultReplayCapacity = kDefaultReplayCapacity;
     int m_exitedRetentionMs = kDefaultExitedRetentionMs;
@@ -139,9 +222,24 @@ private:
     QString m_buildId = cortlandd::buildId();
     int m_listenFd = -1;
     bool m_handoffInProgress = false;
+    bool m_takeoverNoOp = false;
+    bool m_rejectWindowAttach = false;
     QSocketNotifier* m_acceptNotifier = nullptr;
     QHash<QString, DaemonSession*> m_sessions;
     QSet<DaemonClient*> m_clients;
+    DaemonClient* m_windowClient = nullptr;
+    IpcServer* m_controlServer = nullptr;
+    IpcServer* m_sandboxControlServer = nullptr;
+    Config* m_config = nullptr;
+    ApprovalDesk* m_approvalDesk = nullptr;
+    telemetry::RateCard m_rates;
+    QString m_focusedPaneId;
+    QHash<QString, QString> m_tabTitles;
+    QList<EventSubscriber> m_subscribers;
+    QHash<QString, QJsonObject> m_lastAgentEvent;
+    QList<StatusWaiter> m_statusWaiters;
+    QHash<int, QPointer<IpcConnection>> m_pendingForwards;
+    int m_nextForwardReqId = 1;
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;
     QString m_lastError;

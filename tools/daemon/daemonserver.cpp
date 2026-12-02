@@ -1,5 +1,7 @@
 #include "daemonserver.h"
 
+#include "agentstate.h"
+#include "approvals.h"
 #include "ptyprocess.h"
 
 #include <QDateTime>
@@ -9,6 +11,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSocketNotifier>
+#include <QTimeZone>
 #include <QUuid>
 
 #include <cerrno>
@@ -183,20 +186,105 @@ void DaemonClient::flush() {
 
 // --- DaemonSession -----------------------------------------------------------
 
+DaemonSession::DaemonSession(qsizetype replayCap) : agent(new AgentStateDetector()), replay(replayCap) {}
+
 DaemonSession::~DaemonSession() {
     if (pty) {
         pty->disconnect();
         delete pty;
         pty = nullptr;
     }
+    if (agent) {
+        agent->disconnect();
+        delete agent;
+        agent = nullptr;
+    }
+}
+
+QString DaemonSession::paneId() const {
+    const QString p = meta.value(QStringLiteral("paneId")).toString().trimmed();
+    return p.isEmpty() ? id : p;
+}
+
+QString DaemonSession::tabId() const { return meta.value(QStringLiteral("tabId")).toString().trimmed(); }
+
+QString DaemonSession::tabTitle() const {
+    const QString tt = meta.value(QStringLiteral("tabTitle")).toString();
+    if (!tt.isEmpty()) return tt;
+    return meta.value(QStringLiteral("title")).toString();
+}
+
+QString DaemonSession::name() const { return meta.value(QStringLiteral("name")).toString(); }
+
+QString DaemonSession::currentCwd() const {
+    QString cwd;
+    if (!exited && pty) cwd = pty->foregroundWorkingDirectory();
+    if (cwd.isEmpty()) cwd = meta.value(QStringLiteral("cwd")).toString();
+    if (cwd.isEmpty()) cwd = spawnCwd;
+    return cwd;
+}
+
+bool DaemonSession::isWorker() const { return !meta.value(QStringLiteral("argv")).toArray().isEmpty(); }
+
+bool DaemonSession::isSandboxed() const { return meta.value(QStringLiteral("sandbox")).toBool(false); }
+
+bool DaemonSession::sandboxAllowNetwork() const {
+    return meta.value(QStringLiteral("sandboxAllowNetwork")).toBool(true);
+}
+
+QString DaemonSession::sandboxRoot() const { return meta.value(QStringLiteral("sandboxRoot")).toString(); }
+
+QJsonObject DaemonSession::agentStateJson() const {
+    QJsonObject obj;
+    if (agent) {
+        obj[QStringLiteral("state")] = agent->stateName();
+        obj[QStringLiteral("changedAtMs")] = agent->changedAt().toMSecsSinceEpoch();
+        obj[QStringLiteral("hookAuthoritative")] = agent->hookAuthoritative();
+    } else {
+        obj[QStringLiteral("state")] = QStringLiteral("idle");
+        obj[QStringLiteral("changedAtMs")] = createdAtMs;
+        obj[QStringLiteral("hookAuthoritative")] = false;
+    }
+    obj[QStringLiteral("staleHelper")] = staleHelper;
+    if (!name().isEmpty()) obj[QStringLiteral("name")] = name();
+    if (!tabId().isEmpty()) obj[QStringLiteral("tabId")] = tabId();
+    if (!tabTitle().isEmpty()) obj[QStringLiteral("tabTitle")] = tabTitle();
+    if (!logPath.isEmpty()) obj[QStringLiteral("logPath")] = logPath;
+    if (!telemetry.isEmpty()) obj[QStringLiteral("telemetry")] = QJsonObject::fromVariantMap(telemetry);
+    return obj;
+}
+
+void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
+    if (obj.isEmpty()) return;
+    if (agent) {
+        AgentStateDetector::State s = AgentStateDetector::Idle;
+        if (AgentStateDetector::stateFromName(obj.value(QStringLiteral("state")).toString(), s)) {
+            const qint64 ms = qint64(obj.value(QStringLiteral("changedAtMs")).toInteger(0));
+            const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::utc())
+                                        : QDateTime::currentDateTimeUtc();
+            agent->restoreState(s, at, obj.value(QStringLiteral("hookAuthoritative")).toBool(false));
+        }
+    }
+    staleHelper = obj.value(QStringLiteral("staleHelper")).toBool(false);
+    if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
+    if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
+    if (obj.contains(QStringLiteral("tabTitle")))
+        meta[QStringLiteral("tabTitle")] = obj.value(QStringLiteral("tabTitle")).toString();
+    if (obj.contains(QStringLiteral("logPath"))) logPath = obj.value(QStringLiteral("logPath")).toString();
+    if (obj.value(QStringLiteral("telemetry")).isObject())
+        telemetry = obj.value(QStringLiteral("telemetry")).toObject().toVariantMap();
 }
 
 // --- DaemonServer ------------------------------------------------------------
 
 DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizetype defaultReplayCapacity,
-                           int exitedRetentionMs, int maxRetainedExited, QObject* parent)
+                           int exitedRetentionMs, int maxRetainedExited, QObject* parent,
+                           const QString& controlSocketPath, const QString& configPath)
     : QObject(parent),
       m_socketPath(socketPath.isEmpty() ? defaultSocketPath() : socketPath),
+      m_controlSocketPath(controlSocketPath),
+      m_sandboxControlSocketPath(cortlandd::sandboxControlSocketPath(controlSocketPath)),
+      m_configPath(configPath),
       m_idleTimeoutMs(std::max(0, idleTimeoutMs)),
       m_defaultReplayCapacity(std::max<qsizetype>(0, defaultReplayCapacity)),
       m_exitedRetentionMs(std::max(0, exitedRetentionMs)),
@@ -205,10 +293,12 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
       m_exitedPruneTimer(this) {
     m_idleTimer.setSingleShot(true);
     connect(&m_idleTimer, &QTimer::timeout, this, [this] {
-        if (m_sessions.isEmpty() && m_clients.isEmpty()) emit idleTimeout();
+        const bool hasApprovals = m_approvalDesk && m_approvalDesk->count() > 0;
+        if (m_sessions.isEmpty() && m_clients.isEmpty() && !hasApprovals) emit idleTimeout();
     });
     m_exitedPruneTimer.setSingleShot(true);
     connect(&m_exitedPruneTimer, &QTimer::timeout, this, &DaemonServer::pruneExitedSessions);
+    initStateSubsystem();
 }
 
 DaemonServer::~DaemonServer() { close(); }
@@ -268,6 +358,9 @@ bool DaemonServer::listen() {
     m_listenFd = fd;
     m_acceptNotifier = new QSocketNotifier(m_listenFd, QSocketNotifier::Read, this);
     connect(m_acceptNotifier, &QSocketNotifier::activated, this, &DaemonServer::onAccept);
+    if (!m_controlSocketPath.isEmpty() && !startControlSockets()) {
+        logMessage(QStringLiteral("cortlandd"), QStringLiteral("warning: control socket failed: %1").arg(m_lastError));
+    }
     updateIdleTimer();
     logMessage(QStringLiteral("cortlandd"),
                QStringLiteral("listening on %1 (proto v%2, build %3)")
@@ -278,6 +371,7 @@ bool DaemonServer::listen() {
 }
 
 bool DaemonServer::takeoverAndListen() {
+    m_takeoverNoOp = false;
     const QByteArray encoded = QFile::encodeName(m_socketPath);
     sockaddr_un addr{};
     if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) {
@@ -315,6 +409,7 @@ bool DaemonServer::takeoverAndListen() {
         qint64 createdAtMs = 0;
         QString spawnCwd;
         QJsonObject meta;
+        QJsonObject agentState;
         int lastCols = 80;
         int lastRows = 24;
         int lastPixelWidth = 0;
@@ -360,6 +455,14 @@ bool DaemonServer::takeoverAndListen() {
                         .arg(oldVersion)
                         .arg(hsErr.isEmpty() ? QStringLiteral("no handoff support") : hsErr));
     }
+    if (!oldBuildId.isEmpty() && oldBuildId == m_buildId) {
+        logMessage(QStringLiteral("cortlandd"),
+                   QStringLiteral("takeover no-op: daemon on %1 already running build %2")
+                       .arg(m_socketPath, m_buildId));
+        ::close(fd);
+        m_takeoverNoOp = true;
+        return true;
+    }
 
     logMessage(QStringLiteral("cortlandd"),
                QStringLiteral("requesting handoff from build %1 -> %2 on %3")
@@ -394,6 +497,8 @@ bool DaemonServer::takeoverAndListen() {
         st.createdAtMs = qint64(sObj.value(QStringLiteral("createdAtMs")).toInteger(0));
         st.spawnCwd = sObj.value(QStringLiteral("spawnCwd")).toString();
         if (sObj.value(QStringLiteral("meta")).isObject()) st.meta = sObj.value(QStringLiteral("meta")).toObject();
+        if (sObj.value(QStringLiteral("agentState")).isObject())
+            st.agentState = sObj.value(QStringLiteral("agentState")).toObject();
         st.lastCols = std::max(1, sObj.value(QStringLiteral("lastCols")).toInt(80));
         st.lastRows = std::max(1, sObj.value(QStringLiteral("lastRows")).toInt(24));
         st.lastPixelWidth = std::max(0, sObj.value(QStringLiteral("lastPixelWidth")).toInt(0));
@@ -468,6 +573,7 @@ bool DaemonServer::takeoverAndListen() {
         session->id = st.id;
         session->spawnCwd = st.spawnCwd;
         session->meta = st.meta;
+        session->applyAgentStateJson(st.agentState);
         session->createdAtMs = st.createdAtMs;
         session->lastCols = st.lastCols;
         session->lastRows = st.lastRows;
@@ -509,6 +615,7 @@ bool DaemonServer::takeoverAndListen() {
             }
         }
         m_sessions.insert(session->id, session);
+        connectSessionAgent(session);
     }
 
     pruneExitedSessions();
@@ -522,6 +629,10 @@ bool DaemonServer::takeoverAndListen() {
 void DaemonServer::close() {
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    stopControlSockets();
+    if (m_approvalDesk) m_approvalDesk->drainAll();
+    failPendingForwards(QStringLiteral("cortlandd shutting down"), true);
+    m_windowClient = nullptr;
     if (m_acceptNotifier) {
         m_acceptNotifier->setEnabled(false);
         delete m_acceptNotifier;
@@ -560,6 +671,10 @@ void DaemonServer::onAccept() {
 
 void DaemonServer::onClientDisconnected(DaemonClient* client) {
     if (!m_clients.remove(client)) return;
+    if (m_windowClient == client) {
+        m_windowClient = nullptr;
+        failPendingForwards(QStringLiteral("No window attached"), true);
+    }
     const QString sid = client->attachedSessionId();
     if (!sid.isEmpty()) {
         if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->attached == client) s->attached = nullptr;
@@ -587,6 +702,15 @@ void DaemonServer::onFrame(DaemonClient* client, Frame frame) {
     case FrameType::KillAll: handleKillAll(client); break;
     case FrameType::List: handleList(client); break;
     case FrameType::HandoffRequest: handleHandoffRequest(client, frame.payload); break;
+    case FrameType::WindowAttach:
+        if (m_rejectWindowAttach) {
+            client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
+            break;
+        }
+        handleWindowAttach(client, frame.payload);
+        break;
+    case FrameType::WindowUpdate: handleWindowUpdate(client, frame.payload); break;
+    case FrameType::ForwardResponse: handleForwardResponse(client, frame.payload); break;
     default:
         client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
         break;
@@ -674,6 +798,7 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     session->attached = client;
     client->setAttachedSessionId(sessionId);
     m_sessions.insert(sessionId, session);
+    connectSessionAgent(session);
     updateIdleTimer();
 
     client->sendJson(FrameType::Spawned, {
@@ -720,6 +845,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
             {QStringLiteral("exited"), true},
             {QStringLiteral("exitCode"), session->exitCode},
             {QStringLiteral("replayBytes"), qint64(replay.size())},
+            {QStringLiteral("agentState"), session->agentStateJson()},
         });
         for (qsizetype off = 0; off < replay.size(); off += kReplayChunkSize) {
             const qsizetype chunkLen = std::min(kReplayChunkSize, replay.size() - off);
@@ -739,6 +865,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         {QStringLiteral("exited"), false},
         {QStringLiteral("exitCode"), 0},
         {QStringLiteral("replayBytes"), qint64(replay.size())},
+        {QStringLiteral("agentState"), session->agentStateJson()},
     });
 
     // Stream retained raw PTY output in bounded chunks, then ReplayDone.
@@ -769,7 +896,10 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
 void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) {
     const QString sid = client->attachedSessionId();
     if (sid.isEmpty() || payload.isEmpty()) return;
-    if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) s->pty->write(payload);
+    if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
+        if (s->agent) s->agent->handleInput(payload);
+        s->pty->write(payload);
+    }
 }
 
 void DaemonServer::handleResize(DaemonClient* client, const QByteArray& payload) {
@@ -832,6 +962,7 @@ void DaemonServer::handleList(DaemonClient* client) {
         };
         if (!cwd.isEmpty()) entry[QStringLiteral("cwd")] = cwd;
         if (!s->meta.isEmpty()) entry[QStringLiteral("meta")] = s->meta;
+        entry[QStringLiteral("agentState")] = s->agentStateJson();
         arr.append(entry);
     }
     client->sendJson(FrameType::SessionList, {{QStringLiteral("sessions"), arr}});
@@ -911,6 +1042,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
             {QStringLiteral("hasPidFd"), pidfd >= 0},
         };
         if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
+        sObj[QStringLiteral("agentState")] = s->agentStateJson();
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
         if (!writeAllFd(hfd, sFrame.constData(), sFrame.size(), 5000)) {
@@ -944,10 +1076,14 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         return;
     }
 
-    // Point of no return: stop accepting new connections and unlink socket first
-    // so the new daemon can immediately bind m_socketPath upon receiving HandoffAck.
+    // Point of no return: stop accepting new connections and unlink sockets first
+    // so the new daemon can immediately bind them upon receiving HandoffAck.
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    stopControlSockets();
+    if (m_approvalDesk) m_approvalDesk->drainAll();
+    failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
+    m_windowClient = nullptr;
     if (m_acceptNotifier) {
         m_acceptNotifier->setEnabled(false);
         delete m_acceptNotifier;
@@ -1003,6 +1139,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
 void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s) return;
+    if (s->agent) s->agent->processExited(s->isWorker());
     if (s->attached && !s->attached->isClosed()) {
         s->attached->sendRaw(encodeExited(exitCode));
         s->attached->setAttachedSessionId({});
@@ -1069,19 +1206,27 @@ void DaemonServer::scheduleExitedPrune() {
 }
 
 void DaemonServer::destroySession(const QString& sessionId, bool terminateProcess) {
-    DaemonSession* s = m_sessions.take(sessionId);
+    const QString sid = sessionId;
+    DaemonSession* s = m_sessions.take(sid);
     if (!s) return;
+    const QString pid = s->paneId();
+    resolveStatusWaiters(sid, {}, true);
+    m_lastAgentEvent.remove(pid);
     if (s->attached) {
-        if (s->attached->attachedSessionId() == sessionId) s->attached->setAttachedSessionId({});
+        if (s->attached->attachedSessionId() == sid) s->attached->setAttachedSessionId({});
         s->attached = nullptr;
     }
     if (terminateProcess && s->pty) s->pty->terminate();
     delete s;
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
+                    {QStringLiteral("sessionId"), sid},
+                    {QStringLiteral("paneId"), pid}});
     updateIdleTimer();
 }
 
 void DaemonServer::updateIdleTimer() {
-    if (m_sessions.isEmpty() && m_clients.isEmpty()) {
+    const bool hasApprovals = m_approvalDesk && m_approvalDesk->count() > 0;
+    if (m_sessions.isEmpty() && m_clients.isEmpty() && !hasApprovals) {
         if (m_idleTimeoutMs > 0 && !m_idleTimer.isActive()) m_idleTimer.start(m_idleTimeoutMs);
     } else {
         m_idleTimer.stop();

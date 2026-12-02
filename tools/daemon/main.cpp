@@ -45,11 +45,35 @@ int main(int argc, char* argv[]) {
                                     QStringLiteral("ms"));
     QCommandLineOption takeoverOpt(QStringLiteral("takeover"),
                                    QStringLiteral("Take over live sessions from an existing v2+ cortlandd at --socket."));
-    parser.addOptions({socketOpt, idleOpt, replayOpt, exitedTtlOpt, takeoverOpt});
+    QCommandLineOption controlSocketOpt(QStringLiteral("control-socket"),
+                                        QStringLiteral("Control socket path (cortland.sock)."),
+                                        QStringLiteral("path"));
+    QCommandLineOption noControlSocketOpt(QStringLiteral("no-control-socket"),
+                                          QStringLiteral("Disable the control socket."));
+    QCommandLineOption configOpt(QStringLiteral("config"),
+                                 QStringLiteral("Config file path (config.toml)."),
+                                 QStringLiteral("path"));
+    parser.addOptions({socketOpt, idleOpt, replayOpt, exitedTtlOpt, takeoverOpt, controlSocketOpt, noControlSocketOpt, configOpt});
     parser.process(app);
 
+    const QString defaultDaemonSock = cortlandd::defaultSocketPath();
     QString socketPath = parser.value(socketOpt);
-    if (socketPath.isEmpty()) socketPath = cortlandd::defaultSocketPath();
+    const bool customDaemonSock = !socketPath.isEmpty() && socketPath != defaultDaemonSock;
+    if (socketPath.isEmpty()) socketPath = defaultDaemonSock;
+
+    QString controlSocketPath;
+    if (!parser.isSet(noControlSocketOpt)) {
+        if (parser.isSet(controlSocketOpt)) {
+            controlSocketPath = parser.value(controlSocketOpt);
+        } else if (!customDaemonSock) {
+            // Only default to the user's control socket when running on the
+            // default daemon socket; tests or dev runs with a custom --socket
+            // must pass --control-socket explicitly so they never touch the
+            // live ~/.config/cortland/cortland.sock.
+            controlSocketPath = cortlandd::defaultControlSocketPath();
+        }
+    }
+    const QString configPath = parser.isSet(configOpt) ? parser.value(configOpt) : qEnvironmentVariable("CORTLAND_CONFIG_FILE");
 
     int idleMs = cortlandd::kDefaultIdleTimeoutMs;
     if (parser.isSet(idleOpt)) {
@@ -84,13 +108,15 @@ int main(int argc, char* argv[]) {
         if (ok && v >= 0) exitedTtlMs = v;
     }
 
-    cortlandd::DaemonServer server(socketPath, idleMs, replayBytes, exitedTtlMs);
+    cortlandd::DaemonServer server(socketPath, idleMs, replayBytes, exitedTtlMs,
+                                   cortlandd::kMaxRetainedExitedSessions, nullptr, controlSocketPath, configPath);
     const bool started = parser.isSet(takeoverOpt) ? server.takeoverAndListen() : server.listen();
     if (!started) {
         cortlandd::logMessage(QStringLiteral("cortlandd"), server.lastError());
         std::fprintf(stderr, "cortlandd: %s\n", qPrintable(server.lastError()));
         return 1;
     }
+    if (server.takeoverNoOp()) return 0;
 
     QObject::connect(&server, &cortlandd::DaemonServer::idleTimeout, &app, &QCoreApplication::quit);
     QObject::connect(&server, &cortlandd::DaemonServer::handoffComplete, &app, &QCoreApplication::quit);

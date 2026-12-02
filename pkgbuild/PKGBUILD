@@ -68,7 +68,11 @@ prepare() {
   mkdir -p "$dst/pkgbuild"
   # Exact copy of tracked inputs; build/ and third_party/ survive for incremental builds.
   rm -rf "$dst/src" "$dst/tools" "$dst/bin"
+  # cortland_build_id.pri stamps the build id cortlandd compares to decide on a
+  # takeover; without it every package reports 0.1.0-dev and an upgrade never
+  # replaces the running daemon.
   cp -a "$startdir/../cortland.pro" \
+        "$startdir/../cortland_build_id.pri" \
         "$startdir/../mise.toml" \
         "$startdir/../LICENSE" \
         "$startdir/../bin" \

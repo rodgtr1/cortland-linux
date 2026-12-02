@@ -28,10 +28,15 @@ public:
     bool hookAuthoritative() const { return m_explicit; }
 
     static QString name(State s);
+    static bool stateFromName(const QString& name, State& out);
     // Maps a report token (busy, ready, done, idle, gated, and their aliases)
     // to a state; false for an unknown token.
     static bool stateForToken(const QString& token, State& out);
     static bool isGated(const QString& token);
+
+    // Hydrates state from cortlandd on reattach / live handoff without waiting
+    // for the next hook report.
+    void restoreState(State s, const QDateTime& changedAt, bool authoritative);
 
     // Reads the bottom of the pane's screen, for the gated watch.
     void setScreenReader(std::function<QString()> reader) { m_readScreen = std::move(reader); }
