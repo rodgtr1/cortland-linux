@@ -35,6 +35,12 @@ open an issue when you hit one.
   agent, or rewind the turn. Merge conflicts get Accept Current / Incoming /
   Both per conflict.
 - **Panes and workers.** Up to four splits per tab, and session restore.
+  Terminal PTYs are owned by `cortlandd` so running programs and agents keep
+  running when you quit or restart Cortland and reopen automatically on launch
+  even with `restore_session = false`, while idle shells are cleaned up on quit
+  (toggle with `[sessions] keep_running_on_quit` in `config.toml`, or use
+  **Stop All Sessions** in the command palette; see
+  [`docs/cortlandd.md`](docs/cortlandd.md)).
   Every pane has a short id (`#482`) on its tab or header, accepted anywhere a
   pane is named. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
@@ -160,7 +166,10 @@ bin/test           # the test suites, offscreen
 
 A build started while the installed Cortland is running hands its tab to that
 one. To run it on its own, give it its own socket:
-`CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland`.
+`CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland` (this
+automatically derives a matching `cortland-dev-cortlandd.sock` so the dev build
+uses its own `cortlandd` instead of the installed one; set
+`CORTLAND_DAEMON_SOCKET` to override it explicitly).
 
 ## On Omarchy
 

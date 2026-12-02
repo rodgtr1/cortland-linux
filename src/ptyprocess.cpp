@@ -103,26 +103,36 @@ bool Pty::canScopeToSelf() {
 #endif
 }
 
-Pty::Pty(QObject* parent) : QObject(parent) {}
+QStringList Pty::buildEnvironment(const QStringList& extra) {
+    QStringList out;
+    const QList<QByteArray> merged = childEnvironment(extra);
+    out.reserve(merged.size());
+    for (const QByteArray& e : merged) out << QString::fromLocal8Bit(e);
+    return out;
+}
+
+Pty::Pty(QObject* parent) : PtyBackend(parent) {}
 
 Pty::~Pty() {
     if (m_pid > 0 && !m_exited) {
         kill(m_pid, SIGHUP);
-        // Reap it so it doesn't linger as a zombie for the app's lifetime. A
-        // shell exits on the hangup almost at once; give it a moment, then
-        // leave the wait to a thread that holds nothing but the pid, so a
-        // child that ignores SIGHUP never blocks the window.
-        bool reaped = waitpid(m_pid, nullptr, WNOHANG) == m_pid;
-        if (!reaped && m_pidfd >= 0) {
-            pollfd p{m_pidfd, POLLIN, 0};
-            if (poll(&p, 1, 50) > 0) reaped = waitpid(m_pid, nullptr, WNOHANG) == m_pid;
-        }
-        if (!reaped) {
-            const pid_t pid = m_pid;
-            std::thread([pid] {
-                while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-                }
-            }).detach();
+        if (!m_adopted) {
+            // Reap it so it doesn't linger as a zombie for the app's lifetime. A
+            // shell exits on the hangup almost at once; give it a moment, then
+            // leave the wait to a thread that holds nothing but the pid, so a
+            // child that ignores SIGHUP never blocks the window.
+            bool reaped = waitpid(m_pid, nullptr, WNOHANG) == m_pid;
+            if (!reaped && m_pidfd >= 0) {
+                pollfd p{m_pidfd, POLLIN, 0};
+                if (poll(&p, 1, 50) > 0) reaped = waitpid(m_pid, nullptr, WNOHANG) == m_pid;
+            }
+            if (!reaped) {
+                const pid_t pid = m_pid;
+                std::thread([pid] {
+                    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+                    }
+                }).detach();
+            }
         }
     }
     // Notifiers go before the descriptors they watch.
@@ -131,6 +141,49 @@ Pty::~Pty() {
     delete m_exitNotifier;
     if (m_pidfd >= 0) close(m_pidfd);
     if (m_fd >= 0) close(m_fd);
+}
+
+void Pty::release() {
+    delete m_writeNotifier;
+    delete m_notifier;
+    delete m_exitNotifier;
+    m_writeNotifier = nullptr;
+    m_notifier = nullptr;
+    m_exitNotifier = nullptr;
+    if (m_pidfd >= 0) {
+        close(m_pidfd);
+        m_pidfd = -1;
+    }
+    if (m_fd >= 0) {
+        close(m_fd);
+        m_fd = -1;
+    }
+    m_outbox.clear();
+    m_outboxOffset = 0;
+    m_pid = -1;
+    m_exited = true;
+    m_adopted = false;
+}
+
+bool Pty::adopt(int masterFd, int pidfd, pid_t pid) {
+    if (masterFd < 0 || pid <= 0) return false;
+    m_fd = masterFd;
+    m_pidfd = pidfd;
+    m_pid = pid;
+    m_adopted = true;
+    m_exited = false;
+
+    fcntl(m_fd, F_SETFD, fcntl(m_fd, F_GETFD) | FD_CLOEXEC);
+    fcntl(m_fd, F_SETFL, fcntl(m_fd, F_GETFL) | O_NONBLOCK);
+    m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
+    connect(m_notifier, &QSocketNotifier::activated, this, &Pty::onReadable);
+
+    if (m_pidfd >= 0) {
+        fcntl(m_pidfd, F_SETFD, fcntl(m_pidfd, F_GETFD) | FD_CLOEXEC);
+        m_exitNotifier = new QSocketNotifier(m_pidfd, QSocketNotifier::Read, this);
+        connect(m_exitNotifier, &QSocketNotifier::activated, this, &Pty::onExited);
+    }
+    return true;
 }
 
 bool Pty::start(const QString& program, const QStringList& args, const QString& workingDirectory,
@@ -153,7 +206,15 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
     argv.push_back(nullptr);
 
     // The environment too: no setenv/putenv/getenv in the child.
-    QList<QByteArray> envStorage = childEnvironment(environment);
+    QList<QByteArray> envStorage;
+    if (m_replaceEnv) {
+        envStorage.reserve(environment.size());
+        for (const QString& e : environment) {
+            if (e.contains(QLatin1Char('='))) envStorage << e.toLocal8Bit();
+        }
+    } else {
+        envStorage = childEnvironment(environment);
+    }
     std::vector<char*> envp;
     for (QByteArray& e : envStorage) envp.push_back(e.data());
     envp.push_back(nullptr);
@@ -216,7 +277,28 @@ void Pty::onReadable() {
 void Pty::onExited() {
     if (m_exited) return;
     int status = 0;
-    if (waitpid(m_pid, &status, WNOHANG) <= 0 && m_pidfd >= 0) return;
+    int exitCode = -1;
+    if (m_adopted) {
+        // Adopted processes are not direct children of this daemon (they were
+        // reparented when the previous cortlandd exited), so waitpid returns
+        // ECHILD and exit status is unavailable; pidfd readability confirms exit.
+        if (m_pidfd >= 0) {
+            pollfd p{m_pidfd, POLLIN, 0};
+            if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) return;
+        }
+    } else {
+        const pid_t w = waitpid(m_pid, &status, WNOHANG);
+        if (w <= 0) {
+            if (w < 0 && errno == ECHILD && m_pidfd >= 0) {
+                pollfd p{m_pidfd, POLLIN, 0};
+                if (poll(&p, 1, 0) <= 0 || !(p.revents & POLLIN)) return;
+            } else if (m_pidfd >= 0) {
+                return;
+            }
+        } else {
+            exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        }
+    }
     m_exited = true;
     if (m_exitNotifier) m_exitNotifier->setEnabled(false);
     // Whatever the shell printed last is still in the pty; show it.
@@ -225,7 +307,7 @@ void Pty::onExited() {
     if (m_writeNotifier) m_writeNotifier->setEnabled(false);
     m_outbox.clear();
     m_outboxOffset = 0;
-    emit finished(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    emit finished(exitCode);
 }
 
 void Pty::write(const QByteArray& data) { write(data.constData(), size_t(data.size())); }
@@ -288,17 +370,133 @@ void Pty::resize(int cols, int rows, int pixelWidth, int pixelHeight) {
     ioctl(m_fd, TIOCSWINSZ, &ws);
 }
 
+void Pty::sendWinch() {
+    if (m_fd < 0) return;
+    const pid_t pgid = tcgetpgrp(m_fd);
+    if (pgid > 0) kill(-pgid, SIGWINCH);
+    else if (m_pid > 0) kill(m_pid, SIGWINCH);
+}
+
+void Pty::terminate() {
+    if (m_pid <= 0 || m_exited) return;
+    const pid_t pgid = m_fd >= 0 ? tcgetpgrp(m_fd) : -1;
+    if (pgid > 0 && pgid != m_pid) kill(-pgid, SIGHUP);
+    kill(-m_pid, SIGHUP);
+    kill(m_pid, SIGHUP);
+    auto checkExited = [this](int timeoutMs) -> bool {
+        if (!m_adopted && waitpid(m_pid, nullptr, WNOHANG) == m_pid) return true;
+        if (m_pidfd >= 0) {
+            pollfd p{m_pidfd, POLLIN, 0};
+            if (poll(&p, 1, timeoutMs) > 0 && (p.revents & POLLIN)) {
+                if (!m_adopted) waitpid(m_pid, nullptr, WNOHANG);
+                return true;
+            }
+        }
+        return false;
+    };
+    bool reaped = checkExited(150);
+    if (!reaped) {
+        if (pgid > 0 && pgid != m_pid) kill(-pgid, SIGKILL);
+        kill(-m_pid, SIGKILL);
+        kill(m_pid, SIGKILL);
+        reaped = checkExited(150);
+    }
+    if (reaped) m_exited = true;
+}
+
+pid_t Pty::foregroundPgrp() const {
+    return m_fd >= 0 ? tcgetpgrp(m_fd) : -1;
+}
+
 QString Pty::foregroundWorkingDirectory() const {
     if (m_fd < 0) return {};
-    const pid_t pgid = tcgetpgrp(m_fd);
-    const pid_t target = pgid > 0 ? pgid : m_pid;
-    return QFileInfo(QStringLiteral("/proc/%1/cwd").arg(target)).symLinkTarget();
+    return ptyutil::workingDirectoryForPgrp(tcgetpgrp(m_fd), m_pid);
 }
 
 QString Pty::foregroundProcessName() const {
     if (m_fd < 0) return {};
-    const pid_t pgid = tcgetpgrp(m_fd);
-    QFile comm(QStringLiteral("/proc/%1/comm").arg(pgid > 0 ? pgid : m_pid));
+    return ptyutil::processNameForPgrp(tcgetpgrp(m_fd), m_pid);
+}
+
+namespace ptyutil {
+
+pid_t foregroundPgrpForPid(pid_t pid) {
+    if (pid <= 0) return -1;
+    QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (!stat.open(QIODevice::ReadOnly)) return -1;
+    const QByteArray raw = stat.readAll();
+    const qsizetype rparen = raw.lastIndexOf(')');
+    if (rparen < 0) return -1;
+    // Fields after ') ': 0=state 1=ppid 2=pgrp 3=session 4=tty_nr 5=tpgid
+    const QList<QByteArray> fields = raw.mid(rparen + 2).split(' ');
+    if (fields.size() <= 5) return -1;
+    bool ok = false;
+    const pid_t tpgid = pid_t(fields[5].toLongLong(&ok));
+    return ok && tpgid > 0 ? tpgid : -1;
+}
+
+QString workingDirectoryForPgrp(pid_t pgid, pid_t fallbackPid) {
+    const pid_t target = pgid > 0 ? pgid : fallbackPid;
+    if (target <= 0) return {};
+    return QFileInfo(QStringLiteral("/proc/%1/cwd").arg(target)).symLinkTarget();
+}
+
+QString processNameForPgrp(pid_t pgid, pid_t fallbackPid) {
+    const pid_t target = pgid > 0 ? pgid : fallbackPid;
+    if (target <= 0) return {};
+    QFile comm(QStringLiteral("/proc/%1/comm").arg(target));
     if (!comm.open(QIODevice::ReadOnly)) return {};
     return QString::fromUtf8(comm.readAll()).trimmed();
 }
+
+pid_t shellPidForRoot(pid_t rootPid) {
+    if (rootPid <= 0) return 0;
+    pid_t pid = rootPid;
+    for (int depth = 0; pid > 0 && depth < 4; ++depth) {
+        QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
+        if (!comm.open(QIODevice::ReadOnly)) return 0;
+        if (comm.readAll().trimmed() != "bwrap") return pid;
+        QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(pid));
+        if (!children.open(QIODevice::ReadOnly)) return 0;
+        pid = pid_t(QString::fromLatin1(children.readAll()).section(' ', 0, 0, QString::SectionSkipEmpty).toInt());
+    }
+    return 0;
+}
+
+bool isBareShellProcess(pid_t pid) {
+    if (pid <= 0) return false;
+    QFile commFile(QStringLiteral("/proc/%1/comm").arg(pid));
+    if (!commFile.open(QIODevice::ReadOnly)) return false;
+    const QByteArray comm = commFile.readAll().trimmed();
+    static const QList<QByteArray> kShells = {
+        "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh",
+    };
+    if (!kShells.contains(comm)) return false;
+
+    QFile cmdlineFile(QStringLiteral("/proc/%1/cmdline").arg(pid));
+    if (!cmdlineFile.open(QIODevice::ReadOnly)) return true;
+    const QList<QByteArray> argv = cmdlineFile.readAll().split('\0');
+    for (qsizetype i = 1; i < argv.size(); ++i) {
+        const QByteArray& arg = argv[i];
+        if (arg.isEmpty()) continue;
+        if (arg == "--") break;
+        if (arg == "-c" || arg == "-lc" || arg == "-ic" || arg == "-cl" || arg == "-ci" || arg == "-ilc" ||
+            arg == "-lic" || arg == "--command") {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isProcessBusy(pid_t rootPid, pid_t fgPgrp, bool isCommandPane) {
+    if (isCommandPane) return true;
+    if (rootPid <= 0) return false;
+    const pid_t shell = shellPidForRoot(rootPid);
+    if (shell <= 0) return false;
+    const pid_t pgrp = fgPgrp > 0 ? fgPgrp : foregroundPgrpForPid(rootPid);
+    if (pgrp > 0 && pgrp != rootPid && pgrp != shell) return true;
+    if (!isBareShellProcess(shell)) return true;
+    return false;
+}
+
+} // namespace ptyutil

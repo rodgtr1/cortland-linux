@@ -190,8 +190,8 @@ allow_hyperlinks = true
 clipboard_write = true
 # restore_session: true | false. Restores tabs, splits, and directories.
 restore_session = true
-# confirm_close: true | false. Asks before closing a tab or pane that is
-#   running something other than the shell.
+# confirm_close: true | false. Asks before quitting or closing a tab or pane
+#   that is running something other than the shell.
 confirm_close = true
 # scroll_on_output: true | false. Jumps to the bottom when new output
 #   arrives while you're scrolled back.
@@ -341,6 +341,12 @@ allowed_origins = []
 # integrated agent. Off by default.
 # delegate: hand a task to a worker agent in a split pane and review it.
 delegate = false
+
+[sessions]
+# Persistent terminal sessions (cortlandd). When true, quitting Cortland leaves
+# shells and agents running in cortlandd and reattaches them on the next launch.
+# Set to false to stop all sessions when quitting.
+keep_running_on_quit = true
 )");
 }
 

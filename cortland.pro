@@ -4,6 +4,7 @@ QT += core gui qml quick quickcontrols2 dbus concurrent sql
 QT += gui-private
 CONFIG += no_private_qt_headers_warning
 CONFIG += c++20 release
+include(cortland_build_id.pri)
 TARGET = cortland
 TEMPLATE = app
 
@@ -63,7 +64,10 @@ HEADERS += \
     src/keymap.h \
     src/notifier.h \
     src/scriptrunner.h \
+    src/ptybackend.h \
     src/ptyprocess.h \
+    src/daemonprotocol.h \
+    src/daemonpty.h \
     src/terminalcore.h \
     src/terminalview.h \
     src/textdiff.h \
@@ -129,6 +133,7 @@ SOURCES += \
     src/notifier.cpp \
     src/scriptrunner.cpp \
     src/ptyprocess.cpp \
+    src/daemonpty.cpp \
     src/terminalcore.cpp \
     src/terminalview.cpp \
     src/textdiff.cpp \

@@ -1,0 +1,1099 @@
+#include "daemonserver.h"
+
+#include "ptyprocess.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSocketNotifier>
+#include <QUuid>
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+namespace cortlandd {
+namespace {
+
+bool isSocketAlive(const QString& path) {
+    const QByteArray encoded = QFile::encodeName(path);
+    sockaddr_un addr{};
+    if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) return false;
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
+    const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int err = errno;
+    ::close(fd);
+    return rc == 0 || err == EINPROGRESS;
+}
+
+} // namespace
+
+// --- DaemonClient ------------------------------------------------------------
+
+DaemonClient::DaemonClient(int fd, DaemonServer* server) : QObject(server), m_fd(fd) {
+    fcntl(m_fd, F_SETFD, fcntl(m_fd, F_GETFD) | FD_CLOEXEC);
+    fcntl(m_fd, F_SETFL, fcntl(m_fd, F_GETFL) | O_NONBLOCK);
+    m_readNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
+    connect(m_readNotifier, &QSocketNotifier::activated, this, &DaemonClient::onReadable);
+    m_writeNotifier = new QSocketNotifier(m_fd, QSocketNotifier::Write, this);
+    m_writeNotifier->setEnabled(false);
+    connect(m_writeNotifier, &QSocketNotifier::activated, this, &DaemonClient::onWritable);
+}
+
+DaemonClient::~DaemonClient() { closeNow(); }
+
+void DaemonClient::sendFrame(FrameType type, const QByteArray& payload) {
+    sendRaw(encodeFrame(type, payload));
+}
+
+void DaemonClient::sendJson(FrameType type, const QJsonObject& obj) {
+    sendRaw(encodeJsonFrame(type, obj));
+}
+
+void DaemonClient::sendRaw(const QByteArray& encoded) {
+    if (m_fd < 0 || encoded.isEmpty()) return;
+    const qsizetype pending = m_outbox.size() - m_outboxOffset;
+    if (pending == 0) {
+        qsizetype written = 0;
+        while (written < encoded.size()) {
+            const ssize_t n = ::send(m_fd, encoded.constData() + written, size_t(encoded.size() - written), MSG_NOSIGNAL);
+            if (n > 0) {
+                written += n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            closeNow();
+            return;
+        }
+        if (written == encoded.size()) {
+            if (m_closing) closeNow();
+            return;
+        }
+        m_outbox.append(encoded.constData() + written, encoded.size() - written);
+        m_writeNotifier->setEnabled(true);
+        return;
+    }
+    if (pending + encoded.size() > kMaxOutbox) {
+        closeNow();
+        return;
+    }
+    m_outbox.append(encoded);
+    m_writeNotifier->setEnabled(true);
+}
+
+void DaemonClient::closeWhenFlushed() {
+    m_closing = true;
+    if (m_outbox.size() - m_outboxOffset == 0) closeNow();
+}
+
+void DaemonClient::flushSync(int timeoutMs) {
+    if (m_fd < 0) return;
+    const qsizetype left = m_outbox.size() - m_outboxOffset;
+    if (left > 0) {
+        writeAllFd(m_fd, m_outbox.constData() + m_outboxOffset, left, timeoutMs);
+        m_outbox.clear();
+        m_outboxOffset = 0;
+    }
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+}
+
+void DaemonClient::detachForRawIO() {
+    if (m_readNotifier) m_readNotifier->setEnabled(false);
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+}
+
+void DaemonClient::closeNow() {
+    if (m_fd < 0) return;
+    if (m_readNotifier) m_readNotifier->setEnabled(false);
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+    delete m_readNotifier;
+    delete m_writeNotifier;
+    m_readNotifier = nullptr;
+    m_writeNotifier = nullptr;
+    ::close(m_fd);
+    m_fd = -1;
+    m_outbox.clear();
+    m_outboxOffset = 0;
+    emit disconnected(this);
+}
+
+void DaemonClient::onReadable() {
+    char buf[65536];
+    while (m_fd >= 0) {
+        const ssize_t n = ::recv(m_fd, buf, sizeof buf, 0);
+        if (n > 0) {
+            m_inbuf.append(buf, n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        closeNow();
+        return;
+    }
+    while (m_fd >= 0) {
+        Frame frame;
+        const DecodeResult res = decodeFrame(m_inbuf, frame);
+        if (res == DecodeResult::NeedMore) break;
+        if (res == DecodeResult::Invalid) {
+            sendFrame(FrameType::Error, QByteArrayLiteral("invalid frame"));
+            closeWhenFlushed();
+            return;
+        }
+        emit frameReceived(this, std::move(frame));
+    }
+}
+
+void DaemonClient::onWritable() { flush(); }
+
+void DaemonClient::flush() {
+    while (m_fd >= 0 && m_outboxOffset < m_outbox.size()) {
+        const qsizetype left = m_outbox.size() - m_outboxOffset;
+        const ssize_t n = ::send(m_fd, m_outbox.constData() + m_outboxOffset, size_t(left), MSG_NOSIGNAL);
+        if (n > 0) {
+            m_outboxOffset += n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (m_outboxOffset > (1 << 20)) {
+                m_outbox.remove(0, m_outboxOffset);
+                m_outboxOffset = 0;
+            }
+            return;
+        }
+        closeNow();
+        return;
+    }
+    m_outbox.clear();
+    m_outboxOffset = 0;
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
+    if (m_closing) closeNow();
+}
+
+// --- DaemonSession -----------------------------------------------------------
+
+DaemonSession::~DaemonSession() {
+    if (pty) {
+        pty->disconnect();
+        delete pty;
+        pty = nullptr;
+    }
+}
+
+// --- DaemonServer ------------------------------------------------------------
+
+DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizetype defaultReplayCapacity,
+                           int exitedRetentionMs, int maxRetainedExited, QObject* parent)
+    : QObject(parent),
+      m_socketPath(socketPath.isEmpty() ? defaultSocketPath() : socketPath),
+      m_idleTimeoutMs(std::max(0, idleTimeoutMs)),
+      m_defaultReplayCapacity(std::max<qsizetype>(0, defaultReplayCapacity)),
+      m_exitedRetentionMs(std::max(0, exitedRetentionMs)),
+      m_maxRetainedExited(std::max(0, maxRetainedExited)),
+      m_idleTimer(this),
+      m_exitedPruneTimer(this) {
+    m_idleTimer.setSingleShot(true);
+    connect(&m_idleTimer, &QTimer::timeout, this, [this] {
+        if (m_sessions.isEmpty() && m_clients.isEmpty()) emit idleTimeout();
+    });
+    m_exitedPruneTimer.setSingleShot(true);
+    connect(&m_exitedPruneTimer, &QTimer::timeout, this, &DaemonServer::pruneExitedSessions);
+}
+
+DaemonServer::~DaemonServer() { close(); }
+
+bool DaemonServer::listen() {
+    if (m_listenFd >= 0) return true;
+    const QFileInfo fi(m_socketPath);
+    const QString parentDir = fi.absolutePath();
+    if (!QDir().mkpath(parentDir)) {
+        m_lastError = QStringLiteral("cannot create socket directory: %1").arg(parentDir);
+        return false;
+    }
+    ::chmod(QFile::encodeName(parentDir).constData(), 0700);
+
+    const QByteArray encoded = QFile::encodeName(m_socketPath);
+    sockaddr_un addr{};
+    if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) {
+        m_lastError = QStringLiteral("socket path exceeds AF_UNIX limit (%1 bytes)").arg(encoded.size());
+        return false;
+    }
+
+    if (QFileInfo::exists(m_socketPath)) {
+        if (isSocketAlive(m_socketPath)) {
+            m_lastError = QStringLiteral("cortlandd is already listening on %1").arg(m_socketPath);
+            return false;
+        }
+        ::unlink(encoded.constData());
+    }
+
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        m_lastError = QStringLiteral("socket() failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
+
+    const mode_t oldMask = ::umask(0077);
+    const int bindRc = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int bindErr = errno;
+    ::umask(oldMask);
+    if (bindRc < 0) {
+        ::close(fd);
+        m_lastError = QStringLiteral("bind(%1) failed: %2").arg(m_socketPath, QString::fromLocal8Bit(std::strerror(bindErr)));
+        return false;
+    }
+    ::chmod(encoded.constData(), 0600);
+
+    if (::listen(fd, 64) < 0) {
+        const int listenErr = errno;
+        ::close(fd);
+        ::unlink(encoded.constData());
+        m_lastError = QStringLiteral("listen() failed: %1").arg(QString::fromLocal8Bit(std::strerror(listenErr)));
+        return false;
+    }
+
+    m_listenFd = fd;
+    m_acceptNotifier = new QSocketNotifier(m_listenFd, QSocketNotifier::Read, this);
+    connect(m_acceptNotifier, &QSocketNotifier::activated, this, &DaemonServer::onAccept);
+    updateIdleTimer();
+    logMessage(QStringLiteral("cortlandd"),
+               QStringLiteral("listening on %1 (proto v%2, build %3)")
+                   .arg(m_socketPath)
+                   .arg(m_protocolVersion)
+                   .arg(m_buildId));
+    return true;
+}
+
+bool DaemonServer::takeoverAndListen() {
+    const QByteArray encoded = QFile::encodeName(m_socketPath);
+    sockaddr_un addr{};
+    if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) {
+        m_lastError = QStringLiteral("socket path exceeds AF_UNIX limit (%1 bytes)").arg(encoded.size());
+        return false;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        m_lastError = QStringLiteral("socket() failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return false;
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0) {
+        const int err = errno;
+        ::close(fd);
+        if (err == ENOENT || err == ECONNREFUSED) {
+            // No live daemon at socket path: proceed with normal listen().
+            return listen();
+        }
+        m_lastError = QStringLiteral("takeover connect(%1) failed: %2")
+                          .arg(m_socketPath, QString::fromLocal8Bit(std::strerror(err)));
+        logMessage(QStringLiteral("cortlandd"), m_lastError);
+        return false;
+    }
+
+    struct StagedSession {
+        QString id;
+        pid_t pid = -1;
+        int masterFd = -1;
+        int pidfd = -1;
+        bool exited = false;
+        int exitCode = -1;
+        qint64 exitedAtMs = 0;
+        qint64 createdAtMs = 0;
+        QString spawnCwd;
+        QJsonObject meta;
+        int lastCols = 80;
+        int lastRows = 24;
+        int lastPixelWidth = 0;
+        int lastPixelHeight = 0;
+        qsizetype replayCapacity = kDefaultReplayCapacity;
+        QByteArray replayData;
+    };
+    QList<StagedSession> staged;
+    auto closeStagedFds = [&staged] {
+        for (StagedSession& st : staged) {
+            if (st.masterFd >= 0) {
+                ::close(st.masterFd);
+                st.masterFd = -1;
+            }
+            if (st.pidfd >= 0) {
+                ::close(st.pidfd);
+                st.pidfd = -1;
+            }
+        }
+    };
+
+    auto fail = [&](const QString& reason) -> bool {
+        m_lastError = reason;
+        logMessage(QStringLiteral("cortlandd"), QStringLiteral("takeover failed: %1").arg(reason));
+        ::close(fd);
+        closeStagedFds();
+        return false;
+    };
+
+    // 1. Handshake
+    const QByteArray hello = encodeHello(m_protocolVersion);
+    if (!writeAllFd(fd, hello.constData(), hello.size(), 3000)) return fail(QStringLiteral("failed to send Hello"));
+    Frame ack;
+    if (!readFrameExactFd(fd, ack, 3000) || ack.type != FrameType::HelloAck)
+        return fail(QStringLiteral("did not receive HelloAck"));
+    uint32_t oldVersion = 0;
+    bool ok = false;
+    QString hsErr, oldBuildId;
+    if (!decodeHelloAck(ack.payload, oldVersion, ok, hsErr, &oldBuildId))
+        return fail(QStringLiteral("malformed HelloAck"));
+    if (!ok || oldVersion < 2) {
+        return fail(QStringLiteral("cannot take over legacy cortlandd v%1 (%2)")
+                        .arg(oldVersion)
+                        .arg(hsErr.isEmpty() ? QStringLiteral("no handoff support") : hsErr));
+    }
+
+    logMessage(QStringLiteral("cortlandd"),
+               QStringLiteral("requesting handoff from build %1 -> %2 on %3")
+                   .arg(oldBuildId, m_buildId, m_socketPath));
+
+    // 2. Request handoff
+    const QByteArray req = encodeJsonFrame(FrameType::HandoffRequest, {{QStringLiteral("buildId"), m_buildId}});
+    if (!writeAllFd(fd, req.constData(), req.size(), 3000)) return fail(QStringLiteral("failed to send HandoffRequest"));
+
+    Frame begin;
+    if (!readFrameExactFd(fd, begin, 5000) || begin.type != FrameType::HandoffBegin)
+        return fail(QStringLiteral("did not receive HandoffBegin"));
+    const QJsonObject beginObj = QJsonDocument::fromJson(begin.payload).object();
+    if (!beginObj.value(QStringLiteral("ok")).toBool(false))
+        return fail(beginObj.value(QStringLiteral("error")).toString(QStringLiteral("handoff rejected")));
+    const int expectedSessions = beginObj.value(QStringLiteral("sessionCount")).toInt(0);
+
+    // 3. Receive each session's metadata, fds (SCM_RIGHTS), and replay buffer
+    staged.reserve(expectedSessions);
+    for (int i = 0; i < expectedSessions; ++i) {
+        Frame sFrame;
+        if (!readFrameExactFd(fd, sFrame, 5000) || sFrame.type != FrameType::HandoffSession)
+            return fail(QStringLiteral("expected HandoffSession #%1").arg(i));
+        const QJsonObject sObj = QJsonDocument::fromJson(sFrame.payload).object();
+        StagedSession st;
+        st.id = sObj.value(QStringLiteral("sessionId")).toString();
+        if (st.id.isEmpty()) return fail(QStringLiteral("empty sessionId in HandoffSession"));
+        st.pid = pid_t(sObj.value(QStringLiteral("pid")).toInteger(-1));
+        st.exited = sObj.value(QStringLiteral("exited")).toBool(false);
+        st.exitCode = sObj.value(QStringLiteral("exitCode")).toInt(-1);
+        st.exitedAtMs = qint64(sObj.value(QStringLiteral("exitedAtMs")).toInteger(0));
+        st.createdAtMs = qint64(sObj.value(QStringLiteral("createdAtMs")).toInteger(0));
+        st.spawnCwd = sObj.value(QStringLiteral("spawnCwd")).toString();
+        if (sObj.value(QStringLiteral("meta")).isObject()) st.meta = sObj.value(QStringLiteral("meta")).toObject();
+        st.lastCols = std::max(1, sObj.value(QStringLiteral("lastCols")).toInt(80));
+        st.lastRows = std::max(1, sObj.value(QStringLiteral("lastRows")).toInt(24));
+        st.lastPixelWidth = std::max(0, sObj.value(QStringLiteral("lastPixelWidth")).toInt(0));
+        st.lastPixelHeight = std::max(0, sObj.value(QStringLiteral("lastPixelHeight")).toInt(0));
+        st.replayCapacity = qsizetype(std::max<qint64>(0, sObj.value(QStringLiteral("replayCapacity")).toInteger(m_defaultReplayCapacity)));
+        const qsizetype replayBytes = qsizetype(std::max<qint64>(0, sObj.value(QStringLiteral("replayBytes")).toInteger(0)));
+        const int fdCount = sObj.value(QStringLiteral("fdCount")).toInt(0);
+        const bool hasMaster = sObj.value(QStringLiteral("hasMasterFd")).toBool(false);
+        const bool hasPidFd = sObj.value(QStringLiteral("hasPidFd")).toBool(false);
+
+        if (fdCount > 0) {
+            int fds[4] = {-1, -1, -1, -1};
+            if (!recvFds(fd, fds, fdCount, 5000))
+                return fail(QStringLiteral("failed to receive %1 fds for session %2").arg(fdCount).arg(st.id));
+            int idx = 0;
+            if (hasMaster && idx < fdCount) st.masterFd = fds[idx++];
+            if (hasPidFd && idx < fdCount) st.pidfd = fds[idx++];
+            while (idx < fdCount) {
+                if (fds[idx] >= 0) ::close(fds[idx]);
+                ++idx;
+            }
+        }
+
+        st.replayData.reserve(replayBytes);
+        while (st.replayData.size() < replayBytes) {
+            Frame rFrame;
+            if (!readFrameExactFd(fd, rFrame, 5000) || rFrame.type != FrameType::HandoffReplay) {
+                if (st.masterFd >= 0) ::close(st.masterFd);
+                if (st.pidfd >= 0) ::close(st.pidfd);
+                return fail(QStringLiteral("failed to read HandoffReplay for session %1").arg(st.id));
+            }
+            st.replayData.append(rFrame.payload);
+        }
+        staged.append(std::move(st));
+    }
+
+    Frame endFrame;
+    if (!readFrameExactFd(fd, endFrame, 5000) || endFrame.type != FrameType::HandoffEnd)
+        return fail(QStringLiteral("did not receive HandoffEnd"));
+
+    // 4. Commit: old daemon will unlink m_socketPath, release all PTYs, and reply HandoffAck.
+    const QByteArray commit = encodeFrame(FrameType::HandoffCommit);
+    if (!writeAllFd(fd, commit.constData(), commit.size(), 5000))
+        return fail(QStringLiteral("failed to send HandoffCommit"));
+
+    Frame commitAck;
+    if (!readFrameExactFd(fd, commitAck, 5000) || commitAck.type != FrameType::HandoffAck)
+        return fail(QStringLiteral("did not receive HandoffAck"));
+    const QJsonObject commitObj = QJsonDocument::fromJson(commitAck.payload).object();
+    if (!commitObj.value(QStringLiteral("ok")).toBool(false))
+        return fail(commitObj.value(QStringLiteral("error")).toString(QStringLiteral("HandoffCommit rejected")));
+    ::close(fd);
+
+    // 5. Bind the socket path immediately (old daemon already unlinked it before HandoffAck).
+    bool bound = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (listen()) {
+            bound = true;
+            break;
+        }
+        ::usleep(10000);
+    }
+    if (!bound) {
+        closeStagedFds();
+        logMessage(QStringLiteral("cortlandd"), QStringLiteral("takeover listen failed: %1").arg(m_lastError));
+        return false;
+    }
+
+    // 6. Activate all adopted sessions.
+    for (StagedSession& st : staged) {
+        auto* session = new DaemonSession(st.replayCapacity);
+        session->id = st.id;
+        session->spawnCwd = st.spawnCwd;
+        session->meta = st.meta;
+        session->createdAtMs = st.createdAtMs;
+        session->lastCols = st.lastCols;
+        session->lastRows = st.lastRows;
+        session->lastPixelWidth = st.lastPixelWidth;
+        session->lastPixelHeight = st.lastPixelHeight;
+        session->exited = st.exited;
+        session->exitCode = st.exitCode;
+        session->exitedAtMs = st.exitedAtMs;
+        if (!st.replayData.isEmpty()) session->replay.append(st.replayData);
+
+        if (!st.exited && st.masterFd >= 0 && st.pid > 0) {
+            session->pty = new Pty(this);
+            const QString sid = st.id;
+            connect(session->pty, &PtyBackend::output, this, [this, sid](const QByteArray& data) {
+                onSessionOutput(sid, data);
+            });
+            connect(session->pty, &PtyBackend::finished, this, [this, sid](int exitCode) {
+                onSessionExited(sid, exitCode);
+            });
+            if (!session->pty->adopt(st.masterFd, st.pidfd, st.pid)) {
+                ::close(st.masterFd);
+                if (st.pidfd >= 0) ::close(st.pidfd);
+                delete session->pty;
+                session->pty = nullptr;
+                session->exited = true;
+                session->exitCode = -1;
+                session->exitedAtMs = QDateTime::currentMSecsSinceEpoch();
+            }
+            st.masterFd = -1;
+            st.pidfd = -1;
+        } else {
+            if (st.masterFd >= 0) {
+                ::close(st.masterFd);
+                st.masterFd = -1;
+            }
+            if (st.pidfd >= 0) {
+                ::close(st.pidfd);
+                st.pidfd = -1;
+            }
+        }
+        m_sessions.insert(session->id, session);
+    }
+
+    pruneExitedSessions();
+    scheduleExitedPrune();
+    updateIdleTimer();
+    logMessage(QStringLiteral("cortlandd"),
+               QStringLiteral("takeover complete: adopted %1 sessions on %2").arg(m_sessions.size()).arg(m_socketPath));
+    return true;
+}
+
+void DaemonServer::close() {
+    m_idleTimer.stop();
+    m_exitedPruneTimer.stop();
+    if (m_acceptNotifier) {
+        m_acceptNotifier->setEnabled(false);
+        delete m_acceptNotifier;
+        m_acceptNotifier = nullptr;
+    }
+    const QList<DaemonClient*> clients = m_clients.values();
+    m_clients.clear();
+    for (DaemonClient* c : clients) {
+        c->disconnect(this);
+        c->closeNow();
+        delete c;
+    }
+    const QList<QString> ids = m_sessions.keys();
+    for (const QString& id : ids) destroySession(id, true);
+    if (m_listenFd >= 0) {
+        ::close(m_listenFd);
+        m_listenFd = -1;
+        ::unlink(QFile::encodeName(m_socketPath).constData());
+    }
+}
+
+void DaemonServer::onAccept() {
+    while (m_listenFd >= 0) {
+        const int cfd = ::accept4(m_listenFd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        auto* client = new DaemonClient(cfd, this);
+        m_clients.insert(client);
+        connect(client, &DaemonClient::frameReceived, this, &DaemonServer::onFrame);
+        connect(client, &DaemonClient::disconnected, this, &DaemonServer::onClientDisconnected);
+        updateIdleTimer();
+    }
+}
+
+void DaemonServer::onClientDisconnected(DaemonClient* client) {
+    if (!m_clients.remove(client)) return;
+    const QString sid = client->attachedSessionId();
+    if (!sid.isEmpty()) {
+        if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->attached == client) s->attached = nullptr;
+    }
+    client->deleteLater();
+    updateIdleTimer();
+}
+
+void DaemonServer::onFrame(DaemonClient* client, Frame frame) {
+    if (frame.type == FrameType::Hello) {
+        handleHello(client, frame.payload);
+        return;
+    }
+    if (!client->handshaked()) {
+        client->sendFrame(FrameType::Error, QByteArrayLiteral("handshake required"));
+        client->closeWhenFlushed();
+        return;
+    }
+    switch (frame.type) {
+    case FrameType::Spawn: handleSpawn(client, frame.payload); break;
+    case FrameType::Attach: handleAttach(client, frame.payload); break;
+    case FrameType::Input: handleInput(client, frame.payload); break;
+    case FrameType::Resize: handleResize(client, frame.payload); break;
+    case FrameType::Kill: handleKill(client, frame.payload); break;
+    case FrameType::KillAll: handleKillAll(client); break;
+    case FrameType::List: handleList(client); break;
+    case FrameType::HandoffRequest: handleHandoffRequest(client, frame.payload); break;
+    default:
+        client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
+        break;
+    }
+}
+
+void DaemonServer::handleHello(DaemonClient* client, const QByteArray& payload) {
+    uint32_t clientVersion = 0;
+    if (!decodeHello(payload, clientVersion)) {
+        client->sendRaw(encodeHelloAck(m_protocolVersion, false, QStringLiteral("malformed Hello frame")));
+        client->closeWhenFlushed();
+        return;
+    }
+    if (clientVersion < kMinProtocolVersion || clientVersion > m_protocolVersion) {
+        const QString msg = QStringLiteral("protocol version mismatch: client v%1, cortlandd v%2")
+                                .arg(clientVersion)
+                                .arg(m_protocolVersion);
+        client->sendRaw(encodeHelloAck(m_protocolVersion, false, msg));
+        client->closeWhenFlushed();
+        return;
+    }
+    client->setHandshaked(true);
+    client->sendRaw(encodeHelloAck(m_protocolVersion, true, {}, m_buildId));
+}
+
+void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) {
+    const QJsonDocument doc = QJsonDocument::fromJson(payload);
+    if (!doc.isObject()) {
+        client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("invalid spawn JSON")}});
+        return;
+    }
+    const QJsonObject obj = doc.object();
+    QString sessionId = obj.value(QStringLiteral("sessionId")).toString().trimmed();
+    if (sessionId.isEmpty() || m_sessions.contains(sessionId)) sessionId = generateSessionId();
+
+    const QString program = obj.value(QStringLiteral("program")).toString();
+    QStringList args;
+    for (const QJsonValue& v : obj.value(QStringLiteral("args")).toArray()) args << v.toString();
+    const QString cwd = obj.value(QStringLiteral("cwd")).toString();
+    QStringList env;
+    for (const QJsonValue& v : obj.value(QStringLiteral("env")).toArray()) env << v.toString();
+    const int cols = std::max(1, obj.value(QStringLiteral("cols")).toInt(80));
+    const int rows = std::max(1, obj.value(QStringLiteral("rows")).toInt(24));
+    const int pixelWidth = std::max(0, obj.value(QStringLiteral("pixelWidth")).toInt(0));
+    const int pixelHeight = std::max(0, obj.value(QStringLiteral("pixelHeight")).toInt(0));
+    const bool scopedToSelf = obj.value(QStringLiteral("scopedToSelf")).toBool(false);
+    const bool replaceEnv = obj.value(QStringLiteral("replaceEnv")).toBool(false);
+    const qsizetype replayCap = obj.contains(QStringLiteral("replayCapacity"))
+                                    ? qsizetype(std::max<qint64>(0, obj.value(QStringLiteral("replayCapacity")).toInteger(m_defaultReplayCapacity)))
+                                    : m_defaultReplayCapacity;
+
+    auto* session = new DaemonSession(replayCap);
+    session->id = sessionId;
+    session->spawnCwd = cwd;
+    if (obj.value(QStringLiteral("meta")).isObject()) {
+        session->meta = obj.value(QStringLiteral("meta")).toObject();
+    }
+    session->createdAtMs = QDateTime::currentMSecsSinceEpoch();
+    session->lastCols = cols;
+    session->lastRows = rows;
+    session->lastPixelWidth = pixelWidth;
+    session->lastPixelHeight = pixelHeight;
+    session->pty = new Pty(this);
+    session->pty->setScopedToSelf(scopedToSelf);
+    session->pty->setReplaceEnvironment(replaceEnv);
+
+    connect(session->pty, &PtyBackend::output, this, [this, sessionId](const QByteArray& data) {
+        onSessionOutput(sessionId, data);
+    });
+    connect(session->pty, &PtyBackend::finished, this, [this, sessionId](int exitCode) {
+        onSessionExited(sessionId, exitCode);
+    });
+
+    if (!session->pty->start(program, args, cwd, env, cols, rows, pixelWidth, pixelHeight)) {
+        delete session;
+        client->sendJson(FrameType::Spawned, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("failed to start PTY")}});
+        return;
+    }
+
+    // Detach any previously attached session on this client connection.
+    const QString prev = client->attachedSessionId();
+    if (!prev.isEmpty()) {
+        if (DaemonSession* old = m_sessions.value(prev, nullptr); old && old->attached == client) old->attached = nullptr;
+    }
+    session->attached = client;
+    client->setAttachedSessionId(sessionId);
+    m_sessions.insert(sessionId, session);
+    updateIdleTimer();
+
+    client->sendJson(FrameType::Spawned, {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("sessionId"), sessionId},
+        {QStringLiteral("pid"), qint64(session->pty->pid())},
+    });
+}
+
+void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload) {
+    const QJsonDocument doc = QJsonDocument::fromJson(payload);
+    if (!doc.isObject()) {
+        client->sendJson(FrameType::Attached, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("invalid attach JSON")}});
+        return;
+    }
+    const QJsonObject obj = doc.object();
+    const QString sessionId = obj.value(QStringLiteral("sessionId")).toString().trimmed();
+    DaemonSession* session = m_sessions.value(sessionId, nullptr);
+    if (!session) {
+        client->sendJson(FrameType::Attached, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("session not found")}});
+        return;
+    }
+
+    // Detach any previous client attached to this session (milestone 1: single client).
+    if (session->attached && session->attached != client) {
+        session->attached->setAttachedSessionId({});
+    }
+    const QString prev = client->attachedSessionId();
+    if (!prev.isEmpty() && prev != sessionId) {
+        if (DaemonSession* old = m_sessions.value(prev, nullptr); old && old->attached == client) old->attached = nullptr;
+    }
+    session->attached = client;
+    client->setAttachedSessionId(sessionId);
+
+    const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
+    const QByteArray replay = sendReplay ? session->replay.snapshot() : QByteArray();
+    if (session->exited) {
+        // Detached session already exited: deliver its replay and final exit
+        // code, then discard it so the user sees what happened while away.
+        client->sendJson(FrameType::Attached, {
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("sessionId"), session->id},
+            {QStringLiteral("pid"), qint64(0)},
+            {QStringLiteral("exited"), true},
+            {QStringLiteral("exitCode"), session->exitCode},
+            {QStringLiteral("replayBytes"), qint64(replay.size())},
+        });
+        for (qsizetype off = 0; off < replay.size(); off += kReplayChunkSize) {
+            const qsizetype chunkLen = std::min(kReplayChunkSize, replay.size() - off);
+            client->sendRaw(encodeFrame(FrameType::Output, replay.constData() + off, chunkLen));
+        }
+        client->sendFrame(FrameType::ReplayDone);
+        client->sendRaw(encodeExited(session->exitCode));
+        client->setAttachedSessionId({});
+        destroySession(session->id, false);
+        return;
+    }
+
+    client->sendJson(FrameType::Attached, {
+        {QStringLiteral("ok"), true},
+        {QStringLiteral("sessionId"), session->id},
+        {QStringLiteral("pid"), qint64(session->pty->pid())},
+        {QStringLiteral("exited"), false},
+        {QStringLiteral("exitCode"), 0},
+        {QStringLiteral("replayBytes"), qint64(replay.size())},
+    });
+
+    // Stream retained raw PTY output in bounded chunks, then ReplayDone.
+    for (qsizetype off = 0; off < replay.size(); off += kReplayChunkSize) {
+        const qsizetype chunkLen = std::min(kReplayChunkSize, replay.size() - off);
+        client->sendRaw(encodeFrame(FrameType::Output, replay.constData() + off, chunkLen));
+    }
+    client->sendFrame(FrameType::ReplayDone);
+
+    // Apply client size and ensure full-screen TUIs redraw (SIGWINCH even if
+    // dimensions did not change, since TIOCSWINSZ is a no-op when equal).
+    const int cols = obj.value(QStringLiteral("cols")).toInt(session->lastCols);
+    const int rows = obj.value(QStringLiteral("rows")).toInt(session->lastRows);
+    const int pixelWidth = obj.value(QStringLiteral("pixelWidth")).toInt(session->lastPixelWidth);
+    const int pixelHeight = obj.value(QStringLiteral("pixelHeight")).toInt(session->lastPixelHeight);
+    if (cols > 0 && rows > 0) {
+        const bool same = cols == session->lastCols && rows == session->lastRows &&
+                          pixelWidth == session->lastPixelWidth && pixelHeight == session->lastPixelHeight;
+        session->lastCols = cols;
+        session->lastRows = rows;
+        session->lastPixelWidth = pixelWidth;
+        session->lastPixelHeight = pixelHeight;
+        session->pty->resize(cols, rows, pixelWidth, pixelHeight);
+        if (same) session->pty->sendWinch();
+    }
+}
+
+void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) {
+    const QString sid = client->attachedSessionId();
+    if (sid.isEmpty() || payload.isEmpty()) return;
+    if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) s->pty->write(payload);
+}
+
+void DaemonServer::handleResize(DaemonClient* client, const QByteArray& payload) {
+    const QString sid = client->attachedSessionId();
+    if (sid.isEmpty()) return;
+    int cols = 0, rows = 0, pxW = 0, pxH = 0;
+    if (!decodeResize(payload, cols, rows, pxW, pxH)) return;
+    if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty && cols > 0 && rows > 0) {
+        s->lastCols = cols;
+        s->lastRows = rows;
+        s->lastPixelWidth = pxW;
+        s->lastPixelHeight = pxH;
+        s->pty->resize(cols, rows, pxW, pxH);
+    }
+}
+
+void DaemonServer::handleKill(DaemonClient* client, const QByteArray& payload) {
+    const QString sid = payload.isEmpty() ? client->attachedSessionId() : QString::fromUtf8(payload).trimmed();
+    const bool existed = !sid.isEmpty() && m_sessions.contains(sid);
+    if (existed) destroySession(sid, true);
+    client->sendJson(FrameType::Ack, {{QStringLiteral("ok"), true}, {QStringLiteral("killed"), existed ? 1 : 0}});
+}
+
+void DaemonServer::handleKillAll(DaemonClient* client) {
+    const QList<QString> ids = m_sessions.keys();
+    for (const QString& id : ids) destroySession(id, true);
+    client->sendJson(FrameType::Ack, {{QStringLiteral("ok"), true}, {QStringLiteral("killed"), int(ids.size())}});
+}
+
+void DaemonServer::handleList(DaemonClient* client) {
+    QList<const DaemonSession*> ordered;
+    ordered.reserve(m_sessions.size());
+    for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it) ordered << it.value();
+    std::stable_sort(ordered.begin(), ordered.end(), [](const DaemonSession* a, const DaemonSession* b) {
+        if (a->createdAtMs != b->createdAtMs) return a->createdAtMs < b->createdAtMs;
+        return a->id < b->id;
+    });
+
+    QJsonArray arr;
+    for (const DaemonSession* s : ordered) {
+        const pid_t pid = s->pty ? s->pty->pid() : 0;
+        const pid_t fgPgrp = s->pty ? s->pty->foregroundPgrp() : -1;
+        const bool isCmd = !s->meta.value(QStringLiteral("command")).toString().isEmpty() ||
+                           !s->meta.value(QStringLiteral("argv")).toArray().isEmpty();
+        const bool busy = !s->exited && ptyutil::isProcessBusy(pid, fgPgrp, isCmd);
+
+        QString cwd;
+        if (!s->exited && s->pty) cwd = s->pty->foregroundWorkingDirectory();
+        if (cwd.isEmpty()) cwd = s->meta.value(QStringLiteral("cwd")).toString();
+        if (cwd.isEmpty()) cwd = s->spawnCwd;
+
+        QJsonObject entry{
+            {QStringLiteral("sessionId"), s->id},
+            {QStringLiteral("pid"), qint64(pid)},
+            {QStringLiteral("attached"), s->attached != nullptr},
+            {QStringLiteral("exited"), s->exited},
+            {QStringLiteral("exitCode"), s->exitCode},
+            {QStringLiteral("replayBytes"), qint64(s->replay.size())},
+            {QStringLiteral("busy"), busy},
+        };
+        if (!cwd.isEmpty()) entry[QStringLiteral("cwd")] = cwd;
+        if (!s->meta.isEmpty()) entry[QStringLiteral("meta")] = s->meta;
+        arr.append(entry);
+    }
+    client->sendJson(FrameType::SessionList, {{QStringLiteral("sessions"), arr}});
+}
+
+void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& payload) {
+    if (m_handoffInProgress) {
+        client->sendJson(FrameType::HandoffBegin,
+                         {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("handoff already in progress")}});
+        client->closeWhenFlushed();
+        return;
+    }
+    m_handoffInProgress = true;
+    const QString peerBuild = QJsonDocument::fromJson(payload).object().value(QStringLiteral("buildId")).toString();
+    logMessage(QStringLiteral("cortlandd"),
+               QStringLiteral("starting handoff of %1 sessions to build %2").arg(m_sessions.size()).arg(peerBuild));
+
+    client->flushSync(2000);
+    client->detachForRawIO();
+    const int hfd = client->fd();
+
+    auto abortHandoff = [&](const QString& reason) {
+        logMessage(QStringLiteral("cortlandd"), QStringLiteral("handoff aborted (%1); keeping %2 sessions")
+                                                    .arg(reason)
+                                                    .arg(m_sessions.size()));
+        m_handoffInProgress = false;
+        client->closeNow();
+    };
+
+    if (hfd < 0) {
+        abortHandoff(QStringLiteral("client closed"));
+        return;
+    }
+
+    QList<DaemonSession*> ordered;
+    ordered.reserve(m_sessions.size());
+    for (auto it = m_sessions.cbegin(); it != m_sessions.cend(); ++it) ordered << it.value();
+    std::stable_sort(ordered.begin(), ordered.end(), [](const DaemonSession* a, const DaemonSession* b) {
+        if (a->createdAtMs != b->createdAtMs) return a->createdAtMs < b->createdAtMs;
+        return a->id < b->id;
+    });
+
+    const QByteArray begin =
+        encodeJsonFrame(FrameType::HandoffBegin,
+                        {{QStringLiteral("ok"), true}, {QStringLiteral("sessionCount"), int(ordered.size())}});
+    if (!writeAllFd(hfd, begin.constData(), begin.size(), 5000)) {
+        abortHandoff(QStringLiteral("failed to send HandoffBegin"));
+        return;
+    }
+
+    for (DaemonSession* s : ordered) {
+        const QByteArray replay = s->replay.snapshot();
+        const bool live = !s->exited && s->pty && s->pty->fd() >= 0;
+        const int masterFd = live ? s->pty->fd() : -1;
+        const int pidfd = live ? s->pty->pidfd() : -1;
+        int fds[2];
+        int fdCount = 0;
+        if (masterFd >= 0) fds[fdCount++] = masterFd;
+        if (pidfd >= 0) fds[fdCount++] = pidfd;
+
+        QJsonObject sObj{
+            {QStringLiteral("sessionId"), s->id},
+            {QStringLiteral("pid"), qint64(live ? s->pty->pid() : 0)},
+            {QStringLiteral("exited"), s->exited},
+            {QStringLiteral("exitCode"), s->exitCode},
+            {QStringLiteral("exitedAtMs"), s->exitedAtMs},
+            {QStringLiteral("createdAtMs"), s->createdAtMs},
+            {QStringLiteral("spawnCwd"), s->spawnCwd},
+            {QStringLiteral("lastCols"), s->lastCols},
+            {QStringLiteral("lastRows"), s->lastRows},
+            {QStringLiteral("lastPixelWidth"), s->lastPixelWidth},
+            {QStringLiteral("lastPixelHeight"), s->lastPixelHeight},
+            {QStringLiteral("replayCapacity"), qint64(s->replay.capacity())},
+            {QStringLiteral("replayBytes"), qint64(replay.size())},
+            {QStringLiteral("fdCount"), fdCount},
+            {QStringLiteral("hasMasterFd"), masterFd >= 0},
+            {QStringLiteral("hasPidFd"), pidfd >= 0},
+        };
+        if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
+
+        const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
+        if (!writeAllFd(hfd, sFrame.constData(), sFrame.size(), 5000)) {
+            abortHandoff(QStringLiteral("failed to send HandoffSession %1").arg(s->id));
+            return;
+        }
+        if (fdCount > 0 && !sendFds(hfd, fds, fdCount, 5000)) {
+            abortHandoff(QStringLiteral("failed to send SCM_RIGHTS fds for %1").arg(s->id));
+            return;
+        }
+        for (qsizetype off = 0; off < replay.size(); off += kReplayChunkSize) {
+            const qsizetype chunkLen = std::min(kReplayChunkSize, replay.size() - off);
+            const QByteArray rFrame = encodeFrame(FrameType::HandoffReplay, replay.constData() + off, chunkLen);
+            if (!writeAllFd(hfd, rFrame.constData(), rFrame.size(), 5000)) {
+                abortHandoff(QStringLiteral("failed to send HandoffReplay for %1").arg(s->id));
+                return;
+            }
+        }
+    }
+
+    const QByteArray endFrame = encodeFrame(FrameType::HandoffEnd);
+    if (!writeAllFd(hfd, endFrame.constData(), endFrame.size(), 5000)) {
+        abortHandoff(QStringLiteral("failed to send HandoffEnd"));
+        return;
+    }
+
+    // Wait for HandoffCommit before releasing anything!
+    Frame commit;
+    if (!readFrameExactFd(hfd, commit, 5000) || commit.type != FrameType::HandoffCommit) {
+        abortHandoff(QStringLiteral("did not receive HandoffCommit"));
+        return;
+    }
+
+    // Point of no return: stop accepting new connections and unlink socket first
+    // so the new daemon can immediately bind m_socketPath upon receiving HandoffAck.
+    m_idleTimer.stop();
+    m_exitedPruneTimer.stop();
+    if (m_acceptNotifier) {
+        m_acceptNotifier->setEnabled(false);
+        delete m_acceptNotifier;
+        m_acceptNotifier = nullptr;
+    }
+    if (m_listenFd >= 0) {
+        ::close(m_listenFd);
+        m_listenFd = -1;
+        ::unlink(QFile::encodeName(m_socketPath).constData());
+    }
+
+    // Disconnect all other attached clients so they transparently reconnect to the new daemon.
+    const QList<DaemonClient*> others = m_clients.values();
+    for (DaemonClient* other : others) {
+        if (other == client) continue;
+        m_clients.remove(other);
+        other->disconnect(this);
+        other->closeNow();
+        delete other;
+    }
+
+    // Release every session's PTY without killing children.
+    const QList<DaemonSession*> sessions = m_sessions.values();
+    m_sessions.clear();
+    for (DaemonSession* s : sessions) {
+        s->attached = nullptr;
+        if (s->pty) {
+            s->pty->disconnect();
+            s->pty->release();
+        }
+        delete s;
+    }
+
+    const QByteArray ackFrame = encodeJsonFrame(FrameType::HandoffAck, {{QStringLiteral("ok"), true}});
+    writeAllFd(hfd, ackFrame.constData(), ackFrame.size(), 3000);
+    m_handoffInProgress = false;
+    client->closeNow();
+
+    logMessage(QStringLiteral("cortlandd"),
+               QStringLiteral("handoff complete; exiting old daemon (build %1)").arg(m_buildId));
+    emit handoffComplete();
+}
+
+void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& data) {
+    DaemonSession* s = m_sessions.value(sessionId, nullptr);
+    if (!s || data.isEmpty()) return;
+    s->replay.append(data);
+    if (s->attached && !s->attached->isClosed()) {
+        s->attached->sendFrame(FrameType::Output, data);
+    }
+}
+
+void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
+    DaemonSession* s = m_sessions.value(sessionId, nullptr);
+    if (!s) return;
+    if (s->attached && !s->attached->isClosed()) {
+        s->attached->sendRaw(encodeExited(exitCode));
+        s->attached->setAttachedSessionId({});
+        destroySession(sessionId, false);
+        return;
+    }
+    // No client attached: retain the replay buffer and exit code (bounded by
+    // TTL and cap) so a relaunched window can inspect the final output and
+    // exit status instead of spawning a fresh shell.
+    if (m_exitedRetentionMs <= 0 || m_maxRetainedExited <= 0) {
+        destroySession(sessionId, false);
+        return;
+    }
+    s->exited = true;
+    s->exitCode = exitCode;
+    s->exitedAtMs = QDateTime::currentMSecsSinceEpoch();
+    if (s->pty) {
+        s->pty->disconnect();
+        delete s->pty;
+        s->pty = nullptr;
+    }
+    pruneExitedSessions();
+    scheduleExitedPrune();
+    updateIdleTimer();
+}
+
+void DaemonServer::pruneExitedSessions() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QList<DaemonSession*> exited;
+    for (DaemonSession* s : m_sessions) {
+        if (s->exited) exited << s;
+    }
+    std::sort(exited.begin(), exited.end(), [](const DaemonSession* a, const DaemonSession* b) {
+        return a->exitedAtMs < b->exitedAtMs;
+    });
+    QStringList toRemove;
+    for (DaemonSession* s : exited) {
+        if (now - s->exitedAtMs >= m_exitedRetentionMs) toRemove << s->id;
+    }
+    int remaining = int(exited.size()) - int(toRemove.size());
+    for (DaemonSession* s : exited) {
+        if (remaining <= m_maxRetainedExited) break;
+        if (toRemove.contains(s->id)) continue;
+        toRemove << s->id;
+        --remaining;
+    }
+    for (const QString& id : toRemove) destroySession(id, false);
+    scheduleExitedPrune();
+}
+
+void DaemonServer::scheduleExitedPrune() {
+    qint64 earliest = -1;
+    for (const DaemonSession* s : m_sessions) {
+        if (!s->exited) continue;
+        if (earliest < 0 || s->exitedAtMs < earliest) earliest = s->exitedAtMs;
+    }
+    if (earliest < 0) {
+        m_exitedPruneTimer.stop();
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 waitMs = std::max<qint64>(1, (earliest + m_exitedRetentionMs) - now);
+    m_exitedPruneTimer.start(int(std::min<qint64>(waitMs, INT_MAX)));
+}
+
+void DaemonServer::destroySession(const QString& sessionId, bool terminateProcess) {
+    DaemonSession* s = m_sessions.take(sessionId);
+    if (!s) return;
+    if (s->attached) {
+        if (s->attached->attachedSessionId() == sessionId) s->attached->setAttachedSessionId({});
+        s->attached = nullptr;
+    }
+    if (terminateProcess && s->pty) s->pty->terminate();
+    delete s;
+    updateIdleTimer();
+}
+
+void DaemonServer::updateIdleTimer() {
+    if (m_sessions.isEmpty() && m_clients.isEmpty()) {
+        if (m_idleTimeoutMs > 0 && !m_idleTimer.isActive()) m_idleTimer.start(m_idleTimeoutMs);
+    } else {
+        m_idleTimer.stop();
+    }
+}
+
+QString DaemonServer::generateSessionId() const {
+    for (int i = 0; i < 16; ++i) {
+        const QString id = QUuid::createUuid().toString(QUuid::Id128).left(16);
+        if (!m_sessions.contains(id)) return id;
+    }
+    return QUuid::createUuid().toString(QUuid::Id128);
+}
+
+} // namespace cortlandd

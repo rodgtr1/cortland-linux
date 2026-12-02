@@ -369,7 +369,7 @@ Dialog {
                         }
                         Check {
                             section: "behavior"; key: "confirm_close"; fallback: true
-                            text: qsTr("Confirm before closing tabs and panes that are running something")
+                            text: qsTr("Confirm before quitting or closing tabs and panes that are running something")
                         }
 
                         Heading { text: qsTr("Config file") }

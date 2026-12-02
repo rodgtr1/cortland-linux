@@ -1,5 +1,6 @@
 QT += core gui qml quick quickcontrols2 testlib dbus concurrent sql
 CONFIG += c++20 testcase
+include(../cortland_build_id.pri)
 # Tests build structs from just the fields a case is about.
 QMAKE_CXXFLAGS += -Wno-missing-field-initializers
 TARGET = cortland_tests
@@ -39,7 +40,10 @@ HEADERS += \
     ../src/terminalcore.h \
     ../src/droppaths.h \
     ../src/ipcserver.h \
+    ../src/ptybackend.h \
     ../src/ptyprocess.h \
+    ../src/daemonprotocol.h \
+    ../src/daemonpty.h \
     ../src/theme.h \
     ../src/translator.h \
     ../src/worktrees.h \
@@ -83,6 +87,7 @@ SOURCES += \
     ../src/droppaths.cpp \
     ../src/ipcserver.cpp \
     ../src/ptyprocess.cpp \
+    ../src/daemonpty.cpp \
     ../src/theme.cpp \
     ../src/translator.cpp \
     ../src/worktrees.cpp \

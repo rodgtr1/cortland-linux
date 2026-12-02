@@ -14,17 +14,22 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSocketNotifier>
 #include <QUrl>
 #include <QtConcurrent>
 #include <QtQml>
 #include <QtGui/private/qhighdpiscaling_p.h>
 #include <QResizeEvent>
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "agentinstaller.h"
 #include "approvals.h"
 #include "automation.h"
 #include "changesmodel.h"
 #include "config.h"
+#include "daemonpty.h"
 #include "desktop.h"
 #include "droppaths.h"
 #include "editor/editordocument.h"
@@ -69,6 +74,17 @@ static void writeApprovalModeFile(const QString& mode, const QString& name = QSt
     f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
     f.commit();
 }
+
+namespace {
+
+int g_sigPipe[2] = {-1, -1};
+
+void handleQuitSignal(int) {
+    const char b = 1;
+    [[maybe_unused]] const ssize_t ignored = ::write(g_sigPipe[1], &b, 1);
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     // GTK's accessibility bridge, loaded with the desktop's platform theme,
@@ -224,6 +240,7 @@ int main(int argc, char* argv[]) {
     }
     IpcServer server(socketPath);
     Automation::setSocketPath(server.path());
+    DaemonPty::setSocketPathOverride(cortlandd::resolveSocketPath(server.path()));
     QObject::connect(&server, &IpcServer::request, &automation, &Automation::handle);
     server.listen();
     // Sandboxed panes get this one, mounted where the real socket would be;
@@ -394,11 +411,25 @@ int main(int argc, char* argv[]) {
     if (engine.rootObjects().isEmpty())
         return 1;
 
+    if (::pipe2(g_sigPipe, O_NONBLOCK | O_CLOEXEC) == 0) {
+        auto* sigNotifier = new QSocketNotifier(g_sigPipe[0], QSocketNotifier::Read, &app);
+        QObject::connect(sigNotifier, &QSocketNotifier::activated, &app, [&] {
+            char buf[16];
+            while (::read(g_sigPipe[0], buf, sizeof buf) > 0) {}
+            app.quit();
+        });
+        ::signal(SIGTERM, handleQuitSignal);
+        ::signal(SIGINT, handleQuitSignal);
+    }
+
     if (parser.isSet(scriptOpt)) {
         QFile f(parser.value(scriptOpt));
         if (!f.open(QIODevice::ReadOnly)) qFatal("cannot read script %s", qPrintable(f.fileName()));
         auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
         new ScriptRunner(window, QString::fromUtf8(f.readAll()).split('\n'));
     }
-    return app.exec();
+    const int rc = app.exec();
+    if (g_sigPipe[0] >= 0) ::close(g_sigPipe[0]);
+    if (g_sigPipe[1] >= 0) ::close(g_sigPipe[1]);
+    return rc;
 }

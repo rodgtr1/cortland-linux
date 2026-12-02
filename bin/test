@@ -44,3 +44,9 @@ cd "$ROOT/build/api-tests"
 qmake6 "$ROOT/tests/api_tests.pro"
 make -j"$(nproc)"
 ./api_tests
+
+mkdir -p "$ROOT/build/daemon-tests"
+cd "$ROOT/build/daemon-tests"
+qmake6 "$ROOT/tests/daemon_tests.pro"
+make -j"$(nproc)"
+./daemon_tests

@@ -39,8 +39,9 @@ Item {
         return v.branch.length > 0 ? name + " (" + v.branch + ")" : name
     }
 
-    signal emptied()
-    signal paneFinished(string paneId)
+    signal emptied(bool userInitiated)
+    signal paneFinished(string paneId, bool userInitiated)
+    signal sessionDirty()
     // A file to open in the editor, at `line` (and `column`) when above 0.
     signal openFile(string path, int line, int column)
     // A pane's own close button (an editor's): the window asks first.
@@ -57,7 +58,7 @@ Item {
     // `sandbox`: {sandbox, sandboxNetwork, confine}; what's missing follows
     // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
     // pane gets exactly that workspace (TerminalView.sandboxConfine).
-    function addPane(paneId, cwd, command, argv, name, sandbox) {
+    function addPane(paneId, cwd, command, argv, name, sandbox, sessionId) {
         sandbox = sandbox || {}
         panes.append({ entryId: paneId, startDirectory: cwd || "", startCommand: command || "",
                        startArgv: JSON.stringify(argv || []), startName: name || "",
@@ -65,7 +66,8 @@ Item {
                                                     ? sandbox.confine : {}),
                        startSandbox: sandbox.sandbox !== undefined ? !!sandbox.sandbox : config.sandboxEnabled,
                        startSandboxNetwork: sandbox.sandboxNetwork !== undefined ? !!sandbox.sandboxNetwork
-                                                                                 : config.sandboxAllowNetwork })
+                                                                                 : config.sandboxAllowNetwork,
+                       startSessionId: sessionId || "" })
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
@@ -160,7 +162,9 @@ Item {
 
     function hasPane(paneId) { return paneLayout.panes(tree).indexOf(paneId) >= 0 }
 
-    function removePane(paneId) {
+    function removePane(paneId, userInitiated) {
+        const closing = views[paneId]
+        if (closing && closing.isTerminal) closing.closeSession()
         for (let i = 0; i < panes.count; ++i) {
             if (panes.get(i).entryId === paneId) {
                 panes.remove(i)
@@ -184,8 +188,9 @@ Item {
         const fallback = paneLayout.cycle(tree, paneId, -1)
         setView(paneId, null)
         tree = next
+        sessionDirty()
         if (paneLayout.count(next) === 0) {
-            emptied()
+            emptied(!!userInitiated)
             return
         }
         if (activePane === paneId) focusPane(fallback !== paneId ? fallback : paneLayout.panes(next)[0])
@@ -200,13 +205,39 @@ Item {
         focusPane(paneLayout.cycle(tree, activePane, step))
     }
 
-    function runningProcesses() {
+    function closeAllSessions() {
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isTerminal) v.closeSession()
+        }
+    }
+
+    function closeIdleSessions() {
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isTerminal && v.daemonBacked && !v.isBusySession())
+                v.closeSession()
+        }
+    }
+
+    function runningProcesses(skipDaemonBacked) {
         const out = []
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
-            if (v && v.hasRunningProcess()) out.push(v.foregroundProcess())
+            if (v && v.hasRunningProcess() && !(skipDaemonBacked && v.isTerminal && v.daemonBacked))
+                out.push(v.foregroundProcess())
         }
         return out
+    }
+
+    function runningDaemonCount() {
+        let count = 0
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isTerminal && v.daemonBacked && v.isBusySession())
+                ++count
+        }
+        return count
     }
 
     // Changes panes are not restored: they are left out of the saved tree.
@@ -225,6 +256,7 @@ Item {
                 continue
             }
             paneStates[id] = { cwd: v ? v.workingDirectory : "" }
+            if (v && v.daemonSessionId.length > 0) paneStates[id].sessionId = v.daemonSessionId
             if (v && v.paneName.length > 0) paneStates[id].name = v.paneName
             if (v && v.sandboxed) {
                 paneStates[id].sandbox = { sandbox: true, sandboxNetwork: v.sandboxAllowNetwork }
@@ -256,6 +288,7 @@ Item {
             required property bool startSandbox
             required property bool startSandboxNetwork
             required property string startConfine
+            required property string startSessionId
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             readonly property bool isTerminal: true
             // A task's lead and workers, and every pane in a split tab, get a
@@ -272,6 +305,7 @@ Item {
             paneId: entryId
             tabId: grid.tabId
             paneName: startName
+            daemonSessionId: startSessionId
             argv: JSON.parse(startArgv)
             sandboxed: startSandbox
             sandboxAllowNetwork: startSandboxNetwork
@@ -315,10 +349,13 @@ Item {
                 automation.acknowledgeFailure(entryId)
             }
             // A shell pane closes when its shell exits. A worker pane (started
-            // with a command) stays, so its output can still be read and
-            // its final "done" state observed; any key then closes it.
-            onFinished: if (!view.isWorkerPane) grid.paneFinished(entryId)
+            // with a command), a restored/reopened pane, or one that exited
+            // while detached or failed to attach stays open so its final output
+            // and exited state can be seen; any key closes it.
+            onDaemonSessionIdChanged: grid.sessionDirty()
+            onFinished: if (!view.staysOpenOnExit) grid.paneFinished(entryId, false)
             readonly property bool isWorkerPane: startArgv !== "[]"
+            readonly property bool staysOpenOnExit: isWorkerPane || reattachedExited || attachFailed || startSessionId.length > 0
             // Program output picks the link (an OSC 8 target can differ from
             // its text), so only web and mail links open without asking.
             onLinkActivated: (url) => {
@@ -328,7 +365,7 @@ Item {
             onFileActivated: (path, line, column) => grid.openFile(path, line, column)
 
             Rectangle {
-                visible: view.isWorkerPane && !view.running
+                visible: view.staysOpenOnExit && !view.running
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.margins: 8
@@ -344,12 +381,12 @@ Item {
                     font.pixelSize: 11
                 }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: grid.paneFinished(entryId) }
+                TapHandler { onTapped: grid.paneFinished(entryId, true) }
             }
             Keys.onPressed: (event) => {
-                if (view.isWorkerPane && !view.running) {
+                if (view.staysOpenOnExit && !view.running) {
                     event.accepted = true
-                    grid.paneFinished(entryId)
+                    grid.paneFinished(entryId, true)
                 }
             }
 

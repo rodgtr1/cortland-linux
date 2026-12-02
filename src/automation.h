@@ -50,6 +50,7 @@ class Automation : public QObject {
 
 public:
     explicit Automation(QObject* parent = nullptr);
+    ~Automation() override;
     static Automation* instance();
     // The control socket's path, exported to panes as CORTLAND_SOCKET_PATH.
     static QString socketPath();

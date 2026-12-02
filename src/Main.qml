@@ -26,6 +26,10 @@ ApplicationWindow {
     // Tab state handed to a PaneGrid when its delegate is created.
     property var pendingTabs: ({})
     property bool closingConfirmed: false
+    property string reopenNotice: ""
+    property bool reopenNoticePersistent: false
+    property bool legacyDaemonDetected: false
+    property int reopenedSessionCount: 0
     property bool sidebarVisible: false
     property string sidebarPanel: "agents"
     property real sidebarWidth: 240
@@ -103,7 +107,7 @@ ApplicationWindow {
 
     // Every pane id in the window, open or about to open, so a new pane's
     // short id ("#482") is one no other pane has.
-    function newPaneId() {
+    function allPaneIds() {
         const taken = []
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
@@ -113,7 +117,11 @@ ApplicationWindow {
             const state = pendingTabs[id]
             if (state && state.tree) taken.push(...paneLayout.panes(state.tree))
         }
-        return paneLayout.newPaneId(taken)
+        return taken
+    }
+
+    function newPaneId() {
+        return paneLayout.newPaneId(allPaneIds())
     }
 
     // "~" is expanded by the pane when it starts the shell.
@@ -171,16 +179,23 @@ ApplicationWindow {
         if (i >= 0 && i < tabs.count) stack.currentIndex = i
     }
 
-    function removeTab(i) {
+    function removeTab(i, userInitiated) {
         if (i < 0 || i >= tabs.count) return
         // Its agents' spending goes in the cost history before it's gone
         // (the last tab's at quit, which follows).
         const closing = grids.itemAt(i)
         if (closing && win.recordsCosts && tabs.count > 1) automation.recordTabCosts(closing.tabId)
+        if (closing) closing.closeAllSessions()
         tabs.remove(i)
         if (tabs.count === 0) {
-            saveSession()
-            Qt.quit()
+            if (userInitiated) {
+                saveSession()
+                Qt.quit()
+                return
+            }
+            // Never quit silently when the last tab closed on its own:
+            // keep a fresh tab open instead.
+            openTab(null, expandHome(config.defaultCwd), "")
             return
         }
         stack.currentIndex = Math.min(i, tabs.count - 1)
@@ -226,7 +241,7 @@ ApplicationWindow {
         // and the index would then name another tab.
         const tabId = g.tabId
         confirmThen(g.runningProcesses(), qsTr("Close this tab? It is still running %1."),
-                    () => { const at = tabIndexOf(tabId); if (at >= 0) removeTab(at) },
+                    () => { const at = tabIndexOf(tabId); if (at >= 0) removeTab(at, true) },
                     g.unsavedFiles(), qsTr("Close this tab? Unsaved changes to %1 will be lost."))
     }
 
@@ -239,7 +254,7 @@ ApplicationWindow {
         const v = g.views[id]
         if (!v) return
         confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
-                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id),
+                    qsTr("Close this pane? It is still running %1."), () => g.removePane(id, true),
                     v.isEditorPane && v.modified ? [v.document.fileName] : [],
                     qsTr("Close this pane? Unsaved changes to %1 will be lost."))
     }
@@ -256,22 +271,120 @@ ApplicationWindow {
         return { tabs: out, activeTab: stack.currentIndex }
     }
 
+    Timer {
+        id: sessionSaveTimer
+        interval: 100
+        onTriggered: win.saveSession()
+    }
+
+    function scheduleSaveSession() {
+        sessionSaveTimer.restart()
+    }
+
+    function stopAllSessions() {
+        session.stopAllDaemonSessions()
+    }
+
+    function closeIdleSessions() {
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (g) g.closeIdleSessions()
+        }
+    }
+
     function saveSession() {
         if (config.restoreSession && (!launch.scripted || launch.sessionTest)) session.save(sessionState())
     }
 
+    // Restores saved tabs and returns the list of daemon session ids they claim.
     function restoreSession() {
         const saved = session.load()
-        if (!saved.tabs || saved.tabs.length === 0) return false
-        for (const tab of saved.tabs) openTab(tab, "", "", false)
+        if (!saved.tabs || saved.tabs.length === 0) return []
+        const claimed = []
+        for (const tab of saved.tabs) {
+            const panes = tab.panes || {}
+            for (const id in panes) {
+                const sid = panes[id] && panes[id].sessionId ? panes[id].sessionId : ""
+                if (sid.length > 0) claimed.push(sid)
+            }
+            openTab(tab, "", "", false)
+        }
         selectTab(Math.min(saved.activeTab || 0, tabs.count - 1))
-        return true
+        return claimed
+    }
+
+    // Reopens every unattached cortlandd session (live or exited, bare shell
+    // or not), each in its own tab; never auto-kills orphan sessions.
+    function reopenOrphanSessions(claimedSessionIds) {
+        const res = session.reconcileOrphanSessions(claimedSessionIds || [])
+        const list = res.sessions || []
+        if (list.length === 0) return 0
+        const hadTabs = tabs.count > 0
+        const taken = allPaneIds()
+        for (const s of list) {
+            let paneId = s.paneId || ""
+            if (paneId.length === 0 || taken.indexOf(paneId) >= 0)
+                paneId = paneLayout.newPaneId(taken)
+            taken.push(paneId)
+            const paneState = {
+                cwd: s.cwd || "",
+                command: s.command || "",
+                argv: s.argv || [],
+                name: s.name || "",
+                sandbox: s.sandbox,
+                sessionId: s.sessionId || ""
+            }
+            const panes = {}
+            panes[paneId] = paneState
+            const tabState = {
+                tree: paneLayout.leaf(paneId),
+                activePane: paneId,
+                title: s.title || "",
+                panes: panes
+            }
+            openTab(tabState, "", "", false)
+        }
+        if (!hadTabs && tabs.count > 0) selectTab(0)
+        win.reopenedSessionCount = list.length
+        win.reopenNotice = res.notice || ""
+        return list.length
     }
 
     Component.onCompleted: {
-        const fresh = launch.command.length > 0 || launch.directory.length > 0 || (launch.scripted && !launch.sessionTest)
-        if (fresh || !config.restoreSession || !restoreSession())
+        const daemonCheck = session.checkDaemonOnStartup()
+        if (daemonCheck.legacyDaemon) {
+            win.legacyDaemonDetected = true
+            win.reopenNoticePersistent = true
+            win.reopenNotice = daemonCheck.notice || ""
+        }
+        const explicitFresh = launch.command.length > 0 || launch.directory.length > 0
+        const skipRestore = explicitFresh || (launch.scripted && !launch.sessionTest)
+        const claimed = (!skipRestore && config.restoreSession) ? restoreSession() : []
+        if (explicitFresh)
             openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
+        if (!win.legacyDaemonDetected)
+            reopenOrphanSessions(claimed)
+        if (tabs.count === 0)
+            openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
+    }
+
+    function quitPromptForCurrentState() {
+        let daemonCount = 0
+        let localRunning = []
+        let unsaved = []
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            daemonCount += g.runningDaemonCount()
+            localRunning = localRunning.concat(g.runningProcesses(true))
+            unsaved = unsaved.concat(g.unsavedFiles())
+        }
+        const askRunning = config.confirmClose && (daemonCount > 0 || localRunning.length > 0)
+        if (!askRunning && unsaved.length === 0) return ""
+        return session.quitPromptText(askRunning ? daemonCount : 0,
+                                      askRunning ? localRunning : [],
+                                      config.keepRunningOnQuit,
+                                      unsaved)
     }
 
     onClosing: (close) => {
@@ -279,17 +392,17 @@ ApplicationWindow {
             saveSession()
             return
         }
-        let running = []
-        let unsaved = []
-        for (let i = 0; i < grids.count; ++i) {
-            running = running.concat(grids.itemAt(i).runningProcesses())
-            unsaved = unsaved.concat(grids.itemAt(i).unsavedFiles())
-        }
-        if ((config.confirmClose && running.length > 0) || unsaved.length > 0) {
+        const prompt = quitPromptForCurrentState()
+        if (prompt.length > 0) {
             close.accepted = false
-            confirmThen(running, qsTr("Quit Cortland? It is still running %1."),
-                        () => { win.closingConfirmed = true; win.close() },
-                        unsaved, qsTr("Quit Cortland? Unsaved changes to %1 will be lost."))
+            let hasUnsaved = false
+            for (let i = 0; i < grids.count; ++i) {
+                const g = grids.itemAt(i)
+                if (g && g.unsavedFiles().length > 0) { hasUnsaved = true; break }
+            }
+            askThen(hasUnsaved ? qsTr("Unsaved changes") : qsTr("Quit Cortland"),
+                    prompt,
+                    () => { win.closingConfirmed = true; win.close() })
             return
         }
         saveSession()
@@ -544,19 +657,20 @@ ApplicationWindow {
                                 const p = (state.panes || {})[id] || {}
                                 if (p.changes) addChangesPane(id, p.changes.root, p.changes)
                                 else if (p.editor) addEditorPane(id, p.editor.path, p.editor.line || 0, p.editor.column || 0, p.editor.term || "")
-                                else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "", p.sandbox)
+                                else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "", p.sandbox, p.sessionId || "")
                             }
                             customTitle = state.title || ""
                             activePane = ids.indexOf(state.activePane) >= 0 ? state.activePane : ids[0]
                             tree = state.tree
                         }
-                        onEmptied: win.removeTab(index)
+                        onEmptied: (userInitiated) => win.removeTab(index, userInitiated)
+                        onSessionDirty: win.scheduleSaveSession()
                         onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),
                             qsTr("A program in this pane printed a link to %1, which isn't a web page.").arg(url),
                             () => Qt.openUrlExternally(url))
-                        onPaneFinished: (paneId) => removePane(paneId)
+                        onPaneFinished: (paneId, userInitiated) => removePane(paneId, userInitiated)
                     }
                 }
             }
@@ -681,7 +795,9 @@ ApplicationWindow {
                                                   : qsTr("Auto-approve Agent Edits (this session)"),
               shortcut: "", icon: icon.eye, run: () => { approvals.sessionAutoApprove = !approvals.sessionAutoApprove } },
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
-              run: () => win.continueInFreshSession(stack.currentIndex) }
+              run: () => win.continueInFreshSession(stack.currentIndex) },
+            { title: qsTr("Stop All Sessions"), shortcut: "", icon: icon.close,
+              run: () => win.stopAllSessions() }
         ]
         // Linux addition: the desktop integrations, where any apply.
         if (integrations.anyAvailable)
@@ -983,6 +1099,46 @@ ApplicationWindow {
         preferences.open()
     }
 
+    Rectangle {
+        id: reopenBanner
+        visible: win.reopenNotice.length > 0
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 16
+        z: 55
+        width: Math.min(reopenBannerRow.implicitWidth + 24, win.width - 32)
+        height: reopenBannerRow.implicitHeight + 16
+        radius: Math.min(8, appTheme.radius)
+        color: appTheme.mantle
+        border.color: appTheme.surface1
+        Timer {
+            id: reopenBannerTimer
+            interval: 6000
+            onTriggered: if (!win.reopenNoticePersistent) win.reopenNotice = ""
+        }
+        onVisibleChanged: if (visible && !win.reopenNoticePersistent) reopenBannerTimer.restart()
+        Row {
+            id: reopenBannerRow
+            anchors.centerIn: parent
+            spacing: 12
+            Label {
+                text: win.reopenNotice
+                color: appTheme.foreground
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                width: Math.min(implicitWidth, win.width - 80)
+            }
+            Text {
+                text: "×"
+                color: appTheme.foreground
+                opacity: 0.75
+                font.pixelSize: 14
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: { win.reopenNoticePersistent = false; win.reopenNotice = "" } }
+            }
+        }
+    }
+
     // Once, on Omarchy: what Cortland can do for the desktop. Either answer
     // puts it away for good; nothing is set up from here.
     Rectangle {
@@ -1067,6 +1223,15 @@ ApplicationWindow {
     Connections {
         target: Qt.application
         function onAboutToQuit() {
+            if (!config.keepRunningOnQuit) {
+                for (let i = 0; i < grids.count; ++i) {
+                    const g = grids.itemAt(i)
+                    if (g) g.closeAllSessions()
+                }
+                win.stopAllSessions()
+            } else {
+                win.closeIdleSessions()
+            }
             win.saveSession()
             if (win.recordsCosts) automation.recordAllCosts()
         }

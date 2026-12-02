@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <atomic>
+#include <csignal>
 #include <thread>
 #include <unistd.h>
 
@@ -29,6 +30,7 @@
 #include "boxdrawing.h"
 #include "droppaths.h"
 #include "ipcserver.h"
+#include "daemonpty.h"
 #include "ptyprocess.h"
 #include "streamscanner.h"
 #include "shellintegration.h"
@@ -54,6 +56,12 @@ class CortlandTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void initTestCase() {
+        // Never touch the user's running cortlandd during unit tests.
+        DaemonPty::setAutoStartEnabled(false);
+        DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+    }
+
     // --- theme -------------------------------------------------------------------
 
     void themeFallsBack() {
@@ -3599,6 +3607,195 @@ private slots:
             QVERIFY(earlyView.running());
             QTRY_VERIFY_WITH_TIMEOUT(earlyView.outputContains(QStringLiteral("EARLY_GEOM_OK")), 3000);
         }
+    }
+
+    void quitTimeCleanupAndReopenTerminalView() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+
+        const QString daemonBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(daemonBin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        Automation automation;
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-reopen-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+
+        QProcess daemon;
+        daemon.start(daemonBin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(daemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+
+        const auto restoreDaemonOverride = qScopeGuard([&] {
+            DaemonPty::killAllSessions(sock);
+            daemon.terminate();
+            daemon.waitForFinished(3000);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+        DaemonPty::setSocketPathOverride(sock);
+
+        pid_t idlePid = 0;
+        pid_t busyPid = 0;
+        QString busySid;
+        QString exitedSid;
+
+        {
+            // 1. Idle bare shell pane.
+            TestTerminalView idleView;
+            idleView.classBegin();
+            idleView.setSize(QSizeF(800, 500));
+            idleView.setPaneId(QStringLiteral("pane-idle-gui"));
+            idleView.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            idleView.setProperty("shellArgs", QStringList{QStringLiteral("--norc"), QStringLiteral("--noprofile")});
+            idleView.setProperty("shellIntegration", false);
+            idleView.setEnvironment({QStringLiteral("PS1=IDLE_P> ")});
+            idleView.setWorkingDirectory(dir.path());
+            idleView.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(idleView.running() && idleView.outputContains(QStringLiteral("IDLE_P>")), 3000);
+            QVERIFY(idleView.daemonBacked());
+            QVERIFY(!idleView.isBusySession());
+            idlePid = pid_t(idleView.processId());
+            QVERIFY(idlePid > 0);
+
+            // 2. Busy shell pane running a foreground process.
+            TestTerminalView busyView;
+            busyView.classBegin();
+            busyView.setSize(QSizeF(800, 500));
+            busyView.setPaneId(QStringLiteral("pane-busy-gui"));
+            busyView.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            busyView.setProperty("shellArgs", QStringList{QStringLiteral("--norc"), QStringLiteral("--noprofile")});
+            busyView.setProperty("shellIntegration", false);
+            busyView.setEnvironment({QStringLiteral("PS1=BUSY_P> ")});
+            busyView.setWorkingDirectory(dir.path());
+            busyView.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(busyView.running() && busyView.outputContains(QStringLiteral("BUSY_P>")), 3000);
+            busyView.sendText(QStringLiteral("echo GUI_BUSY_MARKER; sleep 30\n"));
+            QTRY_VERIFY_WITH_TIMEOUT(busyView.outputContains(QStringLiteral("GUI_BUSY_MARKER")), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(busyView.isBusySession(), 3000);
+            busyPid = pid_t(busyView.processId());
+            busySid = busyView.daemonSessionId();
+            QVERIFY(!busySid.isEmpty());
+
+            // 3. Command pane (argv) that exits while detached.
+            TestTerminalView cmdView;
+            cmdView.classBegin();
+            cmdView.setSize(QSizeF(800, 500));
+            cmdView.setPaneId(QStringLiteral("pane-cmd-gui"));
+            cmdView.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            cmdView.setProperty("shellIntegration", false);
+            cmdView.setProperty("argv", QStringList{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                                                    QStringLiteral("sleep 0.25; echo GUI_BYE_MARKER; exit 3")});
+            cmdView.setWorkingDirectory(dir.path());
+            cmdView.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(cmdView.running(), 3000);
+            QVERIFY(cmdView.isBusySession());
+            exitedSid = cmdView.daemonSessionId();
+            QVERIFY(!exitedSid.isEmpty());
+
+            // Simulate quit-time cleanup (keep_running_on_quit = true):
+            // kill idle bare shells, detach busy/command panes.
+            if (!idleView.isBusySession()) idleView.closeSession();
+            if (!busyView.isBusySession()) busyView.closeSession();
+            if (!cmdView.isBusySession()) cmdView.closeSession();
+        }
+
+        // Idle shell must be gone; busy process must still be alive.
+        QTRY_VERIFY_WITH_TIMEOUT(::kill(idlePid, 0) != 0, 2000);
+        QCOMPARE(::kill(busyPid, 0), 0);
+
+        // Wait for the detached command pane to exit.
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            QJsonArray listed;
+            if (!DaemonPty::listSessions(listed, sock)) return false;
+            for (const QJsonValue& v : listed) {
+                const QJsonObject o = v.toObject();
+                if (o.value(QStringLiteral("sessionId")).toString() == exitedSid)
+                    return o.value(QStringLiteral("exited")).toBool();
+            }
+            return false;
+        }()), 3000);
+
+        // Reconcile as on launch with restore_session = false.
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        const QVariantMap rec = store.reconcileOrphanSessions({}, sock);
+        QCOMPARE(rec.value(QStringLiteral("count")).toInt(), 2);
+        QVERIFY(!rec.contains(QStringLiteral("killed")));
+        QCOMPARE(rec.value(QStringLiteral("notice")).toString(), QStringLiteral("2 sessions were reopened"));
+
+        // Reopen both sessions in fresh TerminalViews and verify paneId, pid, replay, and reattachedExited.
+        for (const QVariant& item : rec.value(QStringLiteral("sessions")).toList()) {
+            const QVariantMap m = item.toMap();
+            const QString sid = m.value(QStringLiteral("sessionId")).toString();
+            TestTerminalView reopened;
+            reopened.classBegin();
+            reopened.setSize(QSizeF(800, 500));
+            reopened.setPaneId(m.value(QStringLiteral("paneId")).toString());
+            reopened.setWorkingDirectory(m.value(QStringLiteral("cwd")).toString());
+            reopened.setDaemonSessionId(sid);
+            QSignalSpy doneSpy(&reopened, &TerminalView::finished);
+            reopened.componentComplete();
+
+            if (sid == busySid) {
+                QCOMPARE(reopened.paneId(), QStringLiteral("pane-busy-gui"));
+                QCOMPARE(pid_t(reopened.processId()), busyPid);
+                QVERIFY(!reopened.reattachedExited());
+                QTRY_VERIFY_WITH_TIMEOUT(reopened.outputContains(QStringLiteral("GUI_BUSY_MARKER")), 3000);
+                reopened.closeSession();
+            } else {
+                QCOMPARE(sid, exitedSid);
+                QCOMPARE(reopened.paneId(), QStringLiteral("pane-cmd-gui"));
+                QVERIFY(reopened.reattachedExited());
+                QVERIFY(doneSpy.count() > 0 || doneSpy.wait(3000));
+                QCOMPARE(doneSpy.first().first().toInt(), 3);
+                QTRY_VERIFY_WITH_TIMEOUT(reopened.outputContains(QStringLiteral("GUI_BYE_MARKER")), 3000);
+            }
+        }
+    }
+
+    void failedAttachStaysOpenWithReason() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+
+        const QString daemonBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(daemonBin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-failatt-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        QProcess daemon;
+        daemon.start(daemonBin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(daemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+
+        const auto restore = qScopeGuard([&] {
+            daemon.terminate();
+            daemon.waitForFinished(3000);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+        DaemonPty::setSocketPathOverride(sock);
+
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId(QStringLiteral("pane-missing-sid"));
+        view.setWorkingDirectory(dir.path());
+        view.setDaemonSessionId(QStringLiteral("nonexistent-session-42"));
+        QSignalSpy finishedSpy(&view, &TerminalView::finished);
+        view.componentComplete();
+
+        // Must stay open in exited state with a one-line reason and NOT emit finished
+        // (so PaneGrid does not close its tab).
+        QVERIFY(view.attachFailed());
+        QVERIFY(!view.running());
+        QCOMPARE(finishedSpy.count(), 0);
+        QVERIFY2(view.notice().contains(QStringLiteral("nonexistent-session-42")), qPrintable(view.notice()));
+        QVERIFY(view.outputContains(QStringLiteral("Failed to attach")));
     }
 };
 

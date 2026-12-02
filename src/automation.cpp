@@ -125,6 +125,10 @@ Automation::Automation(QObject* parent) : QObject(parent), m_rates(telemetry::de
     tick->start();
 }
 
+Automation::~Automation() {
+    if (g_instance == this) g_instance = nullptr;
+}
+
 Automation* Automation::instance() { return g_instance; }
 
 QString Automation::socketPath() {

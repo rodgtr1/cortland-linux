@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QStringList>
 #include <QVariantMap>
 
 // Saves and restores tabs, splits, and working directories across launches,
@@ -21,6 +22,20 @@ public:
 
     Q_INVOKABLE QVariantMap load();
     Q_INVOKABLE bool save(const QVariantMap& session);
+    Q_INVOKABLE bool stopAllDaemonSessions();
+    // Probes cortlandd on startup: if a legacy v1 daemon is running, returns
+    // legacyDaemon=true and a user-facing notice without touching it; if a v2+
+    // daemon has a different build id, triggers live takeover via --takeover.
+    Q_INVOKABLE QVariantMap checkDaemonOnStartup(const QString& socketPathOverride = {});
+    // Lists unattached cortlandd sessions not in `claimedSessionIds` and
+    // returns descriptors for every one of them (live or exited, bare shell or
+    // not) to reopen in new tabs, plus the notice text. Never kills sessions.
+    Q_INVOKABLE QVariantMap reconcileOrphanSessions(const QStringList& claimedSessionIds = {},
+                                                    const QString& socketPathOverride = {});
+    static QString reopenedNoticeText(int count);
+    static QString legacyDaemonNoticeText(int sessionCount);
+    Q_INVOKABLE static QString quitPromptText(int daemonCount, const QStringList& localProcesses,
+                                              bool keepRunningOnQuit, const QStringList& unsavedFiles = {});
     QString path() const { return m_path; }
 
 private:

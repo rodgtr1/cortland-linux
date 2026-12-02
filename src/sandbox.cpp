@@ -428,6 +428,11 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
             m.addFrom(QStringLiteral("/dev/null"), opts.socketPath, false);
     }
 
+    // The cortlandd PTY daemon socket must never be reachable from a sandboxed
+    // pane, even if its parent directory is exposed via extra_rw/extra_ro.
+    if (!opts.daemonSocketPath.isEmpty() && QFileInfo::exists(opts.daemonSocketPath))
+        m.addFrom(QStringLiteral("/dev/null"), opts.daemonSocketPath, false);
+
     for (auto it = m.binds.cbegin(); it != m.binds.cend(); ++it)
         out << (it->writable ? "--bind" : "--ro-bind") << it->source << it.key();
 
@@ -486,15 +491,22 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
 }
 
 QStringList envToUnset(const QStringList& names, const QStringList& keep) {
+    static const QSet<QString> neverKeep = {
+        QStringLiteral("CORTLAND_DAEMON_SOCKET"),
+        QStringLiteral("CORTLAND_DAEMON_BIN"),
+    };
     QSet<QString> kept(keep.cbegin(), keep.cend());
     for (const char* name : kEnvKeep) kept.insert(QLatin1String(name));
     QStringList out;
     QSet<QString> seen;
     for (const QString& name : names) {
-        if (name.isEmpty() || kept.contains(name) || seen.contains(name)) continue;
-        bool prefixed = false;
-        for (const char* prefix : kEnvKeepPrefixes) prefixed = prefixed || name.startsWith(QLatin1String(prefix));
-        if (prefixed) continue;
+        if (name.isEmpty() || seen.contains(name)) continue;
+        if (!neverKeep.contains(name)) {
+            if (kept.contains(name)) continue;
+            bool prefixed = false;
+            for (const char* prefix : kEnvKeepPrefixes) prefixed = prefixed || name.startsWith(QLatin1String(prefix));
+            if (prefixed) continue;
+        }
         seen.insert(name);
         out << name;
     }

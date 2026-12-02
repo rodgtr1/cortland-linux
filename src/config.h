@@ -21,6 +21,7 @@ class Config : public QObject {
     Q_PROPERTY(bool allowHyperlinks READ allowHyperlinks NOTIFY changed)
     Q_PROPERTY(bool clipboardWrite READ clipboardWrite NOTIFY changed)
     Q_PROPERTY(bool restoreSession READ restoreSession NOTIFY changed)
+    Q_PROPERTY(bool keepRunningOnQuit READ keepRunningOnQuit NOTIFY changed)
     Q_PROPERTY(bool confirmClose READ confirmClose NOTIFY changed)
     Q_PROPERTY(bool scrollOnOutput READ scrollOnOutput NOTIFY changed)
     Q_PROPERTY(bool scrollOnKeystroke READ scrollOnKeystroke NOTIFY changed)
@@ -91,6 +92,9 @@ public:
     bool allowHyperlinks() const { return flag("behavior", "allow_hyperlinks", true); }
     bool clipboardWrite() const { return flag("behavior", "clipboard_write", true); }
     bool restoreSession() const { return flag("behavior", "restore_session", true); }
+    // [sessions] keep_running_on_quit: leave cortlandd PTY sessions alive when
+    // the window quits so the next launch reattaches.
+    bool keepRunningOnQuit() const { return flag("sessions", "keep_running_on_quit", true); }
     bool confirmClose() const { return flag("behavior", "confirm_close", true); }
     bool scrollOnOutput() const { return flag("behavior", "scroll_on_output", false); }
     bool scrollOnKeystroke() const { return flag("behavior", "scroll_on_keystroke", true); }

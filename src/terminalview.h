@@ -20,7 +20,7 @@
 #include "streamscanner.h"
 #include "terminalcore.h"
 
-class Pty;
+class PtyBackend;
 
 // A finished shell command, from OSC 133 C (command line) to D (exit code).
 struct CommandRecord {
@@ -80,6 +80,12 @@ class TerminalView : public QQuickItem {
     // The name the person or an agent gave this pane, for addressing it in
     // cortland-ctl in place of its id. Empty when unnamed.
     Q_PROPERTY(QString paneName READ paneName WRITE setPaneName NOTIFY paneNameChanged)
+    // Stable cortlandd session id for this pane, persisted in session.json so
+    // a relaunch reattaches instead of starting a new shell.
+    Q_PROPERTY(QString daemonSessionId READ daemonSessionId WRITE setDaemonSessionId NOTIFY daemonSessionIdChanged)
+    Q_PROPERTY(bool daemonBacked READ daemonBacked NOTIFY runningChanged)
+    Q_PROPERTY(bool reattachedExited READ reattachedExited NOTIFY runningChanged)
+    Q_PROPERTY(bool attachFailed READ attachFailed NOTIFY runningChanged)
     Q_PROPERTY(QStringList argv MEMBER m_argv)
     Q_PROPERTY(QString agentState READ agentState NOTIFY agentStateChanged)
     // The git repository the pane's directory is in, and its branch; empty
@@ -163,12 +169,22 @@ public:
         m_paneName = name;
         emit paneNameChanged();
     }
+    QString daemonSessionId() const { return m_daemonSessionId; }
+    void setDaemonSessionId(const QString& id) {
+        if (id == m_daemonSessionId || m_started) return;
+        m_daemonSessionId = id;
+        emit daemonSessionIdChanged();
+    }
+    bool daemonBacked() const;
+    bool reattachedExited() const { return m_reattachedExited; }
+    bool attachFailed() const { return m_attachFailed; }
+    Q_INVOKABLE void closeSession();
     QString agentState() const { return m_agent->stateName(); }
     AgentStateDetector* agent() const { return m_agent; }
     QString notice() const { return m_notice; }
     // The pid of the pane's root process (shell or worker; bwrap in a
     // sandboxed pane); 0 before start.
-    qint64 processId() const;
+    Q_INVOKABLE qint64 processId() const;
     bool sandboxed() const { return m_sandboxed; }
     void setSandboxed(bool on);
     bool sandboxAllowNetwork() const { return m_sandboxAllowNetwork; }
@@ -216,7 +232,7 @@ public:
     // An agent_status report from the socket.
     void reportAgentStatus(const QString& token, int protocolVersion);
     Q_INVOKABLE void dismissNotice();
-    Pty* pty() const { return m_pty; }
+    PtyBackend* pty() const { return m_pty; }
 
     Q_INVOKABLE void sendText(const QString& text);
     Q_INVOKABLE void paste(const QString& text);
@@ -238,6 +254,9 @@ public:
     // True when something other than the shell is in the foreground, so
     // closing the pane would interrupt it.
     Q_INVOKABLE bool hasRunningProcess() const;
+    // True when this pane should stay alive across quit (a running command
+    // pane, or a shell with a foreground process).
+    Q_INVOKABLE bool isBusySession() const;
     Q_INVOKABLE QString foregroundProcess() const;
 
 signals:
@@ -260,6 +279,7 @@ signals:
     void paneIdChanged();
     void tabIdChanged();
     void paneNameChanged();
+    void daemonSessionIdChanged();
     void agentStateChanged();
     void branchChanged();
     void noticeChanged();
@@ -298,6 +318,7 @@ protected:
 
 private:
     void start();
+    void attachBackend(PtyBackend* backend);
     void startAtFallbackSize();
     void handleOutput(const QByteArray& data);
     void userInput(const QByteArray& bytes);
@@ -335,7 +356,7 @@ private:
     bool isGridSafe(char32_t cp);
 
     TerminalCore* m_core = nullptr;
-    Pty* m_pty = nullptr;
+    PtyBackend* m_pty = nullptr;
     QPointer<Theme> m_theme;
     Frame m_frame;
     bool m_frameDirty = true;
@@ -403,6 +424,10 @@ private:
     QString m_paneId;
     QString m_tabId;
     QString m_paneName;
+    QString m_daemonSessionId;
+    bool m_reattachedExited = false;
+    bool m_attachFailed = false;
+    bool m_scopedToSelf = false;
     QElapsedTimer m_lastKey;
     bool m_unsent = false;
     QStringList m_argv;

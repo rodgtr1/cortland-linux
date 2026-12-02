@@ -40,6 +40,9 @@ struct Options {
     QString socketPath;
     // The restricted socket for sandboxed panes (Automation::sandboxSocketPath).
     QString sandboxSocketPath;
+    // The cortlandd PTY daemon socket: always masked so sandboxed panes cannot
+    // reach or control other sessions.
+    QString daemonSocketPath;
     bool allowNetwork = true;
     // From [sandbox] extra_rw / extra_ro (and a matching profile); ~ is
     // expanded and paths that don't exist are skipped.

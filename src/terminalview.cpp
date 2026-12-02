@@ -3,6 +3,8 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QCoreApplication>
@@ -17,6 +19,7 @@
 #include "gitbranch.h"
 #include "keymap.h"
 #include "sessionrecall.h"
+#include "daemonpty.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
 #include "shellintegration.h"
@@ -186,20 +189,14 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     // The setters skip a value they already hold, so start the engine on
     // the view's defaults.
     m_core->setDefaultCursor(m_cursorShape, m_cursorBlinkEnabled);
-    m_pty = new Pty(this);
 
     m_agent = new AgentStateDetector(this);
     m_agent->setScreenReader([this] { return readVisible(); });
     connect(m_agent, &AgentStateDetector::stateChanged, this, &TerminalView::agentStateChanged);
 
-    connect(m_pty, &Pty::output, this, &TerminalView::handleOutput);
-    connect(m_pty, &Pty::finished, this, [this](int code) {
-        m_running = false;
-        m_agent->processExited(isWorker());
-        emit runningChanged();
-        emit finished(code);
+    connect(m_core, &TerminalCore::writeToPty, this, [this](const QByteArray& d) {
+        if (m_pty) m_pty->write(d);
     });
-    connect(m_core, &TerminalCore::writeToPty, this, [this](const QByteArray& d) { m_pty->write(d); });
     connect(m_core, &TerminalCore::titleChanged, this, [this](const QString& t) {
         if (t == m_title) return;
         m_title = t;
@@ -246,7 +243,7 @@ TerminalView::~TerminalView() {
 
 QString TerminalView::workingDirectory() const {
     if (!m_oscDirectory.isEmpty()) return m_oscDirectory;
-    if (m_running) {
+    if (m_running && m_pty) {
         const QString live = m_pty->foregroundWorkingDirectory();
         if (!live.isEmpty()) return live;
     }
@@ -333,12 +330,18 @@ void TerminalView::setDimmed(bool d) {
 }
 
 bool TerminalView::hasRunningProcess() const {
-    if (!m_running) return false;
-    const pid_t pgid = tcgetpgrp(m_pty->fd());
+    if (!m_running || !m_pty) return false;
+    const pid_t pgid = m_pty->foregroundPgrp();
     if (pgid <= 0 || pgid == m_pty->pid()) return false;
     // Until the shell inside bwrap is found, nothing counts as running in it.
     const pid_t shell = shellPid();
     return shell > 0 && pgid != shell;
+}
+
+bool TerminalView::isBusySession() const {
+    if (!m_running || !m_pty) return false;
+    if (!m_argv.isEmpty() || !m_command.isEmpty()) return true;
+    return hasRunningProcess();
 }
 
 pid_t TerminalView::shellPid() const {
@@ -346,19 +349,9 @@ pid_t TerminalView::shellPid() const {
     if (m_shellPid > 0) return m_shellPid;
     // bwrap runs the shell as its child (through its own init with a new pid
     // namespace); the first process down the chain that isn't bwrap is it.
-    pid_t pid = m_pty->pid();
-    for (int depth = 0; pid > 0 && depth < 4; ++depth) {
-        QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
-        if (!comm.open(QIODevice::ReadOnly)) return 0;
-        if (comm.readAll().trimmed() != "bwrap") {
-            m_shellPid = pid;
-            return pid;
-        }
-        QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(pid));
-        if (!children.open(QIODevice::ReadOnly)) return 0;
-        pid = pid_t(QString::fromLatin1(children.readAll()).section(' ', 0, 0, QString::SectionSkipEmpty).toInt());
-    }
-    return 0;
+    const pid_t pid = ptyutil::shellPidForRoot(m_pty->pid());
+    if (pid > 0) m_shellPid = pid;
+    return pid;
 }
 
 void TerminalView::setSandboxed(bool on) {
@@ -398,6 +391,7 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     dir = placement.workingDirectory;
     opts.socketPath = Automation::socketPath();
     opts.sandboxSocketPath = Automation::sandboxSocketPath();
+    opts.daemonSocketPath = DaemonPty::socketPath();
 
     // A [[sandbox.profile]] for this repository adds paths and variables,
     // and can only take the network away.
@@ -446,7 +440,7 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
     m_sandboxArgs = args;
     // Setuid bwrap would lose its privileges under no_new_privs.
     struct stat st {};
-    if (::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID)) m_pty->setScopedToSelf(true);
+    m_scopedToSelf = ::stat(QFile::encodeName(program).constData(), &st) == 0 && !(st.st_mode & S_ISUID);
     m_sandboxRoot = Sandbox::mountsWorkspace(opts.workspaceRoot) ? opts.workspaceRoot : QString();
     m_sandboxGitCommonDir = m_sandboxRoot.isEmpty() ? QString() : opts.gitCommonDir;
     const QString config = home + QStringLiteral("/.config/cortland");
@@ -459,14 +453,14 @@ bool TerminalView::applySandbox(QString& program, QStringList& args, QStringList
                       "pane in a project folder to work on its files.");
     // With the network shared, only Landlock keeps abstract unix sockets
     // made outside (X11's, some D-Bus setups) out of reach.
-    if (opts.allowNetwork && !(m_pty->scopedToSelf() && Pty::canScopeToSelf()))
+    if (opts.allowNetwork && !(m_scopedToSelf && Pty::canScopeToSelf()))
         notices << tr("This kernel can't keep the sandbox from abstract sockets outside it, such as X11's (that needs "
                       "Linux 6.12 or later, and bwrap without setuid). An offline sandboxed pane is fully isolated.");
     if (!notices.isEmpty()) setNotice(notices.join(QLatin1Char(' ')));
     return true;
 }
 
-QString TerminalView::foregroundProcess() const { return m_running ? m_pty->foregroundProcessName() : QString(); }
+QString TerminalView::foregroundProcess() const { return m_running && m_pty ? m_pty->foregroundProcessName() : QString(); }
 
 void TerminalView::setScrollbackLines(qint64 lines) {
     if (lines == m_scrollbackLines) return;
@@ -545,15 +539,85 @@ void TerminalView::relayout() {
     m_cols = cols;
     m_rows = rows;
     resizeCore();
-    m_pty->resize(cols, rows, int(cols * m_cellW * m_dpr), int(rows * m_cellH * m_dpr));
+    if (m_pty) m_pty->resize(cols, rows, int(cols * m_cellW * m_dpr), int(rows * m_cellH * m_dpr));
     emit gridChanged();
     requestFrame();
+}
+
+void TerminalView::attachBackend(PtyBackend* backend) {
+    if (m_pty) {
+        m_pty->disconnect(this);
+        delete m_pty;
+    }
+    m_pty = backend;
+    if (!m_pty) return;
+    connect(m_pty, &PtyBackend::output, this, &TerminalView::handleOutput);
+    connect(m_pty, &PtyBackend::finished, this, [this](int code) {
+        m_running = false;
+        m_agent->processExited(isWorker());
+        emit runningChanged();
+        emit finished(code);
+    });
+}
+
+bool TerminalView::daemonBacked() const { return m_pty && m_pty->isDaemonBacked(); }
+
+void TerminalView::closeSession() {
+    if (m_pty) m_pty->closeSession();
+    if (!m_daemonSessionId.isEmpty()) {
+        m_daemonSessionId.clear();
+        emit daemonSessionIdChanged();
+    }
 }
 
 void TerminalView::start() {
     if (m_started) return;
     m_fallbackStartTimer.stop();
     m_started = true;
+
+    const int pxW = int(m_cols * m_cellW * m_dpr);
+    const int pxH = int(m_rows * m_cellH * m_dpr);
+
+    // Restoring a persisted or reopened daemon session: reattach instead of
+    // spawning a new shell. If attach fails, stay open in exited state with a
+    // one-line reason rather than closing the tab (and possibly quitting).
+    if (!m_daemonSessionId.isEmpty()) {
+        const QString targetSid = m_daemonSessionId;
+        auto* daemon = new DaemonPty(this);
+        attachBackend(daemon);
+        if (daemon->attach(targetSid, m_cols, m_rows, pxW, pxH)) {
+            m_reattachedExited = daemon->attachedExited();
+            m_attachFailed = false;
+            m_running = true;
+            if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
+                m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
+                m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
+                emit sandboxedChanged();
+            }
+            refreshBranch();
+            emit runningChanged();
+            emit gridChanged();
+            return;
+        }
+        const QString err = daemon->lastError();
+        const QString reason = err.isEmpty()
+                                   ? tr("Failed to attach to session %1").arg(targetSid)
+                                   : tr("Failed to attach to session %1: %2").arg(targetSid, err);
+        qWarning("cortlandd: %s", qPrintable(reason));
+        cortlandd::logMessage(QStringLiteral("terminalview"), reason);
+        attachBackend(nullptr);
+        m_daemonSessionId.clear();
+        emit daemonSessionIdChanged();
+        m_attachFailed = true;
+        m_running = false;
+        setNotice(reason);
+        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(reason).toUtf8());
+        emit runningChanged();
+        emit gridChanged();
+        requestFrame();
+        return;
+    }
+
     QStringList args = m_shellArgs;
     QString program = m_shellProgram;
     if (program.isEmpty()) program = QString::fromLocal8Bit(qgetenv("SHELL"));
@@ -586,8 +650,62 @@ void TerminalView::start() {
         if (!m_argv.isEmpty()) emit finished(127);
         return;
     }
-    m_running = m_pty->start(program, args, dir, env, m_cols, m_rows,
-                             int(m_cols * m_cellW * m_dpr), int(m_rows * m_cellH * m_dpr));
+
+    auto* daemon = new DaemonPty(this);
+    daemon->setScopedToSelf(m_scopedToSelf);
+    QJsonObject meta;
+    if (!m_paneId.isEmpty()) meta[QStringLiteral("paneId")] = m_paneId;
+    if (!dir.isEmpty()) meta[QStringLiteral("cwd")] = dir;
+    if (!m_paneName.isEmpty()) meta[QStringLiteral("name")] = m_paneName;
+    if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
+    if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
+    if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+    meta[QStringLiteral("sandbox")] = m_sandboxed;
+    if (m_sandboxed) {
+        meta[QStringLiteral("sandboxAllowNetwork")] = m_sandboxAllowNetwork;
+        meta[QStringLiteral("sandboxRoot")] = m_sandboxRoot;
+        meta[QStringLiteral("sandboxGitCommonDir")] = m_sandboxGitCommonDir;
+    }
+    if (m_inWorktree && !m_branch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = m_branch;
+    daemon->setSpawnMetadata(meta);
+    attachBackend(daemon);
+    if (daemon->start(program, args, dir, env, m_cols, m_rows, pxW, pxH)) {
+        m_running = true;
+        if (m_daemonSessionId != daemon->sessionId()) {
+            m_daemonSessionId = daemon->sessionId();
+            emit daemonSessionIdChanged();
+        }
+    } else if (daemon->legacyDaemon()) {
+        // Legacy v1 daemon cannot be taken over and must not be killed;
+        // fall back silently to an in-process PTY (the window shows one banner).
+        qWarning("cortlandd: legacy v1 daemon running (%s); falling back to in-process PTY",
+                 qPrintable(daemon->lastError()));
+        cortlandd::logMessage(QStringLiteral("terminalview"),
+                              QStringLiteral("legacy v1 daemon; falling back to in-process PTY (%1)").arg(daemon->lastError()));
+        auto* local = new Pty(this);
+        local->setScopedToSelf(m_scopedToSelf);
+        attachBackend(local);
+        m_running = local->start(program, args, dir, env, m_cols, m_rows, pxW, pxH);
+    } else if (daemon->versionMismatch()) {
+        const QString err = daemon->lastError();
+        qWarning("cortlandd: %s", qPrintable(err));
+        cortlandd::logMessage(QStringLiteral("terminalview"), err);
+        attachBackend(nullptr);
+        setNotice(err);
+        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(err).toUtf8());
+        emit gridChanged();
+        requestFrame();
+        return;
+    } else {
+        qWarning("cortlandd unavailable (%s); falling back to in-process PTY", qPrintable(daemon->lastError()));
+        cortlandd::logMessage(QStringLiteral("terminalview"),
+                              QStringLiteral("cortlandd unavailable (%1); falling back to in-process PTY").arg(daemon->lastError()));
+        auto* local = new Pty(this);
+        local->setScopedToSelf(m_scopedToSelf);
+        attachBackend(local);
+        m_running = local->start(program, args, dir, env, m_cols, m_rows, pxW, pxH);
+    }
+
     emit runningChanged();
     emit gridChanged();
     if (!m_running) emit finished(-1);
@@ -992,7 +1110,7 @@ bool TerminalView::sendKey(QKeyEvent* e, GhosttyKeyAction action) {
         resetBlink();
         userInput(bytes);
     }
-    m_pty->write(bytes);
+    if (m_pty) m_pty->write(bytes);
     return true;
 }
 
@@ -1057,7 +1175,7 @@ void TerminalView::inputMethodEvent(QInputMethodEvent* e) {
         if (m_scrollOnKeystroke && !m_scroll.atBottom()) m_core->scrollToBottom();
         hidePointerWhileTyping();
         userInput(bytes);
-        m_pty->write(bytes);
+        if (m_pty) m_pty->write(bytes);
         resetBlink();
     }
     if (e->preeditString() != m_preedit) {
@@ -1119,7 +1237,7 @@ bool TerminalView::reportMouse(GhosttyMouseAction action, Qt::MouseButton button
     if (action == GHOSTTY_MOUSE_ACTION_MOTION && held == Qt::NoButton) return true;
     const QByteArray bytes =
         m_core->encodeMouse(action, toGhostty(button), keymap::mods(mods), pos * m_dpr, held != Qt::NoButton);
-    if (!bytes.isEmpty()) m_pty->write(bytes);
+    if (!bytes.isEmpty() && m_pty) m_pty->write(bytes);
     return true;
 }
 
@@ -1262,7 +1380,7 @@ void TerminalView::wheelEvent(QWheelEvent* e) {
             const QByteArray bytes = m_core->encodeMouse(GHOSTTY_MOUSE_ACTION_PRESS, b,
                                                          keymap::mods(e->modifiers()), e->position() * m_dpr,
                                                          false);
-            m_pty->write(bytes);
+            if (m_pty) m_pty->write(bytes);
         }
         return;
     }
@@ -1281,14 +1399,14 @@ void TerminalView::wheelEvent(QWheelEvent* e) {
 void TerminalView::focusInEvent(QFocusEvent* e) {
     QQuickItem::focusInEvent(e);
     const QByteArray b = m_core->encodeFocus(true);
-    if (!b.isEmpty()) m_pty->write(b);
+    if (!b.isEmpty() && m_pty) m_pty->write(b);
     resetBlink();
 }
 
 void TerminalView::focusOutEvent(QFocusEvent* e) {
     QQuickItem::focusOutEvent(e);
     const QByteArray b = m_core->encodeFocus(false);
-    if (!b.isEmpty()) m_pty->write(b);
+    if (!b.isEmpty() && m_pty) m_pty->write(b);
     m_blinkTimer.stop();
     m_pressedKeys.clear();
     m_blinkOn = true;
@@ -1297,14 +1415,14 @@ void TerminalView::focusOutEvent(QFocusEvent* e) {
 
 // --- actions -------------------------------------------------------------------------
 
-void TerminalView::sendText(const QString& text) { m_pty->write(text.toUtf8()); }
+void TerminalView::sendText(const QString& text) { if (m_pty) m_pty->write(text.toUtf8()); }
 
 void TerminalView::paste(const QString& text) {
     if (text.isEmpty()) return;
     if (!m_scroll.atBottom()) m_core->scrollToBottom();
     const QByteArray bytes = m_core->encodePaste(text);
     userInput(bytes);
-    m_pty->write(bytes);
+    if (m_pty) m_pty->write(bytes);
 }
 
 // Text pastes as text. With no text, copied files paste as their quoted
@@ -1331,7 +1449,7 @@ void TerminalView::pasteClipboard() {
     if (hasRunningProcess()) {
         const QByteArray ctrlV("\x16");
         userInput(ctrlV);
-        m_pty->write(ctrlV);
+        if (m_pty) m_pty->write(ctrlV);
         return;
     }
     const QString path = droppaths::storePng(png);
@@ -1677,7 +1795,7 @@ bool TerminalView::sendKeyName(const QString& key) {
     else if (k == "right") bytes = app ? "\x1bOC" : "\x1b[C";
     else if (k == "left") bytes = app ? "\x1bOD" : "\x1b[D";
     else return false;
-    m_pty->write(bytes);
+    if (m_pty) m_pty->write(bytes);
     return true;
 }
 

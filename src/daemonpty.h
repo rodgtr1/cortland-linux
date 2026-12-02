@@ -1,0 +1,126 @@
+#pragma once
+
+#include "daemonprotocol.h"
+#include "ptybackend.h"
+
+#include <QByteArray>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QString>
+
+class QSocketNotifier;
+class QTimer;
+
+struct DaemonProbeResult {
+    bool running = false;
+    uint32_t protocolVersion = 0;
+    QString buildId;
+    bool legacyV1 = false;
+    int legacySessionCount = 0;
+    bool buildMismatch = false;
+    QString error;
+};
+
+// PtyBackend implementation backed by a session in cortlandd over a Unix
+// domain socket. Destroying a DaemonPty without calling closeSession() only
+// detaches from cortlandd so the child process keeps running.
+class DaemonPty : public PtyBackend {
+    Q_OBJECT
+public:
+    explicit DaemonPty(QObject* parent = nullptr);
+    ~DaemonPty() override;
+
+    bool start(const QString& program, const QStringList& args, const QString& workingDirectory,
+               const QStringList& environment, int cols, int rows, int pixelWidth, int pixelHeight) override;
+    // Reattaches to an existing session in cortlandd. Replay output arrives
+    // asynchronously via the `output` signal.
+    bool attach(const QString& sessionId, int cols, int rows, int pixelWidth, int pixelHeight);
+
+    void write(const QByteArray& data) override;
+    void write(const char* data, size_t len) override;
+    void resize(int cols, int rows, int pixelWidth, int pixelHeight) override;
+    pid_t pid() const override { return m_pid; }
+    void setScopedToSelf(bool on) override { m_scoped = on; }
+    bool scopedToSelf() const override { return m_scoped; }
+    QString foregroundWorkingDirectory() const override;
+    QString foregroundProcessName() const override;
+    pid_t foregroundPgrp() const override;
+    QString sessionId() const override { return m_sessionId; }
+    bool isDaemonBacked() const override { return true; }
+    void closeSession() override;
+
+    bool versionMismatch() const { return m_versionMismatch; }
+    bool legacyDaemon() const { return m_legacyDaemon; }
+    bool attachedExited() const { return m_attachedExited; }
+    bool reconnecting() const { return m_reconnecting; }
+    QString lastError() const { return m_lastError; }
+    void setSpawnMetadata(const QJsonObject& meta) { m_spawnMeta = meta; }
+    QJsonObject spawnMetadata() const { return m_spawnMeta; }
+    void setProtocolVersionForTest(uint32_t v) { m_protocolVersion = v; }
+
+    static QString socketPath();
+    static void setSocketPathOverride(const QString& path);
+    static bool autoStartEnabled();
+    static void setAutoStartEnabled(bool on);
+    static QString daemonBinaryPath();
+
+    // Probes the daemon at `socketPathOverride` (or default socketPath()) without
+    // starting or modifying it. For a legacy v1 daemon, performs a read-only v1
+    // List to populate legacySessionCount.
+    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {});
+    // Launches `cortlandd --socket <path> --takeover` and waits for the new
+    // daemon (with our buildId) to answer on the socket.
+    static bool takeoverDaemon(const QString& socketPathOverride = {}, QString* error = nullptr);
+
+    // Sends KillAll to cortlandd (used by "Stop All Sessions" and quit when
+    // keep_running_on_quit is false). Returns true if the daemon answered OK
+    // or was not running.
+    static bool killAllSessions(const QString& socketPathOverride = {}, QString* error = nullptr);
+    // Sends Kill for a specific sessionId without attaching to it.
+    static bool killSession(const QString& sessionId, const QString& socketPathOverride = {}, QString* error = nullptr);
+    static bool listSessions(QJsonArray& out, const QString& socketPathOverride = {}, QString* error = nullptr);
+
+private:
+    bool connectAndHandshake(bool allowAutoStart);
+    bool writeAllSync(const QByteArray& data, int timeoutMs);
+    bool readFrameSync(cortlandd::Frame& out, int timeoutMs);
+    void startAsyncIO();
+    void drainBufferedFrames();
+    void processFrame(const cortlandd::Frame& frame);
+    bool sendAsync(const QByteArray& encoded);
+    void onReadable();
+    void onWritable();
+    void flushOutbox();
+    void closeSocket();
+    void beginReconnect();
+    void attemptReconnect();
+
+    int m_fd = -1;
+    pid_t m_pid = -1;
+    bool m_scoped = false;
+    bool m_exited = false;
+    bool m_closingSession = false;
+    bool m_versionMismatch = false;
+    bool m_legacyDaemon = false;
+    bool m_attachedExited = false;
+    bool m_reconnecting = false;
+    uint32_t m_protocolVersion = cortlandd::kProtocolVersion;
+    int m_lastCols = 80;
+    int m_lastRows = 24;
+    int m_lastPixelWidth = 0;
+    int m_lastPixelHeight = 0;
+    QString m_sessionId;
+    QString m_lastError;
+    QJsonObject m_spawnMeta;
+    QByteArray m_inbuf;
+    QByteArray m_outbox;
+    qsizetype m_outboxOffset = 0;
+    QByteArray m_reconnectPendingInput;
+    QSocketNotifier* m_readNotifier = nullptr;
+    QSocketNotifier* m_writeNotifier = nullptr;
+    QTimer* m_reconnectTimer = nullptr;
+    QElapsedTimer m_reconnectDeadline;
+    int m_reconnectBackoffMs = 20;
+    static constexpr qsizetype kMaxPendingWrite = 64 << 20;
+    static constexpr int kReconnectTimeoutMs = 5000;
+};

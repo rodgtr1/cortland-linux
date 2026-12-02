@@ -1,8 +1,6 @@
 #pragma once
 
-#include <QByteArray>
-#include <QObject>
-#include <QStringList>
+#include "ptybackend.h"
 
 class QSocketNotifier;
 
@@ -10,7 +8,7 @@ class QSocketNotifier;
 // the main thread. Writes go to the master fd; whatever it can't take at once
 // (a big paste into a busy program) is queued and drained when the fd is
 // writable again, so the GUI thread never waits on the child.
-class Pty : public QObject {
+class Pty : public PtyBackend {
     Q_OBJECT
 public:
     explicit Pty(QObject* parent = nullptr);
@@ -20,32 +18,52 @@ public:
     // `workingDirectory`, adding `environment` ("NAME=value") to the inherited
     // environment.
     bool start(const QString& program, const QStringList& args, const QString& workingDirectory,
-               const QStringList& environment, int cols, int rows, int pixelWidth, int pixelHeight);
-    void write(const QByteArray& data);
-    void write(const char* data, size_t len);
+               const QStringList& environment, int cols, int rows, int pixelWidth, int pixelHeight) override;
+    void write(const QByteArray& data) override;
+    void write(const char* data, size_t len) override;
     // Bytes written but not yet taken by the pty.
     qsizetype pendingWrite() const { return m_outbox.size() - m_outboxOffset; }
     // Most bytes ever queued; a write past it is dropped (and warned about).
     static constexpr qsizetype kMaxPendingWrite = 64 << 20;
-    void resize(int cols, int rows, int pixelWidth, int pixelHeight);
-    pid_t pid() const { return m_pid; }
+    void resize(int cols, int rows, int pixelWidth, int pixelHeight) override;
+    // Sends SIGWINCH to the foreground process group (used on daemon reattach
+    // when the window size did not change, so full-screen TUIs still redraw).
+    void sendWinch();
+    // Terminates the child and its process group cleanly (SIGHUP, then SIGKILL
+    // if still alive after a short grace). Used when closing a daemon session.
+    void terminate();
+    // Detaches ownership of the PTY master fd, pidfd, and child without sending
+    // any signal. Used during live daemon upgrade handoff after fds have been
+    // transferred over SCM_RIGHTS.
+    void release();
+    // Adopts an already-running process and its PTY master fd + pidfd received
+    // during live daemon upgrade handoff. Because the process is not a direct
+    // child of this daemon, exit detection uses the pidfd (poll/QSocketNotifier)
+    // and the exit code is reported as -1 (waitid/waitpid only work on children).
+    bool adopt(int masterFd, int pidfd, pid_t pid);
+    pid_t pid() const override { return m_pid; }
+    int pidfd() const { return m_pidfd; }
     // For a sandboxed pane, before start: the child is put in a Landlock
     // domain scoped to itself (kernel 6.12+, best effort), so nothing it runs
     // can connect to an abstract unix socket made outside it (X11, some
     // D-Bus setups; the network namespace is shared) or signal a process
     // outside it.
-    void setScopedToSelf(bool on) { m_scoped = on; }
-    bool scopedToSelf() const { return m_scoped; }
+    void setScopedToSelf(bool on) override { m_scoped = on; }
+    bool scopedToSelf() const override { return m_scoped; }
     // Whether this kernel can scope a process that way (Landlock ABI 6+).
     static bool canScopeToSelf();
+    // Builds the full child environment from the caller's `environ` plus
+    // TERM/COLORTERM and `extra` ("NAME=value" sets, bare "NAME" unsets).
+    static QStringList buildEnvironment(const QStringList& extra);
+    // When true, `environment` passed to start() is used as the child's
+    // complete environment instead of merging onto this process's `environ`.
+    void setReplaceEnvironment(bool on) { m_replaceEnv = on; }
+    bool replaceEnvironment() const { return m_replaceEnv; }
     int fd() const { return m_fd; }
     // The foreground process group's working directory, from /proc.
-    QString foregroundWorkingDirectory() const;
-    QString foregroundProcessName() const;
-
-signals:
-    void output(const QByteArray& data);
-    void finished(int exitCode);
+    QString foregroundWorkingDirectory() const override;
+    QString foregroundProcessName() const override;
+    pid_t foregroundPgrp() const override;
 
 private:
     void onReadable();
@@ -62,5 +80,7 @@ private:
     qsizetype m_outboxOffset = 0;
     int m_pidfd = -1;
     bool m_scoped = false;
+    bool m_replaceEnv = false;
     bool m_exited = false;
+    bool m_adopted = false;
 };
