@@ -9,6 +9,7 @@ INCLUDEPATH += ../src ../tools ../tools/daemon $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../src/streamscanner.h \
     ../src/agentmail.h \
     ../src/agentstate.h \
     ../src/approvals.h \
@@ -28,7 +29,6 @@ HEADERS += \
     ../src/sessionstore.h \
     ../src/shellintegration.h \
     ../src/singleinstance.h \
-    ../src/streamscanner.h \
     ../src/taskboard.h \
     ../src/textdiff.h \
     ../src/worktrees.h \
@@ -37,6 +37,7 @@ HEADERS += \
     ../tools/daemon/headlessvt.h
 
 SOURCES += \
+    ../src/streamscanner.cpp \
     daemon_tests.cpp \
     ../src/agentmail.cpp \
     ../src/agentstate.cpp \
@@ -54,7 +55,6 @@ SOURCES += \
     ../src/sessionstore.cpp \
     ../src/shellintegration.cpp \
     ../src/singleinstance.cpp \
-    ../src/streamscanner.cpp \
     ../src/taskboard.cpp \
     ../src/textdiff.cpp \
     ../src/worktrees.cpp \

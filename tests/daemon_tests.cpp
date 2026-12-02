@@ -1497,6 +1497,62 @@ private slots:
         DaemonPty::killSession(sid, sock);
     }
 
+    // A hook with a controlling terminal (agy's hooks, Pi's extension) reports
+    // status as OSC 666 in the pane's output, not over the socket. cortlandd
+    // must pick it up itself: agent_list, agent_summary and pane_list read
+    // only its state, with or without a window.
+    void oscAgentStatusInOutputUpdatesDaemonState() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-osc-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString paneId = QStringLiteral("33333333-4444-4555-8666-777777777777");
+        const QString gate = dir.filePath(QStringLiteral("go"));
+        // The first sequence is split across two writes, as a slow hook's
+        // output can be; the second waits for the test to say go.
+        const QString script = QStringLiteral(
+                                   "printf '\\033]666;vte.ext.cortland.agent=bu'; sleep 0.2; "
+                                   "printf 'sy\\033\\\\'; "
+                                   "while [ ! -e '%1' ]; do sleep 0.05; done; "
+                                   "printf '\\033]666;vte.ext.cortland.agent=done\\033\\\\'; exec sleep 30")
+                                   .arg(gate);
+        QString sid;
+        {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), paneId},
+                                  {QStringLiteral("tabId"), QStringLiteral("cccccccc-dddd-4eee-8fff-000000000000")},
+                                  {QStringLiteral("title"), QStringLiteral("osc-repo")}});
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script}, dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            sid = pty.sessionId();
+        }
+        auto cleanupSession = qScopeGuard([&] { DaemonPty::killSession(sid, sock); });
+
+        auto stateOf = [&]() -> QString {
+            const QJsonObject rep = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("agent_list")}});
+            const QJsonArray agents =
+                rep.value(QStringLiteral("result")).toObject().value(QStringLiteral("agents")).toArray();
+            for (const QJsonValue& v : agents) {
+                const QJsonObject a = v.toObject();
+                if (a.value(QStringLiteral("pane_id")).toString() == paneId)
+                    return a.value(QStringLiteral("state")).toString();
+            }
+            return QStringLiteral("idle");
+        };
+
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(), QStringLiteral("working"), 3000);
+        {
+            QFile go(gate);
+            QVERIFY(go.open(QIODevice::WriteOnly));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(), QStringLiteral("done"), 3000);
+    }
+
     void controlSocketSubscribersDoNotBlockIdleExit() {
         QTemporaryDir dir(QStringLiteral("/tmp/cd-idle-ctrl-XXXXXX"));
         QVERIFY(dir.isValid());

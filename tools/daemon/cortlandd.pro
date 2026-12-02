@@ -12,6 +12,7 @@ INCLUDEPATH += ../../src .. $$GHOSTTY/include
 LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
+    ../../src/streamscanner.h \
     daemonserver.h \
     headlessvt.h \
     ../../src/agentmail.h \
@@ -28,13 +29,13 @@ HEADERS += \
     ../../src/ptyprocess.h \
     ../../src/sandbox.h \
     ../../src/shellintegration.h \
-    ../../src/streamscanner.h \
     ../../src/taskboard.h \
     ../../src/textdiff.h \
     ../../src/worktrees.h \
     ../telemetrycore.h
 
 SOURCES += \
+    ../../src/streamscanner.cpp \
     main.cpp \
     daemonserver.cpp \
     daemoncontrol.cpp \
@@ -51,7 +52,6 @@ SOURCES += \
     ../../src/ptyprocess.cpp \
     ../../src/sandbox.cpp \
     ../../src/shellintegration.cpp \
-    ../../src/streamscanner.cpp \
     ../../src/taskboard.cpp \
     ../../src/textdiff.cpp \
     ../../src/worktrees.cpp \

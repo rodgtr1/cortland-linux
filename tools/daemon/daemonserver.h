@@ -2,6 +2,7 @@
 
 #include "daemonprotocol.h"
 #include "panenames.h"
+#include "streamscanner.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 
@@ -80,6 +81,11 @@ struct DaemonSession {
     QString id;
     Pty* pty = nullptr;
     AgentStateDetector* agent = nullptr;
+    // Picks hook status (OSC 666) out of the pty output. A hook with a
+    // controlling terminal (agy's, Pi's extension) reports this way rather
+    // than over the socket, and only cortlandd's state reaches agent_list,
+    // agent_summary and pane_list.
+    StreamScanner scanner;
     ReplayBuffer replay;
     DaemonClient* attached = nullptr;
     QString spawnCwd;
