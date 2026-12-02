@@ -2865,6 +2865,122 @@ private slots:
         newDaemon.terminate();
         newDaemon.waitForFinished(3000);
     }
+
+    void deadDaemonRecoveryDoesNotBlockEventLoop() {
+        const QString bin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        // Part 1: dead daemon restarted asynchronously without blocking the event loop.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-async-recov-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+            const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+            QProcess daemon;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.remove(QStringLiteral("CORTLAND_SOCKET_PATH"));
+            daemon.setProcessEnvironment(env);
+            daemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrlSock,
+                               QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+            QVERIFY(daemon.waitForStarted(3000));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrlSock), 3000);
+
+            qputenv("CORTLAND_DAEMON_BIN", QFile::encodeName(bin));
+            qputenv("CORTLAND_DAEMON_IDLE_MS", "300");
+            auto restoreEnv = qScopeGuard([&] {
+                qunsetenv("CORTLAND_DAEMON_BIN");
+                qunsetenv("CORTLAND_DAEMON_IDLE_MS");
+                DaemonPty::setAutoStartEnabled(false);
+                DaemonPty::setControlSocketPathOverride({});
+            });
+            DaemonPty::setSocketPathOverride(sock);
+            DaemonPty::setControlSocketPathOverride(ctrlSock);
+            DaemonPty::setAutoStartEnabled(true);
+
+            DaemonControlClient client;
+            client.setReconnectTimeoutMs(150);
+            QVERIFY2(client.attach(sock, ctrlSock, false, 2000), qPrintable(client.lastError()));
+
+            QSignalSpy reattachedSpy(&client, &DaemonControlClient::reattached);
+            QSignalSpy restartSpy(&client, &DaemonControlClient::restartFinished);
+            qint64 startCallMs = -1;
+            connect(&client, &DaemonControlClient::disconnected, this, [&] {
+                QElapsedTimer t;
+                t.start();
+                client.startRestartAndReattach(2000);
+                startCallMs = t.elapsed();
+            });
+
+            // Heartbeat timer verifies the event loop is not stalled during
+            // reconnect backoff or dead-daemon restart+reattach.
+            QElapsedTimer tickGap;
+            tickGap.start();
+            qint64 maxGapMs = 0;
+            int ticks = 0;
+            QTimer heartbeat;
+            heartbeat.setInterval(10);
+            connect(&heartbeat, &QTimer::timeout, this, [&] {
+                maxGapMs = std::max(maxGapMs, tickGap.restart());
+                ++ticks;
+            });
+            heartbeat.start();
+
+            daemon.kill();
+            QVERIFY(daemon.waitForFinished(3000));
+
+            QTRY_VERIFY_WITH_TIMEOUT(restartSpy.count() >= 1, 5000);
+            heartbeat.stop();
+
+            QCOMPARE(restartSpy.first().first().toBool(), true);
+            QVERIFY(reattachedSpy.count() >= 1);
+            QVERIFY(client.isAttached());
+            QVERIFY2(startCallMs >= 0 && startCallMs < 50,
+                     qPrintable(QStringLiteral("startRestartAndReattach blocked %1 ms").arg(startCallMs)));
+            QVERIFY2(ticks >= 5, qPrintable(QStringLiteral("event loop ticked only %1 times").arg(ticks)));
+            QVERIFY2(maxGapMs < 150, qPrintable(QStringLiteral("event loop stalled %1 ms").arg(maxGapMs)));
+
+            client.detach();
+            DaemonPty::killAllSessions(sock);
+        }
+
+        // Part 2: unrecoverable dead daemon fails asynchronously with restartFinished(false).
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-async-fail-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+            const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+            auto server = std::make_unique<TestDaemon>(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                       cortlandd::kMaxRetainedExitedSessions, ctrlSock);
+            QVERIFY(server->listen());
+
+            DaemonPty::setAutoStartEnabled(false);
+            DaemonPty::setSocketPathOverride(sock);
+            DaemonPty::setControlSocketPathOverride(ctrlSock);
+
+            DaemonControlClient client;
+            client.setReconnectTimeoutMs(150);
+            QVERIFY2(client.attach(sock, ctrlSock, false, 2000), qPrintable(client.lastError()));
+
+            QSignalSpy restartSpy(&client, &DaemonControlClient::restartFinished);
+            qint64 startCallMs = -1;
+            connect(&client, &DaemonControlClient::disconnected, this, [&] {
+                QElapsedTimer t;
+                t.start();
+                client.startRestartAndReattach(500);
+                startCallMs = t.elapsed();
+            });
+
+            server.reset();
+            QTRY_VERIFY_WITH_TIMEOUT(restartSpy.count() >= 1, 3000);
+            QCOMPARE(restartSpy.first().first().toBool(), false);
+            QVERIFY(!client.isAttached());
+            QVERIFY2(startCallMs >= 0 && startCallMs < 50,
+                     qPrintable(QStringLiteral("startRestartAndReattach blocked %1 ms").arg(startCallMs)));
+        }
+    }
 };
 
 QTEST_GUILESS_MAIN(DaemonTests)

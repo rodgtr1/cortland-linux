@@ -8,7 +8,9 @@
 #include <QObject>
 #include <QString>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 
 class QSocketNotifier;
 class QTimer;
@@ -55,6 +57,11 @@ public:
     // reattached(snapshot) and returns true on success; returns false so the
     // caller can fall back to an in-process IpcServer.
     bool attemptRestartAndReattach(int timeoutMs = 2000);
+    // Asynchronous dead-daemon recovery: restarts cortlandd and re-attaches off
+    // the UI thread. Emits reattached(snapshot) + restartFinished(true) on
+    // success, or restartFinished(false) on failure (with lastError(),
+    // alreadyAttached(), timedOut() populated).
+    void startRestartAndReattach(int timeoutMs = 2000);
 
     void sendWindowUpdate(const QJsonObject& update);
     void sendForwardResponse(int reqId, const QJsonObject& response);
@@ -69,6 +76,7 @@ signals:
     void forwardRequest(int reqId, bool restricted, qint64 peerPid, const QString& callerPane,
                         const QJsonObject& request);
     void reattached(const QJsonObject& snapshot);
+    void restartFinished(bool ok);
     void disconnected();
 
 private:
@@ -92,6 +100,10 @@ private:
     bool m_timedOut = false;
     bool m_detaching = false;
     bool m_sessionAutoApprove = false;
+    bool m_reconnectInFlight = false;
+    bool m_restarting = false;
+    uint64_t m_asyncGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_cancelFlag;
     QString m_daemonSocketPath;
     QString m_controlSocketPath;
     QString m_lastError;

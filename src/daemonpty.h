@@ -4,9 +4,13 @@
 #include "ptybackend.h"
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+
+#include <atomic>
+#include <memory>
 
 class QSocketNotifier;
 class QTimer;
@@ -36,6 +40,16 @@ public:
     // asynchronously via the `output` signal.
     bool attach(const QString& sessionId, int cols, int rows, int pixelWidth, int pixelHeight);
 
+    // Asynchronous variants used by the GUI so opening, attaching, or
+    // reattaching a pane never blocks the UI thread. Input written and resizes
+    // requested while connecting() is true are buffered and flushed once
+    // connected.
+    void startAsync(const QString& program, const QStringList& args, const QString& workingDirectory,
+                    const QStringList& environment, int cols, int rows, int pixelWidth, int pixelHeight);
+    void attachAsync(const QString& sessionId, int cols, int rows, int pixelWidth, int pixelHeight);
+    bool connecting() const { return m_connecting; }
+    QByteArray takePendingInput();
+
     void write(const QByteArray& data) override;
     void write(const char* data, size_t len) override;
     void resize(int cols, int rows, int pixelWidth, int pixelHeight) override;
@@ -64,9 +78,17 @@ public:
     static QString controlSocketPathOverride();
     static void setControlSocketPathOverride(const QString& path);
     static bool ensureDaemonRunning(const QString& socketPathOverride = {}, QString* error = nullptr);
+    static bool ensureDaemonRunningCancellable(const QString& socketPathOverride,
+                                               const QString& controlSocketOverride,
+                                               const QString& daemonBinOverride,
+                                               bool allowAutoStart,
+                                               QString* error = nullptr,
+                                               const std::atomic<bool>* cancel = nullptr);
     static bool autoStartEnabled();
     static void setAutoStartEnabled(bool on);
     static QString daemonBinaryPath();
+    static void setIoTimeoutMsForTest(int ms);
+    static int ioTimeoutMs();
 
     // Probes the daemon at `socketPathOverride` (or default socketPath()) without
     // starting or modifying it. For a legacy v1 daemon, performs a read-only v1
@@ -84,6 +106,12 @@ public:
     // Sends Kill for a specific sessionId without attaching to it.
     static bool killSession(const QString& sessionId, const QString& socketPathOverride = {}, QString* error = nullptr);
     static bool listSessions(QJsonArray& out, const QString& socketPathOverride = {}, QString* error = nullptr);
+
+signals:
+    void started();
+    void startFailed(const QString& error);
+    void attached();
+    void attachFailed(const QString& error);
 
 private:
     bool connectAndHandshake(bool allowAutoStart);
@@ -108,7 +136,11 @@ private:
     bool m_versionMismatch = false;
     bool m_legacyDaemon = false;
     bool m_attachedExited = false;
+    bool m_connecting = false;
     bool m_reconnecting = false;
+    bool m_reconnectInFlight = false;
+    uint64_t m_asyncGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_cancelFlag;
     uint32_t m_protocolVersion = cortlandd::kProtocolVersion;
     int m_lastCols = 80;
     int m_lastRows = 24;

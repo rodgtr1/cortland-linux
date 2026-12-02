@@ -11,6 +11,7 @@
 #include <QtTest>
 #include <QRandomGenerator>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <atomic>
@@ -3612,7 +3613,7 @@ private slots:
             QCOMPARE(earlyView.processId(), qint64(0));
 
             earlyView.componentComplete();
-            QVERIFY(earlyView.running());
+            QTRY_VERIFY_WITH_TIMEOUT(earlyView.running(), 3000);
             QTRY_VERIFY_WITH_TIMEOUT(earlyView.outputContains(QStringLiteral("EARLY_GEOM_OK")), 3000);
         }
     }
@@ -3748,6 +3749,7 @@ private slots:
 
             if (sid == busySid) {
                 QCOMPARE(reopened.paneId(), QStringLiteral("pane-busy-gui"));
+                QTRY_VERIFY_WITH_TIMEOUT(reopened.running(), 3000);
                 QCOMPARE(pid_t(reopened.processId()), busyPid);
                 QVERIFY(!reopened.reattachedExited());
                 QTRY_VERIFY_WITH_TIMEOUT(reopened.outputContains(QStringLiteral("GUI_BUSY_MARKER")), 3000);
@@ -3755,8 +3757,8 @@ private slots:
             } else {
                 QCOMPARE(sid, exitedSid);
                 QCOMPARE(reopened.paneId(), QStringLiteral("pane-cmd-gui"));
-                QVERIFY(reopened.reattachedExited());
                 QVERIFY(doneSpy.count() > 0 || doneSpy.wait(3000));
+                QVERIFY(reopened.reattachedExited());
                 QCOMPARE(doneSpy.first().first().toInt(), 3);
                 QTRY_VERIFY_WITH_TIMEOUT(reopened.outputContains(QStringLiteral("GUI_BYE_MARKER")), 3000);
             }
@@ -3799,10 +3801,205 @@ private slots:
 
         // Must stay open in exited state with a one-line reason and NOT emit finished
         // (so PaneGrid does not close its tab).
-        QVERIFY(view.attachFailed());
+        QTRY_VERIFY_WITH_TIMEOUT(view.attachFailed(), 3000);
+        QVERIFY(!view.connecting());
         QVERIFY(!view.running());
         QCOMPARE(finishedSpy.count(), 0);
         QVERIFY2(view.notice().contains(QStringLiteral("nonexistent-session-42")), qPrintable(view.notice()));
+        QVERIFY(view.outputContains(QStringLiteral("Failed to attach")));
+    }
+
+    void asyncPaneOpenDelayedDaemonAndBufferedInput() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+
+        const QString daemonBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(daemonBin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-delay-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString realSock = dir.filePath(QStringLiteral("real.sock"));
+        const QString proxySock = dir.filePath(QStringLiteral("proxy.sock"));
+
+        QProcess daemon;
+        daemon.start(daemonBin, {QStringLiteral("--socket"), realSock, QStringLiteral("--idle-timeout"),
+                                 QStringLiteral("10000")});
+        QVERIFY(daemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(realSock), 3000);
+
+        // Local Unix-socket proxy that delays HelloAck from cortlandd by 2 s
+        // before relaying frames bidirectionally.
+        const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(listenFd >= 0);
+        sockaddr_un proxyAddr{};
+        proxyAddr.sun_family = AF_UNIX;
+        const QByteArray proxyPath = QFile::encodeName(proxySock);
+        std::memcpy(proxyAddr.sun_path, proxyPath.constData(), size_t(proxyPath.size()));
+        QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&proxyAddr), sizeof(proxyAddr)), 0);
+        QCOMPARE(::listen(listenFd, 8), 0);
+
+        std::atomic<bool> stopProxy{false};
+        std::thread proxyThread([listenFd, realSock, &stopProxy] {
+            while (!stopProxy.load()) {
+                pollfd lp{listenFd, POLLIN, 0};
+                if (::poll(&lp, 1, 50) <= 0) continue;
+                const int clientFd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (clientFd < 0) continue;
+                const int upFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                if (upFd < 0) {
+                    ::close(clientFd);
+                    continue;
+                }
+                sockaddr_un upAddr{};
+                upAddr.sun_family = AF_UNIX;
+                const QByteArray realPath = QFile::encodeName(realSock);
+                std::memcpy(upAddr.sun_path, realPath.constData(), size_t(realPath.size()));
+                if (::connect(upFd, reinterpret_cast<const sockaddr*>(&upAddr), sizeof(upAddr)) != 0) {
+                    ::close(clientFd);
+                    ::close(upFd);
+                    continue;
+                }
+                bool delayedFirstUpstream = false;
+                char buf[16384];
+                while (!stopProxy.load()) {
+                    pollfd fds[2]{{clientFd, POLLIN, 0}, {upFd, POLLIN, 0}};
+                    const int prc = ::poll(fds, 2, 50);
+                    if (prc < 0) break;
+                    if (prc == 0) continue;
+                    if (fds[0].revents & (POLLIN | POLLHUP)) {
+                        const ssize_t n = ::recv(clientFd, buf, sizeof buf, 0);
+                        if (n <= 0) break;
+                        if (!cortlandd::writeAllFd(upFd, buf, n, 2000)) break;
+                    }
+                    if (fds[1].revents & (POLLIN | POLLHUP)) {
+                        const ssize_t n = ::recv(upFd, buf, sizeof buf, 0);
+                        if (n <= 0) break;
+                        if (!delayedFirstUpstream) {
+                            delayedFirstUpstream = true;
+                            for (int i = 0; i < 40 && !stopProxy.load(); ++i) ::usleep(50000);  // 2.0 s delay
+                            if (stopProxy.load()) break;
+                        }
+                        if (!cortlandd::writeAllFd(clientFd, buf, n, 2000)) break;
+                    }
+                }
+                ::close(clientFd);
+                ::close(upFd);
+            }
+        });
+
+        const auto cleanup = qScopeGuard([&] {
+            stopProxy.store(true);
+            ::shutdown(listenFd, SHUT_RDWR);
+            ::close(listenFd);
+            if (proxyThread.joinable()) proxyThread.join();
+            daemon.terminate();
+            daemon.waitForFinished(3000);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+        DaemonPty::setSocketPathOverride(proxySock);
+
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId(QStringLiteral("pane-delayed-open"));
+        view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+        view.setProperty("shellArgs", QStringList{QStringLiteral("--norc"), QStringLiteral("--noprofile")});
+        view.setProperty("shellIntegration", false);
+        view.setWorkingDirectory(dir.path());
+
+        QElapsedTimer blockTimer;
+        blockTimer.start();
+        view.componentComplete();
+        const qint64 blockedMs = blockTimer.elapsed();
+
+        // Must return to the event loop immediately despite the 2 s daemon delay.
+        QVERIFY2(blockedMs < 50, qPrintable(QStringLiteral("componentComplete blocked %1 ms").arg(blockedMs)));
+        QVERIFY(view.connecting());
+        QVERIFY(!view.running());
+
+        // Type input and resize while still connecting: input must arrive in order
+        // once the daemon answers.
+        view.sendText(QStringLiteral("echo "));
+        view.sendText(QStringLiteral("ASYNC_"));
+        view.sendText(QStringLiteral("ORDERED_INPUT\n"));
+        view.setSize(QSizeF(900, 560));
+
+        QTRY_VERIFY_WITH_TIMEOUT(view.running(), 6000);
+        QVERIFY(!view.connecting());
+        QVERIFY(view.daemonBacked());
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("ASYNC_ORDERED_INPUT")), 5000);
+
+        view.closeSession();
+    }
+
+    void unresponsiveDaemonEndsInVisibleFailureState() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-hang-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString hungSock = dir.filePath(QStringLiteral("hung.sock"));
+
+        // Listening socket that accepts connections and never sends any bytes.
+        const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(listenFd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray pathBytes = QFile::encodeName(hungSock);
+        std::memcpy(addr.sun_path, pathBytes.constData(), size_t(pathBytes.size()));
+        QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        QCOMPARE(::listen(listenFd, 8), 0);
+
+        std::atomic<bool> stopServer{false};
+        std::thread hungThread([listenFd, &stopServer] {
+            std::vector<int> accepted;
+            while (!stopServer.load()) {
+                pollfd p{listenFd, POLLIN, 0};
+                if (::poll(&p, 1, 50) <= 0) continue;
+                const int cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                if (cfd >= 0) accepted.push_back(cfd);
+            }
+            for (int cfd : accepted) ::close(cfd);
+        });
+
+        DaemonPty::setIoTimeoutMsForTest(500);
+        DaemonPty::setSocketPathOverride(hungSock);
+        const auto cleanup = qScopeGuard([&] {
+            stopServer.store(true);
+            ::shutdown(listenFd, SHUT_RDWR);
+            ::close(listenFd);
+            if (hungThread.joinable()) hungThread.join();
+            DaemonPty::setIoTimeoutMsForTest(0);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));
+        view.setPaneId(QStringLiteral("pane-hung-daemon"));
+        view.setWorkingDirectory(dir.path());
+        view.setDaemonSessionId(QStringLiteral("hung-session-99"));
+        QSignalSpy finishedSpy(&view, &TerminalView::finished);
+
+        QElapsedTimer blockTimer;
+        blockTimer.start();
+        view.componentComplete();
+        const qint64 blockedMs = blockTimer.elapsed();
+
+        QVERIFY2(blockedMs < 50, qPrintable(QStringLiteral("componentComplete blocked %1 ms").arg(blockedMs)));
+        QVERIFY(view.connecting());
+
+        // Must time out into a visible failure state rather than hanging.
+        QTRY_VERIFY_WITH_TIMEOUT(view.attachFailed(), 3000);
+        QVERIFY(!view.connecting());
+        QVERIFY(!view.running());
+        QCOMPARE(finishedSpy.count(), 0);
+        QVERIFY2(view.notice().contains(QStringLiteral("hung-session-99")), qPrintable(view.notice()));
         QVERIFY(view.outputContains(QStringLiteral("Failed to attach")));
     }
 };

@@ -365,7 +365,7 @@ Item {
             onFileActivated: (path, line, column) => grid.openFile(path, line, column)
 
             Rectangle {
-                visible: view.staysOpenOnExit && !view.running
+                visible: view.staysOpenOnExit && !view.running && !view.connecting
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
                 anchors.margins: 8
@@ -383,8 +383,25 @@ Item {
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: grid.paneFinished(entryId, true) }
             }
+            Rectangle {
+                visible: view.connecting
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 8
+                width: connectingText.implicitWidth + 16
+                height: connectingText.implicitHeight + 8
+                radius: Math.min(4, appTheme.radius)
+                color: appTheme.surface
+                Text {
+                    id: connectingText
+                    anchors.centerIn: parent
+                    text: qsTr("Connecting…")
+                    color: appTheme.foreground
+                    font.pixelSize: 11
+                }
+            }
             Keys.onPressed: (event) => {
-                if (view.staysOpenOnExit && !view.running) {
+                if (view.staysOpenOnExit && !view.running && !view.connecting) {
                     event.accepted = true
                     grid.paneFinished(entryId, true)
                 }

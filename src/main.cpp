@@ -332,11 +332,15 @@ int main(int argc, char* argv[]) {
             }
             cortlandd::logMessage(QStringLiteral("cortland"),
                                   QStringLiteral("lost connection to cortlandd; attempting restart"));
-            if (daemonControl.attemptRestartAndReattach(2000)) {
+            daemonControl.startRestartAndReattach(2000);
+        });
+        QObject::connect(&daemonControl, &DaemonControlClient::restartFinished, &automation, [&](bool ok) {
+            if (ok) {
                 cortlandd::logMessage(QStringLiteral("cortland"),
                                       QStringLiteral("reattached to restarted cortlandd"));
                 return;
             }
+            if (daemonControl.alreadyAttached()) return;
             if (daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
                 daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
                 return;

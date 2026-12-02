@@ -564,11 +564,125 @@ void TerminalView::attachBackend(PtyBackend* backend) {
 bool TerminalView::daemonBacked() const { return m_pty && m_pty->isDaemonBacked(); }
 
 void TerminalView::closeSession() {
+    const bool wasConnecting = m_connecting;
+    m_connecting = false;
+    m_pendingLaunch.reset();
     if (m_pty) m_pty->closeSession();
     if (!m_daemonSessionId.isEmpty()) {
         m_daemonSessionId.clear();
         emit daemonSessionIdChanged();
     }
+    if (wasConnecting) emit runningChanged();
+}
+
+void TerminalView::onDaemonAttached(DaemonPty* daemon) {
+    if (m_pty != daemon) return;
+    m_connecting = false;
+    m_reattachedExited = daemon->attachedExited();
+    m_attachFailed = false;
+    m_running = true;
+    const QJsonObject agentObj = daemon->attachedAgentState();
+    if (!agentObj.isEmpty() && m_agent) {
+        AgentStateDetector::State st = AgentStateDetector::Idle;
+        if (AgentStateDetector::stateFromName(agentObj.value(QStringLiteral("state")).toString(), st)) {
+            const qint64 ms = qint64(agentObj.value(QStringLiteral("changedAtMs")).toInteger(0));
+            const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
+                                        : QDateTime::currentDateTimeUtc();
+            m_agent->restoreState(st, at, agentObj.value(QStringLiteral("hookAuthoritative")).toBool(false));
+        }
+    }
+    if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
+        m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
+        m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
+        emit sandboxedChanged();
+    }
+    refreshBranch();
+    emit runningChanged();
+    emit gridChanged();
+}
+
+void TerminalView::onDaemonAttachFailed(DaemonPty* daemon, const QString& targetSid, const QString& err) {
+    if (m_pty != daemon) return;
+    m_connecting = false;
+    const QString reason = err.isEmpty()
+                               ? tr("Failed to attach to session %1").arg(targetSid)
+                               : tr("Failed to attach to session %1: %2").arg(targetSid, err);
+    qWarning("cortlandd: %s", qPrintable(reason));
+    cortlandd::logMessage(QStringLiteral("terminalview"), reason);
+    attachBackend(nullptr);
+    m_daemonSessionId.clear();
+    emit daemonSessionIdChanged();
+    m_attachFailed = true;
+    m_running = false;
+    setNotice(reason);
+    m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(reason).toUtf8());
+    emit runningChanged();
+    emit gridChanged();
+    requestFrame();
+}
+
+void TerminalView::onDaemonStarted(DaemonPty* daemon) {
+    if (m_pty != daemon) return;
+    m_connecting = false;
+    const QString dir = m_pendingLaunch ? m_pendingLaunch->dir : m_startDirectory;
+    m_pendingLaunch.reset();
+    m_running = true;
+    if (m_daemonSessionId != daemon->sessionId()) {
+        m_daemonSessionId = daemon->sessionId();
+        emit daemonSessionIdChanged();
+    }
+    emit runningChanged();
+    emit gridChanged();
+    if (m_running && !m_argv.isEmpty())
+        sessionrecall::ledger::record(m_argv, dir.isEmpty() ? QDir::homePath() : dir);
+}
+
+void TerminalView::onDaemonStartFailed(DaemonPty* daemon, const QString& err) {
+    if (m_pty != daemon) return;
+    m_connecting = false;
+    const bool isLegacy = daemon->legacyDaemon();
+    const bool isVersionMismatch = daemon->versionMismatch();
+    const QByteArray queuedInput = daemon->takePendingInput();
+    const PendingLaunch pending = m_pendingLaunch.value_or(PendingLaunch{});
+    m_pendingLaunch.reset();
+
+    if (isVersionMismatch) {
+        qWarning("cortlandd: %s", qPrintable(err));
+        cortlandd::logMessage(QStringLiteral("terminalview"), err);
+        attachBackend(nullptr);
+        setNotice(err);
+        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(err).toUtf8());
+        emit runningChanged();
+        emit gridChanged();
+        requestFrame();
+        return;
+    }
+
+    if (isLegacy) {
+        // Legacy v1 daemon cannot be taken over and must not be killed;
+        // fall back silently to an in-process PTY (the window shows one banner).
+        qWarning("cortlandd: legacy v1 daemon running (%s); falling back to in-process PTY", qPrintable(err));
+        cortlandd::logMessage(QStringLiteral("terminalview"),
+                              QStringLiteral("legacy v1 daemon; falling back to in-process PTY (%1)").arg(err));
+    } else {
+        qWarning("cortlandd unavailable (%s); falling back to in-process PTY", qPrintable(err));
+        cortlandd::logMessage(QStringLiteral("terminalview"),
+                              QStringLiteral("cortlandd unavailable (%1); falling back to in-process PTY").arg(err));
+    }
+
+    const int pxW = int(m_cols * m_cellW * m_dpr);
+    const int pxH = int(m_rows * m_cellH * m_dpr);
+    auto* local = new Pty(this);
+    local->setScopedToSelf(m_scopedToSelf);
+    attachBackend(local);
+    m_running = local->start(pending.program, pending.args, pending.dir, pending.env, m_cols, m_rows, pxW, pxH);
+    if (m_running && !queuedInput.isEmpty()) local->write(queuedInput);
+
+    emit runningChanged();
+    emit gridChanged();
+    if (!m_running) emit finished(-1);
+    if (m_running && !m_argv.isEmpty())
+        sessionrecall::ledger::record(m_argv, pending.dir.isEmpty() ? QDir::homePath() : pending.dir);
 }
 
 void TerminalView::start() {
@@ -579,53 +693,21 @@ void TerminalView::start() {
     const int pxW = int(m_cols * m_cellW * m_dpr);
     const int pxH = int(m_rows * m_cellH * m_dpr);
 
-    // Restoring a persisted or reopened daemon session: reattach instead of
-    // spawning a new shell. If attach fails, stay open in exited state with a
-    // one-line reason rather than closing the tab (and possibly quitting).
+    // Restoring a persisted or reopened daemon session: reattach asynchronously
+    // so the UI thread never blocks on cortlandd. If attach fails, stay open in
+    // exited state with a one-line reason rather than closing the tab.
     if (!m_daemonSessionId.isEmpty()) {
         const QString targetSid = m_daemonSessionId;
+        m_connecting = true;
+        m_attachFailed = false;
         auto* daemon = new DaemonPty(this);
         attachBackend(daemon);
-        if (daemon->attach(targetSid, m_cols, m_rows, pxW, pxH)) {
-            m_reattachedExited = daemon->attachedExited();
-            m_attachFailed = false;
-            m_running = true;
-            const QJsonObject agentObj = daemon->attachedAgentState();
-            if (!agentObj.isEmpty() && m_agent) {
-                AgentStateDetector::State st = AgentStateDetector::Idle;
-                if (AgentStateDetector::stateFromName(agentObj.value(QStringLiteral("state")).toString(), st)) {
-                    const qint64 ms = qint64(agentObj.value(QStringLiteral("changedAtMs")).toInteger(0));
-                    const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
-                                                : QDateTime::currentDateTimeUtc();
-                    m_agent->restoreState(st, at, agentObj.value(QStringLiteral("hookAuthoritative")).toBool(false));
-                }
-            }
-            if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
-                m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
-                m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
-                emit sandboxedChanged();
-            }
-            refreshBranch();
-            emit runningChanged();
-            emit gridChanged();
-            return;
-        }
-        const QString err = daemon->lastError();
-        const QString reason = err.isEmpty()
-                                   ? tr("Failed to attach to session %1").arg(targetSid)
-                                   : tr("Failed to attach to session %1: %2").arg(targetSid, err);
-        qWarning("cortlandd: %s", qPrintable(reason));
-        cortlandd::logMessage(QStringLiteral("terminalview"), reason);
-        attachBackend(nullptr);
-        m_daemonSessionId.clear();
-        emit daemonSessionIdChanged();
-        m_attachFailed = true;
-        m_running = false;
-        setNotice(reason);
-        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(reason).toUtf8());
+        connect(daemon, &DaemonPty::attached, this, [this, daemon] { onDaemonAttached(daemon); });
+        connect(daemon, &DaemonPty::attachFailed, this,
+                [this, daemon, targetSid](const QString& err) { onDaemonAttachFailed(daemon, targetSid, err); });
+        daemon->attachAsync(targetSid, m_cols, m_rows, pxW, pxH);
         emit runningChanged();
         emit gridChanged();
-        requestFrame();
         return;
     }
 
@@ -681,6 +763,8 @@ void TerminalView::start() {
         if (!launch.notice.isEmpty()) setNotice(launch.notice);
     }
 
+    m_pendingLaunch = PendingLaunch{program, args, dir, env};
+    m_connecting = true;
     auto* daemon = new DaemonPty(this);
     daemon->setScopedToSelf(m_scopedToSelf);
     QJsonObject meta;
@@ -701,49 +785,12 @@ void TerminalView::start() {
     if (m_inWorktree && !m_branch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = m_branch;
     daemon->setSpawnMetadata(meta);
     attachBackend(daemon);
-    if (daemon->start(program, args, dir, env, m_cols, m_rows, pxW, pxH)) {
-        m_running = true;
-        if (m_daemonSessionId != daemon->sessionId()) {
-            m_daemonSessionId = daemon->sessionId();
-            emit daemonSessionIdChanged();
-        }
-    } else if (daemon->legacyDaemon()) {
-        // Legacy v1 daemon cannot be taken over and must not be killed;
-        // fall back silently to an in-process PTY (the window shows one banner).
-        qWarning("cortlandd: legacy v1 daemon running (%s); falling back to in-process PTY",
-                 qPrintable(daemon->lastError()));
-        cortlandd::logMessage(QStringLiteral("terminalview"),
-                              QStringLiteral("legacy v1 daemon; falling back to in-process PTY (%1)").arg(daemon->lastError()));
-        auto* local = new Pty(this);
-        local->setScopedToSelf(m_scopedToSelf);
-        attachBackend(local);
-        m_running = local->start(program, args, dir, env, m_cols, m_rows, pxW, pxH);
-    } else if (daemon->versionMismatch()) {
-        const QString err = daemon->lastError();
-        qWarning("cortlandd: %s", qPrintable(err));
-        cortlandd::logMessage(QStringLiteral("terminalview"), err);
-        attachBackend(nullptr);
-        setNotice(err);
-        m_core->feed(QStringLiteral("\r\n  %1\r\n").arg(err).toUtf8());
-        emit gridChanged();
-        requestFrame();
-        return;
-    } else {
-        qWarning("cortlandd unavailable (%s); falling back to in-process PTY", qPrintable(daemon->lastError()));
-        cortlandd::logMessage(QStringLiteral("terminalview"),
-                              QStringLiteral("cortlandd unavailable (%1); falling back to in-process PTY").arg(daemon->lastError()));
-        auto* local = new Pty(this);
-        local->setScopedToSelf(m_scopedToSelf);
-        attachBackend(local);
-        m_running = local->start(program, args, dir, env, m_cols, m_rows, pxW, pxH);
-    }
-
+    connect(daemon, &DaemonPty::started, this, [this, daemon] { onDaemonStarted(daemon); });
+    connect(daemon, &DaemonPty::startFailed, this,
+            [this, daemon](const QString& err) { onDaemonStartFailed(daemon, err); });
+    daemon->startAsync(program, args, dir, env, m_cols, m_rows, pxW, pxH);
     emit runningChanged();
     emit gridChanged();
-    if (!m_running) emit finished(-1);
-    // Session Recall trusts a launch it saw over a log that never recorded
-    // its directory; a no-op for anything but claude or codex.
-    if (m_running && !m_argv.isEmpty()) sessionrecall::ledger::record(m_argv, dir.isEmpty() ? QDir::homePath() : dir);
 }
 
 void TerminalView::startAtFallbackSize() {

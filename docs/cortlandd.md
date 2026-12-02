@@ -393,6 +393,33 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 - Existing unit tests that instantiate `IpcServer`, `Automation`, and
   `ApprovalDesk` directly without a daemon continue to work unchanged.
 
+## UI Thread & Async I/O
+
+Once the GUI window is running, no wait on `cortlandd` runs synchronously on
+the UI thread:
+
+- **Pane open, attach, and reattach:** `TerminalView::start()` uses
+  `DaemonPty::startAsync()` and `DaemonPty::attachAsync()`, which run socket
+  connect, optional auto-start/takeover, `Hello`/`HelloAck`, and
+  `Spawn`/`Spawned` or `Attach`/`Attached` on a worker thread and deliver the
+  connected fd back to the GUI thread (where non-blocking `QSocketNotifier`
+  handles all subsequent I/O). While `TerminalView::connecting` is true, the
+  pane appears immediately with a `"Connecting…"` indicator, buffers keystrokes
+  and resizes, and flushes/applies them in order once connected (or forwards
+  buffered input to the in-process `Pty` fallback if daemon start fails).
+  Transparent client reconnect (`DaemonPty::attemptReconnect`) likewise runs
+  off the UI thread.
+- **Dead-daemon recovery & control reconnect:** When `DaemonControlClient`
+  loses its connection, both `attemptReconnect()` and dead-daemon restart
+  (`startRestartAndReattach()`, called from `main.cpp` on `disconnected`) run
+  on a worker thread so the window stays responsive while `cortlandd` restarts
+  or falls back to in-process `IpcServer`.
+- **Bounded synchronous startup checks:** In `src/main.cpp`, the initial
+  startup checks that run *before* the QML window is loaded or shown
+  (`SessionStore::checkDaemonOnStartup`, `DaemonPty::ensureDaemonRunning`, and
+  the initial `DaemonControlClient::attach` with its 1 s budget) intentionally
+  remain synchronous and bounded.
+
 ## Migration & Live Upgrade (`--takeover`)
 
 - When a Step-2 GUI encounters a Milestone-1 v2 `cortlandd` (different

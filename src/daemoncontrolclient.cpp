@@ -3,11 +3,13 @@
 #include "daemonpty.h"
 
 #include <QFile>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcessEnvironment>
 #include <QSocketNotifier>
 #include <QTimer>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <cerrno>
 #include <cstring>
@@ -19,8 +21,36 @@
 
 namespace {
 
-int connectUnixBounded(const QString& path, int timeoutMs, QString& errOut, bool* timedOutOut = nullptr) {
+bool isCancelled(const std::atomic<bool>* cancel) {
+    return cancel && cancel->load(std::memory_order_relaxed);
+}
+
+struct OwnedControlFd {
+    std::shared_ptr<int> fd;
+    OwnedControlFd() = default;
+    explicit OwnedControlFd(int raw)
+        : fd(raw >= 0 ? std::shared_ptr<int>(new int(raw),
+                                             [](int* p) {
+                                                 if (*p >= 0) ::close(*p);
+                                                 delete p;
+                                             })
+                      : nullptr) {}
+    int get() const { return fd ? *fd : -1; }
+    int release() {
+        if (!fd) return -1;
+        const int v = *fd;
+        *fd = -1;
+        return v;
+    }
+};
+
+int connectUnixBounded(const QString& path, int timeoutMs, QString& errOut, bool* timedOutOut = nullptr,
+                       const std::atomic<bool>* cancel = nullptr) {
     if (timedOutOut) *timedOutOut = false;
+    if (isCancelled(cancel)) {
+        errOut = QStringLiteral("cancelled");
+        return -1;
+    }
     const QByteArray encoded = QFile::encodeName(path);
     sockaddr_un addr{};
     if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) {
@@ -35,36 +65,85 @@ int connectUnixBounded(const QString& path, int timeoutMs, QString& errOut, bool
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
     const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-    if (rc < 0 && errno != EINPROGRESS) {
+    if (rc < 0 && errno != EINPROGRESS && errno != EAGAIN) {
         errOut = QString::fromLocal8Bit(std::strerror(errno));
         ::close(fd);
         return -1;
     }
     if (rc < 0) {
-        pollfd p{fd, POLLOUT, 0};
-        const int prc = ::poll(&p, 1, timeoutMs);
-        if (prc <= 0) {
-            if (prc == 0 && timedOutOut) *timedOutOut = true;
-            errOut = QStringLiteral("connect to cortlandd timed out");
-            ::close(fd);
-            return -1;
-        }
-        int soErr = 0;
-        socklen_t len = sizeof(soErr);
-        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0 || soErr != 0) {
-            errOut = QString::fromLocal8Bit(std::strerror(soErr ? soErr : errno));
-            ::close(fd);
-            return -1;
+        QElapsedTimer timer;
+        timer.start();
+        while (true) {
+            if (isCancelled(cancel)) {
+                errOut = QStringLiteral("cancelled");
+                ::close(fd);
+                return -1;
+            }
+            const int remaining = timeoutMs - int(timer.elapsed());
+            if (remaining <= 0) {
+                if (timedOutOut) *timedOutOut = true;
+                errOut = QStringLiteral("connect to cortlandd timed out");
+                ::close(fd);
+                return -1;
+            }
+            pollfd p{fd, POLLOUT, 0};
+            const int slice = cancel ? std::min(remaining, 50) : remaining;
+            const int prc = ::poll(&p, 1, slice);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                errOut = QString::fromLocal8Bit(std::strerror(errno));
+                ::close(fd);
+                return -1;
+            }
+            if (prc == 0) continue;
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0 || soErr != 0) {
+                errOut = QString::fromLocal8Bit(std::strerror(soErr ? soErr : errno));
+                ::close(fd);
+                return -1;
+            }
+            break;
         }
     }
     return fd;
 }
 
-bool readFrameSyncBuf(int fd, QByteArray& inbuf, cortlandd::Frame& out, int timeoutMs, bool* timedOutOut = nullptr) {
+bool writeAllFdCancellable(int fd, const QByteArray& data, int timeoutMs, const std::atomic<bool>* cancel = nullptr) {
+    QElapsedTimer timer;
+    timer.start();
+    qsizetype sent = 0;
+    while (sent < data.size()) {
+        if (isCancelled(cancel)) return false;
+        const int remaining = timeoutMs - int(timer.elapsed());
+        if (remaining <= 0) return false;
+        pollfd p{fd, POLLOUT, 0};
+        const int slice = cancel ? std::min(remaining, 50) : remaining;
+        const int prc = ::poll(&p, 1, slice);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (prc == 0) continue;
+        const ssize_t n = ::send(fd, data.constData() + sent, size_t(data.size() - sent), MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        return false;
+    }
+    return true;
+}
+
+bool readFrameSyncBuf(int fd, QByteArray& inbuf, cortlandd::Frame& out, int timeoutMs, bool* timedOutOut = nullptr,
+                      const std::atomic<bool>* cancel = nullptr) {
     if (timedOutOut) *timedOutOut = false;
     QElapsedTimer timer;
     timer.start();
     while (true) {
+        if (isCancelled(cancel)) return false;
         const cortlandd::DecodeResult r = cortlandd::decodeFrame(inbuf, out);
         if (r == cortlandd::DecodeResult::Ok) return true;
         if (r == cortlandd::DecodeResult::Invalid) return false;
@@ -74,15 +153,13 @@ bool readFrameSyncBuf(int fd, QByteArray& inbuf, cortlandd::Frame& out, int time
             return false;
         }
         pollfd p{fd, POLLIN, 0};
-        const int prc = ::poll(&p, 1, remaining);
+        const int slice = cancel ? std::min(remaining, 50) : remaining;
+        const int prc = ::poll(&p, 1, slice);
         if (prc < 0) {
             if (errno == EINTR) continue;
             return false;
         }
-        if (prc == 0) {
-            if (timedOutOut) *timedOutOut = true;
-            return false;
-        }
+        if (prc == 0) continue;
         char buf[65536];
         const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
         if (n > 0) {
@@ -93,6 +170,98 @@ bool readFrameSyncBuf(int fd, QByteArray& inbuf, cortlandd::Frame& out, int time
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         return false;
     }
+}
+
+struct ControlAttachResult {
+    bool ok = false;
+    OwnedControlFd fd;
+    QByteArray inbuf;
+    QJsonObject snapshot;
+    bool alreadyAttached = false;
+    bool timedOut = false;
+    QString error;
+};
+
+ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, const QString& controlSocketPath,
+                                               bool sessionAutoApprove, const QStringList& windowEnv,
+                                               const QJsonObject& initialTasks, int timeoutMs,
+                                               const std::atomic<bool>* cancel = nullptr) {
+    ControlAttachResult res;
+    const int budget = std::max(100, timeoutMs);
+    QElapsedTimer clock;
+    clock.start();
+    auto remaining = [&] { return std::max(1, budget - int(clock.elapsed())); };
+
+    QString connErr;
+    bool stepTimedOut = false;
+    const int rawFd = connectUnixBounded(daemonSocketPath, remaining(), connErr, &stepTimedOut, cancel);
+    if (rawFd < 0) {
+        res.timedOut = stepTimedOut;
+        res.error = connErr;
+        return res;
+    }
+    OwnedControlFd owned(rawFd);
+    QByteArray inbuf;
+
+    auto fail = [&](const QString& reason, bool timedOut = false) -> ControlAttachResult {
+        res.timedOut = timedOut;
+        res.error = reason;
+        return res;
+    };
+
+    // 1. Handshake (v2).
+    const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
+    if (!writeAllFdCancellable(owned.get(), hello, remaining(), cancel))
+        return fail(QStringLiteral("failed to send Hello"), !isCancelled(cancel) && clock.elapsed() >= budget);
+
+    cortlandd::Frame helloAck;
+    if (!readFrameSyncBuf(owned.get(), inbuf, helloAck, remaining(), &stepTimedOut, cancel) ||
+        helloAck.type != cortlandd::FrameType::HelloAck)
+        return fail(QStringLiteral("did not receive HelloAck"), stepTimedOut);
+
+    uint32_t serverVersion = 0;
+    bool ok = false;
+    QString hsErr, serverBuild;
+    if (!cortlandd::decodeHelloAck(helloAck.payload, serverVersion, ok, hsErr, &serverBuild) || !ok || serverVersion < 2)
+        return fail(hsErr.isEmpty() ? QStringLiteral("incompatible cortlandd version") : hsErr);
+
+    // 2. WindowAttach with bounded timeout.
+    QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove}};
+    if (!controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
+    req[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(windowEnv);
+    if (initialTasks.value(QStringLiteral("tasks")).isArray() &&
+        !initialTasks.value(QStringLiteral("tasks")).toArray().isEmpty()) {
+        req[QStringLiteral("initialTasks")] = initialTasks.value(QStringLiteral("tasks")).toArray();
+    }
+    if (initialTasks.value(QStringLiteral("parentOf")).isObject() &&
+        !initialTasks.value(QStringLiteral("parentOf")).toObject().isEmpty()) {
+        req[QStringLiteral("initialParentOf")] = initialTasks.value(QStringLiteral("parentOf")).toObject();
+    }
+    const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, req);
+    if (!writeAllFdCancellable(owned.get(), attachFrame, remaining(), cancel))
+        return fail(QStringLiteral("failed to send WindowAttach"), !isCancelled(cancel) && clock.elapsed() >= budget);
+
+    cortlandd::Frame ack;
+    if (!readFrameSyncBuf(owned.get(), inbuf, ack, remaining(), &stepTimedOut, cancel))
+        return fail(QStringLiteral("timed out or closed waiting for WindowAttachAck"), stepTimedOut);
+    if (ack.type == cortlandd::FrameType::Error)
+        return fail(QString::fromUtf8(ack.payload));
+    if (ack.type != cortlandd::FrameType::WindowAttachAck)
+        return fail(QStringLiteral("unexpected frame in response to WindowAttach"));
+
+    const QJsonObject ackObj = QJsonDocument::fromJson(ack.payload).object();
+    if (!ackObj.value(QStringLiteral("ok")).toBool(false)) {
+        res.alreadyAttached = ackObj.value(QStringLiteral("already_attached")).toBool(false);
+        return fail(ackObj.value(QStringLiteral("error")).toString(QStringLiteral("WindowAttach rejected")));
+    }
+    if (!ackObj.value(QStringLiteral("ownsControlSocket")).toBool(false))
+        return fail(QStringLiteral("cortlandd does not own control socket"));
+
+    res.ok = true;
+    res.fd = std::move(owned);
+    res.inbuf = std::move(inbuf);
+    res.snapshot = ackObj.value(QStringLiteral("snapshot")).toObject();
+    return res;
 }
 
 } // namespace
@@ -121,94 +290,32 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     m_lastError.clear();
     m_snapshot = QJsonObject{};
 
-    const int budget = std::max(100, timeoutMs);
-    QElapsedTimer clock;
-    clock.start();
-    auto remaining = [&] { return std::max(1, budget - int(clock.elapsed())); };
-
-    QString connErr;
-    bool stepTimedOut = false;
-    const int fd = connectUnixBounded(daemonSocketPath, remaining(), connErr, &stepTimedOut);
-    if (fd < 0) {
-        m_timedOut = stepTimedOut;
-        m_lastError = connErr;
+    const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
+    const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
+    ControlAttachResult res = performControlAttachWorker(daemonSocketPath, controlSocketPath, sessionAutoApprove,
+                                                         windowEnv, initTasks, timeoutMs, nullptr);
+    if (!res.ok) {
+        m_alreadyAttached = res.alreadyAttached;
+        m_timedOut = res.timedOut;
+        m_lastError = res.error;
         return false;
     }
 
-    QByteArray inbuf;
-    auto fail = [&](const QString& reason, bool timedOut = false) -> bool {
-        m_timedOut = timedOut;
-        m_lastError = reason;
-        ::close(fd);
-        return false;
-    };
-
-    // 1. Handshake (v2).
-    const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
-    if (!cortlandd::writeAllFd(fd, hello.constData(), hello.size(), remaining()))
-        return fail(QStringLiteral("failed to send Hello"), clock.elapsed() >= budget);
-
-    cortlandd::Frame helloAck;
-    if (!readFrameSyncBuf(fd, inbuf, helloAck, remaining(), &stepTimedOut) || helloAck.type != cortlandd::FrameType::HelloAck)
-        return fail(QStringLiteral("did not receive HelloAck"), stepTimedOut);
-
-    uint32_t serverVersion = 0;
-    bool ok = false;
-    QString hsErr, serverBuild;
-    if (!cortlandd::decodeHelloAck(helloAck.payload, serverVersion, ok, hsErr, &serverBuild) || !ok || serverVersion < 2)
-        return fail(hsErr.isEmpty() ? QStringLiteral("incompatible cortlandd version") : hsErr);
-
-    // 2. WindowAttach with bounded timeout. Step-1 v2 cortlandd replies with
-    //    FrameType::Error("unknown frame type") and leaves the connection open;
-    //    we treat any non-WindowAttachAck frame, error, or EOF as unsupported
-    //    and close cleanly so the GUI falls back to in-process IPC. On timeout
-    //    against a live daemon, m_timedOut is set so the caller can keep the
-    //    daemon as control-socket owner and retry in the background.
-    QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove}};
-    if (!controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
-    req[QStringLiteral("windowEnv")] =
-        QJsonArray::fromStringList(QProcessEnvironment::systemEnvironment().toStringList());
-    if (m_initialTasksProvider) {
-        const QJsonObject init = m_initialTasksProvider();
-        if (init.value(QStringLiteral("tasks")).isArray() && !init.value(QStringLiteral("tasks")).toArray().isEmpty()) {
-            req[QStringLiteral("initialTasks")] = init.value(QStringLiteral("tasks")).toArray();
-        }
-        if (init.value(QStringLiteral("parentOf")).isObject() &&
-            !init.value(QStringLiteral("parentOf")).toObject().isEmpty()) {
-            req[QStringLiteral("initialParentOf")] = init.value(QStringLiteral("parentOf")).toObject();
-        }
-    }
-    const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, req);
-    if (!cortlandd::writeAllFd(fd, attachFrame.constData(), attachFrame.size(), remaining()))
-        return fail(QStringLiteral("failed to send WindowAttach"), clock.elapsed() >= budget);
-
-    cortlandd::Frame ack;
-    if (!readFrameSyncBuf(fd, inbuf, ack, remaining(), &stepTimedOut))
-        return fail(QStringLiteral("timed out or closed waiting for WindowAttachAck"), stepTimedOut);
-    if (ack.type == cortlandd::FrameType::Error)
-        return fail(QString::fromUtf8(ack.payload));
-    if (ack.type != cortlandd::FrameType::WindowAttachAck)
-        return fail(QStringLiteral("unexpected frame in response to WindowAttach"));
-
-    const QJsonObject ackObj = QJsonDocument::fromJson(ack.payload).object();
-    if (!ackObj.value(QStringLiteral("ok")).toBool(false)) {
-        m_alreadyAttached = ackObj.value(QStringLiteral("already_attached")).toBool(false);
-        return fail(ackObj.value(QStringLiteral("error")).toString(QStringLiteral("WindowAttach rejected")));
-    }
-    if (!ackObj.value(QStringLiteral("ownsControlSocket")).toBool(false))
-        return fail(QStringLiteral("cortlandd does not own control socket"));
-
-    m_fd = fd;
-    m_inbuf = std::move(inbuf);
+    m_fd = res.fd.release();
+    m_inbuf = std::move(res.inbuf);
     m_attached = true;
     m_ownsControlSocket = true;
-    m_snapshot = ackObj.value(QStringLiteral("snapshot")).toObject();
+    m_snapshot = std::move(res.snapshot);
     startAsyncIO();
     return true;
 }
 
 void DaemonControlClient::detach() {
     m_detaching = true;
+    ++m_asyncGen;
+    if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
+    m_reconnectInFlight = false;
+    m_restarting = false;
     if (m_reconnectTimer) {
         m_reconnectTimer->stop();
         delete m_reconnectTimer;
@@ -419,43 +526,147 @@ bool DaemonControlClient::attemptRestartAndReattach(int timeoutMs) {
     return true;
 }
 
-void DaemonControlClient::attemptReconnect() {
-    if (m_detaching) return;
-    if (attachInternal(m_daemonSocketPath, m_controlSocketPath, m_sessionAutoApprove, 500)) {
-        if (m_reconnectTimer) {
-            m_reconnectTimer->stop();
-            m_reconnectTimer->deleteLater();
-            m_reconnectTimer = nullptr;
-        }
-        emit reattached(m_snapshot);
+void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
+    if (m_detaching || m_restarting) return;
+    if (m_daemonSocketPath.isEmpty()) {
+        m_lastError = QStringLiteral("no daemon socket path");
+        QTimer::singleShot(0, this, [this] {
+            if (!m_detaching) emit restartFinished(false);
+        });
         return;
     }
-    if (m_alreadyAttached) {
-        if (m_reconnectTimer) {
-            m_reconnectTimer->stop();
-            m_reconnectTimer->deleteLater();
-            m_reconnectTimer = nullptr;
-        }
-        emit disconnected();
-        return;
-    }
-    if (m_reconnectDeadline.elapsed() >= m_reconnectTimeoutMs) {
-        if (!m_controlSocketPath.isEmpty() && isControlSocketAlive(m_controlSocketPath)) {
-            // Daemon still owns the live control socket; keep retrying in the
-            // background instead of falling back and stealing cortland.sock.
-            m_reconnectDeadline.start();
-            m_reconnectBackoffMs = 500;
-            if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
+    m_restarting = true;
+    m_reconnectInFlight = false;
+    if (m_reconnectTimer) m_reconnectTimer->stop();
+    if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
+    const uint64_t gen = ++m_asyncGen;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_cancelFlag = cancel;
+
+    const QString daemonSock = m_daemonSocketPath;
+    const QString controlSock = m_controlSocketPath;
+    const QString ctrlOverride = DaemonPty::controlSocketPathOverride();
+    const QString bin = DaemonPty::daemonBinaryPath();
+    const bool autoStart = DaemonPty::autoStartEnabled();
+    const bool sessionAutoApprove = m_sessionAutoApprove;
+    const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
+    const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
+
+    auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
+    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen] {
+        watcher->deleteLater();
+        m_restarting = false;
+        ControlAttachResult res = watcher->result();
+        if (m_detaching || gen != m_asyncGen) return;
+
+        if (res.ok) {
+            closeSocket();
+            m_fd = res.fd.release();
+            m_inbuf = std::move(res.inbuf);
+            m_attached = true;
+            m_ownsControlSocket = true;
+            m_alreadyAttached = false;
+            m_timedOut = false;
+            m_lastError.clear();
+            m_snapshot = std::move(res.snapshot);
+            startAsyncIO();
+            emit reattached(m_snapshot);
+            emit restartFinished(true);
             return;
         }
-        if (m_reconnectTimer) {
-            m_reconnectTimer->stop();
-            m_reconnectTimer->deleteLater();
-            m_reconnectTimer = nullptr;
+        m_alreadyAttached = res.alreadyAttached;
+        m_timedOut = res.timedOut;
+        m_lastError = res.error;
+        emit restartFinished(false);
+    });
+    watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, ctrlOverride, bin, autoStart, sessionAutoApprove,
+                                          windowEnv, initTasks, timeoutMs, cancel]() -> ControlAttachResult {
+        QString err;
+        if (!DaemonPty::ensureDaemonRunningCancellable(daemonSock, ctrlOverride, bin, autoStart, &err, cancel.get())) {
+            ControlAttachResult out;
+            out.error = err.isEmpty() ? QStringLiteral("failed to restart cortlandd") : err;
+            return out;
         }
-        emit disconnected();
-        return;
-    }
-    m_reconnectBackoffMs = std::min(500, m_reconnectBackoffMs * 2);
-    if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
+        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, timeoutMs,
+                                          cancel.get());
+    }));
+}
+
+void DaemonControlClient::attemptReconnect() {
+    if (m_detaching || m_reconnectInFlight || m_restarting) return;
+    m_reconnectInFlight = true;
+    if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
+    const uint64_t gen = ++m_asyncGen;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_cancelFlag = cancel;
+
+    const QString daemonSock = m_daemonSocketPath;
+    const QString controlSock = m_controlSocketPath;
+    const bool sessionAutoApprove = m_sessionAutoApprove;
+    const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
+    const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
+
+    auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
+    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen] {
+        watcher->deleteLater();
+        m_reconnectInFlight = false;
+        ControlAttachResult res = watcher->result();
+        if (m_detaching || gen != m_asyncGen) return;
+
+        if (res.ok) {
+            closeSocket();
+            m_fd = res.fd.release();
+            m_inbuf = std::move(res.inbuf);
+            m_attached = true;
+            m_ownsControlSocket = true;
+            m_alreadyAttached = false;
+            m_timedOut = false;
+            m_lastError.clear();
+            m_snapshot = std::move(res.snapshot);
+            startAsyncIO();
+            if (m_reconnectTimer) {
+                m_reconnectTimer->stop();
+                m_reconnectTimer->deleteLater();
+                m_reconnectTimer = nullptr;
+            }
+            emit reattached(m_snapshot);
+            return;
+        }
+        m_alreadyAttached = res.alreadyAttached;
+        m_timedOut = res.timedOut;
+        m_lastError = res.error;
+        if (m_alreadyAttached) {
+            if (m_reconnectTimer) {
+                m_reconnectTimer->stop();
+                m_reconnectTimer->deleteLater();
+                m_reconnectTimer = nullptr;
+            }
+            emit disconnected();
+            return;
+        }
+        if (m_reconnectDeadline.elapsed() >= m_reconnectTimeoutMs) {
+            if (!m_controlSocketPath.isEmpty() && isControlSocketAlive(m_controlSocketPath)) {
+                // Daemon still owns the live control socket; keep retrying in the
+                // background instead of falling back and stealing cortland.sock.
+                m_reconnectDeadline.start();
+                m_reconnectBackoffMs = 500;
+                if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
+                return;
+            }
+            if (m_reconnectTimer) {
+                m_reconnectTimer->stop();
+                m_reconnectTimer->deleteLater();
+                m_reconnectTimer = nullptr;
+            }
+            emit disconnected();
+            return;
+        }
+        m_reconnectBackoffMs = std::min(500, m_reconnectBackoffMs * 2);
+        if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
+    });
+    watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks,
+                                          cancel]() -> ControlAttachResult {
+        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, 500,
+                                          cancel.get());
+    }));
 }

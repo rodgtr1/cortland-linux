@@ -58,6 +58,7 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(qreal scrollSize READ scrollSize NOTIFY scrollChanged)
     Q_PROPERTY(bool scrolledBack READ scrolledBack NOTIFY scrollChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
+    Q_PROPERTY(bool connecting READ connecting NOTIFY runningChanged)
     Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
     Q_PROPERTY(qint64 scrollbackLines READ scrollbackLines WRITE setScrollbackLines)
     Q_PROPERTY(bool cursorBlink READ cursorBlink WRITE setCursorBlink)
@@ -146,6 +147,7 @@ public:
     qreal scrollSize() const;
     bool scrolledBack() const { return !m_scroll.atBottom(); }
     bool running() const { return m_running; }
+    bool connecting() const { return m_connecting; }
     bool hasSelection() const { return m_hasSelection; }
     qint64 scrollbackLines() const { return m_scrollbackLines; }
     void setScrollbackLines(qint64 lines);
@@ -319,6 +321,10 @@ protected:
 private:
     void start();
     void attachBackend(PtyBackend* backend);
+    void onDaemonStarted(class DaemonPty* daemon);
+    void onDaemonStartFailed(class DaemonPty* daemon, const QString& err);
+    void onDaemonAttached(class DaemonPty* daemon);
+    void onDaemonAttachFailed(class DaemonPty* daemon, const QString& targetSid, const QString& err);
     void startAtFallbackSize();
     void handleOutput(const QByteArray& data);
     void userInput(const QByteArray& bytes);
@@ -376,7 +382,15 @@ private:
     int m_coreCols = -1, m_coreRows = -1, m_coreCellW = -1, m_coreCellH = -1, m_corePadding = -1;
     int m_cols = 80, m_rows = 24;
     int m_padding = 8;
+    struct PendingLaunch {
+        QString program;
+        QStringList args;
+        QString dir;
+        QStringList env;
+    };
+    std::optional<PendingLaunch> m_pendingLaunch;
     bool m_running = false;
+    bool m_connecting = false;
     bool m_started = false;
     bool m_hasSelection = false;
     qint64 m_scrollbackLines = 10000;
