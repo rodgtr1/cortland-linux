@@ -520,6 +520,24 @@ private slots:
                  QStringList({"claude", "--resume", "abc-123"}));
     }
 
+    // A session in Claude's background daemon is attached, not resumed:
+    // `claude --permission-mode … --resume <id>` refuses it and exits.
+    void claudeBackgroundSessionIsAttached() {
+        const QByteArray json = R"([
+            {"pid": 1, "id": "ed209b73", "kind": "background",
+             "sessionId": "ed209b73-b16d-4b7b-acb6-c32fb512bf9c", "status": "idle"},
+            {"pid": 2, "kind": "interactive", "sessionId": "c919d022-6cc5", "status": "busy"},
+            {"pid": 3, "id": "-x", "kind": "background", "sessionId": "evil"}
+        ])";
+        QCOMPARE(SessionIndex::claudeAttachArgv(json, "ed209b73-b16d-4b7b-acb6-c32fb512bf9c"),
+                 QStringList({"claude", "attach", "ed209b73"}));
+        QVERIFY(SessionIndex::claudeAttachArgv(json, "c919d022-6cc5").isEmpty());  // open in a terminal
+        QVERIFY(SessionIndex::claudeAttachArgv(json, "not-running").isEmpty());
+        QVERIFY(SessionIndex::claudeAttachArgv(json, "evil").isEmpty());  // id read as an option
+        QVERIFY(SessionIndex::claudeAttachArgv(json, {}).isEmpty());
+        QVERIFY(SessionIndex::claudeAttachArgv("not json", "ed209b73").isEmpty());
+    }
+
     void agyResumeArgv() {
         const Record r = makeRecord(Agent::Agy, "/Users/dev/repo", "t", {}, "0b6f3c1e");
         QCOMPARE(r.resumeArgv(), QStringList({"agy", "--conversation", "0b6f3c1e"}));

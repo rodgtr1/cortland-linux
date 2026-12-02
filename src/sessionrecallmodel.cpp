@@ -1,6 +1,7 @@
 #include "sessionrecallmodel.h"
 
 #include <QPointer>
+#include <QProcess>
 #include <QtConcurrent>
 
 using namespace sessionrecall;
@@ -150,7 +151,41 @@ void SessionRecallModel::resume(int row, const QString& fallbackCwd) {
     const Record& r = m_shown[row].record;
     const ResumeCommand c = SessionIndex::resumeCommand(r);
     if (c.argv.isEmpty()) return;  // an id that can't be resumed safely
-    emit resumeRequested(c.workingDirectory.isEmpty() ? fallbackCwd : c.workingDirectory, c.argv, QString());
+    const QString cwd = c.workingDirectory.isEmpty() ? fallbackCwd : c.workingDirectory;
+    if (r.agent != Agent::Claude) {
+        emit resumeRequested(cwd, c.argv, QString());
+        return;
+    }
+    // A Claude session still running in Claude's background daemon has to be
+    // attached, not resumed (see SessionIndex::claudeAttachArgv). Asking takes
+    // about 100 ms; if `claude agents` fails or hangs, resume as before.
+    auto* proc = new QProcess(this);
+    auto* timeout = new QTimer(proc);
+    timeout->setSingleShot(true);
+    auto done = std::make_shared<bool>(false);
+    const QString sessionId = r.sessionId.isEmpty() ? r.resumeId : r.sessionId;
+    auto finish = [this, proc, done, cwd, argv = c.argv, sessionId](bool ok) {
+        if (*done) return;
+        *done = true;
+        QStringList launch = argv;
+        if (ok) {
+            const QStringList attach = SessionIndex::claudeAttachArgv(proc->readAllStandardOutput(), sessionId);
+            if (!attach.isEmpty()) launch = attach;
+        }
+        proc->disconnect();
+        if (proc->state() != QProcess::NotRunning) proc->kill();
+        proc->deleteLater();
+        emit resumeRequested(cwd, launch, QString());
+    };
+    connect(proc, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit && code == 0);
+    });
+    connect(proc, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError) { finish(false); });
+    connect(timeout, &QTimer::timeout, this, [finish] { finish(false); });
+    proc->setStandardInputFile(QProcess::nullDevice());
+    proc->setStandardErrorFile(QProcess::nullDevice());
+    timeout->start(3000);
+    proc->start(QStringLiteral("claude"), {QStringLiteral("agents"), QStringLiteral("--json")});
 }
 
 void SessionRecallModel::preview(int row) {

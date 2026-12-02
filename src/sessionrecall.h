@@ -456,6 +456,14 @@ public:
 
     static ResumeCommand resumeCommand(const Record& record);
 
+    // Claude Code can keep a session running in its own background daemon
+    // (`claude --bg`, or one sent there from agent view). `claude --resume`
+    // only opens such a session when it is given no other flags; Cortland's
+    // approval shim adds --permission-mode, so Claude refuses and exits. Given
+    // what `claude agents --json` printed, this returns `claude attach <id>`
+    // when `sessionId` is a live background session, and {} otherwise.
+    static QStringList claudeAttachArgv(const QByteArray& agentsJson, const QString& sessionId);
+
     // Persists a generated title so the session is never titled again.
     void storeGeneratedTitle(const Record& record, const QString& title) const;
 

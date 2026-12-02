@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QJsonParseError>
 #include <QMutex>
 #include <QMutexLocker>
@@ -108,6 +109,22 @@ QStringList Record::resumeArgv() const {
     if (agent == Agent::Claude) return {QStringLiteral("claude"), QStringLiteral("--resume"), resumeId};
     if (agent == Agent::Agy) return {QStringLiteral("agy"), QStringLiteral("--conversation"), resumeId};
     return {QStringLiteral("codex"), QStringLiteral("resume"), resumeId};
+}
+
+QStringList SessionIndex::claudeAttachArgv(const QByteArray& agentsJson, const QString& sessionId) {
+    if (sessionId.isEmpty()) return {};
+    const QJsonArray agents = QJsonDocument::fromJson(agentsJson).array();
+    for (const QJsonValue& v : agents) {
+        const QJsonObject a = v.toObject();
+        if (a.value(QStringLiteral("sessionId")).toString() != sessionId) continue;
+        if (a.value(QStringLiteral("kind")).toString() != QStringLiteral("background")) continue;
+        // The short id `claude attach` takes; the full session id also works.
+        QString id = a.value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) id = sessionId;
+        if (id.startsWith(QLatin1Char('-'))) return {};
+        return {QStringLiteral("claude"), QStringLiteral("attach"), id};
+    }
+    return {};
 }
 
 QVariantMap Record::toVariantMap() const {
