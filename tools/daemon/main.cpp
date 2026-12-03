@@ -132,6 +132,11 @@ int main(int argc, char* argv[]) {
     // is never touched on the remote host.
     if (remoteManaged) {
         shellintegration::setBaseDirectory(QDir::homePath() + QStringLiteral("/.local/share/cortland/remote/shell"));
+        const QString currentDir = QDir::homePath() + QStringLiteral("/.local/share/cortland/remote/current");
+        const QString helperDir = QFileInfo::exists(currentDir + QStringLiteral("/cortland-agent-status"))
+                                      ? currentDir
+                                      : QCoreApplication::applicationDirPath();
+        shellintegration::setRemoteManagedMode(true, helperDir);
     }
     shellintegration::install();
 

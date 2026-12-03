@@ -19,6 +19,7 @@
 #include <thread>
 #include <unistd.h>
 
+#include "agenthooks.h"
 #include "agentinstaller.h"
 #include "agentquestion.h"
 #include "agentstate.h"
@@ -38,6 +39,7 @@
 #include "config.h"
 #include "handoff.h"
 #include "panelayout.h"
+#include "panelaunch.h"
 #include "panenames.h"
 #include "agentmail.h"
 #include "taskboard.h"
@@ -1245,6 +1247,149 @@ private slots:
         QCOMPARE(QUrl(core.pwd()).path(QUrl::FullyDecoded), odd);
     }
 
+    // All three Claude launchers (interactive shell wrapper, local worker shim,
+    // and remote-managed shim) pass --permission-mode default under ask, keep
+    // auto/review/bypass unchanged, and let an explicit caller flag win.
+    void claudeLaunchersMapApprovalModes() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString fakeBin = tmp.filePath(QStringLiteral("bin"));
+        const QString fakeHome = tmp.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(fakeBin));
+        QVERIFY(QDir().mkpath(fakeHome));
+
+        // Fake `claude` prints one argv element per line.
+        QFile fakeClaude(fakeBin + QStringLiteral("/claude"));
+        QVERIFY(fakeClaude.open(QIODevice::WriteOnly));
+        fakeClaude.write("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n");
+        fakeClaude.close();
+        QVERIFY(fakeClaude.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QString modeFile = tmp.filePath(QStringLiteral("approval-mode"));
+        auto writeMode = [&](const QString& mode) {
+            QFile f(modeFile);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(mode.toUtf8());
+            f.write("\n");
+            f.close();
+        };
+
+        auto restoreShell = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+
+        const QString bashScriptPath = tmp.filePath(QStringLiteral("integration.bash"));
+        {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+            QFile s(bashScriptPath);
+            QVERIFY(s.open(QIODevice::WriteOnly));
+            s.write(shellintegration::bashScript().toUtf8());
+            s.close();
+        }
+
+        const QString localBase = tmp.filePath(QStringLiteral("local-base"));
+        shellintegration::setRemoteManagedMode(false);
+        shellintegration::setBaseDirectory(localBase);
+        shellintegration::install();
+        const QString localShimDir = shellintegration::shimDirectory();
+        QVERIFY(QFileInfo::exists(localShimDir + QStringLiteral("/claude")));
+
+        const QString remoteBase = tmp.filePath(QStringLiteral("remote-base"));
+        shellintegration::setRemoteManagedMode(true);
+        shellintegration::setBaseDirectory(remoteBase);
+        shellintegration::install();
+        const QString remoteShimDir = shellintegration::shimDirectory();
+        QVERIFY(QFileInfo::exists(remoteShimDir + QStringLiteral("/claude")));
+
+        const QString remoteAgentsDir = remoteBase + QStringLiteral("/agents");
+        QVERIFY(QDir().mkpath(remoteAgentsDir));
+        const QString remoteSettings = remoteAgentsDir + QStringLiteral("/claude-settings.json");
+        const QString remoteSettingsArg = remoteShimDir + QStringLiteral("/../agents/claude-settings.json");
+        {
+            QFile sf(remoteSettings);
+            QVERIFY(sf.open(QIODevice::WriteOnly));
+            sf.write("{}\n");
+            sf.close();
+        }
+
+        auto runWrapper = [&](const QString& mode, const QStringList& extraArgs) -> QStringList {
+            writeMode(mode);
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("HOME"), fakeHome);
+            env.insert(QStringLiteral("TERM_PROGRAM"), QStringLiteral("Cortland"));
+            env.remove(QStringLiteral("CORTLAND_SHELL_INTEGRATION_ACTIVE"));
+            env.insert(QStringLiteral("CORTLAND_APPROVAL_MODE"), QStringLiteral("ask"));
+            env.insert(QStringLiteral("CORTLAND_APPROVAL_MODE_FILE"), modeFile);
+            env.insert(QStringLiteral("PATH"), fakeBin + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+            p.setProcessEnvironment(env);
+            QStringList args = {QStringLiteral("--norc"), QStringLiteral("-c"),
+                                QStringLiteral("source \"$1\"; shift; claude \"$@\""), QStringLiteral("-"),
+                                bashScriptPath};
+            args += extraArgs;
+            p.start(QStringLiteral("bash"), args);
+            if (!p.waitForFinished(5000)) return {QStringLiteral("TIMEOUT")};
+            return QString::fromUtf8(p.readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        };
+
+        auto runShim = [&](const QString& shimDir, const QString& mode, const QStringList& extraArgs) -> QStringList {
+            writeMode(mode);
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("HOME"), fakeHome);
+            env.insert(QStringLiteral("CORTLAND_APPROVAL_MODE"), QStringLiteral("ask"));
+            env.insert(QStringLiteral("CORTLAND_APPROVAL_MODE_FILE"), modeFile);
+            env.insert(QStringLiteral("PATH"), shimDir + QLatin1Char(':') + fakeBin + QLatin1Char(':') +
+                                                   env.value(QStringLiteral("PATH")));
+            p.setProcessEnvironment(env);
+            p.start(shimDir + QStringLiteral("/claude"), extraArgs);
+            if (!p.waitForFinished(5000)) return {QStringLiteral("TIMEOUT")};
+            return QString::fromUtf8(p.readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        };
+
+        const QList<QPair<QString, QString>> cases = {
+            {QStringLiteral("ask"), QStringLiteral("default")},
+            {QStringLiteral("auto"), QStringLiteral("acceptEdits")},
+            {QStringLiteral("review"), QStringLiteral("auto")},
+            {QStringLiteral("bypass"), QStringLiteral("bypassPermissions")},
+        };
+        const QStringList tail = {QStringLiteral("-p"), QStringLiteral("hello")};
+
+        for (const auto& [mode, expected] : cases) {
+            const QStringList want = {QStringLiteral("--permission-mode"), expected, QStringLiteral("-p"),
+                                      QStringLiteral("hello")};
+            QCOMPARE(runWrapper(mode, tail), want);
+            QCOMPARE(runShim(localShimDir, mode, tail), want);
+
+            const QStringList wantRemote = {QStringLiteral("--permission-mode"), expected, QStringLiteral("--settings"),
+                                            remoteSettingsArg, QStringLiteral("-p"), QStringLiteral("hello")};
+            QCOMPARE(runShim(remoteShimDir, mode, tail), wantRemote);
+        }
+
+        // Caller's explicit --permission-mode (separate arg or =) always wins.
+        const QStringList callerSeparate = {QStringLiteral("--permission-mode"), QStringLiteral("plan"),
+                                            QStringLiteral("-p"), QStringLiteral("hello")};
+        const QStringList callerEquals = {QStringLiteral("--permission-mode=plan"), QStringLiteral("-p"),
+                                          QStringLiteral("hello")};
+        for (const QString& mode : {QStringLiteral("ask"), QStringLiteral("auto")}) {
+            QCOMPARE(runWrapper(mode, callerSeparate), callerSeparate);
+            QCOMPARE(runWrapper(mode, callerEquals), callerEquals);
+            QCOMPARE(runShim(localShimDir, mode, callerSeparate), callerSeparate);
+            QCOMPARE(runShim(localShimDir, mode, callerEquals), callerEquals);
+
+            QStringList wantRemoteSep = {QStringLiteral("--settings"), remoteSettingsArg};
+            wantRemoteSep += callerSeparate;
+            QCOMPARE(runShim(remoteShimDir, mode, callerSeparate), wantRemoteSep);
+
+            QStringList wantRemoteEq = {QStringLiteral("--settings"), remoteSettingsArg};
+            wantRemoteEq += callerEquals;
+            QCOMPARE(runShim(remoteShimDir, mode, callerEquals), wantRemoteEq);
+        }
+    }
+
     // A read that ends right after the ESC of "ESC ]" still finds the
     // sequence once the rest arrives.
     void scannerJoinsASplitIntroducer() {
@@ -1640,6 +1785,67 @@ private slots:
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/usr/bin/x"), QString("/usr/bin/x"));
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/home/a b/x"), QString("'/home/a b/x'"));
         QCOMPARE(AgentInstaller::shellQuotedIfNeeded("/it's"), QString("'/it'\\''s'"));
+    }
+
+    void remoteAgentHooksMatchLocalInstaller() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.path() + QStringLiteral("/home");
+        const QString helpers = dir.path() + QStringLiteral("/helpers");
+        QDir().mkpath(helpers);
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"}) {
+            QFile f(helpers + QLatin1Char('/') + QLatin1String(h));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\n");
+        }
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install(QStringLiteral("claude")));
+        QVERIFY(installer.install(QStringLiteral("codex")));
+
+        // 1. Claude standalone --settings JSON matches ~/.claude/settings.json hooks exactly.
+        QFile claudeFile(home + QStringLiteral("/.claude/settings.json"));
+        QVERIFY(claudeFile.open(QIODevice::ReadOnly));
+        const QJsonObject installedClaude = QJsonDocument::fromJson(claudeFile.readAll()).object();
+        const QJsonObject generatedClaude =
+            QJsonDocument::fromJson(agenthooks::claudeSettingsJson(installer.binDirectory())).object();
+        QCOMPARE(generatedClaude.value(QStringLiteral("hooks")).toObject(),
+                 installedClaude.value(QStringLiteral("hooks")).toObject());
+
+        // 2. Codex -c overrides carry features.hooks=true and the exact events/commands from installCodex().
+        QFile codexFile(home + QStringLiteral("/.codex/config.toml"));
+        QVERIFY(codexFile.open(QIODevice::ReadOnly));
+        const QString installedCodex = QString::fromUtf8(codexFile.readAll());
+        const QStringList overrides = agenthooks::codexConfigOverrideArgs(installer.binDirectory());
+        QVERIFY(overrides.contains(QStringLiteral("features.hooks=true")));
+        const QString joined = overrides.join(QLatin1Char('\n'));
+        for (const agenthooks::CommandHook& h :
+             agenthooks::codexHooks(installer.binDirectory() + QStringLiteral("/cortland-agent-status"),
+                                    installer.binDirectory() + QStringLiteral("/cortland-telemetry"))) {
+            QVERIFY2(installedCodex.contains(QStringLiteral("[[hooks.%1]]").arg(h.event)),
+                     qPrintable(installedCodex));
+            QVERIFY2(installedCodex.contains(agenthooks::tomlString(h.command)), qPrintable(installedCodex));
+            QVERIFY2(joined.contains(QStringLiteral("hooks.%1=[").arg(h.event)), qPrintable(joined));
+            QVERIFY2(joined.contains(agenthooks::tomlString(h.command)), qPrintable(joined));
+        }
+
+        // 3. Local regression: local shellintegration does NOT prepend CORTLAND_SHIM_DIR to PATH,
+        //    and local panelaunch keeps CORTLAND_APPROVAL_MODE_FILE under ~/.config/cortland/.
+        shellintegration::setRemoteManagedMode(false);
+        shellintegration::setBaseDirectory({});
+        QVERIFY(!shellintegration::bashScript().contains(QStringLiteral("PATH=\"$CORTLAND_SHIM_DIR")));
+        QVERIFY(!shellintegration::zshScript().contains(QStringLiteral("PATH=\"$CORTLAND_SHIM_DIR")));
+
+        panelaunch::ConfigFields cfg;
+        cfg.shellProgram = QStringLiteral("/bin/bash");
+        cfg.shellIntegration = true;
+        panelaunch::Request req;
+        req.paneId = QStringLiteral("local-regression-pane");
+        req.startDirectory = dir.path();
+        req.controlSocketPath = dir.filePath(QStringLiteral("cortland.sock"));
+        const panelaunch::Result localLaunch = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+        QVERIFY(localLaunch.ok);
+        QVERIFY(localLaunch.env.contains(QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + QDir::homePath() +
+                                         QStringLiteral("/.config/cortland/approval-mode")));
     }
 
 

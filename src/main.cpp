@@ -395,6 +395,10 @@ int main(int argc, char* argv[]) {
     DaemonControlClient daemonControl;
     if (!isRemote) {
         daemonControl.setInitialTasksProvider([&automation] { return automation.exportTasksState(); });
+    } else {
+        daemonControl.setApprovalMode(
+            ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove()),
+            ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(), config.sandboxAutoApprove()));
     }
     std::unique_ptr<IpcServer> localServer;
     std::unique_ptr<IpcServer> localSandboxServer;
@@ -638,11 +642,13 @@ int main(int argc, char* argv[]) {
         // The shell wrappers and worker shims read the mode from this file
         // each time an agent starts (protocol §8.1). Sandboxed panes read
         // their own, raised to auto by [sandbox] auto_approve.
+        const QString sandboxMode =
+            ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(), config.sandboxAutoApprove());
         if (!isRemote) {
             writeApprovalModeFile(mode);
-            writeApprovalModeFile(ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(),
-                                                              config.sandboxAutoApprove()),
-                                  QStringLiteral("approval-mode-sandbox"));
+            writeApprovalModeFile(sandboxMode, QStringLiteral("approval-mode-sandbox"));
+        } else {
+            daemonControl.setApprovalMode(mode, sandboxMode);
         }
     };
     QObject::connect(&config, &Config::changed, &desk, applyApproval);

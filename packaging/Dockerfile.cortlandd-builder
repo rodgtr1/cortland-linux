@@ -1,8 +1,9 @@
-# Cached builder image for self-contained cortlandd tarballs (Step 3c).
+# Cached builder image for self-contained cortlandd tarballs (Step 3c/3d).
 # Base: Ubuntu 22.04 LTS (glibc 2.35), compatible with Ubuntu 22.04/24.04/26.04,
 # Debian 12+, Fedora 36+, and Arch Linux.
 # Builds Qt 6 Core + Concurrent statically WITHOUT ICU (-DFEATURE_icu=OFF) so
-# the resulting cortlandd binary has zero Qt/ICU runtime dependencies.
+# cortlandd and the four Qt-Core helpers (cortland-agent-status, cortland-ctl,
+# cortland-telemetry, cortland-mcp) have zero Qt/ICU runtime dependencies.
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive

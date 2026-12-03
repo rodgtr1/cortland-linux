@@ -189,6 +189,7 @@ struct ControlAttachResult {
 ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, const QString& controlSocketPath,
                                                bool sessionAutoApprove, const QStringList& windowEnv,
                                                const QJsonObject& initialTasks, const QString& windowToken,
+                                               const QString& approvalMode, const QString& sandboxApprovalMode,
                                                int timeoutMs, const std::atomic<bool>* cancel = nullptr) {
     ControlAttachResult res;
     const int budget = std::max(100, timeoutMs);
@@ -243,7 +244,11 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
 
     // 2. WindowAttach with bounded timeout.
     QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove}};
-    if (remote) req[QStringLiteral("remote")] = true;
+    if (remote) {
+        req[QStringLiteral("remote")] = true;
+        if (!approvalMode.isEmpty()) req[QStringLiteral("approvalMode")] = approvalMode;
+        if (!sandboxApprovalMode.isEmpty()) req[QStringLiteral("sandboxApprovalMode")] = sandboxApprovalMode;
+    }
     if (!windowToken.isEmpty()) req[QStringLiteral("windowToken")] = windowToken;
     if (!remote && !controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
     if (!remote) {
@@ -322,8 +327,9 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
 
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
-    ControlAttachResult res = performControlAttachWorker(daemonSocketPath, controlSocketPath, sessionAutoApprove,
-                                                         windowEnv, initTasks, m_windowToken, timeoutMs, nullptr);
+    ControlAttachResult res =
+        performControlAttachWorker(daemonSocketPath, controlSocketPath, sessionAutoApprove, windowEnv, initTasks,
+                                   m_windowToken, m_approvalMode, m_sandboxApprovalMode, timeoutMs, nullptr);
     if (!res.ok) {
         m_alreadyAttached = res.alreadyAttached;
         m_timedOut = res.timedOut;
@@ -363,6 +369,18 @@ void DaemonControlClient::detach() {
 void DaemonControlClient::sendWindowUpdate(const QJsonObject& update) {
     if (m_fd < 0 || !m_attached) return;
     sendAsync(cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowUpdate, update));
+}
+
+void DaemonControlClient::setApprovalMode(const QString& mode, const QString& sandboxMode) {
+    if (mode == m_approvalMode && sandboxMode == m_sandboxApprovalMode) return;
+    m_approvalMode = mode;
+    m_sandboxApprovalMode = sandboxMode;
+    if (m_attached && DaemonPty::isRemoteMode()) {
+        QJsonObject update{{QStringLiteral("kind"), QStringLiteral("approval_mode")}};
+        if (!m_approvalMode.isEmpty()) update[QStringLiteral("mode")] = m_approvalMode;
+        if (!m_sandboxApprovalMode.isEmpty()) update[QStringLiteral("sandboxMode")] = m_sandboxApprovalMode;
+        sendWindowUpdate(update);
+    }
 }
 
 void DaemonControlClient::sendForwardResponse(int reqId, const QJsonObject& response) {
@@ -602,6 +620,8 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
     const QString token = m_windowToken;
+    const QString approvalMode = m_approvalMode;
+    const QString sandboxApprovalMode = m_sandboxApprovalMode;
 
     auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
     connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen] {
@@ -634,7 +654,8 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
         emit restartFinished(false);
     });
     watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, ctrlOverride, bin, autoStart, sessionAutoApprove,
-                                          windowEnv, initTasks, token, timeoutMs, cancel]() -> ControlAttachResult {
+                                          windowEnv, initTasks, token, approvalMode, sandboxApprovalMode, timeoutMs,
+                                          cancel]() -> ControlAttachResult {
         QString err;
         if (!DaemonPty::ensureDaemonRunningCancellable(daemonSock, ctrlOverride, bin, autoStart, &err, cancel.get())) {
             ControlAttachResult out;
@@ -642,7 +663,7 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
             return out;
         }
         return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
-                                          timeoutMs, cancel.get());
+                                          approvalMode, sandboxApprovalMode, timeoutMs, cancel.get());
     }));
 }
 
@@ -662,6 +683,8 @@ void DaemonControlClient::attemptReconnect() {
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
     const QString token = m_windowToken;
+    const QString approvalMode = m_approvalMode;
+    const QString sandboxApprovalMode = m_sandboxApprovalMode;
 
     auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
     connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen, remote] {
@@ -737,8 +760,8 @@ void DaemonControlClient::attemptReconnect() {
         if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
     });
     watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
-                                          remote, cancel]() -> ControlAttachResult {
+                                          approvalMode, sandboxApprovalMode, remote, cancel]() -> ControlAttachResult {
         return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
-                                          remote ? 2000 : 500, cancel.get());
+                                          approvalMode, sandboxApprovalMode, remote ? 2000 : 500, cancel.get());
     }));
 }

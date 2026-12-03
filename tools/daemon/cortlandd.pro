@@ -18,6 +18,7 @@ HEADERS += \
     daemonserver.h \
     headlessvt.h \
     ../../src/remotemux.h \
+    ../../src/agenthooks.h \
     ../../src/agentmail.h \
     ../../src/agentstate.h \
     ../../src/approvals.h \
@@ -50,6 +51,7 @@ SOURCES += \
     daemontasks.cpp \
     daemonfs.cpp \
     headlessvt.cpp \
+    ../../src/agenthooks.cpp \
     ../../src/agentmail.cpp \
     ../../src/agentstate.cpp \
     ../../src/approvals.cpp \

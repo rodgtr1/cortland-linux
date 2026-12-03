@@ -669,9 +669,18 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 panel: win.sidebarPanel
                 sidebarVisible: win.sidebarVisible
+                // Things waiting on you, once each: an agent held by a pending
+                // approval already counts through that approval.
                 badge: {
                     let n = approvals.count
-                    for (const s of win.tabStates) if (s === "ready") n++
+                    const held = approvals.pending.map(a => a.paneId)
+                    const states = win.tabStates
+                    for (let i = 0; i < states.length; ++i) {
+                        if (states[i] !== "ready") continue
+                        const g = grids.itemAt(i)
+                        if (g && held.some(p => g.hasPane(p))) continue
+                        n++
+                    }
                     return n
                 }
                 onPanelClicked: (id) => win.railClicked(id)

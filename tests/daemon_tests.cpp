@@ -33,6 +33,7 @@
 #include "ipcserver.h"
 #include "panelaunch.h"
 #include "remotemux.h"
+#include "shellintegration.h"
 #include "remoteinstaller.h"
 #include "remotetransport.h"
 #include "remoteworkspacebackend.h"
@@ -5793,6 +5794,843 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(gitModel.repositoryRoot().isEmpty(), 5000);
         QVERIFY(gitModel.files().isEmpty());
         QCOMPARE(gitModel.stagedCount(), 0);
+    }
+
+    // Step 3d: fake `claude` on daemon PATH behind the remote shim receives
+    // `--settings <claude-settings.json>`, fires status + telemetry + edit-gate
+    // hooks over CORTLAND_SOCKET_PATH, routes approvals to the attached window,
+    // preserves agent state across detach/reattach, and skips injection when
+    // ~/.claude/settings.json already contains cortland-agent-status.
+    void remoteClaudeFakeAgentLifecycleAndEditGate() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString bashBin = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        QVERIFY2(!bashBin.isEmpty(), "bash not found on PATH");
+        const QString pythonBin = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        QVERIFY2(!pythonBin.isEmpty(), "python3 not found on PATH");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-3d-claude-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeBin = dir.filePath(QStringLiteral("fakebin"));
+        const QString targetFile = dir.filePath(QStringLiteral("edit-target.txt"));
+        const QString releaseFile = dir.filePath(QStringLiteral("release-claude"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeBin));
+        {
+            QFile tf(targetFile);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write("hello old world\n");
+        }
+
+        // Write a fake `claude` script behind the shim that parses `--settings`,
+        // runs SessionStart, UserPromptSubmit, PreToolUse (Edit -> edit-gate),
+        // and Stop hooks in a new session (no /dev/tty, just like real Claude),
+        // then waits for `releaseFile` so we can verify detach/reattach.
+        const QString fakeClaudePath = fakeBin + QStringLiteral("/claude");
+        {
+            QFile fc(fakeClaudePath);
+            QVERIFY(fc.open(QIODevice::WriteOnly));
+            fc.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, subprocess, sys, time\n"
+                "\n"
+                "args = sys.argv[1:]\n"
+                "if '--print-args' in args:\n"
+                "    print('FAKE_CLAUDE_ARGS=' + '|'.join(args), flush=True)\n"
+                "    sys.exit(0)\n"
+                "\n"
+                "settings_path = None\n"
+                "for i, a in enumerate(args):\n"
+                "    if a == '--settings' and i + 1 < len(args):\n"
+                "        settings_path = args[i + 1]\n"
+                "    elif a.startswith('--settings='):\n"
+                "        settings_path = a.split('=', 1)[1]\n"
+                "\n"
+                "if not settings_path or not os.path.isfile(settings_path):\n"
+                "    print('MISSING_SETTINGS', flush=True)\n"
+                "    sys.exit(2)\n"
+                "\n"
+                "print('SETTINGS_PATH=' + settings_path, flush=True)\n"
+                "with open(settings_path, 'r', encoding='utf-8') as f:\n"
+                "    hooks = json.load(f).get('hooks', {})\n"
+                "\n"
+                "def run_event(event, payload, matcher=None):\n"
+                "    outputs = []\n"
+                "    for group in hooks.get(event, []):\n"
+                "        gm = group.get('matcher')\n"
+                "        if matcher is not None and gm != matcher:\n"
+                "            continue\n"
+                "        if matcher is None and gm:\n"
+                "            continue\n"
+                "        for h in group.get('hooks', []):\n"
+                "            cmd = h.get('command', '')\n"
+                "            proc = subprocess.run(\n"
+                "                cmd, shell=True, input=json.dumps(payload), text=True,\n"
+                "                capture_output=True, start_new_session=True, timeout=15\n"
+                "            )\n"
+                "            outputs.append((cmd, proc.returncode, proc.stdout.strip()))\n"
+                "    return outputs\n"
+                "\n"
+                "run_event('SessionStart', {'hook_event_name': 'SessionStart'})\n"
+                "run_event('UserPromptSubmit', {'hook_event_name': 'UserPromptSubmit'})\n"
+                "print('EVENT_BUSY_SENT', flush=True)\n"
+                "\n"
+                "edit_payload = {\n"
+                "    'hook_event_name': 'PreToolUse',\n"
+                "    'tool_name': 'Edit',\n"
+                "    'tool_input': {\n"
+                "        'file_path': os.environ['TEST_EDIT_TARGET'],\n"
+                "        'old_string': 'old',\n"
+                "        'new_string': 'new',\n"
+                "    },\n"
+                "}\n"
+                "gate_out = run_event('PreToolUse', edit_payload, matcher='Edit|Write')\n"
+                "decision = ''\n"
+                "for _, _, out in gate_out:\n"
+                "    if out:\n"
+                "        decision = out\n"
+                "print('GATE_DECISION=' + decision, flush=True)\n"
+                "\n"
+                "run_event('Stop', {'hook_event_name': 'Stop'})\n"
+                "print('EVENT_DONE_SENT', flush=True)\n"
+                "\n"
+                "release = os.environ['TEST_RELEASE_FILE']\n"
+                "deadline = time.time() + 15.0\n"
+                "while not os.path.exists(release) and time.time() < deadline:\n"
+                "    time.sleep(0.05)\n"
+                "print('FAKE_CLAUDE_EXIT', flush=True)\n");
+            QVERIFY(fc.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup |
+                                      QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther));
+        }
+
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        env.insert(QStringLiteral("SHELL"), bashBin);
+        env.insert(QStringLiteral("PATH"), fakeBin + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+        env.insert(QStringLiteral("TEST_EDIT_TARGET"), targetFile);
+        env.insert(QStringLiteral("TEST_RELEASE_FILE"), releaseFile);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check"), QStringLiteral("--remote-managed")});
+        auto stopDaemon = qScopeGuard([&] {
+            QFile rf(releaseFile);
+            if (rf.open(QIODevice::WriteOnly)) rf.write("go\n");
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.terminate();
+                if (!daemon.waitForFinished(3000)) {
+                    daemon.kill();
+                    daemon.waitForFinished(2000);
+                }
+            }
+        });
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock) && QFileInfo::exists(remoteCtrl), 5000);
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("claude-box");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        auto stopTransport = qScopeGuard([&] {
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+
+        QStringList seenStates;
+        bool approvalResolved = false;
+        QString approvalPath;
+        connect(&control, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& ev) {
+            const QString kind = ev.value(QStringLiteral("kind")).toString();
+            if (kind == QLatin1String("agent_state")) {
+                seenStates << ev.value(QStringLiteral("agentState")).toObject().value(QStringLiteral("state")).toString();
+            } else if (kind == QLatin1String("approvals")) {
+                const QJsonArray pending = ev.value(QStringLiteral("approvals")).toArray();
+                for (const QJsonValue& v : pending) {
+                    const QJsonObject item = v.toObject();
+                    if (!approvalResolved && item.value(QStringLiteral("path")).toString() == targetFile) {
+                        approvalResolved = true;
+                        approvalPath = item.value(QStringLiteral("path")).toString();
+                        control.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                                                  {QStringLiteral("id"), item.value(QStringLiteral("id")).toInt()},
+                                                  {QStringLiteral("accepted"), true},
+                                                  {QStringLiteral("remember"), QString()}});
+                    }
+                }
+            }
+        });
+
+        DaemonPty pty;
+        pty.setServerPrepare(true);
+        QByteArray out;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+        QVERIFY2(pty.start(QString(), {}, fakeHome, {}, 120, 30, 0, 0), qPrintable(pty.lastError()));
+        const QString sessionId = pty.sessionId();
+        QVERIFY(!sessionId.isEmpty());
+
+        // Verify remote-managed PATH has CORTLAND_SHIM_DIR first and approval-mode
+        // points under ~/.local/share/cortland/remote/shell/ (not ~/.config/cortland).
+        pty.write("printf 'PATH=%s\\nMODE_FILE=%s\\nCTL=%s\\nENV_CHECK_DONE\\n' \"$PATH\" \"$CORTLAND_APPROVAL_MODE_FILE\" \"$(command -v cortland-ctl)\"\n");
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("ENV_CHECK_DONE"), qPrintable(QString::fromUtf8(out)), 5000);
+        const QString envText = QString::fromUtf8(out);
+        const QString expectedShimDir = fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/shims");
+        const QString expectedModeFile = fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/approval-mode");
+        QVERIFY2(envText.contains(QStringLiteral("PATH=") + expectedShimDir + QLatin1Char(':')), qPrintable(envText));
+        QVERIFY2(envText.contains(QStringLiteral("MODE_FILE=") + expectedModeFile), qPrintable(envText));
+        QVERIFY2(envText.contains(QStringLiteral("CTL=") + expectedShimDir + QStringLiteral("/cortland-ctl")),
+                 qPrintable(envText));
+
+        // Run `claude` in the interactive remote shell -> goes through shim -> injects --settings.
+        pty.write("claude\n");
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("EVENT_DONE_SENT"), qPrintable(QString::fromUtf8(out)), 10000);
+        QVERIFY2(approvalResolved, "edit-gate approval did not reach the remote window");
+        QCOMPARE(approvalPath, targetFile);
+        QVERIFY2(out.contains("\"permissionDecision\":\"allow\""), qPrintable(QString::fromUtf8(out)));
+        QTRY_VERIFY2_WITH_TIMEOUT(seenStates.contains(QStringLiteral("working")) &&
+                                      seenStates.contains(QStringLiteral("done")),
+                                  qPrintable(seenStates.join(QLatin1Char(','))), 5000);
+
+        // Detach window control channel and reattach -> agent state must survive.
+        control.detach();
+        DaemonControlClient control2;
+        QVERIFY2(control2.attach({}, {}, false, 3000), qPrintable(control2.lastError()));
+        const QJsonObject sessions = control2.snapshot().value(QStringLiteral("sessions")).toObject();
+        const QJsonObject agentState = sessions.value(sessionId).toObject();
+        QCOMPARE(agentState.value(QStringLiteral("state")).toString(), QStringLiteral("done"));
+        QVERIFY(agentState.value(QStringLiteral("hookAuthoritative")).toBool());
+
+        // Release fake claude so the shell returns to its prompt.
+        {
+            QFile rf(releaseFile);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("go\n");
+        }
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("FAKE_CLAUDE_EXIT"), qPrintable(QString::fromUtf8(out)), 5000);
+
+        // Duplicate-hook guard: when ~/.claude/settings.json already mentions
+        // cortland-agent-status, the shim must NOT inject --settings.
+        QVERIFY(QDir().mkpath(fakeHome + QStringLiteral("/.claude")));
+        {
+            QFile existing(fakeHome + QStringLiteral("/.claude/settings.json"));
+            QVERIFY(existing.open(QIODevice::WriteOnly));
+            existing.write("{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"cortland-agent-status done\"}]}]}}\n");
+        }
+        out.clear();
+        pty.write("claude --print-args\n");
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("FAKE_CLAUDE_ARGS="), qPrintable(QString::fromUtf8(out)), 5000);
+        QVERIFY2(!out.contains("--settings"), qPrintable(QString::fromUtf8(out)));
+
+        pty.closeSession();
+        control2.detach();
+    }
+
+    // Step 3d: fake `codex` on daemon PATH behind the remote shim receives
+    // `-c features.hooks=true` and `-c hooks.<Event>=[...]` overrides, fires
+    // status hooks over CORTLAND_SOCKET_PATH, preserves state across
+    // detach/reattach, and skips injection when ~/.codex/config.toml already
+    // contains cortland-agent-status.
+    void remoteCodexFakeAgentLifecycle() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString bashBin = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        QVERIFY2(!bashBin.isEmpty(), "bash not found on PATH");
+        const QString pythonBin = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        QVERIFY2(!pythonBin.isEmpty(), "python3 not found on PATH");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-3d-codex-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeBin = dir.filePath(QStringLiteral("fakebin"));
+        const QString releaseFile = dir.filePath(QStringLiteral("release-codex"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeBin));
+
+        const QString fakeCodexPath = fakeBin + QStringLiteral("/codex");
+        {
+            QFile fc(fakeCodexPath);
+            QVERIFY(fc.open(QIODevice::WriteOnly));
+            fc.write(
+                "#!/usr/bin/env python3\n"
+                "import os, re, subprocess, sys, time\n"
+                "\n"
+                "args = sys.argv[1:]\n"
+                "if '--print-args' in args:\n"
+                "    print('FAKE_CODEX_ARGS=' + '|'.join(args), flush=True)\n"
+                "    sys.exit(0)\n"
+                "\n"
+                "overrides = []\n"
+                "i = 0\n"
+                "while i < len(args):\n"
+                "    if args[i] in ('-c', '--config') and i + 1 < len(args):\n"
+                "        overrides.append(args[i + 1])\n"
+                "        i += 2\n"
+                "    else:\n"
+                "        i += 1\n"
+                "\n"
+                "if 'features.hooks=true' not in overrides:\n"
+                "    print('MISSING_FEATURES_HOOKS', flush=True)\n"
+                "    sys.exit(2)\n"
+                "\n"
+                "event_cmds = {}\n"
+                "for ov in overrides:\n"
+                "    if ov.startswith('hooks.') and '=' in ov:\n"
+                "        ev, val = ov.split('=', 1)\n"
+                "        ev = ev[len('hooks.'):]\n"
+                "        cmds = re.findall(r'command=\"((?:\\\\.|[^\"\\\\])*)\"', val)\n"
+                "        event_cmds[ev] = [c.replace('\\\\\"', '\"').replace('\\\\\\\\', '\\\\') for c in cmds]\n"
+                "\n"
+                "for req_ev in ('UserPromptSubmit', 'PreToolUse', 'PermissionRequest', 'Stop'):\n"
+                "    if req_ev not in event_cmds or not event_cmds[req_ev]:\n"
+                "        print('MISSING_EVENT=' + req_ev, flush=True)\n"
+                "        sys.exit(3)\n"
+                "\n"
+                "for cmd in event_cmds['UserPromptSubmit']:\n"
+                "    subprocess.run(cmd, shell=True, input='{}', text=True, capture_output=True, start_new_session=True, timeout=15)\n"
+                "print('CODEX_BUSY_SENT', flush=True)\n"
+                "\n"
+                "for cmd in event_cmds['Stop']:\n"
+                "    subprocess.run(cmd, shell=True, input='{}', text=True, capture_output=True, start_new_session=True, timeout=15)\n"
+                "print('CODEX_DONE_SENT', flush=True)\n"
+                "\n"
+                "release = os.environ['TEST_RELEASE_FILE']\n"
+                "deadline = time.time() + 15.0\n"
+                "while not os.path.exists(release) and time.time() < deadline:\n"
+                "    time.sleep(0.05)\n"
+                "print('FAKE_CODEX_EXIT', flush=True)\n");
+            QVERIFY(fc.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner | QFile::ReadGroup |
+                                      QFile::ExeGroup | QFile::ReadOther | QFile::ExeOther));
+        }
+
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        env.insert(QStringLiteral("SHELL"), bashBin);
+        env.insert(QStringLiteral("PATH"), fakeBin + QLatin1Char(':') + env.value(QStringLiteral("PATH")));
+        env.insert(QStringLiteral("TEST_RELEASE_FILE"), releaseFile);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check"), QStringLiteral("--remote-managed")});
+        auto stopDaemon = qScopeGuard([&] {
+            QFile rf(releaseFile);
+            if (rf.open(QIODevice::WriteOnly)) rf.write("go\n");
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.terminate();
+                if (!daemon.waitForFinished(3000)) {
+                    daemon.kill();
+                    daemon.waitForFinished(2000);
+                }
+            }
+        });
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock) && QFileInfo::exists(remoteCtrl), 5000);
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("codex-box");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        auto stopTransport = qScopeGuard([&] {
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+
+        QStringList seenStates;
+        connect(&control, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& ev) {
+            if (ev.value(QStringLiteral("kind")).toString() == QLatin1String("agent_state")) {
+                seenStates << ev.value(QStringLiteral("agentState")).toObject().value(QStringLiteral("state")).toString();
+            }
+        });
+
+        DaemonPty pty;
+        pty.setServerPrepare(true);
+        QByteArray out;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+        QVERIFY2(pty.start(QString(), {}, fakeHome, {}, 120, 30, 0, 0), qPrintable(pty.lastError()));
+        const QString sessionId = pty.sessionId();
+        QVERIFY(!sessionId.isEmpty());
+
+        pty.write("codex\n");
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("CODEX_DONE_SENT"), qPrintable(QString::fromUtf8(out)), 10000);
+        QTRY_VERIFY2_WITH_TIMEOUT(seenStates.contains(QStringLiteral("working")) &&
+                                      seenStates.contains(QStringLiteral("done")),
+                                  qPrintable(seenStates.join(QLatin1Char(','))), 5000);
+
+        // Detach and reattach -> state must survive.
+        control.detach();
+        DaemonControlClient control2;
+        QVERIFY2(control2.attach({}, {}, false, 3000), qPrintable(control2.lastError()));
+        const QJsonObject agentState =
+            control2.snapshot().value(QStringLiteral("sessions")).toObject().value(sessionId).toObject();
+        QCOMPARE(agentState.value(QStringLiteral("state")).toString(), QStringLiteral("done"));
+        QVERIFY(agentState.value(QStringLiteral("hookAuthoritative")).toBool());
+
+        {
+            QFile rf(releaseFile);
+            QVERIFY(rf.open(QIODevice::WriteOnly));
+            rf.write("go\n");
+        }
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("FAKE_CODEX_EXIT"), qPrintable(QString::fromUtf8(out)), 5000);
+
+        // Duplicate-hook guard: when ~/.codex/config.toml already has
+        // cortland-agent-status, the shim must NOT inject -c hooks.*.
+        QVERIFY(QDir().mkpath(fakeHome + QStringLiteral("/.codex")));
+        {
+            QFile existing(fakeHome + QStringLiteral("/.codex/config.toml"));
+            QVERIFY(existing.open(QIODevice::WriteOnly));
+            existing.write("[features]\nhooks = true\n[[hooks.Stop]]\ncommand = \"cortland-agent-status done\"\n");
+        }
+        out.clear();
+        pty.write("codex --print-args\n");
+        QTRY_VERIFY2_WITH_TIMEOUT(out.contains("FAKE_CODEX_ARGS="), qPrintable(QString::fromUtf8(out)), 5000);
+        QVERIFY2(!out.contains("hooks.UserPromptSubmit"), qPrintable(QString::fromUtf8(out)));
+
+        pty.closeSession();
+        control2.detach();
+    }
+
+    // Step 3d: bundle with all 4 helpers installs into remote/<ver>/ with 0755,
+    // generated hook files point at ~/.local/share/cortland/remote/current/,
+    // running every helper in fake HOME writes nothing outside
+    // ~/.local/share/cortland/ and ~/.local/state/cortland/, and uninstall
+    // removes it all cleanly.
+    void remoteAgentsBoundaryHelpersAndUninstall() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString toolsDir = QFileInfo(daemonBin).absolutePath();
+        const QStringList helperNames = {QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
+                                         QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-mcp")};
+        for (const QString& h : helperNames) {
+            QVERIFY2(QFileInfo::exists(toolsDir + QLatin1Char('/') + h),
+                     qPrintable(QStringLiteral("missing built helper: %1").arg(h)));
+        }
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-3d-boundary-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeRuntime = dir.filePath(QStringLiteral("run"));
+        const QString bundleDir = dir.filePath(QStringLiteral("bundle"));
+        const QString stageDir = dir.filePath(QStringLiteral("stage"));
+        const QString auditLog = dir.filePath(QStringLiteral("remote-install.log"));
+        QVERIFY(QDir().mkpath(fakeHome + QStringLiteral("/.local/share/otherapp")));
+        QVERIFY(QDir().mkpath(fakeRuntime));
+        QVERIFY(QDir().mkpath(bundleDir));
+        QVERIFY(QDir().mkpath(stageDir));
+
+        {
+            QFile rc(fakeHome + QStringLiteral("/.bashrc"));
+            QVERIFY(rc.open(QIODevice::WriteOnly));
+            rc.write("# keep me\n");
+            QFile other(fakeHome + QStringLiteral("/.local/share/otherapp/keep.txt"));
+            QVERIFY(other.open(QIODevice::WriteOnly));
+            other.write("untouched");
+        }
+
+        // Build a test tarball containing cortlandd + all 4 helpers.
+        QVERIFY(QFile::copy(daemonBin, stageDir + QStringLiteral("/cortlandd")));
+        for (const QString& h : helperNames) {
+            QVERIFY(QFile::copy(toolsDir + QLatin1Char('/') + h, stageDir + QLatin1Char('/') + h));
+        }
+        const QString arch = hostUnameArch();
+        const QString tarName = QStringLiteral("cortlandd-0.1.0-linux-%1.tar.gz").arg(arch);
+        const QString tarPath = bundleDir + QLatin1Char('/') + tarName;
+        QProcess tar;
+        tar.start(QStringLiteral("tar"),
+                  {QStringLiteral("-czf"), tarPath, QStringLiteral("-C"), stageDir, QStringLiteral("cortlandd"),
+                   QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
+                   QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-mcp")});
+        QVERIFY(tar.waitForFinished(10000) && tar.exitCode() == 0);
+
+        QFile tf(tarPath);
+        QVERIFY(tf.open(QIODevice::ReadOnly));
+        const QByteArray tarBytes = tf.readAll();
+        const QString sha = QString::fromLatin1(QCryptographicHash::hash(tarBytes, QCryptographicHash::Sha256).toHex());
+        const QJsonObject manifest{
+            {QStringLiteral("version"), QStringLiteral("0.1.0")},
+            {QStringLiteral("buildId"), cortlandd::buildId()},
+            {QStringLiteral("arches"),
+             QJsonObject{{arch, QJsonObject{{QStringLiteral("file"), tarName},
+                                            {QStringLiteral("sha256"), sha},
+                                            {QStringLiteral("downloadBytes"), qint64(tarBytes.size())},
+                                            {QStringLiteral("unpackedBytes"), qint64(tarBytes.size() * 2)},
+                                            {QStringLiteral("glibcBaseline"), QStringLiteral("GLIBC_2.35")}}}}},
+        };
+        {
+            QFile mf(bundleDir + QStringLiteral("/manifest.json"));
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            mf.write(QJsonDocument(manifest).toJson());
+        }
+
+        RemoteInstaller installer;
+        installer.setSshExec(makeFakeSsh(fakeHome, fakeRuntime));
+        installer.setBundleDirOverride(bundleDir);
+        installer.setAuditLogPathOverride(auditLog);
+        installer.setLocalBuildIdOverride(cortlandd::buildId());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("boundbox");
+        spec.transport = QStringLiteral("ssh");
+        spec.host = QStringLiteral("boundbox");
+
+        const RemoteInstaller::ProbeResult pr = installer.probe(spec, QStringLiteral("0.1.0"), cortlandd::buildId());
+        QCOMPARE(pr.status, RemoteInstaller::ProbeStatus::NeedsInstall);
+        const RemoteInstaller::ActionResult inst = installer.installOrUpdate(spec, pr.tarball, false, {});
+        QVERIFY2(inst.ok, qPrintable(inst.error));
+
+        const QString currentDir = fakeHome + QStringLiteral("/.local/share/cortland/remote/current");
+        for (const QString& h : helperNames) {
+            const QFileInfo fi(currentDir + QLatin1Char('/') + h);
+            QVERIFY2(fi.exists() && fi.isExecutable(), qPrintable(fi.filePath()));
+        }
+
+        // Start managed daemon over bridge so shellintegration::install() runs.
+        const QString bashBin = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        QVERIFY(!bashBin.isEmpty());
+        RemoteHostSpec bridgeSpec;
+        bridgeSpec.name = QStringLiteral("boundbox");
+        bridgeSpec.transport = QStringLiteral("command");
+        bridgeSpec.command = {QStringLiteral("/usr/bin/env"),
+                              QStringLiteral("HOME=") + fakeHome,
+                              QStringLiteral("SHELL=") + bashBin,
+                              QStringLiteral("XDG_RUNTIME_DIR=") + fakeRuntime,
+                              currentDir + QStringLiteral("/cortlandd"),
+                              QStringLiteral("--bridge"),
+                              QStringLiteral("--remote-managed"),
+                              QStringLiteral("--no-linger-check")};
+        RemoteTransport transport(bridgeSpec);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        DaemonPty::setRemoteTransport(&transport);
+
+        {
+            DaemonPty pty;
+            pty.setServerPrepare(true);
+            QByteArray out;
+            connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            QVERIFY2(pty.start(QString(), {}, fakeHome, {}, 80, 24, 0, 0), qPrintable(pty.lastError()));
+            pty.write("echo READY_3D\n");
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("READY_3D"), 5000);
+            pty.closeSession();
+        }
+
+        // Verify generated agent hook files point at ~/.local/share/cortland/remote/current/.
+        {
+            QFile cs(fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/agents/claude-settings.json"));
+            QVERIFY(cs.open(QIODevice::ReadOnly));
+            const QByteArray data = cs.readAll();
+            QVERIFY2(data.contains((currentDir + QStringLiteral("/cortland-agent-status")).toUtf8()),
+                     qPrintable(QString::fromUtf8(data)));
+            QVERIFY2(data.contains((currentDir + QStringLiteral("/cortland-telemetry")).toUtf8()),
+                     qPrintable(QString::fromUtf8(data)));
+        }
+        {
+            QFile cx(fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/agents/codex-hooks.sh"));
+            QVERIFY(cx.open(QIODevice::ReadOnly));
+            const QByteArray data = cx.readAll();
+            QVERIFY2(data.contains((currentDir + QStringLiteral("/cortland-agent-status")).toUtf8()),
+                     qPrintable(QString::fromUtf8(data)));
+            QVERIFY2(data.contains((currentDir + QStringLiteral("/cortland-telemetry")).toUtf8()),
+                     qPrintable(QString::fromUtf8(data)));
+        }
+
+        // Run each of the 4 helpers once inside fakeHome against the remote control socket.
+        const QString ctrlSock = fakeRuntime + QStringLiteral("/cortland/cortland.sock");
+        QProcessEnvironment helperEnv = QProcessEnvironment::systemEnvironment();
+        helperEnv.insert(QStringLiteral("HOME"), fakeHome);
+        helperEnv.insert(QStringLiteral("XDG_RUNTIME_DIR"), fakeRuntime);
+        helperEnv.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), ctrlSock);
+        helperEnv.insert(QStringLiteral("CORTLAND_PANE_ID"), QStringLiteral("boundary-pane"));
+
+        auto runHelper = [&](const QString& name, const QStringList& args, const QByteArray& stdinData = {}) {
+            QProcess p;
+            p.setProcessEnvironment(helperEnv);
+            p.start(currentDir + QLatin1Char('/') + name, args);
+            QVERIFY2(p.waitForStarted(5000), qPrintable(name));
+            if (!stdinData.isEmpty()) p.write(stdinData);
+            p.closeWriteChannel();
+            QVERIFY2(p.waitForFinished(5000), qPrintable(name));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        runHelper(QStringLiteral("cortland-agent-status"), {QStringLiteral("busy")}, "{}");
+        runHelper(QStringLiteral("cortland-telemetry"), {QStringLiteral("claude")}, "{}");
+        runHelper(QStringLiteral("cortland-ctl"), {QStringLiteral("ping")});
+        runHelper(QStringLiteral("cortland-mcp"), {},
+                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n");
+
+        // Strict boundary check: NOTHING in fakeHome outside ~/.local/share/cortland/,
+        // ~/.local/state/cortland/, and our seeded ~/.bashrc + ~/.local/share/otherapp/.
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.config")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.claude")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.codex")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.gemini")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.cache")));
+
+        DaemonPty::setRemoteTransport(nullptr);
+        transport.stop();
+
+        // Uninstall removes all of ~/.local/share/cortland/remote/ cleanly.
+        const auto uninst = installer.uninstall(spec, /*forceStopSessions=*/true);
+        QVERIFY2(uninst.ok, qPrintable(uninst.error));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland")));
+        QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/otherapp/keep.txt")));
+        QFile rc(fakeHome + QStringLiteral("/.bashrc"));
+        QVERIFY(rc.open(QIODevice::ReadOnly));
+        QCOMPARE(rc.readAll(), QByteArray("# keep me\n"));
+    }
+
+    // Remote window syncs approval-mode (and approval-mode-sandbox) to the
+    // remote-managed cortlandd on attach, change, and reconnect; edit-gate in a
+    // remote pane honours the mode (review -> allow without pending approval;
+    // ask -> pending approval).
+    void remoteApprovalModeSyncAndEditGate() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString helperDir = QFileInfo(daemonBin).absolutePath();
+        const QString statusBin = helperDir + QStringLiteral("/cortland-agent-status");
+        QVERIFY2(QFileInfo::exists(statusBin), qPrintable(statusBin));
+        const QString bashBin = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        QVERIFY2(!bashBin.isEmpty(), "bash not found on PATH");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-3d-amode-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString targetFile = dir.filePath(QStringLiteral("edit-target.txt"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        {
+            QFile tf(targetFile);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write("hello old world\n");
+        }
+
+        const QString modeFile = fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/approval-mode");
+        const QString sandboxModeFile =
+            fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/approval-mode-sandbox");
+        auto readTrimmed = [](const QString& path) -> QByteArray {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return {};
+            return f.readAll().trimmed();
+        };
+
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        env.insert(QStringLiteral("SHELL"), bashBin);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check"), QStringLiteral("--remote-managed")});
+        auto stopDaemon = qScopeGuard([&] {
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.terminate();
+                if (!daemon.waitForFinished(3000)) {
+                    daemon.kill();
+                    daemon.waitForFinished(2000);
+                }
+            }
+        });
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock) && QFileInfo::exists(remoteCtrl), 5000);
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("amode-box");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(100);
+        QString startErr;
+        QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+        auto stopTransport = qScopeGuard([&] {
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+        DaemonPty::setRemoteTransport(&transport);
+
+        // 1. Attach with mode = review -> remote files written, ~/.config untouched.
+        DaemonControlClient control;
+        control.setApprovalMode(QStringLiteral("review"), QStringLiteral("review"));
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+        auto detachControl = qScopeGuard([&] { control.detach(); });
+
+        QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(modeFile), QByteArray("review"), 3000);
+        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("review"));
+        QVERIFY(!QFileInfo(modeFile).isSymLink());
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.config")));
+
+        int pendingApprovalCount = 0;
+        bool autoResolvePending = false;
+        int resolvedCount = 0;
+        connect(&control, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& ev) {
+            if (ev.value(QStringLiteral("kind")).toString() != QLatin1String("approvals")) return;
+            const QJsonArray pending = ev.value(QStringLiteral("approvals")).toArray();
+            if (!pending.isEmpty()) ++pendingApprovalCount;
+            if (!autoResolvePending) return;
+            for (const QJsonValue& v : pending) {
+                const QJsonObject item = v.toObject();
+                if (item.value(QStringLiteral("path")).toString() == targetFile) {
+                    ++resolvedCount;
+                    control.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                                              {QStringLiteral("id"), item.value(QStringLiteral("id")).toInt()},
+                                              {QStringLiteral("accepted"), true},
+                                              {QStringLiteral("remember"), QString()}});
+                }
+            }
+        });
+
+        DaemonPty pty;
+        pty.setServerPrepare(true);
+        QByteArray out;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+        QVERIFY2(pty.start(QString(), {}, fakeHome, {}, 120, 30, 0, 0), qPrintable(pty.lastError()));
+        auto closePty = qScopeGuard([&] { pty.closeSession(); });
+
+        const QString editPayload =
+            QStringLiteral("{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Edit\","
+                           "\"tool_input\":{\"file_path\":\"%1\",\"old_string\":\"old\",\"new_string\":\"new\"}}")
+                .arg(targetFile);
+        auto runEditGateInPane = [&](const QString& marker) {
+            out.clear();
+            const QString cmd = QStringLiteral("printf '%s' '%1' | '%2' edit-gate; printf '\\n%3\\n'\n")
+                                    .arg(editPayload, statusBin, marker);
+            pty.write(cmd.toUtf8());
+            QTRY_VERIFY2_WITH_TIMEOUT(out.contains(marker.toUtf8()), qPrintable(QString::fromUtf8(out)), 8000);
+        };
+
+        // In review mode: edit-gate returns allow with NO pending approval.
+        runEditGateInPane(QStringLiteral("GATE_REVIEW_DONE"));
+        QVERIFY2(out.contains("\"permissionDecision\":\"allow\""), qPrintable(QString::fromUtf8(out)));
+        QCOMPARE(pendingApprovalCount, 0);
+
+        // 2. Change mode to ask in the window -> file updates -> invalid values ignored -> edit-gate parks approval.
+        control.setApprovalMode(QStringLiteral("ask"), QStringLiteral("auto"));
+        QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(modeFile), QByteArray("ask"), 3000);
+        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("auto"));
+
+        // Invalid values must be rejected without corrupting the managed files.
+        control.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_mode")},
+                                  {QStringLiteral("mode"), QStringLiteral("../evil")},
+                                  {QStringLiteral("sandboxMode"), QStringLiteral("bogus")}});
+        QTest::qWait(100);
+        QCOMPARE(readTrimmed(modeFile), QByteArray("ask"));
+        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("auto"));
+
+        autoResolvePending = true;
+        runEditGateInPane(QStringLiteral("GATE_ASK_DONE"));
+        QVERIFY2(out.contains("\"permissionDecision\":\"allow\""), qPrintable(QString::fromUtf8(out)));
+        QVERIFY2(pendingApprovalCount >= 1, "edit-gate in ask mode did not create a pending approval");
+        QVERIFY2(resolvedCount >= 1, "pending approval was not resolved");
+
+        // 3. Reconnect re-sends the mode even if the remote file disappeared and mode changed while disconnected.
+        QSignalSpy disconnectedSpy(&transport, &RemoteTransport::disconnected);
+        QSignalSpy connectedSpy(&transport, &RemoteTransport::connected);
+        QSignalSpy reattachedSpy(&control, &DaemonControlClient::reattached);
+
+        const pid_t bridgePid = transport.transportPidForTest();
+        QVERIFY(bridgePid > 0);
+        ::kill(bridgePid, SIGKILL);
+        QTRY_VERIFY_WITH_TIMEOUT(disconnectedSpy.count() >= 1, 3000);
+
+        QFile::remove(modeFile);
+        QFile::remove(sandboxModeFile);
+        control.setApprovalMode(QStringLiteral("review"), QStringLiteral("bypass"));
+
+        QTRY_VERIFY_WITH_TIMEOUT(connectedSpy.count() >= 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(reattachedSpy.count() >= 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(modeFile), QByteArray("review"), 3000);
+        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("bypass"));
+
+        pendingApprovalCount = 0;
+        autoResolvePending = false;
+        runEditGateInPane(QStringLiteral("GATE_RECONNECT_DONE"));
+        QVERIFY2(out.contains("\"permissionDecision\":\"allow\""), qPrintable(QString::fromUtf8(out)));
+        QCOMPARE(pendingApprovalCount, 0);
+    }
+
+    // Local (non-remote-managed) cortlandd must ignore approval_mode updates
+    // and never write approval-mode files or override local config.toml.
+    void localDaemonIgnoresApprovalModeUpdate() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-local-amode-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        const QString fakeBase = dir.filePath(QStringLiteral("shellbase"));
+        const QString targetFile = dir.filePath(QStringLiteral("target.txt"));
+        QVERIFY(QDir().mkpath(fakeBase));
+        {
+            QFile cfg(cfgPath);
+            QVERIFY(cfg.open(QIODevice::WriteOnly));
+            cfg.write("[approval]\nmode = \"ask\"\n");
+        }
+        {
+            QFile tf(targetFile);
+            QVERIFY(tf.open(QIODevice::WriteOnly));
+            tf.write("old\n");
+        }
+
+        shellintegration::setBaseDirectory(fakeBase);
+        auto restoreBase = qScopeGuard([&] { shellintegration::setBaseDirectory(QString()); });
+
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl, cfgPath);
+        QVERIFY(daemon.listen());
+
+        DaemonControlClient client;
+        client.setApprovalMode(QStringLiteral("review"), QStringLiteral("review"));
+        QVERIFY2(client.attach(sock, ctrl, false, 3000), qPrintable(client.lastError()));
+        auto detachClient = qScopeGuard([&] { client.detach(); });
+
+        client.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_mode")},
+                                 {QStringLiteral("mode"), QStringLiteral("review")},
+                                 {QStringLiteral("sandboxMode"), QStringLiteral("review")}});
+        QTest::qWait(100);
+
+        // Local daemon must NOT have written approval-mode files.
+        QVERIFY(!QFileInfo::exists(fakeBase + QStringLiteral("/approval-mode")));
+        QVERIFY(!QFileInfo::exists(fakeBase + QStringLiteral("/approval-mode-sandbox")));
+
+        // Local daemon's ApprovalDesk must still follow config.toml ("ask") and park show_diff.
+        bool parked = false;
+        QMetaObject::invokeMethod(
+            daemon.server,
+            [&] {
+                ApprovalDesk* desk = daemon.server->approvalDesk();
+                QVERIFY(desk != nullptr);
+                const int id = desk->request(QString(), targetFile, QStringLiteral("old\n"), QStringLiteral("new\n"),
+                                             [](bool) {});
+                parked = (id > 0);
+                if (id > 0) desk->withdraw(id);
+            },
+            Qt::BlockingQueuedConnection);
+        QVERIFY2(parked, "local daemon should still follow config.toml (ask) and park show_diff");
     }
 };
 

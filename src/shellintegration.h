@@ -16,8 +16,15 @@ namespace shellintegration {
 QString baseDirectory(); // ~/.config/cortland by default; overridable for remote installs
 void setBaseDirectory(const QString& dir);
 
-QString directory();     // <baseDirectory>/shell-integration
-QString shimDirectory(); // <baseDirectory>/shims
+// When enabled (remote-managed cortlandd only), shell integration prepends
+// CORTLAND_SHIM_DIR to PATH and shims inject per-launch agent hooks from
+// <baseDirectory>/agents/ pointing at helpers in `helperDir`.
+bool remoteManagedMode();
+void setRemoteManagedMode(bool on, const QString& helperDir = {});
+
+QString directory();       // <baseDirectory>/shell-integration
+QString shimDirectory();   // <baseDirectory>/shims
+QString agentsDirectory(); // <baseDirectory>/agents
 
 // Writes (or refreshes) the scripts and worker shims; called at launch so
 // they always match the running app.

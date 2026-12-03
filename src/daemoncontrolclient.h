@@ -73,6 +73,13 @@ public:
 
     void sendWindowUpdate(const QJsonObject& update);
     void sendForwardResponse(int reqId, const QJsonObject& response);
+    // Stores the window's effective approval modes (approval-mode and
+    // approval-mode-sandbox) to send on remote WindowAttach / reconnect.
+    // When already attached in remote mode, immediately pushes an
+    // approval_mode WindowUpdate.
+    void setApprovalMode(const QString& mode, const QString& sandboxMode = {});
+    QString approvalMode() const { return m_approvalMode; }
+    QString sandboxApprovalMode() const { return m_sandboxApprovalMode; }
     // Optional provider returning {tasks: [...], parentOf: {...}} for migrating
     // in-flight local tasks to a freshly upgraded 2b daemon during WindowAttach.
     void setInitialTasksProvider(std::function<QJsonObject()> provider) {
@@ -116,6 +123,8 @@ private:
     QString m_daemonSocketPath;
     QString m_controlSocketPath;
     QString m_windowToken;
+    QString m_approvalMode;
+    QString m_sandboxApprovalMode;
     QStringList m_capabilities;
     QJsonObject m_tools;
     QString m_lastError;

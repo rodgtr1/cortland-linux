@@ -1528,14 +1528,20 @@ Variables the shell integration and shims set themselves (not the app):
 
 ### 8.3 Approval flag injection for `command` workers ([app policy])
 
-- When argv[0]'s basename is `claude`, a non-ask mode is active, and argv
-  doesn't already contain `--permission-mode`: insert
-  `--permission-mode <acceptEdits|auto|bypassPermissions>` after the program
-  name.
+- When argv[0]'s basename is `claude` and argv doesn't already contain
+  `--permission-mode`: insert
+  `--permission-mode <default|acceptEdits|auto|bypassPermissions>` after the
+  program name (`ask` passes `default` explicitly so Claude's own `auto` default
+  cannot override it).
 - When argv[0]'s basename is `codex` and argv has no approval or sandbox
   flags or reviewer override of its own: insert the mode's flags, such as
   `--sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user`,
   and set `CORTLAND_ACTIVE_APPROVAL_REVIEWER`.
+- Pi has no built-in tool-approval mode (`--approve`/`--no-approve` only govern
+  project-local `.pi/` trust at startup, not tool calls), so Cortland does not
+  wrap `pi` with approval flags. Its `edit`/`write` calls still take the edit
+  gate (§6.2), so the mode governs Pi file edits; its shell commands are never
+  gated.
 
 For the exact mode-to-flags tables, see `ShellIntegration.swift` (the wrappers
 and shims) and `AgentIntegrationInstaller.codexApprovalFlags`.
