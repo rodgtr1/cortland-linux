@@ -2,6 +2,9 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+# QtTest's crash handler can deadlock after a heap corruption abort and hang
+# the run; without it a crash fails at once.
+export QTEST_DISABLE_STACK_DUMP=1
 if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
     "$ROOT/bin/fetch-ghostty-vt"
 fi
