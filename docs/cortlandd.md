@@ -1460,3 +1460,578 @@ All tests run locally using `RemoteTransport` (command transport) + `cortlandd
 5. **Local regression:** local panes do not prepend `CORTLAND_SHIM_DIR` to
    `PATH`, keep `CORTLAND_APPROVAL_MODE_FILE` at `~/.config/cortland/approval-mode`,
    and leave local shims free of remote hook injection.
+
+---
+
+# Milestone 4 (Step 4): Several Windows
+
+Steps 1 to 3 assume at most one GUI window is attached to a `cortlandd` instance
+at a time. Today:
+
+- `tools/daemon/daemoncontrol.cpp:DaemonServer::handleWindowAttach` stores a
+  single `DaemonClient* m_windowClient` (`tools/daemon/daemonserver.h`) and
+  rejects any second window with `WindowAttachAck {ok: false, already_attached:
+  true}` unless it presents the matching `windowToken` (same-window reconnect
+  after sleep).
+- `src/main.cpp:main` checks `daemonControl.alreadyAttached()` on startup and
+  exits with code `1` after printing to stderr.
+- `tools/daemon/daemonserver.cpp:DaemonServer::handleAttach` and
+  `DaemonServer::handleSpawn` store a single `DaemonClient* attached` per
+  `DaemonSession` (`tools/daemon/daemonserver.h`) and silently detach any prior
+  client on `Attach` without telling it.
+- `tools/daemon/daemoncontrol.cpp:DaemonServer::pushStateEvent`,
+  `DaemonServer::pushApprovalsChanged`, `DaemonServer::forwardToWindow`,
+  `DaemonServer::handleWindowUpdate`, and
+  `tools/daemon/daemontasks.cpp:DaemonServer::pushTasksState` all assume one
+  window client.
+
+Opening Cortland again on the **same** machine must keep its existing
+single-instance rule (`src/main.cpp:main`,
+`src/singleinstance.cpp:singleinstance::acquireOrForward`): a second local
+launch opens a tab in the existing local window, never a second local window.
+"Several windows" therefore means different devices attached to one remote
+`cortlandd` (for example, a laptop and a desktop both connected to `beeworker`
+over `cortlandd --bridge`), or a local window plus a remote window attached to
+the same host's `cortlandd`.
+
+This milestone is phased so device takeover ships first and works on its own:
+
+- **Step 4a (Device Takeover):** one active window at a time, with clean,
+  visible handoff from one device/window to another and a one-click take-back.
+- **Step 4b (Side-by-Side Multi-Attach):** several windows attached to the same
+  `cortlandd` concurrently, sharing live PTYs, approvals, agent state, and
+  tasks.
+- **Step 4c (Multi-Window UX & Live Session Sync):** optional follow-up polish
+  for attached-window indicators, listing sessions opened in another window,
+  and choosing takeover vs. side-by-side in the UI.
+
+## 1. Takeover Flow and UX (Step 4a)
+
+Step 4a keeps one active window per `cortlandd`, but replaces the hard
+`already_attached` exit with a clean, visible takeover between windows. Nothing
+happens silently, no running session is killed, and the displaced window never
+fights to reconnect.
+
+### Connecting When Another Window Is Attached
+
+1. Every window sends an optional human-readable `windowLabel` (default: local
+   hostname plus `"local"` or `"remote"`) in `WindowAttach`.
+2. When a second window connects without `takeover: true` and presents no
+   matching `windowToken`, `DaemonServer::handleWindowAttach` replies:
+   ```json
+   {
+     "ok": false,
+     "already_attached": true,
+     "supportsTakeover": true,
+     "attachedWindow": { "label": "thinkpad (remote)", "remote": true, "attachedAtMs": 1796326000000 },
+     "error": "Another window is already attached"
+   }
+   ```
+3. Instead of exiting with code `1` (`src/main.cpp:main`), the new window opens
+   and displays an explicit takeover prompt:
+   > **Sessions on `<target>` are open in another window (`<label>`).**
+   >
+   > Taking over moves control of running terminals and agents to this window.
+   > The other window will be paused and told you took over. Nothing is stopped.
+   >
+   > `[Take over here]` `[Cancel]`
+   Takeover always asks first; it never happens just because a window was
+   launched (decision 1 below).
+
+### Executing Takeover (`takeover: true`)
+
+When the user chooses **Take over here** (or passes a `--takeover` flag), the
+new window sends `WindowAttach` with `takeover: true`:
+
+1. **Notify the old window first:** `cortlandd` sends
+   `StateEvent {kind: "window_displaced", by: {label, remote}, atMs}` to the
+   existing `m_windowClient` and calls `closeWhenFlushed()` (not `closeNow()`),
+   so the old window receives the reason before its control socket closes.
+2. **Fail old forwards and detach old PTYs:** `cortlandd` fails any in-flight
+   `ForwardRequest`s owned by the old window with
+   `{"ok": false, "error": "Window displaced by takeover"}` (without
+   `no_window: true`), and detaches/closes every `DaemonPty` connection bound to
+   the old window's `windowToken`. Each session's `attached` pointer becomes
+   `nullptr` while its PTY and child process stay untouched.
+3. **Install the new window:** `cortlandd` sets `m_windowClient` to the new
+   client, assigns a fresh `windowToken`, updates `remoteApprovalMode` if
+   applicable, and replies `WindowAttachAck {ok: true, displacedPrevious: true,
+   previousWindow: {label, remote}, windowToken, snapshot, capabilities}`.
+4. **Hydrate and reopen:** The new window hydrates approvals, agent state, and
+   tasks from `snapshot`, runs `SessionStore::reconcileOrphanSessions`
+   (`src/sessionstore.cpp:SessionStore::reconcileOrphanSessions`) to attach to
+   every live or retained-exited session with full replay, and shows a brief
+   non-blocking notice: *"Took over sessions from `<old label>`."*
+
+### Old Window UX (Paused, Never Silent, No Reconnect War)
+
+Today, unexpected EOF on the control or PTY sockets triggers automatic
+exponential-backoff reconnect in
+`src/daemoncontrolclient.cpp:DaemonControlClient::beginReconnect` and
+`src/daemonpty.cpp:DaemonPty::beginReconnect`. Without an explicit displacement
+state, two windows would ping-pong control back and forth.
+
+When the old window receives `StateEvent {kind: "window_displaced", by: {...}}`:
+
+1. `DaemonControlClient` enters a `displaced` state and **suppresses automatic
+   reconnect** (stopping its reconnect timer and pausing `DaemonPty` reconnect
+   timers and `RemoteWorkspaceBackend` writes).
+2. The old window stays open. Its tabs and panes remain visible as a frozen,
+   read-only view of their last screen contents. It never exits silently, never
+   closes tabs, and never falls back to a local `Pty` or in-process `IpcServer`.
+3. Keystrokes typed into paused panes are dropped (matching Step 3a's
+   disconnected rule in `src/daemonpty.cpp:DaemonPty::beginReconnect`).
+4. A persistent banner appears at the top of the window:
+   *"Sessions moved to `<label>`. This window is paused; keystrokes are
+   ignored."* with two actions: **`[Take back here]`** and **`[Close window]`**.
+5. **Taking back:** Clicking **`[Take back here]`** sends `WindowAttach` with
+   `takeover: true`, cleanly displacing the other window via the same path. Once
+   `WindowAttachAck` succeeds, the window reattaches every open `DaemonPty` with
+   `replay: true` (resetting the local VT before replay via
+   `reconnectedWithReplay`, as in Step 3a) and calls `reconcileOrphanSessions`
+   to pick up any sessions spawned while it was paused.
+6. **Closing a displaced window:** Closing a paused window exits the GUI process
+   without sending `Kill` or `KillAll` to `cortlandd`, even if
+   `keep_running_on_quit = false`, because another window owns the sessions.
+
+### Local Single-Instance Rule When a Remote Window Is Attached
+
+Today `src/singleinstance.cpp:singleinstance::forwardNewTab` sends
+`{"action": "new_tab", "raise": true}` to `~/.config/cortland/cortland.sock`
+before checking the instance lock. If a remote laptop is attached to a desktop's
+`cortlandd` while no local window is open on that desktop, `cortlandd` would
+forward `new_tab` to the remote laptop and the local launch would exit `0`
+without opening a window on the desktop.
+
+To preserve the single-instance rule locally without blocking takeover from the
+host machine:
+
+- `singleinstance::forwardNewTab` adds `"local_only": true` to its `new_tab`
+  request.
+- In `tools/daemon/daemoncontrol.cpp:DaemonServer::handleControlRequest`, when
+  `new_tab` carries `local_only: true`, `cortlandd` forwards it **only** to an
+  attached local (`remote == false`) window. If only remote windows are
+  attached, `cortlandd` replies `{"ok": false, "error": "No local window
+  attached", "no_window": true}`.
+- `singleinstance::forwardNewTab` already treats `no_window: true` as
+  `Result::NotRunning` (`src/singleinstance.cpp:singleinstance::forwardNewTab`),
+  so the local desktop GUI launches normally and enters the takeover flow (4a)
+  or attaches alongside the remote window (4b).
+- Opening `cortland` a second time on the same machine while a local window is
+  attached still routes to that local window and opens a tab there.
+
+## 2. Multi-Attach Routing (Step 4b)
+
+In Step 4b, `cortlandd` replaces `DaemonClient* m_windowClient`
+(`tools/daemon/daemonserver.h`) with a table of attached `WindowAttachment`
+entries (`windowToken`, `windowId`, `DaemonClient*`, `label`, `remote`,
+`focusedPaneId`, `lastActiveMs`, `capabilities`), and replaces
+`DaemonSession::attached` (`tools/daemon/daemonserver.h`) with a list of
+`PtyAttachment` entries (`DaemonClient*`, `windowToken`, `cols`, `rows`,
+`pixelWidth`, `pixelHeight`).
+
+### Approvals, Questions, and Forwards
+
+- **Edit approvals (`ApprovalDesk`):** `cortlandd` owns `m_approvalDesk`
+  (`tools/daemon/daemoncontrol.cpp:DaemonServer::initStateSubsystem`). On
+  `pendingChanged`, `DaemonServer::pushApprovalsChanged` fans out
+  `StateEvent {kind: "approvals", ...}` to **all** attached windows so every
+  window displays pending approval cards.
+- **First to answer wins:** When any window sends
+  `WindowUpdate {kind: "approval_resolve", id, accepted, remember}`,
+  `src/approvals.cpp:ApprovalDesk::resolve` executes atomically on the daemon
+  event loop. The first caller resolves the approval and returns `true`; any
+  concurrent second caller sees `false` (no-op). `cortlandd` immediately
+  broadcasts the updated `approvals` list (clearing the card on every window)
+  and `StateEvent {kind: "diff", id, paneId, path, decision, resolvedBy}` so
+  other windows know the approval was already handled and by which window.
+- **Agent questions and task `ask`:** Task questions (`task_ask`) travel via
+  `StateEvent {kind: "tasks", ...}` and PTY output, both of which fan out to all
+  attached windows. Any window can reply; the first reply enters the PTY and
+  task log.
+- **`ForwardRequest` / `ForwardResponse`:** Never broadcast. Each forward is
+  sent to a single chosen window (rules below), and `PendingForward` stores that
+  window's `windowToken`. If that window disconnects mid-flight, only its
+  pending forwards fail (other attached windows are unaffected).
+
+### Agent State, Tasks, and Session Fan-Out
+
+- `DaemonServer::pushStateEvent` (`tools/daemon/daemoncontrol.cpp`) and
+  `DaemonServer::pushTasksState` (`tools/daemon/daemontasks.cpp`) send every
+  `StateEvent` (`agent_state`, `telemetry`, `approvals`, `diff`,
+  `pane_renamed`, `session_closed`, `tasks`, plus new `window_list`,
+  `session_opened`, `session_size`, `approval_mode`) to **all** attached
+  windows.
+- `DaemonServer::onSessionOutput` (`tools/daemon/daemonserver.cpp`) writes each
+  PTY output chunk to every `DaemonClient*` in `session->attachments`.
+- `DaemonServer::onSessionExited` (`tools/daemon/daemonserver.cpp`) sends
+  `Exited` to every `DaemonClient*` in `session->attachments` before destroying
+  the session; an exited session is retained in the 24-hour exited list only
+  when `session->attachments` is empty.
+- `SessionStore::reconcileOrphanSessions`
+  (`src/sessionstore.cpp:SessionStore::reconcileOrphanSessions`) currently skips
+  any session where `attached == true`. When attaching to a daemon that
+  advertises `"multi_window"`, `reconcileOrphanSessions` takes an
+  `includeAttached` flag so the second window attaches to all live sessions not
+  already in its own `claimedSessionIds`.
+
+### Pane Size Ownership and TUI Redraw
+
+When two windows of different dimensions (for example, a 27-inch desktop monitor
+and a 13-inch laptop) view the same PTY, calling `session->pty->resize` on every
+`Attach` or `Resize` (as `tools/daemon/daemonserver.cpp:DaemonServer::handleAttach`
+and `DaemonServer::handleResize` do today) causes resize thrashing or clips the
+active window.
+
+- **Rule: last-active window owns the PTY size (per session).**
+  - Each `DaemonSession` stores `sizeOwnerWindowToken`, and each
+    `PtyAttachment` stores that window's latest `{cols, rows, pixelWidth,
+    pixelHeight}`.
+  - A window becomes the session's `sizeOwner` when:
+    1. it sends `Input` to that session (`DaemonServer::handleInput`), or
+    2. it sends `WindowUpdate {kind: "focus", paneId}` for that session's pane
+       (`DaemonServer::handleWindowUpdate`), or
+    3. it is the first or only window attached to that session, or
+    4. the current `sizeOwner` detaches or disconnects (ownership falls back to
+       the most recently active remaining attached window for that session).
+  - When `sizeOwner` changes, `cortlandd` applies the new owner's stored
+    dimensions via `session->pty->resize(...)`.
+  - **Full-screen TUI redraw:** On every `sizeOwner` transition, if dimensions
+    changed, `TIOCSWINSZ` delivers `SIGWINCH`; if dimensions happen to match
+    `session->lastCols`/`lastRows`, `cortlandd` calls `session->pty->sendWinch()`
+    explicitly (reusing the pattern already in
+    `tools/daemon/daemonserver.cpp:DaemonServer::handleAttach`). Full-screen
+    TUIs (Claude Code, Codex, vim, htop) therefore redraw cleanly as soon as the
+    user focuses or types in a window.
+  - **Non-owner resizes:** When a non-owner window sends `Resize`, `cortlandd`
+    updates that attachment's stored geometry without resizing the PTY. Whenever
+    the PTY's effective size or `sizeOwner` changes, `cortlandd` pushes
+    `StateEvent {kind: "session_size", sessionId, cols, rows, ownerLabel}` to
+    attached windows.
+  - **Why last-active instead of smallest-of-all:** Smallest-of-all (tmux's
+    classic default) shrinks a wide desktop terminal whenever a smaller laptop
+    window is merely left open in the background. Last-active-wins keeps the
+    window the user is actively typing in at its native size.
+
+### Focus and Input from Two Windows
+
+- **Input:** `DaemonServer::handleInput` (`tools/daemon/daemonserver.cpp`)
+  accepts `Input` frames from any client attached to the session, updates
+  `session->lastUserInputMs`, feeds `session->agent->handleInput(payload)`,
+  writes to `session->pty->write(payload)`, promotes that client's window to
+  `sizeOwner`, and updates `window.lastActiveMs` and `m_lastActiveWindowToken`.
+- **Focus:** Each `WindowAttachment` tracks its own `focusedPaneId`.
+  `cortlandd` sets its global `m_focusedPaneId` to the `focusedPaneId` of
+  `m_lastActiveWindowToken`, so `pane_current` (when called without `pane_id`)
+  deterministically resolves to the most recently active window's focused pane.
+- **Closing a pane vs. closing a window:** Explicitly closing a pane/tab sends
+  `Kill` (terminating the session for all windows, which all receive `Exited`).
+  Closing a window only disconnects that window's control and PTY sockets,
+  leaving sessions alive for remaining attached windows and background
+  persistence.
+
+### Approval Mode Ownership
+
+Today, approval mode is a single per-daemon state:
+
+- On a local (non-`--remote-managed`) daemon,
+  `tools/daemon/daemoncontrol.cpp:DaemonServer::applyConfig` reads
+  `m_config->approvalMode()` from `~/.config/cortland/config.toml` and
+  `DaemonServer::applyRemoteApprovalMode` is a no-op (`if (!m_remoteManaged)
+  return;`).
+- On a `--remote-managed` daemon, `DaemonServer::applyRemoteApprovalMode`
+  writes `~/.local/share/cortland/remote/shell/approval-mode` (and
+  `approval-mode-sandbox`) whenever a remote window attaches or sends
+  `WindowUpdate {kind: "approval_mode"}`.
+- `sessionAutoApprove` is a single boolean on `m_approvalDesk`.
+
+Because hooks and `CORTLAND_APPROVAL_MODE_FILE` are shared by every agent on
+that host, approval mode remains **daemon-owned (one effective mode per
+`cortlandd`)**:
+
+- **Local daemon with a remote window also attached:** The host's `config.toml`
+  stays authoritative. Attaching a remote window never overwrites the host's
+  `config.toml` or `~/.config/cortland/approval-mode`; `WindowAttachAck.snapshot`
+  reports the host's effective `approvalMode` and `sandboxApprovalMode` so the
+  remote window displays what is actually enforced.
+- **Remote-managed daemon with multiple remote windows:** Last **explicit**
+  user change wins, not passive attach/reconnect:
+  - On `WindowAttach`, if the daemon already has an effective approval mode
+    (from another attached window or its persisted
+    `~/.local/share/cortland/remote/shell/approval-mode`), a newly attaching
+    window does **not** overwrite it with its own local default. Instead,
+    `WindowAttachAck.snapshot` sends `{approvalMode, sandboxApprovalMode}` so
+    the joining window reflects the host's current mode. Only when the daemon
+    has no mode set yet does `WindowAttach.approvalMode` seed it.
+  - When any window explicitly changes the mode (`WindowUpdate {kind:
+    "approval_mode"}`) or toggles `session_auto_approve`, `cortlandd` updates
+    the daemon state and broadcasts `StateEvent {kind: "approval_mode", mode,
+    sandboxMode, changedBy}` (and `approvals` for `sessionAutoApprove`) to all
+    attached windows so every window stays visibly in sync.
+
+### Routing Window-Needing Control Socket Actions
+
+Every action in `tools/daemon/daemoncontrol.cpp:DaemonServer::handleControlRequest`
+and `tools/daemon/daemontasks.cpp` that calls `forwardToWindow` routes as
+follows when several windows are attached:
+
+| Control Action | Current Call Site | Multi-Attach Target Window |
+|---|---|---|
+| `new_tab` with `local_only: true` | `daemoncontrol.cpp:handleControlRequest` | Attached local (`remote == false`) window only; replies `no_window: true` if only remote windows are attached. |
+| `new_tab` (general `cortland-ctl tab new`) | `daemoncontrol.cpp:handleControlRequest` | Most recently active window (`m_lastActiveWindowToken`, preferring local on tie). |
+| `pane_split` / `task_spawn` | `daemontasks.cpp:handleSplitOrSpawn` | Most recently active window that has `source` attached; emits `StateEvent {kind: "session_opened"}` for other windows. Falls back to headless spawn if no window has `source` attached. |
+| `pane_close` / `task_close` / `task_done` | `daemoncontrol.cpp:handleControlRequest`, `daemontasks.cpp:handleTask` | Most recently active window that has the target pane attached (preserving its single-pane tab rule); once the session is destroyed, `Exited` and `StateEvent {kind: "session_closed"}` notify all other windows. If no window has it attached, destroys the session directly. |
+| `pane_read` / `wait_output` | `daemontasks.cpp:handlePaneRead`, `daemontasks.cpp:handleWaitOutput` | The session's `sizeOwner` window (whose VT grid matches the current PTY dimensions), falling back to daemon-side `headlessvt` if unavailable. |
+| `pane_focus`, `agent_ready`/`busy`/`done`/`idle` | `daemoncontrol.cpp:handleControlRequest` | Most recently active window that has the target pane attached, else `m_lastActiveWindowToken`. |
+| `focus_attention`, `show_diff` (open file: empty `old` & `new`), `extension_validate`/`install`/`update` | `daemoncontrol.cpp:handleControlRequest` | Most recently active window (`m_lastActiveWindowToken`). |
+| `agent_status` (unknown session fallback) | `daemoncontrol.cpp:handleControlRequest` | Local (`remote == false`) window if attached, since only local in-process fallback panes lack a daemon session. |
+
+## 3. Protocol Changes and Version Skew
+
+Per the existing versioning rule (`src/daemonprotocol.h:kProtocolVersion` and
+Milestone 2/3), `kProtocolVersion` stays **`2`**. Every addition is an optional
+JSON field on an existing frame, a new `StateEvent` `kind`, or a capability
+string in `WindowAttachAck.capabilities` (matching Step 3b's pattern in
+`tools/daemon/daemoncontrol.cpp:DaemonServer::handleWindowAttach`).
+
+### Additive Protocol Changes (Protocol v2)
+
+- **`WindowAttach` (`0x20`, W -> S):** optional fields:
+  - `takeover` (bool, default `false`): displace an existing attached window
+    (Step 4a).
+  - `multiAttach` (bool, default `false` in 4a): request side-by-side attach
+    instead of takeover/reject (Step 4b).
+  - `windowLabel` (string): human-readable device/window label (sanitized and
+    capped at 64 chars by `cortlandd`).
+  - `windowToken` (existing string): reconnect correlation handle.
+- **`WindowAttachAck` (`0x21`, S -> W):**
+  - On rejection (`ok: false, already_attached: true`): optional
+    `supportsTakeover` (bool), `supportsMultiAttach` (bool), and
+    `attachedWindow` (`{label, remote, attachedAtMs}`).
+  - On success (`ok: true`): optional `windowId` (opaque server-assigned id for
+    UI display), `displacedPrevious` (bool), `previousWindow` (`{label,
+    remote}`), new capability strings `"takeover"` (4a) and `"multi_window"`
+    (4b) in `capabilities`, and optional `approvalMode`, `sandboxApprovalMode`,
+    `windows` inside `snapshot`.
+- **`Attach` (`0x05`, C -> S) and `Spawn` (`0x03`, C -> S):** optional
+  `windowToken` (string) linking the PTY connection to its owning window for
+  clean displacement (4a) and size-owner tracking (4b).
+- **`SessionList` (`0x10`, S -> C):** optional `attachedCount` (int) alongside
+  existing `attached` (bool, remains `true` whenever `attachedCount > 0`).
+- **`StateEvent` (`0x22`, S -> W):** new additive `kind` values:
+  - `"window_displaced"` (4a): `{kind, by: {label, remote}, atMs}`.
+  - `"window_list"` (4b): `{kind, windows: [{windowId, label, remote, active}]}`.
+  - `"session_opened"` (4b): `{kind, sessionId, paneId, meta}`.
+  - `"session_size"` (4b): `{kind, sessionId, cols, rows, ownerLabel}`.
+  - `"approval_mode"` (4b): `{kind, mode, sandboxMode, changedBy}`.
+  - Existing `"diff"` event adds optional `resolvedBy` (string).
+- **`HandoffState` (`0x18`, Old -> New):** optional `remoteApprovalMode`,
+  `remoteSandboxApprovalMode`, `focusedPaneId`, `lastActiveWindowToken`.
+- **`HandoffSession` (`0x13`, Old -> New):** optional `sizeOwnerWindowToken`.
+- **Control socket `new_tab`:** optional `local_only` (bool).
+
+### Version Skew Matrix
+
+| Combination | Behavior |
+|---|---|
+| **Old window (Step 3d or earlier) -> New daemon (Step 4a/4b)** | If no window is attached, attaches normally (daemon assigns default label `"another window"`). If a window is attached, daemon replies `already_attached: true` in the exact shape the old window expects, so it exits cleanly. If a new window later takes over from an old window, the daemon sends `window_displaced` (ignored by old `DaemonControlClient::processFrame`) and closes the old window's sockets; the old window's reconnect attempt receives `already_attached: true`, which already stops reconnect in `src/daemoncontrolclient.cpp:DaemonControlClient::attemptReconnect`. No reconnect loop occurs. |
+| **New window (Step 4a/4b) -> Old daemon (Step 3d or earlier), local** | `SessionStore::checkDaemonOnStartup` sees a different `buildId` and upgrades the local daemon via `--takeover` automatically. |
+| **New window (Step 4a/4b) -> Old daemon (Step 3d or earlier), remote** | If the user declines the Step 3c update or uses a `PATH`-installed daemon: when another window is already attached, `WindowAttachAck` has `already_attached: true` without `supportsTakeover: true`. The new window shows a clear message (*"Another window is already attached on `<host>`. Update `cortlandd` on `<host>` to enable device takeover."*) instead of silently exiting or retrying. When no other window is attached, `capabilities` lacks `"takeover"` and `"multi_window"`, and the window operates in single-window mode. |
+
+## 4. Live Upgrade (`--takeover` Handoff) with Several Windows
+
+Today `tools/daemon/daemonserver.cpp:DaemonServer::handleHandoffRequest` drains
+parked approvals, fails pending forwards with `"cortlandd upgrading"`, unlinks
+sockets, disconnects every client in `m_clients` via `closeNow()`, releases all
+PTYs without killing children, and exits. Each client then reconnects with
+exponential backoff (`DaemonControlClient::beginReconnect` and
+`DaemonPty::beginReconnect`).
+
+- **In Step 4a (one active window, zero or more displaced windows):**
+  - Displaced windows already have their sockets closed and auto-reconnect
+    suppressed, so only the active window is connected during `--takeover`
+    (local or remote `--takeover-detached`).
+  - At `HandoffCommit`, the active window disconnects and transparently
+    reconnects to the new daemon with its saved `windowToken`. Displaced
+    windows remain paused and never race to steal the new daemon.
+- **In Step 4b (several windows attached concurrently):**
+  - At `HandoffCommit`, the old daemon disconnects **all** attached
+    `WindowAttach` and `DaemonPty` clients (the existing `m_clients` loop in
+    `DaemonServer::handleHandoffRequest`).
+  - Every attached window reconnects concurrently with its saved `windowToken`
+    and `multiAttach: true`, so none is rejected with `already_attached`.
+  - `HandoffState` (`0x18`) carries `remoteApprovalMode`,
+    `remoteSandboxApprovalMode`, `focusedPaneId`, and `lastActiveWindowToken`,
+    and each `HandoffSession` carries `sizeOwnerWindowToken`. As windows
+    reattach, `cortlandd` restores `remoteApprovalMode` immediately (rather than
+    letting the first reconnecting laptop overwrite it) and restores
+    `sizeOwner` cleanly once that window's PTY reconnects (falling back to the
+    first reattached window after a short grace period if the old owner does not
+    return).
+  - Parked `show_diff` approvals are still drained at `HandoffCommit` (their
+    control-socket fds belong to the old daemon); all reconnecting windows
+    receive the updated `approvals` snapshot so no stale cards remain.
+  - `--takeover` still never runs over the SSH mux; remote upgrades continue to
+    run `cortlandd --takeover-detached` locally on the remote host (Step 3c).
+
+## 5. Security
+
+- **Same-user boundary unchanged:** `tools/daemon/daemonserver.cpp:DaemonServer::onAccept`
+  continues to enforce `SO_PEERCRED` (`cred.uid == ::getuid()`) on every
+  connection to `cortlandd.sock` (`0600` in a `0700` dir). Remote windows still
+  authenticate as the same remote user over SSH (or a future E2E-encrypted
+  relay) via `cortlandd --bridge`.
+- **Nothing new exposed:** No new listening sockets, no TCP ports, no new
+  filesystem paths, and no `SCM_RIGHTS` over `--bridge`. Sandboxed panes still
+  have `cortlandd.sock` masked with `--ro-bind /dev/null` and
+  `CORTLAND_DAEMON_SOCKET` unset, so a sandboxed agent cannot send
+  `WindowAttach` or trigger takeover.
+- **Role of `windowToken`:** `windowToken` is a random per-window UUID created
+  by `cortlandd` (`handleWindowAttach`) and held only in memory by that window
+  process (never written to disk and never passed into pane environments). It is
+  **not** an authentication credential or security boundary; it is a
+  session-correlation handle used to distinguish same-window reconnect from a
+  second window, bind PTY connections to their window, and preserve active
+  routing across `--takeover`. `windowToken` is never sent to other windows
+  (other windows only see opaque `windowId` and `windowLabel`).
+- **Input sanitization:** `windowLabel` is treated as untrusted display text:
+  `cortlandd` strips control characters and caps length at 64 characters before
+  forwarding it in `attachedWindow`, `window_displaced`, or `window_list`.
+- **Approvals:** Every attached window belongs to the same authenticated user,
+  so any attached window may resolve an edit approval. `ApprovalDesk` in
+  `cortlandd` remains the sole authority for `always_ask`, sandbox confinement,
+  and first-resolver-wins atomicity.
+
+## 6. Test Plan (`daemon_tests`)
+
+All tests follow the existing `tests/daemon_tests.cpp` harness: `TestDaemon`
+running `DaemonServer` on a `QThread`, `QTemporaryDir` for isolated sockets,
+configs, and `HOME`, `DaemonControlClient`, `DaemonPty`, and loopback
+`RemoteTransport` (`transport = "command"` running `cortlandd --bridge`). Tests
+never connect to real SSH hosts and never touch `~/.config/cortland/` or
+`/run/user/1000/cortland/`.
+
+### Step 4a Tests
+
+1. **Conflict metadata:** Window A attaches; Window B attaches without
+   `takeover: true` -> rejected with `already_attached: true`,
+   `supportsTakeover: true`, and `attachedWindow.label == A`.
+2. **Clean takeover and displacement:** Window B sends `WindowAttach` with
+   `takeover: true` -> Window A receives `StateEvent {kind: "window_displaced"}`
+   before EOF, suppresses auto-reconnect, and its PTYs detach; Window B attaches
+   to the live session and receives full replay while the child process keeps
+   running.
+3. **Take back:** Displaced Window A sends `WindowAttach` with `takeover: true`
+   -> Window B receives `window_displaced` and pauses; Window A regains control
+   and replays output emitted while paused.
+4. **Local single-instance vs. remote window:** Remote Window A attaches
+   (`remote: true`) -> `singleinstance::forwardNewTab` sends `new_tab` with
+   `local_only: true` -> `cortlandd` replies `no_window: true`; when a local
+   Window L is attached, `new_tab` with `local_only: true` forwards to L.
+5. **Version skew (4a):** Old-style `WindowAttach` (no `takeover` /
+   `windowLabel`) against new daemon; new window against a simulated Step-3d
+   daemon (`setDisableTakeoverForTest(true)`).
+6. **Live upgrade with displaced window:** Window A displaced by Window B ->
+   `--takeover` upgrade -> Window B reconnects transparently while Window A
+   stays paused and does not steal control.
+
+### Step 4b Tests
+
+7. **Concurrent multi-attach and PTY fan-out:** Window A and Window B both
+   attach (`multiAttach: true`) to the same live session -> PTY output reaches
+   both; input from either reaches the PTY; `Exited` reaches both on exit.
+8. **Approval fan-out and first-to-answer wins:** Parked `show_diff` appears in
+   both A and B -> A resolves `accepted: true` -> B's concurrent resolve is a
+   no-op -> both receive empty `approvals` and `diff` with `resolvedBy`.
+9. **Agent state and task fan-out:** `agent_status` hook and `task_new` /
+   `task_report` events reach both A and B; spawning a session from A emits
+   `session_opened` to B.
+10. **Size ownership and `SIGWINCH`:** A (120x40) and B (80x24) attached to one
+    session -> A sends `Input` (PTY is 120x40); B resizes to 70x20 without
+    focus/input (PTY stays 120x40); B sends `Input` or `focus` (PTY resizes to
+    70x20 and child receives `SIGWINCH`); B disconnects (PTY reverts to A's
+    120x40).
+11. **Approval mode ownership:** On `--remote-managed` daemon, A sets `review`,
+    B attaches with local default `ask` -> daemon stays `review` and returns it
+    in `snapshot`; B explicitly sends `WindowUpdate {kind: "approval_mode",
+    mode: "ask"}` -> daemon switches to `ask` and notifies A.
+12. **Control-socket forward routing:** `pane_split` routes to the window
+    holding the source pane; `pane_read` routes to `sizeOwner`; `new_tab` routes
+    to `m_lastActiveWindowToken`; disconnecting one window fails only its own
+    pending forwards.
+13. **Live upgrade with two attached windows:** Both A and B attached ->
+    `--takeover` upgrade -> both reconnect without `already_attached`,
+    preserving `remoteApprovalMode` and `sizeOwner`.
+14. **Security and isolation:** Sandboxed pane cannot reach `cortlandd.sock`;
+    oversized or control-character `windowLabel` is sanitized; `windowToken` is
+    never exposed in `window_list` or `attachedWindow`.
+
+## 7. Proposed Sub-Steps
+
+- **Step 4a: Device Takeover (shippable alone)**
+  - Implement additive v2 fields (`takeover`, `windowLabel`, `attachedWindow`,
+    `supportsTakeover`, `window_displaced`, `windowToken` on `Attach`/`Spawn`,
+    `local_only` on `new_tab`, `"takeover"` capability).
+  - Implement daemon-side displacement in `DaemonServer::handleWindowAttach`
+    (notify old window, flush, fail its forwards, detach its PTYs, hand off).
+  - Implement displaced/paused state in `DaemonControlClient`, `DaemonPty`,
+    `RemoteWorkspaceBackend`, and QML UI (conflict prompt, persistent paused
+    banner with **Take back here** and **Close window**, drop keystrokes, safe
+    close without `Kill`).
+  - Add `local_only: true` to `singleinstance::forwardNewTab` and honor it in
+    `DaemonServer::handleControlRequest`.
+  - Add Step 4a tests to `tests/daemon_tests.cpp`.
+  - **Done when:** Opening Cortland on a second device (or locally while a
+    remote window is attached) against the same `cortlandd` cleanly takes over
+    all running sessions, the old window stays open in a paused state naming who
+    took over with a working **Take back here** button, taking back restores
+    control with missed output replayed, no reconnect loop occurs, no session is
+    killed, and all 4a `daemon_tests` pass.
+- **Step 4b: Side-by-Side Multi-Attach (Core Daemon & PTY Fan-Out)**
+  - Replace single `m_windowClient` and `DaemonSession::attached` in
+    `DaemonServer` with `WindowAttachment` and per-session `PtyAttachment`
+    tables.
+  - Implement `StateEvent` and PTY `Output`/`Exited` fan-out, last-active size
+    ownership with `SIGWINCH`, first-to-answer approvals with `resolvedBy`,
+    daemon-owned approval mode sync, targeted `ForwardRequest` routing,
+    `reconcileOrphanSessions` with `includeAttached`, and multi-window
+    `HandoffState`/`HandoffSession` live upgrade.
+  - Add Step 4b tests to `tests/daemon_tests.cpp`.
+  - **Done when:** Two windows stay attached to one `cortlandd` at the same
+    time, receive live PTY output, agent states, tasks, and approvals in sync,
+    can type from either window with last-active size ownership and clean TUI
+    redraws, resolve approvals from either window with immediate clearing on the
+    other, survive a `--takeover` upgrade with both windows still attached, and
+    all 4b `daemon_tests` pass.
+- **Step 4c: Multi-Window UX & Live Session Sync**
+  - Add an attached-windows indicator driven by `window_list`, list sessions
+    from `session_opened` in the Agents/Sessions view (decision 5), show the
+    non-owner size badge from `session_size` (decision 3), and the attach
+    prompt choosing between takeover and side-by-side (decision 2).
+  - **Done when:** A pane or worker started in one attached window is listed in
+    other attached windows without reconnecting and opens there on request,
+    each window shows when another window is attached, and a second window
+    asks whether to take over or attach alongside.
+
+## Decisions (2026-12-03)
+
+The user settled the open questions:
+
+1. **Takeover asks first (4a).** Opening Cortland on a second device shows the
+   *`[Take over here]` `[Cancel]`* prompt. Nothing moves without that click.
+2. **A second window asks (4b).** Once side-by-side attach ships, a second
+   window prompts to choose between **Attach alongside** and **Take over**;
+   there is no silent default.
+3. **The non-owner window clips (4b).** When another window owns a session's
+   size, this window renders the PTY at the owner's size, clipped or scrolled,
+   with a small size badge (from `session_size`). It does not reflow its local
+   VT, so full-screen programs never look misaligned. Focusing or typing makes
+   it the owner and the PTY resizes to it.
+4. **Last explicit approval-mode change wins (4b),** as proposed in section 2.
+   Attaching or reconnecting never changes the mode; every window is told of a
+   change and who made it.
+5. **Tabs opened elsewhere are listed, not opened (4b).** A session opened in
+   Window A appears in Window B's Agents/Sessions view and opens as a tab only
+   when the user opens it there.
+6. **Closing a tab kills the session for every window (4b),** as proposed
+   (it sends `Kill`). Closing a window only detaches that window.
