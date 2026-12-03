@@ -1,0 +1,172 @@
+#!/bin/sh
+# Builds a self-contained, stripped cortlandd tarball (no ICU) inside a cached
+# Ubuntu 22.04 (glibc 2.35) Docker builder container, producing:
+#   <out>/cortlandd-<version>-linux-<arch>.tar.gz
+#   <out>/cortlandd-<version>-linux-<arch>.tar.gz.sha256
+#   <out>/manifest.json (pinned checksums per architecture)
+#
+# If docker requires sudo, set DOCKER="sudo docker" rather than running the
+# whole script under sudo, so git describe / buildId and dist/ file ownership
+# stay as the invoking user:
+#   DOCKER="sudo docker" ./bin/package-cortlandd --arch x86_64
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+DOCKER="${DOCKER:-docker}"
+ARCH="x86_64"
+VERSION="0.1.0"
+OUT_DIR="$ROOT/dist"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --arch) ARCH="$2"; shift 2 ;;
+        --version) VERSION="$2"; shift 2 ;;
+        --out) OUT_DIR="$2"; shift 2 ;;
+        -h|--help)
+            echo "Usage: [DOCKER=\"sudo docker\"] $0 [--arch x86_64|aarch64] [--version 0.1.0] [--out dist]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+case "$ARCH" in
+    x86_64)  DOCKER_PLATFORM="linux/amd64" ;;
+    aarch64) DOCKER_PLATFORM="linux/arm64" ;;
+    *)
+        echo "Unsupported --arch '$ARCH' (expected x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+esac
+
+DOCKER_BIN="$(printf '%s\n' "$DOCKER" | awk '{print $1}')"
+if ! command -v "$DOCKER_BIN" >/dev/null 2>&1; then
+    echo "error: '$DOCKER_BIN' (from DOCKER='$DOCKER') not found" >&2
+    exit 1
+fi
+
+if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
+    "$ROOT/bin/fetch-ghostty-vt"
+fi
+
+IMAGE="cortland-cortlandd-builder:${ARCH}"
+echo "==> Ensuring builder image ${IMAGE} (${DOCKER_PLATFORM}, Ubuntu 22.04 / glibc 2.35, Qt 6 Core static no-ICU)..."
+t0="$(date +%s)"
+# shellcheck disable=SC2086
+$DOCKER build \
+    --platform "$DOCKER_PLATFORM" \
+    -t "$IMAGE" \
+    -f "$ROOT/packaging/Dockerfile.cortlandd-builder" \
+    "$ROOT/packaging"
+t1="$(date +%s)"
+echo "==> Builder image ready in $((t1 - t0))s"
+
+mkdir -p "$OUT_DIR"
+TAR_NAME="cortlandd-${VERSION}-linux-${ARCH}.tar.gz"
+
+# Compute the exact same build id as cortland_build_id.pri on the host (where .git is readable).
+GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 2>/dev/null || true)"
+SRC_HASH="$(cat \
+    "$ROOT/src/daemonprotocol.h" \
+    "$ROOT/src/panelaunch.cpp" \
+    "$ROOT/tools/daemon/daemonserver.h" \
+    "$ROOT/tools/daemon/daemonserver.cpp" \
+    "$ROOT/tools/daemon/daemoncontrol.cpp" \
+    "$ROOT/tools/daemon/daemontasks.cpp" \
+    "$ROOT/tools/daemon/headlessvt.cpp" \
+    "$ROOT/tools/daemon/main.cpp" \
+    "$ROOT/src/ptyprocess.cpp" 2>/dev/null | sha256sum | cut -c1-12)"
+if [ -n "$GIT_DESC" ]; then
+    BUILD_ID="${VERSION}-${GIT_DESC}-${SRC_HASH}"
+else
+    BUILD_ID="${VERSION}-${SRC_HASH}"
+fi
+
+echo "==> Building self-contained cortlandd (${BUILD_ID}) for linux-${ARCH}..."
+t2="$(date +%s)"
+# shellcheck disable=SC2086
+$DOCKER run --rm \
+    --platform "$DOCKER_PLATFORM" \
+    --user "$(id -u):$(id -g)" \
+    -v "$ROOT:/src:ro" \
+    -v "$OUT_DIR:/out" \
+    -e "HOME=/tmp" \
+    -e "LANG=C.UTF-8" \
+    -e "BUILD_ID=$BUILD_ID" \
+    -e "CORTLAND_BUILD_ID=$BUILD_ID" \
+    -e "TAR_NAME=$TAR_NAME" \
+    -e "VERSION=$VERSION" \
+    -e "ARCH=$ARCH" \
+    "$IMAGE" \
+    sh -ceu '
+        mkdir -p /tmp/build/tools/daemon /tmp/stage
+        cd /tmp/build/tools/daemon
+        /opt/qt6-core/bin/qmake /src/tools/daemon/cortlandd.pro \
+            "CORTLAND_BUILD_ID_OVERRIDE=$BUILD_ID" \
+            "CONFIG-=force_debug_info" \
+            "QMAKE_CXXFLAGS+=-ffunction-sections -fdata-sections -I/usr/local/include" \
+            "QMAKE_LFLAGS+=-Wl,--gc-sections -static-libstdc++ -static-libgcc"
+        make -j"$(nproc)"
+        strip --strip-all /tmp/build/tools/cortlandd
+        cp /tmp/build/tools/cortlandd /tmp/stage/cortlandd
+        chmod 0755 /tmp/stage/cortlandd
+
+        # Sanity check: binary runs --version and --build-id cleanly and matches BUILD_ID.
+        /tmp/stage/cortlandd --version
+        ACTUAL_BUILD_ID="$(/tmp/stage/cortlandd --build-id)"
+        echo "cortlandd --build-id: $ACTUAL_BUILD_ID"
+        if [ "$ACTUAL_BUILD_ID" != "$BUILD_ID" ]; then
+            echo "error: packaged cortlandd build id ($ACTUAL_BUILD_ID) != expected ($BUILD_ID)" >&2
+            exit 1
+        fi
+
+        # Inspect runtime deps and max GLIBC symbol version.
+        echo "--- ldd ---"
+        ldd /tmp/stage/cortlandd
+        MAX_GLIBC="$(readelf --version-info /tmp/stage/cortlandd 2>/dev/null \
+            | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" \
+            | sort -Vu | tail -n1 || echo "unknown")"
+        echo "MAX_GLIBC=$MAX_GLIBC"
+
+        UNPACKED_BYTES="$(stat -c %s /tmp/stage/cortlandd)"
+        tar -czf "/out/$TAR_NAME" -C /tmp/stage cortlandd
+        DOWNLOAD_BYTES="$(stat -c %s "/out/$TAR_NAME")"
+        SHA256="$(sha256sum "/out/$TAR_NAME" | awk "{print \$1}")"
+        printf "%s  %s\n" "$SHA256" "$TAR_NAME" > "/out/${TAR_NAME}.sha256"
+
+        # Update/merge manifest.json with pinned checksum for this architecture.
+        python3 - "$VERSION" "$BUILD_ID" "$ARCH" "$TAR_NAME" "$SHA256" "$DOWNLOAD_BYTES" "$UNPACKED_BYTES" "$MAX_GLIBC" << "PYEOF"
+import json, os, sys
+ver, build_id, arch, tar_name, sha, dl_b, unp_b, glibc = sys.argv[1:9]
+mpath = "/out/manifest.json"
+data = {}
+if os.path.exists(mpath):
+    try:
+        with open(mpath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+data["version"] = ver
+data["buildId"] = build_id
+arches = data.get("arches", {})
+arches[arch] = {
+    "file": tar_name,
+    "sha256": sha,
+    "downloadBytes": int(dl_b),
+    "unpackedBytes": int(unp_b),
+    "glibcBaseline": glibc,
+}
+data["arches"] = arches
+with open(mpath, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+    '
+t3="$(date +%s)"
+
+echo "==> Packaged in $((t3 - t2))s:"
+ls -lh "$OUT_DIR/$TAR_NAME" "$OUT_DIR/${TAR_NAME}.sha256" "$OUT_DIR/manifest.json"
+cat "$OUT_DIR/manifest.json"

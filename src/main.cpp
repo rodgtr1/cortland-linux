@@ -33,6 +33,7 @@
 #include "config.h"
 #include "daemoncontrolclient.h"
 #include "daemonpty.h"
+#include "remoteinstaller.h"
 #include "remotetransport.h"
 #include "desktop.h"
 #include "droppaths.h"
@@ -125,7 +126,9 @@ int main(int argc, char* argv[]) {
     QCommandLineOption remoteOpt("remote",
                                  "Connect this window to a remote cortlandd host (config name, SSH alias, or user@host).",
                                  "host");
-    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt});
+    QCommandLineOption uninstallOpt("uninstall",
+                                    "Remove Cortland-managed cortlandd (~/.local/share/cortland/remote/) from --remote HOST, then exit.");
+    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt, uninstallOpt});
 
     // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
     // everything after -e is the command, never Cortland's own options, so
@@ -165,6 +168,44 @@ int main(int argc, char* argv[]) {
     }
     const QString remoteTarget = parser.value(remoteOpt).trimmed();
     const bool isRemote = !remoteTarget.isEmpty();
+
+    // One-step CLI uninstall: `cortland --remote <host> --uninstall`.
+    if (parser.isSet(uninstallOpt)) {
+        if (!isRemote) {
+            fprintf(stderr, "cortland: --uninstall requires --remote <host>\n");
+            return 1;
+        }
+        Config cliConfig(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
+        const RemoteHostSpec spec = RemoteTransport::resolveHost(remoteTarget, cliConfig.remoteHosts());
+        RemoteInstaller installer(&cliConfig);
+        RemoteInstaller::ActionResult res = installer.uninstall(spec, /*forceStopSessions=*/false);
+        if (res.needsConfirmation) {
+            fprintf(stderr, "%s\n", qPrintable(res.message));
+            if (!::isatty(STDIN_FILENO)) {
+                fprintf(stderr, "cortland: refusing to stop running sessions without an interactive terminal\n");
+                return 1;
+            }
+            fprintf(stderr, "Stop these sessions and remove ~/.local/share/cortland/remote/? [y/N] ");
+            fflush(stderr);
+            char buf[64] = {};
+            if (!std::fgets(buf, sizeof(buf), stdin)) {
+                fprintf(stderr, "Cancelled.\n");
+                return 1;
+            }
+            const QString ans = QString::fromLocal8Bit(buf).trimmed().toLower();
+            if (ans != QLatin1String("y") && ans != QLatin1String("yes")) {
+                fprintf(stderr, "Cancelled.\n");
+                return 1;
+            }
+            res = installer.uninstall(spec, /*forceStopSessions=*/true);
+        }
+        if (!res.ok) {
+            fprintf(stderr, "cortland: %s\n", qPrintable(res.error));
+            return 1;
+        }
+        printf("%s\n", qPrintable(res.message));
+        return 0;
+    }
     QString remoteInstanceSock;
     if (isRemote) {
         const QString xdg = qEnvironmentVariable("XDG_RUNTIME_DIR");
@@ -273,18 +314,76 @@ int main(int argc, char* argv[]) {
     }
 
     std::unique_ptr<RemoteTransport> remoteTransport;
+    RemoteHostSpec remoteSpec;
+    bool remoteIsManaged = false;
+    QString remotePathNotice;
+    bool remotePendingConsent = false;
+    RemoteHelper::ConsentInfo remoteConsentInfo;
+
     if (isRemote) {
-        const RemoteHostSpec spec = RemoteTransport::resolveHost(remoteTarget, config.remoteHosts());
-        remoteTransport = std::make_unique<RemoteTransport>(spec);
-        QString remoteErr;
-        if (!remoteTransport->start(10000, &remoteErr)) {
-            cortlandd::logMessage(QStringLiteral("cortland"),
-                                  QStringLiteral("remote connect to %1 failed: %2").arg(remoteTarget, remoteErr));
-            fprintf(stderr, "cortland: failed to connect to remote host '%s': %s\n", qPrintable(remoteTarget),
-                    qPrintable(remoteErr));
-            return 1;
+        remoteSpec = RemoteTransport::resolveHost(remoteTarget, config.remoteHosts());
+        if (remoteSpec.transport != QLatin1String("command")) {
+            RemoteInstaller installer(&config);
+            const RemoteInstaller::ProbeResult pr =
+                installer.probe(remoteSpec, app.applicationVersion(), cortlandd::buildId());
+            if (pr.status == RemoteInstaller::ProbeStatus::Error) {
+                cortlandd::logMessage(QStringLiteral("cortland"),
+                                      QStringLiteral("remote probe of %1 failed: %2").arg(remoteTarget, pr.error));
+                fprintf(stderr, "cortland: failed to connect to remote host '%s': %s\n", qPrintable(remoteTarget),
+                        qPrintable(pr.error));
+                return 1;
+            }
+            remoteIsManaged = pr.isManaged;
+            remotePathNotice = pr.pathNotice;
+            if (pr.status == RemoteInstaller::ProbeStatus::UsePath || pr.status == RemoteInstaller::ProbeStatus::Ready) {
+                if (!pr.remoteBin.isEmpty()) remoteSpec.remoteBin = pr.remoteBin;
+            } else {
+                // NeedsInstall or NeedsUpdate: open the window in consent mode
+                // (never upload or write anything before the user agrees).
+                remotePendingConsent = true;
+                remoteConsentInfo.spec = remoteSpec;
+                remoteConsentInfo.existingRemoteBin = pr.remoteBin;
+                remoteConsentInfo.remoteVersion =
+                    pr.remoteVersion.isEmpty() ? pr.remoteBuildId : pr.remoteVersion;
+                remoteConsentInfo.localVersion = app.applicationVersion();
+                remoteConsentInfo.tarballOk = pr.tarball.ok;
+                remoteConsentInfo.tarballError = pr.tarball.error;
+                remoteConsentInfo.tarballOfficial = pr.tarball.official;
+                remoteConsentInfo.tarballArch = pr.tarball.arch;
+                remoteConsentInfo.tarballVersion = pr.tarball.version;
+                remoteConsentInfo.tarballBuildId = pr.tarball.buildId;
+                remoteConsentInfo.tarballFile = pr.tarball.fileName;
+                remoteConsentInfo.tarballSha256 = pr.tarball.pinnedSha256;
+                remoteConsentInfo.tarballLocalPath = pr.tarball.localPath;
+                remoteConsentInfo.tarballDownloadUrl = pr.tarball.downloadUrl;
+                remoteConsentInfo.tarballSource = pr.tarball.sourceDisplay;
+                remoteConsentInfo.tarballRemotePath = pr.tarball.remoteInstallDir;
+                remoteConsentInfo.tarballDownloadBytes = pr.tarball.downloadBytes;
+                remoteConsentInfo.tarballUnpackedBytes = pr.tarball.unpackedBytes;
+                remoteConsentInfo.tarballSize = RemoteInstaller::formatSize(pr.tarball.downloadBytes);
+                remoteConsentInfo.manualInstructions =
+                    RemoteInstaller::manualInstallInstructions(remoteSpec.name.isEmpty() ? remoteSpec.host : remoteSpec.name,
+                                                               pr.tarball);
+                if (pr.status == RemoteInstaller::ProbeStatus::NeedsInstall) {
+                    remoteConsentInfo.mode = QStringLiteral("install");
+                } else {
+                    remoteConsentInfo.mode =
+                        remoteSpec.alwaysUpdate ? QStringLiteral("auto_update") : QStringLiteral("update");
+                }
+            }
         }
-        DaemonPty::setRemoteTransport(remoteTransport.get());
+        if (!remotePendingConsent) {
+            remoteTransport = std::make_unique<RemoteTransport>(remoteSpec);
+            QString remoteErr;
+            if (!remoteTransport->start(10000, &remoteErr)) {
+                cortlandd::logMessage(QStringLiteral("cortland"),
+                                      QStringLiteral("remote connect to %1 failed: %2").arg(remoteTarget, remoteErr));
+                fprintf(stderr, "cortland: failed to connect to remote host '%s': %s\n", qPrintable(remoteTarget),
+                        qPrintable(remoteErr));
+                return 1;
+            }
+            DaemonPty::setRemoteTransport(remoteTransport.get());
+        }
     }
 
     // Try attaching to cortlandd's window control channel (Milestone 2): when
@@ -316,9 +415,10 @@ int main(int argc, char* argv[]) {
         remoteRaiseServer->listen();
     }
 
-    const QVariantMap daemonCheck = session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
+    const QVariantMap daemonCheck =
+        remotePendingConsent ? QVariantMap{} : session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
     bool daemonOwnsControl = false;
-    if (!daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
+    if (!remotePendingConsent && !daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
         if (!isRemote) DaemonPty::ensureDaemonRunning(daemonSock);
         daemonOwnsControl = daemonControl.attach(isRemote ? QString() : daemonSock,
                                                  isRemote ? QString() : resolvedControlSock,
@@ -361,7 +461,7 @@ int main(int argc, char* argv[]) {
         localSandboxServer->listen();
     };
 
-    if (daemonOwnsControl) {
+    auto attachDaemonControlUi = [&] {
         desk.setRemoteMode(true);
         auto hydrateSnapshot = [&](const QJsonObject& snap) {
             QVariantList approvals;
@@ -483,7 +583,11 @@ int main(int argc, char* argv[]) {
                              });
             pushMeta();
         });
-    } else {
+    };
+
+    if (daemonOwnsControl) {
+        attachDaemonControlUi();
+    } else if (!remotePendingConsent) {
         startLocalIpc();
     }
     auto applyCommitMessage = [&] {
@@ -616,6 +720,28 @@ int main(int argc, char* argv[]) {
     SshHosts sshHosts;
     QuickOpenModel quickOpenModel;
     RemoteHelper remoteHelper(remoteTransport.get(), &config);
+    if (isRemote) {
+        remoteHelper.setRemoteMode(remoteSpec, remoteIsManaged);
+        if (!remotePathNotice.isEmpty()) remoteHelper.setExtraNotice(remotePathNotice);
+        if (remotePendingConsent) {
+            remoteHelper.setPendingConsent(
+                remoteConsentInfo, [&](const RemoteHostSpec& connectSpec, QString* errOut) -> bool {
+                    auto rt = std::make_unique<RemoteTransport>(connectSpec);
+                    QString startErr;
+                    if (!rt->start(10000, &startErr)) {
+                        if (errOut) *errOut = startErr;
+                        return false;
+                    }
+                    remoteTransport = std::move(rt);
+                    DaemonPty::setRemoteTransport(remoteTransport.get());
+                    remoteHelper.setTransport(remoteTransport.get());
+                    if (daemonControl.attach(QString(), QString(), desk.sessionAutoApprove(), 5000)) {
+                        attachDaemonControlUi();
+                    }
+                    return true;
+                });
+        }
+    }
     // Preferences → Integrations. An installed Omarchy bar widget follows
     // this build, as the agent hooks do (never installed from here).
     Integrations integrations;

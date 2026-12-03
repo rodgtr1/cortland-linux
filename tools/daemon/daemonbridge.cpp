@@ -7,13 +7,19 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QThread>
 #include <QVector>
 
 #include <cerrno>
+#include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
@@ -75,13 +81,15 @@ int connectUnixNow(const QString& path, int& outErrno) {
 }
 
 bool tryStartViaSystemdRun(const QString& daemonBin, const QString& socketPath, const QString& controlSocketPath,
-                           const QString& configPath) {
+                           const QString& configPath, bool takeover = false) {
     const QString systemdRun = QStandardPaths::findExecutable(QStringLiteral("systemd-run"));
     if (systemdRun.isEmpty()) return false;
 
+    const QString unitName = takeover ? QStringLiteral("cortlandd-upgrade-%1").arg(::getpid())
+                                      : QStringLiteral("cortlandd");
     QStringList args{
         QStringLiteral("--user"),
-        QStringLiteral("--unit=cortlandd"),
+        QStringLiteral("--unit=") + unitName,
         QStringLiteral("--service-type=simple"),
         QStringLiteral("--collect"),
     };
@@ -104,6 +112,9 @@ bool tryStartViaSystemdRun(const QString& daemonBin, const QString& socketPath, 
     if (!configPath.isEmpty()) {
         args << QStringLiteral("--config") << configPath;
     }
+    if (takeover) {
+        args << QStringLiteral("--takeover");
+    }
 
     QProcess proc;
     proc.setProcessChannelMode(QProcess::MergedChannels);
@@ -117,7 +128,7 @@ bool tryStartViaSystemdRun(const QString& daemonBin, const QString& socketPath, 
 }
 
 bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, const QString& controlSocketPath,
-                         const QString& configPath) {
+                         const QString& configPath, bool takeover = false) {
     QVector<QByteArray> storage;
     storage.push_back(QFile::encodeName(daemonBin));
     storage.push_back("--socket");
@@ -132,6 +143,9 @@ bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, co
         storage.push_back("--config");
         storage.push_back(QFile::encodeName(configPath));
     }
+    if (takeover) {
+        storage.push_back("--takeover");
+    }
     QVector<char*> argv;
     argv.reserve(storage.size() + 1);
     for (QByteArray& s : storage) argv.push_back(s.data());
@@ -140,10 +154,12 @@ bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, co
     const pid_t pid = ::fork();
     if (pid < 0) return false;
     if (pid == 0) {
+        ::signal(SIGHUP, SIG_IGN);
         ::setsid();
         const pid_t pid2 = ::fork();
         if (pid2 < 0) ::_exit(1);
         if (pid2 > 0) ::_exit(0);
+        ::signal(SIGHUP, SIG_IGN);
         const int devnull = ::open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             ::dup2(devnull, 0);
@@ -151,6 +167,10 @@ bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, co
             ::dup2(devnull, 2);
             if (devnull > 2) ::close(devnull);
         }
+        // Close any inherited fds beyond stdio so SSH pipes never stay open.
+        long maxFd = ::sysconf(_SC_OPEN_MAX);
+        if (maxFd < 3 || maxFd > 4096) maxFd = 4096;
+        for (int fd = 3; fd < int(maxFd); ++fd) ::close(fd);
         ::execv(argv[0], argv.data());
         ::_exit(127);
     }
@@ -159,15 +179,56 @@ bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, co
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+bool probeLingerEnabled() {
+    const QString loginctl = QStandardPaths::findExecutable(QStringLiteral("loginctl"));
+    if (loginctl.isEmpty()) return false;
+    QString user = qEnvironmentVariable("USER");
+    if (user.isEmpty()) {
+        if (const passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_name) {
+            user = QString::fromLocal8Bit(pw->pw_name);
+        }
+    }
+    if (user.isEmpty()) return false;
+
+    QProcess proc;
+    proc.start(loginctl, {QStringLiteral("show-user"), user, QStringLiteral("-p"), QStringLiteral("Linger")});
+    if (!proc.waitForFinished(1500)) {
+        proc.kill();
+        proc.waitForFinished(200);
+        return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) return false;
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    return out.contains(QStringLiteral("Linger=yes"), Qt::CaseInsensitive);
+}
+
+bool probeKillUserProcesses() {
+    const QString busctl = QStandardPaths::findExecutable(QStringLiteral("busctl"));
+    if (busctl.isEmpty()) return false;
+
+    QProcess proc;
+    proc.start(busctl, {QStringLiteral("get-property"), QStringLiteral("org.freedesktop.login1"),
+                        QStringLiteral("/org/freedesktop/login1"), QStringLiteral("org.freedesktop.login1.Manager"),
+                        QStringLiteral("KillUserProcesses")});
+    if (!proc.waitForFinished(1500)) {
+        proc.kill();
+        proc.waitForFinished(200);
+        return false;
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) return false;
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    return out == QLatin1String("b true") || out.contains(QStringLiteral(" true"), Qt::CaseInsensitive);
+}
+
 int connectOrStartDaemon(const QString& socketPath, const QString& controlSocketPath, const QString& configPath,
-                         bool customSocket, QString& errOut) {
+                         bool customSocket, BridgeStartMethod startMethod, QString& errOut) {
     int err = 0;
     int fd = connectUnixNow(socketPath, err);
     if (fd >= 0) return fd;
 
     const QString daemonBin = QCoreApplication::applicationFilePath();
     bool started = false;
-    if (!customSocket) {
+    if (!customSocket && startMethod == BridgeStartMethod::SystemdRun) {
         started = tryStartViaSystemdRun(daemonBin, socketPath, controlSocketPath, configPath);
     }
     if (!started) {
@@ -188,34 +249,6 @@ int connectOrStartDaemon(const QString& socketPath, const QString& controlSocket
     errOut = QStringLiteral("cortlandd did not start listening on %1: %2")
                  .arg(socketPath, QString::fromLocal8Bit(std::strerror(err)));
     return -1;
-}
-
-QString checkLingerWarning() {
-    const QString loginctl = QStandardPaths::findExecutable(QStringLiteral("loginctl"));
-    if (loginctl.isEmpty()) return {};
-    QString user = qEnvironmentVariable("USER");
-    if (user.isEmpty()) {
-        if (const passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_name) {
-            user = QString::fromLocal8Bit(pw->pw_name);
-        }
-    }
-    if (user.isEmpty()) return {};
-
-    QProcess proc;
-    proc.start(loginctl, {QStringLiteral("show-user"), user, QStringLiteral("-p"), QStringLiteral("Linger")});
-    if (!proc.waitForFinished(1500)) {
-        proc.kill();
-        proc.waitForFinished(200);
-        return {};
-    }
-    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) return {};
-    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
-    if (out.contains(QStringLiteral("Linger=no"), Qt::CaseInsensitive)) {
-        return QStringLiteral(
-            "Lingering is off on this host; sessions may stop when SSH disconnects. "
-            "Enable with: loginctl enable-linger");
-    }
-    return {};
 }
 
 struct BridgeChannel {
@@ -259,10 +292,12 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
         if (notifyClient) queueStdout(encodeMux(id, MuxOp::Close));
     };
 
+    BridgeStartDecision startDecision;
     if (!customSocket && !noLingerCheck) {
-        const QString warn = checkLingerWarning();
-        if (!warn.isEmpty()) {
-            queueStdout(encodeMux(0, MuxOp::Notice, warn.toUtf8()));
+        startDecision =
+            chooseBridgeStartStrategy(probeLingerEnabled(), probeKillUserProcesses(), QSysInfo::machineHostName());
+        if (!startDecision.warning.isEmpty()) {
+            queueStdout(encodeMux(0, MuxOp::Notice, startDecision.warning.toUtf8()));
         }
     }
 
@@ -352,7 +387,8 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
                     }
                     QString err;
                     // Security: Open carries no path; strictly connect to our own socketPath.
-                    const int cfd = connectOrStartDaemon(socketPath, controlSocketPath, configPath, customSocket, err);
+                    const int cfd = connectOrStartDaemon(socketPath, controlSocketPath, configPath, customSocket,
+                                                         startDecision.method, err);
                     if (cfd < 0) {
                         queueStdout(encodeMuxOpenAck(pkt.channel, false, err));
                         break;
@@ -456,6 +492,129 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
         if (it->fd >= 0) ::close(it->fd);
     }
     return 0;
+}
+
+int runSessionCount(const QString& socketPath) {
+    int err = 0;
+    const int fd = connectUnixNow(socketPath, err);
+    if (fd < 0) {
+        std::printf("0\n");
+        return 0;
+    }
+    const QByteArray hello = encodeHello(kProtocolVersion);
+    Frame ack;
+    uint32_t srvVer = 0;
+    bool ok = false;
+    QString errMsg;
+    if (!writeAllFd(fd, hello.constData(), hello.size(), 2000) || !readFrameExactFd(fd, ack, 2000) ||
+        ack.type != FrameType::HelloAck || !decodeHelloAck(ack.payload, srvVer, ok, errMsg) || !ok) {
+        ::close(fd);
+        std::printf("0\n");
+        return 0;
+    }
+    const QByteArray listReq = encodeFrame(FrameType::List);
+    Frame listResp;
+    if (!writeAllFd(fd, listReq.constData(), listReq.size(), 2000) || !readFrameExactFd(fd, listResp, 2000) ||
+        listResp.type != FrameType::SessionList) {
+        ::close(fd);
+        std::printf("0\n");
+        return 0;
+    }
+    ::close(fd);
+    int active = 0;
+    const QJsonArray arr =
+        QJsonDocument::fromJson(listResp.payload).object().value(QStringLiteral("sessions")).toArray();
+    for (const QJsonValue& v : arr) {
+        if (!v.toObject().value(QStringLiteral("exited")).toBool(false)) ++active;
+    }
+    std::printf("%d\n", active);
+    return 0;
+}
+
+int runStopDaemon(const QString& socketPath) {
+    int err = 0;
+    const int fd = connectUnixNow(socketPath, err);
+    if (fd < 0) return 0;
+
+    ucred cred{};
+    socklen_t credLen = sizeof(cred);
+    const bool havePeer = (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &credLen) == 0);
+
+    const QByteArray hello = encodeHello(kProtocolVersion);
+    Frame ack;
+    uint32_t srvVer = 0;
+    bool ok = false;
+    QString errMsg;
+    if (writeAllFd(fd, hello.constData(), hello.size(), 2000) && readFrameExactFd(fd, ack, 2000) &&
+        ack.type == FrameType::HelloAck && decodeHelloAck(ack.payload, srvVer, ok, errMsg) && ok) {
+        const QByteArray killReq = encodeFrame(FrameType::KillAll);
+        Frame killResp;
+        if (writeAllFd(fd, killReq.constData(), killReq.size(), 2000)) {
+            readFrameExactFd(fd, killResp, 2000);
+        }
+    }
+    ::close(fd);
+
+    if (havePeer && cred.uid == ::getuid() && cred.pid > 0) {
+        ::kill(cred.pid, SIGTERM);
+        QElapsedTimer deadline;
+        deadline.start();
+        while (deadline.elapsed() < 3000) {
+            if (::kill(cred.pid, 0) < 0 && errno == ESRCH) return 0;
+            QThread::msleep(25);
+        }
+        ::kill(cred.pid, SIGKILL);
+    }
+    return 0;
+}
+
+int runTakeoverDetached(const QString& socketPath, const QString& controlSocketPath, const QString& configPath,
+                        bool customSocket) {
+    const QString expectedBuildId = buildId();
+
+    auto queryBuildId = [&socketPath](QString& outBuildId) -> bool {
+        int err = 0;
+        const int fd = connectUnixNow(socketPath, err);
+        if (fd < 0) return false;
+        const QByteArray hello = encodeHello(kProtocolVersion);
+        Frame ack;
+        uint32_t srvVer = 0;
+        bool ok = false;
+        QString errMsg;
+        const bool good = writeAllFd(fd, hello.constData(), hello.size(), 1500) && readFrameExactFd(fd, ack, 1500) &&
+                          ack.type == FrameType::HelloAck &&
+                          decodeHelloAck(ack.payload, srvVer, ok, errMsg, &outBuildId) && ok;
+        ::close(fd);
+        return good;
+    };
+
+    QString currentBuildId;
+    if (queryBuildId(currentBuildId) && currentBuildId == expectedBuildId) {
+        return 0;
+    }
+
+    const QString daemonBin = QCoreApplication::applicationFilePath();
+    bool started = false;
+    if (!customSocket && probeLingerEnabled()) {
+        started = tryStartViaSystemdRun(daemonBin, socketPath, controlSocketPath, configPath, true);
+    }
+    if (!started) {
+        started = spawnDetachedDaemon(daemonBin, socketPath, controlSocketPath, configPath, true);
+    }
+    if (!started) {
+        std::fprintf(stderr, "cortlandd: failed to spawn detached takeover daemon\n");
+        return 1;
+    }
+
+    QElapsedTimer deadline;
+    deadline.start();
+    while (deadline.elapsed() < 5000) {
+        QString seen;
+        if (queryBuildId(seen) && seen == expectedBuildId) return 0;
+        QThread::msleep(25);
+    }
+    std::fprintf(stderr, "cortlandd: timed out waiting for takeover to build %s\n", qPrintable(expectedBuildId));
+    return 1;
 }
 
 }  // namespace cortlandd

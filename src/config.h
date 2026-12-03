@@ -141,8 +141,12 @@ public:
     bool remoteEnabled() const { return flag("remote", "enabled", false); }
     QStringList remoteAllowedLogins() const { return stringList("remote", "allowed_logins"); }
     QStringList remoteAllowedOrigins() const { return stringList("remote", "allowed_origins"); }
+    QString remoteBundleDir() const { return str("remote", "bundle_dir", ""); }
+    QString remoteReleaseUrl() const { return str("remote", "release_url", ""); }
     // [[remote.hosts]]: remote cortlandd hosts (Step 3).
     QVariantList remoteHosts() const { return value("remote", "hosts").toList(); }
+    Q_INVOKABLE bool remoteHostAlwaysUpdate(const QString& hostName) const;
+    Q_INVOKABLE bool setRemoteHostAlwaysUpdate(const QString& hostName, bool enabled);
     // [skills]: optional skills Cortland can install alongside cortland-panes.
     bool skillsDelegate() const { return flag("skills", "delegate", false); }
     QString error() const { return m_error; }

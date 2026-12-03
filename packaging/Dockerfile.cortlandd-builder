@@ -1,0 +1,107 @@
+# Cached builder image for self-contained cortlandd tarballs (Step 3c).
+# Base: Ubuntu 22.04 LTS (glibc 2.35), compatible with Ubuntu 22.04/24.04/26.04,
+# Debian 12+, Fedora 36+, and Arch Linux.
+# Builds Qt 6 Core + Concurrent statically WITHOUT ICU (-DFEATURE_icu=OFF) so
+# the resulting cortlandd binary has zero Qt/ICU runtime dependencies.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    git \
+    ninja-build \
+    perl \
+    pkg-config \
+    python3 \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Header-only toml++ (used by src/config.cpp).
+# Tried in order across verified sources; accepted only if SHA-256 matches.
+ARG TOMLPP_VER=3.4.0
+ARG TOMLPP_SHA256=6b5172ad4dd6519aec67b919181fa7a38a2234131e5b2afa232dfe444819783e
+RUN set -eux; \
+    mkdir -p /usr/local/include/toml++; \
+    dest=/usr/local/include/toml++/toml.hpp; \
+    ok=0; \
+    for url in \
+      "https://raw.githubusercontent.com/marzer/tomlplusplus/v${TOMLPP_VER}/toml.hpp" \
+      "https://cdn.jsdelivr.net/gh/marzer/tomlplusplus@v${TOMLPP_VER}/toml.hpp"; do \
+      rm -f "$dest"; \
+      if curl -fsSL --retry 3 --connect-timeout 15 "$url" -o "$dest"; then \
+        if printf '%s  %s\n' "${TOMLPP_SHA256}" "$dest" | sha256sum -c -; then \
+          ok=1; break; \
+        else \
+          echo "ERROR: SHA-256 mismatch for toml.hpp from $url" >&2; \
+          rm -f "$dest"; \
+        fi; \
+      fi; \
+    done; \
+    if [ "$ok" -ne 1 ]; then \
+      echo "ERROR: failed to download and verify toml.hpp v${TOMLPP_VER} (expected SHA-256 ${TOMLPP_SHA256})" >&2; \
+      exit 1; \
+    fi
+
+# Build Qt 6 Core + Concurrent statically, with ICU and all GUI/SQL/Network/DBus
+# modules disabled. Cached in this Docker image layer so rebuilding cortlandd
+# itself takes only a few seconds.
+# Uses permanent Qt archive URLs (official_releases moves old releases to archive);
+# downloads to a file and verifies the pinned SHA-256 before extracting.
+ARG QT_MAJOR_MINOR=6.7
+ARG QT_VER=6.7.3
+ARG QT_SHA256=8ccbb9ab055205ac76632c9eeddd1ed6fc66936fc56afc2ed0fd5d9e23da3097
+RUN set -eux; \
+    mkdir -p /tmp/qt-src /tmp/qt-build; \
+    tarball="/tmp/qtbase-everywhere-src-${QT_VER}.tar.xz"; \
+    ok=0; \
+    for url in \
+      "https://download.qt.io/archive/qt/${QT_MAJOR_MINOR}/${QT_VER}/submodules/qtbase-everywhere-src-${QT_VER}.tar.xz" \
+      "https://master.qt.io/archive/qt/${QT_MAJOR_MINOR}/${QT_VER}/submodules/qtbase-everywhere-src-${QT_VER}.tar.xz"; do \
+      rm -f "$tarball"; \
+      if curl -fsSL --retry 3 --connect-timeout 20 "$url" -o "$tarball"; then \
+        if printf '%s  %s\n' "${QT_SHA256}" "$tarball" | sha256sum -c -; then \
+          ok=1; break; \
+        else \
+          echo "ERROR: SHA-256 mismatch for qtbase from $url" >&2; \
+          rm -f "$tarball"; \
+        fi; \
+      fi; \
+    done; \
+    if [ "$ok" -ne 1 ]; then \
+      echo "ERROR: failed to download and verify qtbase ${QT_VER} (expected SHA-256 ${QT_SHA256})" >&2; \
+      exit 1; \
+    fi; \
+    tar -xJf "$tarball" -C /tmp/qt-src --strip-components=1; \
+    rm -f "$tarball"; \
+    cmake -S /tmp/qt-src -B /tmp/qt-build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/opt/qt6-core \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DQT_BUILD_TESTS=OFF \
+      -DQT_BUILD_EXAMPLES=OFF \
+      -DFEATURE_icu=OFF \
+      -DFEATURE_gui=OFF \
+      -DFEATURE_widgets=OFF \
+      -DFEATURE_network=OFF \
+      -DFEATURE_sql=OFF \
+      -DFEATURE_dbus=OFF \
+      -DFEATURE_xml=OFF \
+      -DFEATURE_testlib=OFF \
+      -DFEATURE_printsupport=OFF \
+      -DFEATURE_opengl=OFF \
+      -DFEATURE_openssl=OFF \
+      -DFEATURE_glib=OFF \
+      -DFEATURE_zstd=OFF \
+      -DFEATURE_journald=OFF \
+      -DFEATURE_system_pcre2=OFF \
+      -DFEATURE_system_doubleconversion=OFF \
+      -DFEATURE_system_zlib=OFF; \
+    cmake --build /tmp/qt-build --parallel "$(nproc)"; \
+    cmake --install /tmp/qt-build; \
+    rm -rf /tmp/qt-src /tmp/qt-build
+
+ENV PATH="/opt/qt6-core/bin:${PATH}"

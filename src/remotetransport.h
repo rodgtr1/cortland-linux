@@ -22,6 +22,7 @@ struct RemoteHostSpec {
     QString host;        // SSH host, user@host, or ~/.ssh/config alias
     QString remoteBin;   // Remote cortlandd binary (default "cortlandd")
     QStringList command; // Explicit argv when transport == "command"
+    bool alwaysUpdate = false; // Opt-in per-host auto-update (off by default)
 
     bool isValid() const {
         if (transport == QLatin1String("command")) return !command.isEmpty();
@@ -144,36 +145,148 @@ private:
     QList<std::shared_ptr<PendingOpen>> m_openQueue;
 };
 
-// QML-facing facade for remote window state, reconnect control, and launching
-// remote windows from the Command Palette.
+#include <functional>
+
+// QML-facing facade for remote window state, reconnect control, consent-gated
+// install/update/uninstall (Step 3c), and launching remote windows.
 class RemoteHelper : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool isRemote READ isRemote CONSTANT)
+    Q_PROPERTY(bool isManaged READ isManaged NOTIFY stateChanged)
     Q_PROPERTY(QString hostName READ hostName CONSTANT)
     Q_PROPERTY(bool connected READ isConnected NOTIFY stateChanged)
     Q_PROPERTY(bool reconnecting READ isReconnecting NOTIFY stateChanged)
     Q_PROPERTY(QString error READ error NOTIFY stateChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
+    Q_PROPERTY(bool alwaysUpdate READ alwaysUpdate NOTIFY stateChanged)
+
+    // Step 3c consent dialog state
+    Q_PROPERTY(bool pendingConsent READ pendingConsent NOTIFY consentChanged)
+    Q_PROPERTY(QString consentMode READ consentMode NOTIFY consentChanged)
+    Q_PROPERTY(bool consentBusy READ consentBusy NOTIFY consentChanged)
+    Q_PROPERTY(QString consentProgress READ consentProgress NOTIFY consentChanged)
+    Q_PROPERTY(QString consentError READ consentError NOTIFY consentChanged)
+    Q_PROPERTY(QString remoteVersion READ remoteVersion NOTIFY consentChanged)
+    Q_PROPERTY(QString localVersion READ localVersion NOTIFY consentChanged)
+    Q_PROPERTY(QString tarballSize READ tarballSize NOTIFY consentChanged)
+    Q_PROPERTY(QString tarballFile READ tarballFile NOTIFY consentChanged)
+    Q_PROPERTY(QString tarballSource READ tarballSource NOTIFY consentChanged)
+    Q_PROPERTY(QString tarballSha256 READ tarballSha256 NOTIFY consentChanged)
+    Q_PROPERTY(bool tarballOfficial READ tarballOfficial NOTIFY consentChanged)
+    Q_PROPERTY(QString tarballRemotePath READ tarballRemotePath NOTIFY consentChanged)
+    Q_PROPERTY(QString manualInstructions READ manualInstructions NOTIFY consentChanged)
+
+    // Step 3c uninstall dialog state
+    Q_PROPERTY(QString uninstallHost READ uninstallHost NOTIFY uninstallChanged)
+    Q_PROPERTY(int uninstallActiveSessions READ uninstallActiveSessions NOTIFY uninstallChanged)
+    Q_PROPERTY(bool uninstallNeedsConfirm READ uninstallNeedsConfirm NOTIFY uninstallChanged)
+    Q_PROPERTY(bool uninstallBusy READ uninstallBusy NOTIFY uninstallChanged)
+    Q_PROPERTY(QString uninstallMessage READ uninstallMessage NOTIFY uninstallChanged)
+    Q_PROPERTY(QString uninstallError READ uninstallError NOTIFY uninstallChanged)
 
 public:
-    explicit RemoteHelper(RemoteTransport* transport, const Config* config, QObject* parent = nullptr);
+    struct ConsentInfo {
+        RemoteHostSpec spec;
+        QString mode;  // "install", "update", or "auto_update"
+        QString existingRemoteBin;
+        QString remoteVersion;
+        QString localVersion;
+        QString tarballSize;
+        QString tarballFile;
+        QString tarballSource;
+        QString tarballSha256;
+        QString tarballArch;
+        QString tarballVersion;
+        QString tarballBuildId;
+        QString tarballLocalPath;
+        QString tarballDownloadUrl;
+        QString tarballRemotePath;
+        qint64 tarballDownloadBytes = 0;
+        qint64 tarballUnpackedBytes = 0;
+        bool tarballOfficial = true;
+        bool tarballOk = false;
+        QString tarballError;
+        QString manualInstructions;
+    };
 
-    bool isRemote() const { return m_transport != nullptr; }
-    QString hostName() const { return m_transport ? m_transport->hostName() : QString(); }
-    bool isConnected() const { return m_transport ? m_transport->isConnected() : true; }
+    using ConnectCallback = std::function<bool(const RemoteHostSpec& spec, QString* error)>;
+
+    explicit RemoteHelper(RemoteTransport* transport, Config* config, QObject* parent = nullptr);
+
+    void setRemoteMode(const RemoteHostSpec& spec, bool isManaged);
+    void setTransport(RemoteTransport* transport);
+    void setExtraNotice(const QString& msg);
+    void setPendingConsent(ConsentInfo info, ConnectCallback onConnect);
+
+    bool isRemote() const { return m_isRemote || m_transport != nullptr; }
+    bool isManaged() const { return m_isManaged; }
+    QString hostName() const;
+    bool isConnected() const { return m_transport ? m_transport->isConnected() : !m_isRemote; }
     bool isReconnecting() const { return m_transport ? m_transport->isReconnecting() : false; }
     QString error() const { return m_transport ? m_transport->lastError() : QString(); }
-    QString notice() const { return m_transport ? m_transport->notice() : QString(); }
+    QString notice() const;
+    bool alwaysUpdate() const;
+
+    bool pendingConsent() const { return m_pendingConsent; }
+    QString consentMode() const { return m_consent.mode; }
+    bool consentBusy() const { return m_consentBusy; }
+    QString consentProgress() const { return m_consentProgress; }
+    QString consentError() const { return m_consentError; }
+    QString remoteVersion() const { return m_consent.remoteVersion; }
+    QString localVersion() const { return m_consent.localVersion; }
+    QString tarballSize() const { return m_consent.tarballSize; }
+    QString tarballFile() const { return m_consent.tarballFile; }
+    QString tarballSource() const { return m_consent.tarballSource; }
+    QString tarballSha256() const { return m_consent.tarballSha256; }
+    bool tarballOfficial() const { return m_consent.tarballOfficial; }
+    QString tarballRemotePath() const { return m_consent.tarballRemotePath; }
+    QString manualInstructions() const { return m_consent.manualInstructions; }
+
+    QString uninstallHost() const { return m_uninstallHost; }
+    int uninstallActiveSessions() const { return m_uninstallActiveSessions; }
+    bool uninstallNeedsConfirm() const { return m_uninstallNeedsConfirm; }
+    bool uninstallBusy() const { return m_uninstallBusy; }
+    QString uninstallMessage() const { return m_uninstallMessage; }
+    QString uninstallError() const { return m_uninstallError; }
 
     Q_INVOKABLE void reconnectNow();
     Q_INVOKABLE QVariantList availableHosts() const;
     Q_INVOKABLE bool openRemoteWindow(const QString& target) const;
+    Q_INVOKABLE void setAlwaysUpdate(bool on);
+    Q_INVOKABLE void confirmInstallOrUpdate(bool alwaysUpdateChecked);
+    Q_INVOKABLE void skipUpdateAndConnect();
+    Q_INVOKABLE bool connectWithoutDaemon();
+    Q_INVOKABLE void requestUninstall(const QString& target = {});
+    Q_INVOKABLE void confirmUninstall();
+    Q_INVOKABLE void clearUninstallState();
 
 signals:
     void stateChanged();
     void noticeChanged(const QString& message);
+    void consentChanged();
+    void readyToConnect();
+    void uninstallChanged();
+    void uninstallFinished(const QString& host, bool wasCurrentHost);
 
 private:
     RemoteTransport* m_transport = nullptr;
-    const Config* m_config = nullptr;
+    Config* m_config = nullptr;
+    RemoteHostSpec m_spec;
+    bool m_isRemote = false;
+    bool m_isManaged = false;
+    QString m_extraNotice;
+
+    bool m_pendingConsent = false;
+    bool m_consentBusy = false;
+    QString m_consentProgress;
+    QString m_consentError;
+    ConsentInfo m_consent;
+    ConnectCallback m_connectCallback;
+
+    QString m_uninstallHost;
+    int m_uninstallActiveSessions = 0;
+    bool m_uninstallNeedsConfirm = false;
+    bool m_uninstallBusy = false;
+    QString m_uninstallMessage;
+    QString m_uninstallError;
 };

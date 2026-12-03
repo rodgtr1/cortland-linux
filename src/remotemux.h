@@ -106,4 +106,37 @@ inline bool shouldForwardSystemdEnvVar(const QString& key) {
     return true;
 }
 
+enum class BridgeStartMethod {
+    Setsid,
+    SystemdRun,
+};
+
+struct BridgeStartDecision {
+    BridgeStartMethod method = BridgeStartMethod::Setsid;
+    QString warning;
+};
+
+// Pure policy for how `cortlandd --bridge` auto-starts `cortlandd`:
+// - Linger=yes: use transient `systemd-run --user` (user@.service survives logout).
+// - Linger=no:  use tmux-style detached `setsid` (stays out of user@.service so
+//               systemd doesn't stop it ~10s after the last SSH login ends).
+// - Warning banner is emitted ONLY when Linger=no AND KillUserProcesses=yes.
+inline BridgeStartDecision chooseBridgeStartStrategy(bool linger, bool killUserProcesses,
+                                                     const QString& hostName = {}) {
+    BridgeStartDecision d;
+    if (linger) {
+        d.method = BridgeStartMethod::SystemdRun;
+        return d;
+    }
+    d.method = BridgeStartMethod::Setsid;
+    if (killUserProcesses) {
+        const QString host = hostName.trimmed().isEmpty() ? QStringLiteral("this host") : hostName.trimmed();
+        d.warning = QStringLiteral(
+                        "This host stops your processes when you log out, so sessions here end when you disconnect. "
+                        "To keep them running, run this on %1: loginctl enable-linger")
+                        .arg(host);
+    }
+    return d;
+}
+
 }  // namespace cortlandd

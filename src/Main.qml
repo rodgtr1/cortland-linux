@@ -367,6 +367,12 @@ ApplicationWindow {
             win.reopenNoticePersistent = true
             win.reopenNotice = remoteHelper.notice
         }
+        if (remoteHelper.pendingConsent) {
+            remoteConsentDialog.open()
+            if (remoteHelper.consentMode === "auto_update")
+                remoteHelper.confirmInstallOrUpdate(true)
+            return
+        }
         const explicitFresh = launch.command.length > 0 || launch.directory.length > 0
         const skipRestore = remoteHelper.isRemote || explicitFresh || (launch.scripted && !launch.sessionTest)
         const claimed = (!skipRestore && config.restoreSession) ? restoreSession() : []
@@ -537,6 +543,31 @@ ApplicationWindow {
                             color: remoteHelper.connected ? appTheme.foreground : appTheme.background
                             font.pixelSize: 11
                             font.weight: Font.DemiBold
+                        }
+                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: remoteHostMenu.popup(0, parent.height + 4) }
+                    Menu {
+                        id: remoteHostMenu
+                        Material.roundedScale: appTheme.radius
+                        MenuItem {
+                            text: qsTr("Reconnect Now")
+                            onTriggered: remoteHelper.reconnectNow()
+                        }
+                        MenuItem {
+                            text: qsTr("Always update on %1").arg(remoteHelper.hostName)
+                            checkable: true
+                            checked: remoteHelper.alwaysUpdate
+                            visible: remoteHelper.isManaged
+                            onTriggered: remoteHelper.setAlwaysUpdate(checked)
+                        }
+                        MenuSeparator {}
+                        MenuItem {
+                            text: qsTr("Remove cortlandd from %1…").arg(remoteHelper.hostName)
+                            onTriggered: {
+                                remoteHelper.requestUninstall(remoteHelper.hostName)
+                                remoteUninstallDialog.open()
+                            }
                         }
                     }
                 }
@@ -845,11 +876,27 @@ ApplicationWindow {
             { title: qsTr("Stop All Sessions"), shortcut: "", icon: icon.close,
               run: () => win.stopAllSessions() }
         ]
+        if (remoteHelper.isRemote) {
+            list.push({ title: qsTr("Remove cortlandd from %1…").arg(remoteHelper.hostName),
+                        shortcut: "", icon: icon.close,
+                        run: () => {
+                            remoteHelper.requestUninstall(remoteHelper.hostName)
+                            remoteUninstallDialog.open()
+                        } })
+        }
         for (const rh of remoteHelper.availableHosts()) {
             const target = rh.name
             list.push({ title: qsTr("Connect to Remote Host: %1").arg(target),
                         shortcut: rh.detail || "", icon: icon.hosts,
                         run: () => remoteHelper.openRemoteWindow(target) })
+            if (!remoteHelper.isRemote || target !== remoteHelper.hostName) {
+                list.push({ title: qsTr("Remove cortlandd from %1…").arg(target),
+                            shortcut: rh.detail || "", icon: icon.close,
+                            run: () => {
+                                remoteHelper.requestUninstall(target)
+                                remoteUninstallDialog.open()
+                            } })
+            }
         }
         // Linux addition: the desktop integrations, where any apply.
         if (integrations.anyAvailable)
@@ -1159,11 +1206,343 @@ ApplicationWindow {
                 win.reopenNotice = msg
             }
         }
+        function onReadyToConnect() {
+            remoteConsentDialog.close()
+            if (!win.legacyDaemonDetected)
+                reopenOrphanSessions([])
+            if (tabs.count === 0)
+                openTab(null, "", launch.command)
+        }
+    }
+
+    // Step 3c: Consent dialog for first-connect install or managed update.
+    Dialog {
+        id: remoteConsentDialog
+        anchors.centerIn: parent
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        width: Math.min(540, win.width - 48)
+        Material.roundedScale: appTheme.radius
+        property bool showDetails: false
+        property bool showManualSteps: false
+        property bool alwaysUpdateBox: false
+
+        background: Rectangle {
+            color: remoteConsentDialog.Material.dialogColor
+            radius: Math.min(10, appTheme.radius)
+            border.color: appTheme.surface1
+        }
+
+        ColumnLayout {
+            width: remoteConsentDialog.availableWidth
+            spacing: 12
+
+            Label {
+                Layout.fillWidth: true
+                text: remoteConsentDialog.showManualSteps
+                          ? qsTr("Manual install for %1").arg(remoteHelper.hostName)
+                          : (remoteHelper.consentMode === "install"
+                                 ? qsTr("Keep your sessions running on %1?").arg(remoteHelper.hostName)
+                                 : qsTr("Update cortlandd on %1?").arg(remoteHelper.hostName))
+                font.pixelSize: 16
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+
+            Rectangle {
+                visible: !remoteHelper.tarballOfficial && !remoteConsentDialog.showManualSteps
+                Layout.fillWidth: true
+                implicitHeight: unofficialLabel.implicitHeight + 10
+                radius: 4
+                color: appTheme.surface0
+                border.color: appTheme.warning
+                Label {
+                    id: unofficialLabel
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    text: qsTr("Unofficial build (using local override manifest)")
+                    color: appTheme.warning
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Label {
+                visible: !remoteConsentDialog.showManualSteps && remoteHelper.consentMode === "install"
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                font.pixelSize: 13
+                text: qsTr("To keep terminals and agents running on %1 after you close Cortland, lose Wi-Fi, or shut your laptop, Cortland needs a small helper there called cortlandd. When you reconnect, everything is where you left it, including output from while you were away.\n\nInstall it to ~/.local/share/cortland/remote/ on %1? About a %2 download, no admin rights needed, nothing else on %1 changes. You can remove it any time.")
+                          .arg(remoteHelper.hostName)
+                          .arg(remoteHelper.tarballSize)
+            }
+
+            Label {
+                visible: !remoteConsentDialog.showManualSteps && remoteHelper.consentMode !== "install"
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                font.pixelSize: 13
+                text: qsTr("%1 has cortlandd %2; this Cortland is %3. Running sessions and agents keep going during the update.")
+                          .arg(remoteHelper.hostName)
+                          .arg(remoteHelper.remoteVersion)
+                          .arg(remoteHelper.localVersion)
+            }
+
+            CheckBox {
+                visible: !remoteConsentDialog.showManualSteps && remoteHelper.consentMode === "update" && !remoteHelper.consentBusy
+                checked: remoteConsentDialog.alwaysUpdateBox
+                onToggled: remoteConsentDialog.alwaysUpdateBox = checked
+                text: qsTr("Always update on this host")
+            }
+
+            // Left-aligned Details… link row under the body text so it never crowds the button row.
+            RowLayout {
+                visible: !remoteConsentDialog.showManualSteps
+                Layout.fillWidth: true
+                Label {
+                    text: remoteConsentDialog.showDetails ? qsTr("Hide details") : qsTr("Details…")
+                    color: appTheme.accent
+                    font.pixelSize: 12
+                    font.weight: Font.Medium
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: remoteConsentDialog.showDetails = !remoteConsentDialog.showDetails }
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            // Collapsible Details… disclosure showing source, pinned SHA-256, and remote path.
+            Rectangle {
+                visible: remoteConsentDialog.showDetails && !remoteConsentDialog.showManualSteps
+                Layout.fillWidth: true
+                implicitHeight: detailsCol.implicitHeight + 16
+                radius: 6
+                color: appTheme.mantle
+                border.color: appTheme.surface0
+                ColumnLayout {
+                    id: detailsCol
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 4
+                    Label {
+                        Layout.fillWidth: true
+                        font.pixelSize: 11
+                        font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                        wrapMode: Text.WrapAnywhere
+                        text: qsTr("File: %1 (%2)").arg(remoteHelper.tarballFile).arg(remoteHelper.tarballSize)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        font.pixelSize: 11
+                        font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                        wrapMode: Text.WrapAnywhere
+                        text: qsTr("Source: %1").arg(remoteHelper.tarballSource)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        font.pixelSize: 11
+                        font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                        wrapMode: Text.WrapAnywhere
+                        text: qsTr("Pinned SHA-256: %1").arg(remoteHelper.tarballSha256)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        font.pixelSize: 11
+                        font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                        wrapMode: Text.WrapAnywhere
+                        text: qsTr("Destination: %1").arg(remoteHelper.tarballRemotePath)
+                    }
+                }
+            }
+
+            // Manual install steps shown when the user clicks Cancel on first-connect install.
+            Rectangle {
+                visible: remoteConsentDialog.showManualSteps
+                Layout.fillWidth: true
+                implicitHeight: manualText.implicitHeight + 16
+                radius: 6
+                color: appTheme.mantle
+                border.color: appTheme.surface0
+                Label {
+                    id: manualText
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    font.pixelSize: 11
+                    font.family: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+                    wrapMode: Text.WrapAnywhere
+                    text: remoteHelper.manualInstructions
+                }
+            }
+
+            RowLayout {
+                visible: remoteHelper.consentBusy
+                Layout.fillWidth: true
+                spacing: 10
+                BusyIndicator { running: remoteHelper.consentBusy; implicitWidth: 20; implicitHeight: 20 }
+                Label {
+                    Layout.fillWidth: true
+                    text: remoteHelper.consentProgress
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Label {
+                visible: remoteHelper.consentError.length > 0
+                Layout.fillWidth: true
+                color: appTheme.error
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                text: remoteHelper.consentError
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: !remoteConsentDialog.showManualSteps
+
+                Button {
+                    visible: remoteHelper.consentMode === "install"
+                    enabled: !remoteHelper.consentBusy
+                    highlighted: true
+                    text: qsTr("Install and connect")
+                    onClicked: remoteHelper.confirmInstallOrUpdate(false)
+                }
+                Button {
+                    visible: remoteHelper.consentMode === "update"
+                    enabled: !remoteHelper.consentBusy
+                    highlighted: true
+                    text: qsTr("Update")
+                    onClicked: remoteHelper.confirmInstallOrUpdate(remoteConsentDialog.alwaysUpdateBox)
+                }
+                Button {
+                    visible: remoteHelper.consentMode === "install"
+                    enabled: !remoteHelper.consentBusy
+                    text: qsTr("Connect without it")
+                    onClicked: {
+                        if (remoteHelper.connectWithoutDaemon()) {
+                            win.closingConfirmed = true
+                            win.close()
+                        }
+                    }
+                }
+                Button {
+                    visible: remoteHelper.consentMode === "update"
+                    enabled: !remoteHelper.consentBusy
+                    text: qsTr("Not now")
+                    onClicked: remoteHelper.skipUpdateAndConnect()
+                }
+                Button {
+                    visible: remoteHelper.consentMode === "install"
+                    enabled: !remoteHelper.consentBusy
+                    flat: true
+                    text: qsTr("Cancel")
+                    onClicked: remoteConsentDialog.showManualSteps = true
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: remoteConsentDialog.showManualSteps
+                Button {
+                    flat: true
+                    text: qsTr("Copy")
+                    onClicked: desktop.copyText(remoteHelper.manualInstructions)
+                }
+                Item { Layout.fillWidth: true }
+                Button {
+                    highlighted: true
+                    text: qsTr("Close")
+                    onClicked: {
+                        win.closingConfirmed = true
+                        win.close()
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 3c: One-step uninstall dialog with running-session warning.
+    Dialog {
+        id: remoteUninstallDialog
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(460, win.width - 48)
+        Material.roundedScale: appTheme.radius
+        onClosed: remoteHelper.clearUninstallState()
+
+        background: Rectangle {
+            color: remoteUninstallDialog.Material.dialogColor
+            radius: Math.min(10, appTheme.radius)
+            border.color: appTheme.surface1
+        }
+
+        ColumnLayout {
+            width: remoteUninstallDialog.availableWidth
+            spacing: 12
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Remove cortlandd from %1").arg(remoteHelper.uninstallHost)
+                font.pixelSize: 15
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                visible: remoteHelper.uninstallBusy
+                Layout.fillWidth: true
+                spacing: 10
+                BusyIndicator { running: remoteHelper.uninstallBusy; implicitWidth: 20; implicitHeight: 20 }
+                Label {
+                    Layout.fillWidth: true
+                    text: remoteHelper.uninstallMessage
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Label {
+                visible: !remoteHelper.uninstallBusy && remoteHelper.uninstallMessage.length > 0
+                Layout.fillWidth: true
+                text: remoteHelper.uninstallMessage
+                font.pixelSize: 13
+                wrapMode: Text.WordWrap
+            }
+
+            Label {
+                visible: !remoteHelper.uninstallBusy && remoteHelper.uninstallError.length > 0
+                Layout.fillWidth: true
+                color: appTheme.error
+                text: remoteHelper.uninstallError
+                font.pixelSize: 13
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Button {
+                    visible: remoteHelper.uninstallNeedsConfirm && !remoteHelper.uninstallBusy
+                    highlighted: true
+                    text: qsTr("Stop sessions and remove")
+                    onClicked: remoteHelper.confirmUninstall()
+                }
+                Button {
+                    flat: true
+                    enabled: !remoteHelper.uninstallBusy
+                    text: remoteHelper.uninstallNeedsConfirm ? qsTr("Cancel") : qsTr("Close")
+                    onClicked: remoteUninstallDialog.close()
+                }
+            }
+        }
     }
 
     Rectangle {
         id: remoteDisconnectBanner
-        visible: remoteHelper.isRemote && !remoteHelper.connected
+        visible: remoteHelper.isRemote && !remoteHelper.pendingConsent && !remoteHelper.connected
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 44

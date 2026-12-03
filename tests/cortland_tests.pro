@@ -46,6 +46,7 @@ HEADERS += \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
     ../src/remotemux.h \
+    ../src/remoteinstaller.h \
     ../src/remotetransport.h \
     ../src/sshhosts.h \
     ../src/theme.h \
@@ -94,6 +95,7 @@ SOURCES += \
     ../src/ptyprocess.cpp \
     ../src/daemonpty.cpp \
     ../src/remotetransport.cpp \
+    ../src/remoteinstaller.cpp \
     ../src/sshhosts.cpp \
     ../src/theme.cpp \
     ../src/translator.cpp \

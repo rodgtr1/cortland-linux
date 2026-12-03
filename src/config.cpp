@@ -405,3 +405,82 @@ bool Config::setRaw(const QString& section, const QString& key, const QString& v
     reload();
     return true;
 }
+
+bool Config::remoteHostAlwaysUpdate(const QString& hostName) const {
+    const QString target = hostName.trimmed();
+    if (target.isEmpty()) return false;
+    for (const QVariant& v : remoteHosts()) {
+        const QVariantMap m = v.toMap();
+        const QString name = m.value(QStringLiteral("name")).toString().trimmed();
+        const QString host = m.value(QStringLiteral("host")).toString().trimmed();
+        if (name == target || (!host.isEmpty() && host == target)) {
+            return m.value(QStringLiteral("always_update")).toBool();
+        }
+    }
+    return false;
+}
+
+bool Config::setRemoteHostAlwaysUpdate(const QString& hostName, bool enabled) {
+    const QString target = hostName.trimmed();
+    if (target.isEmpty()) return false;
+
+    QFile f(m_path);
+    QStringList lines;
+    if (f.open(QIODevice::ReadOnly)) lines = QString::fromUtf8(f.readAll()).split('\n');
+    f.close();
+
+    QString escaped = target;
+    escaped.replace(QLatin1String("\\"), QLatin1String("\\\\")).replace(QLatin1String("\""), QLatin1String("\\\""));
+    const QString valLine = QStringLiteral("always_update = %1").arg(enabled ? QStringLiteral("true") : QStringLiteral("false"));
+    const QRegularExpression nameRe(QStringLiteral("^\\s*(?:name|host)\\s*=\\s*\"([^\"]*)\""));
+    const QRegularExpression keyRe(QStringLiteral("^\\s*always_update\\s*="));
+
+    int matchStart = -1;
+    int matchEnd = -1;
+    for (int i = 0; i < lines.size(); ++i) {
+        if (lines[i].trimmed() != QLatin1String("[[remote.hosts]]")) continue;
+        int end = int(lines.size());
+        for (int j = i + 1; j < lines.size(); ++j) {
+            if (lines[j].trimmed().startsWith(QLatin1Char('['))) {
+                end = j;
+                break;
+            }
+        }
+        for (int j = i + 1; j < end; ++j) {
+            const auto m = nameRe.match(lines[j]);
+            if (m.hasMatch() && m.captured(1) == target) {
+                matchStart = i;
+                matchEnd = end;
+                break;
+            }
+        }
+        if (matchStart >= 0) break;
+    }
+
+    if (matchStart >= 0) {
+        bool updated = false;
+        for (int j = matchStart + 1; j < matchEnd; ++j) {
+            if (keyRe.match(lines[j]).hasMatch()) {
+                lines[j] = valLine;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) lines.insert(matchEnd, valLine);
+    } else {
+        if (!lines.isEmpty() && !lines.last().isEmpty()) lines << QString();
+        lines << QStringLiteral("[[remote.hosts]]")
+              << QStringLiteral("name = \"%1\"").arg(escaped)
+              << QStringLiteral("host = \"%1\"").arg(escaped)
+              << valLine
+              << QString();
+    }
+
+    const QFileInfo info(m_path);
+    QSaveFile out(info.isSymLink() ? info.canonicalFilePath() : m_path);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    out.write(lines.join(QLatin1Char('\n')).toUtf8());
+    if (!out.commit()) return false;
+    reload();
+    return true;
+}

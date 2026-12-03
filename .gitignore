@@ -19,3 +19,4 @@ tests/fixtures/sessionrecall/home/.cache/
 # Per-repo state written by Claude Code and Cortland while working here
 /.claude/
 /.cortland/
+/dist/

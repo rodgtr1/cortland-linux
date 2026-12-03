@@ -25,6 +25,7 @@ void handleSignal(int) {
 
 int main(int argc, char* argv[]) {
     ::signal(SIGPIPE, SIG_IGN);
+    ::signal(SIGHUP, SIG_IGN);
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("cortlandd"));
@@ -58,9 +59,24 @@ int main(int argc, char* argv[]) {
                                  QStringLiteral("Run as a stdio multiplexer bridging stdin/stdout to cortlandd.sock."));
     QCommandLineOption noLingerCheckOpt(QStringLiteral("no-linger-check"),
                                         QStringLiteral("Skip systemd loginctl linger check in --bridge mode."));
+    QCommandLineOption buildIdOpt(QStringLiteral("build-id"),
+                                  QStringLiteral("Print the daemon build ID and exit."));
+    QCommandLineOption sessionCountOpt(QStringLiteral("session-count"),
+                                       QStringLiteral("Print the number of active sessions on --socket and exit."));
+    QCommandLineOption stopOpt(QStringLiteral("stop"),
+                               QStringLiteral("Stop the running cortlandd on --socket cleanly and exit."));
+    QCommandLineOption takeoverDetachedOpt(
+        QStringLiteral("takeover-detached"),
+        QStringLiteral("Launch --takeover detached and wait until this build answers on --socket."));
     parser.addOptions({socketOpt, idleOpt, replayOpt, exitedTtlOpt, takeoverOpt, controlSocketOpt, noControlSocketOpt,
-                       configOpt, bridgeOpt, noLingerCheckOpt});
+                       configOpt, bridgeOpt, noLingerCheckOpt, buildIdOpt, sessionCountOpt, stopOpt,
+                       takeoverDetachedOpt});
     parser.process(app);
+
+    if (parser.isSet(buildIdOpt)) {
+        std::printf("%s\n", qPrintable(cortlandd::buildId()));
+        return 0;
+    }
 
     const QString defaultDaemonSock = cortlandd::defaultSocketPath();
     QString socketPath = parser.value(socketOpt);
@@ -81,6 +97,15 @@ int main(int argc, char* argv[]) {
     }
     const QString configPath = parser.isSet(configOpt) ? parser.value(configOpt) : qEnvironmentVariable("CORTLAND_CONFIG_FILE");
 
+    if (parser.isSet(sessionCountOpt)) {
+        return cortlandd::runSessionCount(socketPath);
+    }
+    if (parser.isSet(stopOpt)) {
+        return cortlandd::runStopDaemon(socketPath);
+    }
+    if (parser.isSet(takeoverDetachedOpt)) {
+        return cortlandd::runTakeoverDetached(socketPath, controlSocketPath, configPath, customDaemonSock);
+    }
     if (parser.isSet(bridgeOpt)) {
         return cortlandd::runBridge(socketPath, controlSocketPath, configPath, customDaemonSock,
                                     parser.isSet(noLingerCheckOpt));

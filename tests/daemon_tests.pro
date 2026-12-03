@@ -26,6 +26,7 @@ HEADERS += \
     ../src/ptybackend.h \
     ../src/ptyprocess.h \
     ../src/remotemux.h \
+    ../src/remoteinstaller.h \
     ../src/remotetransport.h \
     ../src/sandbox.h \
     ../src/sessionstore.h \
@@ -54,6 +55,7 @@ SOURCES += \
     ../src/panelayout.cpp \
     ../src/panenames.cpp \
     ../src/ptyprocess.cpp \
+    ../src/remoteinstaller.cpp \
     ../src/remotetransport.cpp \
     ../src/sandbox.cpp \
     ../src/sessionstore.cpp \

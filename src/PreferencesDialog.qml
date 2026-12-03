@@ -897,6 +897,30 @@ Dialog {
                         Help {
                             text: qsTr("Comma-separated browser origins (for a PWA). Leave empty to refuse all browser Origin headers while still allowing curl and backend clients.")
                         }
+
+                        Heading { text: qsTr("Remote hosts (cortlandd)") }
+                        Help {
+                            text: qsTr("Per-host auto-update preference for Cortland-managed ~/.local/share/cortland/remote/ installs. Off by default.")
+                        }
+                        Repeater {
+                            model: {
+                                void dialog.configRevision
+                                return config.value("remote", "hosts", [])
+                            }
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: (modelData.name || modelData.host || "") + " — " + qsTr("Always update on this host")
+                                    font.pixelSize: 12
+                                }
+                                Switch {
+                                    checked: Boolean(modelData.always_update)
+                                    onToggled: config.setRemoteHostAlwaysUpdate(modelData.name || modelData.host || "", checked)
+                                }
+                            }
+                        }
                     }
                 }
             }

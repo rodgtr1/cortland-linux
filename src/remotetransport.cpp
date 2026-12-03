@@ -2,7 +2,9 @@
 
 #include "config.h"
 #include "daemonprotocol.h"
+#include "remoteinstaller.h"
 #include "remotemux.h"
+#include "singleinstance.h"
 #include "sshhosts.h"
 
 #include <QCoreApplication>
@@ -14,6 +16,7 @@
 #include <QSet>
 #include <QVariantMap>
 #include <QVector>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <cerrno>
@@ -115,6 +118,7 @@ QList<RemoteHostSpec> RemoteTransport::parseConfiguredHosts(const QVariantList& 
         if (s.transport.isEmpty()) s.transport = QStringLiteral("ssh");
         s.host = m.value(QStringLiteral("host")).toString().trimmed();
         s.remoteBin = m.value(QStringLiteral("remote_bin")).toString().trimmed();
+        s.alwaysUpdate = m.value(QStringLiteral("always_update")).toBool();
         for (const QVariant& arg : m.value(QStringLiteral("command")).toList()) {
             const QString a = arg.toString();
             if (!a.isEmpty()) s.command << a;
@@ -160,6 +164,7 @@ QVariantList RemoteTransport::listAvailableHosts(const QVariantList& configuredH
         out << QVariantMap{{QStringLiteral("name"), s.name},
                            {QStringLiteral("host"), s.host},
                            {QStringLiteral("detail"), detail},
+                           {QStringLiteral("alwaysUpdate"), s.alwaysUpdate},
                            {QStringLiteral("configured"), true}};
     }
     const QString home = homeDir.isEmpty() ? QDir::homePath() : homeDir;
@@ -920,13 +925,70 @@ void RemoteTransport::runLoop() {
     notifyInitialConnect(false, QStringLiteral("remote transport stopped"));
 }
 
-RemoteHelper::RemoteHelper(RemoteTransport* transport, const Config* config, QObject* parent)
-    : QObject(parent), m_transport(transport), m_config(config) {
+RemoteHelper::RemoteHelper(RemoteTransport* transport, Config* config, QObject* parent)
+    : QObject(parent), m_config(config) {
+    setTransport(transport);
+}
+
+void RemoteHelper::setRemoteMode(const RemoteHostSpec& spec, bool isManaged) {
+    m_spec = spec;
+    m_isRemote = true;
+    m_isManaged = isManaged;
+    emit stateChanged();
+}
+
+void RemoteHelper::setTransport(RemoteTransport* transport) {
+    if (m_transport) disconnect(m_transport, nullptr, this, nullptr);
+    m_transport = transport;
     if (m_transport) {
+        m_isRemote = true;
+        if (m_spec.host.isEmpty()) m_spec = m_transport->spec();
         connect(m_transport, &RemoteTransport::connectedChanged, this, &RemoteHelper::stateChanged);
         connect(m_transport, &RemoteTransport::errorChanged, this, &RemoteHelper::stateChanged);
         connect(m_transport, &RemoteTransport::noticeReceived, this, &RemoteHelper::noticeChanged);
     }
+    emit stateChanged();
+}
+
+void RemoteHelper::setExtraNotice(const QString& msg) {
+    m_extraNotice = msg;
+    if (!msg.isEmpty()) emit noticeChanged(msg);
+}
+
+void RemoteHelper::setPendingConsent(ConsentInfo info, ConnectCallback onConnect) {
+    m_spec = info.spec;
+    m_isRemote = true;
+    m_isManaged = true;
+    m_consent = std::move(info);
+    m_connectCallback = std::move(onConnect);
+    m_pendingConsent = true;
+    m_consentBusy = false;
+    m_consentProgress.clear();
+    m_consentError.clear();
+    emit consentChanged();
+    emit stateChanged();
+}
+
+QString RemoteHelper::hostName() const {
+    if (m_transport) return m_transport->hostName();
+    return m_spec.name.isEmpty() ? m_spec.host : m_spec.name;
+}
+
+QString RemoteHelper::notice() const {
+    const QString tNotice = m_transport ? m_transport->notice() : QString();
+    if (!tNotice.isEmpty()) return tNotice;
+    return m_extraNotice;
+}
+
+bool RemoteHelper::alwaysUpdate() const {
+    if (!m_config) return false;
+    return m_config->remoteHostAlwaysUpdate(hostName());
+}
+
+void RemoteHelper::setAlwaysUpdate(bool on) {
+    if (!m_config || hostName().isEmpty()) return;
+    m_config->setRemoteHostAlwaysUpdate(hostName(), on);
+    emit stateChanged();
 }
 
 void RemoteHelper::reconnectNow() {
@@ -943,4 +1005,230 @@ bool RemoteHelper::openRemoteWindow(const QString& target) const {
     const QString appBin = QCoreApplication::applicationFilePath();
     if (appBin.isEmpty()) return false;
     return QProcess::startDetached(appBin, {QStringLiteral("--remote"), trimmed});
+}
+
+void RemoteHelper::confirmInstallOrUpdate(bool alwaysUpdateChecked) {
+    if (!m_pendingConsent || m_consentBusy) return;
+    if (m_consent.mode == QLatin1String("update") && alwaysUpdateChecked && m_config) {
+        m_config->setRemoteHostAlwaysUpdate(hostName(), true);
+        emit stateChanged();
+    }
+    m_consentBusy = true;
+    m_consentError.clear();
+    m_consentProgress = (m_consent.mode == QLatin1String("update") || m_consent.mode == QLatin1String("auto_update"))
+                            ? QStringLiteral("Preparing update…")
+                            : QStringLiteral("Preparing install…");
+    emit consentChanged();
+
+    const RemoteHostSpec spec = m_consent.spec;
+    const bool isUpdate = (m_consent.mode == QLatin1String("update") || m_consent.mode == QLatin1String("auto_update"));
+    const QString prevVer = m_consent.remoteVersion;
+    RemoteInstaller::ResolvedTarball tb;
+    tb.ok = m_consent.tarballOk;
+    tb.official = m_consent.tarballOfficial;
+    tb.error = m_consent.tarballError;
+    tb.arch = m_consent.tarballArch;
+    tb.version = m_consent.tarballVersion;
+    tb.buildId = m_consent.tarballBuildId;
+    tb.fileName = m_consent.tarballFile;
+    tb.pinnedSha256 = m_consent.tarballSha256;
+    tb.localPath = m_consent.tarballLocalPath;
+    tb.downloadUrl = m_consent.tarballDownloadUrl;
+    tb.sourceDisplay = m_consent.tarballSource;
+    tb.remoteInstallDir = m_consent.tarballRemotePath;
+    tb.downloadBytes = m_consent.tarballDownloadBytes;
+    tb.unpackedBytes = m_consent.tarballUnpackedBytes;
+
+    const QString bundleDir = m_config ? m_config->remoteBundleDir() : QString();
+    const QString releaseUrl = m_config ? m_config->remoteReleaseUrl() : QString();
+
+    (void)QtConcurrent::run([this, spec, tb, isUpdate, prevVer, bundleDir, releaseUrl] {
+        RemoteInstaller installer;
+        if (!bundleDir.isEmpty()) installer.setBundleDirOverride(bundleDir);
+        if (!releaseUrl.isEmpty()) installer.setReleaseUrlOverride(releaseUrl);
+        const RemoteInstaller::ActionResult res =
+            installer.installOrUpdate(spec, tb, isUpdate, prevVer, [this](const QString&, const QString& detail) {
+                QMetaObject::invokeMethod(
+                    this,
+                    [this, detail] {
+                        m_consentProgress = detail;
+                        emit consentChanged();
+                    },
+                    Qt::QueuedConnection);
+            });
+        QMetaObject::invokeMethod(
+            this,
+            [this, spec, res] {
+                if (!res.ok) {
+                    m_consentBusy = false;
+                    m_consentError = res.error;
+                    m_consentProgress.clear();
+                    emit consentChanged();
+                    return;
+                }
+                RemoteHostSpec connectSpec = spec;
+                connectSpec.remoteBin = res.remoteBin;
+                QString connErr;
+                const bool ok = m_connectCallback && m_connectCallback(connectSpec, &connErr);
+                m_consentBusy = false;
+                if (!ok) {
+                    m_consentError = connErr.isEmpty() ? QStringLiteral("Failed to connect after install") : connErr;
+                    m_consentProgress.clear();
+                    emit consentChanged();
+                    return;
+                }
+                m_pendingConsent = false;
+                m_consentProgress.clear();
+                m_consentError.clear();
+                emit consentChanged();
+                emit stateChanged();
+                emit readyToConnect();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void RemoteHelper::skipUpdateAndConnect() {
+    if (!m_pendingConsent || m_consentBusy) return;
+    RemoteHostSpec connectSpec = m_consent.spec;
+    connectSpec.remoteBin = m_consent.existingRemoteBin;
+    QString connErr;
+    const bool ok = m_connectCallback && m_connectCallback(connectSpec, &connErr);
+    if (!ok) {
+        m_consentError = connErr.isEmpty() ? QStringLiteral("Failed to connect to remote host") : connErr;
+        emit consentChanged();
+        return;
+    }
+    m_pendingConsent = false;
+    m_consentError.clear();
+    emit consentChanged();
+    emit stateChanged();
+    emit readyToConnect();
+}
+
+bool RemoteHelper::connectWithoutDaemon() {
+    QString err;
+    const QStringList cmd = RemoteInstaller::plainSshCommand(m_spec.host, &err);
+    if (cmd.isEmpty()) {
+        m_consentError = err;
+        emit consentChanged();
+        return false;
+    }
+    // Open a plain ssh session as a tab in the LOCAL Cortland window (like the
+    // SSH hosts panel), never a remote window, leaving the host untouched.
+    const QString localSock = qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH")
+                                  ? qEnvironmentVariable("CORTLAND_SOCKET_PATH")
+                                  : (QDir::homePath() + QStringLiteral("/.config/cortland/cortland.sock"));
+    const QString sshLine = cmd.join(QLatin1Char(' '));
+    singleinstance::InstanceLock dummy;
+    const auto fwd = singleinstance::acquireOrForward(localSock, {}, sshLine, dummy);
+    if (fwd == singleinstance::Result::Forwarded) {
+        return true;
+    }
+    // No local Cortland window running yet: launch one with `-e ssh -- <host>`.
+    dummy.release();
+    const QString appBin = QCoreApplication::applicationFilePath();
+    if (appBin.isEmpty()) return false;
+    QStringList args{QStringLiteral("-e")};
+    args << cmd;
+    return QProcess::startDetached(appBin, args);
+}
+
+void RemoteHelper::requestUninstall(const QString& target) {
+    if (m_uninstallBusy) return;
+    const QString host = target.trimmed().isEmpty() ? hostName() : target.trimmed();
+    if (host.isEmpty()) return;
+    const RemoteHostSpec spec =
+        RemoteTransport::resolveHost(host, m_config ? m_config->remoteHosts() : QVariantList{});
+    m_uninstallHost = host;
+    m_uninstallActiveSessions = 0;
+    m_uninstallNeedsConfirm = false;
+    m_uninstallBusy = true;
+    m_uninstallMessage = QStringLiteral("Checking cortlandd on %1…").arg(host);
+    m_uninstallError.clear();
+    emit uninstallChanged();
+
+    (void)QtConcurrent::run([this, spec, host] {
+        RemoteInstaller installer;
+        const RemoteInstaller::ActionResult res = installer.uninstall(spec, /*forceStopSessions=*/false);
+        QMetaObject::invokeMethod(
+            this,
+            [this, host, res] {
+                m_uninstallBusy = false;
+                if (res.needsConfirmation) {
+                    m_uninstallNeedsConfirm = true;
+                    m_uninstallActiveSessions = res.activeSessions;
+                    m_uninstallMessage = res.message;
+                    m_uninstallError.clear();
+                    emit uninstallChanged();
+                    return;
+                }
+                if (!res.ok) {
+                    m_uninstallNeedsConfirm = false;
+                    m_uninstallMessage.clear();
+                    m_uninstallError = res.error;
+                    emit uninstallChanged();
+                    return;
+                }
+                m_uninstallNeedsConfirm = false;
+                m_uninstallMessage = res.message;
+                m_uninstallError.clear();
+                const bool wasCurrent = isRemote() && (host == hostName() || host == m_spec.host);
+                if (wasCurrent && m_transport) {
+                    m_transport->setReconnectEnabled(false);
+                    m_transport->stop();
+                }
+                emit uninstallChanged();
+                emit uninstallFinished(host, wasCurrent);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void RemoteHelper::confirmUninstall() {
+    if (m_uninstallBusy || m_uninstallHost.isEmpty()) return;
+    const QString host = m_uninstallHost;
+    const RemoteHostSpec spec =
+        RemoteTransport::resolveHost(host, m_config ? m_config->remoteHosts() : QVariantList{});
+    m_uninstallBusy = true;
+    m_uninstallNeedsConfirm = false;
+    m_uninstallMessage = QStringLiteral("Removing cortlandd from %1…").arg(host);
+    m_uninstallError.clear();
+    emit uninstallChanged();
+
+    (void)QtConcurrent::run([this, spec, host] {
+        RemoteInstaller installer;
+        const RemoteInstaller::ActionResult res = installer.uninstall(spec, /*forceStopSessions=*/true);
+        QMetaObject::invokeMethod(
+            this,
+            [this, host, res] {
+                m_uninstallBusy = false;
+                if (!res.ok) {
+                    m_uninstallMessage.clear();
+                    m_uninstallError = res.error;
+                    emit uninstallChanged();
+                    return;
+                }
+                m_uninstallMessage = res.message;
+                m_uninstallError.clear();
+                const bool wasCurrent = isRemote() && (host == hostName() || host == m_spec.host);
+                if (wasCurrent && m_transport) {
+                    m_transport->setReconnectEnabled(false);
+                    m_transport->stop();
+                }
+                emit uninstallChanged();
+                emit uninstallFinished(host, wasCurrent);
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void RemoteHelper::clearUninstallState() {
+    m_uninstallHost.clear();
+    m_uninstallActiveSessions = 0;
+    m_uninstallNeedsConfirm = false;
+    m_uninstallBusy = false;
+    m_uninstallMessage.clear();
+    m_uninstallError.clear();
+    emit uninstallChanged();
 }

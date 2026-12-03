@@ -870,3 +870,263 @@ Remote panes are spawned on the remote host using `Spawn` with
     and built-in Editor.
   - E2E-encrypted relay transport (for Cortland Remote).
   - Removing the legacy SSH hosts sidebar (MASTER-PLAN item 11).
+- **Step 3c (below):**
+  - Visible, consent-gated remote install, update (with remote-side takeover),
+    and one-step uninstall of a self-contained `cortlandd` tarball.
+
+---
+
+## Step 3c: Visible, Consent-Gated Remote Install, Update & Uninstall
+
+Step 3a required `cortlandd` to be pre-installed on the remote host. Step 3c
+lets Cortland install, update, and remove `cortlandd` on a remote Linux host
+over SSH—**never silently**. Every change on a remote host is shown to the user
+in plain words, requires explicit consent, stays strictly inside
+`~/.local/share/cortland/remote/`, and is recorded locally.
+
+### 1. Strict Remote Boundary & PATH Priority
+
+| Rule | Guarantee |
+|---|---|
+| **Filesystem boundary** | Cortland writes **only** under `~/.local/share/cortland/remote/` on the remote host (`<version>/` directories, temp staging files, and a `current` symlink) so a desktop Cortland sharing `~/.local/share/cortland/` on the same host is never touched. Every remote shell script refuses to run if `$HOME` is empty or `/`. It never creates or edits shell rc files (`.bashrc`, `.zshrc`, `.profile`), `PATH`, crontabs, `/etc`, `/usr/local`, or persistent systemd unit files (`~/.config/systemd/user/`). |
+| **Detached daemon start** | `cortlandd --bridge` probes `loginctl show-user $USER -p Linger` and `busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses` (defaulting to `Linger=no`, `KillUserProcesses=false` if unavailable). When `Linger=yes`, it starts `cortlandd` as a transient `systemd-run --user --unit=cortlandd ...` service (no installed unit file). When `Linger=no`, it uses a `tmux`-style detached `setsid` double-fork (`SIGHUP` ignored, stdio to `/dev/null`, extra fds closed) so `cortlandd` stays out of `user@.service` and survives SSH logout without lingering. |
+| **No automatic lingering** | Cortland never runs `loginctl enable-linger`. It emits a `MuxOp::Notice` warning **only** when `Linger=no` **and** `KillUserProcesses=yes`: *"This host stops your processes when you log out, so sessions here end when you disconnect. To keep them running, run this on `<host>`: `loginctl enable-linger`."* |
+| **PATH / distro priority** | If `cortlandd` is already on the remote `PATH` (e.g. installed via a distro package) or configured via `remote_bin`, Cortland uses it as-is and **never** offers to overwrite, update, or uninstall it. |
+
+### 2. Remote Probe & Version Handshake
+
+Before starting `RemoteTransport` for an SSH host, `RemoteInstaller::probe()`
+runs a single read-only command over SSH (`ssh -T -o BatchMode=yes -o
+ConnectTimeout=10 -- <host> ...`) to inspect the host without modifying it:
+
+1. **Architecture:** `uname -sm` (e.g. `Linux x86_64`, `Linux aarch64`).
+2. **Explicit `remote_bin` or `PATH` `cortlandd`:** checks `command -v
+   cortlandd` (or `remote_bin`) and queries `--version` / `--build-id`.
+3. **Managed install:** checks `~/.local/share/cortland/remote/current/cortlandd` and
+   queries `--version` / `--build-id` (and whether a daemon is currently
+   answering on the remote `cortlandd.sock` plus its live session count via
+   `--session-count`).
+
+`cortlandd` adds three lightweight local-only CLI flags to support probing,
+takeover, and clean removal:
+- `--build-id`: prints `CORTLAND_BUILD_ID` and exits `0`.
+- `--session-count`: connects to `--socket`, queries `List`, prints the count
+  of active (non-exited) sessions (or `0` if no daemon is listening), and exits `0`.
+- `--stop`: connects to `--socket`, sends `KillAll` and a clean shutdown
+  request (or waits for idle exit) so uninstall stops only the managed daemon
+  without `pkill`, and exits `0`.
+- `--takeover-detached`: launches the new `cortlandd --takeover` detached
+  (preferring a transient `systemd-run --user` unit, falling back to
+  double-fork), polls `cortlandd.sock` until the new `buildId` is answering (up
+  to 5 s), and exits `0` (or non-zero with error on stderr). This lets an SSH
+  update command complete cleanly while the new daemon stays running in the
+  background.
+
+**Decision flow from probe result:**
+
+- **SSH error (auth, host key, unreachable):** fail immediately and display the
+  SSH error text; never show the install dialog.
+- **Explicit `remote_bin` or `PATH` `cortlandd` found:** connect directly with
+  `RemoteTransport` (Step 3a behavior; never modified or uninstalled). If its
+  version/buildId is older than the window and protocol is compatible, attach
+  and display a notice: *"`<host>`'s `cortlandd` comes from a package; update
+  it with your package manager."* If the protocol is incompatible, refuse to
+  attach, explain why, and offer nothing that writes to the host.
+- **Managed `cortlandd` found and matches local `buildId` (and version):**
+  connect directly via `~/.local/share/cortland/remote/current/cortlandd --bridge`.
+- **Managed `cortlandd` found, version or `buildId` differs:**
+  - If `always_update = true` on this host's `[[remote.hosts]]` entry in
+    `config.toml`, run the update with visible progress (still logged locally).
+  - Otherwise, show the **Update Consent Dialog**.
+- **No `cortlandd` found on `PATH` or `~/.local/share/cortland/remote/`:**
+  - Show the **Install Consent Dialog**.
+
+### 3. Consent Dialogs & User Flows
+
+#### First-Connect Install Dialog (no `cortlandd` on host)
+
+Shown in the remote window before any bytes are uploaded:
+
+> **Keep your sessions running on `<host>`?**
+>
+> To keep terminals and agents running on `<host>` after you close Cortland,
+> lose Wi-Fi, or shut your laptop, Cortland needs a small helper there called
+> `cortlandd`. When you reconnect, everything is where you left it, including
+> output from while you were away.
+>
+> Install it to `~/.local/share/cortland/remote/` on `<host>`? About a `<size>`
+> download, no admin rights needed, nothing else on `<host>` changes. You can
+> remove it any time.
+>
+> `[Install and connect]` `[Connect without it]` `[Cancel]` · `Details…`
+
+- **`Details…`** (collapsible disclosure inside the dialog): shows the exact
+  tarball filename and target arch (`linux-x86_64` / `linux-aarch64`), where it
+  comes from (local bundle path or release URL), its **pinned** SHA-256
+  checksum, download/unpacked size, and the exact destination path
+  (`~/.local/share/cortland/remote/<version>/`). When a dev override
+  (`CORTLAND_REMOTE_BUNDLE_DIR`) supplies its own manifest, the dialog
+  prominently displays **"unofficial build"**.
+- **`Install and connect`:** verifies the tarball locally against the pinned
+  manifest SHA-256 before uploading a single byte; streams the tarball over SSH
+  stdin into a temporary file under `~/.local/share/cortland/remote/`; verifies
+  SHA-256 **on the remote host** using `sha256sum` or `shasum -a 256` (refusing
+  to unpack or execute if neither tool exists or if the hash mismatches);
+  extracts into a temp dir under `~/.local/share/cortland/remote/`, renames it into
+  `~/.local/share/cortland/remote/<version>/`, and atomically swaps
+  `~/.local/share/cortland/remote/current` (`ln -s` to a temp symlink + `mv -Tf`);
+  writes the local audit log entry; and connects `RemoteTransport` to
+  `~/.local/share/cortland/remote/current/cortlandd --bridge`. Progress steps
+  (*Uploading…*, *Verifying checksum…*, *Starting cortlandd…*) are shown
+  visibly in the window.
+- **`Connect without it`:** opens a plain interactive `ssh -- <host>` session
+  as a tab in the **local** Cortland window (matching the SSH hosts panel, not
+  a remote window; ends when disconnected) and leaves the remote host
+  completely untouched.
+- **`Cancel`:** leaves the remote host completely untouched and displays the
+  manual install steps (tarball path/URL, pinned SHA-256, and extraction
+  commands).
+
+#### Update Dialog (managed `cortlandd` is a different version)
+
+> `<host>` has `cortlandd` `<remoteVer>`; this Cortland is `<localVer>`.
+> Running sessions and agents keep going during the update.
+>
+> `[Update]` `[Not now]`
+> `☐ Always update on this host`
+
+- **`Update`:** uploads and checksum-verifies the new tarball into
+  `~/.local/share/cortland/remote/<newVer>/`, flips
+  `~/.local/share/cortland/remote/current` atomically, runs
+  `~/.local/share/cortland/remote/<newVer>/cortlandd --takeover-detached` so any
+  running daemon hands over all live PTYs, replay buffers, agent states, and
+  tasks over local `SCM_RIGHTS` on the remote host, prunes superseded version
+  directories strictly inside `~/.local/share/cortland/remote/`, records the
+  update in the local audit log, and connects the bridge.
+- **`Not now`:** connects immediately using the existing
+  `~/.local/share/cortland/remote/current/cortlandd --bridge` (protocol v2
+  tolerates `buildId` skew).
+- **`Always update on this host`:** opt-in checkbox, **off by default**, stored
+  per-host as `always_update = true` on `[[remote.hosts]]` in `config.toml` and
+  toggleable in **Preferences → Remote** (and in the remote window's host menu).
+
+### 4. Tarball Source & Packaging (`bin/package-cortlandd`)
+
+#### Where the Window Gets the Tarball & Pinned Checksums (No Hidden Fetches)
+
+A `.sha256` file fetched next to a tarball only guards against truncation, not
+tampering. Therefore, the expected SHA-256 for every supported architecture
+(`x86_64`, `aarch64`) is **pinned in a manifest (`manifest.json`) generated by
+`bin/package-cortlandd` and shipped with the local Cortland package** (e.g.
+`/usr/share/cortland/remote/manifest.json` or compiled-in fallback).
+
+`RemoteInstaller` resolves `cortlandd-<version>-linux-<arch>.tar.gz` in this
+explicit order, and **refuses any tarball whose SHA-256 does not match the
+pinned manifest** (no upload, no unpack, no run):
+
+1. **Dev override:** `CORTLAND_REMOTE_BUNDLE_DIR` env var or `[remote]
+   bundle_dir` in `config.toml`. May supply its own `manifest.json` for local
+   testing/development; whenever a non-shipped manifest is used, the consent
+   dialog clearly labels it **"unofficial build"**.
+2. **Bundled alongside Cortland (primary; both `x86_64` and `aarch64`):**
+   `/usr/share/cortland/remote/` (or `<appDir>/../share/cortland/remote/`, or
+   `<repo>/dist/` in dev builds). Zero network requests from the laptop; works
+   completely offline.
+3. **Release URL fallback (only for an arch not bundled locally):** fetched
+   **only after** the user clicks **Install and connect** or **Update** (never
+   silently before consent), downloaded from `[remote] release_url` (defaulting
+   to GitHub Releases for the matching `v<version>` tag), cached in
+   `~/.cache/cortland/remote/`, and verified against the **pinned** SHA-256
+   from the local manifest before upload.
+
+`Details…` always displays the exact resolved source (local file path or
+release URL), the pinned SHA-256, and whether the build is official or an
+unofficial dev override before the user consents.
+
+#### Packaging Script (`bin/package-cortlandd`)
+
+`[DOCKER="sudo docker"] bin/package-cortlandd [--arch x86_64|aarch64] [--version <ver>] [--out <dir>]`
+builds a self-contained, stripped release tarball + `.sha256` inside a cached
+Docker builder image (passing `DOCKER="sudo docker"` keeps `git describe`, the
+build ID, and `dist/` file ownership as the invoking user via `--user
+"$(id -u):$(id -g)"`):
+
+- **Base image & glibc baseline:** `ubuntu:22.04` (**glibc 2.35**), which runs
+  on Ubuntu 22.04 / 24.04 / 26.04, Debian 12+ (glibc 2.36), Fedora 36+, and
+  Arch Linux.
+- **Qt 6 Core without ICU:** built from Qt 6 `qtbase` source inside a cached
+  Docker layer (`cortland-qt6core-noicu:<arch>`) with `-no-icu`, `-no-gui`,
+  `-no-widgets`, `-no-sql`, `-no-network`, `-no-dbus`, `-no-opengl`,
+  `-no-openssl`, `-release`, and `-static` (or shared `libQt6Core.so.6` +
+  `libQt6Concurrent.so.6` with `$ORIGIN/lib` RPATH—preferring static Qt if
+  size is smaller and build is clean, else shared + `$ORIGIN/lib`). The Qt
+  builder layer is cached in Docker so rebuilding `cortlandd` takes seconds.
+- **Size budget:** ~5 MB gzipped download, ~12 MB unpacked on disk (avoiding
+  ICU's ~39 MB of locale tables).
+- **Outputs:**
+  - `dist/cortlandd-<version>-linux-<arch>.tar.gz`
+  - `dist/cortlandd-<version>-linux-<arch>.tar.gz.sha256`
+  - `dist/manifest.json` (merges/updates the pinned `{version, buildId, arches: {x86_64: {file, sha256, downloadBytes, unpackedBytes, glibcBaseline}, ...}}` entry)
+  - Prints download size, unpacked size, and maximum required `GLIBC_*` symbol
+    version (verified via `readelf`).
+
+### 5. One-Step Uninstall
+
+Exposed in three places:
+1. **Command Palette:** **Remove cortlandd from `<host>`…**
+2. **Remote Window Menu:** clicking the remote host badge pill in the tab bar
+   opens a menu with *Reconnect Now*, *Always update on `<host>`*, and
+   *Remove cortlandd from `<host>`…*.
+3. **CLI:** `cortland --remote <host> --uninstall` (prints a warning and asks
+   for confirmation if sessions are running; exits `0` on success).
+
+**Uninstall steps:**
+1. Probe the host. If `cortlandd` is on `PATH` / `remote_bin` and
+   `~/.local/share/cortland/remote/` does not exist, refuse to touch it and
+   report that it is managed outside Cortland.
+2. Query active session count (`~/.local/share/cortland/remote/current/cortlandd
+   --session-count`). If `> 0`, warn the user with the count of running
+   sessions and require explicit confirmation before stopping them.
+3. Stop the managed daemon (`~/.local/share/cortland/remote/current/cortlandd
+   --stop`), remove **only** `~/.local/share/cortland/remote/` (`rm -rf --
+   "$HOME/.local/share/cortland/remote"`), and `rmdir` the parent
+   `~/.local/share/cortland` only if empty.
+4. Record the removal in the local audit log.
+
+### 6. Local Audit Log
+
+Every install, update, and removal appends one JSON-lines record to
+`~/.local/state/cortland/remote-install.log` (respecting `$XDG_STATE_HOME`,
+overridable via `CORTLAND_REMOTE_LOG` for tests):
+
+```json
+{"ts":"2026-12-02T23:30:00Z","action":"install","host":"buildbox","version":"0.1.0","buildId":"0.1.0-...","sha256":"...","source":"/usr/share/cortland/remote/cortlandd-0.1.0-linux-x86_64.tar.gz","remotePath":"~/.local/share/cortland/remote/0.1.0","ok":true}
+```
+
+### 7. Test Plan (Simulated Remote, No Real SSH Hosts)
+
+All tests use an injectable fake-SSH wrapper executing commands locally with
+`HOME` and `XDG_RUNTIME_DIR` pointed at a `QTemporaryDir` (never connecting to
+real SSH hosts or touching `~/.config/cortland/` or `/run/user/1000/`):
+
+1. **Install on consent:** missing `cortlandd` → consent → upload + SHA-256
+   verify + extract into `$TEMP_HOME/.local/share/cortland/remote/<ver>/` + `current`
+   symlink → bridge connects → audit log written; no shell rc or systemd unit
+   files created.
+2. **Cancel leaves host untouched:** cancel creates nothing under `$TEMP_HOME`
+   and returns manual install steps.
+3. **Connect without it:** returns plain `ssh -- <host>` command and leaves
+   `$TEMP_HOME` untouched.
+4. **Update with takeover keeping a session alive:** running session on v1
+   managed daemon survives update to v2 via `--takeover-detached` and stays
+   interactive; old version pruned; audit log written.
+5. **PATH-installed daemon untouched:** daemon on fake remote `PATH` takes
+   priority, is never overwritten, and uninstall refuses to remove it.
+6. **Uninstall removes only `~/.local/share/cortland/remote/` and warns if sessions
+   run:** reports running session count before confirming; after confirmation,
+   stops daemon and deletes only `~/.local/share/cortland/remote/` (rmdir parent
+   only if empty) while preserving sibling files in `$TEMP_HOME/.local/share/cortland/`,
+   `$TEMP_HOME/.local/share/`, and `$TEMP_HOME/.bashrc`; verifies empty/root
+   `$HOME` is refused; audit log written.
+7. **Checksum mismatch refuses to run:** tampered tarball or `.sha256` fails
+   verification before extraction/execution and leaves the host untouched.

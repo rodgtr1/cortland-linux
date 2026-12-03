@@ -49,6 +49,7 @@ SOURCES += \
     ../../src/approvals.cpp \
     ../../src/config.cpp \
     ../../src/droppaths.cpp \
+    ../../src/glibccompat.cpp \
     ../../src/ipcserver.cpp \
     ../../src/panelaunch.cpp \
     ../../src/panenames.cpp \
