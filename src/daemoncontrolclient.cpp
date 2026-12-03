@@ -9,6 +9,7 @@
 #include <QJsonDocument>
 #include <QProcessEnvironment>
 #include <QSocketNotifier>
+#include <QSysInfo>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -179,9 +180,14 @@ struct ControlAttachResult {
     QByteArray inbuf;
     QJsonObject snapshot;
     QString windowToken;
+    QString windowId;
     QStringList capabilities;
     QJsonObject tools;
     bool alreadyAttached = false;
+    bool supportsTakeover = false;
+    QJsonObject attachedWindow;
+    bool displacedPrevious = false;
+    QJsonObject previousWindow;
     bool timedOut = false;
     QString error;
 };
@@ -189,6 +195,7 @@ struct ControlAttachResult {
 ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, const QString& controlSocketPath,
                                                bool sessionAutoApprove, const QStringList& windowEnv,
                                                const QJsonObject& initialTasks, const QString& windowToken,
+                                               const QString& windowLabel, bool takeover,
                                                const QString& approvalMode, const QString& sandboxApprovalMode,
                                                int timeoutMs, const std::atomic<bool>* cancel = nullptr) {
     ControlAttachResult res;
@@ -250,6 +257,8 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
         if (!sandboxApprovalMode.isEmpty()) req[QStringLiteral("sandboxApprovalMode")] = sandboxApprovalMode;
     }
     if (!windowToken.isEmpty()) req[QStringLiteral("windowToken")] = windowToken;
+    if (!windowLabel.isEmpty()) req[QStringLiteral("windowLabel")] = windowLabel;
+    if (takeover) req[QStringLiteral("takeover")] = true;
     if (!remote && !controlSocketPath.isEmpty()) req[QStringLiteral("controlSocketPath")] = controlSocketPath;
     if (!remote) {
         req[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(windowEnv);
@@ -277,6 +286,10 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
     const QJsonObject ackObj = QJsonDocument::fromJson(ack.payload).object();
     if (!ackObj.value(QStringLiteral("ok")).toBool(false)) {
         res.alreadyAttached = ackObj.value(QStringLiteral("already_attached")).toBool(false);
+        res.supportsTakeover = ackObj.value(QStringLiteral("supportsTakeover")).toBool(false);
+        if (ackObj.value(QStringLiteral("attachedWindow")).isObject()) {
+            res.attachedWindow = ackObj.value(QStringLiteral("attachedWindow")).toObject();
+        }
         return fail(ackObj.value(QStringLiteral("error")).toString(QStringLiteral("WindowAttach rejected")));
     }
     if (!remote && !ackObj.value(QStringLiteral("ownsControlSocket")).toBool(false))
@@ -287,6 +300,11 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
     res.inbuf = std::move(inbuf);
     res.snapshot = ackObj.value(QStringLiteral("snapshot")).toObject();
     res.windowToken = ackObj.value(QStringLiteral("windowToken")).toString();
+    res.windowId = ackObj.value(QStringLiteral("windowId")).toString();
+    res.displacedPrevious = ackObj.value(QStringLiteral("displacedPrevious")).toBool(false);
+    if (ackObj.value(QStringLiteral("previousWindow")).isObject()) {
+        res.previousWindow = ackObj.value(QStringLiteral("previousWindow")).toObject();
+    }
     for (const QJsonValue& v : ackObj.value(QStringLiteral("capabilities")).toArray()) {
         const QString c = v.toString();
         if (!c.isEmpty()) res.capabilities << c;
@@ -303,19 +321,46 @@ DaemonControlClient::DaemonControlClient(QObject* parent) : QObject(parent) {}
 
 DaemonControlClient::~DaemonControlClient() { detach(); }
 
+QString DaemonControlClient::defaultWindowLabel(bool remote) {
+    QString host = QSysInfo::machineHostName().trimmed();
+    if (host.isEmpty()) host = QStringLiteral("this window");
+    return QStringLiteral("%1 (%2)").arg(host, remote ? QStringLiteral("remote") : QStringLiteral("local"));
+}
+
+QString DaemonControlClient::conflictWindowLabel() const {
+    const QString label = m_attachedWindow.value(QStringLiteral("label")).toString().trimmed();
+    return label.isEmpty() ? QStringLiteral("another window") : label;
+}
+
+void DaemonControlClient::setPendingTakeover(bool on) {
+    if (m_pendingTakeover == on) return;
+    m_pendingTakeover = on;
+    emit takeoverStateChanged();
+}
+
+void DaemonControlClient::setTargetName(const QString& name) {
+    if (m_targetName == name) return;
+    m_targetName = name;
+    emit takeoverStateChanged();
+}
+
 bool DaemonControlClient::attach(const QString& daemonSocketPath, const QString& controlSocketPath,
-                                 bool sessionAutoApprove, int timeoutMs) {
+                                 bool sessionAutoApprove, int timeoutMs, bool takeover) {
     detach();
     m_detaching = false;
-    return attachInternal(daemonSocketPath, controlSocketPath, sessionAutoApprove, timeoutMs);
+    return attachInternal(daemonSocketPath, controlSocketPath, sessionAutoApprove, timeoutMs, takeover);
 }
 
 bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const QString& controlSocketPath,
-                                         bool sessionAutoApprove, int timeoutMs) {
+                                         bool sessionAutoApprove, int timeoutMs, bool takeover) {
     closeSocket();
     m_attached = false;
     m_ownsControlSocket = false;
     m_alreadyAttached = false;
+    m_supportsTakeover = false;
+    m_attachedWindow = QJsonObject{};
+    m_displacedPrevious = false;
+    m_previousWindow = QJsonObject{};
     m_timedOut = false;
     m_daemonSocketPath = daemonSocketPath;
     m_controlSocketPath = controlSocketPath;
@@ -325,28 +370,129 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     m_capabilities.clear();
     m_tools = QJsonObject{};
 
+    const bool remote = DaemonPty::isRemoteMode();
+    const QString label = m_windowLabel.isEmpty() ? defaultWindowLabel(remote) : m_windowLabel;
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
     ControlAttachResult res =
         performControlAttachWorker(daemonSocketPath, controlSocketPath, sessionAutoApprove, windowEnv, initTasks,
-                                   m_windowToken, m_approvalMode, m_sandboxApprovalMode, timeoutMs, nullptr);
+                                   m_windowToken, label, takeover, m_approvalMode, m_sandboxApprovalMode, timeoutMs,
+                                   nullptr);
     if (!res.ok) {
         m_alreadyAttached = res.alreadyAttached;
+        m_supportsTakeover = res.supportsTakeover;
+        m_attachedWindow = std::move(res.attachedWindow);
         m_timedOut = res.timedOut;
         m_lastError = res.error;
+        emit takeoverStateChanged();
         return false;
     }
 
+    const bool wasDisplaced = m_displaced;
     m_fd = res.fd.release();
     m_inbuf = std::move(res.inbuf);
     m_attached = true;
     m_ownsControlSocket = true;
+    m_displaced = false;
+    m_displacedByLabel.clear();
+    m_displacedByRemote = false;
+    m_displacedAtMs = 0;
+    m_pendingTakeover = false;
+    m_takeoverError.clear();
     if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+    m_windowId = res.windowId;
+    m_displacedPrevious = res.displacedPrevious;
+    m_previousWindow = std::move(res.previousWindow);
     m_capabilities = std::move(res.capabilities);
     m_tools = std::move(res.tools);
     m_snapshot = std::move(res.snapshot);
     startAsyncIO();
+    if (wasDisplaced) emit displacedChanged();
+    emit takeoverStateChanged();
     return true;
+}
+
+void DaemonControlClient::requestTakeover() {
+    startTakeover(DaemonPty::isRemoteMode() ? 5000 : 2000);
+}
+
+void DaemonControlClient::startTakeover(int timeoutMs) {
+    if (m_detaching || m_takeoverInFlight) return;
+    m_takeoverInFlight = true;
+    m_takeoverError.clear();
+    m_reconnectInFlight = false;
+    if (m_reconnectTimer) m_reconnectTimer->stop();
+    if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
+    const uint64_t gen = ++m_asyncGen;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_cancelFlag = cancel;
+    emit takeoverStateChanged();
+
+    const bool wasDisplaced = m_displaced;
+    const bool remote = DaemonPty::isRemoteMode();
+    const QString daemonSock = m_daemonSocketPath;
+    const QString controlSock = m_controlSocketPath;
+    const bool sessionAutoApprove = m_sessionAutoApprove;
+    const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
+    const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
+    const QString label = m_windowLabel.isEmpty() ? defaultWindowLabel(remote) : m_windowLabel;
+    const QString approvalMode = m_approvalMode;
+    const QString sandboxApprovalMode = m_sandboxApprovalMode;
+
+    auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
+    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen, wasDisplaced] {
+        watcher->deleteLater();
+        m_takeoverInFlight = false;
+        ControlAttachResult res = watcher->result();
+        if (m_detaching || gen != m_asyncGen) return;
+
+        if (res.ok) {
+            closeSocket();
+            m_fd = res.fd.release();
+            m_inbuf = std::move(res.inbuf);
+            m_attached = true;
+            m_ownsControlSocket = true;
+            m_alreadyAttached = false;
+            m_supportsTakeover = false;
+            m_attachedWindow = QJsonObject{};
+            m_timedOut = false;
+            m_lastError.clear();
+            m_takeoverError.clear();
+            m_pendingTakeover = false;
+            m_displaced = false;
+            m_displacedByLabel.clear();
+            m_displacedByRemote = false;
+            m_displacedAtMs = 0;
+            if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+            m_windowId = res.windowId;
+            m_displacedPrevious = res.displacedPrevious;
+            m_previousWindow = std::move(res.previousWindow);
+            m_capabilities = std::move(res.capabilities);
+            m_tools = std::move(res.tools);
+            m_snapshot = std::move(res.snapshot);
+            startAsyncIO();
+            if (wasDisplaced) emit displacedChanged();
+            emit takeoverStateChanged();
+            emit reattached(m_snapshot);
+            const QString prevLabel = m_previousWindow.value(QStringLiteral("label")).toString();
+            emit takeoverFinished(true, prevLabel, wasDisplaced);
+            return;
+        }
+        m_alreadyAttached = res.alreadyAttached;
+        m_supportsTakeover = res.supportsTakeover;
+        m_attachedWindow = std::move(res.attachedWindow);
+        m_timedOut = res.timedOut;
+        m_lastError = res.error;
+        m_takeoverError = res.error;
+        emit takeoverStateChanged();
+        emit takeoverFinished(false, QString(), wasDisplaced);
+    });
+    watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, label,
+                                          approvalMode, sandboxApprovalMode, timeoutMs, cancel]() -> ControlAttachResult {
+        return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks,
+                                          QString(), label, /*takeover=*/true, approvalMode, sandboxApprovalMode,
+                                          timeoutMs, cancel.get());
+    }));
 }
 
 void DaemonControlClient::detach() {
@@ -355,6 +501,7 @@ void DaemonControlClient::detach() {
     if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
     m_reconnectInFlight = false;
     m_restarting = false;
+    m_takeoverInFlight = false;
     if (m_reconnectTimer) {
         m_reconnectTimer->stop();
         delete m_reconnectTimer;
@@ -364,6 +511,15 @@ void DaemonControlClient::detach() {
     m_attached = false;
     m_ownsControlSocket = false;
     m_alreadyAttached = false;
+    m_supportsTakeover = false;
+    m_attachedWindow = QJsonObject{};
+    m_displacedPrevious = false;
+    m_previousWindow = QJsonObject{};
+    m_pendingTakeover = false;
+    m_displaced = false;
+    m_displacedByLabel.clear();
+    m_displacedByRemote = false;
+    m_displacedAtMs = 0;
 }
 
 void DaemonControlClient::sendWindowUpdate(const QJsonObject& update) {
@@ -416,7 +572,29 @@ void DaemonControlClient::drainBufferedFrames() {
 void DaemonControlClient::processFrame(const cortlandd::Frame& frame) {
     if (frame.type == cortlandd::FrameType::StateEvent) {
         const QJsonObject obj = QJsonDocument::fromJson(frame.payload).object();
-        if (!obj.isEmpty()) emit stateEvent(obj);
+        if (obj.isEmpty()) return;
+        if (obj.value(QStringLiteral("kind")).toString() == QLatin1String("window_displaced")) {
+            const QJsonObject by = obj.value(QStringLiteral("by")).toObject();
+            const QString label = by.value(QStringLiteral("label")).toString().trimmed();
+            m_displaced = true;
+            m_attached = false;
+            m_displacedByLabel = label.isEmpty() ? QStringLiteral("another window") : label;
+            m_displacedByRemote = by.value(QStringLiteral("remote")).toBool(false);
+            m_displacedAtMs = qint64(obj.value(QStringLiteral("atMs")).toInteger(0));
+            ++m_asyncGen;
+            if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
+            m_reconnectInFlight = false;
+            if (m_reconnectTimer) {
+                m_reconnectTimer->stop();
+                m_reconnectTimer->deleteLater();
+                m_reconnectTimer = nullptr;
+            }
+            emit stateEvent(obj);
+            emit displaced(m_displacedByLabel, m_displacedByRemote, m_displacedAtMs);
+            emit displacedChanged();
+            return;
+        }
+        emit stateEvent(obj);
         return;
     }
     if (frame.type == cortlandd::FrameType::ForwardRequest) {
@@ -468,6 +646,9 @@ void DaemonControlClient::onReadable() {
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        // Drain any frames received right before EOF (e.g. window_displaced)
+        // before closing the socket so displaced state suppresses reconnect.
+        drainBufferedFrames();
         closeSocket();
         beginReconnect();
         return;
@@ -551,7 +732,7 @@ void DaemonControlClient::startBackgroundAttach(const QString& daemonSocketPath,
 }
 
 void DaemonControlClient::beginReconnect() {
-    if (m_detaching || !m_attached) return;
+    if (m_detaching || m_displaced || !m_attached) return;
     m_attached = false;
     m_reconnectDeadline.start();
     m_reconnectBackoffMs = 30;
@@ -559,7 +740,7 @@ void DaemonControlClient::beginReconnect() {
         if (!m_remoteReconnectHooked) {
             m_remoteReconnectHooked = true;
             connect(rt, &RemoteTransport::connected, this, [this] {
-                if (!m_detaching && !m_attached) attemptReconnect();
+                if (!m_detaching && !m_displaced && !m_attached) attemptReconnect();
             });
         }
         if (rt->isConnected()) {
@@ -595,7 +776,7 @@ bool DaemonControlClient::attemptRestartAndReattach(int timeoutMs) {
 }
 
 void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
-    if (m_detaching || m_restarting) return;
+    if (m_detaching || m_displaced || m_restarting) return;
     if (m_daemonSocketPath.isEmpty()) {
         m_lastError = QStringLiteral("no daemon socket path");
         QTimer::singleShot(0, this, [this] {
@@ -620,6 +801,7 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
     const QString token = m_windowToken;
+    const QString label = m_windowLabel.isEmpty() ? defaultWindowLabel(DaemonPty::isRemoteMode()) : m_windowLabel;
     const QString approvalMode = m_approvalMode;
     const QString sandboxApprovalMode = m_sandboxApprovalMode;
 
@@ -628,7 +810,7 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
         watcher->deleteLater();
         m_restarting = false;
         ControlAttachResult res = watcher->result();
-        if (m_detaching || gen != m_asyncGen) return;
+        if (m_detaching || m_displaced || gen != m_asyncGen) return;
 
         if (res.ok) {
             closeSocket();
@@ -637,11 +819,14 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
             m_attached = true;
             m_ownsControlSocket = true;
             m_alreadyAttached = false;
+            m_supportsTakeover = false;
+            m_attachedWindow = QJsonObject{};
             m_timedOut = false;
             m_lastError.clear();
             if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+            m_windowId = res.windowId;
             m_capabilities = std::move(res.capabilities);
-    m_tools = std::move(res.tools);
+            m_tools = std::move(res.tools);
             m_snapshot = std::move(res.snapshot);
             startAsyncIO();
             emit reattached(m_snapshot);
@@ -649,13 +834,15 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
             return;
         }
         m_alreadyAttached = res.alreadyAttached;
+        m_supportsTakeover = res.supportsTakeover;
+        m_attachedWindow = std::move(res.attachedWindow);
         m_timedOut = res.timedOut;
         m_lastError = res.error;
         emit restartFinished(false);
     });
     watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, ctrlOverride, bin, autoStart, sessionAutoApprove,
-                                          windowEnv, initTasks, token, approvalMode, sandboxApprovalMode, timeoutMs,
-                                          cancel]() -> ControlAttachResult {
+                                          windowEnv, initTasks, token, label, approvalMode, sandboxApprovalMode,
+                                          timeoutMs, cancel]() -> ControlAttachResult {
         QString err;
         if (!DaemonPty::ensureDaemonRunningCancellable(daemonSock, ctrlOverride, bin, autoStart, &err, cancel.get())) {
             ControlAttachResult out;
@@ -663,12 +850,13 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
             return out;
         }
         return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
-                                          approvalMode, sandboxApprovalMode, timeoutMs, cancel.get());
+                                          label, /*takeover=*/false, approvalMode, sandboxApprovalMode, timeoutMs,
+                                          cancel.get());
     }));
 }
 
 void DaemonControlClient::attemptReconnect() {
-    if (m_detaching || m_reconnectInFlight || m_restarting) return;
+    if (m_detaching || m_displaced || m_reconnectInFlight || m_restarting) return;
     const bool remote = DaemonPty::isRemoteMode();
     if (remote && !DaemonPty::remoteTransport()->isConnected()) return;
     m_reconnectInFlight = true;
@@ -683,6 +871,7 @@ void DaemonControlClient::attemptReconnect() {
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
     const QString token = m_windowToken;
+    const QString label = m_windowLabel.isEmpty() ? defaultWindowLabel(remote) : m_windowLabel;
     const QString approvalMode = m_approvalMode;
     const QString sandboxApprovalMode = m_sandboxApprovalMode;
 
@@ -691,7 +880,7 @@ void DaemonControlClient::attemptReconnect() {
         watcher->deleteLater();
         m_reconnectInFlight = false;
         ControlAttachResult res = watcher->result();
-        if (m_detaching || gen != m_asyncGen) return;
+        if (m_detaching || m_displaced || gen != m_asyncGen) return;
 
         if (res.ok) {
             closeSocket();
@@ -700,11 +889,14 @@ void DaemonControlClient::attemptReconnect() {
             m_attached = true;
             m_ownsControlSocket = true;
             m_alreadyAttached = false;
+            m_supportsTakeover = false;
+            m_attachedWindow = QJsonObject{};
             m_timedOut = false;
             m_lastError.clear();
             if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+            m_windowId = res.windowId;
             m_capabilities = std::move(res.capabilities);
-    m_tools = std::move(res.tools);
+            m_tools = std::move(res.tools);
             m_snapshot = std::move(res.snapshot);
             startAsyncIO();
             if (m_reconnectTimer) {
@@ -716,6 +908,8 @@ void DaemonControlClient::attemptReconnect() {
             return;
         }
         m_alreadyAttached = res.alreadyAttached;
+        m_supportsTakeover = res.supportsTakeover;
+        m_attachedWindow = std::move(res.attachedWindow);
         m_timedOut = res.timedOut;
         m_lastError = res.error;
         if (m_alreadyAttached) {
@@ -760,8 +954,9 @@ void DaemonControlClient::attemptReconnect() {
         if (m_reconnectTimer) m_reconnectTimer->start(m_reconnectBackoffMs);
     });
     watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
-                                          approvalMode, sandboxApprovalMode, remote, cancel]() -> ControlAttachResult {
+                                          label, approvalMode, sandboxApprovalMode, remote, cancel]() -> ControlAttachResult {
         return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, token,
-                                          approvalMode, sandboxApprovalMode, remote ? 2000 : 500, cancel.get());
+                                          label, /*takeover=*/false, approvalMode, sandboxApprovalMode,
+                                          remote ? 2000 : 500, cancel.get());
     }));
 }

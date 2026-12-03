@@ -36,6 +36,8 @@ namespace {
 
 QString g_socketPathOverride;
 QString g_controlSocketPathOverride;
+QString g_defaultWindowToken;
+QMutex g_windowTokenMutex;
 bool g_autoStartEnabled = true;
 std::atomic<RemoteTransport*> g_remoteTransport{nullptr};
 QMutex g_takeoverMutex;
@@ -606,12 +608,14 @@ struct AsyncOpResult {
     QJsonObject attachedAgentState;
     bool legacyDaemon = false;
     bool versionMismatch = false;
+    bool displaced = false;
     QString error;
 };
 
 struct ReconnectResult {
     bool ok = false;
     bool explicitReject = false;
+    bool displaced = false;
     OwnedFd fd;
     QByteArray inbuf;
     pid_t pid = -1;
@@ -1004,6 +1008,8 @@ bool DaemonPty::start(const QString& program, const QStringList& args, const QSt
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
     if (!m_spawnMeta.isEmpty()) req[QStringLiteral("meta")] = m_spawnMeta;
+    const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
+    if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
 
     if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req), std::min(ioTimeoutMs(), 2000))) {
         m_lastError = QStringLiteral("failed to send Spawn to cortlandd");
@@ -1019,7 +1025,11 @@ bool DaemonPty::start(const QString& program, const QStringList& args, const QSt
     const QJsonObject obj = QJsonDocument::fromJson(reply.payload).object();
     if (!obj.value(QStringLiteral("ok")).toBool(false)) {
         m_lastError = obj.value(QStringLiteral("error")).toString(QStringLiteral("spawn failed"));
-        closeSocket();
+        if (obj.value(QStringLiteral("displaced")).toBool(false)) {
+            pauseForDisplacement();
+        } else {
+            closeSocket();
+        }
         return false;
     }
     m_sessionId = obj.value(QStringLiteral("sessionId")).toString();
@@ -1045,6 +1055,8 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     req[QStringLiteral("rows")] = rows;
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
+    const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
+    if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
 
     if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req), std::min(ioTimeoutMs(), 2000))) {
         m_lastError = QStringLiteral("failed to send Attach to cortlandd");
@@ -1060,7 +1072,12 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     const QJsonObject obj = QJsonDocument::fromJson(reply.payload).object();
     if (!obj.value(QStringLiteral("ok")).toBool(false)) {
         m_lastError = obj.value(QStringLiteral("error")).toString(QStringLiteral("attach failed"));
-        closeSocket();
+        if (obj.value(QStringLiteral("displaced")).toBool(false)) {
+            m_sessionId = sessionId;
+            pauseForDisplacement();
+        } else {
+            closeSocket();
+        }
         return false;
     }
     m_sessionId = obj.value(QStringLiteral("sessionId")).toString(sessionId);
@@ -1137,6 +1154,8 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
     if (!m_spawnMeta.isEmpty()) req[QStringLiteral("meta")] = m_spawnMeta;
+    const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
+    if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
     const QByteArray spawnFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req);
 
     auto* watcher = new QFutureWatcher<AsyncOpResult>(this);
@@ -1154,6 +1173,11 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
         if (gen != m_asyncGen) return;
         m_connecting = false;
         if (!res.ok) {
+            if (res.displaced) {
+                m_lastError = res.error;
+                pauseForDisplacement();
+                return;
+            }
             m_legacyDaemon = res.legacyDaemon;
             m_versionMismatch = res.versionMismatch;
             m_lastError = res.error;
@@ -1207,6 +1231,7 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
         }
         const QJsonObject obj = QJsonDocument::fromJson(reply.payload).object();
         if (!obj.value(QStringLiteral("ok")).toBool(false)) {
+            out.displaced = obj.value(QStringLiteral("displaced")).toBool(false);
             out.error = obj.value(QStringLiteral("error")).toString(QStringLiteral("spawn failed"));
             return out;
         }
@@ -1262,16 +1287,24 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
     req[QStringLiteral("rows")] = rows;
     req[QStringLiteral("pixelWidth")] = pixelWidth;
     req[QStringLiteral("pixelHeight")] = pixelHeight;
+    const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
+    if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req);
 
     auto* watcher = new QFutureWatcher<AsyncOpResult>(this);
-    connect(watcher, &QFutureWatcher<AsyncOpResult>::finished, this, [this, watcher, gen] {
+    connect(watcher, &QFutureWatcher<AsyncOpResult>::finished, this, [this, watcher, gen, sessionId] {
         watcher->deleteLater();
         AsyncOpResult res = watcher->result();
         if (m_closingSession || gen != m_asyncGen) return;
         m_connecting = false;
         if (!res.ok) {
             cancelReplay();
+            if (res.displaced) {
+                m_sessionId = sessionId;
+                m_lastError = res.error;
+                pauseForDisplacement();
+                return;
+            }
             m_legacyDaemon = res.legacyDaemon;
             m_versionMismatch = res.versionMismatch;
             m_lastError = res.error;
@@ -1328,6 +1361,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         }
         const QJsonObject obj = QJsonDocument::fromJson(reply.payload).object();
         if (!obj.value(QStringLiteral("ok")).toBool(false)) {
+            out.displaced = obj.value(QStringLiteral("displaced")).toBool(false);
             out.error = obj.value(QStringLiteral("error")).toString(QStringLiteral("attach failed"));
             return out;
         }
@@ -1411,7 +1445,7 @@ void DaemonPty::onReadable() {
         // reconnect and re-attach with backoff before giving up.
         drainBufferedFrames();
         closeSocket();
-        if (!m_exited && !m_closingSession) {
+        if (!m_exited && !m_closingSession && !m_paused) {
             if (!m_sessionId.isEmpty()) {
                 beginReconnect();
             } else {
@@ -1424,8 +1458,39 @@ void DaemonPty::onReadable() {
     drainBufferedFrames();
 }
 
+QString DaemonPty::defaultWindowToken() {
+    QMutexLocker lock(&g_windowTokenMutex);
+    return g_defaultWindowToken;
+}
+
+void DaemonPty::setDefaultWindowToken(const QString& token) {
+    QMutexLocker lock(&g_windowTokenMutex);
+    g_defaultWindowToken = token;
+}
+
+void DaemonPty::pauseForDisplacement() {
+    if (m_paused) return;
+    m_paused = true;
+    m_reconnecting = false;
+    m_reconnectInFlight = false;
+    m_forceReplayOnReconnect = false;
+    ++m_asyncGen;
+    if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
+    if (m_reconnectTimer) m_reconnectTimer->stop();
+    m_reconnectPendingInput.clear();
+    closeSocket();
+}
+
+void DaemonPty::resumeFromDisplacement() {
+    if (!m_paused) return;
+    m_paused = false;
+    if (m_exited || m_closingSession || m_sessionId.isEmpty()) return;
+    m_forceReplayOnReconnect = true;
+    beginReconnect();
+}
+
 void DaemonPty::beginReconnect() {
-    if (m_reconnecting || m_exited || m_closingSession) return;
+    if (m_paused || m_reconnecting || m_exited || m_closingSession) return;
     m_reconnecting = true;
     m_reconnectDeadline.start();
     m_reconnectBackoffMs = 20;
@@ -1436,7 +1501,7 @@ void DaemonPty::beginReconnect() {
         if (!m_remoteReconnectHooked) {
             m_remoteReconnectHooked = true;
             connect(rt, &RemoteTransport::connected, this, [this] {
-                if (m_reconnecting && !m_exited && !m_closingSession) attemptReconnect();
+                if (!m_paused && m_reconnecting && !m_exited && !m_closingSession) attemptReconnect();
             });
         }
         if (rt->isConnected()) {
@@ -1458,7 +1523,7 @@ void DaemonPty::beginReconnect() {
 }
 
 void DaemonPty::attemptReconnect() {
-    if (!m_reconnecting || m_reconnectInFlight || m_exited || m_closingSession) return;
+    if (m_paused || !m_reconnecting || m_reconnectInFlight || m_exited || m_closingSession) return;
     const bool remote = isRemoteMode();
     if (remote && !remoteTransport()->isConnected()) return;
     m_reconnectInFlight = true;
@@ -1471,6 +1536,7 @@ void DaemonPty::attemptReconnect() {
     const int pxH = m_lastPixelHeight;
     const pid_t fallbackPid = m_pid;
     const int timeoutMs = std::min(remote ? 5000 : 2000, ioTimeoutMs());
+    const bool wantReplay = remote || m_forceReplayOnReconnect;
 
     if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
     const uint64_t gen = ++m_asyncGen;
@@ -1483,24 +1549,27 @@ void DaemonPty::attemptReconnect() {
     req[QStringLiteral("rows")] = rows;
     req[QStringLiteral("pixelWidth")] = pxW;
     req[QStringLiteral("pixelHeight")] = pxH;
-    // Remote reconnect replays output produced while the laptop was closed.
-    req[QStringLiteral("replay")] = remote;
+    // Remote reconnect and post-displacement take-back replay missed output.
+    req[QStringLiteral("replay")] = wantReplay;
+    const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
+    if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req);
 
     auto* watcher = new QFutureWatcher<ReconnectResult>(this);
-    connect(watcher, &QFutureWatcher<ReconnectResult>::finished, this, [this, watcher, gen, remote] {
+    connect(watcher, &QFutureWatcher<ReconnectResult>::finished, this, [this, watcher, gen, remote, wantReplay] {
         watcher->deleteLater();
         m_reconnectInFlight = false;
         ReconnectResult res = watcher->result();
-        if (gen != m_asyncGen || !m_reconnecting || m_exited || m_closingSession) return;
+        if (gen != m_asyncGen || m_paused || !m_reconnecting || m_exited || m_closingSession) return;
 
         if (res.ok) {
             m_fd = res.fd.release();
             m_inbuf = std::move(res.inbuf);
             m_pid = res.pid;
             m_reconnecting = false;
+            m_forceReplayOnReconnect = false;
             beginReplay();
-            if (remote) emit reconnectedWithReplay();
+            if (wantReplay) emit reconnectedWithReplay();
             startAsyncIO();
             if (m_lastCols != res.initialCols || m_lastRows != res.initialRows ||
                 m_lastPixelWidth != res.initialPixelWidth || m_lastPixelHeight != res.initialPixelHeight) {
@@ -1513,6 +1582,11 @@ void DaemonPty::attemptReconnect() {
             }
             cortlandd::logMessage(QStringLiteral("daemonpty"),
                                   QStringLiteral("reconnected session %1 on %2").arg(m_sessionId, res.sock));
+            return;
+        }
+        if (res.displaced) {
+            m_lastError = res.reason;
+            pauseForDisplacement();
             return;
         }
         if (res.explicitReject) {
@@ -1578,7 +1652,8 @@ void DaemonPty::attemptReconnect() {
             out.pid = pid_t(obj.value(QStringLiteral("pid")).toInteger(fallbackPid));
             return out;
         }
-        out.explicitReject = true;
+        out.displaced = obj.value(QStringLiteral("displaced")).toBool(false);
+        out.explicitReject = !out.displaced;
         out.reason = obj.value(QStringLiteral("error")).toString(QStringLiteral("attach failed"));
         return out;
     }));
@@ -1599,7 +1674,7 @@ bool DaemonPty::sendAsync(const QByteArray& encoded) {
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
             // Peer closed connection (e.g. during daemon swap): trigger reconnect.
             closeSocket();
-            if (!m_exited && !m_closingSession && !m_sessionId.isEmpty()) beginReconnect();
+            if (!m_paused && !m_exited && !m_closingSession && !m_sessionId.isEmpty()) beginReconnect();
             return false;
         }
         if (sent == encoded.size()) return true;
@@ -1645,7 +1720,7 @@ void DaemonPty::flushOutbox() {
 void DaemonPty::write(const QByteArray& data) { write(data.constData(), size_t(data.size())); }
 
 void DaemonPty::write(const char* data, size_t len) {
-    if (len == 0) return;
+    if (len == 0 || m_paused) return;
     if (m_reconnecting && isRemoteMode()) {
         // Drop keystrokes typed while a remote window is disconnected so stale
         // input is never replayed into an agent minutes later.
@@ -1675,6 +1750,8 @@ void DaemonPty::resize(int cols, int rows, int pixelWidth, int pixelHeight) {
 
 void DaemonPty::closeSession() {
     m_closingSession = true;
+    const bool wasPaused = m_paused;
+    m_paused = false;
     ++m_asyncGen;
     if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
     if (m_reconnectTimer) m_reconnectTimer->stop();
@@ -1682,7 +1759,13 @@ void DaemonPty::closeSession() {
     m_connecting = false;
     m_reconnecting = false;
     m_reconnectInFlight = false;
+    m_forceReplayOnReconnect = false;
     m_reconnectPendingInput.clear();
+    if (wasPaused) {
+        closeSocket();
+        m_exited = true;
+        return;
+    }
     if (m_fd >= 0) {
         const QByteArray killFrame = cortlandd::encodeFrame(cortlandd::FrameType::Kill);
         writeAllSync(killFrame, 500);

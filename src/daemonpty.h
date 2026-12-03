@@ -70,12 +70,20 @@ public:
     bool attachedExited() const { return m_attachedExited; }
     QJsonObject attachedAgentState() const { return m_attachedAgentState; }
     bool reconnecting() const { return m_reconnecting; }
+    bool isPaused() const { return m_paused; }
+    void pauseForDisplacement();
+    void resumeFromDisplacement();
     QString lastError() const { return m_lastError; }
     void setSpawnMetadata(const QJsonObject& meta) { m_spawnMeta = meta; }
     QJsonObject spawnMetadata() const { return m_spawnMeta; }
     void setServerPrepare(bool on) { m_serverPrepare = on; }
     void setServerSpawnOptions(const QJsonObject& opts) { m_serverSpawnOpts = opts; }
+    void setWindowToken(const QString& token) { m_windowToken = token; }
+    QString windowToken() const { return m_windowToken; }
     void setProtocolVersionForTest(uint32_t v) { m_protocolVersion = v; }
+
+    static QString defaultWindowToken();
+    static void setDefaultWindowToken(const QString& token);
 
     static RemoteTransport* remoteTransport();
     static void setRemoteTransport(RemoteTransport* transport);
@@ -154,6 +162,8 @@ private:
     bool m_connecting = false;
     bool m_reconnecting = false;
     bool m_reconnectInFlight = false;
+    bool m_paused = false;
+    bool m_forceReplayOnReconnect = false;
     bool m_replaying = false;
     bool m_serverPrepare = false;
     bool m_remoteReconnectHooked = false;
@@ -165,6 +175,7 @@ private:
     int m_lastPixelWidth = 0;
     int m_lastPixelHeight = 0;
     QString m_sessionId;
+    QString m_windowToken;
     QString m_lastError;
     QJsonObject m_spawnMeta;
     QJsonObject m_serverSpawnOpts;

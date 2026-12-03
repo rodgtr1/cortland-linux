@@ -181,6 +181,8 @@ public:
     bool reattachedExited() const { return m_reattachedExited; }
     bool attachFailed() const { return m_attachFailed; }
     Q_INVOKABLE void closeSession();
+    void pauseForDisplacement();
+    void resumeFromDisplacement();
     QString agentState() const { return m_agent->stateName(); }
     AgentStateDetector* agent() const { return m_agent; }
     QString notice() const { return m_notice; }

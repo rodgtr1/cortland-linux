@@ -16,6 +16,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QSocketNotifier>
+#include <QSysInfo>
 #include <QUrl>
 #include <QtConcurrent>
 #include <QtQml>
@@ -129,7 +130,9 @@ int main(int argc, char* argv[]) {
                                  "host");
     QCommandLineOption uninstallOpt("uninstall",
                                     "Remove Cortland-managed cortlandd (~/.local/share/cortland/remote/) from --remote HOST, then exit.");
-    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt, uninstallOpt});
+    QCommandLineOption takeoverOpt("takeover",
+                                   "Take over sessions if another Cortland window is already attached.");
+    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt, uninstallOpt, takeoverOpt});
 
     // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
     // everything after -e is the command, never Cortland's own options, so
@@ -393,6 +396,10 @@ int main(int argc, char* argv[]) {
     // legacy v1, or Step-1 v2 (rejects WindowAttach), fall back cleanly to
     // binding IpcServer in-process (local mode only — never in remote mode).
     DaemonControlClient daemonControl;
+    daemonControl.setWindowLabel(DaemonControlClient::defaultWindowLabel(isRemote));
+    const QString localHost = QSysInfo::machineHostName().trimmed();
+    daemonControl.setTargetName(isRemote ? (remoteSpec.name.isEmpty() ? remoteSpec.host : remoteSpec.name)
+                                         : (localHost.isEmpty() ? QStringLiteral("this machine") : localHost));
     if (!isRemote) {
         daemonControl.setInitialTasksProvider([&automation] { return automation.exportTasksState(); });
     } else {
@@ -423,20 +430,21 @@ int main(int argc, char* argv[]) {
     const QVariantMap daemonCheck =
         remotePendingConsent ? QVariantMap{} : session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
     bool daemonOwnsControl = false;
+    const bool cliTakeover = parser.isSet(takeoverOpt);
     if (!remotePendingConsent && !daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
         if (!isRemote) DaemonPty::ensureDaemonRunning(daemonSock);
         daemonOwnsControl = daemonControl.attach(isRemote ? QString() : daemonSock,
                                                  isRemote ? QString() : resolvedControlSock,
-                                                 desk.sessionAutoApprove(), isRemote ? 5000 : 1000);
-        if (!daemonOwnsControl) {
+                                                 desk.sessionAutoApprove(), isRemote ? 5000 : 1000, cliTakeover);
+        if (daemonOwnsControl) {
+            DaemonPty::setDefaultWindowToken(daemonControl.windowToken());
+        } else {
             if (daemonControl.alreadyAttached()) {
                 cortlandd::logMessage(QStringLiteral("cortland"),
-                                      QStringLiteral("exiting: another Cortland window is already attached to cortlandd"));
-                fprintf(stderr, "cortland: another Cortland window is already attached\n");
-                DaemonPty::setRemoteTransport(nullptr);
-                return 1;
-            }
-            if (!isRemote && daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
+                                      QStringLiteral("another Cortland window is already attached (%1); prompting for takeover")
+                                          .arg(daemonControl.conflictWindowLabel()));
+                daemonControl.setPendingTakeover(true);
+            } else if (!isRemote && daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
                 cortlandd::logMessage(
                     QStringLiteral("cortland"),
                     QStringLiteral("WindowAttach timed out against live cortlandd; retrying in background"));
@@ -466,9 +474,13 @@ int main(int argc, char* argv[]) {
         localSandboxServer->listen();
     };
 
+    bool daemonControlUiAttached = false;
     auto attachDaemonControlUi = [&] {
+        if (daemonControlUiAttached) return;
+        daemonControlUiAttached = true;
         desk.setRemoteMode(true);
         auto hydrateSnapshot = [&](const QJsonObject& snap) {
+            DaemonPty::setDefaultWindowToken(daemonControl.windowToken());
             QVariantList approvals;
             for (const QJsonValue& v : snap.value(QStringLiteral("approvals")).toArray())
                 approvals << v.toObject().toVariantMap();
@@ -491,7 +503,7 @@ int main(int argc, char* argv[]) {
         });
         QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation, hydrateSnapshot);
         QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &automation, [&] {
-            if (isRemote || daemonControl.alreadyAttached()) return;
+            if (isRemote || daemonControl.alreadyAttached() || daemonControl.isDisplaced()) return;
             if (DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
                 daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
                 return;
@@ -506,7 +518,7 @@ int main(int argc, char* argv[]) {
                                       QStringLiteral("reattached to restarted cortlandd"));
                 return;
             }
-            if (daemonControl.alreadyAttached()) return;
+            if (daemonControl.alreadyAttached() || daemonControl.isDisplaced()) return;
             if (daemonControl.timedOut() && DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
                 daemonControl.startBackgroundAttach(daemonSock, resolvedControlSock, desk.sessionAutoApprove());
                 return;
@@ -592,7 +604,7 @@ int main(int argc, char* argv[]) {
 
     if (daemonOwnsControl) {
         attachDaemonControlUi();
-    } else if (!remotePendingConsent) {
+    } else if (!remotePendingConsent && !daemonControl.pendingTakeover()) {
         startLocalIpc();
     }
     auto applyCommitMessage = [&] {
@@ -716,6 +728,12 @@ int main(int argc, char* argv[]) {
     // A scripted run saves and restores sessions only when given its own file.
     launch["sessionTest"] = qEnvironmentVariableIsSet("CORTLAND_SESSION_FILE");
     launch["daemonCheck"] = daemonCheck;
+    if (daemonOwnsControl && daemonControl.displacedPrevious()) {
+        const QString prevLabel = daemonControl.previousWindow().value(QStringLiteral("label")).toString();
+        launch["takeoverNotice"] =
+            QCoreApplication::translate("Main", "Took over sessions from %1.")
+                .arg(prevLabel.isEmpty() ? QCoreApplication::translate("Main", "another window") : prevLabel);
+    }
 
     // Declared before the engine so it outlives every binding that reads it.
     std::unique_ptr<RemoteWorkspaceBackend> remoteWorkspace;
@@ -741,6 +759,30 @@ int main(int argc, char* argv[]) {
     SshHosts sshHosts;
     QuickOpenModel quickOpenModel;
     RemoteHelper remoteHelper(remoteTransport.get(), &config);
+    QObject::connect(&daemonControl, &DaemonControlClient::displaced, &automation,
+                     [&](const QString&, bool, qint64) {
+                         for (TerminalView* v : automation.panes()) {
+                             if (v) v->pauseForDisplacement();
+                         }
+                         if (remoteWorkspace) remoteWorkspace->setPaused(true);
+                     });
+    QObject::connect(&daemonControl, &DaemonControlClient::takeoverFinished, &automation,
+                     [&](bool ok, const QString&, bool wasDisplaced) {
+                         if (!ok) return;
+                         DaemonPty::setDefaultWindowToken(daemonControl.windowToken());
+                         attachDaemonControlUi();
+                         if (isRemote) {
+                             bindRemoteWorkspace();
+                             remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
+                             if (remoteWorkspace) remoteWorkspace->setPaused(false);
+                         }
+                         if (wasDisplaced) {
+                             for (TerminalView* v : automation.panes()) {
+                                 if (v) v->resumeFromDisplacement();
+                             }
+                         }
+                     });
+
     if (isRemote) {
         remoteHelper.setRemoteMode(remoteSpec, remoteIsManaged);
         remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
@@ -761,10 +803,13 @@ int main(int argc, char* argv[]) {
                     remoteTransport = std::move(rt);
                     DaemonPty::setRemoteTransport(remoteTransport.get());
                     remoteHelper.setTransport(remoteTransport.get());
-                    if (daemonControl.attach(QString(), QString(), desk.sessionAutoApprove(), 5000)) {
+                    if (daemonControl.attach(QString(), QString(), desk.sessionAutoApprove(), 5000, cliTakeover)) {
+                        DaemonPty::setDefaultWindowToken(daemonControl.windowToken());
                         attachDaemonControlUi();
                         bindRemoteWorkspace();
                         remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
+                    } else if (daemonControl.alreadyAttached()) {
+                        daemonControl.setPendingTakeover(true);
                     }
                     return true;
                 });
@@ -803,6 +848,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("sshHosts", &sshHosts);
     engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
     engine.rootContext()->setContextProperty("remoteHelper", &remoteHelper);
+    engine.rootContext()->setContextProperty("daemonControl", &daemonControl);
     engine.rootContext()->setContextProperty("integrations", &integrations);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
@@ -832,6 +878,7 @@ int main(int argc, char* argv[]) {
     if (remoteWorkspace) remoteWorkspace->stop();
     remoteWorkspace.reset();
     daemonControl.detach();
+    DaemonPty::setDefaultWindowToken({});
     DaemonPty::setRemoteTransport(nullptr);
     if (remoteTransport) remoteTransport->stop();
     if (g_sigPipe[0] >= 0) ::close(g_sigPipe[0]);
