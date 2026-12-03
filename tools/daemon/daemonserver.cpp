@@ -673,6 +673,9 @@ void DaemonServer::close() {
         delete m_acceptNotifier;
         m_acceptNotifier = nullptr;
     }
+    // The clients are deleted here without onClientDisconnected, so drop every
+    // session's pointer to them first: destroySession below reads s->attached.
+    for (DaemonSession* s : std::as_const(m_sessions)) s->attached = nullptr;
     const QList<DaemonClient*> clients = m_clients.values();
     m_clients.clear();
     for (DaemonClient* c : clients) {
