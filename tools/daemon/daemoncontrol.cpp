@@ -8,6 +8,7 @@
 #include "panenames.h"
 #include "ptyprocess.h"
 #include "sandbox.h"
+#include "shellintegration.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -17,6 +18,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTimeZone>
 #include <QTimer>
@@ -98,6 +100,48 @@ QJsonArray pendingApprovalsJson(const ApprovalDesk* desk) {
     return out;
 }
 
+QString normalizeApprovalMode(const QString& raw) {
+    const QString m = raw.trimmed();
+    if (m == QLatin1String("claude-auto")) return QStringLiteral("review");
+    if (m == QLatin1String("ask") || m == QLatin1String("auto") ||
+        m == QLatin1String("review") || m == QLatin1String("bypass")) {
+        return m;
+    }
+    return {};
+}
+
+// Writes one approval-mode word atomically inside shellintegration::baseDirectory().
+// Only used in remote-managed mode; never writes outside baseDirectory or through a symlink.
+void writeManagedApprovalModeFile(const QString& mode, const QString& fileName) {
+    if (fileName != QLatin1String("approval-mode") && fileName != QLatin1String("approval-mode-sandbox")) return;
+    const QString dir = QDir::cleanPath(shellintegration::baseDirectory());
+    if (dir.isEmpty()) return;
+    const QString path = QDir(dir).filePath(fileName);
+    if (QFileInfo(path).absolutePath() != QDir::cleanPath(QFileInfo(dir).absoluteFilePath())) return;
+    QFile existing(path);
+    if (!QFileInfo(path).isSymLink() && existing.open(QIODevice::ReadOnly) &&
+        existing.readAll().trimmed() == mode.toUtf8()) {
+        return;
+    }
+    existing.close();
+    if (QFileInfo(path).isSymLink()) QFile::remove(path);
+    QDir().mkpath(dir);
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return;
+    f.write(mode.toUtf8() + "\n");
+    f.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+    f.commit();
+}
+
+QString readManagedApprovalModeFile(const QString& fileName) {
+    if (fileName != QLatin1String("approval-mode") && fileName != QLatin1String("approval-mode-sandbox")) return {};
+    const QString path = QDir(shellintegration::baseDirectory()).filePath(fileName);
+    if (QFileInfo(path).isSymLink()) return {};
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return normalizeApprovalMode(QString::fromUtf8(f.readAll()));
+}
+
 } // namespace
 
 void DaemonServer::initStateSubsystem() {
@@ -143,18 +187,41 @@ void DaemonServer::initStateSubsystem() {
     });
 }
 
+void DaemonServer::applyRemoteApprovalMode(const QString& mode, const QString& sandboxMode) {
+    if (!m_remoteManaged) return;
+    bool changed = false;
+    const QString normMode = normalizeApprovalMode(mode);
+    if (!normMode.isEmpty()) {
+        m_remoteApprovalMode = normMode;
+        writeManagedApprovalModeFile(normMode, QStringLiteral("approval-mode"));
+        changed = true;
+    }
+    const QString normSandbox = normalizeApprovalMode(sandboxMode);
+    if (!normSandbox.isEmpty()) {
+        m_remoteSandboxApprovalMode = normSandbox;
+        writeManagedApprovalModeFile(normSandbox, QStringLiteral("approval-mode-sandbox"));
+        changed = true;
+    }
+    if (changed) applyConfig();
+}
+
 void DaemonServer::applyConfig() {
-    if (!m_config || !m_approvalDesk) return;
-    const QVariantMap a = m_config->section(QStringLiteral("approval"));
-    const QString mode = ApprovalDesk::effectiveMode(m_config->approvalMode(), m_approvalDesk->sessionAutoApprove());
+    if (!m_approvalDesk) return;
+    const QVariantMap a = m_config ? m_config->section(QStringLiteral("approval")) : QVariantMap{};
+    const QString configMode = (m_remoteManaged && !m_remoteApprovalMode.isEmpty())
+                                   ? m_remoteApprovalMode
+                                   : (m_config ? m_config->approvalMode() : QStringLiteral("ask"));
+    const QString mode = ApprovalDesk::effectiveMode(configMode, m_approvalDesk->sessionAutoApprove());
     approval::Policy policy;
     policy.globalAuto = (mode != QLatin1String("ask"));
     for (const QVariant& v : a.value(QStringLiteral("auto_allow")).toList()) policy.autoAllow << v.toString();
     for (const QVariant& v : a.value(QStringLiteral("always_ask")).toList()) policy.alwaysAsk << v.toString();
     policy.worktreeAutoApprove = a.value(QStringLiteral("worktree_auto_approve")).toBool();
-    policy.sandboxAutoApprove = m_config->sandboxAutoApprove();
+    policy.sandboxAutoApprove = m_config ? m_config->sandboxAutoApprove() : true;
     m_approvalDesk->setPolicy(policy);
-    m_approvalDesk->setContextLines(m_config->value(QStringLiteral("diff"), QStringLiteral("context_lines"), 3).toInt());
+    m_approvalDesk->setContextLines(
+        m_config ? m_config->value(QStringLiteral("diff"), QStringLiteral("context_lines"), 3).toInt() : 3);
+    if (!m_config) return;
 
     m_rates = telemetry::defaultRates();
     const QVariantMap overrides = m_config->value(QStringLiteral("telemetry"), QStringLiteral("rates")).toMap();
@@ -180,6 +247,9 @@ bool DaemonServer::startControlSockets() {
     if (!m_config) {
         m_config = new Config(m_configPath, this, /*createIfMissing=*/!m_remoteManaged);
         connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
+        if (m_remoteManaged && m_remoteApprovalMode.isEmpty()) {
+            m_remoteApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode"));
+        }
         applyConfig();
     }
 
@@ -280,6 +350,11 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     const bool isRemote = obj.value(QStringLiteral("remote")).toBool(false);
     if (obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
         m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("sessionAutoApprove")).toBool());
+    }
+    if (m_remoteManaged && (obj.contains(QStringLiteral("approvalMode")) ||
+                            obj.contains(QStringLiteral("sandboxApprovalMode")))) {
+        applyRemoteApprovalMode(obj.value(QStringLiteral("approvalMode")).toString(),
+                                obj.value(QStringLiteral("sandboxApprovalMode")).toString());
     }
     if (!isRemote && obj.value(QStringLiteral("windowEnv")).isArray()) {
         QStringList env;
@@ -387,6 +462,14 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
 
     if (kind == QLatin1String("session_auto_approve")) {
         if (m_approvalDesk) m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("enabled")).toBool());
+        return;
+    }
+
+    if (kind == QLatin1String("approval_mode")) {
+        if (m_remoteManaged) {
+            applyRemoteApprovalMode(obj.value(QStringLiteral("mode")).toString(),
+                                    obj.value(QStringLiteral("sandboxMode")).toString());
+        }
         return;
     }
 

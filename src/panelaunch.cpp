@@ -117,7 +117,7 @@ Result prepare(const Spec& spec) {
     }
 
     const QString home = QDir::homePath();
-    const QString config = home + QStringLiteral("/.config/cortland");
+    const QString stateBase = shellintegration::baseDirectory();
     const QString appVer = spec.appVersion.isEmpty() ? QCoreApplication::applicationVersion() : spec.appVersion;
 
     QStringList env = spec.extraEnv;
@@ -126,7 +126,7 @@ Result prepare(const Spec& spec) {
         << QStringLiteral("CORTLAND_ENV=1")
         << QStringLiteral("CORTLAND_SOCKET_PATH=") + spec.controlSocketPath
         << QStringLiteral("CORTLAND_APPROVAL_MODE=ask")
-        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode")
+        << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + stateBase + QStringLiteral("/approval-mode")
         << QStringLiteral("CORTLAND_SHIM_DIR=") + shellintegration::shimDirectory();
     if (!spec.paneId.isEmpty()) env << QStringLiteral("CORTLAND_PANE_ID=") + spec.paneId;
 
@@ -209,7 +209,7 @@ Result prepare(const Spec& spec) {
 
         env << QStringLiteral("CORTLAND_SANDBOX=1")
             << QStringLiteral("CORTLAND_SANDBOX_ROOT=") + out.sandboxRoot
-            << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode-sandbox");
+            << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + stateBase + QStringLiteral("/approval-mode-sandbox");
 
         QStringList notices;
         if (out.sandboxRoot.isEmpty()) {

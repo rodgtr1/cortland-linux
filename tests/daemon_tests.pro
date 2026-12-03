@@ -42,6 +42,7 @@ HEADERS += \
     ../src/editor/editortext.h \
     ../src/sandbox.h \
     ../src/sessionstore.h \
+    ../src/agenthooks.h \
     ../src/shellintegration.h \
     ../src/singleinstance.h \
     ../src/sshhosts.h \
@@ -83,6 +84,7 @@ SOURCES += \
     ../src/editor/editortext.cpp \
     ../src/sandbox.cpp \
     ../src/sessionstore.cpp \
+    ../src/agenthooks.cpp \
     ../src/shellintegration.cpp \
     ../src/singleinstance.cpp \
     ../src/sshhosts.cpp \

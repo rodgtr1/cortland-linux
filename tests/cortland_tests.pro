@@ -12,6 +12,7 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 
 HEADERS += \
     ../src/singleinstance.h \
+    ../src/agenthooks.h \
     ../src/agentinstaller.h \
     ../src/agentquestion.h \
     ../src/agentstate.h \
@@ -64,6 +65,7 @@ HEADERS += \
 SOURCES += \
     ../src/singleinstance.cpp \
     cortland_tests.cpp \
+    ../src/agenthooks.cpp \
     ../src/agentinstaller.cpp \
     ../src/agentquestion.cpp \
     ../src/agentstate.cpp \

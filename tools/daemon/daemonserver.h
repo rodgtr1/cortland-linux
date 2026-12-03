@@ -197,6 +197,7 @@ private:
     bool startControlSockets();
     void stopControlSockets();
     void applyConfig();
+    void applyRemoteApprovalMode(const QString& mode, const QString& sandboxMode);
     void connectSessionAgent(DaemonSession* session);
     void onSessionAgentStateChanged(const QString& sessionId);
     void handleWindowAttach(DaemonClient* client, const QByteArray& payload);
@@ -322,6 +323,8 @@ private:
     QString m_sandboxControlSocketPath;
     QString m_configPath;
     bool m_remoteManaged = false;
+    QString m_remoteApprovalMode;
+    QString m_remoteSandboxApprovalMode;
     int m_idleTimeoutMs = kDefaultIdleTimeoutMs;
     qsizetype m_defaultReplayCapacity = kDefaultReplayCapacity;
     int m_exitedRetentionMs = kDefaultExitedRetentionMs;

@@ -1,9 +1,14 @@
 #include "shellintegration.h"
 
+#include "agenthooks.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
+
+#include <cstdio>
+#include <unistd.h>
 
 namespace shellintegration {
 namespace {
@@ -25,6 +30,8 @@ __cortland_approval_mode() {
 
 # Apply Cortland's provider-neutral mode only inside Cortland. Explicit caller
 # flags always win, so one-off agent launches remain possible.
+# Claude Code's own default permission mode is now auto, so ask has to pass
+# --permission-mode default explicitly.
 claude() {
     local arg mode
     for arg in "$@"; do
@@ -37,7 +44,7 @@ claude() {
         auto) command claude --permission-mode acceptEdits "$@" ;;
         review) command claude --permission-mode auto "$@" ;;
         bypass) command claude --permission-mode bypassPermissions "$@" ;;
-        *) command claude "$@" ;;
+        *) command claude --permission-mode default "$@" ;;
     esac
 }
 
@@ -270,7 +277,7 @@ case "$mode" in
     auto) exec claude --permission-mode acceptEdits "$@" ;;
     review) exec claude --permission-mode auto "$@" ;;
     bypass) exec claude --permission-mode bypassPermissions "$@" ;;
-    *) exec claude "$@" ;;
+    *) exec claude --permission-mode default "$@" ;;
 esac
 )SH";
 
@@ -315,6 +322,88 @@ case "$mode" in
 esac
 )SH";
 
+const char* kRemotePathPrepend = R"SH(
+# Remote-managed panes put Cortland's shims first on PATH so interactive
+# `claude`/`codex`/`agy` invocations pick up per-launch hooks without touching
+# host agent configs or shell rc files.
+if [[ -n "$CORTLAND_SHIM_DIR" ]]; then
+    case ":$PATH:" in
+        ":$CORTLAND_SHIM_DIR:"*) ;;
+        *) PATH="$CORTLAND_SHIM_DIR${PATH:+:$PATH}"; export PATH ;;
+    esac
+fi
+)SH";
+
+const char* kClaudeRemoteShim = R"SH(
+has_perm=0
+skip_hooks=0
+for arg in "$@"; do
+    case "$arg" in
+        --permission-mode|--permission-mode=*) has_perm=1 ;;
+        --settings|--settings=*|--bare|--safe-mode|-h|--help|-v|--version) skip_hooks=1 ;;
+    esac
+done
+
+if [ "$skip_hooks" -eq 0 ]; then
+    agents_dir="${CORTLAND_REMOTE_AGENTS_DIR:-$shim_dir/../agents}"
+    if [ -r "$agents_dir/claude-settings.json" ] && ! grep -q 'cortland-agent-status' "$HOME/.claude/settings.json" 2>/dev/null; then
+        set -- --settings "$agents_dir/claude-settings.json" "$@"
+    fi
+fi
+
+if [ "$has_perm" -eq 0 ]; then
+    case "$mode" in
+        auto) set -- --permission-mode acceptEdits "$@" ;;
+        review) set -- --permission-mode auto "$@" ;;
+        bypass) set -- --permission-mode bypassPermissions "$@" ;;
+        *) set -- --permission-mode default "$@" ;;
+    esac
+fi
+
+exec claude "$@"
+)SH";
+
+const char* kCodexRemoteShim = R"SH(
+has_approval=0
+skip_hooks=0
+prev=""
+for arg in "$@"; do
+    case "$arg" in
+        --sandbox|--sandbox=*|-s|-s=*|--ask-for-approval|--ask-for-approval=*|-a|-a=*|--full-auto|--yolo|--dangerously-bypass-approvals-and-sandbox|-c=approvals_reviewer=*|--config=approvals_reviewer=*)
+            has_approval=1 ;;
+        approvals_reviewer=*)
+            case "$prev" in
+                -c|--config) has_approval=1 ;;
+            esac ;;
+        -h|--help|-V|--version)
+            skip_hooks=1 ;;
+    esac
+    prev="$arg"
+done
+
+if [ "$skip_hooks" -eq 0 ]; then
+    agents_dir="${CORTLAND_REMOTE_AGENTS_DIR:-$shim_dir/../agents}"
+    if [ -r "$agents_dir/codex-hooks.sh" ] && ! grep -q 'cortland-agent-status' "$HOME/.codex/config.toml" 2>/dev/null; then
+        . "$agents_dir/codex-hooks.sh"
+    fi
+fi
+
+if [ "$has_approval" -eq 0 ]; then
+    case "$mode" in
+        auto) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+            set -- --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+        review) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=auto_review
+            set -- --sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review "$@" ;;
+        bypass) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+            set -- --sandbox danger-full-access --ask-for-approval never "$@" ;;
+        *) export CORTLAND_ACTIVE_APPROVAL_REVIEWER=user
+            set -- --sandbox read-only --ask-for-approval on-request -c approvals_reviewer=user "$@" ;;
+    esac
+fi
+
+exec codex "$@"
+)SH";
+
 bool writeFile(const QString& path, const QString& contents, bool executable = false) {
     QFile existing(path);
     if (existing.open(QIODevice::ReadOnly) && existing.readAll() == contents.toUtf8()) return true;
@@ -337,7 +426,21 @@ QString shim(const char* name, const char* body) {
            QString::fromUtf8(kShimPreamble) + QString::fromUtf8(body);
 }
 
+void ensureSymlink(const QString& linkPath, const QString& targetPath) {
+    const QFileInfo info(linkPath);
+    if (info.isSymLink() && info.symLinkTarget() == targetPath) return;
+    const QString tmp = linkPath + QStringLiteral(".tmp.") + QString::number(::getpid());
+    QFile::remove(tmp);
+    if (::symlink(QFile::encodeName(targetPath).constData(), QFile::encodeName(tmp).constData()) == 0) {
+        if (::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(linkPath).constData()) != 0) {
+            QFile::remove(tmp);
+        }
+    }
+}
+
 QString g_baseDirectoryOverride;
+bool g_remoteManagedMode = false;
+QString g_remoteHelperDir;
 
 QString shellSingleQuote(const QString& s) {
     QString out = s;
@@ -378,11 +481,28 @@ void setBaseDirectory(const QString& dir) {
     g_baseDirectoryOverride = dir.isEmpty() ? QString() : QDir::cleanPath(dir);
 }
 
+bool remoteManagedMode() { return g_remoteManagedMode; }
+
+void setRemoteManagedMode(bool on, const QString& helperDir) {
+    g_remoteManagedMode = on;
+    g_remoteHelperDir = (on && !helperDir.isEmpty()) ? QDir::cleanPath(helperDir) : QString();
+}
+
 QString directory() { return baseDirectory() + QStringLiteral("/shell-integration"); }
 QString shimDirectory() { return baseDirectory() + QStringLiteral("/shims"); }
+QString agentsDirectory() { return baseDirectory() + QStringLiteral("/agents"); }
 
-QString bashScript() { return QString::fromUtf8(kBash) + QString::fromUtf8(kWrappers); }
-QString zshScript() { return QString::fromUtf8(kZsh) + QString::fromUtf8(kWrappers); }
+QString bashScript() {
+    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kWrappers);
+    if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
+    return out;
+}
+
+QString zshScript() {
+    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kWrappers);
+    if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
+    return out;
+}
 
 void install() {
     const QString dir = directory();
@@ -392,9 +512,22 @@ void install() {
     writeFile(dir + "/bashrc", bashRcScript(dir));
     writeFile(dir + "/zsh/.zshenv", zshEnvScript(dir));
     QDir().mkpath(shimDirectory());
-    writeFile(shimDirectory() + "/claude", shim("claude", kClaudeShim), true);
-    writeFile(shimDirectory() + "/codex", shim("codex", kCodexShim), true);
+    writeFile(shimDirectory() + "/claude", shim("claude", g_remoteManagedMode ? kClaudeRemoteShim : kClaudeShim), true);
+    writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? kCodexRemoteShim : kCodexShim), true);
     writeFile(shimDirectory() + "/agy", shim("agy", kAgyShim), true);
+    if (g_remoteManagedMode && !g_remoteHelperDir.isEmpty()) {
+        QDir().mkpath(agentsDirectory());
+        writeFile(agentsDirectory() + QStringLiteral("/claude-settings.json"),
+                  QString::fromUtf8(agenthooks::claudeSettingsJson(g_remoteHelperDir)));
+        writeFile(agentsDirectory() + QStringLiteral("/codex-hooks.sh"),
+                  agenthooks::codexHooksShellSnippet(g_remoteHelperDir));
+        for (const QString& cli : {QStringLiteral("cortland-ctl"), QStringLiteral("cortland-mcp")}) {
+            const QString target = g_remoteHelperDir + QLatin1Char('/') + cli;
+            if (QFileInfo::exists(target)) {
+                ensureSymlink(shimDirectory() + QLatin1Char('/') + cli, target);
+            }
+        }
+    }
 }
 
 void prepare(const QString& program, QStringList& args, QStringList& environment) {

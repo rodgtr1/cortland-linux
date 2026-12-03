@@ -1,5 +1,7 @@
 #include "agentinstaller.h"
 
+#include "agenthooks.h"
+
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -36,66 +38,12 @@ const AgentInfo kAgents[] = {
     {"agy", "Antigravity (Gemini)"},
 };
 
-// The status hooks, the same table as the Mac installer (protocol §7).
-struct Hook {
-    const char* event;
-    const char* state;
-};
-const Hook kShared[] = {{"UserPromptSubmit", "busy"}, {"Stop", "done"}, {"PreToolUse", "busy"},
-                        {"PermissionRequest", "ready"}};
-const Hook kClaudeOnly[] = {{"Notification", "ready"}, {"PostToolUse", "busy"},
-                            {"PostToolUseFailure", "busy"}, {"SessionEnd", "idle"}};
-
 QByteArray fileHash(const QString& path) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
     QCryptographicHash h(QCryptographicHash::Sha256);
     h.addData(&f);
     return h.result();
-}
-
-// Claude Code writes settings.json with two-space indentation; Qt writes four.
-// Matching Claude's keeps the file looking the way its owner last saw it.
-QByteArray twoSpaceJson(const QJsonObject& obj) {
-    const QList<QByteArray> lines = QJsonDocument(obj).toJson(QJsonDocument::Indented).split('\n');
-    QByteArray out;
-    for (const QByteArray& line : lines) {
-        int spaces = 0;
-        while (spaces < line.size() && line[spaces] == ' ') ++spaces;
-        out += QByteArray(spaces / 2, ' ') + line.mid(spaces) + '\n';
-    }
-    while (out.endsWith("\n\n")) out.chop(1);
-    return out;
-}
-
-QString tomlString(QString v) {
-    v.replace("\\", "\\\\").replace("\"", "\\\"");
-    return "\"" + v + "\"";
-}
-
-// Appends a command hook for `event` unless an equivalent one is there
-// already, matched by binary name and argument so an install at another path
-// (the Mac script's, a /usr/bin one) counts.
-void addClaudeHook(QJsonObject& hooks, const QString& event, const QString& command, const QString& matcher = {},
-                   int timeoutSeconds = 0) {
-    QJsonArray groups = hooks.value(event).toArray();
-    QString unquoted = command;
-    unquoted.remove('\'');
-    const QString signature = unquoted.section('/', -1);
-    for (const QJsonValue& g : groups) {
-        for (const QJsonValue& h : g.toObject().value("hooks").toArray()) {
-            QString existing = h.toObject().value("command").toString();
-            if (existing == command) return;
-            existing.remove('\'');
-            if (existing.endsWith(signature)) return;
-        }
-    }
-    QJsonObject hook{{"type", "command"}, {"command", command}};
-    if (timeoutSeconds > 0) hook["timeout"] = timeoutSeconds;
-    QJsonObject group{{"hooks", QJsonArray{hook}}};
-    if (!matcher.isEmpty()) group["matcher"] = matcher;
-    groups.append(group);
-    hooks[event] = groups;
 }
 
 } // namespace
@@ -162,9 +110,7 @@ void AgentInstaller::setDelegateSkillEnabled(bool enabled) {
 }
 
 QString AgentInstaller::shellQuotedIfNeeded(const QString& path) {
-    static const QRegularExpression plain("^[A-Za-z0-9/._+\\-@%:,=]*$");
-    if (plain.match(path).hasMatch()) return path;
-    return "'" + QString(path).replace("'", "'\\''") + "'";
+    return agenthooks::shellQuotedIfNeeded(path);
 }
 
 bool AgentInstaller::writeIfChanged(const QString& path, const QByteArray& content) {
@@ -232,21 +178,13 @@ bool AgentInstaller::installClaude() {
         }
         settings = doc.object();
     }
-    const QString status = shellQuotedIfNeeded(helper("cortland-agent-status"));
-    const QString telemetry = shellQuotedIfNeeded(helper("cortland-telemetry"));
     QJsonObject hooks = settings.value("hooks").toObject();
-    for (const Hook& h : kShared) addClaudeHook(hooks, h.event, status + " " + h.state);
-    for (const Hook& h : kClaudeOnly) addClaudeHook(hooks, h.event, status + " " + h.state);
-    addClaudeHook(hooks, "Stop", telemetry);
-    addClaudeHook(hooks, "SessionStart", telemetry);
-    // The edit gate answers Claude's permission question with the desk's
-    // verdict; 600 s is the human-review budget, written out so it's visible.
-    addClaudeHook(hooks, "PreToolUse", status + " edit-gate", "Edit|Write", 600);
+    agenthooks::addClaudeHooks(hooks, helper("cortland-agent-status"), helper("cortland-telemetry"));
     settings["hooks"] = hooks;
     // Unchanged entries mean an unchanged file: compare as JSON before
     // touching it, so a current install is never rewritten.
     if (!raw.trimmed().isEmpty() && QJsonDocument::fromJson(raw).object() == settings) return true;
-    return writeIfChanged(path, twoSpaceJson(settings));
+    return writeIfChanged(path, agenthooks::twoSpaceJson(settings));
 }
 
 QString AgentInstaller::ensureCodexHooksEnabled(const QString& config) {
@@ -285,24 +223,25 @@ QString AgentInstaller::ensureCodexHooksEnabled(const QString& config) {
 bool AgentInstaller::installCodex() {
     const QString path = m_home + "/.codex/config.toml";
     QString config = ensureCodexHooksEnabled(readText(path));
-    const QString status = shellQuotedIfNeeded(helper("cortland-agent-status"));
     auto append = [&config](const QString& event, const QString& command) {
         while (config.endsWith('\n')) config.chop(1);
         config += QStringLiteral("\n\n[[hooks.%1]]\n[[hooks.%1.hooks]]\ntype = \"command\"\ncommand = %2\n")
-                      .arg(event, tomlString(command));
+                      .arg(event, agenthooks::tomlString(command));
     };
-    // Codex deliberately has no edit gate: its PreToolUse hook can veto an
-    // edit but not allow one (protocol §7.2).
-    for (const Hook& h : kShared) {
-        const QString command = status + " " + h.state;
-        const QString signature = QStringLiteral("cortland-agent-status %1").arg(h.state);
-        if ((config.contains(signature) || config.contains(command)) &&
-            config.contains(QStringLiteral("[[hooks.%1]]").arg(h.event)))
-            continue;
-        append(h.event, command);
+    for (const agenthooks::CommandHook& h :
+         agenthooks::codexHooks(helper("cortland-agent-status"), helper("cortland-telemetry"))) {
+        QString unquoted = h.command;
+        unquoted.remove(QLatin1Char('\''));
+        const QString signature = unquoted.section(QLatin1Char('/'), -1);
+        const bool alreadyPresent =
+            h.command.contains(QStringLiteral("cortland-telemetry"))
+                ? (config.contains(QStringLiteral("cortland-telemetry codex")) ||
+                   config.contains(QStringLiteral("cortland-telemetry' codex")))
+                : ((config.contains(signature) || config.contains(h.command)) &&
+                   config.contains(QStringLiteral("[[hooks.%1]]").arg(h.event)));
+        if (alreadyPresent) continue;
+        append(h.event, h.command);
     }
-    if (!config.contains("cortland-telemetry codex") && !config.contains("cortland-telemetry' codex"))
-        append("Stop", shellQuotedIfNeeded(helper("cortland-telemetry")) + " codex");
     if (!config.endsWith('\n')) config += '\n';
     return writeIfChanged(path, config.toUtf8());
 }
@@ -357,7 +296,7 @@ bool AgentInstaller::installAgy() {
         {"Stop", QJsonArray{handler(status + " done"), handler(telemetry)}},
     };
     if (!raw.trimmed().isEmpty() && QJsonDocument::fromJson(raw).object() == file) return true;
-    return writeIfChanged(path, twoSpaceJson(file));
+    return writeIfChanged(path, agenthooks::twoSpaceJson(file));
 }
 
 QString AgentInstaller::skillRoot(const QString& agent) const {

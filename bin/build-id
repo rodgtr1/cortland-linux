@@ -6,17 +6,17 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 VERSION="${1:-0.1.0}"
 GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 2>/dev/null || true)"
-SRC_HASH="$(cd "$ROOT" && cat \
-    src/daemonprotocol.h \
-    src/panelaunch.cpp \
-    tools/daemon/daemonserver.h \
-    tools/daemon/daemonserver.cpp \
-    tools/daemon/daemoncontrol.cpp \
-    tools/daemon/daemontasks.cpp \
-    tools/daemon/daemonfs.cpp \
-    tools/daemon/headlessvt.cpp \
-    tools/daemon/main.cpp \
-    src/ptyprocess.cpp 2>/dev/null | sha256sum | cut -c1-12)"
+# Hash every file the remote package compiles: cortlandd and the helpers it
+# ships, read from their .pro files, so no source can change without the id
+# changing (a missed file makes a remote update a silent no-op).
+PROS="tools/daemon/cortlandd.pro tools/cortland-agent-status.pro tools/cortland-ctl.pro tools/cortland-mcp.pro tools/cortland-telemetry.pro"
+SRC_HASH="$(cd "$ROOT" && for pro in $PROS; do
+        dir=$(dirname "$pro")
+        echo "$pro"
+        grep -oE '[A-Za-z0-9_./$-]+\.(cpp|h|c)([[:space:]]|$)' "$pro" | tr -d '[:space:]\n' | sed 's/\(\.\(cpp\|h\|c\)\)/\1\n/g' | sed 's#^\$\$PWD/##' | while read -r f; do
+            [ -n "$f" ] && realpath -m --relative-to=. "$dir/$f"
+        done
+    done | sort -u | while read -r f; do [ -f "$f" ] && echo "$f"; done | xargs cat 2>/dev/null | sha256sum | cut -c1-12)"
 [ -n "$SRC_HASH" ] || SRC_HASH=dev
 if [ -n "$GIT_DESC" ]; then
     echo "${VERSION}-${GIT_DESC}-${SRC_HASH}"

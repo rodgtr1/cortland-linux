@@ -99,6 +99,22 @@ $DOCKER run --rm \
         cp /tmp/build/tools/cortlandd /tmp/stage/cortlandd
         chmod 0755 /tmp/stage/cortlandd
 
+        HELPERS="cortland-agent-status cortland-ctl cortland-telemetry cortland-mcp"
+        for helper in $HELPERS; do
+            mkdir -p "/tmp/build/tools/$helper"
+            cd "/tmp/build/tools/$helper"
+            # Same static Qt as cortlandd, so the same glibc shim (arc4random_buf).
+            /opt/qt6-core/bin/qmake "/src/tools/${helper}.pro" \
+                "SOURCES+=/src/src/glibccompat.cpp" \
+                "CONFIG-=force_debug_info" \
+                "QMAKE_CXXFLAGS+=-ffunction-sections -fdata-sections" \
+                "QMAKE_LFLAGS+=-Wl,--gc-sections -static-libstdc++ -static-libgcc"
+            make -j"$(nproc)"
+            strip --strip-all "/tmp/build/tools/${helper}/${helper}"
+            cp "/tmp/build/tools/${helper}/${helper}" "/tmp/stage/${helper}"
+            chmod 0755 "/tmp/stage/${helper}"
+        done
+
         # Sanity check: binary runs --version and --build-id cleanly and matches BUILD_ID.
         /tmp/stage/cortlandd --version
         ACTUAL_BUILD_ID="$(/tmp/stage/cortlandd --build-id)"
@@ -108,16 +124,28 @@ $DOCKER run --rm \
             exit 1
         fi
 
-        # Inspect runtime deps and max GLIBC symbol version.
-        echo "--- ldd ---"
-        ldd /tmp/stage/cortlandd
-        MAX_GLIBC="$(readelf --version-info /tmp/stage/cortlandd 2>/dev/null \
-            | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" \
-            | sort -Vu | tail -n1 || echo "unknown")"
+        # Inspect runtime deps, unpacked sizes, and max GLIBC symbol version across all packaged binaries.
+        ALL_BINS="cortlandd $HELPERS"
+        echo "--- ldd & sizes ---"
+        UNPACKED_BYTES=0
+        for bin in $ALL_BINS; do
+            SZ="$(stat -c %s "/tmp/stage/$bin")"
+            UNPACKED_BYTES=$((UNPACKED_BYTES + SZ))
+            printf "%s: %s bytes\n" "$bin" "$SZ"
+            ldd "/tmp/stage/$bin"
+        done
+        MAX_GLIBC="$(
+            for bin in $ALL_BINS; do
+                readelf --version-info "/tmp/stage/$bin" 2>/dev/null \
+                    | grep -oE "GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?" || true
+            done | sort -Vu | tail -n1
+        )"
+        [ -n "$MAX_GLIBC" ] || MAX_GLIBC="unknown"
         echo "MAX_GLIBC=$MAX_GLIBC"
+        echo "UNPACKED_BYTES=$UNPACKED_BYTES"
 
-        UNPACKED_BYTES="$(stat -c %s /tmp/stage/cortlandd)"
-        tar -czf "/out/$TAR_NAME" -C /tmp/stage cortlandd
+        # shellcheck disable=SC2086
+        tar -czf "/out/$TAR_NAME" -C /tmp/stage $ALL_BINS
         DOWNLOAD_BYTES="$(stat -c %s "/out/$TAR_NAME")"
         SHA256="$(sha256sum "/out/$TAR_NAME" | awk "{print \$1}")"
         printf "%s  %s\n" "$SHA256" "$TAR_NAME" > "/out/${TAR_NAME}.sha256"

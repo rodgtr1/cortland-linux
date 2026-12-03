@@ -634,6 +634,7 @@ Dialog {
                         spacing: 6
                         Heading { text: qsTr("Agent permissions") }
                         Help { text: qsTr("How much agents may do without asking. Applies to the next agent started, including in an open pane; running sessions keep their permissions.") }
+                        Help { text: qsTr("Pi has no approval prompts of its own. Its file edits still come to Cortland under these modes, but its shell commands always run without asking.") }
                         ButtonGroup { id: modeGroup }
                         Repeater {
                             model: [

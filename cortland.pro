@@ -20,6 +20,7 @@ LIBS += $$PWD/third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
     src/singleinstance.h \
+    src/agenthooks.h \
     src/agentinstaller.h \
     src/agentquestion.h \
     src/agentstate.h \
@@ -96,6 +97,7 @@ HEADERS += \
 SOURCES += \
     src/singleinstance.cpp \
     src/main.cpp \
+    src/agenthooks.cpp \
     src/agentinstaller.cpp \
     src/agentquestion.cpp \
     src/agentstate.cpp \

@@ -873,6 +873,12 @@ Remote panes are spawned on the remote host using `Spawn` with
 - **Step 3c (below):**
   - Visible, consent-gated remote install, update (with remote-side takeover),
     and one-step uninstall of a self-contained `cortlandd` tarball.
+- **Step 3d (below):**
+  - Ship the four hook/CLI helpers alongside `cortlandd` in the remote tarball,
+    inject per-launch hooks for Claude Code and Codex via Cortland's shims
+    without touching host agent configs, put `CORTLAND_SHIM_DIR` on `PATH` in
+    remote-managed panes, and keep the remote approval-mode file inside
+    `~/.local/share/cortland/remote/shell/`.
 
 ---
 
@@ -1319,3 +1325,138 @@ windows):
     `gitwatch::RepositoryWatcher` notifications through the same
     `WorkspaceBackend`, and enable Git, Changes, and Worktrees in remote
     windows.
+
+---
+
+## Step 3d: Remote Agents (Per-Launch Hooks & Packaged Helpers)
+
+Step 3c installed `cortlandd` inside `~/.local/share/cortland/remote/` without
+touching anything outside that directory. As a result, agents started inside a
+remote window's tab had `CORTLAND_ENV`, `CORTLAND_PANE_ID`, and
+`CORTLAND_SOCKET_PATH` set, but reported no status or edit-gate approvals
+because (a) the remote tarball shipped only `cortlandd` (none of the hook
+helpers), (b) no hooks were configured on the host, (c) `CORTLAND_SHIM_DIR` was
+not on `PATH` in interactive remote panes, and (d) `CORTLAND_APPROVAL_MODE_FILE`
+still pointed at `~/.config/cortland/approval-mode`.
+
+Step 3d makes Claude Code and Codex started in remote tabs report live status,
+route edit-gate approvals to the attached window, and preserve state across
+window detach/reattach while strictly preserving Step 3c's consent boundary
+(never editing `~/.claude`, `~/.codex`, `~/.gemini`, `~/.config/cortland`, or
+shell rc files on the remote host).
+
+### 1. Remote Package (`bin/package-cortlandd` & `Dockerfile.cortlandd-builder`)
+
+- `bin/package-cortlandd` builds all four pure-Qt-Core helpers alongside
+  `cortlandd` using the same cached static ICU-free Qt 6 Core builder image
+  (`packaging/Dockerfile.cortlandd-builder`):
+  - `cortland-agent-status`
+  - `cortland-ctl`
+  - `cortland-telemetry`
+  - `cortland-mcp`
+- All five stripped binaries are packaged together in
+  `cortlandd-<version>-linux-<arch>.tar.gz` and unpack into
+  `~/.local/share/cortland/remote/<version>/` (symlinked at `current/`).
+- `bin/package-cortlandd` records the combined `unpackedBytes` and maximum
+  `GLIBC_*` symbol version across all five binaries in `manifest.json` (which
+  already feeds the Step 3c consent dialog's size text).
+- `RemoteInstaller::installOrUpdate` sets mode `0755` on any of the four helper
+  binaries present in the extracted directory (keeping only `cortlandd`
+  mandatory for backward compatibility with minimal tarballs). Atomic directory
+  swap and one-step uninstall (`rm -rf ~/.local/share/cortland/remote`) cover
+  all five binaries automatically.
+
+### 2. Shared Hook Table & Per-Launch Hook Injection (No Host Config Edits)
+
+- Extract the canonical hook table and builders from `src/agentinstaller.cpp`
+  into a shared Qt-Core module (`src/agenthooks.h` / `src/agenthooks.cpp`) used
+  by both `AgentInstaller` (local GUI) and `shellintegration` (remote-managed
+  `cortlandd`) so local and remote hook definitions never drift.
+- When `cortlandd` runs in `--remote-managed` mode (or from
+  `~/.local/share/cortland/remote/`), `shellintegration::install()` generates
+  per-launch hook files strictly under
+  `~/.local/share/cortland/remote/shell/agents/`, using absolute paths to the
+  helpers in `~/.local/share/cortland/remote/current/` (falling back to
+  `QCoreApplication::applicationDirPath()` when running from a dev/test build
+  directory):
+  - **Claude Code (`agents/claude-settings.json`):** standalone JSON containing
+    the exact `hooks` object produced by `agenthooks::addClaudeHooks`
+    (`UserPromptSubmit`, `Stop`, `PreToolUse` status + `Edit|Write` `edit-gate`
+    with 600 s timeout, `PermissionRequest`, `Notification`, `PostToolUse`,
+    `PostToolUseFailure`, `SessionEnd`, plus `SessionStart`/`Stop` telemetry).
+    The remote `claude` shim injects `--settings <claude-settings.json>` (which
+    Claude Code merges on top of user/project/local settings) unless:
+    - `$HOME/.claude/settings.json` already references `cortland-agent-status`
+      (preventing duplicate hook invocations), or
+    - the caller explicitly passed `--settings`, `--bare`, `--safe-mode`,
+      `-h`/`--help`, or `-v`/`--version`.
+  - **Codex (`agents/codex-hooks.sh`):** POSIX `sh` snippet generated from the
+    same `agenthooks` table that prepends `-c features.hooks=true` and one
+    `-c 'hooks.<Event>=[...]'` TOML override per event (`UserPromptSubmit`,
+    `PreToolUse`, `PermissionRequest`, and `Stop` combining status + telemetry).
+    The remote `codex` shim sources this snippet unless:
+    - `$HOME/.codex/config.toml` already references `cortland-agent-status`, or
+    - the caller passed `-h`/`--help` or `-V`/`--version`.
+  - **Antigravity (`agy`):** verified via `agy --help` and customization docs
+    that `agy` discovers hooks only from `~/.gemini/config/hooks.json` or
+    workspace `.agents/hooks.json` (`--settings` accepts `settings.json` keys
+    only, not hooks). Respecting the hard boundary (never editing `~/.gemini/`
+    or workspace files), `agy` remote hooks are a documented limitation in Step
+    3d: the `agy` shim keeps approval-mode wrapping only and does not inject
+    hooks.
+  - **Skills (`cortland-panes`, `delegate`):** installing skills into
+    `~/.claude/skills/` or `~/.codex/skills/` is out of scope for Step 3d (same
+    boundary rule) and left as a follow-up.
+- Hook injection in the remote `claude` and `codex` shims is orthogonal to
+  approval-mode flags: when an interactive shell's `claude()` / `codex()`
+  wrapper function already adds `--permission-mode` / `--sandbox` and calls
+  `command claude` / `command codex`, the shim still injects the per-launch
+  hooks without duplicating approval flags.
+
+### 3. Remote Panes: `PATH` & Approval-Mode File
+
+- **Remote-managed shell integration only:** `cortland.bash` and `cortland.zsh`
+  prepend `$CORTLAND_SHIM_DIR` (`~/.local/share/cortland/remote/shell/shims`)
+  to `PATH` (when not already present) so interactive `claude`/`codex`/`agy`
+  invocations resolve through the shims. Local shell integration and local
+  panes are completely unchanged (no shim dir on `PATH`).
+- **Helper CLI convenience:** in remote-managed mode, `shellintegration::install()`
+  also places `cortland-ctl` and `cortland-mcp` symlinks in `shimDirectory()`
+  when those helpers exist in the resolved helper directory, so agents and
+  users inside remote panes can invoke `cortland-ctl` without modifying host
+  `PATH` or exposing `cortlandd` on `PATH`.
+- **Approval-mode file boundary fix:** `panelaunch::prepare()` derives
+  `CORTLAND_APPROVAL_MODE_FILE` from `shellintegration::baseDirectory()`
+  instead of hardcoded `~/.config/cortland`, placing it at
+  `~/.local/share/cortland/remote/shell/approval-mode` (and
+  `approval-mode-sandbox`) for remote-managed daemons while keeping
+  `~/.config/cortland/approval-mode` unchanged for local panes.
+
+### 4. Verification Plan (No Real SSH Hosts, No Agent APIs)
+
+All tests run locally using `RemoteTransport` (command transport) + `cortlandd
+--bridge --remote-managed` with `HOME` and `XDG_RUNTIME_DIR` pointed at a
+`QTemporaryDir`:
+
+1. **Fake `claude` end-to-end:** fake `claude` behind the shim parses
+   `--settings <file>`, runs hook commands for `SessionStart`,
+   `UserPromptSubmit`, `PreToolUse` (`Edit` -> `edit-gate`), and `Stop`; verifies
+   the attached window receives live `StateEvent`s (`busy` -> `done`), the
+   edit-gate approval round-trips from remote `cortlandd` to the window and
+   returns `permissionDecision: "allow"`, and agent state survives window
+   detach/reattach.
+2. **Fake `codex` end-to-end:** fake `codex` behind the shim parses `-c`
+   overrides (`features.hooks=true`, `hooks.*`), runs hook commands for
+   `UserPromptSubmit` and `Stop`; verifies live `StateEvent`s and persistence
+   across detach/reattach.
+3. **No double-injection:** when `$TEMP_HOME/.claude/settings.json` or
+   `$TEMP_HOME/.codex/config.toml` already contains `cortland-agent-status`,
+   the shims do not inject `--settings` or `-c hooks.*`.
+4. **Boundary & uninstall:** verifies nothing is created in `$TEMP_HOME`
+   outside `~/.local/share/cortland/` (and `~/.local/state/cortland/`),
+   `CORTLAND_APPROVAL_MODE_FILE` points under `~/.local/share/cortland/remote/shell/`,
+   and `RemoteInstaller::uninstall` removes `~/.local/share/cortland/remote/`
+   cleanly.
+5. **Local regression:** local panes do not prepend `CORTLAND_SHIM_DIR` to
+   `PATH`, keep `CORTLAND_APPROVAL_MODE_FILE` at `~/.config/cortland/approval-mode`,
+   and leave local shims free of remote hook injection.
