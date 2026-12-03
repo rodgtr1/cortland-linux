@@ -41,6 +41,7 @@ std::atomic<RemoteTransport*> g_remoteTransport{nullptr};
 QMutex g_takeoverMutex;
 QSet<QPair<QString, QString>> g_failedTakeovers;
 std::atomic<int> g_ioTimeoutMs{5000};
+std::atomic<int> g_replayTimeoutMs{3000};
 
 bool isCancelled(const std::atomic<bool>* cancel) {
     return cancel && cancel->load(std::memory_order_relaxed);
@@ -743,6 +744,12 @@ void DaemonPty::setIoTimeoutMsForTest(int ms) {
 
 int DaemonPty::ioTimeoutMs() { return g_ioTimeoutMs.load(std::memory_order_relaxed); }
 
+void DaemonPty::setReplayTimeoutMsForTest(int ms) {
+    g_replayTimeoutMs.store(ms > 0 ? ms : kDefaultReplayTimeoutMs, std::memory_order_relaxed);
+}
+
+int DaemonPty::replayTimeoutMs() { return g_replayTimeoutMs.load(std::memory_order_relaxed); }
+
 QString DaemonPty::daemonBinaryPath() {
     const QString envBin = qEnvironmentVariable("CORTLAND_DAEMON_BIN");
     if (!envBin.isEmpty()) return QFileInfo(envBin).isExecutable() ? envBin : QString();
@@ -925,9 +932,15 @@ DaemonPty::~DaemonPty() {
         delete m_reconnectTimer;
         m_reconnectTimer = nullptr;
     }
+    if (m_replayTimer) {
+        m_replayTimer->stop();
+        delete m_replayTimer;
+        m_replayTimer = nullptr;
+    }
     m_connecting = false;
     m_reconnecting = false;
     m_reconnectInFlight = false;
+    m_replaying = false;
     closeSocket();
 }
 
@@ -1059,6 +1072,7 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     m_attachedExited = obj.value(QStringLiteral("exited")).toBool(false);
     m_attachedAgentState = obj.value(QStringLiteral("agentState")).toObject();
     m_exited = false;
+    beginReplay();
     startAsyncIO();
     return true;
 }
@@ -1233,6 +1247,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
     }
 
     m_connecting = true;
+    m_replaying = true;
     const QString sock = socketPath();
     const QString ctrlSock = g_controlSocketPathOverride;
     const QString bin = daemonBinaryPath();
@@ -1256,6 +1271,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         if (m_closingSession || gen != m_asyncGen) return;
         m_connecting = false;
         if (!res.ok) {
+            cancelReplay();
             m_legacyDaemon = res.legacyDaemon;
             m_versionMismatch = res.versionMismatch;
             m_lastError = res.error;
@@ -1269,6 +1285,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         m_attachedExited = res.attachedExited;
         m_attachedAgentState = res.attachedAgentState;
         m_exited = false;
+        beginReplay();
         startAsyncIO();
         if (m_lastCols != res.initialCols || m_lastRows != res.initialRows ||
             m_lastPixelWidth != res.initialPixelWidth || m_lastPixelHeight != res.initialPixelHeight) {
@@ -1368,6 +1385,8 @@ void DaemonPty::processFrame(const cortlandd::Frame& frame) {
         break;
     }
     case cortlandd::FrameType::ReplayDone:
+        finishReplay();
+        break;
     case cortlandd::FrameType::Ack:
         break;
     default:
@@ -1480,6 +1499,7 @@ void DaemonPty::attemptReconnect() {
             m_inbuf = std::move(res.inbuf);
             m_pid = res.pid;
             m_reconnecting = false;
+            beginReplay();
             if (remote) emit reconnectedWithReplay();
             startAsyncIO();
             if (m_lastCols != res.initialCols || m_lastRows != res.initialRows ||
@@ -1678,7 +1698,30 @@ void DaemonPty::closeSession() {
     m_exited = true;
 }
 
+void DaemonPty::beginReplay() {
+    m_replaying = true;
+    if (!m_replayTimer) {
+        m_replayTimer = new QTimer(this);
+        m_replayTimer->setSingleShot(true);
+        connect(m_replayTimer, &QTimer::timeout, this, &DaemonPty::finishReplay);
+    }
+    m_replayTimer->start(replayTimeoutMs());
+}
+
+void DaemonPty::finishReplay() {
+    if (m_replayTimer) m_replayTimer->stop();
+    if (!m_replaying) return;
+    m_replaying = false;
+    emit replayDone();
+}
+
+void DaemonPty::cancelReplay() {
+    if (m_replayTimer) m_replayTimer->stop();
+    m_replaying = false;
+}
+
 void DaemonPty::closeSocket() {
+    cancelReplay();
     if (m_readNotifier) {
         m_readNotifier->setEnabled(false);
         delete m_readNotifier;

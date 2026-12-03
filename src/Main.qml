@@ -1780,6 +1780,15 @@ ApplicationWindow {
     }
 
     Connections {
+        target: win.currentGrid && win.currentGrid.activeView && win.currentGrid.activeView.isTerminal
+                ? win.currentGrid.activeView : null
+        function onPromptReturned() {
+            const v = win.currentGrid ? win.currentGrid.activeView : null
+            if (v && v.isTerminal) gitModel.onPromptReturned(v.workingDirectory)
+        }
+    }
+
+    Connections {
         target: worktreeModel
         function onOpenRequested(path, command, sandbox, network) { win.openWorktree(path, command, sandbox, network) }
     }

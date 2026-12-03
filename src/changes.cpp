@@ -1,4 +1,5 @@
 #include "changes.h"
+#include "workspacebackend.h"
 
 #include <QFileInfo>
 #include <QImageReader>
@@ -83,6 +84,7 @@ const QSet<QString>& previewableImageExtensions() {
 }
 
 std::optional<ImagePreview> imagePreview(const Section& section, const QString& repositoryRoot) {
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) return std::nullopt;
     if (section.isConflicted) return std::nullopt;
     const QString suffix = QFileInfo(section.path).suffix().toLower();
     if (!previewableImageExtensions().contains(suffix)) return std::nullopt;
@@ -116,10 +118,18 @@ Section makeSection(const QString& root, const QString& path, const QString& dif
     s.status = status;
     s.isFullyStaged = fullyStaged;
     if (conflicted || previewableImageExtensions().contains(QFileInfo(path).suffix().toLower())) {
-        const QFileInfo info(root + '/' + path);
-        if (info.exists()) {
-            s.fileModified = info.lastModified();
-            s.fileSize = info.size();
+        if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+            const workspace::StatResult st = b->stat(root, root + '/' + path, false);
+            if (st.ok && st.exists) {
+                s.fileModified = QDateTime::fromMSecsSinceEpoch(st.mtimeMs);
+                s.fileSize = st.size;
+            }
+        } else {
+            const QFileInfo info(root + '/' + path);
+            if (info.exists()) {
+                s.fileModified = info.lastModified();
+                s.fileSize = info.size();
+            }
         }
     }
     return s;

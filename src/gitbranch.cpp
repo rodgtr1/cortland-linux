@@ -1,6 +1,9 @@
 #include "gitbranch.h"
 
 #include "gitwatch.h"
+#ifndef CORTLANDD_DAEMON
+#include "workspacebackend.h"
+#endif
 
 #include <QDir>
 #include <QFile>
@@ -8,7 +11,7 @@
 
 namespace git {
 
-HeadInfo headAt(const QString& directory) {
+HeadInfo headAtLocal(const QString& directory) {
     if (directory.isEmpty()) return {};
     QDir dir(directory);
     // Walk up to the first directory holding a .git (a directory, or the
@@ -33,6 +36,17 @@ HeadInfo headAt(const QString& directory) {
     }
     // Detached: HEAD holds the commit itself.
     return {root, QString::fromLatin1(text.left(7)), linked};
+}
+
+HeadInfo headAt(const QString& directory) {
+    if (directory.isEmpty()) return {};
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        const workspace::HeadResult r = b->headAt(directory, directory);
+        return r.ok ? HeadInfo{r.root, r.branch, r.linkedWorktree} : HeadInfo{};
+    }
+#endif
+    return headAtLocal(directory);
 }
 
 } // namespace git

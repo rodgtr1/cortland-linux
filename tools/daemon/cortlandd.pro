@@ -1,5 +1,6 @@
 QT = core concurrent
 CONFIG += c++20 console release force_debug_info
+DEFINES += CORTLANDD_DAEMON
 !include(../../cortland_build_id.pri): error("cortland_build_id.pri is missing")
 CONFIG -= app_bundle
 TARGET = cortlandd
@@ -23,6 +24,9 @@ HEADERS += \
     ../../src/config.h \
     ../../src/daemonprotocol.h \
     ../../src/droppaths.h \
+    ../../src/gitbranch.h \
+    ../../src/gitservice.h \
+    ../../src/gitwatch.h \
     ../../src/ipcserver.h \
     ../../src/panelaunch.h \
     ../../src/panenames.h \
@@ -30,6 +34,7 @@ HEADERS += \
     ../../src/ptybackend.h \
     ../../src/ptyprocess.h \
     ../../src/sandbox.h \
+    ../../src/searchcore.h \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
     ../../src/textdiff.h \
@@ -43,18 +48,23 @@ SOURCES += \
     daemonserver.cpp \
     daemoncontrol.cpp \
     daemontasks.cpp \
+    daemonfs.cpp \
     headlessvt.cpp \
     ../../src/agentmail.cpp \
     ../../src/agentstate.cpp \
     ../../src/approvals.cpp \
     ../../src/config.cpp \
     ../../src/droppaths.cpp \
+    ../../src/gitbranch.cpp \
+    ../../src/gitservice.cpp \
+    ../../src/gitwatch.cpp \
     ../../src/glibccompat.cpp \
     ../../src/ipcserver.cpp \
     ../../src/panelaunch.cpp \
     ../../src/panenames.cpp \
     ../../src/ptyprocess.cpp \
     ../../src/sandbox.cpp \
+    ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
     ../../src/textdiff.cpp \

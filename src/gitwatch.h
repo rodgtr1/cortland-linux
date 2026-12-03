@@ -14,6 +14,7 @@
 #include <memory>
 
 class QSocketNotifier;
+class WorkspaceBackend;
 
 // Which file events can change what the Git panel, the changes pane, or a
 // pane's branch label read from git, and an inotify watcher that applies
@@ -88,7 +89,9 @@ public:
     void stop();
 
     QString root() const { return m_root; }
-    bool isWatching() const { return m_fd >= 0 && !m_watches.isEmpty(); }
+    bool isWatching() const { return (m_fd >= 0 && !m_watches.isEmpty()) || m_remoteWatchId != 0; }
+    void setBackend(WorkspaceBackend* backend) { m_backend = backend; }
+    void setForceLocal(bool on) { m_forceLocal = on; }
     // How many directories are watched, for diagnostics.
     int watchedDirectoryCount() const { return m_watches.size(); }
     // The watched directories, for tests.
@@ -159,6 +162,9 @@ private:
     int m_minimumIntervalMs;
     QTimer m_pending;
     QElapsedTimer m_lastFired;
+    WorkspaceBackend* m_backend = nullptr;
+    quint64 m_remoteWatchId = 0;
+    bool m_forceLocal = false;
 };
 
 } // namespace gitwatch

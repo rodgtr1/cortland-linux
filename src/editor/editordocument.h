@@ -14,6 +14,7 @@
 
 class SyntaxHighlighter;
 class QTextDocument;
+class WorkspaceBackend;
 
 // One file open in the built-in editor, as the Mac's EditorViewController
 // holds it: reading and writing with the file's own encoding, the check
@@ -32,12 +33,16 @@ class EditorDocument : public QObject {
     Q_PROPERTY(bool isMarkdown READ isMarkdown NOTIFY pathChanged)
     Q_PROPERTY(bool canFormat READ canFormat NOTIFY pathChanged)
     Q_PROPERTY(bool modified READ modified NOTIFY modifiedChanged)
+    Q_PROPERTY(bool opening READ opening NOTIFY busyChanged)
+    Q_PROPERTY(bool saving READ saving NOTIFY busyChanged)
     Q_PROPERTY(bool formatting READ formatting NOTIFY formattingChanged)
     Q_PROPERTY(bool externalChange READ externalChange NOTIFY externalChangeChanged)
     Q_PROPERTY(bool liveReload READ liveReload WRITE setLiveReload NOTIFY liveReloadChanged)
     Q_PROPERTY(QString searchTerm READ searchTerm WRITE setSearchTerm NOTIFY searchTermChanged)
     Q_PROPERTY(QString encodingName READ encodingName NOTIFY pathChanged)
     Q_PROPERTY(QString loadError READ loadError NOTIFY loadErrorChanged)
+    Q_PROPERTY(bool readOnly READ readOnly NOTIFY readOnlyChanged)
+    Q_PROPERTY(QString readOnlyReason READ readOnlyReason NOTIFY readOnlyChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY lineCountChanged)
 
 public:
@@ -62,6 +67,8 @@ public:
     bool isMarkdown() const;
     bool canFormat() const;
     bool modified() const;
+    bool opening() const { return m_opening; }
+    bool saving() const { return m_saving; }
     bool formatting() const { return m_formatting; }
     bool externalChange() const { return m_externalChange; }
     bool liveReload() const { return m_liveReload; }
@@ -70,7 +77,11 @@ public:
     void setSearchTerm(const QString& term);
     QString encodingName() const { return editorfile::encodingName(m_contents.encoding); }
     QString loadError() const { return m_loadError; }
+    bool readOnly() const { return m_readOnly; }
+    QString readOnlyReason() const { return m_readOnlyReason; }
     int lineCount() const;
+
+    static QString computeReadOnlyReason(bool writable, bool ownedByCurrentUser, const QString& owner);
 
     // Opens `path`; false (with loadError set) for a missing, binary, or
     // too-large file.
@@ -132,16 +143,22 @@ public:
 
     // Test hook.
     SyntaxHighlighter* highlighter() const { return m_highlighter; }
+    void setBackend(WorkspaceBackend* backend);
+    WorkspaceBackend* backend() const;
 
 signals:
     void textDocumentChanged();
     void pathChanged();
     void modifiedChanged();
+    void busyChanged();
+    void openFinished(bool ok);
+    void saveFinished(const QString& result);
     void formattingChanged();
     void externalChangeChanged();
     void liveReloadChanged();
     void searchTermChanged();
     void loadErrorChanged();
+    void readOnlyChanged();
     void lineCountChanged();
     // Around a reload from disk (live or Reload), so the view can keep its
     // place, or stay at the bottom when it was there.
@@ -156,6 +173,7 @@ signals:
 private:
     QTextDocument* document() const;
     void setLoadError(const QString& e);
+    void setReadOnlyState(bool readOnly, const QString& reason);
     void applyEdit(const lineops::Edit& edit);
     QVariantMap applyLineEdit(const std::optional<lineops::Edit>& edit);
     void watch();
@@ -169,11 +187,24 @@ private:
     editorfile::Contents m_contents;
     editorfile::Stamp m_stamp;
     editorfile::Stamp m_dismissed;
+    editorfile::Stamp m_lastExternalStamp;
+    QString m_sha256;
+    QString m_dismissedSha256;
+    QString m_lastExternalSha256;
     bool m_externalChange = false;
     bool m_liveReload = true;
+    bool m_opening = false;
+    bool m_saving = false;
     bool m_formatting = false;
+    bool m_checkExternalInFlight = false;
+    quint64 m_openGen = 0;
+    quint64 m_saveGen = 0;
     QString m_loadError;
+    bool m_readOnly = false;
+    QString m_readOnlyReason;
     QString m_pendingPath;
     QFileSystemWatcher m_watcher;
     QTimer m_watchDebounce;
+    WorkspaceBackend* m_backend = nullptr;
+    quint64 m_remoteWatchId = 0;
 };

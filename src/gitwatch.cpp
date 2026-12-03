@@ -1,4 +1,7 @@
 #include "gitwatch.h"
+#ifndef CORTLANDD_DAEMON
+#include "workspacebackend.h"
+#endif
 
 #include <QDir>
 #include <QFile>
@@ -128,6 +131,13 @@ bool RepositoryWatcher::openInotify() {
 
 void RepositoryWatcher::stop() {
     m_pending.stop();
+#ifndef CORTLANDD_DAEMON
+    if (m_remoteWatchId != 0) {
+        WorkspaceBackend* b = m_backend ? m_backend : WorkspaceBackend::current();
+        if (b) b->removeWatch(m_remoteWatchId);
+        m_remoteWatchId = 0;
+    }
+#endif
     if (m_notifier) {
         m_notifier->setEnabled(false);
         m_notifier->deleteLater();
@@ -156,6 +166,17 @@ void RepositoryWatcher::watchStatus(const QString& root) {
     stop();
     m_mode = Mode::Status;
     m_root = QDir::cleanPath(root);
+#ifndef CORTLANDD_DAEMON
+    if (!m_forceLocal) {
+        WorkspaceBackend* b = m_backend ? m_backend : WorkspaceBackend::current();
+        if (b && b->isRemote()) {
+            m_remoteWatchId = b->addWatch(workspace::WatchKind::GitStatus, m_root, {m_root},
+                                          [this](const QStringList&) { scheduleChange(); });
+            emit ready();
+            return;
+        }
+    }
+#endif
     m_linkedGitDir = linkedWorktreeGitDir(m_root);
     if (!openInotify()) return;
     // The tree is walked only once ignored directories are known.
@@ -166,6 +187,17 @@ void RepositoryWatcher::watchBranch(const QString& root) {
     stop();
     m_mode = Mode::Branch;
     m_root = QDir::cleanPath(root);
+#ifndef CORTLANDD_DAEMON
+    if (!m_forceLocal) {
+        WorkspaceBackend* b = m_backend ? m_backend : WorkspaceBackend::current();
+        if (b && b->isRemote()) {
+            m_remoteWatchId = b->addWatch(workspace::WatchKind::GitBranch, m_root, {m_root},
+                                          [this](const QStringList&) { scheduleChange(); });
+            emit ready();
+            return;
+        }
+    }
+#endif
     m_gitDir = gitDirectory(m_root);
     if (m_gitDir.isEmpty() || !openInotify()) return;
     addTree(m_gitDir, false);
@@ -183,8 +215,9 @@ void RepositoryWatcher::reloadIgnores() {
     promise->start();
     const QString root = m_root;
     m_ignoreLoadGeneration = m_generation;
-    QThreadPool::globalInstance()->start([promise, root] {
-        const auto loaded = loadIgnoredEntries(root);
+    const bool forceLocal = m_forceLocal;
+    QThreadPool::globalInstance()->start([promise, root, forceLocal] {
+        const auto loaded = forceLocal ? loadIgnoredEntries(root, git::Service(git::runGit)) : loadIgnoredEntries(root);
         // A failed load forgets the old list rather than keep hiding
         // directories that may no longer be ignored.
         QSet<QString> directories;

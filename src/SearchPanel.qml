@@ -74,7 +74,7 @@ Item {
         text: searchModel.status
         color: appTheme.overlay0
         font.pixelSize: Math.round(11 * config.sidebarTextScale)
-        elide: Text.ElideRight
+        wrapMode: Text.WordWrap
     }
 
     ListView {

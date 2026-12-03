@@ -1,0 +1,25 @@
+#!/bin/sh
+# Prints the build id shared by cortland, cortlandd and the packaged remote
+# cortlandd. Used by cortland_build_id.pri and bin/package-cortlandd so the
+# two can never hash different file lists.
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+VERSION="${1:-0.1.0}"
+GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 2>/dev/null || true)"
+SRC_HASH="$(cd "$ROOT" && cat \
+    src/daemonprotocol.h \
+    src/panelaunch.cpp \
+    tools/daemon/daemonserver.h \
+    tools/daemon/daemonserver.cpp \
+    tools/daemon/daemoncontrol.cpp \
+    tools/daemon/daemontasks.cpp \
+    tools/daemon/daemonfs.cpp \
+    tools/daemon/headlessvt.cpp \
+    tools/daemon/main.cpp \
+    src/ptyprocess.cpp 2>/dev/null | sha256sum | cut -c1-12)"
+[ -n "$SRC_HASH" ] || SRC_HASH=dev
+if [ -n "$GIT_DESC" ]; then
+    echo "${VERSION}-${GIT_DESC}-${SRC_HASH}"
+else
+    echo "${VERSION}-${SRC_HASH}"
+fi

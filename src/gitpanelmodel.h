@@ -44,6 +44,7 @@ class GitPanelModel : public QObject {
     Q_PROPERTY(QString operation READ operation NOTIFY operationChanged)
     // A failed refresh, as a sentence; the last good file list stays shown.
     Q_PROPERTY(QString error READ error NOTIFY changed)
+    Q_PROPERTY(QString gitMissingMessage READ gitMissingMessage NOTIFY changed)
     Q_PROPERTY(bool panelVisible READ panelVisible WRITE setPanelVisible NOTIFY panelVisibleChanged)
 
 public:
@@ -62,6 +63,7 @@ public:
     bool loading() const { return m_loading; }
     QString operation() const { return m_operation; }
     QString error() const { return m_error; }
+    QString gitMissingMessage() const;
     bool panelVisible() const { return m_panelVisible; }
     void setPanelVisible(bool visible);
     bool isStale() const { return m_stale; }
@@ -69,6 +71,11 @@ public:
     // Follows the repository containing `directory` (the focused pane's
     // working directory). Moving within the same repository does nothing.
     Q_INVOKABLE void setDirectory(const QString& directory);
+    // Called when the focused pane returns to its shell prompt (OSC 133;A/D).
+    // Re-checks remote git availability when missing, and re-resolves the
+    // repository root without cache so `git init` or `cd` into a different
+    // repo updates the panel without reconnecting.
+    Q_INVOKABLE void onPromptReturned(const QString& directory = {});
     Q_INVOKABLE void refresh();
 
     Q_INVOKABLE void stage(const QString& path);
@@ -110,6 +117,7 @@ signals:
     void commitMessageGenerated(const QString& message, const QString& error);
 
 private:
+    void resolveDirectory(const QString& directory, bool bypassCache);
     void rootResolved(const QString& directory, const QString& root);
     void watcherFired();
     void requestRefresh();
@@ -123,6 +131,7 @@ private:
     const git::StatusEntry* entry(const QString& path) const;
     void setLoading(bool loading);
     void setOperation(const QString& op);
+    void connectToBackend();
 
     git::Service m_service;
     QString m_directory;
@@ -146,4 +155,6 @@ private:
     QTimer m_unsuppress;
     QTimer m_fallback;
     gitwatch::RepositoryWatcher m_watcher;
+    QMetaObject::Connection m_backendReconnectConn;
+    QMetaObject::Connection m_backendGitMissingConn;
 };

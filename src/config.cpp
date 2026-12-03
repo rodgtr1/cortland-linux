@@ -33,10 +33,10 @@ QVariant toVariant(const toml::node& node) {
 
 } // namespace
 
-Config::Config(const QString& path, QObject* parent)
+Config::Config(const QString& path, QObject* parent, bool createIfMissing)
     : QObject(parent),
       m_path(path.isEmpty() ? pathutil::configPath() : path) {
-    if (!QFileInfo::exists(m_path)) {
+    if (createIfMissing && !QFileInfo::exists(m_path)) {
         QDir().mkpath(QFileInfo(m_path).absolutePath());
         QSaveFile f(m_path);
         if (f.open(QIODevice::WriteOnly)) {

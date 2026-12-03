@@ -31,6 +31,7 @@ struct Error {
         GitFailed,       // git ran and exited non-zero
         TimedOut,        // git overran its timeout and was killed
         FailedToStart,   // git could not be run at all
+        GitNotInstalled, // git binary is not installed on the host
         InvalidArgument, // the request itself was refused (an empty commit message)
         Io,              // a file operation outside git failed
         NoRewindUndo,    // undoRewind found no undo snapshot
@@ -80,6 +81,7 @@ struct RunOptions {
 struct ProcessResult {
     bool started = false;
     bool timedOut = false;
+    bool gitMissing = false;
     int exitCode = -1;
     QByteArray stdoutBytes;
     QByteArray stderrBytes;

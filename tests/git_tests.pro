@@ -13,10 +13,14 @@ HEADERS += \
     ../src/gitdiff.h \
     ../src/gitpanelmodel.h \
     ../src/filetreemodel.h \
+    ../src/searchcore.h \
     ../src/searchmodel.h \
+    ../src/workspacebackend.h \
+    ../src/editor/editortext.h \
     ../src/palette.h \
     ../src/links.h \
     ../src/sshhosts.h \
+    ../src/gitbranch.h \
     ../src/gitservice.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
@@ -32,10 +36,14 @@ SOURCES += \
     ../src/gitdiff.cpp \
     ../src/gitpanelmodel.cpp \
     ../src/filetreemodel.cpp \
+    ../src/searchcore.cpp \
     ../src/searchmodel.cpp \
+    ../src/workspacebackend.cpp \
+    ../src/editor/editortext.cpp \
     ../src/palette.cpp \
     ../src/links.cpp \
     ../src/sshhosts.cpp \
+    ../src/gitbranch.cpp \
     ../src/gitservice.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \

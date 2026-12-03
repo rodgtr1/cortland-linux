@@ -19,6 +19,8 @@ HEADERS += \
     ../src/automation.h \
     ../src/gitbranch.h \
     ../src/gitwatch.h \
+    ../src/searchcore.h \
+    ../src/workspacebackend.h \
     ../src/links.h \
     ../src/sessionrecall.h \
     ../src/sessionrecall_p.h \
@@ -69,6 +71,8 @@ SOURCES += \
     ../src/automation.cpp \
     ../src/gitbranch.cpp \
     ../src/gitwatch.cpp \
+    ../src/searchcore.cpp \
+    ../src/workspacebackend.cpp \
     ../src/links.cpp \
     ../src/sessionrecall.cpp \
     ../src/sessionrecall_scan.cpp \

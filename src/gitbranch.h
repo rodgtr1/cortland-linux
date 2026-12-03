@@ -15,5 +15,7 @@ struct HeadInfo {
     bool linkedWorktree = false;
 };
 HeadInfo headAt(const QString& directory);
+// Always reads the local disk (used by cortlandd's FsRequest("head") handler).
+HeadInfo headAtLocal(const QString& directory);
 
 } // namespace git

@@ -1,4 +1,5 @@
 #include "terminalview.h"
+#include "workspacebackend.h"
 
 #include <QElapsedTimer>
 #include <QFile>
@@ -196,7 +197,7 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     connect(m_agent, &AgentStateDetector::stateChanged, this, &TerminalView::agentStateChanged);
 
     connect(m_core, &TerminalCore::writeToPty, this, [this](const QByteArray& d) {
-        if (m_pty) m_pty->write(d);
+        if (m_pty && !m_pty->isReplaying()) m_pty->write(d);
     });
     connect(m_core, &TerminalCore::titleChanged, this, [this](const QString& t) {
         if (t == m_title) return;
@@ -226,7 +227,13 @@ TerminalView::TerminalView(QQuickItem* parent) : QQuickItem(parent) {
     // again when one ends (D) and at the next prompt (A); B and C (input and
     // output starting) change nothing.
     connect(m_core, &TerminalCore::semanticPrompt, this, [this](int kind, int, bool) {
-        if (kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START || kind == GHOSTTY_SEMANTIC_PROMPT_COMMAND_END) refreshBranch();
+        if (kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START || kind == GHOSTTY_SEMANTIC_PROMPT_COMMAND_END) {
+            refreshBranch();
+            if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+                b->recheckToolsAsync();
+            }
+            emit promptReturned();
+        }
     });
     connect(m_core, &TerminalCore::desktopNotification, this, &TerminalView::desktopNotification);
     connect(m_core, &TerminalCore::renderHoldChanged, this, [this](bool held) {

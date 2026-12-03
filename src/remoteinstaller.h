@@ -116,6 +116,7 @@ public:
     void setAppDirOverride(const QString& dir) { m_appDirOverride = dir; }
     void setCacheDirOverride(const QString& dir) { m_cacheDirOverride = dir; }
     void setAuditLogPathOverride(const QString& path) { m_auditLogPathOverride = path; }
+    void setLocalBuildIdOverride(const QString& buildId) { m_localBuildIdOverride = buildId; }
 
     // Single read-only SSH probe: inspects uname -sm, PATH/remote_bin cortlandd,
     // and ~/.local/share/cortland/remote/current/cortlandd without writing anything.
@@ -126,7 +127,8 @@ public:
     // extracts atomically, swaps `current` atomically, runs --takeover-detached
     // on updates so live sessions survive, and appends a local audit log entry.
     ActionResult installOrUpdate(const RemoteHostSpec& spec, const ResolvedTarball& tarball, bool isUpdate,
-                                 const QString& previousVersion = {}, ProgressFn progress = nullptr) const;
+                                 const QString& previousVersion = {}, ProgressFn progress = nullptr,
+                                 const QString& expectedBuildId = {}) const;
 
     // One-step uninstall: refuses to touch PATH-installed daemons; warns first
     // (returns needsConfirmation=true) if sessions are running and
@@ -171,4 +173,5 @@ private:
     QString m_appDirOverride;
     QString m_cacheDirOverride;
     QString m_auditLogPathOverride;
+    QString m_localBuildIdOverride;
 };

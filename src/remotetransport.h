@@ -153,6 +153,7 @@ class RemoteHelper : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool isRemote READ isRemote CONSTANT)
     Q_PROPERTY(bool isManaged READ isManaged NOTIFY stateChanged)
+    Q_PROPERTY(bool fsSupported READ fsSupported NOTIFY stateChanged)
     Q_PROPERTY(QString hostName READ hostName CONSTANT)
     Q_PROPERTY(bool connected READ isConnected NOTIFY stateChanged)
     Q_PROPERTY(bool reconnecting READ isReconnecting NOTIFY stateChanged)
@@ -215,11 +216,13 @@ public:
 
     void setRemoteMode(const RemoteHostSpec& spec, bool isManaged);
     void setTransport(RemoteTransport* transport);
+    void setFsSupported(bool on);
     void setExtraNotice(const QString& msg);
     void setPendingConsent(ConsentInfo info, ConnectCallback onConnect);
 
     bool isRemote() const { return m_isRemote || m_transport != nullptr; }
     bool isManaged() const { return m_isManaged; }
+    bool fsSupported() const { return m_fsSupported; }
     QString hostName() const;
     bool isConnected() const { return m_transport ? m_transport->isConnected() : !m_isRemote; }
     bool isReconnecting() const { return m_transport ? m_transport->isReconnecting() : false; }
@@ -274,6 +277,7 @@ private:
     RemoteHostSpec m_spec;
     bool m_isRemote = false;
     bool m_isManaged = false;
+    bool m_fsSupported = false;
     QString m_extraNotice;
 
     bool m_pendingConsent = false;

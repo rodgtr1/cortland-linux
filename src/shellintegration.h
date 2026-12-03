@@ -13,8 +13,11 @@
 // .zshenv hands control back to the user's own files.
 namespace shellintegration {
 
-QString directory();     // ~/.config/cortland/shell-integration
-QString shimDirectory(); // ~/.config/cortland/shims
+QString baseDirectory(); // ~/.config/cortland by default; overridable for remote installs
+void setBaseDirectory(const QString& dir);
+
+QString directory();     // <baseDirectory>/shell-integration
+QString shimDirectory(); // <baseDirectory>/shims
 
 // Writes (or refreshes) the scripts and worker shims; called at launch so
 // they always match the running app.

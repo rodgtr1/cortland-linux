@@ -60,9 +60,9 @@ class Config : public QObject {
     Q_PROPERTY(QString path READ path CONSTANT)
 
 public:
-    // `path` defaults to ~/.config/cortland/config.toml; a missing file is
-    // created with every key and its default, commented.
-    explicit Config(const QString& path = {}, QObject* parent = nullptr);
+    // `path` defaults to ~/.config/cortland/config.toml; when `createIfMissing`
+    // is true, a missing file is created with every key and its default, commented.
+    explicit Config(const QString& path = {}, QObject* parent = nullptr, bool createIfMissing = true);
 
     QString fontFamily() const { return str("font", "family", ""); }
     qreal fontSize() const { return num("font", "size", 13); }

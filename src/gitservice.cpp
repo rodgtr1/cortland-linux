@@ -1,4 +1,7 @@
 #include "gitservice.h"
+#ifndef CORTLANDD_DAEMON
+#include "workspacebackend.h"
+#endif
 
 #include <QDir>
 #include <QFile>
@@ -98,6 +101,8 @@ QString Error::message() const {
         return QStringLiteral("git %1 timed out and was stopped.").arg(command);
     case FailedToStart:
         return detail.isEmpty() ? QStringLiteral("git could not be run.") : QStringLiteral("git could not be run: %1").arg(detail);
+    case GitNotInstalled:
+        return detail.isEmpty() ? QStringLiteral("git isn't installed.") : detail;
     case InvalidArgument:
     case Io:
         return detail;
@@ -165,7 +170,10 @@ ProcessResult runGit(const QString& repositoryRoot, const QStringList& args, con
 Error failureOf(const QStringList& args, const ProcessResult& result) {
     Error e;
     e.command = subcommandOf(args);
-    if (!result.started) {
+    if (result.gitMissing) {
+        e.kind = Error::GitNotInstalled;
+        e.detail = result.startError;
+    } else if (!result.started) {
         e.kind = Error::FailedToStart;
         e.detail = result.startError;
     } else if (result.timedOut) {
@@ -456,7 +464,16 @@ QList<StatusEntry> sortedByPath(QList<StatusEntry> entries) {
 
 // MARK: - Service
 
-Service::Service(Runner runner) : m_runner(runner ? std::move(runner) : Runner(runGit)) {}
+Service::Service(Runner runner)
+    : m_runner(runner ? std::move(runner)
+                      : Runner([](const QString& root, const QStringList& args, const RunOptions& options) {
+#ifndef CORTLANDD_DAEMON
+                            if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+                                return b->runGit(root, args, options);
+                            }
+#endif
+                            return runGit(root, args, options);
+                        })) {}
 
 ProcessResult Service::exec(const QString& root, const QStringList& args, int timeoutMs, bool optionalLocks) const {
     RunOptions o;
@@ -471,6 +488,12 @@ ProcessResult Service::run(const QString& root, const QStringList& args, const R
 
 QString Service::repositoryRoot(const QString& path) const {
     if (path.isEmpty()) return {};
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        const ProcessResult r = exec(QDir::cleanPath(path), {"rev-parse", "--show-toplevel"}, 10000, false);
+        return r.succeeded() ? r.out().trimmed() : QString();
+    }
+#endif
     QFileInfo info(path);
     // A file path resolves through its directory.
     const QString dir = info.isDir() ? info.absoluteFilePath() : info.absolutePath();
@@ -668,16 +691,34 @@ Result<QHash<QString, QString>> Service::diffsAgainstDefaultBranchByPath(const Q
 Result<QString> Service::untrackedFileDiff(const QString& relativePath, const QString& root) const {
     const QString trimmed = relativePath.endsWith('/') ? relativePath.chopped(1) : relativePath;
     const QString filePath = root + '/' + trimmed;
-    const QFileInfo info(filePath);
-    // A wholly untracked directory (a nested repository git will not recurse
-    // into) arrives as one "?? dir/" entry: a note reads better than a blank.
-    if (info.isDir() && !info.isSymLink())
-        return Result<QString>::success(
-            newFileHeader(trimmed)
-            + QStringLiteral("@@ -0,0 +1,1 @@\n+(untracked directory, likely a nested repository; open it to view its contents)\n"));
-    if (!info.exists() && !info.isSymLink())
-        return Result<QString>::failure(Error::io(QStringLiteral("%1 does not exist.").arg(trimmed)));
-    const auto content = readableTextForDiff(filePath);
+    std::optional<QString> content;
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        const workspace::StatResult st = b->stat(root, filePath, false);
+        if (st.ok && st.isDir && !st.isSymlink) {
+            return Result<QString>::success(
+                newFileHeader(trimmed)
+                + QStringLiteral("@@ -0,0 +1,1 @@\n+(untracked directory, likely a nested repository; open it to view its contents)\n"));
+        }
+        if (!st.ok || (!st.exists && !st.isSymlink)) {
+            return Result<QString>::failure(Error::io(st.ok ? QStringLiteral("%1 does not exist.").arg(trimmed) : st.error));
+        }
+        const workspace::ReadFileResult rf = b->readFile(root, filePath, 1024 * 1024, false);
+        if (rf.ok && !rf.binary) content = QString::fromUtf8(rf.bytes);
+    } else
+#endif
+    {
+        const QFileInfo info(filePath);
+        // A wholly untracked directory (a nested repository git will not recurse
+        // into) arrives as one "?? dir/" entry: a note reads better than a blank.
+        if (info.isDir() && !info.isSymLink())
+            return Result<QString>::success(
+                newFileHeader(trimmed)
+                + QStringLiteral("@@ -0,0 +1,1 @@\n+(untracked directory, likely a nested repository; open it to view its contents)\n"));
+        if (!info.exists() && !info.isSymLink())
+            return Result<QString>::failure(Error::io(QStringLiteral("%1 does not exist.").arg(trimmed)));
+        content = readableTextForDiff(filePath);
+    }
     if (!content)
         return Result<QString>::success(newFileHeader(trimmed)
                                         + QStringLiteral("@@ -0,0 +1,1 @@\n+(file too large or binary to preview)\n"));
@@ -698,8 +739,19 @@ QString Service::conflictedFileDiff(const QString& relativePath, const QString& 
     // Unmerged paths cannot be diffed against the index (`git diff` prints a
     // combined diff), so show the working copy with its conflict markers.
     const QString filePath = root + '/' + relativePath;
-    if (!QFileInfo::exists(filePath)) return QStringLiteral("Conflicted: file not present in working tree");
-    const auto content = readableTextForDiff(filePath);
+    std::optional<QString> content;
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        const workspace::ReadFileResult rf = b->readFile(root, filePath, 1024 * 1024, false);
+        if (!rf.ok && rf.code == QLatin1String("not_found"))
+            return QStringLiteral("Conflicted: file not present in working tree");
+        if (rf.ok && !rf.binary) content = QString::fromUtf8(rf.bytes);
+    } else
+#endif
+    {
+        if (!QFileInfo::exists(filePath)) return QStringLiteral("Conflicted: file not present in working tree");
+        content = readableTextForDiff(filePath);
+    }
     if (!content) return QStringLiteral("Conflicted: file too large or binary to preview");
     return conflictMarkerDiff(relativePath, *content);
 }

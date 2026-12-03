@@ -301,4 +301,7 @@ private:
     int m_nextCommentId = 1;
 
     gitwatch::RepositoryWatcher m_watcher;
+    void connectToBackend();
+    QMetaObject::Connection m_backendReconnectConn;
+    QMetaObject::Connection m_backendGitMissingConn;
 };

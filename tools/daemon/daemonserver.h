@@ -15,10 +15,13 @@
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QVariantMap>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 
 class AgentStateDetector;
 class ApprovalDesk;
@@ -27,6 +30,7 @@ class IpcConnection;
 class IpcServer;
 class Pty;
 class QSocketNotifier;
+namespace gitwatch { class RepositoryWatcher; }
 
 namespace cortlandd {
 
@@ -131,7 +135,8 @@ public:
                           qsizetype defaultReplayCapacity = kDefaultReplayCapacity,
                           int exitedRetentionMs = kDefaultExitedRetentionMs,
                           int maxRetainedExited = kMaxRetainedExitedSessions, QObject* parent = nullptr,
-                          const QString& controlSocketPath = {}, const QString& configPath = {});
+                          const QString& controlSocketPath = {}, const QString& configPath = {},
+                          bool remoteManaged = false);
     ~DaemonServer() override;
 
     bool listen();
@@ -155,10 +160,12 @@ public:
     int clientCount() const { return int(m_clients.size()); }
 
     // For unit tests: override the protocol version, build id, or simulate a
-    // Step-1 v2 daemon that does not recognize WindowAttach.
+    // Step-1 v2 daemon that does not recognize WindowAttach, or a Step-3a
+    // daemon without Step-3b fs capabilities.
     void setProtocolVersionForTest(uint32_t version) { m_protocolVersion = version; }
     void setBuildIdForTest(const QString& id) { m_buildId = id; }
     void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
+    void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
 
 signals:
     void idleTimeout();
@@ -256,6 +263,30 @@ private:
     QJsonObject serializeHandoffState() const;
     void applyHandoffState(const QJsonObject& state, bool onlyIfEmpty = false);
 
+    // Step 3b: remote filesystem, search, git, and watch RPCs (daemonfs.cpp).
+    QStringList allowedProjectRoots() const;
+    void handleFsRequest(DaemonClient* client, const QByteArray& payload);
+    void handleFsCancel(DaemonClient* client, const QByteArray& payload);
+    void handleFsWatch(DaemonClient* client, const QByteArray& payload);
+    void cleanupClientFs(DaemonClient* client);
+    void cleanupAllFs();
+
+    struct FsWatchEntry {
+        quint64 watchId = 0;
+        QString kind;
+        QString root;
+        QStringList paths;
+    };
+    struct ClientFsWatchState {
+        QObject* owner = nullptr;
+        QHash<quint64, FsWatchEntry> watches;
+        QHash<quint64, gitwatch::RepositoryWatcher*> gitWatchers;
+        QHash<QString, QSet<quint64>> pathToWatches;
+        QSet<QString> dirtyPaths;
+        QTimer* debounce = nullptr;
+        bool truncated = false;
+    };
+
     struct EventSubscriber {
         QPointer<IpcConnection> connection;
         QString paneId;
@@ -290,6 +321,7 @@ private:
     QString m_controlSocketPath;
     QString m_sandboxControlSocketPath;
     QString m_configPath;
+    bool m_remoteManaged = false;
     int m_idleTimeoutMs = kDefaultIdleTimeoutMs;
     qsizetype m_defaultReplayCapacity = kDefaultReplayCapacity;
     int m_exitedRetentionMs = kDefaultExitedRetentionMs;
@@ -300,6 +332,10 @@ private:
     bool m_handoffInProgress = false;
     bool m_takeoverNoOp = false;
     bool m_rejectWindowAttach = false;
+    bool m_disableFsCapabilities = false;
+    QThreadPool m_fsPool;
+    QHash<DaemonClient*, QHash<quint64, std::shared_ptr<std::atomic<bool>>>> m_fsJobs;
+    QHash<DaemonClient*, ClientFsWatchState*> m_fsWatches;
     QSocketNotifier* m_acceptNotifier = nullptr;
     QHash<QString, DaemonSession*> m_sessions;
     QSet<DaemonClient*> m_clients;

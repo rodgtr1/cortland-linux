@@ -1,4 +1,5 @@
 #include "changesmodel.h"
+#include "workspacebackend.h"
 
 #include "mergeconflicts.h"
 #include "turncoordinator.h"
@@ -77,7 +78,42 @@ ChangesModel::ChangesModel(QObject* parent) : QAbstractListModel(parent), m_watc
             else m_stale = true;
         });
     }
+    connectToBackend();
+    connect(WorkspaceBackend::notifier(), &WorkspaceBackendNotifier::currentChanged, this, [this] {
+        connectToBackend();
+        emit contentChanged();
+    });
     g_models.insert(this);
+}
+
+void ChangesModel::connectToBackend() {
+    disconnect(m_backendReconnectConn);
+    disconnect(m_backendGitMissingConn);
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        m_backendGitMissingConn = connect(b, &WorkspaceBackend::gitMissingChanged, this, [this, b] {
+            if (b->gitMissing()) {
+                m_loadedOnce = true;
+                m_error.clear();
+                if (!m_sections.isEmpty()) {
+                    m_sections.clear();
+                    m_rows.clear();
+                    m_images.clear();
+                    rebuildItems();
+                } else {
+                    emit contentChanged();
+                }
+            } else {
+                if (m_active) requestLoad();
+                else m_stale = true;
+            }
+        });
+        m_backendReconnectConn = connect(b, &WorkspaceBackend::reconnected, this, [this] {
+            if (!m_root.isEmpty()) {
+                if (m_active) requestLoad();
+                else m_stale = true;
+            }
+        });
+    }
 }
 
 ChangesModel::~ChangesModel() { g_models.remove(this); }
@@ -133,7 +169,12 @@ void ChangesModel::setActive(bool active) {
     if (active == m_active) return;
     m_active = active;
     emit activeChanged();
-    if (active && m_stale) requestLoad();
+    if (active) {
+        if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+            b->recheckToolsAsync();
+        }
+        if (m_stale) requestLoad();
+    }
 }
 
 void ChangesModel::configure() {
@@ -151,6 +192,9 @@ QStringList ChangesModel::scopeTitles() const {
 QString ChangesModel::title() const { return shownSource().tabTitle(); }
 
 QString ChangesModel::message() const {
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        return b->gitMissingMessage();
+    }
     if (!m_error.isEmpty()) return m_error;
     if (!m_loadedOnce) return tr("Loading changes…");
     if (m_noSnapshot) return tr("No agent turn recorded in this repository yet.");
@@ -173,7 +217,12 @@ QString ChangesModel::absolutePath(const QString& path) const {
 
 // --- loading -------------------------------------------------------------------------------
 
-void ChangesModel::refresh() { requestLoad(); }
+void ChangesModel::refresh() {
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        b->recheckToolsAsync();
+    }
+    requestLoad();
+}
 
 void ChangesModel::showTurn(const QString& paneId, const QString& path) {
     m_focusPath = path;
@@ -187,6 +236,20 @@ void ChangesModel::showTurn(const QString& paneId, const QString& path) {
 
 void ChangesModel::requestLoad() {
     if (m_root.isEmpty()) return;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        m_loadedOnce = true;
+        m_error.clear();
+        m_stale = false;
+        if (!m_sections.isEmpty()) {
+            m_sections.clear();
+            m_rows.clear();
+            m_images.clear();
+            rebuildItems();
+        } else {
+            emit contentChanged();
+        }
+        return;
+    }
     m_stale = false;
     if (m_inFlight) {
         m_againWhenDone = true;
@@ -231,6 +294,17 @@ void ChangesModel::requestLoad() {
 void ChangesModel::applyLoad(const Loaded& loaded) {
     m_loadedOnce = true;
     if (!loaded.load.ok()) {
+        if (loaded.load.error.kind == git::Error::GitNotInstalled) {
+            m_error.clear();
+            if (!m_sections.isEmpty()) {
+                m_sections.clear();
+                m_rows.clear();
+                m_images.clear();
+                rebuildItems();
+            }
+            emit rewindChanged();
+            return;
+        }
         m_error = tr("Couldn't load %1: %2").arg(shownSource().loadSubject(), loaded.load.error.message());
         emit rewindChanged();
         return;
@@ -512,7 +586,13 @@ void ChangesModel::stageToggle(const QString& path) {
 }
 
 void ChangesModel::resolveConflict(const QString& path, int index, int choice) {
+    const QString root = m_root;
     const QString file = absolutePath(path);
+    WorkspaceBackend* b = WorkspaceBackend::current();
+    if (b && b->isRemote() && !b->isConnected()) {
+        emit failed(tr("Couldn't Resolve the Conflict"), b->disconnectedMessage(QStringLiteral("resolve conflicts")));
+        return;
+    }
     auto* watcher = new QFutureWatcher<QString>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
         const QString error = watcher->result();
@@ -520,9 +600,28 @@ void ChangesModel::resolveConflict(const QString& path, int index, int choice) {
         if (!error.isEmpty()) emit failed(tr("Couldn't Resolve the Conflict"), error);
         requestLoad();
     });
-    watcher->setFuture(QtConcurrent::run([file, index, choice]() -> QString {
+    watcher->setFuture(QtConcurrent::run([b, root, file, index, choice]() -> QString {
         // Read fresh, so the choice applies to the file as it is now.
         constexpr qint64 kMaxSize = 10 * 1024 * 1024;
+        if (b && b->isRemote()) {
+            const workspace::ReadFileResult rf = b->readFile(root, file, kMaxSize, false);
+            if (!rf.ok) return rf.error;
+            if (rf.binary) return QObject::tr("The file is not UTF-8 text; use your editor.");
+            const QString text = QString::fromUtf8(rf.bytes);
+            if (text.toUtf8() != rf.bytes) return QObject::tr("The file is not UTF-8 text; use your editor.");
+            const QList<mergeconflict::Conflict> found = mergeconflict::conflicts(text);
+            if (index < 0 || index >= found.size()) return QObject::tr("That conflict is no longer in the file.");
+            const QString resolved =
+                mergeconflict::resolve(text, found[index], mergeconflict::Resolution(std::clamp(choice, 0, 2)));
+            workspace::WriteConflictCheck check;
+            check.hasMtime = true;
+            check.expectedMtimeMs = rf.mtimeMs;
+            check.hasSize = true;
+            check.expectedSize = rf.size;
+            check.expectedSha256 = rf.sha256;
+            const workspace::WriteFileResult wf = b->writeFile(root, file, resolved.toUtf8(), check, false);
+            return wf.ok ? QString() : wf.error;
+        }
         QFile in(file);
         if (in.size() > kMaxSize) return QObject::tr("The file is too large to resolve here; use your editor.");
         if (!in.open(QIODevice::ReadOnly)) return in.errorString();

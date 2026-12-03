@@ -179,6 +179,8 @@ struct ControlAttachResult {
     QByteArray inbuf;
     QJsonObject snapshot;
     QString windowToken;
+    QStringList capabilities;
+    QJsonObject tools;
     bool alreadyAttached = false;
     bool timedOut = false;
     QString error;
@@ -280,6 +282,13 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
     res.inbuf = std::move(inbuf);
     res.snapshot = ackObj.value(QStringLiteral("snapshot")).toObject();
     res.windowToken = ackObj.value(QStringLiteral("windowToken")).toString();
+    for (const QJsonValue& v : ackObj.value(QStringLiteral("capabilities")).toArray()) {
+        const QString c = v.toString();
+        if (!c.isEmpty()) res.capabilities << c;
+    }
+    if (ackObj.value(QStringLiteral("tools")).isObject()) {
+        res.tools = ackObj.value(QStringLiteral("tools")).toObject();
+    }
     return res;
 }
 
@@ -308,6 +317,8 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     m_sessionAutoApprove = sessionAutoApprove;
     m_lastError.clear();
     m_snapshot = QJsonObject{};
+    m_capabilities.clear();
+    m_tools = QJsonObject{};
 
     const QStringList windowEnv = QProcessEnvironment::systemEnvironment().toStringList();
     const QJsonObject initTasks = m_initialTasksProvider ? m_initialTasksProvider() : QJsonObject{};
@@ -325,6 +336,8 @@ bool DaemonControlClient::attachInternal(const QString& daemonSocketPath, const 
     m_attached = true;
     m_ownsControlSocket = true;
     if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+    m_capabilities = std::move(res.capabilities);
+    m_tools = std::move(res.tools);
     m_snapshot = std::move(res.snapshot);
     startAsyncIO();
     return true;
@@ -607,6 +620,8 @@ void DaemonControlClient::startRestartAndReattach(int timeoutMs) {
             m_timedOut = false;
             m_lastError.clear();
             if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+            m_capabilities = std::move(res.capabilities);
+    m_tools = std::move(res.tools);
             m_snapshot = std::move(res.snapshot);
             startAsyncIO();
             emit reattached(m_snapshot);
@@ -665,6 +680,8 @@ void DaemonControlClient::attemptReconnect() {
             m_timedOut = false;
             m_lastError.clear();
             if (!res.windowToken.isEmpty()) m_windowToken = res.windowToken;
+            m_capabilities = std::move(res.capabilities);
+    m_tools = std::move(res.tools);
             m_snapshot = std::move(res.snapshot);
             startAsyncIO();
             if (m_reconnectTimer) {

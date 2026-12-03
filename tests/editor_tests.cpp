@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QProcess>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickTextDocument>
@@ -23,6 +24,7 @@
 #include "editor/markdownreader.h"
 #include "editor/syntaxhighlighter.h"
 #include "editor/treesitter.h"
+#include "workspacebackend.h"
 
 using syntax::Role;
 using syntax::Span;
@@ -840,6 +842,310 @@ private slots:
         QVERIFY(code);
         QCOMPARE(markdownreader::localTarget("https://example.com", dir.path()), QString());
         QCOMPARE(markdownreader::localTarget("missing.md", dir.path()), QString());
+    }
+
+    void remoteEditorConflictAndDisconnectPreservesEdits() {
+        class MockRemoteBackend : public WorkspaceBackend {
+        public:
+            std::atomic<bool> connected{true};
+            std::atomic<bool> simulateConflict{false};
+            std::atomic<int> delayMs{0};
+            std::mutex mu;
+            QByteArray content = "line1\n";
+            qint64 mtimeMs = 1000;
+            QString sha = QStringLiteral("sha-v1");
+
+            bool isRemote() const override { return true; }
+            bool isSupported() const override { return true; }
+            bool isConnected() const override { return connected.load(); }
+            QString hostName() const override { return QStringLiteral("buildbox"); }
+
+            workspace::ListDirResult listDir(const QString&, const QString&, bool) override { return {}; }
+            workspace::StatResult stat(const QString&, const QString&, bool) override {
+                std::lock_guard<std::mutex> lk(mu);
+                workspace::StatResult s;
+                s.ok = connected.load();
+                s.exists = true;
+                s.isFile = true;
+                s.size = content.size();
+                s.mtimeMs = mtimeMs;
+                s.sha256 = sha;
+                return s;
+            }
+            workspace::ReadFileResult readFile(const QString&, const QString&, qint64, bool) override {
+                if (const int d = delayMs.load(); d > 0) QThread::msleep(ulong(d));
+                std::lock_guard<std::mutex> lk(mu);
+                workspace::ReadFileResult r;
+                if (!connected.load()) {
+                    r.code = QStringLiteral("disconnected");
+                    r.error = disconnectedMessage(QStringLiteral("open files"));
+                    return r;
+                }
+                r.ok = true;
+                r.bytes = content;
+                r.size = content.size();
+                r.mtimeMs = mtimeMs;
+                r.sha256 = sha;
+                return r;
+            }
+            workspace::WriteFileResult writeFile(const QString&, const QString&, const QByteArray& bytes,
+                                                 const workspace::WriteConflictCheck&, bool overwrite) override {
+                if (const int d = delayMs.load(); d > 0) QThread::msleep(ulong(d));
+                std::lock_guard<std::mutex> lk(mu);
+                workspace::WriteFileResult w;
+                if (!connected.load()) {
+                    w.code = QStringLiteral("disconnected");
+                    w.error = disconnectedMessage(QStringLiteral("save"));
+                    return w;
+                }
+                if (simulateConflict.load() && !overwrite) {
+                    w.code = QStringLiteral("conflict");
+                    w.error = QStringLiteral("File changed on disk");
+                    return w;
+                }
+                content = bytes;
+                mtimeMs += 1000;
+                sha = QStringLiteral("sha-v2");
+                w.ok = true;
+                w.size = content.size();
+                w.mtimeMs = mtimeMs;
+                w.sha256 = sha;
+                return w;
+            }
+            workspace::SearchResult search(const QString&, const QString&, const QString&, int, int,
+                                           const std::shared_ptr<std::atomic<bool>>&, const QString&, bool) override {
+                return {};
+            }
+            git::ProcessResult runGit(const QString&, const QStringList&, const git::RunOptions&,
+                                      const std::shared_ptr<std::atomic<bool>>&) override {
+                return {};
+            }
+            workspace::HeadResult headAt(const QString&, const QString&) override { return {}; }
+            quint64 addWatch(workspace::WatchKind, const QString&, const QStringList&,
+                             std::function<void(const QStringList&)>) override {
+                return 1;
+            }
+            void removeWatch(quint64) override {}
+        };
+
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        QVERIFY(edit != nullptr);
+
+        MockRemoteBackend remote;
+        remote.delayMs = 120;
+        EditorDocument doc;
+        doc.setBackend(&remote);
+        doc.setTextDocument(textDocumentOf(edit.get()));
+
+        // Remote open must return control to the event loop immediately before the delayed response arrives.
+        QSignalSpy openSpy(&doc, &EditorDocument::openFinished);
+        QElapsedTimer timer;
+        timer.start();
+        QVERIFY(doc.open(QStringLiteral("/remote/proj/main.cpp")));
+        QVERIFY(timer.elapsed() < 80);
+        QVERIFY(doc.opening());
+        QCOMPARE(openSpy.count(), 0);
+        QVERIFY(openSpy.wait(3000));
+        QCOMPARE(openSpy.first().first().toBool(), true);
+        QVERIFY(!doc.opening());
+        QCOMPARE(doc.text(), QStringLiteral("line1\n"));
+        QVERIFY(!doc.canFormat());
+
+        // Edit the buffer.
+        textDocumentOf(edit.get())->textDocument()->setPlainText(QStringLiteral("line1\nedited\n"));
+        QVERIFY(doc.modified());
+
+        // Write conflict returns "pending" immediately, then delivers "external" asynchronously and keeps buffer dirty.
+        remote.simulateConflict = true;
+        QSignalSpy saveSpy(&doc, &EditorDocument::saveFinished);
+        timer.restart();
+        QCOMPARE(doc.save(false, false), QStringLiteral("pending"));
+        QVERIFY(timer.elapsed() < 80);
+        QVERIFY(doc.saving());
+        QCOMPARE(saveSpy.count(), 0);
+        QVERIFY(saveSpy.wait(3000));
+        QVERIFY(!doc.saving());
+        QCOMPARE(saveSpy.first().first().toString(), QStringLiteral("external"));
+        QVERIFY(doc.modified());
+        QCOMPARE(doc.text(), QStringLiteral("line1\nedited\n"));
+
+        // Disconnect refuses save immediately with clear message and preserves unsaved edits.
+        remote.connected = false;
+        const QString discRes = doc.save(true, false);
+        QVERIFY(discRes.startsWith(QStringLiteral("error:")));
+        QVERIFY(discRes.contains(QStringLiteral("Disconnected from buildbox. Reconnect to save.")));
+        QVERIFY(!discRes.contains(QChar(0x2014)));
+        QVERIFY(doc.modified());
+        QCOMPARE(doc.text(), QStringLiteral("line1\nedited\n"));
+
+        // Reconnect + overwrite saves asynchronously and clears modified.
+        remote.connected = true;
+        saveSpy.clear();
+        QCOMPARE(doc.save(true, false), QStringLiteral("pending"));
+        QVERIFY(saveSpy.wait(3000));
+        QCOMPARE(saveSpy.first().first().toString(), QString());
+        QVERIFY(!doc.modified());
+        QCOMPARE(remote.content, QByteArray("line1\nedited\n"));
+    }
+
+    void readOnlyFilesLocalAndRemote() {
+        QCOMPARE(EditorDocument::computeReadOnlyReason(true, false, QStringLiteral("root")), QString());
+        QCOMPARE(EditorDocument::computeReadOnlyReason(false, false, QStringLiteral("root")),
+                 QStringLiteral("Owned by root"));
+        QCOMPARE(EditorDocument::computeReadOnlyReason(false, true, QStringLiteral("travis")),
+                 QStringLiteral("No write permission"));
+
+        // 1. Local read-only file opens read-only with visible reason and refuses edits/saves.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString roPath = dir.filePath(QStringLiteral("readonly.cpp"));
+        writeFile(roPath, "int x = 1;\n");
+        QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+        const auto restorePerms = qScopeGuard([&] {
+            QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
+                                              QFileDevice::ReadOther);
+        });
+
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        QVERIFY(edit != nullptr);
+        EditorDocument localDoc;
+        localDoc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(localDoc.open(roPath));
+        QVERIFY(localDoc.readOnly());
+        QCOMPARE(localDoc.readOnlyReason(), QStringLiteral("No write permission"));
+        QVERIFY(!localDoc.canFormat());
+        QVERIFY(localDoc.toggleComment(0, 5).isEmpty());
+        const QString localSave = localDoc.save(false, false);
+        QCOMPARE(localSave, QStringLiteral("error:No write permission"));
+
+        // Restoring write permission and reloading clears read-only.
+        QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                                  QFileDevice::ReadGroup | QFileDevice::ReadOther));
+        QVERIFY(localDoc.reload());
+        QVERIFY(!localDoc.readOnly());
+        QVERIFY(localDoc.readOnlyReason().isEmpty());
+
+        // 2. Remote read-only file owned by root opens read-only with 'Owned by root'.
+        class MockReadOnlyBackend : public WorkspaceBackend {
+        public:
+            bool isRemote() const override { return true; }
+            bool isSupported() const override { return true; }
+            bool isConnected() const override { return true; }
+            QString hostName() const override { return QStringLiteral("prodbox"); }
+            workspace::ListDirResult listDir(const QString&, const QString&, bool) override { return {}; }
+            workspace::StatResult stat(const QString&, const QString&, bool) override {
+                workspace::StatResult s;
+                s.ok = true;
+                s.exists = true;
+                s.isFile = true;
+                s.writable = false;
+                s.ownedByCurrentUser = false;
+                s.owner = QStringLiteral("root");
+                return s;
+            }
+            workspace::ReadFileResult readFile(const QString&, const QString&, qint64, bool) override {
+                workspace::ReadFileResult r;
+                r.ok = true;
+                r.bytes = "root config\n";
+                r.size = r.bytes.size();
+                r.mtimeMs = 1000;
+                r.sha256 = QStringLiteral("sha-ro");
+                r.writable = false;
+                r.ownedByCurrentUser = false;
+                r.owner = QStringLiteral("root");
+                return r;
+            }
+            workspace::WriteFileResult writeFile(const QString&, const QString&, const QByteArray&,
+                                                 const workspace::WriteConflictCheck&, bool) override {
+                return {};
+            }
+            workspace::SearchResult search(const QString&, const QString&, const QString&, int, int,
+                                           const std::shared_ptr<std::atomic<bool>>&, const QString&, bool) override {
+                return {};
+            }
+            git::ProcessResult runGit(const QString&, const QStringList&, const git::RunOptions&,
+                                      const std::shared_ptr<std::atomic<bool>>&) override {
+                return {};
+            }
+            workspace::HeadResult headAt(const QString&, const QString&) override { return {}; }
+            quint64 addWatch(workspace::WatchKind, const QString&, const QStringList&,
+                             std::function<void(const QStringList&)>) override {
+                return 0;
+            }
+            void removeWatch(quint64) override {}
+        };
+
+        MockReadOnlyBackend remote;
+        EditorDocument remoteDoc;
+        remoteDoc.setBackend(&remote);
+        remoteDoc.setTextDocument(textDocumentOf(edit.get()));
+        QSignalSpy openSpy(&remoteDoc, &EditorDocument::openFinished);
+        QVERIFY(remoteDoc.open(QStringLiteral("/etc/hosts")));
+        QVERIFY(openSpy.wait(3000));
+        QCOMPARE(openSpy.first().first().toBool(), true);
+        QVERIFY(remoteDoc.readOnly());
+        QCOMPARE(remoteDoc.readOnlyReason(), QStringLiteral("Owned by root"));
+        QVERIFY(!remoteDoc.canFormat());
+        QVERIFY(remoteDoc.toggleComment(0, 4).isEmpty());
+        const QString remoteSave = remoteDoc.save(false, false);
+        QCOMPARE(remoteSave, QStringLiteral("error:Owned by root"));
+        QVERIFY(!remoteSave.contains(QChar(0x2014)));
+    }
+
+    void searchPanelStatusWrapsLongMessage() {
+        const QString qmlPath = QFINDTESTDATA("../src/SearchPanel.qml");
+        QVERIFY2(!qmlPath.isEmpty(), "SearchPanel.qml not found");
+
+        QQmlEngine engine;
+        engine.addImportPath(QFileInfo(qmlPath).absolutePath());
+
+        QVariantMap theme{
+            {QStringLiteral("foreground"), QStringLiteral("#cdd6f4")},
+            {QStringLiteral("background"), QStringLiteral("#1e1e2e")},
+            {QStringLiteral("mantle"), QStringLiteral("#181825")},
+            {QStringLiteral("surface0"), QStringLiteral("#313244")},
+            {QStringLiteral("overlay0"), QStringLiteral("#6c7086")},
+            {QStringLiteral("subtext0"), QStringLiteral("#a6adc8")},
+            {QStringLiteral("accent"), QStringLiteral("#89b4fa")},
+            {QStringLiteral("radius"), 6},
+        };
+        QVariantMap cfg{
+            {QStringLiteral("sidebarTextScale"), 1.0},
+            {QStringLiteral("fontFamily"), QStringLiteral("monospace")},
+        };
+        QVariantMap model{
+            {QStringLiteral("query"), QStringLiteral("hello")},
+            {QStringLiteral("status"), QStringLiteral("Install ripgrep on ubuntubox to search your home folder")},
+        };
+        engine.rootContext()->setContextProperty(QStringLiteral("appTheme"), theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("config"), cfg);
+        engine.rootContext()->setContextProperty(QStringLiteral("searchModel"), model);
+
+        QQmlComponent comp(&engine, QUrl::fromLocalFile(qmlPath));
+        QVERIFY2(comp.status() == QQmlComponent::Ready, qPrintable(comp.errorString()));
+        std::unique_ptr<QObject> root(comp.create());
+        QVERIFY(root != nullptr);
+        auto* panel = qobject_cast<QQuickItem*>(root.get());
+        QVERIFY(panel != nullptr);
+        panel->setSize(QSizeF(180, 400));
+        QCoreApplication::processEvents();
+
+        // Find the status Text item by its bound status text.
+        QQuickItem* statusItem = nullptr;
+        for (QQuickItem* child : panel->findChildren<QQuickItem*>()) {
+            if (child->property("text").toString() ==
+                QLatin1String("Install ripgrep on ubuntubox to search your home folder")) {
+                statusItem = child;
+                break;
+            }
+        }
+        QVERIFY2(statusItem != nullptr, "status Text item not found in SearchPanel.qml");
+        // Text.WordWrap == 1, Text.ElideNone == Qt::ElideNone (3).
+        QCOMPARE(statusItem->property("wrapMode").toInt(), 1);
+        QCOMPARE(statusItem->property("elide").toInt(), int(Qt::ElideNone));
+        QVERIFY2(statusItem->property("lineCount").toInt() > 1,
+                 qPrintable(QStringLiteral("expected status message to wrap, lineCount=%1")
+                                .arg(statusItem->property("lineCount").toInt())));
     }
 };
 

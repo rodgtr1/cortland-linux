@@ -1,4 +1,5 @@
 #include "daemonserver.h"
+#include "shellintegration.h"
 
 #include "agentstate.h"
 #include "approvals.h"
@@ -293,16 +294,18 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
 
 DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizetype defaultReplayCapacity,
                            int exitedRetentionMs, int maxRetainedExited, QObject* parent,
-                           const QString& controlSocketPath, const QString& configPath)
+                           const QString& controlSocketPath, const QString& configPath, bool remoteManaged)
     : QObject(parent),
       m_socketPath(socketPath.isEmpty() ? defaultSocketPath() : socketPath),
       m_controlSocketPath(controlSocketPath),
       m_sandboxControlSocketPath(cortlandd::sandboxControlSocketPath(controlSocketPath)),
       m_configPath(configPath),
+      m_remoteManaged(remoteManaged),
       m_idleTimeoutMs(std::max(0, idleTimeoutMs)),
       m_defaultReplayCapacity(std::max<qsizetype>(0, defaultReplayCapacity)),
       m_exitedRetentionMs(std::max(0, exitedRetentionMs)),
       m_maxRetainedExited(std::max(0, maxRetainedExited)),
+      m_fsPool(this),
       m_idleTimer(this),
       m_exitedPruneTimer(this) {
     m_idleTimer.setSingleShot(true);
@@ -312,10 +315,14 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
     });
     m_exitedPruneTimer.setSingleShot(true);
     connect(&m_exitedPruneTimer, &QTimer::timeout, this, &DaemonServer::pruneExitedSessions);
+    m_fsPool.setMaxThreadCount(4);
     initStateSubsystem();
 }
 
-DaemonServer::~DaemonServer() { close(); }
+DaemonServer::~DaemonServer() {
+    cleanupAllFs();
+    close();
+}
 
 bool DaemonServer::listen() {
     if (m_listenFd >= 0) return true;
@@ -706,6 +713,7 @@ void DaemonServer::onAccept() {
 
 void DaemonServer::onClientDisconnected(DaemonClient* client) {
     if (!m_clients.remove(client)) return;
+    cleanupClientFs(client);
     if (m_windowClient == client) {
         m_windowClient = nullptr;
         m_windowToken.clear();
@@ -747,6 +755,27 @@ void DaemonServer::onFrame(DaemonClient* client, Frame frame) {
         break;
     case FrameType::WindowUpdate: handleWindowUpdate(client, frame.payload); break;
     case FrameType::ForwardResponse: handleForwardResponse(client, frame.payload); break;
+    case FrameType::FsRequest:
+        if (m_disableFsCapabilities) {
+            client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
+            break;
+        }
+        handleFsRequest(client, frame.payload);
+        break;
+    case FrameType::FsCancel:
+        if (m_disableFsCapabilities) {
+            client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
+            break;
+        }
+        handleFsCancel(client, frame.payload);
+        break;
+    case FrameType::FsWatch:
+        if (m_disableFsCapabilities) {
+            client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
+            break;
+        }
+        handleFsWatch(client, frame.payload);
+        break;
     default:
         client->sendFrame(FrameType::Error, QByteArrayLiteral("unknown frame type"));
         break;
@@ -803,6 +832,10 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     // environment, control socket path, and bwrap sandbox on the remote host
     // instead of trusting local laptop paths or environment.
     if (obj.value(QStringLiteral("serverPrepare")).toBool(false)) {
+        // The pane's --rcfile/ZDOTDIR and shims must exist: an update's cleanup
+        // or a manual delete may have removed them since startup. Unchanged
+        // files are left alone, so this is a few small reads.
+        shellintegration::install();
         panelaunch::Request req;
         QString paneId = meta.value(QStringLiteral("paneId")).toString().trimmed();
         if (paneId.isEmpty()) paneId = obj.value(QStringLiteral("paneId")).toString().trimmed();

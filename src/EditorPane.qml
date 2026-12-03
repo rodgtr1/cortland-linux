@@ -57,6 +57,12 @@ FocusScope {
             if (wasAtBottom) Qt.callLater(() => { flick.contentY = Math.max(0, flick.contentHeight - flick.height) })
             if (pane.readMode) pane.renderReader()
         }
+        onOpenFinished: (ok) => {
+            if (!ok) return
+            pane.setReadMode(config.editorMarkdownReadMode && doc.isMarkdown && !(pane.pendingOpenLine > 0))
+            if (pane.pendingOpenLine > 0) Qt.callLater(pane.navigate, pane.pendingOpenLine, pane.pendingOpenColumn || 1)
+        }
+        onSaveFinished: (r) => pane.handleSaveResult(r, pane.pendingSaveToUtf8)
         onFormatFinished: (title, error, caret) => {
             if (title.length > 0) pane.alert(title, error)
             else edit.cursorPosition = Math.min(caret, edit.length)
@@ -64,11 +70,19 @@ FocusScope {
         onNotice: (title, text) => pane.alert(title, text)
     }
 
+    property int pendingOpenLine: 0
+    property int pendingOpenColumn: 1
+    property bool pendingSaveToUtf8: false
+
     // Opens `path`, at `line` (and `column`) when above 0.
     function openPath(path, line, column) {
+        pendingOpenLine = line || 0
+        pendingOpenColumn = column || 1
         if (!doc.open(path)) return false
-        setReadMode(config.editorMarkdownReadMode && doc.isMarkdown && !(line > 0))
-        if (line > 0) Qt.callLater(navigate, line, column || 1)
+        if (!doc.opening) {
+            setReadMode(config.editorMarkdownReadMode && doc.isMarkdown && !(line > 0))
+            if (line > 0) Qt.callLater(navigate, line, column || 1)
+        }
         return true
     }
 
@@ -108,8 +122,7 @@ FocusScope {
     }
 
     // --- saving -----------------------------------------------------------------------------
-    function save(overwrite, toUtf8) {
-        const r = doc.save(!!overwrite, !!toUtf8)
+    function handleSaveResult(r, toUtf8) {
         if (r === "external") {
             ask(qsTr("%1 changed on disk").arg(doc.fileName),
                 qsTr("Something else modified this file after you opened it. Saving replaces those changes with what's in the editor. Cancel to keep them, then reload the file to see them."),
@@ -121,6 +134,12 @@ FocusScope {
         } else if (r.startsWith("error:")) {
             alert(qsTr("Couldn't save %1").arg(doc.fileName), r.substring(6))
         }
+    }
+    function save(overwrite, toUtf8) {
+        pendingSaveToUtf8 = !!toUtf8
+        const r = doc.save(!!overwrite, !!toUtf8)
+        if (r === "pending") return true
+        handleSaveResult(r, !!toUtf8)
         return r === ""
     }
 
@@ -181,24 +200,27 @@ FocusScope {
         const ctrl = event.modifiers & Qt.ControlModifier
         const shift = event.modifiers & Qt.ShiftModifier
         const alt = event.modifiers & Qt.AltModifier
-        if (ctrl && !shift && !alt && event.key === Qt.Key_S) { save(false, false); return true }
+        if (ctrl && !shift && !alt && event.key === Qt.Key_S) {
+            if (!doc.readOnly) save(false, false)
+            return true
+        }
         if (ctrl && !alt && event.key === Qt.Key_Slash) {
-            applySelection(doc.toggleComment(selectionStart(), selectionEnd()))
+            if (!doc.readOnly) applySelection(doc.toggleComment(selectionStart(), selectionEnd()))
             return true
         }
         if (ctrl && !shift && !alt && (event.key === Qt.Key_BracketRight || event.key === Qt.Key_BracketLeft)) {
-            applySelection(doc.reindent(selectionStart(), selectionEnd(), event.key === Qt.Key_BracketRight))
+            if (!doc.readOnly) applySelection(doc.reindent(selectionStart(), selectionEnd(), event.key === Qt.Key_BracketRight))
             return true
         }
         if (ctrl && shift && !alt && event.key === Qt.Key_L) { selectionPrompt.show(); return true }
         if (ctrl && shift && !alt && event.key === Qt.Key_M) { toggleReadMode(); return true }
         if (ctrl && shift && alt && event.key === Qt.Key_I) { formatDocument(); return true }
         if (!ctrl && !alt && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
-            applySelection(doc.tab(selectionStart(), selectionEnd(), event.key === Qt.Key_Backtab || shift))
+            if (!doc.readOnly) applySelection(doc.tab(selectionStart(), selectionEnd(), event.key === Qt.Key_Backtab || shift))
             return true
         }
         if (!ctrl && !alt && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
-            applySelection(doc.newline(selectionStart(), selectionEnd()))
+            if (!doc.readOnly) applySelection(doc.newline(selectionStart(), selectionEnd()))
             return true
         }
         if (event.key === Qt.Key_Escape && doc.searchTerm.length > 0) { doc.searchTerm = ""; return true }
@@ -302,7 +324,37 @@ FocusScope {
             spacing: 8
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: !pane.readMode && doc.loadError.length === 0 && pane.width > 420
+                visible: doc.opening || doc.saving
+                text: doc.opening ? qsTr("Opening…") : qsTr("Saving…")
+                color: appTheme.accent
+                font.pixelSize: 11
+            }
+            Rectangle {
+                id: readOnlyBadge
+                anchors.verticalCenter: parent.verticalCenter
+                visible: doc.readOnly && !doc.opening && doc.loadError.length === 0
+                implicitWidth: readOnlyLabel.implicitWidth + 14
+                implicitHeight: 20
+                radius: Math.min(4, appTheme.radius)
+                color: appTheme.surface0
+                border.color: appTheme.surface1
+                Text {
+                    id: readOnlyLabel
+                    anchors.centerIn: parent
+                    text: doc.readOnlyReason.length > 0
+                          ? qsTr("Read-only (%1)").arg(doc.readOnlyReason)
+                          : qsTr("Read-only")
+                    color: appTheme.warning
+                    font.pixelSize: 11
+                }
+                HoverHandler { id: roHover }
+                ToolTip.visible: roHover.hovered && doc.readOnlyReason.length > 0
+                ToolTip.delay: 400
+                ToolTip.text: doc.readOnlyReason
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !pane.readMode && !doc.opening && doc.loadError.length === 0 && pane.width > 420
                 text: {
                     const lc = doc.lineColumn(edit.cursorPosition)
                     return qsTr("Ln %1, Col %2").arg(lc.line).arg(lc.column)
@@ -395,6 +447,7 @@ FocusScope {
 
             TextArea.flickable: TextArea {
                 id: edit
+                readOnly: doc.readOnly
                 textFormat: TextEdit.PlainText
                 wrapMode: config.editorWordWrap ? TextEdit.Wrap : TextEdit.NoWrap
                 font.family: pane.mono
@@ -435,17 +488,18 @@ FocusScope {
         id: contextMenu
         MenuItem { text: qsTr("Send Selection to Agent…"); onTriggered: selectionPrompt.show() }
         MenuSeparator { }
-        MenuItem { text: qsTr("Cut"); enabled: edit.selectedText.length > 0; onTriggered: edit.cut() }
+        MenuItem { text: qsTr("Cut"); enabled: !doc.readOnly && edit.selectedText.length > 0; onTriggered: edit.cut() }
         MenuItem { text: qsTr("Copy"); enabled: edit.selectedText.length > 0; onTriggered: edit.copy() }
-        MenuItem { text: qsTr("Paste"); enabled: edit.canPaste; onTriggered: edit.paste() }
+        MenuItem { text: qsTr("Paste"); enabled: !doc.readOnly && edit.canPaste; onTriggered: edit.paste() }
         MenuItem { text: qsTr("Select All"); onTriggered: edit.selectAll() }
         MenuSeparator { }
         MenuItem {
             text: qsTr("Toggle Comment")
+            enabled: !doc.readOnly
             onTriggered: pane.applySelection(doc.toggleComment(pane.selectionStart(), pane.selectionEnd()))
         }
-        MenuItem { text: qsTr("Format Document"); enabled: doc.canFormat && !doc.formatting; onTriggered: pane.formatDocument() }
-        MenuItem { text: qsTr("Save"); enabled: doc.modified; onTriggered: pane.save(false, false) }
+        MenuItem { text: qsTr("Format Document"); enabled: !doc.readOnly && doc.canFormat && !doc.formatting; onTriggered: pane.formatDocument() }
+        MenuItem { text: qsTr("Save"); enabled: !doc.readOnly && doc.modified; onTriggered: pane.save(false, false) }
     }
 
     // A file that couldn't be opened.

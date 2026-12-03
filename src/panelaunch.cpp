@@ -127,7 +127,7 @@ Result prepare(const Spec& spec) {
         << QStringLiteral("CORTLAND_SOCKET_PATH=") + spec.controlSocketPath
         << QStringLiteral("CORTLAND_APPROVAL_MODE=ask")
         << QStringLiteral("CORTLAND_APPROVAL_MODE_FILE=") + config + QStringLiteral("/approval-mode")
-        << QStringLiteral("CORTLAND_SHIM_DIR=") + config + QStringLiteral("/shims");
+        << QStringLiteral("CORTLAND_SHIM_DIR=") + shellintegration::shimDirectory();
     if (!spec.paneId.isEmpty()) env << QStringLiteral("CORTLAND_PANE_ID=") + spec.paneId;
 
     if (spec.argv.isEmpty() && spec.command.isEmpty() && spec.shellIntegration) {

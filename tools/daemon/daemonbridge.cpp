@@ -1,11 +1,14 @@
 #include "daemonbridge.h"
 
 #include "daemonprotocol.h"
+#include "pathutil.h"
 #include "remotemux.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -81,7 +84,7 @@ int connectUnixNow(const QString& path, int& outErrno) {
 }
 
 bool tryStartViaSystemdRun(const QString& daemonBin, const QString& socketPath, const QString& controlSocketPath,
-                           const QString& configPath, bool takeover = false) {
+                           const QString& configPath, bool takeover = false, bool remoteManaged = false) {
     const QString systemdRun = QStandardPaths::findExecutable(QStringLiteral("systemd-run"));
     if (systemdRun.isEmpty()) return false;
 
@@ -115,6 +118,9 @@ bool tryStartViaSystemdRun(const QString& daemonBin, const QString& socketPath, 
     if (takeover) {
         args << QStringLiteral("--takeover");
     }
+    if (remoteManaged) {
+        args << QStringLiteral("--remote-managed");
+    }
 
     QProcess proc;
     proc.setProcessChannelMode(QProcess::MergedChannels);
@@ -128,7 +134,7 @@ bool tryStartViaSystemdRun(const QString& daemonBin, const QString& socketPath, 
 }
 
 bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, const QString& controlSocketPath,
-                         const QString& configPath, bool takeover = false) {
+                         const QString& configPath, bool takeover = false, bool remoteManaged = false) {
     QVector<QByteArray> storage;
     storage.push_back(QFile::encodeName(daemonBin));
     storage.push_back("--socket");
@@ -145,6 +151,9 @@ bool spawnDetachedDaemon(const QString& daemonBin, const QString& socketPath, co
     }
     if (takeover) {
         storage.push_back("--takeover");
+    }
+    if (remoteManaged) {
+        storage.push_back("--remote-managed");
     }
     QVector<char*> argv;
     argv.reserve(storage.size() + 1);
@@ -221,18 +230,19 @@ bool probeKillUserProcesses() {
 }
 
 int connectOrStartDaemon(const QString& socketPath, const QString& controlSocketPath, const QString& configPath,
-                         bool customSocket, BridgeStartMethod startMethod, QString& errOut) {
+                         bool customSocket, BridgeStartMethod startMethod, bool remoteManaged, QString& errOut) {
     int err = 0;
     int fd = connectUnixNow(socketPath, err);
     if (fd >= 0) return fd;
 
     const QString daemonBin = QCoreApplication::applicationFilePath();
+    const bool managed = remoteManaged || isManagedRemoteBinary(daemonBin);
     bool started = false;
     if (!customSocket && startMethod == BridgeStartMethod::SystemdRun) {
-        started = tryStartViaSystemdRun(daemonBin, socketPath, controlSocketPath, configPath);
+        started = tryStartViaSystemdRun(daemonBin, socketPath, controlSocketPath, configPath, false, managed);
     }
     if (!started) {
-        started = spawnDetachedDaemon(daemonBin, socketPath, controlSocketPath, configPath);
+        started = spawnDetachedDaemon(daemonBin, socketPath, controlSocketPath, configPath, false, managed);
     }
     if (!started) {
         errOut = QStringLiteral("failed to auto-start cortlandd on remote host");
@@ -260,8 +270,20 @@ struct BridgeChannel {
 
 }  // namespace
 
+bool isManagedRemoteBinary(const QString& binaryPath) {
+    if (binaryPath.isEmpty()) return false;
+    const QString home = QDir::homePath();
+    if (home.isEmpty() || home == QLatin1String("/")) return false;
+    const QString rawBase = QDir::cleanPath(home + QStringLiteral("/.local/share/cortland/remote"));
+    const QString canonBase = QFileInfo(rawBase).canonicalFilePath();
+    const QString base = canonBase.isEmpty() ? rawBase : canonBase;
+    const QString canonBin = QFileInfo(binaryPath).canonicalFilePath();
+    const QString bin = canonBin.isEmpty() ? QDir::cleanPath(binaryPath) : canonBin;
+    return bin != base && pathutil::isWithin(bin, base);
+}
+
 int runBridge(const QString& socketPath, const QString& controlSocketPath, const QString& configPath,
-              bool customSocket, bool noLingerCheck) {
+              bool customSocket, bool noLingerCheck, bool remoteManaged) {
     setNonBlocking(STDIN_FILENO);
     setNonBlocking(STDOUT_FILENO);
 
@@ -388,7 +410,7 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
                     QString err;
                     // Security: Open carries no path; strictly connect to our own socketPath.
                     const int cfd = connectOrStartDaemon(socketPath, controlSocketPath, configPath, customSocket,
-                                                         startDecision.method, err);
+                                                         startDecision.method, remoteManaged, err);
                     if (cfd < 0) {
                         queueStdout(encodeMuxOpenAck(pkt.channel, false, err));
                         break;
@@ -569,7 +591,7 @@ int runStopDaemon(const QString& socketPath) {
 }
 
 int runTakeoverDetached(const QString& socketPath, const QString& controlSocketPath, const QString& configPath,
-                        bool customSocket) {
+                        bool customSocket, bool remoteManaged) {
     const QString expectedBuildId = buildId();
 
     auto queryBuildId = [&socketPath](QString& outBuildId) -> bool {
@@ -590,16 +612,18 @@ int runTakeoverDetached(const QString& socketPath, const QString& controlSocketP
 
     QString currentBuildId;
     if (queryBuildId(currentBuildId) && currentBuildId == expectedBuildId) {
+        std::printf("BUILD_ID=%s\n", qPrintable(currentBuildId));
         return 0;
     }
 
     const QString daemonBin = QCoreApplication::applicationFilePath();
+    const bool managed = remoteManaged || isManagedRemoteBinary(daemonBin);
     bool started = false;
     if (!customSocket && probeLingerEnabled()) {
-        started = tryStartViaSystemdRun(daemonBin, socketPath, controlSocketPath, configPath, true);
+        started = tryStartViaSystemdRun(daemonBin, socketPath, controlSocketPath, configPath, true, managed);
     }
     if (!started) {
-        started = spawnDetachedDaemon(daemonBin, socketPath, controlSocketPath, configPath, true);
+        started = spawnDetachedDaemon(daemonBin, socketPath, controlSocketPath, configPath, true, managed);
     }
     if (!started) {
         std::fprintf(stderr, "cortlandd: failed to spawn detached takeover daemon\n");
@@ -610,7 +634,10 @@ int runTakeoverDetached(const QString& socketPath, const QString& controlSocketP
     deadline.start();
     while (deadline.elapsed() < 5000) {
         QString seen;
-        if (queryBuildId(seen) && seen == expectedBuildId) return 0;
+        if (queryBuildId(seen) && seen == expectedBuildId) {
+            std::printf("BUILD_ID=%s\n", qPrintable(seen));
+            return 0;
+        }
         QThread::msleep(25);
     }
     std::fprintf(stderr, "cortlandd: timed out waiting for takeover to build %s\n", qPrintable(expectedBuildId));

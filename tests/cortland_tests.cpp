@@ -4002,6 +4002,289 @@ private slots:
         QVERIFY2(view.notice().contains(QStringLiteral("hung-session-99")), qPrintable(view.notice()));
         QVERIFY(view.outputContains(QStringLiteral("Failed to attach")));
     }
+
+    void replayMutesTerminalRepliesButAllowsInputAndLiveReplies() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+
+        const QByteArray allQueries =
+            QByteArrayLiteral("\x1b[c\x1b[>c\x1b[6n\x1b]10;?\x07\x1b]11;?\x07\x1b[?12$p");
+
+        // Sanity check: libghostty-vt actually emits replies for DA1, DA2, CPR,
+        // OSC 10, OSC 11, and DECRQM when fed outside replay.
+        {
+            TerminalCore core(80, 24);
+            core.setPalette(TerminalPalette{});
+            QByteArray replies;
+            connect(&core, &TerminalCore::writeToPty, this, [&](const QByteArray& d) { replies.append(d); });
+            core.feed(allQueries);
+            QVERIFY2(replies.contains("c"), replies.constData());
+            QVERIFY2(replies.contains("R"), replies.constData());
+            QVERIFY2(replies.contains("10;rgb:"), replies.constData());
+            QVERIFY2(replies.contains("11;rgb:"), replies.constData());
+            QVERIFY2(replies.contains("$y"), replies.constData());
+        }
+
+        auto writeAll = [](int fd, const QByteArray& data) {
+            qsizetype off = 0;
+            while (off < data.size()) {
+                const ssize_t n = ::send(fd, data.constData() + off, size_t(data.size() - off), MSG_NOSIGNAL);
+                if (n > 0) {
+                    off += n;
+                } else if (n < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Part 1: Replay with queries -> 0 reply bytes to PTY; user input during
+        // replay arrives intact; after ReplayDone, live queries are answered.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-replay-mute-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString mockSock = dir.filePath(QStringLiteral("mock.sock"));
+
+            const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            QVERIFY(listenFd >= 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray sockBytes = mockSock.toUtf8();
+            QVERIFY(sockBytes.size() < int(sizeof(addr.sun_path)));
+            ::memcpy(addr.sun_path, sockBytes.constData(), size_t(sockBytes.size()));
+            QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+            QCOMPARE(::listen(listenFd, 4), 0);
+
+            std::atomic<bool> stopServer{false};
+            std::atomic<bool> sendReplayDoneAndLive{false};
+            QMutex inputMutex;
+            QByteArray receivedInput;
+
+            std::thread serverThread([&] {
+                int cfd = -1;
+                while (!stopServer.load() && cfd < 0) {
+                    pollfd p{listenFd, POLLIN, 0};
+                    if (::poll(&p, 1, 50) <= 0) continue;
+                    cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                }
+                if (cfd < 0) return;
+
+                QByteArray inbuf;
+                bool attachedSent = false;
+                bool liveSent = false;
+                while (!stopServer.load()) {
+                    if (attachedSent && !liveSent && sendReplayDoneAndLive.load()) {
+                        liveSent = true;
+                        writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::ReplayDone));
+                        const QByteArray livePayload =
+                            QByteArrayLiteral("LIVE_BEGIN\r\n") + allQueries + QByteArrayLiteral("LIVE_END\r\n");
+                        writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::Output, livePayload));
+                    }
+                    pollfd p{cfd, POLLIN, 0};
+                    if (::poll(&p, 1, 20) <= 0) continue;
+                    char buf[4096];
+                    const ssize_t n = ::recv(cfd, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    inbuf.append(buf, n);
+                    cortlandd::Frame frame;
+                    while (cortlandd::decodeFrame(inbuf, frame) == cortlandd::DecodeResult::Ok) {
+                        if (frame.type == cortlandd::FrameType::Hello) {
+                            QJsonObject ack;
+                            ack[QStringLiteral("ok")] = true;
+                            ack[QStringLiteral("protocolVersion")] = int(cortlandd::kProtocolVersion);
+                            ack[QStringLiteral("buildId")] = cortlandd::buildId();
+                            writeAll(cfd, cortlandd::encodeJsonFrame(cortlandd::FrameType::HelloAck, ack));
+                        } else if (frame.type == cortlandd::FrameType::Attach) {
+                            QJsonObject att;
+                            att[QStringLiteral("ok")] = true;
+                            att[QStringLiteral("sessionId")] = QStringLiteral("replay-sess-1");
+                            att[QStringLiteral("pid")] = qint64(getpid());
+                            att[QStringLiteral("exited")] = false;
+                            writeAll(cfd, cortlandd::encodeJsonFrame(cortlandd::FrameType::Attached, att));
+                            const QByteArray replayPayload = QByteArrayLiteral("REPLAY_BEGIN\r\n") + allQueries +
+                                                             QByteArrayLiteral("REPLAY_QUERIES_DONE\r\n");
+                            writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::Output, replayPayload));
+                            attachedSent = true;
+                        } else if (frame.type == cortlandd::FrameType::Input) {
+                            QMutexLocker lk(&inputMutex);
+                            receivedInput.append(frame.payload);
+                        }
+                    }
+                }
+                ::close(cfd);
+            });
+
+            DaemonPty::setSocketPathOverride(mockSock);
+            const auto cleanup = qScopeGuard([&] {
+                stopServer.store(true);
+                ::shutdown(listenFd, SHUT_RDWR);
+                ::close(listenFd);
+                if (serverThread.joinable()) serverThread.join();
+                DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+            });
+
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setPaneId(QStringLiteral("pane-replay-mute"));
+            view.setWorkingDirectory(dir.path());
+            view.setDaemonSessionId(QStringLiteral("replay-sess-1"));
+            view.componentComplete();
+
+            // Wait until the terminal has parsed the full replay containing all queries.
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("REPLAY_QUERIES_DONE")), 3000);
+
+            // Give the event loop a moment to flush any accidental writes, then verify
+            // ZERO terminal-generated reply bytes reached the PTY.
+            QTest::qWait(50);
+            {
+                QMutexLocker lk(&inputMutex);
+                QVERIFY2(receivedInput.isEmpty(),
+                         qPrintable(QStringLiteral("unexpected PTY bytes during replay: %1")
+                                        .arg(QString::fromLatin1(receivedInput.toHex()))));
+            }
+
+            // User input typed/pasted during replay must still go through.
+            view.sendText(QStringLiteral("typed-during-replay\n"));
+            view.paste(QStringLiteral("pasted-during-replay"));
+            QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                QMutexLocker lk(&inputMutex);
+                return receivedInput.contains("typed-during-replay\n") &&
+                       receivedInput.contains("pasted-during-replay");
+            }()), 3000);
+            {
+                QMutexLocker lk(&inputMutex);
+                QCOMPARE(receivedInput, QByteArrayLiteral("typed-during-replay\npasted-during-replay"));
+                receivedInput.clear();
+            }
+
+            // Now send ReplayDone followed by live queries; all replies must arrive.
+            sendReplayDoneAndLive.store(true);
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("LIVE_END")), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                QMutexLocker lk(&inputMutex);
+                return receivedInput.contains("c") && receivedInput.contains("R") &&
+                       receivedInput.contains("10;rgb:") && receivedInput.contains("11;rgb:") &&
+                       receivedInput.contains("$y");
+            }()), 3000);
+        }
+
+        // Part 2: Safety timeout restores live replies even if ReplayDone never arrives.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-replay-timeout-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString mockSock = dir.filePath(QStringLiteral("mock.sock"));
+
+            const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            QVERIFY(listenFd >= 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray sockBytes = mockSock.toUtf8();
+            QVERIFY(sockBytes.size() < int(sizeof(addr.sun_path)));
+            ::memcpy(addr.sun_path, sockBytes.constData(), size_t(sockBytes.size()));
+            QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+            QCOMPARE(::listen(listenFd, 4), 0);
+
+            std::atomic<bool> stopServer{false};
+            std::atomic<bool> sendLiveQuery{false};
+            QMutex inputMutex;
+            QByteArray receivedInput;
+
+            std::thread serverThread([&] {
+                int cfd = -1;
+                while (!stopServer.load() && cfd < 0) {
+                    pollfd p{listenFd, POLLIN, 0};
+                    if (::poll(&p, 1, 50) <= 0) continue;
+                    cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                }
+                if (cfd < 0) return;
+
+                QByteArray inbuf;
+                bool attachedSent = false;
+                bool liveSent = false;
+                while (!stopServer.load()) {
+                    if (attachedSent && !liveSent && sendLiveQuery.load()) {
+                        liveSent = true;
+                        const QByteArray livePayload =
+                            QByteArrayLiteral("AFTER_TIMEOUT\r\n\x1b[6n\x1b[?12$pLIVE_TIMEOUT_END\r\n");
+                        writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::Output, livePayload));
+                    }
+                    pollfd p{cfd, POLLIN, 0};
+                    if (::poll(&p, 1, 20) <= 0) continue;
+                    char buf[4096];
+                    const ssize_t n = ::recv(cfd, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    inbuf.append(buf, n);
+                    cortlandd::Frame frame;
+                    while (cortlandd::decodeFrame(inbuf, frame) == cortlandd::DecodeResult::Ok) {
+                        if (frame.type == cortlandd::FrameType::Hello) {
+                            QJsonObject ack;
+                            ack[QStringLiteral("ok")] = true;
+                            ack[QStringLiteral("protocolVersion")] = int(cortlandd::kProtocolVersion);
+                            ack[QStringLiteral("buildId")] = cortlandd::buildId();
+                            writeAll(cfd, cortlandd::encodeJsonFrame(cortlandd::FrameType::HelloAck, ack));
+                        } else if (frame.type == cortlandd::FrameType::Attach) {
+                            QJsonObject att;
+                            att[QStringLiteral("ok")] = true;
+                            att[QStringLiteral("sessionId")] = QStringLiteral("replay-timeout-1");
+                            att[QStringLiteral("pid")] = qint64(getpid());
+                            att[QStringLiteral("exited")] = false;
+                            writeAll(cfd, cortlandd::encodeJsonFrame(cortlandd::FrameType::Attached, att));
+                            const QByteArray replayPayload =
+                                QByteArrayLiteral("NO_DONE_START\r\n") + allQueries + QByteArrayLiteral("NO_DONE_END\r\n");
+                            writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::Output, replayPayload));
+                            // Deliberately omit ReplayDone to test the safety timeout.
+                            attachedSent = true;
+                        } else if (frame.type == cortlandd::FrameType::Input) {
+                            QMutexLocker lk(&inputMutex);
+                            receivedInput.append(frame.payload);
+                        }
+                    }
+                }
+                ::close(cfd);
+            });
+
+            DaemonPty::setReplayTimeoutMsForTest(120);
+            DaemonPty::setSocketPathOverride(mockSock);
+            const auto cleanup = qScopeGuard([&] {
+                stopServer.store(true);
+                ::shutdown(listenFd, SHUT_RDWR);
+                ::close(listenFd);
+                if (serverThread.joinable()) serverThread.join();
+                DaemonPty::setReplayTimeoutMsForTest(0);
+                DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+            });
+
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setPaneId(QStringLiteral("pane-replay-timeout"));
+            view.setWorkingDirectory(dir.path());
+            view.setDaemonSessionId(QStringLiteral("replay-timeout-1"));
+            view.componentComplete();
+
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("NO_DONE_END")), 3000);
+            {
+                QMutexLocker lk(&inputMutex);
+                QVERIFY2(receivedInput.isEmpty(),
+                         qPrintable(QStringLiteral("unexpected PTY bytes before timeout: %1")
+                                        .arg(QString::fromLatin1(receivedInput.toHex()))));
+            }
+
+            // Wait past the 120 ms safety timeout, then send a live query.
+            QTest::qWait(200);
+            sendLiveQuery.store(true);
+            QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("LIVE_TIMEOUT_END")), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                QMutexLocker lk(&inputMutex);
+                return receivedInput.contains("R") && receivedInput.contains("$y");
+            }()), 3000);
+        }
+    }
 };
 
 QTEST_MAIN(CortlandTests)

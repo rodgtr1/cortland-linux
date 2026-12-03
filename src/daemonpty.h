@@ -62,6 +62,7 @@ public:
     pid_t foregroundPgrp() const override;
     QString sessionId() const override { return m_sessionId; }
     bool isDaemonBacked() const override { return true; }
+    bool isReplaying() const override { return m_replaying; }
     void closeSession() override;
 
     bool versionMismatch() const { return m_versionMismatch; }
@@ -96,6 +97,8 @@ public:
     static QString daemonBinaryPath();
     static void setIoTimeoutMsForTest(int ms);
     static int ioTimeoutMs();
+    static void setReplayTimeoutMsForTest(int ms);
+    static int replayTimeoutMs();
 
     // Probes the daemon at `socketPathOverride` (or default socketPath()) without
     // starting or modifying it. For a legacy v1 daemon, performs a read-only v1
@@ -120,6 +123,7 @@ signals:
     void attached();
     void attachFailed(const QString& error);
     void reconnectedWithReplay();
+    void replayDone();
 
 private:
     bool connectAndHandshake(bool allowAutoStart);
@@ -135,6 +139,9 @@ private:
     void closeSocket();
     void beginReconnect();
     void attemptReconnect();
+    void beginReplay();
+    void finishReplay();
+    void cancelReplay();
 
     int m_fd = -1;
     pid_t m_pid = -1;
@@ -147,6 +154,7 @@ private:
     bool m_connecting = false;
     bool m_reconnecting = false;
     bool m_reconnectInFlight = false;
+    bool m_replaying = false;
     bool m_serverPrepare = false;
     bool m_remoteReconnectHooked = false;
     uint64_t m_asyncGen = 0;
@@ -168,8 +176,10 @@ private:
     QSocketNotifier* m_readNotifier = nullptr;
     QSocketNotifier* m_writeNotifier = nullptr;
     QTimer* m_reconnectTimer = nullptr;
+    QTimer* m_replayTimer = nullptr;
     QElapsedTimer m_reconnectDeadline;
     int m_reconnectBackoffMs = 20;
     static constexpr qsizetype kMaxPendingWrite = 64 << 20;
     static constexpr int kReconnectTimeoutMs = 5000;
+    static constexpr int kDefaultReplayTimeoutMs = 3000;
 };

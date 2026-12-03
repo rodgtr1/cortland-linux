@@ -28,6 +28,18 @@ HEADERS += \
     ../src/remotemux.h \
     ../src/remoteinstaller.h \
     ../src/remotetransport.h \
+    ../src/remoteworkspacebackend.h \
+    ../src/workspacebackend.h \
+    ../src/filetreemodel.h \
+    ../src/searchcore.h \
+    ../src/searchmodel.h \
+    ../src/gitbranch.h \
+    ../src/gitservice.h \
+    ../src/gitwatch.h \
+    ../src/gitpanelmodel.h \
+    ../src/gitdiff.h \
+    ../src/reviewcomments.h \
+    ../src/editor/editortext.h \
     ../src/sandbox.h \
     ../src/sessionstore.h \
     ../src/shellintegration.h \
@@ -57,6 +69,18 @@ SOURCES += \
     ../src/ptyprocess.cpp \
     ../src/remoteinstaller.cpp \
     ../src/remotetransport.cpp \
+    ../src/remoteworkspacebackend.cpp \
+    ../src/workspacebackend.cpp \
+    ../src/filetreemodel.cpp \
+    ../src/searchcore.cpp \
+    ../src/searchmodel.cpp \
+    ../src/gitbranch.cpp \
+    ../src/gitservice.cpp \
+    ../src/gitwatch.cpp \
+    ../src/gitpanelmodel.cpp \
+    ../src/gitdiff.cpp \
+    ../src/reviewcomments.cpp \
+    ../src/editor/editortext.cpp \
     ../src/sandbox.cpp \
     ../src/sessionstore.cpp \
     ../src/shellintegration.cpp \
@@ -69,4 +93,5 @@ SOURCES += \
     ../tools/daemon/daemonserver.cpp \
     ../tools/daemon/daemoncontrol.cpp \
     ../tools/daemon/daemontasks.cpp \
+    ../tools/daemon/daemonfs.cpp \
     ../tools/daemon/headlessvt.cpp

@@ -11,6 +11,8 @@
 
 #include <optional>
 
+class WorkspaceBackend;
+
 // The Files sidebar, as on the Mac: the project's tree, rooted at the focused
 // pane's repository (or its directory outside one). Folders load when opened;
 // hidden and gitignored entries are left out unless hidden files are shown,
@@ -43,16 +45,18 @@ using IgnoredSet = QSet<QString>;
 bool isIgnored(const IgnoredSet& ignored, const QString& relative);
 
 // The ignored set for `root`; nothing when git fails (not a repository).
-std::optional<IgnoredSet> loadIgnored(const QString& root);
+std::optional<IgnoredSet> loadIgnored(const QString& root, WorkspaceBackend* backend = nullptr);
 
 // One directory's entries: folders first, then names in case-insensitive
 // order. A symlink to a directory counts as a directory. Hidden and ignored
 // entries are dropped unless `showHidden`.
-QVector<Entry> scan(const QString& directory, const QString& root, bool showHidden, const IgnoredSet& ignored);
+QVector<Entry> scan(const QString& directory, const QString& root, bool showHidden, const IgnoredSet& ignored,
+                    WorkspaceBackend* backend = nullptr);
 
 // The visible rows under `root`: its entries at depth 0, and the entries of
 // every folder in `expanded` beneath their folder.
-QVector<Row> build(const QString& root, const QSet<QString>& expanded, bool showHidden, const IgnoredSet& ignored);
+QVector<Row> build(const QString& root, const QSet<QString>& expanded, bool showHidden, const IgnoredSet& ignored,
+                   WorkspaceBackend* backend = nullptr);
 
 }  // namespace filetree
 
@@ -105,6 +109,10 @@ public:
     // Blocks until the running build lands (tests).
     void waitForIdle();
 
+    // Optional override for tests; defaults to WorkspaceBackend::current().
+    void setBackend(WorkspaceBackend* backend);
+    WorkspaceBackend* backend() const;
+
 signals:
     void rootChanged();
     void showHiddenChanged();
@@ -120,6 +128,7 @@ private:
         // Whether `ignored` was read again; nothing in it means not a repository.
         bool reloaded = false;
         std::optional<filetree::IgnoredSet> ignored;
+        bool disconnected = false;
     };
 
     void requestBuild(bool reloadIgnored);
@@ -156,4 +165,6 @@ private:
     QFileSystemWatcher m_watcher;
     QTimer m_eventTimer;
     QElapsedTimer m_sinceEventRefresh;
+    WorkspaceBackend* m_backend = nullptr;
+    quint64 m_remoteWatchId = 0;
 };

@@ -58,19 +58,19 @@ Rectangle {
             onActivated: (paneId) => sidebar.activated(paneId)
         }
         GitPanel {
-            directory: remoteHelper.isRemote ? "" : sidebar.directory
-            shown: !remoteHelper.isRemote && sidebar.shown && sidebar.panel === "git"
+            directory: (!remoteHelper.isRemote || remoteHelper.fsSupported) ? sidebar.directory : ""
+            shown: (!remoteHelper.isRemote || remoteHelper.fsSupported) && sidebar.shown && sidebar.panel === "git"
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onShowChanges: (root, sourceKind, defaultBranch, path) =>
                 sidebar.showChanges(root, sourceKind, defaultBranch, path)
         }
         WorktreesPanel {
-            directory: remoteHelper.isRemote ? "" : sidebar.directory
+            directory: (!remoteHelper.isRemote || remoteHelper.fsSupported) ? sidebar.directory : ""
         }
         FilesPanel {
             id: filesPanel
-            directory: remoteHelper.isRemote ? "" : sidebar.directory
-            shown: !remoteHelper.isRemote && sidebar.shown && sidebar.panel === "files"
+            directory: (!remoteHelper.isRemote || remoteHelper.fsSupported) ? sidebar.directory : ""
+            shown: (!remoteHelper.isRemote || remoteHelper.fsSupported) && sidebar.shown && sidebar.panel === "files"
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onOpenTerminal: (directory) => sidebar.openTerminal(directory)
         }
@@ -85,8 +85,9 @@ Rectangle {
     }
 
     Rectangle {
-        visible: remoteHelper.isRemote && (sidebar.panel === "git" || sidebar.panel === "worktrees"
-                                           || sidebar.panel === "files" || sidebar.panel === "search")
+        visible: remoteHelper.isRemote && !remoteHelper.fsSupported
+                 && (sidebar.panel === "git" || sidebar.panel === "worktrees"
+                     || sidebar.panel === "files" || sidebar.panel === "search")
         anchors.top: header.bottom
         anchors.left: parent.left
         anchors.right: parent.right
@@ -97,7 +98,7 @@ Rectangle {
             width: parent.width - 28
             wrapMode: Text.WordWrap
             horizontalAlignment: Text.AlignHCenter
-            text: qsTr("Not available in remote windows — files live on %1.").arg(remoteHelper.hostName)
+            text: qsTr("Update cortlandd on %1 to browse remote files and git.").arg(remoteHelper.hostName)
             color: appTheme.foreground
             opacity: 0.65
             font.pixelSize: Math.round(12 * config.sidebarTextScale)

@@ -22,7 +22,8 @@ Item {
     onShownChanged: gitModel.panelVisible = shown
     Component.onCompleted: { gitModel.setDirectory(directory); gitModel.panelVisible = shown }
 
-    readonly property bool hasRepository: gitModel.repositoryRoot.length > 0
+    readonly property bool gitMissing: gitModel.gitMissingMessage.length > 0
+    readonly property bool hasRepository: !gitMissing && gitModel.repositoryRoot.length > 0
 
     function statusColor(letter) {
         switch (letter) {
@@ -133,8 +134,20 @@ Item {
     }
 
     // --- header: branch, ahead/behind, status, refresh ---------------------------------
+    Text {
+        visible: panel.gitMissing
+        x: 12
+        y: 12
+        width: parent.width - 24
+        text: gitModel.gitMissingMessage
+        color: appTheme.overlay0
+        font.pixelSize: Math.round(12 * config.sidebarTextScale)
+        wrapMode: Text.WordWrap
+    }
+
     Rectangle {
         id: header
+        visible: !panel.gitMissing
         width: parent.width
         height: Math.round(50 * config.sidebarTextScale)
         color: appTheme.crust

@@ -91,6 +91,7 @@ QStringList RemoteTransport::buildTransportCommand(const RemoteHostSpec& spec, Q
         if (error) *error = QStringLiteral("invalid remote_bin path: %1").arg(bin);
         return {};
     }
+    const bool managed = bin.contains(QStringLiteral(".local/share/cortland/remote/"));
     return {
         QStringLiteral("ssh"),
         QStringLiteral("-T"),
@@ -104,7 +105,7 @@ QStringList RemoteTransport::buildTransportCommand(const RemoteHostSpec& spec, Q
         QStringLiteral("ConnectTimeout=10"),
         QStringLiteral("--"),
         spec.host,
-        bin + QStringLiteral(" --bridge"),
+        bin + (managed ? QStringLiteral(" --bridge --remote-managed") : QStringLiteral(" --bridge")),
     };
 }
 
@@ -955,6 +956,12 @@ void RemoteHelper::setExtraNotice(const QString& msg) {
     if (!msg.isEmpty()) emit noticeChanged(msg);
 }
 
+void RemoteHelper::setFsSupported(bool on) {
+    if (m_fsSupported == on) return;
+    m_fsSupported = on;
+    emit stateChanged();
+}
+
 void RemoteHelper::setPendingConsent(ConsentInfo info, ConnectCallback onConnect) {
     m_spec = info.spec;
     m_isRemote = true;
@@ -1046,8 +1053,9 @@ void RemoteHelper::confirmInstallOrUpdate(bool alwaysUpdateChecked) {
         RemoteInstaller installer;
         if (!bundleDir.isEmpty()) installer.setBundleDirOverride(bundleDir);
         if (!releaseUrl.isEmpty()) installer.setReleaseUrlOverride(releaseUrl);
-        const RemoteInstaller::ActionResult res =
-            installer.installOrUpdate(spec, tb, isUpdate, prevVer, [this](const QString&, const QString& detail) {
+        const RemoteInstaller::ActionResult res = installer.installOrUpdate(
+            spec, tb, isUpdate, prevVer,
+            [this](const QString&, const QString& detail) {
                 QMetaObject::invokeMethod(
                     this,
                     [this, detail] {
@@ -1055,7 +1063,8 @@ void RemoteHelper::confirmInstallOrUpdate(bool alwaysUpdateChecked) {
                         emit consentChanged();
                     },
                     Qt::QueuedConnection);
-            });
+            },
+            cortlandd::buildId());
         QMetaObject::invokeMethod(
             this,
             [this, spec, res] {

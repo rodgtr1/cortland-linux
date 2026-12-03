@@ -4,6 +4,7 @@
 #include "markdownreader.h"
 #include "syntaxhighlighter.h"
 #include "../gitservice.h"
+#include "../workspacebackend.h"
 
 #include <QFile>
 #include <QFileInfo>
@@ -12,6 +13,8 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QtConcurrent>
+
+#include <unistd.h>
 
 namespace {
 EditorDocument::Environment g_env;
@@ -33,9 +36,36 @@ EditorDocument::EditorDocument(QObject* parent) : QObject(parent), m_highlighter
     };
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, changed);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, changed);
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        connect(b, &WorkspaceBackend::reconnected, this, [this] {
+            if (!m_path.isEmpty() && m_liveReload) checkExternal();
+        });
+    }
 }
 
-EditorDocument::~EditorDocument() = default;
+EditorDocument::~EditorDocument() {
+    if (m_remoteWatchId != 0) {
+        backend()->removeWatch(m_remoteWatchId);
+        m_remoteWatchId = 0;
+    }
+}
+
+void EditorDocument::setBackend(WorkspaceBackend* b) {
+    if (m_remoteWatchId != 0) {
+        backend()->removeWatch(m_remoteWatchId);
+        m_remoteWatchId = 0;
+    }
+    m_backend = b;
+    if (m_backend && m_backend->isRemote()) {
+        connect(m_backend, &WorkspaceBackend::reconnected, this, [this] {
+            if (!m_path.isEmpty() && m_liveReload) checkExternal();
+        });
+    }
+}
+
+WorkspaceBackend* EditorDocument::backend() const {
+    return m_backend ? m_backend : WorkspaceBackend::current();
+}
 
 QTextDocument* EditorDocument::document() const {
     return m_quickDocument ? m_quickDocument->textDocument() : nullptr;
@@ -59,7 +89,9 @@ QString EditorDocument::fileName() const { return m_path.isEmpty() ? tr("Untitle
 QString EditorDocument::directory() const { return m_path.isEmpty() ? QString() : QFileInfo(m_path).absolutePath(); }
 QString EditorDocument::extension() const { return QFileInfo(m_path).suffix().toLower(); }
 bool EditorDocument::isMarkdown() const { return markdownreader::isMarkdown(extension()); }
-bool EditorDocument::canFormat() const { return !m_path.isEmpty() && !formatter::tools(extension()).isEmpty(); }
+bool EditorDocument::canFormat() const {
+    return !m_path.isEmpty() && !m_readOnly && !backend()->isRemote() && !formatter::tools(extension()).isEmpty();
+}
 bool EditorDocument::modified() const { return document() && document()->isModified(); }
 int EditorDocument::lineCount() const { return document() ? document()->blockCount() : 0; }
 QString EditorDocument::searchTerm() const { return m_highlighter->searchTerm(); }
@@ -84,12 +116,95 @@ void EditorDocument::setLoadError(const QString& e) {
     emit loadErrorChanged();
 }
 
+QString EditorDocument::computeReadOnlyReason(bool writable, bool ownedByCurrentUser, const QString& owner) {
+    if (writable) return {};
+    if (!ownedByCurrentUser && !owner.isEmpty()) return tr("Owned by %1").arg(owner);
+    return tr("No write permission");
+}
+
+void EditorDocument::setReadOnlyState(bool readOnly, const QString& reason) {
+    if (m_readOnly == readOnly && m_readOnlyReason == reason) return;
+    m_readOnly = readOnly;
+    m_readOnlyReason = reason;
+    emit readOnlyChanged();
+    emit pathChanged();  // canFormat depends on readOnly
+}
+
 QString EditorDocument::text() const { return document() ? SyntaxHighlighter::plainText(document()) : QString(); }
 
 bool EditorDocument::open(const QString& path) {
     QTextDocument* doc = document();
     if (!doc) {
         m_pendingPath = path;
+        return true;
+    }
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        const QString cleanPath = QDir::cleanPath(path);
+        const QString root = QFileInfo(cleanPath).absolutePath();
+        const quint64 gen = ++m_openGen;
+        m_path = cleanPath;
+        m_opening = true;
+        setLoadError({});
+        setReadOnlyState(false, {});
+        setExternalChange(false);
+        emit pathChanged();
+        emit busyChanged();
+
+        auto* watcher = new QFutureWatcher<workspace::ReadFileResult>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, gen, cleanPath] {
+            const workspace::ReadFileResult res = watcher->result();
+            watcher->deleteLater();
+            if (gen != m_openGen) return;
+            m_opening = false;
+            emit busyChanged();
+            QTextDocument* d = document();
+            if (!d) {
+                emit openFinished(false);
+                return;
+            }
+            if (!res.ok) {
+                if (res.code == QLatin1String("too_large")) {
+                    setLoadError(tr("%1 is too large to open here (over %2 MB).")
+                                     .arg(QFileInfo(cleanPath).fileName())
+                                     .arg(editorfile::kMaxFileSize >> 20));
+                } else if (res.code == QLatin1String("not_found") || res.code == QLatin1String("not_file")) {
+                    setLoadError(tr("%1 doesn't exist or isn't a file.").arg(cleanPath));
+                } else {
+                    setLoadError(res.error.isEmpty() ? tr("Couldn't open %1.").arg(QFileInfo(cleanPath).fileName())
+                                                     : res.error);
+                }
+                emit openFinished(false);
+                return;
+            }
+            if (res.binary) {
+                setLoadError(tr("%1 is a binary file.").arg(QFileInfo(cleanPath).fileName()));
+                emit openFinished(false);
+                return;
+            }
+            setLoadError({});
+            setReadOnlyState(!res.writable,
+                             computeReadOnlyReason(res.writable, res.ownedByCurrentUser, res.owner));
+            m_contents = editorfile::decode(res.bytes);
+            m_stamp = {QDateTime::fromMSecsSinceEpoch(res.mtimeMs), res.size};
+            m_sha256 = res.sha256;
+            m_dismissed = {};
+            m_dismissedSha256.clear();
+            m_lastExternalStamp = m_stamp;
+            m_lastExternalSha256 = m_sha256;
+            setExternalChange(false);
+            m_highlighter->setExtension(extension());
+            d->setPlainText(m_contents.text);
+            d->clearUndoRedoStacks();
+            d->setModified(false);
+            emit pathChanged();
+            emit modifiedChanged();
+            watch();
+            emit openFinished(true);
+        });
+        watcher->setFuture(QtConcurrent::run([b, root, cleanPath]() {
+            return b->readFile(root, cleanPath, editorfile::kMaxFileSize, false);
+        }));
         return true;
     }
     const QFileInfo info(path);
@@ -112,10 +227,16 @@ bool EditorDocument::open(const QString& path) {
         return false;
     }
     setLoadError({});
+    const bool writable = info.isWritable();
+    const uint uid = info.ownerId();
+    const bool ownedByCurrentUser = (uid == uint(-2)) || (uid == uint(::geteuid()));
+    setReadOnlyState(!writable, computeReadOnlyReason(writable, ownedByCurrentUser, info.owner()));
     m_contents = editorfile::decode(bytes);
     m_path = info.absoluteFilePath();
     m_stamp = editorfile::stamp(m_path);
+    m_sha256.clear();
     m_dismissed = {};
+    m_dismissedSha256.clear();
     setExternalChange(false);
     m_highlighter->setExtension(extension());
     doc->setPlainText(m_contents.text);
@@ -130,6 +251,80 @@ bool EditorDocument::open(const QString& path) {
 QString EditorDocument::save(bool overwrite, bool toUtf8) {
     QTextDocument* doc = document();
     if (!doc || m_path.isEmpty()) return QStringLiteral("error:") + tr("Nothing to save.");
+    if (m_readOnly) {
+        const QString err = QStringLiteral("error:") + (m_readOnlyReason.isEmpty() ? tr("File is read-only.") : m_readOnlyReason);
+        if (backend()->isRemote()) emit saveFinished(err);
+        return err;
+    }
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        if (!b->isConnected()) {
+            const QString err = QStringLiteral("error:") + b->disconnectedMessage(QStringLiteral("save"));
+            emit saveFinished(err);
+            return err;
+        }
+        const QString t = text();
+        editorfile::Encoding encoding = m_contents.encoding;
+        if (!editorfile::canEncode(t, encoding)) {
+            if (!toUtf8) return QStringLiteral("encoding");
+            encoding = editorfile::Encoding::Utf8;
+        }
+        if (m_saving) return QStringLiteral("pending");
+        m_saving = true;
+        emit busyChanged();
+
+        workspace::WriteConflictCheck check;
+        if (m_stamp.valid()) {
+            check.hasMtime = true;
+            check.expectedMtimeMs = m_stamp.modified.toMSecsSinceEpoch();
+            check.hasSize = true;
+            check.expectedSize = m_stamp.size;
+        }
+        check.expectedSha256 = m_sha256;
+        const QString savePath = m_path;
+        const QString root = QFileInfo(savePath).absolutePath();
+        const QByteArray encoded = editorfile::encode(t, encoding, m_contents.crlf);
+        const quint64 openGen = m_openGen;
+        const quint64 saveGen = ++m_saveGen;
+
+        auto* watcher = new QFutureWatcher<workspace::WriteFileResult>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this,
+                [this, watcher, openGen, saveGen, encoding, savedText = t] {
+                    const workspace::WriteFileResult res = watcher->result();
+                    watcher->deleteLater();
+                    if (saveGen != m_saveGen) return;
+                    m_saving = false;
+                    emit busyChanged();
+                    if (openGen != m_openGen) return;
+                    if (!res.ok) {
+                        const QString out = res.code == QLatin1String("conflict")
+                                                ? QStringLiteral("external")
+                                                : (QStringLiteral("error:") + res.error);
+                        emit saveFinished(out);
+                        return;
+                    }
+                    if (encoding != m_contents.encoding) {
+                        m_contents.encoding = encoding;
+                        emit pathChanged();
+                    }
+                    m_stamp = {QDateTime::fromMSecsSinceEpoch(res.mtimeMs), res.size};
+                    m_sha256 = res.sha256;
+                    m_lastExternalStamp = m_stamp;
+                    m_lastExternalSha256 = m_sha256;
+                    m_dismissed = {};
+                    m_dismissedSha256.clear();
+                    setExternalChange(false);
+                    // Preserve modified state if the user kept typing while the save was in flight.
+                    if (QTextDocument* d = document(); d && text() == savedText) {
+                        d->setModified(false);
+                    }
+                    emit saveFinished({});
+                });
+        watcher->setFuture(QtConcurrent::run([b, root, savePath, encoded, check, overwrite]() {
+            return b->writeFile(root, savePath, encoded, check, overwrite);
+        }));
+        return QStringLiteral("pending");
+    }
     if (!overwrite && editorfile::changedSince(m_stamp, editorfile::stamp(m_path))) return QStringLiteral("external");
     const QString t = text();
     editorfile::Encoding encoding = m_contents.encoding;
@@ -167,6 +362,40 @@ void EditorDocument::replaceAll(const QString& newText) {
 bool EditorDocument::reload() {
     QTextDocument* doc = document();
     if (!doc || m_path.isEmpty()) return false;
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        if (!b->isConnected()) return false;
+        const QString reloadPath = m_path;
+        const QString root = QFileInfo(reloadPath).absolutePath();
+        const quint64 gen = m_openGen;
+        auto* watcher = new QFutureWatcher<workspace::ReadFileResult>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, gen] {
+            const workspace::ReadFileResult res = watcher->result();
+            watcher->deleteLater();
+            if (gen != m_openGen || !res.ok || res.binary) return;
+            QTextDocument* d = document();
+            if (!d) return;
+            setReadOnlyState(!res.writable,
+                             computeReadOnlyReason(res.writable, res.ownedByCurrentUser, res.owner));
+            m_contents = editorfile::decode(res.bytes);
+            m_stamp = {QDateTime::fromMSecsSinceEpoch(res.mtimeMs), res.size};
+            m_sha256 = res.sha256;
+            m_lastExternalStamp = m_stamp;
+            m_lastExternalSha256 = m_sha256;
+            m_dismissed = {};
+            m_dismissedSha256.clear();
+            emit aboutToReload();
+            replaceAll(m_contents.text);
+            d->clearUndoRedoStacks();
+            d->setModified(false);
+            setExternalChange(false);
+            emit reloaded();
+        });
+        watcher->setFuture(QtConcurrent::run([b, root, reloadPath]() {
+            return b->readFile(root, reloadPath, editorfile::kMaxFileSize, false);
+        }));
+        return true;
+    }
     // The same limits as open(): an agent can grow (or replace) the file
     // while it's open, and reading it all would stall the window. The read is
     // capped too, for a file that grows between the stat and the read.
@@ -176,6 +405,10 @@ bool EditorDocument::reload() {
     if (!f.open(QIODevice::ReadOnly)) return false;
     const QByteArray bytes = f.read(editorfile::kMaxFileSize + 1);
     if (bytes.size() > editorfile::kMaxFileSize || editorfile::looksBinary(bytes)) return false;
+    const bool writable = info.isWritable();
+    const uint uid = info.ownerId();
+    const bool ownedByCurrentUser = (uid == uint(-2)) || (uid == uint(::geteuid()));
+    setReadOnlyState(!writable, computeReadOnlyReason(writable, ownedByCurrentUser, info.owner()));
     m_contents = editorfile::decode(bytes);
     m_stamp = editorfile::stamp(m_path);
     m_dismissed = {};
@@ -189,6 +422,13 @@ bool EditorDocument::reload() {
 }
 
 void EditorDocument::keepMine() {
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        m_dismissed = m_lastExternalStamp;
+        m_dismissedSha256 = m_lastExternalSha256;
+        setExternalChange(false);
+        return;
+    }
     m_dismissed = editorfile::stamp(m_path);
     setExternalChange(false);
 }
@@ -200,6 +440,18 @@ void EditorDocument::setExternalChange(bool on) {
 }
 
 void EditorDocument::watch() {
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        if (m_remoteWatchId != 0) {
+            b->removeWatch(m_remoteWatchId);
+            m_remoteWatchId = 0;
+        }
+        if (!m_liveReload || m_path.isEmpty()) return;
+        const QString root = QFileInfo(m_path).absolutePath();
+        m_remoteWatchId = b->addWatch(workspace::WatchKind::File, root, {m_path, root},
+                                      [this](const QStringList&) { m_watchDebounce.start(); });
+        return;
+    }
     if (!m_watcher.files().isEmpty()) m_watcher.removePaths(m_watcher.files());
     if (!m_watcher.directories().isEmpty()) m_watcher.removePaths(m_watcher.directories());
     if (!m_liveReload || m_path.isEmpty()) return;
@@ -212,6 +464,46 @@ void EditorDocument::watch() {
 // so an agent writing its neighbours costs a stat per burst.
 void EditorDocument::checkExternal() {
     if (m_path.isEmpty() || !m_liveReload) return;
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        if (!b->isConnected() || m_checkExternalInFlight) return;
+        m_checkExternalInFlight = true;
+        const QString checkPath = m_path;
+        const QString root = QFileInfo(checkPath).absolutePath();
+        const quint64 gen = m_openGen;
+        auto* watcher = new QFutureWatcher<workspace::StatResult>(this);
+        connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, gen] {
+            const workspace::StatResult st = watcher->result();
+            watcher->deleteLater();
+            m_checkExternalInFlight = false;
+            if (gen != m_openGen || !m_liveReload || !st.ok || !st.exists) return;
+            setReadOnlyState(!st.writable,
+                             computeReadOnlyReason(st.writable, st.ownedByCurrentUser, st.owner));
+            const editorfile::Stamp current{QDateTime::fromMSecsSinceEpoch(st.mtimeMs), st.size};
+            m_lastExternalStamp = current;
+            m_lastExternalSha256 = st.sha256;
+            const bool changed = editorfile::changedSince(m_stamp, current) ||
+                                 (!m_sha256.isEmpty() && !st.sha256.isEmpty() && st.sha256 != m_sha256);
+            if (!changed) return;
+            if (modified()) {
+                const bool sameDismissed = m_dismissed.valid() && !editorfile::changedSince(m_dismissed, current) &&
+                                           (m_dismissedSha256.isEmpty() || st.sha256 == m_dismissedSha256);
+                if (sameDismissed) return;
+                setExternalChange(true);
+            } else {
+                reload();
+            }
+        });
+        watcher->setFuture(QtConcurrent::run([b, root, checkPath]() { return b->stat(root, checkPath, true); }));
+        return;
+    }
+    const QFileInfo localInfo(m_path);
+    if (localInfo.exists()) {
+        const bool writable = localInfo.isWritable();
+        const uint uid = localInfo.ownerId();
+        const bool ownedByCurrentUser = (uid == uint(-2)) || (uid == uint(::geteuid()));
+        setReadOnlyState(!writable, computeReadOnlyReason(writable, ownedByCurrentUser, localInfo.owner()));
+    }
     const editorfile::Stamp current = editorfile::stamp(m_path);
     if (!editorfile::changedSince(m_stamp, current)) return;
     if (modified()) {
@@ -234,7 +526,7 @@ void EditorDocument::applyEdit(const lineops::Edit& edit) {
 }
 
 QVariantMap EditorDocument::applyLineEdit(const std::optional<lineops::Edit>& edit) {
-    if (!edit || !document()) return {};
+    if (m_readOnly || !edit || !document()) return {};
     applyEdit(*edit);
     return {{"start", edit->selectionStart}, {"end", edit->selectionEnd}};
 }

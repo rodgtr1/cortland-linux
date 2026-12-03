@@ -67,23 +67,8 @@ echo "==> Builder image ready in $((t1 - t0))s"
 mkdir -p "$OUT_DIR"
 TAR_NAME="cortlandd-${VERSION}-linux-${ARCH}.tar.gz"
 
-# Compute the exact same build id as cortland_build_id.pri on the host (where .git is readable).
-GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 2>/dev/null || true)"
-SRC_HASH="$(cat \
-    "$ROOT/src/daemonprotocol.h" \
-    "$ROOT/src/panelaunch.cpp" \
-    "$ROOT/tools/daemon/daemonserver.h" \
-    "$ROOT/tools/daemon/daemonserver.cpp" \
-    "$ROOT/tools/daemon/daemoncontrol.cpp" \
-    "$ROOT/tools/daemon/daemontasks.cpp" \
-    "$ROOT/tools/daemon/headlessvt.cpp" \
-    "$ROOT/tools/daemon/main.cpp" \
-    "$ROOT/src/ptyprocess.cpp" 2>/dev/null | sha256sum | cut -c1-12)"
-if [ -n "$GIT_DESC" ]; then
-    BUILD_ID="${VERSION}-${GIT_DESC}-${SRC_HASH}"
-else
-    BUILD_ID="${VERSION}-${SRC_HASH}"
-fi
+# One build id for cortland, cortlandd and this package (bin/build-id).
+BUILD_ID="$("$ROOT/bin/build-id" "$VERSION")"
 
 echo "==> Building self-contained cortlandd (${BUILD_ID}) for linux-${ARCH}..."
 t2="$(date +%s)"

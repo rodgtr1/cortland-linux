@@ -15,8 +15,12 @@ HEADERS += \
     ../src/editor/formatter.h \
     ../src/editor/markdownreader.h \
     ../src/editor/editordocument.h \
+    ../src/gitbranch.h \
     ../src/gitdiff.h \
     ../src/gitservice.h \
+    ../src/gitwatch.h \
+    ../src/searchcore.h \
+    ../src/workspacebackend.h \
     ../src/reviewcomments.h
 
 SOURCES += \
@@ -27,8 +31,12 @@ SOURCES += \
     ../src/editor/formatter.cpp \
     ../src/editor/markdownreader.cpp \
     ../src/editor/editordocument.cpp \
+    ../src/gitbranch.cpp \
     ../src/gitdiff.cpp \
     ../src/gitservice.cpp \
+    ../src/gitwatch.cpp \
+    ../src/searchcore.cpp \
+    ../src/workspacebackend.cpp \
     ../src/reviewcomments.cpp
 
 RESOURCES += editor_tests.qrc

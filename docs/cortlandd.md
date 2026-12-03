@@ -888,7 +888,7 @@ in plain words, requires explicit consent, stays strictly inside
 
 | Rule | Guarantee |
 |---|---|
-| **Filesystem boundary** | Cortland writes **only** under `~/.local/share/cortland/remote/` on the remote host (`<version>/` directories, temp staging files, and a `current` symlink) so a desktop Cortland sharing `~/.local/share/cortland/` on the same host is never touched. Every remote shell script refuses to run if `$HOME` is empty or `/`. It never creates or edits shell rc files (`.bashrc`, `.zshrc`, `.profile`), `PATH`, crontabs, `/etc`, `/usr/local`, or persistent systemd unit files (`~/.config/systemd/user/`). |
+| **Filesystem boundary** | Cortland writes **only** under `~/.local/share/cortland/remote/` on the remote host (`<version>/` directories, temp staging files, `shell/` for shell integration scripts and worker shims, and a `current` symlink) so a desktop Cortland sharing `~/.local/share/cortland/` on the same host is never touched and `~/.config/cortland/` is never created. Every remote shell script refuses to run if `$HOME` is empty or `/`. It never creates or edits shell rc files (`.bashrc`, `.zshrc`, `.profile`), `PATH`, crontabs, `/etc`, `/usr/local`, or persistent systemd unit files (`~/.config/systemd/user/`). |
 | **Detached daemon start** | `cortlandd --bridge` probes `loginctl show-user $USER -p Linger` and `busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses` (defaulting to `Linger=no`, `KillUserProcesses=false` if unavailable). When `Linger=yes`, it starts `cortlandd` as a transient `systemd-run --user --unit=cortlandd ...` service (no installed unit file). When `Linger=no`, it uses a `tmux`-style detached `setsid` double-fork (`SIGHUP` ignored, stdio to `/dev/null`, extra fds closed) so `cortlandd` stays out of `user@.service` and survives SSH logout without lingering. |
 | **No automatic lingering** | Cortland never runs `loginctl enable-linger`. It emits a `MuxOp::Notice` warning **only** when `Linger=no` **and** `KillUserProcesses=yes`: *"This host stops your processes when you log out, so sessions here end when you disconnect. To keep them running, run this on `<host>`: `loginctl enable-linger`."* |
 | **PATH / distro priority** | If `cortlandd` is already on the remote `PATH` (e.g. installed via a distro package) or configured via `remote_bin`, Cortland uses it as-is and **never** offers to overwrite, update, or uninstall it. |
@@ -1130,3 +1130,192 @@ real SSH hosts or touching `~/.config/cortland/` or `/run/user/1000/`):
    `$HOME` is refused; audit log written.
 7. **Checksum mismatch refuses to run:** tampered tarball or `.sha256` fails
    verification before extraction/execution and leaves the host untouched.
+
+---
+
+## Step 3b: Remote Files, Search, Editor & Git
+
+Step 3a left the Files sidebar, Search, built-in Editor, Git panel, and Changes
+pane disabled in remote windows so they would never read laptop files. Step 3b
+routes those features to the remote machine's filesystem and `git` over the
+existing SSH stdio mux connection to `cortlandd`.
+
+### 1. Where Operations Run (Dedicated Mux Channel to `cortlandd`)
+
+- Every file, search, watch, and `git` operation runs inside the remote
+  `cortlandd` process (as the authenticated remote user), served over a
+  dedicated virtual channel opened through `RemoteTransport::openChannel()` on
+  the **existing** `ssh … cortlandd --bridge` stdio mux.
+- No extra SSH connections are opened, no local TCP/Unix ports are bound, and
+  the local window never shells out to `ssh` for file or git operations.
+- Using a dedicated channel (separate from `DaemonControlClient` and per-pane
+  `DaemonPty` channels) prevents large file reads, searches, or diffs from
+  head-of-line-blocking PTY I/O, `StateEvent`s, or edit approvals (the bridge
+  already round-robins 16–32 KiB chunks across channels).
+- Inside `cortlandd`, blocking filesystem I/O, search (`rg`/`grep`), and `git`
+  subprocesses run on a bounded `QThreadPool` so the daemon's main event loop
+  stays responsive.
+
+### 2. Wire Protocol Additions & Versioning
+
+All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
+
+- **Capability advertisement:** `WindowAttachAck` (`0x21`) adds an optional
+  `"capabilities": ["fs", "search", "git", "watch"]` array.
+  - Incompatible protocol `< 2` is still rejected at `Hello`/`HelloAck`.
+  - Same protocol (`2`) with an older `buildId` lacking `"fs"` in
+    `WindowAttachAck` (or replying `Error("unknown frame type")` to
+    `FsRequest`) degrades cleanly to Step 3a's disabled-panel notice (*"Update
+    `cortlandd` on `<host>` to browse remote files"*) without disconnecting or
+    falling back to local disk.
+- **New v2 frames** (all length-prefixed, max 16 MiB):
+
+| Type | Code | Direction | Payload (UTF-8 JSON) |
+|---|---|---|---|
+| `FsRequest` | `0x30` | W → S | `{id, op, root, ...}` |
+| `FsResponse` | `0x31` | S → W | `{id, ok, error?, code?, ...}` |
+| `FsCancel` | `0x32` | W → S | `{id}` (cancels an in-flight `search` or `git` request) |
+| `FsWatch` | `0x33` | W → S | `{watchId, action: "add"\|"remove"\|"clear", kind: "dir"\|"file"\|"git_status"\|"git_branch", root, paths?: [...]}` |
+| `FsEvent` | `0x34` | S → W | `{watchId, kind, root, paths?: [...]}` (debounced remote change notifications) |
+
+### 3. Operation Set
+
+| `op` | Request fields | Response fields |
+|---|---|---|
+| `list_dir` | `{root, path, showHidden?}` | `{entries: [{name, path, isDir, isSymlink, isHidden, size, mtimeMs}], truncated?}` |
+| `stat` | `{root, path, hash?}` | `{exists, isFile, isDir, isSymlink, size, mtimeMs, sha256?}` |
+| `read_file` | `{root, path, maxBytes?, allowBinary?}` | `{bytesBase64, size, mtimeMs, sha256, binary, truncated}` |
+| `write_file` | `{root, path, bytesBase64, expectedMtimeMs?, expectedSize?, expectedSha256?, overwrite?}` | `{size, mtimeMs, sha256}` or `{ok: false, code: "conflict", currentMtimeMs, currentSize, currentSha256}` |
+| `search` | `{root, path?, query, maxResults?, timeoutMs?}` | `{matches: [{path, line, start, length, text}], outcome: "complete"\|"capped"\|"timeout"\|"failed", error?}` |
+| `git` | `{root, args: [...], optionalLocks?, timeoutMs?}` | `{started, timedOut, exitCode, stdoutBase64, stderrBase64, startError?}` |
+
+- **`write_file` conflict check & atomicity:** When `overwrite` is false and
+  the file exists, `cortlandd` compares `expectedMtimeMs` + `expectedSize` (and
+  `expectedSha256` when supplied) against the current file; on mismatch it
+  refuses the write with `code: "conflict"` so an agent's concurrent edit is
+  never silently overwritten. Writes use a temp file in the same directory +
+  permission preservation + atomic rename (following a symlink target only if
+  the target also resolves inside `root`).
+- **`search`:** Shares the exact same argv builder and limits as local
+  `SearchModel`: probes `rg` on the remote `PATH` and runs `rg --json
+  --line-number --column --fixed-strings --max-count 10 --max-filesize 2M --
+  <query> <dir>`, falling back to `grep -r -n -I -F -Z -m 1000
+  --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build
+  --exclude-dir=target -- <query> <dir>` (always fixed argv, never a shell
+  string). The `isBroadRoot` guard (*"Install ripgrep to search this folder"*)
+  is evaluated on the remote host against the remote `$HOME` and `/` using
+  remote `rg` availability. Stops at `maxResults` (default 1000) or `timeoutMs`
+  (default 8000 ms), and kills the child immediately on `FsCancel`.
+- **`git`:** Runs `git -c core.fsmonitor=false -C <resolvedRoot> <args...>` via
+  `QProcess` with a fixed argv list (never a shell string), `LC_ALL=C`,
+  `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, and optional
+  `GIT_OPTIONAL_LOCKS=0`. The subcommand allowlist is derived directly from
+  Cortland's callers (`src/gitservice.cpp`, `src/worktrees.cpp`,
+  `src/filetreemodel.cpp`, `src/turnsnapshots.cpp`): `rev-parse`, `rev-list`,
+  `status`, `diff`, `ls-files`, `symbolic-ref`, `for-each-ref`, `add`, `reset`,
+  `rm`, `clean`, `checkout`, `commit`, `push`, `pull`, `fetch`, `worktree`,
+  `merge`, and `update-index`. The internal `-c core.fsmonitor=false` form is
+  permitted; arbitrary `-c`, `--exec-path`, `--git-dir`, `--work-tree`,
+  `--upload-pack`, and unknown subcommands are rejected with an error.
+- **Notifications (`FsWatch` / `FsEvent`):** Replaces local
+  `QFileSystemWatcher` and `gitwatch::RepositoryWatcher` in remote windows.
+  `cortlandd` watches requested directories/files (and repositories via
+  `gitwatch::RepositoryWatcher`) on the remote host, debounces bursts, and
+  pushes `FsEvent` frames. Watched paths are capped per client (2,000
+  directories); hitting the cap or remote inotify limits degrades silently to
+  periodic refresh with no error spam. All watches and in-flight jobs for a
+  client are cleaned up automatically when that client disconnects.
+
+### 4. Backend Abstraction (`WorkspaceBackend`)
+
+Existing models call a single `WorkspaceBackend` interface (defaulting to
+`LocalWorkspaceBackend`, switched to `RemoteWorkspaceBackend` in remote
+windows):
+
+- **`LocalWorkspaceBackend`:** Delegates directly to today's local code
+  (`QDir`/`QFile`, `editorfile::*`, local `rg`/`grep`, `git::runGit`,
+  `QFileSystemWatcher`, `gitwatch::RepositoryWatcher`). Local windows behave
+  identically to today with zero extra hops.
+- **`RemoteWorkspaceBackend`:** Implements the exact same interface over one
+  persistent `RemoteTransport` workspace channel, supporting concurrent tagged
+  requests (`reqId`), `FsCancel`, watch re-subscription on reconnect, and
+  thread-safe calls from model worker threads (`FileTreeModel`, `SearchModel`,
+  `EditorDocument`, `GitPanelModel`, `ChangesModel`).
+
+### 5. Path Safety
+
+- `cortlandd` runs strictly as the authenticated remote user (never elevated)
+  and enforces `SO_PEERCRED` (`uid == getuid()`) on `cortlandd.sock`.
+- **Correctness guard vs. security boundary:** The security boundary is SSH
+  authentication plus `SO_PEERCRED` (the authenticated user can already run any
+  command in a remote shell). Root confinement is a correctness guard so a
+  window never accidentally reads or writes outside the projects its sessions
+  were opened in.
+- **Allowed roots:** `cortlandd` computes the allowed project roots from each
+  session's canonical `repoRoot` or `spawnCwd` (the project it was opened in),
+  **not** its live `currentCwd` (so running `cd /` in a shell never widens the
+  root to `/`).
+- Every `FsRequest` and `FsWatch` must supply a `root` that canonicalizes
+  within one of the allowed roots.
+- Every `path` is validated against `root`: empty paths, NUL bytes, `..`
+  escapes, and symlinks resolving outside canonical `root` are rejected with
+  `code: "path_escape"`. For `write_file` on a new file, the parent directory
+  is canonicalized and verified within `root` before creating the temp file.
+
+### 6. Large Files, Binary Files, Limits & Cancellation
+
+- **File size cap:** 10 MiB (`editorfile::kMaxFileSize`, matching local
+  `EditorDocument`; base64 overhead ~13.3 MiB stays under the 16 MiB frame
+  limit). `read_file` reads at most `maxBytes + 1` bytes so growing files
+  cannot OOM the daemon.
+- **Binary detection:** NUL byte in the first 8 KiB outside UTF-16 BOMs
+  (matching `editorfile::looksBinary`). `read_file` returns `binary: true`
+  without transmitting binary bytes unless `allowBinary: true` (e.g. image
+  previews in Changes, capped at 4 MiB).
+- **Directory listing cap:** 10,000 entries per `list_dir` call
+  (`truncated: true` when capped).
+- **Watch cap:** 2,000 watched paths per client; hitting the cap or inotify
+  limits degrades to periodic refresh without error spam.
+- **Search & git caps:** Search caps at 1000 matches / 8 s; git stdout/stderr
+  capped at 10 MiB with existing timeouts (`kDefaultTimeoutMs` /
+  `kUserOperationTimeoutMs`). Both honor `FsCancel` immediately.
+
+### 7. Behaviour While Disconnected
+
+- While `RemoteTransport::isConnected()` is false, open file trees, search
+  results, editor buffers, git status, and Changes panes remain visible as a
+  **read-only stale view** (never cleared to local disk, never falling back to
+  local files).
+- Read/refresh calls fail immediately with `code: "disconnected"` and mark
+  models stale so they auto-refresh upon reconnect.
+- **Mutations are refused with a visible message:** saving an edited file,
+  staging/unstaging, discarding, committing, or pushing/pulling fails cleanly
+  with *"Disconnected from `<host>`. Reconnect to save."* (no em dashes in
+  user-visible strings). Unsaved editor buffers remain open and marked modified
+  so edits are **never silently lost**.
+- On reconnect, `RemoteWorkspaceBackend` reopens the workspace channel,
+  re-registers active `FsWatch` subscriptions, and notifies models to refresh.
+
+### 8. Sub-Steps
+
+- **Step 3b-1 (this pass):**
+  1. Protocol frames (`0x30`–`0x34`), `WindowAttachAck` `capabilities`,
+     daemon-side `DaemonFs` handler (`list_dir`, `stat`, `read_file`,
+     `write_file` with conflict check, `search` using shared argv builder,
+     `git` with real-caller allowlist, capped dir/file watches, strict
+     path-escape checks against session `repoRoot`/`spawnCwd`), and
+     `WorkspaceBackend` (`LocalWorkspaceBackend` + `RemoteWorkspaceBackend`).
+  2. Wire **Files (`FileTreeModel`)**, **Editor (`EditorDocument`)**, and
+     **Search (`SearchModel`)** through `WorkspaceBackend`, and enable those
+     panels in remote windows when the remote daemon advertises `"fs"`.
+  3. Full loopback tests (`RemoteTransport` + `cortlandd --bridge`) covering
+     every operation, path escape rejection, unknown git subcommand rejection,
+     write conflict, binary/size limits, search cancellation,
+     disconnect/reconnect refusal, older-daemon fallback, and local-window
+     regression.
+- **Step 3b-2 (next pass in this task):**
+  - Wire **Git panel (`GitPanelModel`)**, **Changes pane (`ChangesModel`)**,
+    **Worktrees panel (`WorktreeModel`)**, and remote
+    `gitwatch::RepositoryWatcher` notifications through the same
+    `WorkspaceBackend`, and enable Git, Changes, and Worktrees in remote
+    windows.

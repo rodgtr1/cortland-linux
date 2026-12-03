@@ -9,6 +9,7 @@ Item {
     id: panel
     // The directory whose repository is shown: the focused pane's.
     property string directory: ""
+    readonly property bool gitMissing: worktreeModel.gitMissingMessage.length > 0
 
     // The most actionable agent state among panes in each worktree, and the
     // rows in the Mac's order: needs input, working, done, then changed over
@@ -68,8 +69,20 @@ Item {
         TapHandler { onTapped: if (sb.enabled) sb.clicked() }
     }
 
+    Text {
+        visible: panel.gitMissing
+        x: 14
+        y: 12
+        width: parent.width - 28
+        text: worktreeModel.gitMissingMessage
+        color: appTheme.overlay0
+        font.pixelSize: Math.round(12 * config.sidebarTextScale)
+        wrapMode: Text.WordWrap
+    }
+
     Column {
         id: top
+        visible: !panel.gitMissing
         x: 14
         width: parent.width - 28
         spacing: 8
@@ -264,6 +277,7 @@ Item {
     }
 
     ListView {
+        visible: !panel.gitMissing
         anchors.top: top.bottom
         anchors.topMargin: 12
         anchors.left: parent.left
@@ -374,6 +388,7 @@ Item {
 
     Row {
         id: footer
+        visible: !panel.gitMissing
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         anchors.margins: 14

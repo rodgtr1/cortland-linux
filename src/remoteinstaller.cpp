@@ -1,6 +1,7 @@
 #include "remoteinstaller.h"
 
 #include "config.h"
+#include "daemonprotocol.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -546,15 +547,31 @@ RemoteInstaller::ProbeResult RemoteInstaller::probe(const RemoteHostSpec& spec, 
 
 RemoteInstaller::ActionResult RemoteInstaller::installOrUpdate(const RemoteHostSpec& spec,
                                                                const ResolvedTarball& tarball, bool isUpdate,
-                                                               const QString& previousVersion,
-                                                               ProgressFn progress) const {
+                                                               const QString& previousVersion, ProgressFn progress,
+                                                               const QString& expectedBuildId) const {
     ActionResult res;
     const QString action = isUpdate ? QStringLiteral("update") : QStringLiteral("install");
     const QString hostLabel = spec.name.isEmpty() ? spec.host : spec.name;
+    const QString localBuildId = !expectedBuildId.isEmpty()
+                                     ? expectedBuildId
+                                     : (!m_localBuildIdOverride.isEmpty() ? m_localBuildIdOverride : cortlandd::buildId());
 
     if (!tarball.ok || !isValidSha256Hex(tarball.pinnedSha256) || !isValidVersionToken(tarball.version)) {
         res.error = tarball.error.isEmpty() ? QStringLiteral("Invalid or unpinned cortlandd tarball metadata")
                                             : tarball.error;
+        appendAuditLog(action, hostLabel, tarball.version, tarball.buildId, tarball.pinnedSha256, tarball.sourceDisplay,
+                       tarball.remoteInstallDir, false, res.error, previousVersion);
+        return res;
+    }
+
+    if (!localBuildId.isEmpty() && tarball.buildId != localBuildId) {
+        const QString pkgId = tarball.buildId.isEmpty() ? QStringLiteral("unknown") : tarball.buildId;
+        res.error = QStringLiteral(
+                        "The cortlandd package (%1) doesn't match this Cortland (%2). "
+                        "Rebuild it with bin/package-cortlandd.")
+                        .arg(pkgId, localBuildId);
+        cortlandd::logMessage(QStringLiteral("cortland"),
+                              QStringLiteral("refusing remote %1 on %2: %3").arg(action, hostLabel, res.error));
         appendAuditLog(action, hostLabel, tarball.version, tarball.buildId, tarball.pinnedSha256, tarball.sourceDisplay,
                        tarball.remoteInstallDir, false, res.error, previousVersion);
         return res;
@@ -702,12 +719,16 @@ RemoteInstaller::ActionResult RemoteInstaller::installOrUpdate(const RemoteHostS
                                            "set -eu\n"
                                            "[ -n \"${HOME:-}\" ] && [ \"$HOME\" != \"/\" ] || { echo 'Refusing to run with empty or root HOME' >&2; exit 11; }\n"
                                            "BASE=\"$HOME/.local/share/cortland/remote\"\n"
-                                           "\"$BASE/current/cortlandd\" --takeover-detached\n"
+                                           "\"$BASE/current/cortlandd\" --takeover-detached --remote-managed\n"
+                                           "printf 'BINARY_BUILD_ID=%s\\n' \"$(\"$BASE/current/cortlandd\" --build-id 2>/dev/null | head -n1 || true)\"\n"
                                            "KEEP=%1\n"
                                            "for entry in \"$BASE\"/*; do\n"
                                            "  name=\"$(basename \"$entry\")\"\n"
                                            "  [ \"$name\" = \"current\" ] && continue\n"
                                            "  [ \"$name\" = \"$KEEP\" ] && continue\n"
+                                           // Only old version directories go; shell/ (shell
+                                           // integration) and anything else stay.
+                                           "  case \"$name\" in [0-9]*) ;; *) continue ;; esac\n"
                                            "  rm -rf -- \"$entry\"\n"
                                            "done\n")
                                            .arg(verQuoted);
@@ -717,6 +738,30 @@ RemoteInstaller::ActionResult RemoteInstaller::installOrUpdate(const RemoteHostS
             appendAuditLog(action, hostLabel, tarball.version, tarball.buildId, tarball.pinnedSha256,
                            tarball.sourceDisplay, tarball.remoteInstallDir, false, res.error, previousVersion);
             return res;
+        }
+        if (!localBuildId.isEmpty()) {
+            QString runningBuildId;
+            QString binaryBuildId;
+            for (const QString& line : QString::fromUtf8(tk.stdoutData).split(QLatin1Char('\n'))) {
+                if (line.startsWith(QLatin1String("BUILD_ID="))) {
+                    runningBuildId = line.mid(9).trimmed();
+                } else if (line.startsWith(QLatin1String("BINARY_BUILD_ID="))) {
+                    binaryBuildId = line.mid(16).trimmed();
+                }
+            }
+            const QString observedBuildId = !runningBuildId.isEmpty() ? runningBuildId : binaryBuildId;
+            if (observedBuildId != localBuildId) {
+                const QString got = observedBuildId.isEmpty() ? QStringLiteral("unknown") : observedBuildId;
+                res.error = QStringLiteral(
+                                "Remote cortlandd on %1 answered with build %2 after takeover (expected %3).")
+                                .arg(hostLabel, got, localBuildId);
+                cortlandd::logMessage(
+                    QStringLiteral("cortland"),
+                    QStringLiteral("remote takeover build mismatch on %1: %2").arg(hostLabel, res.error));
+                appendAuditLog(action, hostLabel, tarball.version, tarball.buildId, tarball.pinnedSha256,
+                               tarball.sourceDisplay, tarball.remoteInstallDir, false, res.error, previousVersion);
+                return res;
+            }
         }
     }
 

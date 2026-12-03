@@ -31,7 +31,10 @@ HEADERS += \
     src/gitwatch.h \
     src/gitpanelmodel.h \
     src/filetreemodel.h \
+    src/searchcore.h \
     src/searchmodel.h \
+    src/workspacebackend.h \
+    src/remoteworkspacebackend.h \
     src/desktop.h \
     src/palette.h \
     src/links.h \
@@ -104,7 +107,10 @@ SOURCES += \
     src/gitwatch.cpp \
     src/gitpanelmodel.cpp \
     src/filetreemodel.cpp \
+    src/searchcore.cpp \
     src/searchmodel.cpp \
+    src/workspacebackend.cpp \
+    src/remoteworkspacebackend.cpp \
     src/desktop.cpp \
     src/palette.cpp \
     src/links.cpp \

@@ -273,6 +273,7 @@ signals:
     void bell();
     void unknownOsc(const QString& content);
     void semanticPrompt(int kind, int exitCode, bool hasExitCode);
+    void promptReturned();
     void desktopNotification(const QString& title, const QString& body);
     // Ctrl+click on a file path: open it in the editor, at `line` when given.
     void fileActivated(const QString& path, int line, int column);

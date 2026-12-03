@@ -6,7 +6,11 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QUrl>
+#include <QtConcurrent>
 #include <QtTest>
+
+#include <ghostty/vt.h>
 
 #include <cerrno>
 #include <csignal>
@@ -22,15 +26,22 @@
 #include "daemonprotocol.h"
 #include "daemonpty.h"
 #include "daemonserver.h"
+#include "filetreemodel.h"
+#include "gitbranch.h"
+#include "gitpanelmodel.h"
+#include "gitwatch.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
 #include "remotemux.h"
 #include "remoteinstaller.h"
 #include "remotetransport.h"
+#include "remoteworkspacebackend.h"
 #include "sandbox.h"
+#include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "taskboard.h"
+#include "workspacebackend.h"
 #include "worktrees.h"
 
 namespace {
@@ -86,6 +97,10 @@ struct TestDaemon {
     }
     void setRejectWindowAttachForTest(bool on) {
         QMetaObject::invokeMethod(server, [this, on] { server->setRejectWindowAttachForTest(on); },
+                                  Qt::BlockingQueuedConnection);
+    }
+    void setDisableFsCapabilitiesForTest(bool on) {
+        QMetaObject::invokeMethod(server, [this, on] { server->setDisableFsCapabilitiesForTest(on); },
                                   Qt::BlockingQueuedConnection);
     }
     bool ownsControlSocket() {
@@ -3656,6 +3671,7 @@ private slots:
         installer.setSshExec(makeFakeSsh(fakeHome, fakeRuntime));
         installer.setBundleDirOverride(bundleDir);
         installer.setAuditLogPathOverride(auditLog);
+        installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-3c-test-v1"));
 
         RemoteHostSpec spec;
         spec.name = QStringLiteral("simhost");
@@ -3694,29 +3710,57 @@ private slots:
         }
 
         // 4. Connect via RemoteTransport command transport using the installed binary in fakeHome.
+        const QString bashBin = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        QVERIFY2(!bashBin.isEmpty(), "bash not found on PATH");
         RemoteHostSpec bridgeSpec;
         bridgeSpec.name = QStringLiteral("simhost");
         bridgeSpec.transport = QStringLiteral("command");
         bridgeSpec.command = {QStringLiteral("/usr/bin/env"),
                               QStringLiteral("HOME=") + fakeHome,
+                              QStringLiteral("SHELL=") + bashBin,
                               QStringLiteral("XDG_RUNTIME_DIR=") + fakeRuntime,
                               fakeHome + QStringLiteral("/.local/share/cortland/remote/current/cortlandd"),
                               QStringLiteral("--bridge"),
+                              QStringLiteral("--remote-managed"),
                               QStringLiteral("--no-linger-check")};
         RemoteTransport transport(bridgeSpec);
         QString startErr;
         QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
         DaemonPty::setRemoteTransport(&transport);
 
-        DaemonPty pty;
-        pty.setServerPrepare(true);
-        QByteArray out;
-        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
-        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo INSTALLED_OK_77")},
-                           fakeHome, {}, 80, 24, 0, 0),
-                 qPrintable(pty.lastError()));
-        QTRY_VERIFY_WITH_TIMEOUT(out.contains("INSTALLED_OK_77"), 5000);
-        pty.closeSession();
+        {
+            DaemonPty pty;
+            pty.setServerPrepare(true);
+            QByteArray out;
+            connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo INSTALLED_OK_77")},
+                               fakeHome, {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("INSTALLED_OK_77"), 5000);
+            pty.closeSession();
+        }
+
+        // Spawn a real interactive default shell and verify shell integration &
+        // shims live strictly under ~/.local/share/cortland/remote/shell/ and
+        // nothing is created under ~/.config/cortland/.
+        {
+            DaemonPty shellPty;
+            shellPty.setServerPrepare(true);
+            QByteArray shellOut;
+            connect(&shellPty, &PtyBackend::output, this, [&](const QByteArray& d) { shellOut.append(d); });
+            QVERIFY2(shellPty.start(QString(), {}, fakeHome, {}, 80, 24, 0, 0), qPrintable(shellPty.lastError()));
+            shellPty.write("printf 'ACTIVE=%s SHIM=%s\\n' \"$CORTLAND_SHELL_INTEGRATION_ACTIVE\" \"$CORTLAND_SHIM_DIR\"\n");
+            const QString expectedShim = fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/shims");
+            QTRY_VERIFY2_WITH_TIMEOUT(
+                shellOut.contains("ACTIVE=1") && shellOut.contains(expectedShim.toUtf8()),
+                qPrintable(QString::fromUtf8(shellOut)), 5000);
+            shellPty.closeSession();
+        }
+
+        QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/shell-integration/cortland.bash")));
+        QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/shims/claude")));
+        QVERIFY2(!QFileInfo::exists(fakeHome + QStringLiteral("/.config/cortland")),
+                 "managed remote install must not create anything under ~/.config/cortland");
 
         DaemonPty::setRemoteTransport(nullptr);
         transport.stop();
@@ -3731,8 +3775,14 @@ private slots:
         QCOMPARE(logEntry.value(QStringLiteral("sha256")).toString(), sha);
         QVERIFY(logEntry.value(QStringLiteral("ok")).toBool());
 
-        // Clean up temp daemon.
-        installer.uninstall(spec, /*forceStopSessions=*/true);
+        // 6. Uninstall removes ~/.local/share/cortland/remote/ (including shell/)
+        //    and leaves no Cortland files outside ~/.local/share/cortland/.
+        const auto uninst = installer.uninstall(spec, /*forceStopSessions=*/true);
+        QVERIFY2(uninst.ok, qPrintable(uninst.error));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.config/cortland")));
+        QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/otherapp/keep.txt")));
     }
 
     void remoteInstallCancelAndConnectWithoutIt() {
@@ -3806,6 +3856,7 @@ private slots:
         instV1.setSshExec(makeFakeSsh(fakeHome, fakeRuntime));
         instV1.setBundleDirOverride(bundleV1);
         instV1.setAuditLogPathOverride(auditLog);
+        instV1.setLocalBuildIdOverride(QStringLiteral("0.1.0-3c-takeover-v1"));
 
         RemoteHostSpec spec;
         spec.name = QStringLiteral("simhost");
@@ -3856,15 +3907,27 @@ private slots:
         instV2.setSshExec(makeFakeSsh(fakeHome, fakeRuntime));
         instV2.setBundleDirOverride(bundleV2);
         instV2.setAuditLogPathOverride(auditLog);
+        instV2.setLocalBuildIdOverride(QStringLiteral("0.1.1-3c-takeover-v2"));
 
         const auto pr2 = instV2.probe(spec, QStringLiteral("0.1.1"), QStringLiteral("0.1.1-3c-takeover-v2"));
         QCOMPARE(pr2.status, RemoteInstaller::ProbeStatus::NeedsUpdate);
         QCOMPARE(pr2.activeSessions, 1);
 
+        // The update's cleanup removes old versions only: shell integration
+        // under remote/shell/ (the panes' --rcfile) must survive it.
+        const QString shellMarker =
+            fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/shell-integration/keep-me");
+        QVERIFY(QDir().mkpath(QFileInfo(shellMarker).path()));
+        {
+            QFile marker(shellMarker);
+            QVERIFY(marker.open(QIODevice::WriteOnly));
+        }
+
         // 4. Consent to update -> remote-side --takeover-detached hands off the live session to v2.
         const auto upd = instV2.installOrUpdate(spec, pr2.tarball, /*isUpdate=*/true, pr2.remoteVersion);
         QVERIFY2(upd.ok, qPrintable(upd.error));
         QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/0.1.0")));
+        QVERIFY2(QFileInfo::exists(shellMarker), "update cleanup deleted remote/shell/");
         QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/0.1.1/cortlandd")));
 
         // 5. Verify the running daemon is now v2 AND the session survived takeover and is interactive!
@@ -3980,6 +4043,7 @@ private slots:
         installer.setSshExec(makeFakeSsh(fakeHome, fakeRuntime));
         installer.setBundleDirOverride(bundleDir);
         installer.setAuditLogPathOverride(auditLog);
+        installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-3c-uninst"));
 
         RemoteHostSpec spec;
         spec.name = QStringLiteral("simhost");
@@ -4096,6 +4160,7 @@ private slots:
             }));
             installer.setBundleDirOverride(bundleDir);
             installer.setAuditLogPathOverride(auditLog);
+            installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-3c-sha"));
 
             const auto pr = installer.probe(spec, QStringLiteral("0.1.0"), QStringLiteral("0.1.0-3c-sha"));
             QCOMPARE(pr.status, RemoteInstaller::ProbeStatus::NeedsInstall);
@@ -4122,6 +4187,7 @@ private slots:
             });
             installer.setBundleDirOverride(bundleDir);
             installer.setAuditLogPathOverride(auditLog);
+            installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-3c-sha"));
 
             const auto pr = installer.probe(spec, QStringLiteral("0.1.0"), QStringLiteral("0.1.0-3c-sha"));
             QCOMPARE(pr.status, RemoteInstaller::ProbeStatus::NeedsInstall);
@@ -4346,6 +4412,1387 @@ private:
         p.start(QStringLiteral("uname"), {QStringLiteral("-m")});
         p.waitForFinished(3000);
         return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+    }
+
+private slots:
+    // --- Step 3b-1: Remote workspace files, editor, search & git RPCs --------
+
+    void remoteFsOperations() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rfs-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString repo = dir.filePath(QStringLiteral("proj"));
+        QVERIFY(QDir().mkpath(repo + QStringLiteral("/sub")));
+
+        // Initialize a git repo so git ls-files / status / worktree can be tested remotely.
+        QProcess gitInit;
+        gitInit.setWorkingDirectory(repo);
+        gitInit.start(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q")});
+        QVERIFY(gitInit.waitForFinished(5000) && gitInit.exitCode() == 0);
+
+        const auto writeText = [](const QString& p, const QByteArray& data) {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(f.write(data), data.size());
+        };
+        writeText(repo + QStringLiteral("/.gitignore"), "ignored.log\n");
+        writeText(repo + QStringLiteral("/ignored.log"), "should-be-hidden\n");
+        writeText(repo + QStringLiteral("/hello.txt"), "hello remote world\nsecond line\n");
+        writeText(repo + QStringLiteral("/sub/nested.txt"), "nested needle here\n");
+        writeText(repo + QStringLiteral("/bin.dat"), QByteArray("PNG\0\1\2\3binary", 13));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY(remoteDaemon.listen());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("remote-fs");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QVERIFY2(transport.start(5000), qPrintable(transport.lastError()));
+        DaemonPty::setRemoteTransport(&transport);
+
+        // Attach control channel and verify Step 3b capabilities are advertised.
+        DaemonControlClient ctrl;
+        QVERIFY2(ctrl.attach(QString(), QString(), false, 5000), qPrintable(ctrl.lastError()));
+        QVERIFY(ctrl.hasCapability(QStringLiteral("fs")));
+        QVERIFY(ctrl.hasCapability(QStringLiteral("search")));
+        QVERIFY(ctrl.hasCapability(QStringLiteral("git")));
+        QVERIFY(ctrl.hasCapability(QStringLiteral("watch")));
+
+        // Spawn a session in `repo` so `repo` is an allowed project root.
+        DaemonPty pty;
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 30")},
+                           repo, {}, 80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        const auto cleanup = qScopeGuard([&] {
+            backend.stop();
+            pty.closeSession();
+            ctrl.detach();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+        QVERIFY(backend.isRemote());
+        QVERIFY(backend.isSupported());
+        QVERIFY(backend.isConnected());
+
+        // 1. list_dir + FileTreeModel (respects .gitignore via remote git ls-files).
+        const workspace::ListDirResult listed = backend.listDir(repo, repo, false);
+        QVERIFY2(listed.ok, qPrintable(listed.error));
+        QVERIFY(!listed.entries.isEmpty());
+
+        FileTreeModel tree;
+        tree.setBackend(&backend);
+        tree.setRoot(repo);
+        tree.waitForIdle();
+        QVERIFY(tree.rowOf(repo + QStringLiteral("/hello.txt")) >= 0);
+        QVERIFY(tree.rowOf(repo + QStringLiteral("/sub")) >= 0);
+        QCOMPARE(tree.rowOf(repo + QStringLiteral("/ignored.log")), -1);
+        tree.expand(repo + QStringLiteral("/sub"));
+        tree.waitForIdle();
+        QVERIFY(tree.rowOf(repo + QStringLiteral("/sub/nested.txt")) >= 0);
+
+        // 2. stat (existing & missing inside root).
+        const workspace::StatResult stOk = backend.stat(repo, repo + QStringLiteral("/hello.txt"), true);
+        QVERIFY(stOk.ok);
+        QVERIFY(stOk.exists && stOk.isFile && !stOk.isDir);
+        QCOMPARE(stOk.size, qint64(31));
+        QVERIFY(!stOk.sha256.isEmpty());
+
+        const workspace::StatResult stMissing = backend.stat(repo, repo + QStringLiteral("/nope.txt"), false);
+        QVERIFY(stMissing.ok);
+        QVERIFY(!stMissing.exists);
+
+        // 3. read_file (text, binary, size limit).
+        const workspace::ReadFileResult rf = backend.readFile(repo, repo + QStringLiteral("/hello.txt"));
+        QVERIFY2(rf.ok, qPrintable(rf.error));
+        QVERIFY(!rf.binary);
+        QCOMPARE(rf.bytes, QByteArray("hello remote world\nsecond line\n"));
+
+        const workspace::ReadFileResult rfBin = backend.readFile(repo, repo + QStringLiteral("/bin.dat"));
+        QVERIFY(rfBin.ok);
+        QVERIFY(rfBin.binary);
+        QVERIFY(rfBin.bytes.isEmpty());
+
+        const workspace::ReadFileResult rfTooBig = backend.readFile(repo, repo + QStringLiteral("/hello.txt"), 5);
+        QVERIFY(!rfTooBig.ok);
+        QCOMPARE(rfTooBig.code, QStringLiteral("too_large"));
+
+        // 4. write_file + conflict detection + overwrite.
+        workspace::WriteConflictCheck check;
+        check.hasMtime = true;
+        check.expectedMtimeMs = rf.mtimeMs;
+        check.hasSize = true;
+        check.expectedSize = rf.size;
+        check.expectedSha256 = rf.sha256;
+
+        const workspace::WriteFileResult wfOk =
+            backend.writeFile(repo, repo + QStringLiteral("/hello.txt"), QByteArray("updated content\n"), check, false);
+        QVERIFY2(wfOk.ok, qPrintable(wfOk.error));
+
+        // External modification makes `wfOk` stamp stale -> conflict must be detected.
+        writeText(repo + QStringLiteral("/hello.txt"), "external agent edit\n");
+        workspace::WriteConflictCheck staleCheck;
+        staleCheck.hasMtime = true;
+        staleCheck.expectedMtimeMs = wfOk.mtimeMs;
+        staleCheck.hasSize = true;
+        staleCheck.expectedSize = wfOk.size;
+        staleCheck.expectedSha256 = wfOk.sha256;
+
+        const workspace::WriteFileResult wfConflict =
+            backend.writeFile(repo, repo + QStringLiteral("/hello.txt"), QByteArray("clobber\n"), staleCheck, false);
+        QVERIFY(!wfConflict.ok);
+        QCOMPARE(wfConflict.code, QStringLiteral("conflict"));
+        // External edit was not clobbered.
+        const workspace::ReadFileResult afterConflict = backend.readFile(repo, repo + QStringLiteral("/hello.txt"));
+        QVERIFY(afterConflict.ok);
+        QCOMPARE(afterConflict.bytes, QByteArray("external agent edit\n"));
+
+        // Overwrite succeeds explicitly.
+        const workspace::WriteFileResult wfForce =
+            backend.writeFile(repo, repo + QStringLiteral("/hello.txt"), QByteArray("forced save\n"), staleCheck, true);
+        QVERIFY2(wfForce.ok, qPrintable(wfForce.error));
+
+        // 5. search via SearchModel + cancellation.
+        SearchModel searchModel;
+        searchModel.setBackend(&backend);
+        searchModel.setDirectory(repo);
+        searchModel.setQuery(QStringLiteral("nested needle"));
+        QSignalSpy searchDone(&searchModel, &SearchModel::finished);
+        searchModel.searchNow();
+        QVERIFY(searchDone.wait(5000));
+        QCOMPARE(searchModel.rowCount(), 1);
+        QCOMPARE(searchModel.data(searchModel.index(0), SearchModel::PathRole).toString(),
+                 QFileInfo(repo + QStringLiteral("/sub/nested.txt")).canonicalFilePath());
+
+        // Pre-cancelled search returns cancelled immediately.
+        auto preCancel = std::make_shared<std::atomic<bool>>(true);
+        const workspace::SearchResult cancelledSearch =
+            backend.search(repo, repo, QStringLiteral("nested"), 100, 5000, preCancel);
+        QVERIFY(!cancelledSearch.ok);
+        QCOMPARE(cancelledSearch.code, QStringLiteral("cancelled"));
+
+        // 6. git RPC: allowed subcommands succeed; unknown/disallowed rejected.
+        const git::ProcessResult gitTop = backend.runGit(repo, {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")});
+        QVERIFY2(gitTop.succeeded(), qPrintable(gitTop.err() + gitTop.startError));
+        QCOMPARE(gitTop.out().trimmed(), QFileInfo(repo).canonicalFilePath());
+
+        const git::ProcessResult gitWt =
+            backend.runGit(repo, {QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"),
+                                  QStringLiteral("worktree"), QStringLiteral("list"), QStringLiteral("--porcelain")});
+        QVERIFY2(gitWt.succeeded(), qPrintable(gitWt.err() + gitWt.startError));
+        QVERIFY(gitWt.out().contains(QStringLiteral("worktree ")));
+
+        const git::ProcessResult gitBadCmd = backend.runGit(repo, {QStringLiteral("config"), QStringLiteral("--list")});
+        QVERIFY(!gitBadCmd.started);
+        QVERIFY(gitBadCmd.startError.contains(QStringLiteral("Disallowed git subcommand")));
+
+        const git::ProcessResult gitBadFlag =
+            backend.runGit(repo, {QStringLiteral("-c"), QStringLiteral("core.editor=id"), QStringLiteral("status")});
+        QVERIFY(!gitBadFlag.started);
+        QVERIFY(gitBadFlag.startError.contains(QStringLiteral("Disallowed git option")));
+
+        // 7. Remote FsWatch pushes FsEvent on file creation.
+        QStringList watchedEvents;
+        const quint64 wid = backend.addWatch(workspace::WatchKind::Dir, repo, {repo},
+                                             [&](const QStringList& paths) { watchedEvents << paths; });
+        QVERIFY(wid != 0);
+        // Give the watch add frame a moment to register on the daemon.
+        QTest::qWait(150);
+        writeText(repo + QStringLiteral("/watch_trigger.txt"), "ping\n");
+        QTRY_VERIFY_WITH_TIMEOUT(!watchedEvents.isEmpty(), 3000);
+        backend.removeWatch(wid);
+    }
+
+    void remoteFsPathSafety() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rpath-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString repo = dir.filePath(QStringLiteral("proj"));
+        const QString outside = dir.filePath(QStringLiteral("outside"));
+        QVERIFY(QDir().mkpath(repo));
+        QVERIFY(QDir().mkpath(outside));
+
+        {
+            QFile f(outside + QStringLiteral("/secret.txt"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("top-secret\n");
+        }
+        // Symlink inside `repo` pointing to `outside/secret.txt` and `outside` dir.
+        QVERIFY(QFile::link(outside + QStringLiteral("/secret.txt"), repo + QStringLiteral("/escape_file")));
+        QVERIFY(QFile::link(outside, repo + QStringLiteral("/escape_dir")));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY(remoteDaemon.listen());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("remote-safe");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        // Spawn a shell in `repo` that immediately runs `cd /` so live cwd becomes `/`.
+        // Allowed roots must stay pinned to spawnCwd (`repo`), NOT live cwd (`/`).
+        DaemonPty pty;
+        QByteArray out;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"),
+                          {QStringLiteral("-c"), QStringLiteral("cd / && echo moved && sleep 30")},
+                          repo, {}, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(out.contains("moved"), 5000);
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        const auto cleanup = qScopeGuard([&] {
+            backend.stop();
+            pty.closeSession();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+
+        // 1. `..` escape rejected.
+        const workspace::ReadFileResult dotdot =
+            backend.readFile(repo, repo + QStringLiteral("/../outside/secret.txt"));
+        QVERIFY(!dotdot.ok);
+        QCOMPARE(dotdot.code, QStringLiteral("path_escape"));
+
+        // 2. Symlink escaping project root rejected on read, write, and stat.
+        const workspace::ReadFileResult symRead = backend.readFile(repo, repo + QStringLiteral("/escape_file"));
+        QVERIFY(!symRead.ok);
+        QCOMPARE(symRead.code, QStringLiteral("path_escape"));
+
+        const workspace::WriteFileResult symWrite =
+            backend.writeFile(repo, repo + QStringLiteral("/escape_file"), QByteArray("pwn"), {}, true);
+        QVERIFY(!symWrite.ok);
+        QCOMPARE(symWrite.code, QStringLiteral("path_escape"));
+
+        const workspace::StatResult symStat = backend.stat(repo, repo + QStringLiteral("/escape_file"));
+        QVERIFY(!symStat.ok);
+        QCOMPARE(symStat.code, QStringLiteral("path_escape"));
+
+        // 3. Symlink to outside directory is not marked as expandable dir in list_dir.
+        const workspace::ListDirResult listed = backend.listDir(repo, repo, false);
+        QVERIFY(listed.ok);
+        bool sawEscapeDir = false;
+        for (const workspace::DirEntry& e : listed.entries) {
+            if (e.name == QLatin1String("escape_dir")) {
+                sawEscapeDir = true;
+                QVERIFY(!e.isDir);
+            }
+        }
+        QVERIFY(sawEscapeDir);
+
+        // 4. Root outside session's spawnCwd (`outside` or `/`) rejected even after `cd /`.
+        const workspace::ListDirResult outsideRoot = backend.listDir(outside, outside, false);
+        QVERIFY(!outsideRoot.ok);
+        QCOMPARE(outsideRoot.code, QStringLiteral("path_escape"));
+
+        const workspace::ListDirResult slashRoot = backend.listDir(QStringLiteral("/"), QStringLiteral("/"), false);
+        QVERIFY(!slashRoot.ok);
+        QCOMPARE(slashRoot.code, QStringLiteral("path_escape"));
+    }
+
+    void remoteFsDisconnectAndReconnect() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rdisc-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString repo = dir.filePath(QStringLiteral("proj"));
+        QVERIFY(QDir().mkpath(repo));
+        {
+            QFile f(repo + QStringLiteral("/note.txt"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("initial remote note\n");
+        }
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY(remoteDaemon.listen());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("buildbox");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonPty pty;
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 30")},
+                          repo, {}, 80, 24, 0, 0));
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        const auto cleanup = qScopeGuard([&] {
+            backend.stop();
+            pty.closeSession();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+        FileTreeModel tree;
+        tree.setBackend(&backend);
+        tree.setRoot(repo);
+        tree.waitForIdle();
+        QCOMPARE(tree.rowCount(), 1);
+
+        // Simulate disconnect by killing the bridge process (backoff holds it disconnected).
+        QSignalSpy discSpy(&transport, &RemoteTransport::disconnected);
+        const pid_t bridgePid = transport.transportPidForTest();
+        QVERIFY(bridgePid > 0);
+        ::kill(bridgePid, SIGKILL);
+        QVERIFY(discSpy.wait(5000));
+        QVERIFY(!backend.isConnected());
+
+        // Write is refused immediately with clear non-em-dash message.
+        const workspace::WriteFileResult wf =
+            backend.writeFile(repo, repo + QStringLiteral("/note.txt"), QByteArray("offline edit\n"), {}, true);
+        QVERIFY(!wf.ok);
+        QCOMPARE(wf.code, QStringLiteral("disconnected"));
+        QVERIFY(wf.error.contains(QStringLiteral("Disconnected from buildbox. Reconnect to save.")));
+        QVERIFY(!wf.error.contains(QChar(0x2014)));
+
+        // Refreshing the file tree while disconnected keeps the stale read-only view.
+        tree.refresh();
+        tree.waitForIdle();
+        QCOMPARE(tree.rowCount(), 1);
+
+        // Trigger immediate reconnect and verify operations resume cleanly.
+        QSignalSpy reconnSpy(&backend, &WorkspaceBackend::reconnected);
+        transport.reconnectNow();
+        QVERIFY(reconnSpy.wait(5000));
+        QVERIFY(backend.isConnected());
+
+        const workspace::ReadFileResult rfAfter = backend.readFile(repo, repo + QStringLiteral("/note.txt"));
+        QVERIFY2(rfAfter.ok, qPrintable(rfAfter.error));
+        QCOMPARE(rfAfter.bytes, QByteArray("initial remote note\n"));
+    }
+
+    void remoteFsUnsupportedFallback() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rold-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+        TestDaemon oldDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                             cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        oldDaemon.setDisableFsCapabilitiesForTest(true);
+        QVERIFY(oldDaemon.listen());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("oldbox");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient ctrl;
+        QVERIFY(ctrl.attach(QString(), QString(), false, 5000));
+        QVERIFY(!ctrl.hasCapability(QStringLiteral("fs")));
+
+        // Even if constructed optimistically with supported=true, receiving
+        // Error("unknown frame type") degrades cleanly to unsupported without disconnecting.
+        RemoteWorkspaceBackend backend(&transport, true);
+        const auto cleanup = qScopeGuard([&] {
+            backend.stop();
+            ctrl.detach();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+        const workspace::ListDirResult r = backend.listDir(dir.path(), dir.path(), false);
+        QVERIFY(!r.ok);
+        QCOMPARE(r.code, QStringLiteral("unsupported"));
+        QVERIFY(!backend.isSupported());
+        QVERIFY(transport.isConnected());
+    }
+
+    void localWorkspaceBackendRegression() {
+        WorkspaceBackend::setCurrent(nullptr);
+        WorkspaceBackend* local = WorkspaceBackend::current();
+        QVERIFY(local != nullptr);
+        QVERIFY(!local->isRemote());
+        QVERIFY(local->isSupported());
+        QVERIFY(local->isConnected());
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-lws-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString file = dir.filePath(QStringLiteral("a.txt"));
+
+        const workspace::WriteFileResult wf = local->writeFile(dir.path(), file, QByteArray("local hello\n"));
+        QVERIFY(wf.ok);
+
+        const workspace::ReadFileResult rf = local->readFile(dir.path(), file);
+        QVERIFY(rf.ok);
+        QCOMPARE(rf.bytes, QByteArray("local hello\n"));
+
+        FileTreeModel tree;
+        tree.setRoot(dir.path());
+        tree.waitForIdle();
+        QCOMPARE(tree.rowCount(), 1);
+        QCOMPARE(tree.data(tree.index(0), FileTreeModel::NameRole).toString(), QStringLiteral("a.txt"));
+    }
+
+    // --- Step 3b-2: Remote GitPanelModel, WorktreeModel, and gitwatch --------
+
+    void remoteGitPanelWorktreesAndGitWatch() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rgit-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        QVERIFY(QDir().mkpath(repo));
+
+        const auto runLocalGit = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(repo);
+            p.start(QStringLiteral("git"), args);
+            QVERIFY2(p.waitForFinished(5000) && p.exitCode() == 0,
+                     qPrintable(QString::fromUtf8(p.readAllStandardError())));
+        };
+        runLocalGit({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")});
+        runLocalGit({QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("test@example.com")});
+        runLocalGit({QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("Test")});
+
+        const auto writeText = [](const QString& p, const QByteArray& data) {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QCOMPARE(f.write(data), data.size());
+        };
+        writeText(repo + QStringLiteral("/hello.txt"), "initial\n");
+        runLocalGit({QStringLiteral("add"), QStringLiteral("hello.txt")});
+        runLocalGit({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("init")});
+        // Create an untracked file and modify hello.txt.
+        writeText(repo + QStringLiteral("/hello.txt"), "modified remotely\n");
+        writeText(repo + QStringLiteral("/new.txt"), "brand new line\n");
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY(remoteDaemon.listen());
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("gitbox");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonPty pty;
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 30")},
+                          repo, {}, 80, 24, 0, 0));
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        WorkspaceBackend::setCurrent(&backend);
+        const auto restoreGuard = qScopeGuard([&] {
+            WorkspaceBackend::setCurrent(nullptr);
+            backend.stop();
+            pty.closeSession();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+        });
+
+        // 1. Remote git::headAt (used by TerminalView::refreshBranch off the GUI thread)
+        //    reads the remote repo's branch and worktree state, not the local disk.
+        QFuture<git::HeadInfo> headFuture = QtConcurrent::run([repo] { return git::headAt(repo); });
+        QTRY_VERIFY_WITH_TIMEOUT(headFuture.isFinished(), 5000);
+        const git::HeadInfo remoteHead = headFuture.result();
+        QCOMPARE(remoteHead.root, QFileInfo(repo).canonicalFilePath());
+        QCOMPARE(remoteHead.branch, QStringLiteral("main"));
+        QCOMPARE(remoteHead.linkedWorktree, false);
+
+        // 2. GitPanelModel discovers repo, lists modified & untracked files, stages & commits remotely.
+        GitPanelModel gitPanel;
+        gitPanel.setPanelVisible(true);
+        gitPanel.setDirectory(repo);
+        QTRY_COMPARE_WITH_TIMEOUT(gitPanel.repositoryRoot(), QFileInfo(repo).canonicalFilePath(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(gitPanel.files().size(), 2, 5000);
+        QCOMPARE(gitPanel.branch(), QStringLiteral("main"));
+
+        // 2. Remote untrackedFileDiff reads the remote file through WorkspaceBackend.
+        const auto untrackedDiff = git::Service().untrackedFileDiff(QStringLiteral("new.txt"), gitPanel.repositoryRoot());
+        QVERIFY2(untrackedDiff.ok(), qPrintable(untrackedDiff.error.message()));
+        QVERIFY(untrackedDiff->contains(QStringLiteral("+brand new line")));
+
+        // 3. Stage and commit remotely via GitPanelModel.
+        gitPanel.stage(QStringLiteral("hello.txt"));
+        QTRY_COMPARE_WITH_TIMEOUT(gitPanel.stagedCount(), 1, 5000);
+        QSignalSpy commitSpy(&gitPanel, &GitPanelModel::committed);
+        gitPanel.commit(QStringLiteral("remote commit"));
+        QVERIFY(commitSpy.wait(5000));
+        QTRY_COMPARE_WITH_TIMEOUT(gitPanel.files().size(), 1, 5000);  // only new.txt remains
+
+        // 4. WorktreeModel lists remote worktrees asynchronously.
+        WorktreeModel wtModel;
+        wtModel.refresh(repo);
+        QTRY_COMPARE_WITH_TIMEOUT(wtModel.worktrees().size(), 1, 5000);
+        QCOMPARE(wtModel.worktrees().first().toMap().value(QStringLiteral("branch")).toString(), QStringLiteral("main"));
+
+        // 5. Remote gitwatch::RepositoryWatcher forwards remote fs changes via FsEvent.
+        gitwatch::RepositoryWatcher watcher(nullptr, 50, 50);
+        QSignalSpy watchSpy(&watcher, &gitwatch::RepositoryWatcher::changed);
+        watcher.watchStatus(gitPanel.repositoryRoot());
+        QVERIFY(watcher.isWatching());
+        // Wait briefly for cortlandd's RepositoryWatcher initial walk to finish.
+        QTest::qWait(350);
+        writeText(repo + QStringLiteral("/watch_git.txt"), "trigger\n");
+        QVERIFY(watchSpy.wait(4000));
+        watcher.stop();
+
+        // 6. Disconnected mutation is refused immediately with no em dash.
+        QSignalSpy discSpy(&transport, &RemoteTransport::disconnected);
+        const pid_t bridgePid = transport.transportPidForTest();
+        QVERIFY(bridgePid > 0);
+        ::kill(bridgePid, SIGKILL);
+        QVERIFY(discSpy.wait(5000));
+
+        QSignalSpy opSpy(&gitPanel, &GitPanelModel::operationFinished);
+        gitPanel.stage(QStringLiteral("new.txt"));
+        QCOMPARE(opSpy.count(), 1);
+        QCOMPARE(opSpy.first().at(1).toBool(), false);
+        const QString errMsg = opSpy.first().at(2).toString();
+        QVERIFY(errMsg.contains(QStringLiteral("Disconnected from gitbox")));
+        QVERIFY(!errMsg.contains(QChar(0x2014)));
+    }
+
+    void remotePolishReadOnlySearchAndMissingGit() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString grepBin = QStandardPaths::findExecutable(QStringLiteral("grep"));
+        QVERIFY2(!grepBin.isEmpty(), "grep not found on PATH");
+        const QString gitBin = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!gitBin.isEmpty(), "git not found on PATH");
+        const QString sleepBin = QStandardPaths::findExecutable(QStringLiteral("sleep"));
+        QVERIFY2(!sleepBin.isEmpty(), "sleep not found on PATH");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rpol-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeBin = dir.filePath(QStringLiteral("bin"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeBin));
+
+        // Put only grep and sleep in fakeBin (no rg, no git) so the daemon simulates a minimal remote host.
+        QVERIFY(QFile::link(grepBin, fakeBin + QStringLiteral("/grep")));
+        QVERIFY(QFile::link(sleepBin, fakeBin + QStringLiteral("/sleep")));
+
+        // Create a writable file, a read-only file, and a .git/HEAD to verify branch stays empty.
+        const QString rwFile = fakeHome + QStringLiteral("/writable.txt");
+        const QString roFile = fakeHome + QStringLiteral("/readonly.txt");
+        {
+            QFile f(rwFile);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello writable\n");
+        }
+        {
+            QFile f(roFile);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello readonly\n");
+        }
+        QVERIFY(QFile::setPermissions(roFile, QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+        QVERIFY(QDir().mkpath(fakeHome + QStringLiteral("/.git")));
+        {
+            QFile f(fakeHome + QStringLiteral("/.git/HEAD"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("ref: refs/heads/main\n");
+        }
+
+        // Launch a standalone cortlandd with restricted PATH (no rg, no git) and HOME = fakeHome.
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PATH"), fakeBin);
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check")});
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start restricted cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock), 5000);
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("ubuntubox");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonPty pty;
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 30")},
+                          fakeHome, {}, 80, 24, 0, 0));
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        WorkspaceBackend::setCurrent(&backend);
+        const auto cleanup = qScopeGuard([&] {
+            QFile::setPermissions(roFile, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
+                                              QFileDevice::ReadOther);
+            WorkspaceBackend::setCurrent(nullptr);
+            backend.stop();
+            pty.closeSession();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.terminate();
+                if (!daemon.waitForFinished(3000)) {
+                    daemon.kill();
+                    daemon.waitForFinished(1000);
+                }
+            }
+        });
+
+        // 1. Remote read_file / stat report writable accurately via access(W_OK).
+        const workspace::StatResult roStat = backend.stat(fakeHome, roFile);
+        QVERIFY2(roStat.ok, qPrintable(roStat.error));
+        QVERIFY(roStat.exists);
+        QVERIFY(!roStat.writable);
+
+        const workspace::ReadFileResult roRead = backend.readFile(fakeHome, roFile);
+        QVERIFY2(roRead.ok, qPrintable(roRead.error));
+        QVERIFY(!roRead.writable);
+        QCOMPARE(roRead.bytes, QByteArray("hello readonly\n"));
+
+        const workspace::ReadFileResult rwRead = backend.readFile(fakeHome, rwFile);
+        QVERIFY2(rwRead.ok, qPrintable(rwRead.error));
+        QVERIFY(rwRead.writable);
+
+        // 2. Remote broad-root search without rg names the host.
+        SearchModel searchModel;
+        searchModel.setBackend(&backend);
+        searchModel.setDirectory(fakeHome);
+        searchModel.setQuery(QStringLiteral("hello"));
+        QSignalSpy searchDone(&searchModel, &SearchModel::finished);
+        searchModel.searchNow();
+        QVERIFY(searchDone.wait(5000));
+        QCOMPARE(searchModel.status(), QStringLiteral("Install ripgrep on ubuntubox to search your home folder"));
+        QVERIFY(!searchModel.status().contains(QChar(0x2014)));
+
+        // 3. Missing git: detected once, cached, shown plainly in GitPanelModel and WorktreeModel;
+        //    branch labels stay empty; rechecked on reconnect.
+        GitPanelModel gitPanel;
+        gitPanel.setPanelVisible(true);
+        gitPanel.setDirectory(fakeHome);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.gitMissing(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(gitPanel.gitMissingMessage(), QStringLiteral("git isn't installed on ubuntubox"),
+                                  3000);
+        QVERIFY(gitPanel.error().isEmpty());
+        QVERIFY(gitPanel.repositoryRoot().isEmpty());
+
+        WorktreeModel wtModel;
+        wtModel.refresh(fakeHome);
+        QCOMPARE(wtModel.gitMissingMessage(), QStringLiteral("git isn't installed on ubuntubox"));
+        QVERIFY(wtModel.repositoryRoot().isEmpty());
+        QVERIFY(wtModel.message().isEmpty());
+
+        // Branch labels stay empty once git is detected missing.
+        QFuture<git::HeadInfo> headFuture = QtConcurrent::run([fakeHome] { return git::headAt(fakeHome); });
+        QTRY_VERIFY_WITH_TIMEOUT(headFuture.isFinished(), 5000);
+        QVERIFY(headFuture.result().branch.isEmpty());
+
+        // Cached runGit returns immediately with gitMissing == true.
+        const git::ProcessResult cachedRes = backend.runGit(fakeHome, {QStringLiteral("status")});
+        QVERIFY(!cachedRes.started);
+        QVERIFY(cachedRes.gitMissing);
+        QCOMPARE(cachedRes.startError, QStringLiteral("git isn't installed on ubuntubox"));
+
+        // Install git into fakeBin and reconnect: gitMissing resets and rechecks.
+        QVERIFY(QFile::link(gitBin, fakeBin + QStringLiteral("/git")));
+        QSignalSpy discSpy(&transport, &RemoteTransport::disconnected);
+        const pid_t bridgePid = transport.transportPidForTest();
+        QVERIFY(bridgePid > 0);
+        ::kill(bridgePid, SIGKILL);
+        QVERIFY(discSpy.wait(5000));
+
+        QSignalSpy reconnSpy(&backend, &WorkspaceBackend::reconnected);
+        transport.reconnectNow();
+        QVERIFY(reconnSpy.wait(5000));
+        QVERIFY(!backend.gitMissing());
+
+        const git::ProcessResult afterReconn =
+            backend.runGit(fakeHome, {QStringLiteral("rev-parse"), QStringLiteral("--show-toplevel")});
+        QVERIFY2(afterReconn.started, qPrintable(afterReconn.startError));
+        QVERIFY(!afterReconn.gitMissing);
+    }
+
+    void remoteAttachReportsMissingToolsOutsideRepo() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-3b-tools-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeBin = dir.filePath(QStringLiteral("bin"));
+        const QString remoteSock = dir.filePath(QStringLiteral("remote.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("remote-ctrl.sock"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeBin));
+
+        const QString shBin = QStandardPaths::findExecutable(QStringLiteral("sh"));
+        const QString gitBin = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY(!shBin.isEmpty());
+        QVERIFY(!gitBin.isEmpty());
+        QVERIFY(QFile::link(shBin, fakeBin + QStringLiteral("/sh")));
+
+        // Standalone cortlandd with restricted PATH (no git, no rg) and non-repo HOME.
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PATH"), fakeBin);
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check")});
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start restricted cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock), 5000);
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("ubuntubox");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient control;
+        RemoteWorkspaceBackend backend(&transport, true);
+        WorkspaceBackend::setCurrent(&backend);
+        const auto cleanup = qScopeGuard([&] {
+            control.detach();
+            WorkspaceBackend::setCurrent(nullptr);
+            backend.stop();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.terminate();
+                if (!daemon.waitForFinished(3000)) {
+                    daemon.kill();
+                    daemon.waitForFinished(1000);
+                }
+            }
+        });
+
+        QVERIFY2(control.attach(QString(), QString(), false, 5000), qPrintable(control.lastError()));
+        QVERIFY(control.hasCapability(QStringLiteral("fs")));
+        QVERIFY(control.hasCapability(QStringLiteral("search")));
+        QVERIFY(control.hasCapability(QStringLiteral("watch")));
+        QVERIFY(!control.hasCapability(QStringLiteral("git")));
+        QVERIFY(control.tools().contains(QStringLiteral("git")));
+        QVERIFY(control.tools().contains(QStringLiteral("rg")));
+        QCOMPARE(control.hasTool(QStringLiteral("git")), false);
+        QCOMPARE(control.hasTool(QStringLiteral("rg")), false);
+
+        backend.applyCapabilities(control.capabilities(), control.tools());
+        QVERIFY(backend.gitMissing());
+
+        // Outside any git repository (and before any git RPC is issued), GitPanelModel and
+        // WorktreeModel immediately show "git isn't installed on ubuntubox".
+        GitPanelModel gitPanel;
+        QCOMPARE(gitPanel.gitMissingMessage(), QStringLiteral("git isn't installed on ubuntubox"));
+        QVERIFY(gitPanel.repositoryRoot().isEmpty());
+        gitPanel.setDirectory(fakeHome);
+        QCOMPARE(gitPanel.gitMissingMessage(), QStringLiteral("git isn't installed on ubuntubox"));
+
+        WorktreeModel wtModel;
+        QCOMPARE(wtModel.gitMissingMessage(), QStringLiteral("git isn't installed on ubuntubox"));
+        QVERIFY(wtModel.repositoryRoot().isEmpty());
+        wtModel.refresh(fakeHome);
+        QCOMPARE(wtModel.gitMissingMessage(), QStringLiteral("git isn't installed on ubuntubox"));
+
+        // Installing git on PATH and reattaching clears gitMissing.
+        QVERIFY(QFile::link(gitBin, fakeBin + QStringLiteral("/git")));
+        control.detach();
+        QVERIFY2(control.attach(QString(), QString(), false, 5000), qPrintable(control.lastError()));
+        QVERIFY(control.hasCapability(QStringLiteral("git")));
+        QCOMPARE(control.hasTool(QStringLiteral("git")), true);
+        backend.applyCapabilities(control.capabilities(), control.tools());
+        QVERIFY(!backend.gitMissing());
+        QVERIFY(gitPanel.gitMissingMessage().isEmpty());
+        QVERIFY(wtModel.gitMissingMessage().isEmpty());
+    }
+
+    void remoteInstallRefusesBuildIdMismatchAndVerifiesTakeover() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-3c-buildid-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeRuntime = dir.filePath(QStringLiteral("run"));
+        const QString bundleStale = dir.filePath(QStringLiteral("bundle-stale"));
+        const QString bundleMismatch = dir.filePath(QStringLiteral("bundle-mismatch"));
+        const QString auditLog = dir.filePath(QStringLiteral("remote-install.log"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeRuntime));
+
+        const QString arch = hostUnameArch();
+        QVERIFY(createTestBundle(bundleStale, daemonBin, arch, QStringLiteral("0.1.0"),
+                                 QStringLiteral("0.1.0-stale-pkg")));
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("simhost");
+        spec.transport = QStringLiteral("ssh");
+        spec.host = QStringLiteral("simhost");
+
+        // Case A: Dev/override manifest buildId differs from window's local buildId -> refused before upload.
+        {
+            bool sshCalledForUpload = false;
+            RemoteInstaller installer;
+            auto baseSsh = makeFakeSsh(fakeHome, fakeRuntime);
+            installer.setSshExec([&](const QString& h, const QString& cmd, const QByteArray& in, int t) {
+                if (!in.isEmpty()) sshCalledForUpload = true;
+                return baseSsh(h, cmd, in, t);
+            });
+            installer.setBundleDirOverride(bundleStale);
+            installer.setAuditLogPathOverride(auditLog);
+            installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-window-new"));
+
+            const auto pr = installer.probe(spec, QStringLiteral("0.1.0"), QStringLiteral("0.1.0-window-new"));
+            QCOMPARE(pr.status, RemoteInstaller::ProbeStatus::NeedsInstall);
+            const auto res = installer.installOrUpdate(spec, pr.tarball, /*isUpdate=*/false);
+            QVERIFY(!res.ok);
+            QVERIFY(!sshCalledForUpload);
+            QCOMPARE(res.error,
+                     QStringLiteral("The cortlandd package (0.1.0-stale-pkg) doesn't match this Cortland "
+                                    "(0.1.0-window-new). Rebuild it with bin/package-cortlandd."));
+            QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/current")));
+
+            QFile lf(auditLog);
+            QVERIFY(lf.open(QIODevice::ReadOnly));
+            const QList<QByteArray> lines = lf.readAll().trimmed().split('\n');
+            QVERIFY(!lines.isEmpty());
+            const QJsonObject last = QJsonDocument::fromJson(lines.last()).object();
+            QCOMPARE(last.value(QStringLiteral("ok")).toBool(true), false);
+            QVERIFY(last.value(QStringLiteral("error")).toString().contains(QStringLiteral("0.1.0-stale-pkg")));
+        }
+
+        // Case B: Official release manifest with mismatched buildId -> same refusal before upload.
+        {
+            bool sshCalledForUpload = false;
+            RemoteInstaller installer;
+            auto baseSsh = makeFakeSsh(fakeHome, fakeRuntime);
+            installer.setSshExec([&](const QString& h, const QString& cmd, const QByteArray& in, int t) {
+                if (!in.isEmpty()) sshCalledForUpload = true;
+                return baseSsh(h, cmd, in, t);
+            });
+            installer.setBundleDirOverride(bundleStale);
+            installer.setAuditLogPathOverride(auditLog);
+            installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-window-new"));
+
+            auto pr = installer.probe(spec, QStringLiteral("0.1.0"), QStringLiteral("0.1.0-window-new"));
+            pr.tarball.official = true;
+            const auto res = installer.installOrUpdate(spec, pr.tarball, /*isUpdate=*/true, QStringLiteral("0.1.0"));
+            QVERIFY(!res.ok);
+            QVERIFY(!sshCalledForUpload);
+            QCOMPARE(res.error,
+                     QStringLiteral("The cortlandd package (0.1.0-stale-pkg) doesn't match this Cortland "
+                                    "(0.1.0-window-new). Rebuild it with bin/package-cortlandd."));
+        }
+
+        // Case C: Manifest buildId matches window's expected buildId, but after --takeover-detached
+        // the remote daemon answers with an old/different buildId -> visible failure, not success.
+        {
+            QVERIFY(createTestBundle(bundleMismatch, daemonBin, arch, QStringLiteral("0.1.1"),
+                                     QStringLiteral("0.1.1-wrong-binary")));
+            // Rewrite manifest.json so manifest claims "0.1.1-expected" while the bundled binary
+            // actually reports "0.1.1-wrong-binary" on --build-id and --takeover-detached.
+            const QString manifestPath = bundleMismatch + QStringLiteral("/manifest.json");
+            QFile mf(manifestPath);
+            QVERIFY(mf.open(QIODevice::ReadOnly));
+            QJsonObject obj = QJsonDocument::fromJson(mf.readAll()).object();
+            mf.close();
+            obj[QStringLiteral("buildId")] = QStringLiteral("0.1.1-expected");
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            mf.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+            mf.close();
+
+            RemoteInstaller installer;
+            installer.setSshExec(makeFakeSsh(fakeHome, fakeRuntime));
+            installer.setBundleDirOverride(bundleMismatch);
+            installer.setAuditLogPathOverride(auditLog);
+            installer.setLocalBuildIdOverride(QStringLiteral("0.1.1-expected"));
+
+            const auto pr = installer.probe(spec, QStringLiteral("0.1.1"), QStringLiteral("0.1.1-expected"));
+            QCOMPARE(pr.status, RemoteInstaller::ProbeStatus::NeedsInstall);
+            const auto res = installer.installOrUpdate(spec, pr.tarball, /*isUpdate=*/true, QStringLiteral("0.1.0"));
+            QVERIFY(!res.ok);
+            QVERIFY2(res.error.contains(QStringLiteral("0.1.1-wrong-binary")), qPrintable(res.error));
+            QVERIFY2(res.error.contains(QStringLiteral("0.1.1-expected")), qPrintable(res.error));
+            QVERIFY(!res.error.contains(QChar(0x2014)));
+
+            // Clean up any daemon started by the takeover attempt in fakeRuntime.
+            const QString remoteSock = fakeRuntime + QStringLiteral("/cortland/cortlandd.sock");
+            if (QFileInfo::exists(remoteSock)) {
+                QProcess::execute(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--stop")});
+            }
+        }
+    }
+
+    void replayStateAttachAndRemoteReconnect() {
+        // 1. Local attach & attachAsync: isReplaying() is true while replay chunks
+        //    arrive, clears on ReplayDone, and user writes during replay reach the PTY.
+        {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-replay-local-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+
+            TestDaemon daemon(sock);
+            QVERIFY(daemon.listen());
+            DaemonPty::setSocketPathOverride(sock);
+
+            QString sid;
+            {
+                DaemonPty first;
+                QByteArray out;
+                connect(&first, &PtyBackend::output, this, [&](const QByteArray& d) { out.append(d); });
+                QVERIFY2(first.start(QStringLiteral("/bin/sh"),
+                                     {QStringLiteral("-c"),
+                                      QStringLiteral("printf 'REPLAY_LOCAL_Q\\033[6n\\033[c\\n'; stty -echo; cat")},
+                                     dir.path(), {}, 80, 24, 0, 0),
+                         qPrintable(first.lastError()));
+                QVERIFY(!first.isReplaying());
+                sid = first.sessionId();
+                QTRY_VERIFY_WITH_TIMEOUT(out.contains("REPLAY_LOCAL_Q"), 3000);
+                // Detach without closing session.
+            }
+
+            {
+                DaemonPty reattached;
+                bool sawReplayMarkerWhileReplaying = false;
+                QByteArray liveOut;
+                connect(&reattached, &PtyBackend::output, this, [&](const QByteArray& d) {
+                    if (reattached.isReplaying() && d.contains("REPLAY_LOCAL_Q"))
+                        sawReplayMarkerWhileReplaying = true;
+                    liveOut.append(d);
+                });
+                QSignalSpy replaySpy(&reattached, &DaemonPty::replayDone);
+
+                QVERIFY2(reattached.attach(sid, 80, 24, 0, 0), qPrintable(reattached.lastError()));
+                QVERIFY(reattached.isReplaying());
+                // Write typed input while replaying; must still reach the PTY.
+                reattached.write("TYPED_DURING_LOCAL_REPLAY\n");
+
+                QTRY_VERIFY_WITH_TIMEOUT(replaySpy.count() == 1, 3000);
+                QVERIFY(!reattached.isReplaying());
+                QVERIFY(sawReplayMarkerWhileReplaying);
+                QTRY_VERIFY_WITH_TIMEOUT(liveOut.contains("TYPED_DURING_LOCAL_REPLAY"), 3000);
+
+                reattached.closeSession();
+            }
+            DaemonPty::setSocketPathOverride({});
+        }
+
+        // 2. Remote reconnect-with-replay: isReplaying() is true on reconnectedWithReplay
+        //    and during replayed output chunks, then clears on ReplayDone.
+        {
+            const QString daemonBin =
+                QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+            QVERIFY2(QFileInfo::exists(daemonBin), qPrintable(daemonBin));
+
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-replay-remote-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+            const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+
+            TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                    cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+            QVERIFY(remoteDaemon.listen());
+
+            RemoteHostSpec spec;
+            spec.name = QStringLiteral("test-remote-replay");
+            spec.transport = QStringLiteral("command");
+            spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                            QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+            RemoteTransport transport(spec);
+            transport.setBackoffInitialMsForTest(50);
+            QString startErr;
+            QVERIFY2(transport.start(5000, &startErr), qPrintable(startErr));
+            DaemonPty::setRemoteTransport(&transport);
+            const auto cleanup = qScopeGuard([&] {
+                DaemonPty::setRemoteTransport(nullptr);
+                transport.stop();
+            });
+
+            DaemonPty pty;
+            QByteArray received;
+            bool replayingOnReconnectSignal = false;
+            bool sawRemoteReplayChunkWhileReplaying = false;
+            connect(&pty, &DaemonPty::reconnectedWithReplay, this, [&] {
+                replayingOnReconnectSignal = pty.isReplaying();
+            });
+            connect(&pty, &PtyBackend::output, this, [&](const QByteArray& chunk) {
+                if (pty.isReplaying() && chunk.contains("REMOTE_REPLAY_QUERY"))
+                    sawRemoteReplayChunkWhileReplaying = true;
+                received.append(chunk);
+            });
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"),
+                               {QStringLiteral("-c"),
+                                QStringLiteral("printf 'REMOTE_REPLAY_QUERY\\033[6n\\n'; stty -echo; cat")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            QVERIFY(!pty.isReplaying());
+            QTRY_VERIFY_WITH_TIMEOUT(received.contains("REMOTE_REPLAY_QUERY"), 5000);
+
+            QSignalSpy disconnectedSpy(&transport, &RemoteTransport::disconnected);
+            QSignalSpy ptyReconnectedSpy(&pty, &DaemonPty::reconnectedWithReplay);
+            QSignalSpy replayDoneSpy(&pty, &DaemonPty::replayDone);
+
+            const pid_t bridgePid = transport.transportPidForTest();
+            QVERIFY(bridgePid > 0);
+            ::kill(bridgePid, SIGKILL);
+
+            QTRY_VERIFY_WITH_TIMEOUT(disconnectedSpy.count() >= 1, 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(ptyReconnectedSpy.count() >= 1, 5000);
+            QTRY_VERIFY_WITH_TIMEOUT(replayDoneSpy.count() >= 1, 5000);
+
+            QVERIFY(replayingOnReconnectSignal);
+            QVERIFY(sawRemoteReplayChunkWhileReplaying);
+            QVERIFY(!pty.isReplaying());
+
+            received.clear();
+            pty.write("after-remote-replay\n");
+            QTRY_VERIFY_WITH_TIMEOUT(received.contains("after-remote-replay"), 5000);
+
+            pty.closeSession();
+        }
+    }
+
+    void remoteGitRecoversWithoutReconnectAndFollowsNewRepo() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString gitBin = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!gitBin.isEmpty(), "git not found on PATH");
+        const QString sleepBin = QStandardPaths::findExecutable(QStringLiteral("sleep"));
+        QVERIFY2(!sleepBin.isEmpty(), "sleep not found on PATH");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rgit-rec-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeBin = dir.filePath(QStringLiteral("bin"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeBin));
+        QVERIFY(QFile::link(sleepBin, fakeBin + QStringLiteral("/sleep")));
+
+        // Start a standalone cortlandd with restricted PATH (no git yet).
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("PATH"), fakeBin);
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check")});
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start restricted cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock), 5000);
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("gitbox");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QVERIFY(transport.start(5000));
+        QSignalSpy disconnectedSpy(&transport, &RemoteTransport::disconnected);
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+
+        DaemonPty pty;
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 30")},
+                          fakeHome, {}, 80, 24, 0, 0));
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        backend.applyCapabilities(control.capabilities(), control.tools());
+        WorkspaceBackend::setCurrent(&backend);
+        const auto cleanup = qScopeGuard([&] {
+            WorkspaceBackend::setCurrent(nullptr);
+            backend.stop();
+            pty.closeSession();
+            control.detach();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+            daemon.terminate();
+            if (!daemon.waitForFinished(3000)) {
+                daemon.kill();
+                daemon.waitForFinished(2000);
+            }
+        });
+
+        QVERIFY(backend.gitMissing());
+
+        GitPanelModel gitModel;
+        gitModel.setDirectory(fakeHome);
+        gitModel.setPanelVisible(true);
+        QVERIFY2(gitModel.gitMissingMessage().contains(QStringLiteral("git isn't installed")),
+                 qPrintable(gitModel.gitMissingMessage()));
+        QVERIFY(gitModel.repositoryRoot().isEmpty());
+
+        // 1. Install git onto the daemon's PATH mid-connection (no reconnect).
+        QVERIFY(QFile::link(gitBin, fakeBin + QStringLiteral("/git")));
+        QSignalSpy gitMissingSpy(&backend, &WorkspaceBackend::gitMissingChanged);
+        gitModel.onPromptReturned(fakeHome);
+        QTRY_VERIFY_WITH_TIMEOUT(gitMissingSpy.count() >= 1 && !backend.gitMissing(), 5000);
+        QVERIFY(gitModel.gitMissingMessage().isEmpty());
+        QCOMPARE(disconnectedSpy.count(), 0);
+
+        // 2. Run `git init` + stage a file in cwd -> panel picks up the repo and staged file without reconnect.
+        auto runLocalGit = [&](const QString& cwd, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(cwd);
+            p.start(gitBin, args);
+            QVERIFY(p.waitForFinished(5000));
+            QCOMPARE(p.exitCode(), 0);
+        };
+        runLocalGit(fakeHome, {QStringLiteral("init")});
+        {
+            QFile f(fakeHome + QStringLiteral("/staged.txt"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello staged\n");
+        }
+        runLocalGit(fakeHome, {QStringLiteral("add"), QStringLiteral("staged.txt")});
+
+        gitModel.onPromptReturned(fakeHome);
+        const QString canonHome = QFileInfo(fakeHome).canonicalFilePath();
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.repositoryRoot(), canonHome, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.stagedCount(), 1, 5000);
+        bool foundStaged = false;
+        for (const QVariant& v : gitModel.files()) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("path")).toString() == QStringLiteral("staged.txt") &&
+                m.value(QStringLiteral("staged")).toBool()) {
+                foundStaged = true;
+            }
+        }
+        QVERIFY(foundStaged);
+
+        // 3. `cd` into a second repo under cwd -> panel follows without reconnect.
+        const QString repo2 = fakeHome + QStringLiteral("/repo2");
+        QVERIFY(QDir().mkpath(repo2));
+        runLocalGit(repo2, {QStringLiteral("init")});
+        {
+            QFile f(repo2 + QStringLiteral("/second.txt"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("hello second\n");
+        }
+        runLocalGit(repo2, {QStringLiteral("add"), QStringLiteral("second.txt")});
+
+        gitModel.onPromptReturned(repo2);
+        const QString canonRepo2 = QFileInfo(repo2).canonicalFilePath();
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.repositoryRoot(), canonRepo2, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.stagedCount(), 1, 5000);
+        bool foundSecond = false;
+        for (const QVariant& v : gitModel.files()) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("path")).toString() == QStringLiteral("second.txt") &&
+                m.value(QStringLiteral("staged")).toBool()) {
+                foundSecond = true;
+            }
+        }
+        QVERIFY(foundSecond);
+        QCOMPARE(disconnectedSpy.count(), 0);
+    }
+
+    void remoteGitPanelFollowsNewRepoAndNonRepoFromRealBash() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        const QString bashBin = QStandardPaths::findExecutable(QStringLiteral("bash"));
+        QVERIFY2(!bashBin.isEmpty(), "bash not found on PATH");
+        const QString gitBin = QStandardPaths::findExecutable(QStringLiteral("git"));
+        QVERIFY2(!gitBin.isEmpty(), "git not found on PATH");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rgit-bash-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(fakeHome));
+
+        // Start a standalone cortlandd with a fresh HOME (as on a real remote
+        // host where only cortlandd runs, never the local GUI).
+        QProcess daemon;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HOME"), fakeHome);
+        env.insert(QStringLiteral("SHELL"), bashBin);
+        daemon.setProcessEnvironment(env);
+        daemon.start(daemonBin, {QStringLiteral("--socket"), remoteSock, QStringLiteral("--control-socket"), remoteCtrl,
+                                 QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                                 QStringLiteral("--no-linger-check"), QStringLiteral("--remote-managed")});
+        QVERIFY2(daemon.waitForStarted(5000), "failed to start cortlandd");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(remoteSock), 5000);
+        QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/shell/shell-integration/cortland.bash")));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.config/cortland")));
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("gitbox-bash");
+        spec.transport = QStringLiteral("command");
+        spec.command = {daemonBin, QStringLiteral("--bridge"), QStringLiteral("--socket"), remoteSock,
+                        QStringLiteral("--control-socket"), remoteCtrl, QStringLiteral("--no-linger-check")};
+
+        RemoteTransport transport(spec);
+        transport.setBackoffInitialMsForTest(15000);
+        QVERIFY(transport.start(5000));
+        DaemonPty::setRemoteTransport(&transport);
+
+        DaemonControlClient control;
+        QVERIFY2(control.attach({}, {}, false, 3000), qPrintable(control.lastError()));
+
+        RemoteWorkspaceBackend backend(&transport, true);
+        backend.applyCapabilities(control.capabilities(), control.tools());
+        WorkspaceBackend::setCurrent(&backend);
+
+        // Mirror TerminalView + Main.qml + GitPanel.qml:
+        // - OSC 7 (pwdChanged) -> workingDirectoryChanged -> gitModel.setDirectory(cwd)
+        // - OSC 133;A/D (semanticPrompt) -> promptReturned -> gitModel.onPromptReturned(cwd)
+        struct VtHarness {
+            GhosttyTerminal term = nullptr;
+            QString oscDirectory;
+            QString startDirectory;
+            GitPanelModel* gitModel = nullptr;
+            int promptCount = 0;
+            int pwdCount = 0;
+
+            QString workingDirectory() const {
+                return !oscDirectory.isEmpty() ? oscDirectory : startDirectory;
+            }
+
+            static void onPwd(GhosttyTerminal t, void* self) {
+                auto* h = static_cast<VtHarness*>(self);
+                GhosttyString s{};
+                if (ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_PWD, &s) != GHOSTTY_SUCCESS || !s.ptr || s.len == 0)
+                    return;
+                const QString url = QString::fromUtf8(reinterpret_cast<const char*>(s.ptr), qsizetype(s.len));
+                const QUrl parsed(url);
+                const QString path = parsed.scheme() == QLatin1String("file") ? parsed.path(QUrl::FullyDecoded) : QString();
+                if (path.isEmpty() || path == h->oscDirectory) return;
+                h->oscDirectory = path;
+                ++h->pwdCount;
+                if (h->gitModel) h->gitModel->setDirectory(h->workingDirectory());
+            }
+
+            static void onSemanticPrompt(GhosttyTerminal, void* self, const GhosttyTerminalSemanticPrompt* ev) {
+                auto* h = static_cast<VtHarness*>(self);
+                if (ev->kind == GHOSTTY_SEMANTIC_PROMPT_PROMPT_START ||
+                    ev->kind == GHOSTTY_SEMANTIC_PROMPT_COMMAND_END) {
+                    ++h->promptCount;
+                    if (h->gitModel) h->gitModel->onPromptReturned(h->workingDirectory());
+                }
+            }
+        };
+
+        GitPanelModel gitModel;
+        VtHarness vt;
+        vt.startDirectory = fakeHome;
+        vt.gitModel = &gitModel;
+        QCOMPARE(ghostty_terminal_new(nullptr, &vt.term, 120, 30), GHOSTTY_SUCCESS);
+        ghostty_terminal_set(vt.term, GHOSTTY_TERMINAL_OPT_USERDATA, &vt);
+        ghostty_terminal_set(vt.term, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, (const void*)&VtHarness::onPwd);
+        ghostty_terminal_set(vt.term, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, (const void*)&VtHarness::onSemanticPrompt);
+
+        DaemonPty pty;
+        pty.setServerPrepare(true);
+        const auto cleanup = qScopeGuard([&] {
+            if (vt.term) ghostty_terminal_free(vt.term);
+            WorkspaceBackend::setCurrent(nullptr);
+            backend.stop();
+            pty.closeSession();
+            control.detach();
+            DaemonPty::setRemoteTransport(nullptr);
+            transport.stop();
+            daemon.terminate();
+            if (!daemon.waitForFinished(3000)) {
+                daemon.kill();
+                daemon.waitForFinished(2000);
+            }
+        });
+
+        QByteArray rawOut;
+        connect(&pty, &PtyBackend::output, this, [&](const QByteArray& chunk) {
+            rawOut.append(chunk);
+            ghostty_terminal_vt_write(vt.term, reinterpret_cast<const uint8_t*>(chunk.constData()),
+                                      size_t(chunk.size()));
+        });
+
+        // Start default interactive shell via serverPrepare in fakeHome.
+        QVERIFY2(pty.start(QString(), {}, fakeHome, {}, 120, 30, 0, 0), qPrintable(pty.lastError()));
+        gitModel.setDirectory(vt.workingDirectory());
+        gitModel.setPanelVisible(true);
+
+        // Wait for initial shell prompt (OSC 7 + OSC 133;A).
+        QTRY_VERIFY2_WITH_TIMEOUT(vt.promptCount >= 1 && vt.pwdCount >= 1,
+                                  qPrintable(QStringLiteral("shell integration did not emit OSC 7/133; promptCount=%1 pwdCount=%2 out=%3")
+                                                 .arg(vt.promptCount)
+                                                 .arg(vt.pwdCount)
+                                                 .arg(QString::fromUtf8(rawOut))),
+                                  5000);
+
+        // Step 1: Create ~/gittest with staged files a and b.
+        pty.write("mkdir ~/gittest && cd ~/gittest && git init && touch a b && git add a b\n");
+
+        const QString canonHome = QFileInfo(fakeHome).canonicalFilePath();
+        const QString canonRepo1 = canonHome + QStringLiteral("/gittest");
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.repositoryRoot(), canonRepo1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.stagedCount(), 2, 5000);
+
+        // Step 2: Run the exact user one-liner from inside ~/gittest.
+        pty.write("mkdir ~/gittest2 && cd ~/gittest2 && git init\n");
+        const QString canonRepo2 = canonHome + QStringLiteral("/gittest2");
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.repositoryRoot(), canonRepo2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(gitModel.files().isEmpty() && gitModel.stagedCount() == 0, 5000);
+
+        // Step 3: cd back to cached ~/gittest -> panel switches cleanly (in-flight
+        // 133;D resolve for ~/gittest2 must not overwrite the cached hit).
+        pty.write("cd ~/gittest\n");
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.repositoryRoot(), canonRepo1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(gitModel.stagedCount(), 2, 5000);
+
+        // Step 4: cd into a non-repo folder -> panel clears to 'not a repository'.
+        pty.write("mkdir ~/nonrepo && cd ~/nonrepo\n");
+        QTRY_VERIFY_WITH_TIMEOUT(gitModel.repositoryRoot().isEmpty(), 5000);
+        QVERIFY(gitModel.files().isEmpty());
+        QCOMPARE(gitModel.stagedCount(), 0);
     }
 };
 

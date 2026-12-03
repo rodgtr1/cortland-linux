@@ -1,4 +1,7 @@
 #include "worktrees.h"
+#ifndef CORTLANDD_DAEMON
+#include "workspacebackend.h"
+#endif
 
 #include <QCoreApplication>
 
@@ -26,6 +29,17 @@ struct Git {
 };
 
 Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 60 * 1000) {
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        if (!b->isConnected()) return {false, {}, b->disconnectedMessage(QStringLiteral("run git"))};
+        git::RunOptions opts;
+        opts.timeoutMs = timeoutMs;
+        const git::ProcessResult r = b->runGit(directory, QStringList{"-c", "color.ui=never", "-c", "core.fsmonitor=false"} + args, opts);
+        if (!r.started) return {false, {}, r.startError.isEmpty() ? QStringLiteral("git failed to start") : r.startError};
+        if (r.timedOut) return {false, {}, QStringLiteral("git timed out")};
+        return {r.exitCode == 0, r.out(), r.err()};
+    }
+#endif
     QProcess p;
     p.setWorkingDirectory(directory);
     // Plain, untranslated output, and never a prompt that would hang us.
@@ -55,6 +69,9 @@ QStringList untracked(const QString& root, const QString& excludeArg) {
 // `claude --worktree`, copy those a .worktreeinclude at the repo root names,
 // but only ones git ignores, so tracked files are never duplicated.
 void copyIncluded(const QString& root, const QString& worktreePath) {
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) return;
+#endif
     const QString includeFile = root + "/.worktreeinclude";
     if (!QFileInfo::exists(includeFile)) return;
     const QStringList matched = untracked(root, "--exclude-from=" + includeFile);
@@ -78,7 +95,14 @@ QString trimmedOr(const QString& s, const QString& fallback) {
 } // namespace
 
 QString repositoryRoot(const QString& directory) {
-    if (directory.isEmpty() || !QFileInfo(directory).isDir()) return {};
+    if (directory.isEmpty()) return {};
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        const Git g = git(directory, {"rev-parse", "--show-toplevel"}, 10000);
+        return g.ok ? g.out.trimmed() : QString();
+    }
+#endif
+    if (!QFileInfo(directory).isDir()) return {};
     const Git g = git(directory, {"rev-parse", "--show-toplevel"}, 10000);
     return g.ok ? g.out.trimmed() : QString();
 }
@@ -497,6 +521,48 @@ QString removeMessage(const QString& name, const std::optional<StatusSummary>& s
 
 // --- model --------------------------------------------------------------------------------
 
+WorktreeModel::WorktreeModel(QObject* parent) : QObject(parent) {
+#ifndef CORTLANDD_DAEMON
+    connectToBackend();
+    connect(WorkspaceBackend::notifier(), &WorkspaceBackendNotifier::currentChanged, this, [this] {
+        connectToBackend();
+        emit changed();
+    });
+#endif
+}
+
+void WorktreeModel::connectToBackend() {
+#ifndef CORTLANDD_DAEMON
+    disconnect(m_backendReconnectConn);
+    disconnect(m_backendGitMissingConn);
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        m_backendGitMissingConn = connect(b, &WorkspaceBackend::gitMissingChanged, this, [this, b] {
+            if (b->gitMissing()) {
+                m_root.clear();
+                m_items.clear();
+                clearMessage();
+                emit changed();
+            } else {
+                emit changed();
+                if (!m_directory.isEmpty()) refresh(m_directory);
+            }
+        });
+        m_backendReconnectConn = connect(b, &WorkspaceBackend::reconnected, this, [this] {
+            if (!m_directory.isEmpty()) refresh(m_directory);
+        });
+    }
+#endif
+}
+
+QString WorktreeModel::gitMissingMessage() const {
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        return b->gitMissingMessage();
+    }
+#endif
+    return {};
+}
+
 template <typename Work, typename Done>
 void WorktreeModel::runInBackground(Work work, Done done, const QString& activity) {
     ++m_busy;
@@ -526,6 +592,18 @@ void WorktreeModel::clearMessage() { setMessage({}, {}); }
 
 void WorktreeModel::refresh(const QString& directory) {
     if (!directory.isEmpty()) m_directory = directory;
+#ifndef CORTLANDD_DAEMON
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        b->recheckToolsAsync();
+        if (b->gitMissing()) {
+            m_root.clear();
+            m_items.clear();
+            clearMessage();
+            emit changed();
+            return;
+        }
+    }
+#endif
     const QString dir = m_directory;
     struct Listing {
         QString root;

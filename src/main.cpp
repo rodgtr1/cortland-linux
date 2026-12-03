@@ -35,6 +35,7 @@
 #include "daemonpty.h"
 #include "remoteinstaller.h"
 #include "remotetransport.h"
+#include "remoteworkspacebackend.h"
 #include "desktop.h"
 #include "droppaths.h"
 #include "editor/editordocument.h"
@@ -711,6 +712,20 @@ int main(int argc, char* argv[]) {
     launch["daemonCheck"] = daemonCheck;
 
     // Declared before the engine so it outlives every binding that reads it.
+    std::unique_ptr<RemoteWorkspaceBackend> remoteWorkspace;
+    auto bindRemoteWorkspace = [&] {
+        if (!isRemote || !remoteTransport) return;
+        const bool fsSup = daemonControl.hasCapability(QStringLiteral("fs"));
+        if (!remoteWorkspace) {
+            remoteWorkspace = std::make_unique<RemoteWorkspaceBackend>(remoteTransport.get(), fsSup);
+            WorkspaceBackend::setCurrent(remoteWorkspace.get());
+        }
+        remoteWorkspace->applyCapabilities(daemonControl.capabilities(), daemonControl.tools());
+    };
+    if (isRemote && remoteTransport && daemonOwnsControl) {
+        bindRemoteWorkspace();
+    }
+
     WorktreeModel worktreeModel;
     GitPanelModel gitModel;
     FileTreeModel fileTree;
@@ -722,6 +737,11 @@ int main(int argc, char* argv[]) {
     RemoteHelper remoteHelper(remoteTransport.get(), &config);
     if (isRemote) {
         remoteHelper.setRemoteMode(remoteSpec, remoteIsManaged);
+        remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &remoteHelper, [&](const QJsonObject&) {
+            bindRemoteWorkspace();
+            remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
+        });
         if (!remotePathNotice.isEmpty()) remoteHelper.setExtraNotice(remotePathNotice);
         if (remotePendingConsent) {
             remoteHelper.setPendingConsent(
@@ -737,6 +757,8 @@ int main(int argc, char* argv[]) {
                     remoteHelper.setTransport(remoteTransport.get());
                     if (daemonControl.attach(QString(), QString(), desk.sessionAutoApprove(), 5000)) {
                         attachDaemonControlUi();
+                        bindRemoteWorkspace();
+                        remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
                     }
                     return true;
                 });
@@ -800,6 +822,9 @@ int main(int argc, char* argv[]) {
         new ScriptRunner(window, QString::fromUtf8(f.readAll()).split('\n'));
     }
     const int rc = app.exec();
+    WorkspaceBackend::setCurrent(nullptr);
+    if (remoteWorkspace) remoteWorkspace->stop();
+    remoteWorkspace.reset();
     daemonControl.detach();
     DaemonPty::setRemoteTransport(nullptr);
     if (remoteTransport) remoteTransport->stop();

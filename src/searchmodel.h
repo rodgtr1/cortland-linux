@@ -1,49 +1,17 @@
 #pragma once
 
+#include "searchcore.h"
+
 #include <QAbstractListModel>
 #include <QPointer>
 #include <QProcess>
 #include <QTimer>
 #include <QVector>
 
-#include <optional>
+#include <atomic>
+#include <memory>
 
-// The Search sidebar, as on the Mac: a fixed-string search of the project
-// with ripgrep (grep when it's missing), one row per file with its first
-// match. Runs stop at 1000 matches or after 8 seconds, and the status line
-// says so, so a cut-short search never reads as a complete one.
-namespace search {
-
-struct Match {
-    QString path;
-    int line = 0;
-    // Where the match starts in `text`, in characters, and its length.
-    int start = 0;
-    int length = 0;
-    QString text;
-};
-
-struct FileResult {
-    QString path;
-    QVector<Match> matches;
-};
-
-enum class Outcome { Complete, CappedAtLimit, StoppedByTimeout, Failed };
-
-constexpr int kMaxResults = 1000;
-constexpr int kTimeoutMs = 8000;
-constexpr int kDebounceMs = 200;
-
-// One line of `rg --json`; nothing unless it is a match.
-std::optional<Match> parseRipgrepLine(const QByteArray& line);
-// One line of `grep -n` output (`path:line:text`).
-std::optional<Match> parseGrepLine(const QByteArray& line, const QString& query);
-// Matches grouped by file, files in path order, matches by line.
-QVector<FileResult> group(const QVector<Match>& matches);
-// The status line under the field.
-QString summary(int fileCount, int matchCount, Outcome outcome);
-
-}  // namespace search
+class WorkspaceBackend;
 
 class SearchModel : public QAbstractListModel {
     Q_OBJECT
@@ -71,7 +39,7 @@ public:
     // Searches 200ms after the last keystroke; empty clears the results.
     void setQuery(const QString& query);
     QString status() const { return m_status; }
-    bool searching() const { return m_process != nullptr; }
+    bool searching() const { return m_process != nullptr || m_remoteSearching; }
 
     // Runs the current query now, skipping the debounce (tests, Enter).
     Q_INVOKABLE void searchNow();
@@ -82,6 +50,10 @@ public:
         m_program = program;
         m_programIsRipgrep = ripgrep;
     }
+
+    // Optional override for tests; defaults to WorkspaceBackend::current().
+    void setBackend(WorkspaceBackend* backend) { m_backend = backend; }
+    WorkspaceBackend* backend() const;
 
 signals:
     void directoryChanged();
@@ -115,4 +87,9 @@ private:
     bool m_timedOut = false;
     QTimer m_debounce;
     QTimer m_timeout;
+
+    WorkspaceBackend* m_backend = nullptr;
+    bool m_remoteSearching = false;
+    quint64 m_remoteGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_remoteCancel;
 };

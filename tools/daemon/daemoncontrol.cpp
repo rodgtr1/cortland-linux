@@ -17,6 +17,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QTimeZone>
 #include <QTimer>
 #include <QUuid>
@@ -177,7 +178,7 @@ bool DaemonServer::startControlSockets() {
         return false;
     }
     if (!m_config) {
-        m_config = new Config(m_configPath, this);
+        m_config = new Config(m_configPath, this, /*createIfMissing=*/!m_remoteManaged);
         connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
         applyConfig();
     }
@@ -298,13 +299,25 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     reloadOpenTasksFromSessions();
 
-    client->sendJson(FrameType::WindowAttachAck, {
+    QJsonObject ack{
         {QStringLiteral("ok"), true},
         {QStringLiteral("ownsControlSocket"), m_controlServer != nullptr},
         {QStringLiteral("controlSocketPath"), m_controlSocketPath},
         {QStringLiteral("windowToken"), m_windowToken},
         {QStringLiteral("snapshot"), buildStateSnapshot()},
-    });
+    };
+    if (!m_disableFsCapabilities) {
+        const bool hasGit = !QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty();
+        const bool hasRg = !QStandardPaths::findExecutable(QStringLiteral("rg")).isEmpty();
+        QJsonArray caps{QStringLiteral("fs"), QStringLiteral("search"), QStringLiteral("watch")};
+        if (hasGit) caps.append(QStringLiteral("git"));
+        ack[QStringLiteral("capabilities")] = caps;
+        ack[QStringLiteral("tools")] = QJsonObject{
+            {QStringLiteral("git"), hasGit},
+            {QStringLiteral("rg"), hasRg},
+        };
+    }
+    client->sendJson(FrameType::WindowAttachAck, ack);
 }
 
 void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& payload) {

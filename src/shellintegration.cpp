@@ -337,10 +337,49 @@ QString shim(const char* name, const char* body) {
            QString::fromUtf8(kShimPreamble) + QString::fromUtf8(body);
 }
 
+QString g_baseDirectoryOverride;
+
+QString shellSingleQuote(const QString& s) {
+    QString out = s;
+    out.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+    return QLatin1Char('\'') + out + QLatin1Char('\'');
+}
+
+QString bashRcScript(const QString& dir) {
+    if (g_baseDirectoryOverride.isEmpty()) return QString::fromUtf8(kBashRc);
+    return QStringLiteral("# Cortland: loads your ~/.bashrc, then Cortland's shell integration.\n"
+                          "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n"
+                          ". %1\n")
+        .arg(shellSingleQuote(dir + QStringLiteral("/cortland.bash")));
+}
+
+QString zshEnvScript(const QString& dir) {
+    if (g_baseDirectoryOverride.isEmpty()) return QString::fromUtf8(kZshEnv);
+    return QStringLiteral("# Cortland: restores your ZDOTDIR, then loads your .zshenv.\n"
+                          "if [[ -n \"$CORTLAND_USER_ZDOTDIR\" ]]; then\n"
+                          "    ZDOTDIR=\"$CORTLAND_USER_ZDOTDIR\"\n"
+                          "else\n"
+                          "    unset ZDOTDIR\n"
+                          "fi\n"
+                          "unset CORTLAND_USER_ZDOTDIR\n"
+                          "[[ -f \"${ZDOTDIR:-$HOME}/.zshenv\" ]] && source \"${ZDOTDIR:-$HOME}/.zshenv\"\n"
+                          "[[ -o interactive ]] && source %1\n")
+        .arg(shellSingleQuote(dir + QStringLiteral("/cortland.zsh")));
+}
+
 } // namespace
 
-QString directory() { return QDir::homePath() + "/.config/cortland/shell-integration"; }
-QString shimDirectory() { return QDir::homePath() + "/.config/cortland/shims"; }
+QString baseDirectory() {
+    if (!g_baseDirectoryOverride.isEmpty()) return g_baseDirectoryOverride;
+    return QDir::homePath() + QStringLiteral("/.config/cortland");
+}
+
+void setBaseDirectory(const QString& dir) {
+    g_baseDirectoryOverride = dir.isEmpty() ? QString() : QDir::cleanPath(dir);
+}
+
+QString directory() { return baseDirectory() + QStringLiteral("/shell-integration"); }
+QString shimDirectory() { return baseDirectory() + QStringLiteral("/shims"); }
 
 QString bashScript() { return QString::fromUtf8(kBash) + QString::fromUtf8(kWrappers); }
 QString zshScript() { return QString::fromUtf8(kZsh) + QString::fromUtf8(kWrappers); }
@@ -350,8 +389,8 @@ void install() {
     QDir().mkpath(dir + "/zsh");
     writeFile(dir + "/cortland.bash", bashScript());
     writeFile(dir + "/cortland.zsh", zshScript());
-    writeFile(dir + "/bashrc", QString::fromUtf8(kBashRc));
-    writeFile(dir + "/zsh/.zshenv", QString::fromUtf8(kZshEnv));
+    writeFile(dir + "/bashrc", bashRcScript(dir));
+    writeFile(dir + "/zsh/.zshenv", zshEnvScript(dir));
     QDir().mkpath(shimDirectory());
     writeFile(shimDirectory() + "/claude", shim("claude", kClaudeShim), true);
     writeFile(shimDirectory() + "/codex", shim("codex", kCodexShim), true);

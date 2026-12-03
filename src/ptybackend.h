@@ -32,6 +32,11 @@ public:
     virtual QString sessionId() const { return {}; }
     virtual bool isDaemonBacked() const { return false; }
 
+    // True while replaying buffered output on attach/reattach (between Attach
+    // and ReplayDone, bounded by a safety timeout). Terminal-generated replies
+    // to replayed queries must not be written back to the PTY while true.
+    virtual bool isReplaying() const { return false; }
+
     // Explicitly terminates the underlying session (called when a pane or tab
     // is closed by the user, or on quit when keep_running_on_quit is false).
     // Destroying a DaemonPty without calling closeSession() only detaches.

@@ -41,6 +41,12 @@ public:
     bool timedOut() const { return m_timedOut; }
     QString windowToken() const { return m_windowToken; }
     void setWindowToken(const QString& token) { m_windowToken = token; }
+    QStringList capabilities() const { return m_capabilities; }
+    bool hasCapability(const QString& cap) const { return m_capabilities.contains(cap); }
+    QJsonObject tools() const { return m_tools; }
+    bool hasTool(const QString& name, bool defaultValue = true) const {
+        return m_tools.contains(name) ? m_tools.value(name).toBool(defaultValue) : defaultValue;
+    }
     QJsonObject snapshot() const { return m_snapshot; }
     QString lastError() const { return m_lastError; }
 
@@ -110,6 +116,8 @@ private:
     QString m_daemonSocketPath;
     QString m_controlSocketPath;
     QString m_windowToken;
+    QStringList m_capabilities;
+    QJsonObject m_tools;
     QString m_lastError;
     QJsonObject m_snapshot;
     QByteArray m_inbuf;

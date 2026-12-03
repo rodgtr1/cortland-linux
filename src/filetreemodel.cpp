@@ -1,6 +1,7 @@
 #include "filetreemodel.h"
 
 #include "gitservice.h"
+#include "workspacebackend.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -23,34 +24,32 @@ bool isIgnored(const IgnoredSet& ignored, const QString& relative) {
     return false;
 }
 
-std::optional<IgnoredSet> loadIgnored(const QString& root) {
+std::optional<IgnoredSet> loadIgnored(const QString& root, WorkspaceBackend* backend) {
+    WorkspaceBackend* b = backend ? backend : WorkspaceBackend::current();
     git::RunOptions options;
     options.optionalLocks = false;
     const git::ProcessResult r =
-        git::runGit(root, {"ls-files", "--ignored", "--exclude-standard", "--others", "--directory"}, options);
+        b->runGit(root, {"ls-files", "--ignored", "--exclude-standard", "--others", "--directory"}, options);
     if (!r.succeeded()) return std::nullopt;
     IgnoredSet out;
     for (const QString& line : r.out().split('\n', Qt::SkipEmptyParts)) out.insert(line);
     return out;
 }
 
-QVector<Entry> scan(const QString& directory, const QString& root, bool showHidden, const IgnoredSet& ignored) {
+QVector<Entry> scan(const QString& directory, const QString& root, bool showHidden, const IgnoredSet& ignored,
+                    WorkspaceBackend* backend) {
+    WorkspaceBackend* b = backend ? backend : WorkspaceBackend::current();
     QVector<Entry> out;
-    const QDir dir(directory);
-    // isDir() follows links, so a link to a folder opens like one; a broken
-    // link is a file.
-    const QFileInfoList infos =
-        dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System, QDir::NoSort);
-    out.reserve(infos.size());
-    const QString prefix = directory.endsWith('/') ? directory : directory + '/';
+    const workspace::ListDirResult listed = b->listDir(root, directory, showHidden);
+    if (!listed.ok) return out;
+    out.reserve(listed.entries.size());
     const int rootLength = root.endsWith('/') ? int(root.size()) : int(root.size()) + 1;
-    for (const QFileInfo& info : infos) {
+    for (const workspace::DirEntry& info : listed.entries) {
         Entry e;
-        e.name = info.fileName();
-        // In the tree's own path space, not the link's target.
-        e.path = prefix + e.name;
-        e.directory = info.isDir();
-        e.hidden = e.name.startsWith('.');
+        e.name = info.name;
+        e.path = info.path;
+        e.directory = info.isDir;
+        e.hidden = info.isHidden;
         if (e.hidden && !showHidden) continue;
         if (e.path.startsWith(root) && e.path.size() > rootLength)
             e.ignored = isIgnored(ignored, e.path.mid(rootLength));
@@ -65,11 +64,13 @@ QVector<Entry> scan(const QString& directory, const QString& root, bool showHidd
     return out;
 }
 
-QVector<Row> build(const QString& root, const QSet<QString>& expanded, bool showHidden, const IgnoredSet& ignored) {
+QVector<Row> build(const QString& root, const QSet<QString>& expanded, bool showHidden, const IgnoredSet& ignored,
+                   WorkspaceBackend* backend) {
+    WorkspaceBackend* b = backend ? backend : WorkspaceBackend::current();
     QVector<Row> rows;
     // The depth cap stops a loop of links someone kept opening.
     std::function<void(const QString&, int)> add = [&](const QString& dir, int depth) {
-        for (Entry& e : scan(dir, root, showHidden, ignored)) {
+        for (Entry& e : scan(dir, root, showHidden, ignored, b)) {
             const bool open = e.directory && depth < 64 && expanded.contains(e.path);
             const QString path = e.path;
             rows.push_back({std::move(e), depth, open});
@@ -103,9 +104,37 @@ FileTreeModel::FileTreeModel(QObject* parent) : QAbstractListModel(parent) {
     });
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &FileTreeModel::fileEvent);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &FileTreeModel::fileEvent);
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        connect(b, &WorkspaceBackend::reconnected, this, [this] {
+            if (!m_root.isEmpty()) requestBuild(true);
+        });
+    }
 }
 
-FileTreeModel::~FileTreeModel() { m_pool.waitForDone(); }
+FileTreeModel::~FileTreeModel() {
+    if (m_remoteWatchId != 0) {
+        backend()->removeWatch(m_remoteWatchId);
+        m_remoteWatchId = 0;
+    }
+    m_pool.waitForDone();
+}
+
+void FileTreeModel::setBackend(WorkspaceBackend* b) {
+    if (m_remoteWatchId != 0) {
+        backend()->removeWatch(m_remoteWatchId);
+        m_remoteWatchId = 0;
+    }
+    m_backend = b;
+    if (m_backend && m_backend->isRemote()) {
+        connect(m_backend, &WorkspaceBackend::reconnected, this, [this] {
+            if (!m_root.isEmpty()) requestBuild(true);
+        });
+    }
+}
+
+WorkspaceBackend* FileTreeModel::backend() const {
+    return m_backend ? m_backend : WorkspaceBackend::current();
+}
 
 int FileTreeModel::rowCount(const QModelIndex& parent) const { return parent.isValid() ? 0 : int(m_rows.size()); }
 
@@ -171,7 +200,15 @@ void FileTreeModel::setDirectory(const QString& directory) {
         if (!repo.isEmpty()) m_rootCache.insert(directory, repo);
         if (generation == m_resolveGeneration) setRoot(repo.isEmpty() ? directory : repo);
     });
-    watcher->setFuture(QtConcurrent::run([directory] { return git::Service().repositoryRoot(directory); }));
+    WorkspaceBackend* b = backend();
+    watcher->setFuture(QtConcurrent::run([directory, b] {
+        if (!b->isRemote()) return git::Service().repositoryRoot(directory);
+        git::RunOptions opts;
+        opts.optionalLocks = false;
+        opts.timeoutMs = 10000;
+        const git::ProcessResult r = b->runGit(directory, {"rev-parse", "--show-toplevel"}, opts);
+        return r.succeeded() ? r.out().trimmed() : QString();
+    }));
 }
 
 void FileTreeModel::setRoot(const QString& root) {
@@ -314,22 +351,34 @@ void FileTreeModel::startBuild() {
         watcher->deleteLater();
         land(generation, result);
     });
+    WorkspaceBackend* b = backend();
     watcher->setFuture(QtConcurrent::run(&m_pool, [=] {
         Result r;
         r.root = root;
+        if (b->isRemote() && !b->isConnected()) {
+            r.disconnected = true;
+            return r;
+        }
         filetree::IgnoredSet set = ignored;
         if (reload) {
             r.reloaded = true;
-            r.ignored = filetree::loadIgnored(root);
+            r.ignored = filetree::loadIgnored(root, b);
             set = r.ignored.value_or(filetree::IgnoredSet{});
         }
-        r.rows = filetree::build(root, expanded, showHidden, set);
+        r.rows = filetree::build(root, expanded, showHidden, set, b);
+        if (b->isRemote() && !b->isConnected()) r.disconnected = true;
         return r;
     }));
 }
 
 void FileTreeModel::land(int generation, const Result& result) {
     m_building = false;
+    if (result.disconnected) {
+        // Keep the last known tree visible as a read-only stale view while disconnected.
+        m_stale = true;
+        setLoading(false);
+        return;
+    }
     // A fresh ignore list is kept even from a build that was overtaken, as
     // long as it is for this root.
     if (result.reloaded && result.root == m_root) {
@@ -403,6 +452,21 @@ void FileTreeModel::tryReveal() {
 // rebuilds the tree. A file's contents changing doesn't, which is what an
 // agent mostly does. The home folder and `/` aren't watched, as on the Mac.
 void FileTreeModel::updateWatches() {
+    WorkspaceBackend* b = backend();
+    if (b->isRemote()) {
+        if (m_remoteWatchId != 0) {
+            b->removeWatch(m_remoteWatchId);
+            m_remoteWatchId = 0;
+        }
+        if (m_root.isEmpty() || m_root == QLatin1String("/")) return;
+        QStringList dirs;
+        dirs << m_root;
+        for (const filetree::Row& r : std::as_const(m_rows))
+            if (r.expanded) dirs << r.entry.path;
+        m_remoteWatchId = b->addWatch(workspace::WatchKind::Dir, m_root, dirs,
+                                      [this](const QStringList&) { fileEvent({}); });
+        return;
+    }
     QStringList dirs, files;
     if (!m_root.isEmpty() && m_root != QDir::homePath() && m_root != "/") {
         dirs << m_root;

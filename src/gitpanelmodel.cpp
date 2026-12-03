@@ -1,4 +1,5 @@
 #include "gitpanelmodel.h"
+#include "workspacebackend.h"
 #include "worktrees.h"
 
 #include <QDir>
@@ -46,6 +47,50 @@ GitPanelModel::GitPanelModel(QObject* parent, git::Service service)
     connect(&m_watcher, &gitwatch::RepositoryWatcher::changed, this, [this] {
         if (!m_watcherSuppressed) watcherFired();
     });
+    connectToBackend();
+    connect(WorkspaceBackend::notifier(), &WorkspaceBackendNotifier::currentChanged, this, [this] {
+        connectToBackend();
+        emit changed();
+    });
+}
+
+void GitPanelModel::connectToBackend() {
+    disconnect(m_backendReconnectConn);
+    disconnect(m_backendGitMissingConn);
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+        m_backendReconnectConn = connect(b, &WorkspaceBackend::reconnected, this, [this] {
+            m_rootCache.clear();
+            if (!m_root.isEmpty()) {
+                watcherFired();
+            } else if (!m_directory.isEmpty()) {
+                const QString dir = m_directory;
+                m_directory.clear();
+                setDirectory(dir);
+            }
+        });
+        m_backendGitMissingConn = connect(b, &WorkspaceBackend::gitMissingChanged, this, [this, b] {
+            if (b->gitMissing()) {
+                m_rootCache.clear();
+                m_root.clear();
+                ++m_generation;
+                m_state = git::RepositoryState{};
+                m_error.clear();
+                m_stale = false;
+                m_watcher.stop();
+                m_fallback.stop();
+                setLoading(false);
+                emit changed();
+            } else {
+                m_rootCache.clear();
+                emit changed();
+                if (!m_directory.isEmpty()) {
+                    const QString dir = m_directory;
+                    m_directory.clear();
+                    setDirectory(dir);
+                }
+            }
+        });
+    }
 }
 
 // --- properties ----------------------------------------------------------------------------
@@ -89,6 +134,13 @@ int GitPanelModel::stagedCount() const {
     return n;
 }
 
+QString GitPanelModel::gitMissingMessage() const {
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        return b->gitMissingMessage();
+    }
+    return {};
+}
+
 QString GitPanelModel::displayOutput(const QString& output) {
     QStringList lines = output.split('\n');
     for (QString& line : lines) {
@@ -121,31 +173,63 @@ void GitPanelModel::setPanelVisible(bool visible) {
     if (visible == m_panelVisible) return;
     m_panelVisible = visible;
     emit panelVisibleChanged();
-    if (visible && m_stale) requestRefresh();
+    if (visible) {
+        if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
+            b->recheckToolsAsync();
+        }
+        if (m_stale) requestRefresh();
+        else if (m_root.isEmpty() && !m_directory.isEmpty()) resolveDirectory(m_directory, /*bypassCache=*/true);
+    }
 }
 
 // --- following the focused pane ------------------------------------------------------------
 
-void GitPanelModel::setDirectory(const QString& directory) {
-    if (directory.isEmpty() || directory == m_directory) return;
-    m_directory = directory;
-    const int generation = ++m_resolveGeneration;
-    // Every prompt re-reports the working directory, so a known directory
-    // never forks another `git rev-parse`.
-    const auto cached = m_rootCache.constFind(directory);
-    if (cached != m_rootCache.constEnd()) {
-        rootResolved(directory, *cached);
+void GitPanelModel::resolveDirectory(const QString& directory, bool bypassCache) {
+    if (directory.isEmpty()) return;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        ++m_resolveGeneration;
+        rootResolved(directory, {});
+        emit changed();
         return;
     }
+    // Every prompt re-reports the working directory, so a known directory
+    // never forks another `git rev-parse` unless explicitly re-checked.
+    if (!bypassCache) {
+        const auto cached = m_rootCache.constFind(directory);
+        if (cached != m_rootCache.constEnd()) {
+            ++m_resolveGeneration;
+            rootResolved(directory, *cached);
+            return;
+        }
+    }
+    const int generation = ++m_resolveGeneration;
     const git::Service service = m_service;
     inBackground(
         this, [service, directory] { return service.repositoryRoot(directory); },
         [this, generation, directory](const QString& root) {
             // Only a repository is remembered: a directory that becomes one
-            // later (`git init`) is found by the next refresh.
+            // later (`git init`) is found by the next refresh or prompt return.
             if (!root.isEmpty()) m_rootCache.insert(directory, root);
+            else m_rootCache.remove(directory);
             if (generation == m_resolveGeneration) rootResolved(directory, root);
         });
+}
+
+void GitPanelModel::setDirectory(const QString& directory) {
+    if (directory.isEmpty() || directory == m_directory) return;
+    m_directory = directory;
+    resolveDirectory(directory, /*bypassCache=*/false);
+}
+
+void GitPanelModel::onPromptReturned(const QString& directory) {
+    const QString target = directory.isEmpty() ? m_directory : directory;
+    if (!target.isEmpty() && target != m_directory) m_directory = target;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        b->recheckToolsAsync();
+        return;
+    }
+    if (m_directory.isEmpty()) return;
+    resolveDirectory(m_directory, /*bypassCache=*/true);
 }
 
 void GitPanelModel::rootResolved(const QString& directory, const QString& root) {
@@ -171,11 +255,14 @@ void GitPanelModel::rootResolved(const QString& directory, const QString& root) 
 // --- refreshing ----------------------------------------------------------------------------
 
 void GitPanelModel::refresh() {
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        b->recheckToolsAsync();
+        emit changed();
+        return;
+    }
     if (m_root.isEmpty()) {
         // The directory may have become a repository since it was checked.
-        const QString dir = m_directory;
-        m_directory.clear();
-        setDirectory(dir);
+        resolveDirectory(m_directory, /*bypassCache=*/true);
         return;
     }
     requestRefresh();
@@ -191,6 +278,13 @@ void GitPanelModel::watcherFired() {
 
 void GitPanelModel::requestRefresh() {
     if (m_root.isEmpty()) return;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
+        m_watcher.stop();
+        m_fallback.stop();
+        setLoading(false);
+        emit changed();
+        return;
+    }
     m_stale = false;
     if (m_inFlight) {
         m_againWhenDone = true;
@@ -219,6 +313,12 @@ void GitPanelModel::applyState(const git::Result<git::RepositoryState>& result) 
     if (result.ok()) {
         m_state = *result;
         m_error.clear();
+    } else if (result.error.kind == git::Error::GitNotInstalled) {
+        m_root.clear();
+        m_state = git::RepositoryState{};
+        m_error.clear();
+        m_watcher.stop();
+        m_fallback.stop();
     } else if (result.error.kind == git::Error::GitFailed) {
         // git ran and refused (the repository was just deleted): show it as
         // empty, as the Mac app does, rather than an error.
@@ -257,6 +357,10 @@ const git::StatusEntry* GitPanelModel::entry(const QString& path) const {
 void GitPanelModel::runMutation(const QString& title, std::function<git::VoidResult()> work,
                                 std::function<void()> onSuccess) {
     if (m_root.isEmpty()) return;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && !b->isConnected()) {
+        emit operationFinished(title, false, b->disconnectedMessage(title.toLower()));
+        return;
+    }
     beginMutation();
     const QString root = m_root;
     inBackground(this, std::move(work), [this, title, root, onSuccess](const git::VoidResult& r) {
@@ -331,6 +435,10 @@ void GitPanelModel::discard(const QString& path) {
 void GitPanelModel::runUserOperation(const QString& name, const QString& title,
                                      std::function<git::Result<QString>()> work, std::function<void()> onSuccess) {
     if (m_root.isEmpty() || !m_operation.isEmpty()) return;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && !b->isConnected()) {
+        emit operationFinished(title, false, b->disconnectedMessage(title.toLower()));
+        return;
+    }
     setOperation(name);
     beginMutation();
     const QString root = m_root;

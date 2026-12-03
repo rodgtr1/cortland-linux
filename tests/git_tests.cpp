@@ -17,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -33,6 +34,7 @@
 #include "gitwatch.h"
 #include "links.h"
 #include "mergeconflicts.h"
+#include "workspacebackend.h"
 #include "palette.h"
 #include "reviewcomments.h"
 #include "searchmodel.h"
@@ -903,6 +905,41 @@ private slots:
         m.setDirectory(plain.path());
         QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), QString(), 5000);
         QCOMPARE(m.files().size(), 0);
+    }
+
+    void panelModelCachedDirectoryCancelsInFlightPromptResolve() {
+        Repo r1;
+        Repo r2;
+        auto slowR1 = std::make_shared<std::atomic<bool>>(false);
+        auto r1Finished = std::make_shared<std::atomic<bool>>(false);
+        git::Service service([slowR1, r1Finished, p1 = r1.path](const QString& root, const QStringList& args,
+                                                                const git::RunOptions& opts) {
+            if (slowR1->load() && root == p1 && args.contains(QStringLiteral("--show-toplevel"))) {
+                QThread::msleep(150);
+                const auto res = git::runGit(root, args, opts);
+                r1Finished->store(true);
+                return res;
+            }
+            return git::runGit(root, args, opts);
+        });
+
+        GitPanelModel m(nullptr, service);
+        m.setPanelVisible(true);
+        // Prime cache for r2, then settle on r1.
+        m.setDirectory(r2.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), r2.path, 5000);
+        m.setDirectory(r1.path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.repositoryRoot(), r1.path, 5000);
+
+        // Simulate OSC 133;D firing with the old cwd (r1), immediately followed
+        // by OSC 7 moving to cached r2: the in-flight r1 resolve must be dropped.
+        slowR1->store(true);
+        m.onPromptReturned(r1.path);
+        m.setDirectory(r2.path);
+        QCOMPARE(m.repositoryRoot(), r2.path);
+        QTRY_VERIFY_WITH_TIMEOUT(r1Finished->load(), 5000);
+        QCoreApplication::processEvents();
+        QCOMPARE(m.repositoryRoot(), r2.path);
     }
 
     void panelModelStagesUnstagesAndDiscards() {
@@ -3779,6 +3816,91 @@ private slots:
         QCOMPARE(aliases, (QStringList{"alpha", "dup", "main"}));
         QCOMPARE(hosts[1].user, QString("first"));  // the first definition wins
         QVERIFY(sshhosts::load(h + "/nowhere").isEmpty());
+    }
+
+    void remoteBroadRootSearchMessageAndMissingGitChangesModel() {
+        // 1. Broad-root search messages: local unchanged, remote names the host.
+        QCOMPARE(search::broadRootKind(QStringLiteral("/home/alice"), QStringLiteral("/home/alice")),
+                 search::BroadRootKind::Home);
+        QCOMPARE(search::broadRootKind(QStringLiteral("/"), QStringLiteral("/home/alice")),
+                 search::BroadRootKind::Other);
+        QCOMPARE(search::broadRootKind(QStringLiteral("/home/alice/proj"), QStringLiteral("/home/alice")),
+                 search::BroadRootKind::None);
+        QCOMPARE(search::broadRootMessage(search::BroadRootKind::Home),
+                 QStringLiteral("Install ripgrep to search this folder"));
+        QCOMPARE(search::broadRootMessage(search::BroadRootKind::Home, QStringLiteral("devbox")),
+                 QStringLiteral("Install ripgrep on devbox to search your home folder"));
+        QCOMPARE(search::broadRootMessage(search::BroadRootKind::Other, QStringLiteral("devbox")),
+                 QStringLiteral("Install ripgrep on devbox to search this folder"));
+
+        // 2. ChangesModel shows one plain line 'git isn't installed on <host>' with no error spam or retry loop.
+        class MockNoGitBackend : public WorkspaceBackend {
+        public:
+            std::atomic<bool> missing{false};
+            std::atomic<int> gitCalls{0};
+
+            bool isRemote() const override { return true; }
+            bool isSupported() const override { return true; }
+            bool isConnected() const override { return true; }
+            QString hostName() const override { return QStringLiteral("devbox"); }
+            bool gitMissing() const override { return missing.load(std::memory_order_acquire); }
+
+            workspace::ListDirResult listDir(const QString&, const QString&, bool) override { return {}; }
+            workspace::StatResult stat(const QString&, const QString&, bool) override { return {}; }
+            workspace::ReadFileResult readFile(const QString&, const QString&, qint64, bool) override { return {}; }
+            workspace::WriteFileResult writeFile(const QString&, const QString&, const QByteArray&,
+                                                 const workspace::WriteConflictCheck&, bool) override {
+                return {};
+            }
+            workspace::SearchResult search(const QString&, const QString&, const QString&, int, int,
+                                           const std::shared_ptr<std::atomic<bool>>&, const QString&, bool) override {
+                return {};
+            }
+            git::ProcessResult runGit(const QString&, const QStringList&, const git::RunOptions&,
+                                      const std::shared_ptr<std::atomic<bool>>&) override {
+                git::ProcessResult r;
+                r.started = false;
+                r.gitMissing = true;
+                r.startError = gitMissingMessage();
+                if (!missing.exchange(true, std::memory_order_acq_rel)) {
+                    gitCalls.fetch_add(1, std::memory_order_relaxed);
+                    QMetaObject::invokeMethod(this, &WorkspaceBackend::gitMissingChanged, Qt::QueuedConnection);
+                }
+                return r;
+            }
+            workspace::HeadResult headAt(const QString&, const QString&) override { return {}; }
+            quint64 addWatch(workspace::WatchKind, const QString&, const QStringList&,
+                             std::function<void(const QStringList&)>) override {
+                return 0;
+            }
+            void removeWatch(quint64) override {}
+        };
+
+        MockNoGitBackend backend;
+        WorkspaceBackend::setCurrent(&backend);
+        const auto restore = qScopeGuard([] { WorkspaceBackend::setCurrent(nullptr); });
+
+        ChangesModel changes;
+        changes.setActive(true);
+        changes.setRepositoryRoot(QStringLiteral("/home/dev/proj"));
+        QTRY_COMPARE_WITH_TIMEOUT(changes.message(), QStringLiteral("git isn't installed on devbox"), 3000);
+        QVERIFY(changes.error().isEmpty());
+        QCOMPARE(changes.fileCount(), 0);
+        QCOMPARE(backend.gitCalls.load(), 1);
+
+        // Refreshing again does not trigger another git call while cached.
+        changes.refresh();
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.gitCalls.load(), 1);
+        QCOMPARE(changes.message(), QStringLiteral("git isn't installed on devbox"));
+        QVERIFY(changes.error().isEmpty());
+
+        // Outside any git repository (empty root) with gitMissing already known at attach,
+        // ChangesModel reports "git isn't installed on <host>" immediately with 0 git calls.
+        backend.gitCalls.store(0);
+        ChangesModel outsideRepo;
+        QCOMPARE(outsideRepo.message(), QStringLiteral("git isn't installed on devbox"));
+        QCOMPARE(backend.gitCalls.load(), 0);
     }
 };
 

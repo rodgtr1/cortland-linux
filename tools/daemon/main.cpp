@@ -2,9 +2,12 @@
 
 #include "daemonbridge.h"
 #include "daemonserver.h"
+#include "shellintegration.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QSocketNotifier>
 
 #include <csignal>
@@ -68,9 +71,12 @@ int main(int argc, char* argv[]) {
     QCommandLineOption takeoverDetachedOpt(
         QStringLiteral("takeover-detached"),
         QStringLiteral("Launch --takeover detached and wait until this build answers on --socket."));
+    QCommandLineOption remoteManagedOpt(
+        QStringLiteral("remote-managed"),
+        QStringLiteral("Keep shell integration and sockets inside ~/.local/share/cortland/remote/ and runtime dir."));
     parser.addOptions({socketOpt, idleOpt, replayOpt, exitedTtlOpt, takeoverOpt, controlSocketOpt, noControlSocketOpt,
                        configOpt, bridgeOpt, noLingerCheckOpt, buildIdOpt, sessionCountOpt, stopOpt,
-                       takeoverDetachedOpt});
+                       takeoverDetachedOpt, remoteManagedOpt});
     parser.process(app);
 
     if (parser.isSet(buildIdOpt)) {
@@ -83,16 +89,24 @@ int main(int argc, char* argv[]) {
     const bool customDaemonSock = !socketPath.isEmpty() && socketPath != defaultDaemonSock;
     if (socketPath.isEmpty()) socketPath = defaultDaemonSock;
 
+    const bool remoteManaged = parser.isSet(remoteManagedOpt) ||
+                               cortlandd::isManagedRemoteBinary(QCoreApplication::applicationFilePath());
+
     QString controlSocketPath;
     if (!parser.isSet(noControlSocketOpt)) {
         if (parser.isSet(controlSocketOpt)) {
             controlSocketPath = parser.value(controlSocketOpt);
         } else if (!customDaemonSock) {
-            // Only default to the user's control socket when running on the
-            // default daemon socket; tests or dev runs with a custom --socket
-            // must pass --control-socket explicitly so they never touch the
-            // live ~/.config/cortland/cortland.sock.
-            controlSocketPath = cortlandd::defaultControlSocketPath();
+            if (remoteManaged) {
+                // Keep the managed remote install strictly outside ~/.config/cortland.
+                controlSocketPath = QFileInfo(socketPath).path() + QStringLiteral("/cortland.sock");
+            } else {
+                // Only default to the user's control socket when running on the
+                // default daemon socket; tests or dev runs with a custom --socket
+                // must pass --control-socket explicitly so they never touch the
+                // live ~/.config/cortland/cortland.sock.
+                controlSocketPath = cortlandd::defaultControlSocketPath();
+            }
         }
     }
     const QString configPath = parser.isSet(configOpt) ? parser.value(configOpt) : qEnvironmentVariable("CORTLAND_CONFIG_FILE");
@@ -104,12 +118,22 @@ int main(int argc, char* argv[]) {
         return cortlandd::runStopDaemon(socketPath);
     }
     if (parser.isSet(takeoverDetachedOpt)) {
-        return cortlandd::runTakeoverDetached(socketPath, controlSocketPath, configPath, customDaemonSock);
+        return cortlandd::runTakeoverDetached(socketPath, controlSocketPath, configPath, customDaemonSock,
+                                              remoteManaged);
     }
     if (parser.isSet(bridgeOpt)) {
         return cortlandd::runBridge(socketPath, controlSocketPath, configPath, customDaemonSock,
-                                    parser.isSet(noLingerCheckOpt));
+                                    parser.isSet(noLingerCheckOpt), remoteManaged);
     }
+
+    // Install shell integration scripts and shims so serverPrepare panes emit
+    // OSC 7 (cwd) and OSC 133 (prompt marks). Managed remote installs keep
+    // everything under ~/.local/share/cortland/remote/shell/ so ~/.config/cortland
+    // is never touched on the remote host.
+    if (remoteManaged) {
+        shellintegration::setBaseDirectory(QDir::homePath() + QStringLiteral("/.local/share/cortland/remote/shell"));
+    }
+    shellintegration::install();
 
     int idleMs = cortlandd::kDefaultIdleTimeoutMs;
     if (parser.isSet(idleOpt)) {
@@ -145,7 +169,8 @@ int main(int argc, char* argv[]) {
     }
 
     cortlandd::DaemonServer server(socketPath, idleMs, replayBytes, exitedTtlMs,
-                                   cortlandd::kMaxRetainedExitedSessions, nullptr, controlSocketPath, configPath);
+                                   cortlandd::kMaxRetainedExitedSessions, nullptr, controlSocketPath, configPath,
+                                   remoteManaged);
     const bool started = parser.isSet(takeoverOpt) ? server.takeoverAndListen() : server.listen();
     if (!started) {
         cortlandd::logMessage(QStringLiteral("cortlandd"), server.lastError());

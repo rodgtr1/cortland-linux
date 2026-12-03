@@ -103,6 +103,12 @@ enum class FrameType : uint8_t {
     WindowUpdate = 0x23,
     ForwardRequest = 0x24,
     ForwardResponse = 0x25,
+    // Milestone 3 (Step 3b): Remote workspace file/search/git/watch RPCs (protocol v2 additive frames).
+    FsRequest = 0x30,
+    FsResponse = 0x31,
+    FsCancel = 0x32,
+    FsWatch = 0x33,
+    FsEvent = 0x34,
     Error = 0x7F,
 };
 

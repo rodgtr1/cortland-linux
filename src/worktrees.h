@@ -108,9 +108,10 @@ class WorktreeModel : public QObject {
     // What the running command is doing, e.g. "Merging 'x' into 'main'…".
     Q_PROPERTY(QString activity READ activity NOTIFY busyChanged)
     Q_PROPERTY(bool generatingMessage READ generatingMessage NOTIFY generatingMessageChanged)
+    Q_PROPERTY(QString gitMissingMessage READ gitMissingMessage NOTIFY changed)
 
 public:
-    using QObject::QObject;
+    explicit WorktreeModel(QObject* parent = nullptr);
 
     QString repositoryRoot() const { return m_root; }
     QVariantList worktrees() const { return m_items; }
@@ -120,6 +121,7 @@ public:
     QString messageKind() const { return m_messageKind; }
     QString activity() const { return m_activity; }
     bool generatingMessage() const { return m_generatingMessage; }
+    QString gitMissingMessage() const;
 
     // Lists the worktrees of the repository containing `directory`.
     Q_INVOKABLE void refresh(const QString& directory);
@@ -166,6 +168,7 @@ private:
     // The primary checkout's branch from the last refresh, for messages.
     QString targetName() const;
     QString pathOf(const QString& branch) const;
+    void connectToBackend();
 
     QString m_directory;
     QString m_root;
@@ -177,4 +180,6 @@ private:
     QString m_messageKind;
     QString m_activity;
     bool m_generatingMessage = false;
+    QMetaObject::Connection m_backendReconnectConn;
+    QMetaObject::Connection m_backendGitMissingConn;
 };
