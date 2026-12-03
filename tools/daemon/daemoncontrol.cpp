@@ -110,6 +110,20 @@ QString normalizeApprovalMode(const QString& raw) {
     return {};
 }
 
+QString sanitizeWindowLabel(const QString& raw) {
+    QString out;
+    out.reserve(std::min<qsizetype>(raw.size(), 64));
+    for (const QChar c : raw) {
+        const ushort u = c.unicode();
+        if (u < 0x20 || u == 0x7f) continue;
+        out.append(c);
+        if (out.size() >= 64) break;
+    }
+    out = out.trimmed();
+    if (out.size() > 64) out.truncate(64);
+    return out.isEmpty() ? QStringLiteral("another window") : out;
+}
+
 // Writes one approval-mode word atomically inside shellintegration::baseDirectory().
 // Only used in remote-managed mode; never writes outside baseDirectory or through a symlink.
 void writeManagedApprovalModeFile(const QString& mode, const QString& fileName) {
@@ -324,6 +338,13 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
 void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& payload) {
     const QJsonObject obj = QJsonDocument::fromJson(payload).object();
     const QString presentedToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
+    const bool isRemote = obj.value(QStringLiteral("remote")).toBool(false);
+    const bool takeover = !m_disableTakeover && obj.value(QStringLiteral("takeover")).toBool(false);
+    const QString label = sanitizeWindowLabel(obj.value(QStringLiteral("windowLabel")).toString());
+
+    bool displacedPrevious = false;
+    QJsonObject previousWindow;
+
     if (m_windowClient && m_windowClient != client && !m_windowClient->isClosed()) {
         if (!presentedToken.isEmpty() && presentedToken == m_windowToken) {
             // Same window reconnecting (e.g. after laptop sleep while the stale
@@ -332,22 +353,85 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
             m_windowClient = nullptr;
             stale->setWindowClient(false);
             stale->closeNow();
+        } else if (takeover) {
+            DaemonClient* oldClient = m_windowClient;
+            const QString oldToken = m_windowToken;
+            const QString oldLabel = m_windowLabel.isEmpty() ? QStringLiteral("another window") : m_windowLabel;
+            const bool oldRemote = m_windowRemote;
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+            // 1. Notify the old window first and flush before closing.
+            oldClient->sendJson(FrameType::StateEvent, {
+                {QStringLiteral("kind"), QStringLiteral("window_displaced")},
+                {QStringLiteral("by"), QJsonObject{
+                    {QStringLiteral("label"), label},
+                    {QStringLiteral("remote"), isRemote},
+                }},
+                {QStringLiteral("atMs"), nowMs},
+            });
+            m_windowClient = nullptr;
+            m_windowToken.clear();
+            m_windowId.clear();
+            m_windowLabel.clear();
+            m_windowRemote = false;
+            m_windowAttachedAtMs = 0;
+            oldClient->setWindowClient(false);
+            oldClient->closeWhenFlushed();
+
+            // 2. Fail any in-flight forwards owned by the old window.
+            failPendingForwards(QStringLiteral("Window displaced by takeover"), false);
+
+            // 3. Detach and close PTY connections bound to the old window (or
+            //    legacy PTY connections with no windowToken). Sessions stay live.
+            const QList<DaemonClient*> clients = m_clients.values();
+            for (DaemonClient* c : clients) {
+                if (!c || c == client || c == oldClient || c->isClosed()) continue;
+                const QString sid = c->attachedSessionId();
+                if (sid.isEmpty()) continue;
+                const QString ctok = c->windowToken();
+                if (!oldToken.isEmpty() && (ctok == oldToken || ctok.isEmpty())) {
+                    if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->attached == c) {
+                        s->attached = nullptr;
+                    }
+                    c->setAttachedSessionId({});
+                    c->closeNow();
+                }
+            }
+
+            displacedPrevious = true;
+            previousWindow = QJsonObject{
+                {QStringLiteral("label"), oldLabel},
+                {QStringLiteral("remote"), oldRemote},
+            };
         } else {
-            client->sendJson(FrameType::WindowAttachAck, {
+            QJsonObject rej{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("already_attached"), true},
                 {QStringLiteral("error"), QStringLiteral("Another window is already attached")},
-            });
+            };
+            if (!m_disableTakeover) {
+                rej[QStringLiteral("supportsTakeover")] = true;
+                rej[QStringLiteral("attachedWindow")] = QJsonObject{
+                    {QStringLiteral("label"), m_windowLabel.isEmpty() ? QStringLiteral("another window") : m_windowLabel},
+                    {QStringLiteral("remote"), m_windowRemote},
+                    {QStringLiteral("attachedAtMs"), m_windowAttachedAtMs},
+                };
+            }
+            client->sendJson(FrameType::WindowAttachAck, rej);
             return;
         }
     }
+
     m_windowClient = client;
     client->setWindowClient(true);
-    m_windowToken = !presentedToken.isEmpty()
+    m_windowToken = (!displacedPrevious && !presentedToken.isEmpty())
                         ? presentedToken
                         : QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_windowId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_windowLabel = label;
+    m_windowRemote = isRemote;
+    m_windowAttachedAtMs = QDateTime::currentMSecsSinceEpoch();
 
-    const bool isRemote = obj.value(QStringLiteral("remote")).toBool(false);
     if (obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
         m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("sessionAutoApprove")).toBool());
     }
@@ -379,18 +463,31 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         {QStringLiteral("ownsControlSocket"), m_controlServer != nullptr},
         {QStringLiteral("controlSocketPath"), m_controlSocketPath},
         {QStringLiteral("windowToken"), m_windowToken},
+        {QStringLiteral("windowId"), m_windowId},
         {QStringLiteral("snapshot"), buildStateSnapshot()},
     };
+    if (displacedPrevious) {
+        ack[QStringLiteral("displacedPrevious")] = true;
+        ack[QStringLiteral("previousWindow")] = previousWindow;
+    }
+    QJsonArray caps;
     if (!m_disableFsCapabilities) {
         const bool hasGit = !QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty();
         const bool hasRg = !QStandardPaths::findExecutable(QStringLiteral("rg")).isEmpty();
-        QJsonArray caps{QStringLiteral("fs"), QStringLiteral("search"), QStringLiteral("watch")};
+        caps.append(QStringLiteral("fs"));
+        caps.append(QStringLiteral("search"));
+        caps.append(QStringLiteral("watch"));
         if (hasGit) caps.append(QStringLiteral("git"));
-        ack[QStringLiteral("capabilities")] = caps;
         ack[QStringLiteral("tools")] = QJsonObject{
             {QStringLiteral("git"), hasGit},
             {QStringLiteral("rg"), hasRg},
         };
+    }
+    if (!m_disableTakeover) {
+        caps.append(QStringLiteral("takeover"));
+    }
+    if (!caps.isEmpty()) {
+        ack[QStringLiteral("capabilities")] = caps;
     }
     client->sendJson(FrameType::WindowAttachAck, ack);
 }
@@ -1236,6 +1333,15 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (action == QLatin1String("wait_output")) {
         handleWaitOutput(conn, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    if (action == QLatin1String("new_tab") && req.value(QStringLiteral("local_only")).toBool(false)) {
+        if (!m_windowClient || m_windowClient->isClosed() || m_windowRemote) {
+            conn->reply(ipcFail(QStringLiteral("No local window attached"), true));
+            return;
+        }
+        forwardToWindow(conn, req, callerPaneId);
         return;
     }
 

@@ -21,6 +21,15 @@ class QTimer;
 // frames.
 class DaemonControlClient : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool pendingTakeover READ pendingTakeover NOTIFY takeoverStateChanged)
+    Q_PROPERTY(bool takeoverSupported READ supportsTakeover NOTIFY takeoverStateChanged)
+    Q_PROPERTY(QString conflictWindowLabel READ conflictWindowLabel NOTIFY takeoverStateChanged)
+    Q_PROPERTY(QString targetName READ targetName NOTIFY takeoverStateChanged)
+    Q_PROPERTY(bool takeoverBusy READ takeoverBusy NOTIFY takeoverStateChanged)
+    Q_PROPERTY(QString takeoverError READ takeoverError NOTIFY takeoverStateChanged)
+    Q_PROPERTY(bool displaced READ isDisplaced NOTIFY displacedChanged)
+    Q_PROPERTY(QString displacedByLabel READ displacedByLabel NOTIFY displacedChanged)
+    Q_PROPERTY(bool displacedByRemote READ displacedByRemote NOTIFY displacedChanged)
 public:
     explicit DaemonControlClient(QObject* parent = nullptr);
     ~DaemonControlClient() override;
@@ -32,15 +41,41 @@ public:
     // on error, legacy v1 daemon, Step-1 v2 daemon (Error "unknown frame type"),
     // or timeout so the caller can fall back to an in-process IpcServer.
     bool attach(const QString& daemonSocketPath, const QString& controlSocketPath, bool sessionAutoApprove = false,
-                int timeoutMs = 2000);
+                int timeoutMs = 2000, bool takeover = false);
     void detach();
+
+    // Asynchronous takeover (off the UI thread): sends WindowAttach with
+    // takeover: true using the stored socket/options. Used both for the
+    // initial conflict prompt ("Take over here") and the displaced banner
+    // ("Take back here").
+    void startTakeover(int timeoutMs = 5000);
+    Q_INVOKABLE void requestTakeover();
 
     bool isAttached() const { return m_attached; }
     bool ownsControlSocket() const { return m_ownsControlSocket; }
     bool alreadyAttached() const { return m_alreadyAttached; }
+    bool supportsTakeover() const { return m_supportsTakeover; }
+    QJsonObject attachedWindow() const { return m_attachedWindow; }
+    QString conflictWindowLabel() const;
+    bool displacedPrevious() const { return m_displacedPrevious; }
+    QJsonObject previousWindow() const { return m_previousWindow; }
+    QString windowId() const { return m_windowId; }
+    bool pendingTakeover() const { return m_pendingTakeover; }
+    void setPendingTakeover(bool on);
+    bool takeoverBusy() const { return m_takeoverInFlight; }
+    QString takeoverError() const { return m_takeoverError; }
+    QString targetName() const { return m_targetName; }
+    void setTargetName(const QString& name);
+    bool isDisplaced() const { return m_displaced; }
+    QString displacedByLabel() const { return m_displacedByLabel; }
+    bool displacedByRemote() const { return m_displacedByRemote; }
+    qint64 displacedAtMs() const { return m_displacedAtMs; }
     bool timedOut() const { return m_timedOut; }
     QString windowToken() const { return m_windowToken; }
     void setWindowToken(const QString& token) { m_windowToken = token; }
+    QString windowLabel() const { return m_windowLabel; }
+    void setWindowLabel(const QString& label) { m_windowLabel = label; }
+    static QString defaultWindowLabel(bool remote);
     QStringList capabilities() const { return m_capabilities; }
     bool hasCapability(const QString& cap) const { return m_capabilities.contains(cap); }
     QJsonObject tools() const { return m_tools; }
@@ -93,10 +128,14 @@ signals:
     void reattached(const QJsonObject& snapshot);
     void restartFinished(bool ok);
     void disconnected();
+    void displaced(const QString& byLabel, bool byRemote, qint64 atMs);
+    void displacedChanged();
+    void takeoverStateChanged();
+    void takeoverFinished(bool ok, const QString& previousLabel, bool wasDisplaced);
 
 private:
     bool attachInternal(const QString& daemonSocketPath, const QString& controlSocketPath, bool sessionAutoApprove,
-                        int timeoutMs);
+                        int timeoutMs, bool takeover);
     void startAsyncIO();
     void drainBufferedFrames();
     void processFrame(const cortlandd::Frame& frame);
@@ -112,6 +151,13 @@ private:
     bool m_attached = false;
     bool m_ownsControlSocket = false;
     bool m_alreadyAttached = false;
+    bool m_supportsTakeover = false;
+    bool m_displacedPrevious = false;
+    bool m_pendingTakeover = false;
+    bool m_takeoverInFlight = false;
+    bool m_displaced = false;
+    bool m_displacedByRemote = false;
+    qint64 m_displacedAtMs = 0;
     bool m_timedOut = false;
     bool m_detaching = false;
     bool m_sessionAutoApprove = false;
@@ -123,6 +169,13 @@ private:
     QString m_daemonSocketPath;
     QString m_controlSocketPath;
     QString m_windowToken;
+    QString m_windowId;
+    QString m_windowLabel;
+    QString m_targetName;
+    QString m_takeoverError;
+    QString m_displacedByLabel;
+    QJsonObject m_attachedWindow;
+    QJsonObject m_previousWindow;
     QString m_approvalMode;
     QString m_sandboxApprovalMode;
     QStringList m_capabilities;

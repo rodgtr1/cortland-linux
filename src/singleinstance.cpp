@@ -31,7 +31,7 @@ Result forwardNewTab(const QString& socketPath, const QString& cwd, const QStrin
         ::close(fd);
         return Result::NotRunning;
     }
-    QJsonObject request{{"action", "new_tab"}, {"raise", true}};
+    QJsonObject request{{"action", "new_tab"}, {"raise", true}, {"local_only", true}};
     if (!cwd.isEmpty()) request["cwd"] = QFileInfo(cwd).absoluteFilePath();
     if (!command.isEmpty()) request["exec"] = command;
     const QByteArray line = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';

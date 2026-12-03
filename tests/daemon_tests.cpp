@@ -104,6 +104,10 @@ struct TestDaemon {
         QMetaObject::invokeMethod(server, [this, on] { server->setDisableFsCapabilitiesForTest(on); },
                                   Qt::BlockingQueuedConnection);
     }
+    void setDisableTakeoverForTest(bool on) {
+        QMetaObject::invokeMethod(server, [this, on] { server->setDisableTakeoverForTest(on); },
+                                  Qt::BlockingQueuedConnection);
+    }
     bool ownsControlSocket() {
         bool v = false;
         QMetaObject::invokeMethod(server, [this, &v] { v = server->ownsControlSocket(); },
@@ -135,6 +139,7 @@ private slots:
         DaemonPty::setAutoStartEnabled(false);
         DaemonPty::setSocketPathOverride({});
         DaemonPty::setControlSocketPathOverride({});
+        DaemonPty::setDefaultWindowToken({});
     }
 
     void cleanup() {
@@ -142,6 +147,7 @@ private slots:
         DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setSocketPathOverride({});
         DaemonPty::setControlSocketPathOverride({});
+        DaemonPty::setDefaultWindowToken({});
         DaemonPty::setAutoStartEnabled(true);
     }
 
@@ -6631,6 +6637,557 @@ private slots:
             },
             Qt::BlockingQueuedConnection);
         QVERIFY2(parked, "local daemon should still follow config.toml (ask) and park show_diff");
+    }
+
+    // --- Milestone 4, Step 4a: Device Takeover tests (cases 1-6) -------------
+
+    // 1. Conflict metadata: Window A attaches; Window B attaches without
+    //    takeover: true -> rejected with already_attached, supportsTakeover,
+    //    and sanitized attachedWindow.label (never exposing windowToken).
+    void takeoverConflictMetadata() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-1-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+
+        DaemonControlClient winA;
+        // Include control chars and >64 chars to also verify sanitization.
+        const QString rawLabel = QStringLiteral("thinkpad\x07\n-a (local)");
+        winA.setWindowLabel(rawLabel);
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        QVERIFY(winA.hasCapability(QStringLiteral("takeover")));
+        QVERIFY(!winA.windowId().isEmpty());
+        QVERIFY(!winA.windowToken().isEmpty());
+
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        QVERIFY(!winB.attach(sock, ctrl, false, 3000, /*takeover=*/false));
+        QVERIFY(winB.alreadyAttached());
+        QVERIFY(winB.supportsTakeover());
+        const QJsonObject attached = winB.attachedWindow();
+        QCOMPARE(attached.value(QStringLiteral("label")).toString(), QStringLiteral("thinkpad-a (local)"));
+        QCOMPARE(attached.value(QStringLiteral("remote")).toBool(true), false);
+        QVERIFY(attached.value(QStringLiteral("attachedAtMs")).toInteger(0) > 0);
+        QVERIFY(!attached.contains(QStringLiteral("windowToken")));
+    }
+
+    // 2. Clean takeover and displacement: Window B takes over -> Window A gets
+    //    window_displaced before EOF, suppresses auto-reconnect, its pending
+    //    forward fails without no_window, its PTYs detach, and Window B
+    //    attaches to the live session with full replay while child stays alive.
+    void takeoverCleanDisplacement() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-2-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        QByteArray outA;
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo TAKEOVER_INIT_OK; cat")},
+                            dir.path(), {}, 80, 24, 640, 384),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        const pid_t childPid = ptyA.pid();
+        QVERIFY(!sid.isEmpty());
+        QVERIFY(processAlive(childPid));
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("TAKEOVER_INIT_OK"), 3000);
+
+        // Hold an in-flight ForwardRequest on Window A without replying.
+        int fwdReceived = 0;
+        QObject::connect(&winA, &DaemonControlClient::forwardRequest, &winA, [&] { ++fwdReceived; });
+        QFuture<QJsonObject> fwdFuture = QtConcurrent::run([ctrl]() -> QJsonObject {
+            const QByteArray path = QFile::encodeName(ctrl);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::memcpy(addr.sun_path, path.constData(), size_t(path.size()));
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) return {};
+            if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                ::close(fd);
+                return {};
+            }
+            const QByteArray line = "{\"action\":\"focus_attention\"}\n";
+            (void)::send(fd, line.constData(), size_t(line.size()), MSG_NOSIGNAL);
+            QByteArray resp;
+            char buf[4096];
+            while (!resp.contains('\n')) {
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 5000) <= 0) break;
+                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, n);
+            }
+            ::close(fd);
+            return QJsonDocument::fromJson(resp.trimmed()).object();
+        });
+        QTRY_COMPARE_WITH_TIMEOUT(fwdReceived, 1, 3000);
+
+        // Wire Window A displacement to pause its PTY (matching GUI wiring).
+        QSignalSpy displacedSpy(&winA, &DaemonControlClient::displaced);
+        QSignalSpy reattachedASpy(&winA, &DaemonControlClient::reattached);
+        QObject::connect(&winA, &DaemonControlClient::displaced, &ptyA, [&] { ptyA.pauseForDisplacement(); });
+
+        // Window B takes over.
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000, /*takeover=*/true), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QVERIFY(winB.displacedPrevious());
+        QCOMPARE(winB.previousWindow().value(QStringLiteral("label")).toString(), QStringLiteral("laptop-a (local)"));
+        QVERIFY(winB.windowToken() != winA.windowToken());
+
+        // Window A must receive window_displaced before EOF and suppress reconnect.
+        QTRY_COMPARE_WITH_TIMEOUT(displacedSpy.count(), 1, 3000);
+        QVERIFY(winA.isDisplaced());
+        QVERIFY(!winA.isAttached());
+        QCOMPARE(winA.displacedByLabel(), QStringLiteral("desktop-b (local)"));
+        QVERIFY(ptyA.isPaused());
+        QVERIFY(!ptyA.reconnecting());
+
+        // Pending forward must fail with takeover error and without no_window.
+        fwdFuture.waitForFinished();
+        const QJsonObject fwdResp = fwdFuture.result();
+        QCOMPARE(fwdResp.value(QStringLiteral("ok")).toBool(true), false);
+        QVERIFY(fwdResp.value(QStringLiteral("error")).toString().contains(QStringLiteral("displaced")));
+        QVERIFY(!fwdResp.value(QStringLiteral("no_window")).toBool(false));
+
+        // Keystrokes typed into paused ptyA must be dropped and A must not reconnect.
+        ptyA.write("DROPPED_WHILE_PAUSED\n");
+        QTest::qWait(250);
+        QCOMPARE(reattachedASpy.count(), 0);
+        QVERIFY(winA.isDisplaced());
+        QVERIFY(processAlive(childPid));
+
+        // Window B attaches to the live session and gets full replay.
+        DaemonPty ptyB;
+        ptyB.setWindowToken(winB.windowToken());
+        QByteArray outB;
+        QObject::connect(&ptyB, &PtyBackend::output, &ptyB, [&](const QByteArray& d) { outB.append(d); });
+        QVERIFY2(ptyB.attach(sid, 80, 24, 640, 384), qPrintable(ptyB.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("TAKEOVER_INIT_OK"), 3000);
+        QVERIFY(!outB.contains("DROPPED_WHILE_PAUSED"));
+
+        // Safe close on displaced ptyA must NOT kill the session.
+        ptyA.closeSession();
+        QTest::qWait(100);
+        QVERIFY(processAlive(childPid));
+        ptyB.write("STILL_ALIVE_ON_B\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("STILL_ALIVE_ON_B"), 3000);
+
+        ptyB.closeSession();
+    }
+
+    // 3. Take back: Displaced Window A sends WindowAttach with takeover: true ->
+    //    Window B receives window_displaced and pauses; Window A regains control
+    //    and replays output emitted while paused.
+    void takeoverTakeBack() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-3-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        QByteArray outA;
+        QSignalSpy replayResetA(&ptyA, &DaemonPty::reconnectedWithReplay);
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo START_A; cat")},
+                            dir.path(), {}, 80, 24, 640, 384),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("START_A"), 3000);
+
+        QObject::connect(&winA, &DaemonControlClient::displaced, &ptyA, [&] { ptyA.pauseForDisplacement(); });
+
+        // Window B takes over.
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000, /*takeover=*/true), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QTRY_VERIFY_WITH_TIMEOUT(winA.isDisplaced() && ptyA.isPaused(), 3000);
+
+        DaemonPty ptyB;
+        ptyB.setWindowToken(winB.windowToken());
+        QByteArray outB;
+        QObject::connect(&ptyB, &PtyBackend::output, &ptyB, [&](const QByteArray& d) { outB.append(d); });
+        QVERIFY2(ptyB.attach(sid, 80, 24, 640, 384), qPrintable(ptyB.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("START_A"), 3000);
+
+        // Emit output while A is paused.
+        ptyB.write("OUTPUT_WHILE_A_PAUSED\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("OUTPUT_WHILE_A_PAUSED"), 3000);
+        QVERIFY(!outA.contains("OUTPUT_WHILE_A_PAUSED"));
+
+        QSignalSpy displacedBSpy(&winB, &DaemonControlClient::displaced);
+        QObject::connect(&winB, &DaemonControlClient::displaced, &ptyB, [&] { ptyB.pauseForDisplacement(); });
+
+        // Window A clicks "Take back here" (async startTakeover).
+        QSignalSpy takeoverFinishedA(&winA, &DaemonControlClient::takeoverFinished);
+        winA.startTakeover(3000);
+        QTRY_COMPARE_WITH_TIMEOUT(takeoverFinishedA.count(), 1, 3000);
+        QCOMPARE(takeoverFinishedA.first().at(0).toBool(), true);
+        QCOMPARE(takeoverFinishedA.first().at(1).toString(), QStringLiteral("desktop-b (local)"));
+        QCOMPARE(takeoverFinishedA.first().at(2).toBool(), true);
+        QVERIFY(!winA.isDisplaced());
+        QVERIFY(winA.isAttached());
+
+        // Window B is now displaced and paused.
+        QTRY_COMPARE_WITH_TIMEOUT(displacedBSpy.count(), 1, 3000);
+        QVERIFY(winB.isDisplaced());
+        QVERIFY(ptyB.isPaused());
+
+        // Window A resumes its PTY and replays output produced while paused.
+        outA.clear();
+        ptyA.setWindowToken(winA.windowToken());
+        ptyA.resumeFromDisplacement();
+        QTRY_VERIFY_WITH_TIMEOUT(replayResetA.count() >= 1, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("OUTPUT_WHILE_A_PAUSED"), 3000);
+
+        ptyA.closeSession();
+    }
+
+    // 4. Local single-instance vs. remote window: remote Window A attaches ->
+    //    singleinstance::forwardNewTab sends local_only: true -> cortlandd
+    //    replies no_window: true (NotRunning); when local Window L is attached,
+    //    forwardNewTab forwards to L.
+    void takeoverLocalOnlyNewTab() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-4-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+
+        // Attach a remote window (raw v2 WindowAttach with remote: true).
+        const QByteArray sockBytes = QFile::encodeName(sock);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, sockBytes.constData(), size_t(sockBytes.size()));
+        const int rfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(rfd >= 0);
+        auto closeRfd = qScopeGuard([&] { ::close(rfd); });
+        QCOMPARE(::connect(rfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+
+        const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
+        QVERIFY(cortlandd::writeAllFd(rfd, hello.constData(), hello.size(), 2000));
+        cortlandd::Frame f;
+        QVERIFY(cortlandd::readFrameExactFd(rfd, f, 2000) && f.type == cortlandd::FrameType::HelloAck);
+
+        const QByteArray attachRemote = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, {
+            {QStringLiteral("remote"), true},
+            {QStringLiteral("windowLabel"), QStringLiteral("laptop (remote)")},
+        });
+        QVERIFY(cortlandd::writeAllFd(rfd, attachRemote.constData(), attachRemote.size(), 2000));
+        QVERIFY(cortlandd::readFrameExactFd(rfd, f, 2000) && f.type == cortlandd::FrameType::WindowAttachAck);
+        QVERIFY(QJsonDocument::fromJson(f.payload).object().value(QStringLiteral("ok")).toBool(false));
+
+        // singleinstance::forwardNewTab sends local_only: true -> must NOT route to remote window.
+        const singleinstance::Result resRemoteOnly = singleinstance::forwardNewTab(ctrl, {}, {}, 1000);
+        QCOMPARE(resRemoteOnly, singleinstance::Result::NotRunning);
+
+        // Local Window L takes over and answers ForwardRequest for new_tab.
+        DaemonControlClient localWin;
+        localWin.setWindowLabel(QStringLiteral("workstation (local)"));
+        QVERIFY2(localWin.attach(sock, ctrl, false, 3000, /*takeover=*/true), qPrintable(localWin.lastError()));
+        auto detachLocal = qScopeGuard([&] { localWin.detach(); });
+
+        int newTabForwards = 0;
+        QObject::connect(&localWin, &DaemonControlClient::forwardRequest, &localWin,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             if (req.value(QStringLiteral("action")).toString() == QLatin1String("new_tab")) {
+                                 ++newTabForwards;
+                                 localWin.sendForwardResponse(reqId, {{QStringLiteral("ok"), true}});
+                             }
+                         });
+
+        // Run forwardNewTab off the test thread so localWin's QSocketNotifier can answer it.
+        QFuture<singleinstance::Result> fwdFut = QtConcurrent::run([ctrl] {
+            return singleinstance::forwardNewTab(ctrl, {}, {}, 2000);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(fwdFut.isFinished(), 3000);
+        QCOMPARE(fwdFut.result(), singleinstance::Result::Forwarded);
+        QCOMPARE(newTabForwards, 1);
+    }
+
+    // 5. Version skew (4a): old-style WindowAttach (no takeover/windowLabel)
+    //    against new daemon; new window against simulated Step-3d daemon
+    //    (setDisableTakeoverForTest(true)).
+    void takeoverVersionSkew() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-5-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock1 = dir.filePath(QStringLiteral("d-new.sock"));
+        const QString ctrl1 = dir.filePath(QStringLiteral("c-new.sock"));
+        TestDaemon newDaemon(sock1, 30000, cortlandd::kDefaultExitedRetentionMs,
+                             cortlandd::kMaxRetainedExitedSessions, ctrl1);
+        QVERIFY2(newDaemon.listen(), qPrintable(newDaemon.lastError()));
+
+        auto rawConnectAndAttach = [&](const QString& sockPath, const QJsonObject& req, QJsonObject& ackOut) -> int {
+            const QByteArray b = QFile::encodeName(sockPath);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            std::memcpy(addr.sun_path, b.constData(), size_t(b.size()));
+            const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0 || ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                if (fd >= 0) ::close(fd);
+                return -1;
+            }
+            const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
+            if (!cortlandd::writeAllFd(fd, hello.constData(), hello.size(), 2000)) {
+                ::close(fd);
+                return -1;
+            }
+            cortlandd::Frame f;
+            if (!cortlandd::readFrameExactFd(fd, f, 2000) || f.type != cortlandd::FrameType::HelloAck) {
+                ::close(fd);
+                return -1;
+            }
+            const QByteArray attach = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, req);
+            if (!cortlandd::writeAllFd(fd, attach.constData(), attach.size(), 2000) ||
+                !cortlandd::readFrameExactFd(fd, f, 2000) || f.type != cortlandd::FrameType::WindowAttachAck) {
+                ::close(fd);
+                return -1;
+            }
+            ackOut = QJsonDocument::fromJson(f.payload).object();
+            return fd;
+        };
+
+        // Part A: Old window (no windowLabel, no takeover) -> New daemon.
+        QJsonObject oldAck1;
+        const int oldFd1 = rawConnectAndAttach(sock1, {{QStringLiteral("sessionAutoApprove"), false}}, oldAck1);
+        QVERIFY(oldFd1 >= 0);
+        auto closeOld1 = qScopeGuard([&] { ::close(oldFd1); });
+        QVERIFY(oldAck1.value(QStringLiteral("ok")).toBool(false));
+
+        // Second old window gets already_attached: true in the exact expected shape.
+        QJsonObject oldAck2;
+        const int oldFd2 = rawConnectAndAttach(sock1, {{QStringLiteral("sessionAutoApprove"), false}}, oldAck2);
+        QVERIFY(oldFd2 >= 0);
+        auto closeOld2 = qScopeGuard([&] { ::close(oldFd2); });
+        QCOMPARE(oldAck2.value(QStringLiteral("ok")).toBool(true), false);
+        QCOMPARE(oldAck2.value(QStringLiteral("already_attached")).toBool(false), true);
+        QCOMPARE(oldAck2.value(QStringLiteral("attachedWindow")).toObject().value(QStringLiteral("label")).toString(),
+                 QStringLiteral("another window"));
+
+        // New window takes over from old window; old window receives window_displaced before EOF.
+        DaemonControlClient newWin;
+        newWin.setWindowLabel(QStringLiteral("new-win (local)"));
+        QVERIFY2(newWin.attach(sock1, ctrl1, false, 3000, /*takeover=*/true), qPrintable(newWin.lastError()));
+        auto detachNew = qScopeGuard([&] { newWin.detach(); });
+        cortlandd::Frame dispFrame;
+        QVERIFY(cortlandd::readFrameExactFd(oldFd1, dispFrame, 2000));
+        QCOMPARE(dispFrame.type, cortlandd::FrameType::StateEvent);
+        QCOMPARE(QJsonDocument::fromJson(dispFrame.payload).object().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("window_displaced"));
+
+        // Part B: New window -> Simulated Step-3d daemon (disableTakeoverForTest).
+        const QString sock2 = dir.filePath(QStringLiteral("d-old.sock"));
+        const QString ctrl2 = dir.filePath(QStringLiteral("c-old.sock"));
+        TestDaemon oldDaemon(sock2, 30000, cortlandd::kDefaultExitedRetentionMs,
+                             cortlandd::kMaxRetainedExitedSessions, ctrl2);
+        oldDaemon.setDisableTakeoverForTest(true);
+        QVERIFY2(oldDaemon.listen(), qPrintable(oldDaemon.lastError()));
+
+        DaemonControlClient winA;
+        QVERIFY2(winA.attach(sock2, ctrl2, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        QVERIFY(!winA.hasCapability(QStringLiteral("takeover")));
+
+        DaemonControlClient winB;
+        QVERIFY(!winB.attach(sock2, ctrl2, false, 3000, /*takeover=*/false));
+        QVERIFY(winB.alreadyAttached());
+        QVERIFY(!winB.supportsTakeover());
+        QVERIFY(winB.attachedWindow().isEmpty());
+
+        // Even with takeover: true, simulated Step-3d daemon rejects and leaves winA attached.
+        QVERIFY(!winB.attach(sock2, ctrl2, false, 3000, /*takeover=*/true));
+        QVERIFY(winB.alreadyAttached());
+        QVERIFY(!winB.supportsTakeover());
+        QVERIFY(winA.isAttached());
+    }
+
+    // 6. Live upgrade with displaced window: Window A displaced by Window B ->
+    //    --takeover upgrade -> Window B reconnects transparently while Window A
+    //    stays paused and does not steal control.
+    void takeoverLiveUpgradeWithDisplacedWindow() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-6-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        DaemonPty::setSocketPathOverride(sock);
+
+        auto oldDaemon = std::make_unique<TestDaemon>(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                      cortlandd::kMaxRetainedExitedSessions, ctrl);
+        oldDaemon->setBuildIdForTest(QStringLiteral("0.1.0-old-4a"));
+        QVERIFY2(oldDaemon->listen(), qPrintable(oldDaemon->lastError()));
+
+        // Window A attaches and starts a session.
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        QByteArray outA;
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo UPGRADE_LIVE; cat")},
+                            dir.path(), {}, 80, 24, 640, 384),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        const pid_t childPid = ptyA.pid();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("UPGRADE_LIVE"), 3000);
+
+        QSignalSpy reattachedASpy(&winA, &DaemonControlClient::reattached);
+        QObject::connect(&winA, &DaemonControlClient::displaced, &ptyA, [&] { ptyA.pauseForDisplacement(); });
+
+        // Window B displaces Window A and attaches to the session.
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000, /*takeover=*/true), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QTRY_VERIFY_WITH_TIMEOUT(winA.isDisplaced() && ptyA.isPaused(), 3000);
+
+        DaemonPty ptyB;
+        ptyB.setWindowToken(winB.windowToken());
+        QByteArray outB;
+        QObject::connect(&ptyB, &PtyBackend::output, &ptyB, [&](const QByteArray& d) { outB.append(d); });
+        QVERIFY2(ptyB.attach(sid, 80, 24, 640, 384), qPrintable(ptyB.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("UPGRADE_LIVE"), 3000);
+
+        QSignalSpy reattachedBSpy(&winB, &DaemonControlClient::reattached);
+
+        // Live upgrade: new DaemonServer runs takeoverAndListen() against oldDaemon.
+        auto newDaemon = std::make_unique<TestDaemon>(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                      cortlandd::kMaxRetainedExitedSessions, ctrl);
+        newDaemon->setBuildIdForTest(QStringLiteral("0.1.0-new-4a"));
+        bool handedOff = false;
+        QMetaObject::invokeMethod(
+            newDaemon->server,
+            [&] { handedOff = newDaemon->server->takeoverAndListen(); },
+            Qt::BlockingQueuedConnection);
+        QVERIFY2(handedOff, qPrintable(newDaemon->lastError()));
+        oldDaemon.reset();
+
+        // Window B transparently reconnects; Window A stays paused and never steals control.
+        QTRY_VERIFY_WITH_TIMEOUT(reattachedBSpy.count() >= 1, 5000);
+        QVERIFY(winB.isAttached());
+        QTest::qWait(300);
+        QCOMPARE(reattachedASpy.count(), 0);
+        QVERIFY(winA.isDisplaced());
+        QVERIFY(!winA.isAttached());
+        QVERIFY(ptyA.isPaused());
+        QVERIFY(processAlive(childPid));
+
+        // Window B's PTY still works after the upgrade.
+        ptyB.write("POST_UPGRADE_B\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("POST_UPGRADE_B"), 5000);
+
+        ptyB.closeSession();
+    }
+
+    // 7. PTY reconnect race on takeover: even if ptyA is NOT paused before its
+    //    socket EOF fires (racing ahead of window_displaced on the control
+    //    socket), its reconnect Attach with the old windowToken is rejected
+    //    with displaced:true, ptyA ends paused (not exited), ptyB on the same
+    //    session keeps receiving output, and take-back later resumes ptyA.
+    void takeoverPtyReconnectRaceRejected() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-race-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        QByteArray outA;
+        QSignalSpy finishedASpy(&ptyA, &PtyBackend::finished);
+        QSignalSpy replayResetA(&ptyA, &DaemonPty::reconnectedWithReplay);
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo RACE_INIT; cat")},
+                            dir.path(), {}, 80, 24, 640, 384),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("RACE_INIT"), 3000);
+
+        // Intentionally do NOT connect winA::displaced -> ptyA.pauseForDisplacement()
+        // so ptyA's EOF triggers attemptReconnect() with the old windowToken.
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000, /*takeover=*/true), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+
+        DaemonPty ptyB;
+        ptyB.setWindowToken(winB.windowToken());
+        QByteArray outB;
+        QObject::connect(&ptyB, &PtyBackend::output, &ptyB, [&](const QByteArray& d) { outB.append(d); });
+        QVERIFY2(ptyB.attach(sid, 80, 24, 640, 384), qPrintable(ptyB.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("RACE_INIT"), 3000);
+
+        // ptyA must attempt reconnect, receive displaced:true, and pause (never exit).
+        QTRY_VERIFY_WITH_TIMEOUT(ptyA.isPaused(), 3000);
+        QCOMPARE(finishedASpy.count(), 0);
+        QVERIFY(!ptyA.reconnecting());
+
+        // ptyB must NOT have been stolen by ptyA's stale reconnect; live output still reaches ptyB.
+        ptyB.write("PTYB_STILL_OWNED\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("PTYB_STILL_OWNED"), 3000);
+        QVERIFY(!outA.contains("PTYB_STILL_OWNED"));
+
+        // Stale-token Spawn is also rejected with displaced:true and pauses cleanly.
+        DaemonPty staleSpawn;
+        staleSpawn.setWindowToken(winA.windowToken());
+        QVERIFY(!staleSpawn.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo NOPE")},
+                                  dir.path(), {}, 80, 24, 640, 384));
+        QVERIFY(staleSpawn.isPaused());
+
+        // Take back afterwards resumes ptyA and replays missed output.
+        QObject::connect(&winB, &DaemonControlClient::displaced, &ptyB, [&] { ptyB.pauseForDisplacement(); });
+        QSignalSpy takeoverA(&winA, &DaemonControlClient::takeoverFinished);
+        winA.startTakeover(3000);
+        QTRY_COMPARE_WITH_TIMEOUT(takeoverA.count(), 1, 3000);
+        QCOMPARE(takeoverA.first().at(0).toBool(), true);
+
+        outA.clear();
+        ptyA.setWindowToken(winA.windowToken());
+        ptyA.resumeFromDisplacement();
+        QTRY_VERIFY_WITH_TIMEOUT(replayResetA.count() >= 1, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("PTYB_STILL_OWNED"), 3000);
+        QCOMPARE(finishedASpy.count(), 0);
+
+        ptyA.closeSession();
     }
 };
 

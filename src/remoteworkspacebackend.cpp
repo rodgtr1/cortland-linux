@@ -61,6 +61,7 @@ RemoteWorkspaceBackend::RemoteWorkspaceBackend(RemoteTransport* transport, bool 
             emit connectionChanged();
         });
         connect(m_transport, &RemoteTransport::connected, this, [this]() {
+            if (m_paused.load(std::memory_order_acquire)) return;
             m_forceCloseChannel.store(false, std::memory_order_release);
             if (m_gitMissing.exchange(false, std::memory_order_acq_rel)) {
                 emit gitMissingChanged();
@@ -106,6 +107,23 @@ void RemoteWorkspaceBackend::setSupported(bool supported) {
     }
 }
 
+void RemoteWorkspaceBackend::setPaused(bool paused) {
+    const bool prev = m_paused.exchange(paused, std::memory_order_acq_rel);
+    if (prev == paused) return;
+    if (paused) {
+        m_forceCloseChannel.store(true, std::memory_order_release);
+        failAllPending(QStringLiteral("disconnected"),
+                       QStringLiteral("Sessions moved to another window. Take back control to continue."));
+    } else {
+        m_forceCloseChannel.store(false, std::memory_order_release);
+    }
+    wakeIoThread();
+    emit connectionChanged();
+    if (!paused && isConnected()) {
+        emit reconnected();
+    }
+}
+
 void RemoteWorkspaceBackend::setGitMissing(bool missing) {
     if (m_gitMissing.exchange(missing, std::memory_order_acq_rel) != missing) {
         emit gitMissingChanged();
@@ -140,7 +158,7 @@ void RemoteWorkspaceBackend::applyCapabilities(const QStringList& capabilities, 
 }
 
 bool RemoteWorkspaceBackend::isConnected() const {
-    return m_transport && m_transport->isConnected();
+    return !m_paused.load(std::memory_order_acquire) && m_transport && m_transport->isConnected();
 }
 
 QString RemoteWorkspaceBackend::hostName() const {
@@ -185,7 +203,9 @@ void RemoteWorkspaceBackend::failAllPending(const QString& code, const QString& 
 
 bool RemoteWorkspaceBackend::ensureChannelOpen(int& fd, QByteArray& inbuf) {
     if (fd >= 0) return true;
-    if (!m_transport || !m_transport->isConnected() || !m_supported.load(std::memory_order_acquire)) return false;
+    if (m_paused.load(std::memory_order_acquire) || !m_transport || !m_transport->isConnected() ||
+        !m_supported.load(std::memory_order_acquire))
+        return false;
 
     QString err;
     const int newFd = m_transport->openChannel(3000, &err, &m_stopping);

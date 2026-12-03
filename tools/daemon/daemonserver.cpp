@@ -668,6 +668,11 @@ void DaemonServer::close() {
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd shutting down"), true);
     m_windowClient = nullptr;
+    m_windowToken.clear();
+    m_windowId.clear();
+    m_windowLabel.clear();
+    m_windowRemote = false;
+    m_windowAttachedAtMs = 0;
     if (m_acceptNotifier) {
         m_acceptNotifier->setEnabled(false);
         delete m_acceptNotifier;
@@ -720,6 +725,10 @@ void DaemonServer::onClientDisconnected(DaemonClient* client) {
     if (m_windowClient == client) {
         m_windowClient = nullptr;
         m_windowToken.clear();
+        m_windowId.clear();
+        m_windowLabel.clear();
+        m_windowRemote = false;
+        m_windowAttachedAtMs = 0;
         failPendingForwards(QStringLiteral("No window attached"), true);
     }
     const QString sid = client->attachedSessionId();
@@ -811,6 +820,16 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
         return;
     }
     const QJsonObject obj = doc.object();
+    const QString winToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
+    if (!winToken.isEmpty() && m_windowClient && !m_windowClient->isClosed() &&
+        !m_windowToken.isEmpty() && winToken != m_windowToken) {
+        client->sendJson(FrameType::Spawned, {
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("displaced"), true},
+            {QStringLiteral("error"), QStringLiteral("Window displaced by takeover")},
+        });
+        return;
+    }
     QString sessionId = obj.value(QStringLiteral("sessionId")).toString().trimmed();
     if (sessionId.isEmpty() || m_sessions.contains(sessionId)) sessionId = generateSessionId();
 
@@ -932,6 +951,7 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     }
     session->attached = client;
     client->setAttachedSessionId(sessionId);
+    if (!winToken.isEmpty()) client->setWindowToken(winToken);
     m_sessions.insert(sessionId, session);
     session->initialPid = session->pty->pid();
     connectSessionAgent(session);
@@ -956,6 +976,16 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         return;
     }
     const QJsonObject obj = doc.object();
+    const QString winToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
+    if (!winToken.isEmpty() && m_windowClient && !m_windowClient->isClosed() &&
+        !m_windowToken.isEmpty() && winToken != m_windowToken) {
+        client->sendJson(FrameType::Attached, {
+            {QStringLiteral("ok"), false},
+            {QStringLiteral("displaced"), true},
+            {QStringLiteral("error"), QStringLiteral("Window displaced by takeover")},
+        });
+        return;
+    }
     const QString sessionId = obj.value(QStringLiteral("sessionId")).toString().trimmed();
     DaemonSession* session = m_sessions.value(sessionId, nullptr);
     if (!session) {
@@ -973,6 +1003,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
     session->attached = client;
     client->setAttachedSessionId(sessionId);
+    if (!winToken.isEmpty()) client->setWindowToken(winToken);
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
     const QByteArray replay = sendReplay ? session->replay.snapshot() : QByteArray();
@@ -1235,6 +1266,11 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
     m_windowClient = nullptr;
+    m_windowToken.clear();
+    m_windowId.clear();
+    m_windowLabel.clear();
+    m_windowRemote = false;
+    m_windowAttachedAtMs = 0;
     if (m_acceptNotifier) {
         m_acceptNotifier->setEnabled(false);
         delete m_acceptNotifier;

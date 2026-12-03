@@ -58,6 +58,8 @@ public:
     void setAttachedSessionId(const QString& id) { m_attachedSessionId = id; }
     bool isWindowClient() const { return m_isWindowClient; }
     void setWindowClient(bool on) { m_isWindowClient = on; }
+    QString windowToken() const { return m_windowToken; }
+    void setWindowToken(const QString& token) { m_windowToken = token; }
 
 signals:
     void frameReceived(DaemonClient* client, Frame frame);
@@ -78,6 +80,7 @@ private:
     bool m_handshaked = false;
     bool m_isWindowClient = false;
     QString m_attachedSessionId;
+    QString m_windowToken;
     static constexpr qsizetype kMaxOutbox = 32 * 1024 * 1024;
 };
 
@@ -166,6 +169,7 @@ public:
     void setBuildIdForTest(const QString& id) { m_buildId = id; }
     void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
+    void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
 
 signals:
     void idleTimeout();
@@ -336,6 +340,7 @@ private:
     bool m_takeoverNoOp = false;
     bool m_rejectWindowAttach = false;
     bool m_disableFsCapabilities = false;
+    bool m_disableTakeover = false;
     QThreadPool m_fsPool;
     QHash<DaemonClient*, QHash<quint64, std::shared_ptr<std::atomic<bool>>>> m_fsJobs;
     QHash<DaemonClient*, ClientFsWatchState*> m_fsWatches;
@@ -344,6 +349,10 @@ private:
     QSet<DaemonClient*> m_clients;
     DaemonClient* m_windowClient = nullptr;
     QString m_windowToken;
+    QString m_windowId;
+    QString m_windowLabel;
+    bool m_windowRemote = false;
+    qint64 m_windowAttachedAtMs = 0;
     IpcServer* m_controlServer = nullptr;
     IpcServer* m_sandboxControlServer = nullptr;
     Config* m_config = nullptr;

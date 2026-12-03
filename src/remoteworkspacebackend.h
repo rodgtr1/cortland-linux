@@ -24,6 +24,8 @@ public:
     ~RemoteWorkspaceBackend() override;
 
     void setSupported(bool supported);
+    void setPaused(bool paused);
+    bool isPaused() const { return m_paused.load(std::memory_order_acquire); }
     void setGitMissing(bool missing);
     void applyCapabilities(const QStringList& capabilities, const QJsonObject& tools);
 
@@ -87,6 +89,7 @@ private:
 
     RemoteTransport* m_transport = nullptr;
     std::atomic<bool> m_supported{true};
+    std::atomic<bool> m_paused{false};
     std::atomic<bool> m_stopping{false};
     std::atomic<bool> m_forceCloseChannel{false};
     std::atomic<bool> m_everConnected{false};

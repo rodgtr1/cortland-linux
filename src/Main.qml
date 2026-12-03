@@ -354,25 +354,20 @@ ApplicationWindow {
         return list.length
     }
 
-    Component.onCompleted: {
-        const daemonCheck = launch.daemonCheck || {}
-        if (daemonCheck.legacyDaemon) {
-            win.legacyDaemonDetected = true
-            win.reopenNoticePersistent = true
-            win.reopenNotice = daemonCheck.notice || ""
-        } else if (daemonCheck.buildMismatch && daemonCheck.notice) {
-            win.reopenNotice = daemonCheck.notice
+    function allClaimedSessionIds() {
+        const claimed = []
+        const st = sessionState()
+        for (const tab of (st.tabs || [])) {
+            const panes = tab.panes || {}
+            for (const id in panes) {
+                const sid = panes[id] && panes[id].sessionId ? panes[id].sessionId : ""
+                if (sid.length > 0) claimed.push(sid)
+            }
         }
-        if (remoteHelper.isRemote && remoteHelper.notice.length > 0 && win.reopenNotice.length === 0) {
-            win.reopenNoticePersistent = true
-            win.reopenNotice = remoteHelper.notice
-        }
-        if (remoteHelper.pendingConsent) {
-            remoteConsentDialog.open()
-            if (remoteHelper.consentMode === "auto_update")
-                remoteHelper.confirmInstallOrUpdate(true)
-            return
-        }
+        return claimed
+    }
+
+    function openInitialSessions() {
         const explicitFresh = launch.command.length > 0 || launch.directory.length > 0
         const skipRestore = remoteHelper.isRemote || explicitFresh || (launch.scripted && !launch.sessionTest)
         const claimed = (!skipRestore && config.restoreSession) ? restoreSession() : []
@@ -387,8 +382,38 @@ ApplicationWindow {
                     launch.command)
     }
 
+    Component.onCompleted: {
+        const daemonCheck = launch.daemonCheck || {}
+        if (daemonCheck.legacyDaemon) {
+            win.legacyDaemonDetected = true
+            win.reopenNoticePersistent = true
+            win.reopenNotice = daemonCheck.notice || ""
+        } else if (daemonCheck.buildMismatch && daemonCheck.notice) {
+            win.reopenNotice = daemonCheck.notice
+        }
+        if (launch.takeoverNotice && launch.takeoverNotice.length > 0 && win.reopenNotice.length === 0) {
+            win.reopenNoticePersistent = false
+            win.reopenNotice = launch.takeoverNotice
+        }
+        if (remoteHelper.isRemote && remoteHelper.notice.length > 0 && win.reopenNotice.length === 0) {
+            win.reopenNoticePersistent = true
+            win.reopenNotice = remoteHelper.notice
+        }
+        if (remoteHelper.pendingConsent) {
+            remoteConsentDialog.open()
+            if (remoteHelper.consentMode === "auto_update")
+                remoteHelper.confirmInstallOrUpdate(true)
+            return
+        }
+        if (daemonControl.pendingTakeover) {
+            takeoverDialog.open()
+            return
+        }
+        openInitialSessions()
+    }
+
     function quitPromptForCurrentState() {
-        if (remoteHelper.isRemote) return ""
+        if (remoteHelper.isRemote || daemonControl.displaced || daemonControl.pendingTakeover) return ""
         let daemonCount = 0
         let localRunning = []
         let unsaved = []
@@ -1217,10 +1242,117 @@ ApplicationWindow {
         }
         function onReadyToConnect() {
             remoteConsentDialog.close()
+            if (daemonControl.pendingTakeover) {
+                takeoverDialog.open()
+                return
+            }
             if (!win.legacyDaemonDetected)
                 reopenOrphanSessions([])
             if (tabs.count === 0)
                 openTab(null, "", launch.command)
+        }
+    }
+
+    Connections {
+        target: daemonControl
+        function onTakeoverFinished(ok, previousLabel, wasDisplaced) {
+            if (!ok) return
+            takeoverDialog.close()
+            if (wasDisplaced) {
+                if (!win.legacyDaemonDetected)
+                    reopenOrphanSessions(win.allClaimedSessionIds())
+            } else {
+                openInitialSessions()
+            }
+            win.reopenNoticePersistent = false
+            win.reopenNotice = qsTr("Took over sessions from %1.")
+                .arg(previousLabel && previousLabel.length > 0 ? previousLabel : qsTr("another window"))
+        }
+    }
+
+    // Step 4a: Explicit takeover prompt (or unsupported-daemon message) when another window is attached.
+    Dialog {
+        id: takeoverDialog
+        anchors.centerIn: parent
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        width: Math.min(500, win.width - 48)
+        Material.roundedScale: appTheme.radius
+
+        background: Rectangle {
+            color: takeoverDialog.Material.dialogColor
+            radius: Math.min(10, appTheme.radius)
+            border.color: appTheme.surface1
+        }
+
+        ColumnLayout {
+            width: takeoverDialog.availableWidth
+            spacing: 12
+
+            Label {
+                Layout.fillWidth: true
+                text: daemonControl.takeoverSupported
+                          ? qsTr("Sessions on %1 are open in another window (%2).")
+                                .arg(daemonControl.targetName)
+                                .arg(daemonControl.conflictWindowLabel)
+                          : qsTr("Another window is already attached on %1.")
+                                .arg(daemonControl.targetName)
+                font.pixelSize: 15
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: daemonControl.takeoverSupported
+                          ? qsTr("Taking over moves control of running terminals and agents to this window. The other window will be paused and told you took over. Nothing is stopped.")
+                          : qsTr("Update cortlandd on %1 to enable device takeover.")
+                                .arg(daemonControl.targetName)
+                font.pixelSize: 13
+                opacity: 0.85
+                wrapMode: Text.WordWrap
+            }
+
+            Label {
+                visible: daemonControl.takeoverError.length > 0
+                Layout.fillWidth: true
+                text: daemonControl.takeoverError
+                color: appTheme.error
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+                Button {
+                    visible: daemonControl.takeoverSupported
+                    flat: true
+                    enabled: !daemonControl.takeoverBusy
+                    text: qsTr("Cancel")
+                    onClicked: {
+                        win.closingConfirmed = true
+                        win.close()
+                    }
+                }
+                Button {
+                    visible: daemonControl.takeoverSupported
+                    highlighted: true
+                    enabled: !daemonControl.takeoverBusy
+                    text: daemonControl.takeoverBusy ? qsTr("Taking over...") : qsTr("Take over here")
+                    onClicked: daemonControl.requestTakeover()
+                }
+                Button {
+                    visible: !daemonControl.takeoverSupported
+                    highlighted: true
+                    text: qsTr("Close window")
+                    onClicked: {
+                        win.closingConfirmed = true
+                        win.close()
+                    }
+                }
+            }
         }
     }
 
@@ -1550,8 +1682,80 @@ ApplicationWindow {
     }
 
     Rectangle {
+        id: displacedBanner
+        visible: daemonControl.displaced
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: 44
+        z: 65
+        width: Math.min(displacedBannerRow.implicitWidth + 28, win.width - 32)
+        height: displacedBannerRow.implicitHeight + 16
+        radius: Math.min(8, appTheme.radius)
+        color: appTheme.mantle
+        border.color: appTheme.warning
+        Row {
+            id: displacedBannerRow
+            anchors.centerIn: parent
+            spacing: 10
+            Label {
+                text: qsTr("Sessions moved to %1. This window is paused; keystrokes are ignored.")
+                          .arg(daemonControl.displacedByLabel)
+                color: appTheme.foreground
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+                width: Math.min(implicitWidth, win.width - 280)
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            Rectangle {
+                width: takeBackBtnLabel.implicitWidth + 16
+                height: 24
+                radius: 4
+                color: appTheme.accent
+                opacity: daemonControl.takeoverBusy ? 0.6 : 1.0
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                    id: takeBackBtnLabel
+                    anchors.centerIn: parent
+                    text: daemonControl.takeoverBusy ? qsTr("Taking back...") : qsTr("Take back here")
+                    color: appTheme.accentForeground
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler {
+                    enabled: !daemonControl.takeoverBusy
+                    onTapped: daemonControl.requestTakeover()
+                }
+            }
+            Rectangle {
+                width: closeDisplacedBtnLabel.implicitWidth + 16
+                height: 24
+                radius: 4
+                color: appTheme.surface0
+                border.color: appTheme.surface1
+                anchors.verticalCenter: parent.verticalCenter
+                Text {
+                    id: closeDisplacedBtnLabel
+                    anchors.centerIn: parent
+                    text: qsTr("Close window")
+                    color: appTheme.foreground
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler {
+                    onTapped: {
+                        win.closingConfirmed = true
+                        win.close()
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
         id: remoteDisconnectBanner
-        visible: remoteHelper.isRemote && !remoteHelper.pendingConsent && !remoteHelper.connected
+        visible: remoteHelper.isRemote && !remoteHelper.pendingConsent && !remoteHelper.connected && !daemonControl.displaced && !daemonControl.pendingTakeover
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 44
@@ -1718,7 +1922,7 @@ ApplicationWindow {
     Connections {
         target: Qt.application
         function onAboutToQuit() {
-            if (!remoteHelper.isRemote) {
+            if (!remoteHelper.isRemote && !daemonControl.displaced && !daemonControl.pendingTakeover) {
                 if (!config.keepRunningOnQuit) {
                     for (let i = 0; i < grids.count; ++i) {
                         const g = grids.itemAt(i)
@@ -1729,7 +1933,8 @@ ApplicationWindow {
                     win.closeIdleSessions()
                 }
             }
-            win.saveSession()
+            if (!daemonControl.displaced && !daemonControl.pendingTakeover)
+                win.saveSession()
             if (win.recordsCosts) automation.recordAllCosts()
         }
     }

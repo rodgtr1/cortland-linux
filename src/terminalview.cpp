@@ -582,6 +582,18 @@ void TerminalView::closeSession() {
     if (wasConnecting) emit runningChanged();
 }
 
+void TerminalView::pauseForDisplacement() {
+    if (auto* daemon = qobject_cast<DaemonPty*>(m_pty)) {
+        daemon->pauseForDisplacement();
+    }
+}
+
+void TerminalView::resumeFromDisplacement() {
+    if (auto* daemon = qobject_cast<DaemonPty*>(m_pty)) {
+        daemon->resumeFromDisplacement();
+    }
+}
+
 void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     if (m_pty != daemon) return;
     m_connecting = false;
@@ -840,6 +852,9 @@ void TerminalView::start() {
     connect(daemon, &DaemonPty::started, this, [this, daemon] { onDaemonStarted(daemon); });
     connect(daemon, &DaemonPty::startFailed, this,
             [this, daemon](const QString& err) { onDaemonStartFailed(daemon, err); });
+    connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
+        if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
+    });
     daemon->startAsync(program, args, dir, env, m_cols, m_rows, pxW, pxH);
     emit runningChanged();
     emit gridChanged();
