@@ -34,13 +34,11 @@ open an issue when you hit one.
   (`j`/`k`, `v` Viewed, `s` stage, `c` comment), send comments back to the
   agent, or rewind the turn. Merge conflicts get Accept Current / Incoming /
   Both per conflict.
+- **Agents outlive the window.** Quit, crash, or update Cortland and every
+  agent keeps working; reopen it and they're back with their output. Run them
+  on another machine with `cortland --remote <host>`. See
+  [Persistent sessions](#persistent-sessions) below.
 - **Panes and workers.** Up to four splits per tab, and session restore.
-  Terminal PTYs are owned by `cortlandd` so running programs and agents keep
-  running when you quit or restart Cortland and reopen automatically on launch
-  even with `restore_session = false`, while idle shells are cleaned up on quit
-  (toggle with `[sessions] keep_running_on_quit` in `config.toml`, or use
-  **Stop All Sessions** in the command palette; see
-  [`docs/cortlandd.md`](docs/cortlandd.md)).
   Every pane has a short id (`#482`) on its tab or header, accepted anywhere a
   pane is named. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
@@ -77,6 +75,53 @@ open an issue when you hit one.
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
 program in the pane.
+
+## Persistent sessions
+
+Every pane runs in `cortlandd`, a small per-user service that Cortland starts
+when it needs it. The window only draws the panes, so it can go away without
+taking your work with it:
+
+- **Quit mid-turn and reopen.** The agent is still working, with its
+  scrollback. Panes running something keep running; shells idle at their
+  prompt close when you quit. On launch, every running session reopens in its
+  split layout, even with `restore_session = false`. A program that finished
+  while the window was closed reopens with its final output (kept 24 hours).
+- **Nothing needs the window.** Agent status, hooks, edit approvals, tasks,
+  and the control socket live in `cortlandd`, so `cortland-ctl`,
+  `cortland-api`, and `cortland-mcp` keep working with no window open, and a
+  pending approval waits for your answer.
+- **Updates don't stop anything.** A new build's `cortlandd --takeover` takes
+  over every running terminal, its output, and agent state.
+- **Remote hosts.** `cortland --remote <host>` attaches a window to
+  `cortlandd` on another machine over SSH, so agents run there and keep going
+  with your laptop shut. The first connect asks before installing `cortlandd`
+  under `~/.local/share/cortland/remote/` on the host (no root, nothing else
+  touched; updates ask too). Files, Search, the editor, Git, and the changes
+  pane work against the host, and agents there report to your window with
+  their approvals. Remove it with **Remove cortlandd from <host>** in the
+  palette, or `cortland --remote <host> --uninstall`. Every install, update,
+  and removal is logged to `~/.local/state/cortland/remote-install.log`.
+- **Several windows.** When another machine's window already has the
+  sessions, choose **Take over here** (the other window pauses, with **Take
+  back here**) or **Attach alongside** (both live; the first answer to an
+  approval wins). `--takeover` and `--alongside` skip the question.
+
+```toml
+[sessions]
+keep_running_on_quit = true   # false: quitting stops every session
+
+[[remote.hosts]]              # optional; ~/.ssh/config hosts work as-is
+name = "buildbox"
+host = "me@10.0.0.12"
+always_update = false
+```
+
+**Stop All Sessions** in the command palette ends every session at once. The
+service's socket is `$XDG_RUNTIME_DIR/cortland/cortlandd.sock` (mode `0600`)
+and its log is `~/.local/state/cortland/cortlandd.log`. The macOS app doesn't
+have this yet. [`docs/cortlandd.md`](docs/cortlandd.md) has the design and
+protocol.
 
 ## Install
 
