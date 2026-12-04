@@ -111,4 +111,24 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$srcdir/cortland.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
   install -Dm644 "$srcdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"
+  # The self-contained cortlandd for remote hosts (bin/package-cortlandd puts
+  # it in dist/). Shipped only when its build id matches this build's, so a
+  # stale tarball never makes a remote update loop.
+  local _dist="$startdir/../dist"
+  if [ -f "$_dist/manifest.json" ]; then
+    local _want _have
+    _want="$(sh bin/build-id)"
+    _have="$(sed -n 's/.*"buildId": *"\([^"]*\)".*/\1/p' "$_dist/manifest.json")"
+    if [ "$_want" = "$_have" ]; then
+      install -Dm644 "$_dist/manifest.json" "$pkgdir/usr/share/cortland/remote/manifest.json"
+      local _f
+      for _f in "$_dist"/cortlandd-*-linux-*.tar.gz "$_dist"/cortlandd-*-linux-*.tar.gz.sha256; do
+        [ -f "$_f" ] && install -Dm644 "$_f" "$pkgdir/usr/share/cortland/remote/$(basename "$_f")"
+      done
+    else
+      echo "Not shipping dist/: its cortlandd is build $_have, this build is $_want. Run bin/package-cortlandd." >&2
+    fi
+  else
+    echo "No dist/manifest.json: remote hosts can't be installed or updated from this package. Run bin/package-cortlandd first." >&2
+  fi
 }
