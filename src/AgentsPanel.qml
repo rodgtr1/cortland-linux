@@ -57,9 +57,71 @@ Rectangle {
         }
     }
 
+    // Step 4c (decision 5): sessions another attached window opened. They
+    // are listed here and open as a tab only when asked. Empty, and so
+    // invisible, with one window.
+    Column {
+        id: elsewhere
+        anchors.top: review.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        readonly property var sessions: multiWindow.openedElsewhere
+        topPadding: sessions.length > 0 ? 10 : 0
+        bottomPadding: sessions.length > 0 ? 6 : 0
+        spacing: 2
+        Text {
+            visible: elsewhere.sessions.length > 0
+            text: qsTr("Open in another window").toLocaleUpperCase(Qt.locale())
+            color: appTheme.overlay0
+            font.pixelSize: Math.round(10 * config.sidebarTextScale)
+            font.weight: Font.DemiBold
+        }
+        Repeater {
+            model: elsewhere.sessions
+            delegate: Item {
+                id: elsewhereRow
+                required property var modelData
+                width: elsewhere.width
+                height: elsewhereLabel.implicitHeight + 8
+                Rectangle {
+                    anchors.fill: parent
+                    visible: elsewhereHover.hovered
+                    radius: Math.min(4, appTheme.radius)
+                    color: Qt.rgba(1, 1, 1, 0.04)
+                }
+                Text {
+                    id: elsewhereLabel
+                    x: 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: parent.width - openLabel.implicitWidth - 12
+                    text: elsewhereRow.modelData.label
+                    color: appTheme.subtext0
+                    font.pixelSize: Math.round(12 * config.sidebarTextScale)
+                    elide: Text.ElideRight
+                }
+                Text {
+                    id: openLabel
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Open here")
+                    color: elsewhereHover.hovered ? appTheme.accent : appTheme.overlay0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                }
+                HoverHandler { id: elsewhereHover; cursorShape: Qt.PointingHandCursor }
+                ToolTip.visible: elsewhereHover.hovered && (elsewhereRow.modelData.cwd || "").length > 0
+                ToolTip.delay: 600
+                ToolTip.text: elsewhereRow.modelData.cwd || ""
+                TapHandler { onTapped: win.openElsewhereSession(elsewhereRow.modelData.sessionId) }
+            }
+        }
+    }
+
     ListView {
         id: list
-        anchors.top: review.bottom
+        anchors.top: elsewhere.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: footer.visible ? footer.top : parent.bottom
@@ -284,7 +346,7 @@ Rectangle {
         }
 
         Text {
-            visible: list.count === 0 && approvals.count === 0
+            visible: list.count === 0 && approvals.count === 0 && elsewhere.sessions.length === 0
             anchors.horizontalCenter: parent.horizontalCenter
             y: 40
             width: parent.width - 24

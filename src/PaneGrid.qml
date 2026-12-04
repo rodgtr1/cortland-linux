@@ -383,6 +383,44 @@ Item {
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: grid.paneFinished(entryId, true) }
             }
+            // Another window owns this session's size (Step 4c): the pane
+            // shows the PTY at that size, clipped, and says so here. The
+            // badge sits in the strip below the rows drawn (the view keeps
+            // one free while clipping), so it never covers terminal text.
+            // Focusing the window or typing here makes this window the owner.
+            Item {
+                id: sizeBadgeStrip
+                readonly property real gridBottom: view.padding + view.shownRows * view.cellHeight
+                visible: view.sizeBadge.length > 0 && height >= sizeBadge.height + 2
+                x: 0
+                y: gridBottom
+                width: parent.width
+                height: Math.max(0, parent.height - gridBottom)
+                Rectangle {
+                    id: sizeBadge
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    anchors.top: parent.top
+                    anchors.topMargin: 2
+                    width: sizeBadgeText.implicitWidth + 12
+                    height: Math.min(sizeBadgeText.implicitHeight + 6, Math.max(sizeBadgeText.implicitHeight, view.cellHeight))
+                    radius: Math.min(4, appTheme.radius)
+                    color: appTheme.surface
+                    opacity: 0.92
+                    Text {
+                        id: sizeBadgeText
+                        anchors.centerIn: parent
+                        text: view.sizeBadge
+                        color: appTheme.subtext0
+                        font.pixelSize: 10
+                        font.features: { "tnum": 1 }
+                    }
+                    HoverHandler { id: sizeBadgeHover }
+                    ToolTip.visible: sizeBadgeHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Another window set this terminal's size. Type here or focus this window to size it to this window.")
+                }
+            }
             Rectangle {
                 visible: view.connecting
                 anchors.right: parent.right

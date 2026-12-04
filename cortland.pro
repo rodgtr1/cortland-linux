@@ -74,6 +74,8 @@ HEADERS += \
     src/daemonprotocol.h \
     src/daemonpty.h \
     src/daemoncontrolclient.h \
+    src/multiwindow.h \
+    src/sizeclaim.h \
     src/remotemux.h \
     src/remoteinstaller.h \
     src/remotetransport.h \
@@ -149,6 +151,7 @@ SOURCES += \
     src/ptyprocess.cpp \
     src/daemonpty.cpp \
     src/daemoncontrolclient.cpp \
+    src/multiwindow.cpp \
     src/remoteinstaller.cpp \
     src/remotetransport.cpp \
     src/terminalcore.cpp \

@@ -163,6 +163,20 @@ private:
     bool m_reconnecting = false;
     bool m_reconnectInFlight = false;
     bool m_paused = false;
+    // A Spawn the daemon rejected because another window took over at that
+    // moment: sent again when this window takes back (Step 4a follow-up).
+    struct PendingSpawn {
+        QString program;
+        QStringList args;
+        QString workingDirectory;
+        QStringList environment;
+    };
+    PendingSpawn m_lastSpawn;
+    bool m_respawnOnResume = false;
+    // The generation of a Spawn still in flight when the pane paused, so a
+    // displaced rejection that arrives after the pause still counts.
+    uint64_t m_pausedSpawnGen = 0;
+    uint64_t m_spawnGen = 0;
     bool m_forceReplayOnReconnect = false;
     bool m_replaying = false;
     bool m_serverPrepare = false;

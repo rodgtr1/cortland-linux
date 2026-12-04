@@ -26,6 +26,8 @@ HEADERS += \
     ../src/sessionrecall.h \
     ../src/sessionrecall_p.h \
     ../src/terminalview.h \
+    ../src/multiwindow.h \
+    ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
     ../src/textdiff.h \
@@ -80,6 +82,7 @@ SOURCES += \
     ../src/sessionrecall_scan.cpp \
     ../src/sessionrecall_search.cpp \
     ../src/terminalview.cpp \
+    ../src/multiwindow.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
     ../src/textdiff.cpp \

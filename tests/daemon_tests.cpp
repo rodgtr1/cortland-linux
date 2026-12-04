@@ -8,6 +8,9 @@
 #include <QThread>
 #include <QUrl>
 #include <QtConcurrent>
+
+#include <algorithm>
+#include <functional>
 #include <QtTest>
 
 #include <ghostty/vt.h>
@@ -26,6 +29,7 @@
 #include "daemonprotocol.h"
 #include "daemonpty.h"
 #include "daemonserver.h"
+#include "multiwindow.h"
 #include "filetreemodel.h"
 #include "gitbranch.h"
 #include "gitpanelmodel.h"
@@ -61,9 +65,11 @@ struct TestDaemon {
     explicit TestDaemon(const QString& sock, int idleMs = 30000,
                         int exitedRetentionMs = cortlandd::kDefaultExitedRetentionMs,
                         int maxRetainedExited = cortlandd::kMaxRetainedExitedSessions,
-                        const QString& controlSock = {}, const QString& configPath = {}) {
+                        const QString& controlSock = {}, const QString& configPath = {},
+                        bool remoteManaged = false) {
         server = new cortlandd::DaemonServer(sock, idleMs, cortlandd::kDefaultReplayCapacity,
-                                             exitedRetentionMs, maxRetainedExited, nullptr, controlSock, configPath);
+                                             exitedRetentionMs, maxRetainedExited, nullptr, controlSock, configPath,
+                                             remoteManaged);
         server->moveToThread(&thread);
         thread.start();
     }
@@ -125,7 +131,71 @@ struct TestDaemon {
         QMetaObject::invokeMethod(server, [this, &err] { err = server->lastError(); }, Qt::BlockingQueuedConnection);
         return err;
     }
+    QPair<int, int> ptySize(const QString& sid) {
+        QPair<int, int> v;
+        QMetaObject::invokeMethod(server, [this, &v, sid] { v = server->sessionPtySizeForTest(sid); },
+                                  Qt::BlockingQueuedConnection);
+        return v;
+    }
+    QString sizeOwner(const QString& sid) {
+        QString v;
+        QMetaObject::invokeMethod(server, [this, &v, sid] { v = server->sessionSizeOwnerForTest(sid); },
+                                  Qt::BlockingQueuedConnection);
+        return v;
+    }
 };
+
+// Step 4b helpers: a raw window control connection (handshake + WindowAttach)
+// so a test can send exactly the WindowAttach fields it needs.
+int rawWindowAttach(const QString& sock, const QJsonObject& req, QJsonObject& ackOut) {
+    const QByteArray path = QFile::encodeName(sock);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.constData(), size_t(path.size()));
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
+    cortlandd::Frame f;
+    if (!cortlandd::writeAllFd(fd, hello.constData(), hello.size(), 2000) ||
+        !cortlandd::readFrameExactFd(fd, f, 2000) || f.type != cortlandd::FrameType::HelloAck) {
+        ::close(fd);
+        return -1;
+    }
+    const QByteArray attach = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowAttach, req);
+    if (!cortlandd::writeAllFd(fd, attach.constData(), attach.size(), 2000) ||
+        !cortlandd::readFrameExactFd(fd, f, 2000) || f.type != cortlandd::FrameType::WindowAttachAck) {
+        ::close(fd);
+        return -1;
+    }
+    ackOut = QJsonDocument::fromJson(f.payload).object();
+    return fd;
+}
+
+// Reads StateEvents from a raw window connection until one of `kind` arrives
+// (other kinds are skipped). Returns an empty object on timeout or EOF.
+QJsonObject readStateEventOfKind(int fd, const QString& kind, int timeoutMs = 3000,
+                                 QList<QJsonObject>* seen = nullptr) {
+    QElapsedTimer t;
+    t.start();
+    while (t.elapsed() < timeoutMs) {
+        cortlandd::Frame f;
+        if (!cortlandd::readFrameExactFd(fd, f, std::max(1, int(timeoutMs - t.elapsed())))) return {};
+        if (f.type != cortlandd::FrameType::StateEvent) continue;
+        const QJsonObject ev = QJsonDocument::fromJson(f.payload).object();
+        if (seen) seen->append(ev);
+        if (ev.value(QStringLiteral("kind")).toString() == kind) return ev;
+    }
+    return {};
+}
+
+void sendRawWindowUpdate(int fd, const QJsonObject& update) {
+    const QByteArray frame = cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowUpdate, update);
+    (void)cortlandd::writeAllFd(fd, frame.constData(), frame.size(), 2000);
+}
 
 } // namespace
 
@@ -7188,6 +7258,1070 @@ private slots:
         QCOMPARE(finishedASpy.count(), 0);
 
         ptyA.closeSession();
+    }
+
+    // --- Milestone 4, Step 4b: Side-by-Side Multi-Attach tests (cases 7-14) ---
+
+    // Runs a blocking control-socket call off the test thread (so window
+    // clients on the test thread can answer forwards), pumping events.
+    static QJsonObject callControlPumping(const QString& ctrlSock, const QJsonObject& req, int timeoutMs = 5000) {
+        QFuture<QJsonObject> fut = QtConcurrent::run([ctrlSock, req, timeoutMs] {
+            return sendIpcSync(ctrlSock, req, timeoutMs);
+        });
+        QElapsedTimer t;
+        t.start();
+        while (!fut.isFinished() && t.elapsed() < timeoutMs + 1000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(5);
+        }
+        fut.waitForFinished();
+        return fut.result();
+    }
+
+    // 7. Concurrent multi-attach and PTY fan-out: A and B both attach
+    //    (B with multiAttach) to one live session -> output reaches both,
+    //    input from either reaches the PTY, Exited reaches both. Without
+    //    multiAttach a third window is still rejected exactly as in 4a.
+    void multiAttachPtyFanOut() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-7-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        QVERIFY(winA.hasCapability(QStringLiteral("multi_window")));
+
+        // Without multiAttach a second window is rejected as in 4a, and is
+        // told side-by-side attach is possible.
+        DaemonControlClient winC;
+        QVERIFY(!winC.attach(sock, ctrl, false, 3000));
+        QVERIFY(winC.alreadyAttached());
+        QVERIFY(winC.supportsTakeover());
+        QVERIFY(winC.supportsMultiAttach());
+
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        winB.setMultiAttach(true);
+        QSignalSpy eventsA(&winA, &DaemonControlClient::stateEvent);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QVERIFY(winB.attachedAlongside());
+        QVERIFY(!winB.displacedPrevious());
+        QVERIFY(winB.windowToken() != winA.windowToken());
+        QVERIFY(!winA.isDisplaced());
+        QCOMPARE(winB.snapshot().value(QStringLiteral("windows")).toArray().size(), 2);
+        // A hears that B joined.
+        QTRY_VERIFY_WITH_TIMEOUT(std::any_of(eventsA.cbegin(), eventsA.cend(), [](const QList<QVariant>& a) {
+                                     const QJsonObject ev = a.first().toJsonObject();
+                                     return ev.value(QStringLiteral("kind")).toString() == QLatin1String("window_list") &&
+                                            ev.value(QStringLiteral("windows")).toArray().size() == 2;
+                                 }),
+                                 3000);
+
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        QByteArray outA;
+        QSignalSpy finishedA(&ptyA, &PtyBackend::finished);
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo FANOUT_INIT; cat")},
+                            dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        const pid_t childPid = ptyA.pid();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("FANOUT_INIT"), 3000);
+
+        DaemonPty ptyB;
+        ptyB.setWindowToken(winB.windowToken());
+        QByteArray outB;
+        QSignalSpy finishedB(&ptyB, &PtyBackend::finished);
+        QObject::connect(&ptyB, &PtyBackend::output, &ptyB, [&](const QByteArray& d) { outB.append(d); });
+        QVERIFY2(ptyB.attach(sid, 80, 24, 0, 0), qPrintable(ptyB.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("FANOUT_INIT"), 3000);
+
+        // Both stay attached: SessionList reports attachedCount 2.
+        QJsonArray listed;
+        QVERIFY(DaemonPty::listSessions(listed, sock));
+        QCOMPARE(listed.size(), 1);
+        QCOMPARE(listed.first().toObject().value(QStringLiteral("attached")).toBool(), true);
+        QCOMPARE(listed.first().toObject().value(QStringLiteral("attachedCount")).toInt(), 2);
+
+        ptyB.write("TYPED_IN_B\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("TYPED_IN_B") && outB.contains("TYPED_IN_B"), 3000);
+        ptyA.write("TYPED_IN_A\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("TYPED_IN_A") && outB.contains("TYPED_IN_A"), 3000);
+        QVERIFY(processAlive(childPid));
+
+        // End of input: cat and the shell exit; Exited reaches both windows.
+        ptyA.write("\x04");
+        QTRY_VERIFY_WITH_TIMEOUT(finishedA.count() == 1 && finishedB.count() == 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.sessionCount(), 0, 3000);
+    }
+
+    // 8. Approval fan-out and first-to-answer wins: a parked show_diff shows
+    //    in A and B -> A resolves -> B's resolve is a no-op -> both get empty
+    //    approvals and one diff event carrying resolvedBy.
+    void multiAttachApprovalFirstAnswerWins() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-8-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[approval]\nmode = \"ask\"\n");
+        }
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl, cfgPath);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        winB.setMultiAttach(true);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+
+        const QString paneId = QStringLiteral("44444444-5555-4666-8777-888888888888");
+        DaemonPty pty;
+        pty.setWindowToken(winA.windowToken());
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), paneId}});
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                           dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+        auto closePty = qScopeGuard([&] { pty.closeSession(); });
+
+        QList<QJsonObject> evA, evB;
+        QObject::connect(&winA, &DaemonControlClient::stateEvent, &winA, [&](const QJsonObject& e) { evA << e; });
+        QObject::connect(&winB, &DaemonControlClient::stateEvent, &winB, [&](const QJsonObject& e) { evB << e; });
+        auto lastApprovals = [](const QList<QJsonObject>& evs) -> QJsonArray {
+            for (auto it = evs.crbegin(); it != evs.crend(); ++it) {
+                if (it->value(QStringLiteral("kind")).toString() == QLatin1String("approvals"))
+                    return it->value(QStringLiteral("approvals")).toArray();
+            }
+            return {};
+        };
+        auto diffEvents = [](const QList<QJsonObject>& evs) {
+            QList<QJsonObject> out;
+            for (const QJsonObject& e : evs)
+                if (e.value(QStringLiteral("kind")).toString() == QLatin1String("diff") &&
+                    e.value(QStringLiteral("decision")).toString() != QLatin1String("pending"))
+                    out << e;
+            return out;
+        };
+
+        // Park a show_diff on its own connection (answered once resolved).
+        auto parkDiff = [&](const QString& name) {
+            return QtConcurrent::run([ctrl, paneId, path = dir.filePath(name)] {
+                return sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("show_diff")},
+                                          {QStringLiteral("pane_id"), paneId},
+                                          {QStringLiteral("path"), path},
+                                          {QStringLiteral("old"), QStringLiteral("old\n")},
+                                          {QStringLiteral("new"), QStringLiteral("new\n")}},
+                                   8000);
+            });
+        };
+
+        // Round 1: both windows answer at once; exactly one wins.
+        QFuture<QJsonObject> diff1 = parkDiff(QStringLiteral("one.txt"));
+        QTRY_VERIFY_WITH_TIMEOUT(lastApprovals(evA).size() == 1 && lastApprovals(evB).size() == 1, 3000);
+        const int id1 = lastApprovals(evA).first().toObject().value(QStringLiteral("id")).toInt();
+        QCOMPARE(lastApprovals(evB).first().toObject().value(QStringLiteral("id")).toInt(), id1);
+        winA.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                               {QStringLiteral("id"), id1},
+                               {QStringLiteral("accepted"), true},
+                               {QStringLiteral("remember"), QString()}});
+        winB.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                               {QStringLiteral("id"), id1},
+                               {QStringLiteral("accepted"), false},
+                               {QStringLiteral("remember"), QString()}});
+        QTRY_VERIFY_WITH_TIMEOUT(diff1.isFinished(), 5000);
+        const QJsonObject reply1 = diff1.result();
+        QVERIFY(reply1.value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(diffEvents(evA).size() == 1 && diffEvents(evB).size() == 1, 3000);
+        QTest::qWait(150);
+        QCOMPARE(diffEvents(evA).size(), 1); // the loser's resolve changed nothing
+        QCOMPARE(diffEvents(evB).size(), 1);
+        const QString winner = diffEvents(evA).first().value(QStringLiteral("resolvedBy")).toString();
+        QCOMPARE(diffEvents(evB).first().value(QStringLiteral("resolvedBy")).toString(), winner);
+        QVERIFY(winner == QLatin1String("laptop-a (local)") || winner == QLatin1String("desktop-b (local)"));
+        QCOMPARE(reply1.value(QStringLiteral("accepted")).toBool(), winner == QLatin1String("laptop-a (local)"));
+        QTRY_VERIFY_WITH_TIMEOUT(lastApprovals(evA).isEmpty() && lastApprovals(evB).isEmpty(), 3000);
+
+        // Round 2: A answers first; B's later answer for the same id is a no-op.
+        evA.clear();
+        evB.clear();
+        QFuture<QJsonObject> diff2 = parkDiff(QStringLiteral("two.txt"));
+        QTRY_VERIFY_WITH_TIMEOUT(lastApprovals(evA).size() == 1 && lastApprovals(evB).size() == 1, 3000);
+        const int id2 = lastApprovals(evB).first().toObject().value(QStringLiteral("id")).toInt();
+        winA.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                               {QStringLiteral("id"), id2},
+                               {QStringLiteral("accepted"), true},
+                               {QStringLiteral("remember"), QString()}});
+        QTRY_VERIFY_WITH_TIMEOUT(diffEvents(evB).size() == 1, 3000);
+        QCOMPARE(diffEvents(evB).first().value(QStringLiteral("resolvedBy")).toString(),
+                 QStringLiteral("laptop-a (local)"));
+        QCOMPARE(diffEvents(evB).first().value(QStringLiteral("decision")).toString(), QStringLiteral("accepted"));
+        QTRY_VERIFY_WITH_TIMEOUT(lastApprovals(evB).isEmpty(), 3000);
+        winB.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_resolve")},
+                               {QStringLiteral("id"), id2},
+                               {QStringLiteral("accepted"), false},
+                               {QStringLiteral("remember"), QString()}});
+        QTRY_VERIFY_WITH_TIMEOUT(diff2.isFinished(), 5000);
+        QCOMPARE(diff2.result().value(QStringLiteral("accepted")).toBool(), true);
+        QTest::qWait(150);
+        QCOMPARE(diffEvents(evA).size(), 1);
+        QCOMPARE(diffEvents(evB).size(), 1);
+    }
+
+    // 9. Agent state and task fan-out: an agent_status hook and task_new /
+    //    task note events reach A and B; a session spawned from A emits
+    //    session_opened to B only.
+    void multiAttachStateAndTaskFanOut() {
+        const QString ctlBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        QVERIFY2(QFileInfo(ctlBin).isExecutable(), "cortland-ctl not built in build/tools (run bin/build)");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-9-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        winB.setMultiAttach(true);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+
+        QList<QJsonObject> evA, evB;
+        QObject::connect(&winA, &DaemonControlClient::stateEvent, &winA, [&](const QJsonObject& e) { evA << e; });
+        QObject::connect(&winB, &DaemonControlClient::stateEvent, &winB, [&](const QJsonObject& e) { evB << e; });
+        auto find = [](const QList<QJsonObject>& evs, const QString& kind,
+                       std::function<bool(const QJsonObject&)> pred = {}) -> QJsonObject {
+            for (const QJsonObject& e : evs)
+                if (e.value(QStringLiteral("kind")).toString() == kind && (!pred || pred(e))) return e;
+            return {};
+        };
+
+        const QString paneId = QStringLiteral("55555555-6666-4777-8888-999999999999");
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        ptyA.setSpawnMetadata({{QStringLiteral("paneId"), paneId}, {QStringLiteral("title"), QStringLiteral("lead")}});
+        QByteArray outA;
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {}, dir.path(),
+                            {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrl, QStringLiteral("PS1=$ ")}, 80, 24, 0, 0),
+                 qPrintable(ptyA.lastError()));
+        auto closePty = qScopeGuard([&] { ptyA.closeSession(); });
+        const QString sid = ptyA.sessionId();
+
+        // session_opened reaches B (with the pane id), never the spawner A.
+        QTRY_VERIFY_WITH_TIMEOUT(!find(evB, QStringLiteral("session_opened")).isEmpty(), 3000);
+        const QJsonObject opened = find(evB, QStringLiteral("session_opened"));
+        QCOMPARE(opened.value(QStringLiteral("sessionId")).toString(), sid);
+        QCOMPARE(opened.value(QStringLiteral("paneId")).toString(), paneId);
+        QCOMPARE(opened.value(QStringLiteral("meta")).toObject().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("lead"));
+        QVERIFY(find(evA, QStringLiteral("session_opened")).isEmpty());
+
+        // An agent_status hook fans out to both windows.
+        const QJsonObject rep = sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                                   {QStringLiteral("pane_id"), paneId},
+                                                   {QStringLiteral("status"), QStringLiteral("busy")},
+                                                   {QStringLiteral("protocol_version"), 2}});
+        QVERIFY(rep.value(QStringLiteral("ok")).toBool());
+        auto isBusy = [&](const QJsonObject& e) {
+            return e.value(QStringLiteral("paneId")).toString() == paneId &&
+                   e.value(QStringLiteral("agentState")).toObject().value(QStringLiteral("state")).toString() ==
+                       QLatin1String("working");
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!find(evA, QStringLiteral("agent_state"), isBusy).isEmpty() &&
+                                     !find(evB, QStringLiteral("agent_state"), isBusy).isEmpty(),
+                                 3000);
+
+        // task new, run inside the pane (it becomes the lead), reaches both.
+        ptyA.write(QStringLiteral("'%1' task new 'fan-out check'; echo TASK_NEW_DONE\n").arg(ctlBin).toUtf8());
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("TASK_NEW_DONE"), 5000);
+        auto hasTask = [](const QJsonObject& e) { return !e.value(QStringLiteral("tasks")).toArray().isEmpty(); };
+        QTRY_VERIFY_WITH_TIMEOUT(!find(evA, QStringLiteral("tasks"), hasTask).isEmpty() &&
+                                     !find(evB, QStringLiteral("tasks"), hasTask).isEmpty(),
+                                 3000);
+        const QJsonObject taskObj =
+            find(evB, QStringLiteral("tasks"), hasTask).value(QStringLiteral("tasks")).toArray().first().toObject();
+        const QString taskId = taskObj.value(QStringLiteral("id")).toString();
+        QVERIFY(!taskId.isEmpty());
+
+        // A task log entry (note) also fans out to both.
+        evA.clear();
+        evB.clear();
+        const QJsonObject note = sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("task_note")},
+                                                    {QStringLiteral("task"), taskId},
+                                                    {QStringLiteral("text"), QStringLiteral("progress from a worker")}});
+        QVERIFY2(note.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(note).toJson()));
+        QTRY_VERIFY_WITH_TIMEOUT(!find(evA, QStringLiteral("tasks"), hasTask).isEmpty() &&
+                                     !find(evB, QStringLiteral("tasks"), hasTask).isEmpty(),
+                                 3000);
+    }
+
+    // 10. Size ownership and SIGWINCH: A (120x40) and B (80x24) on one
+    //     session -> A types (120x40); B resizes to 70x20 without focus or
+    //     input (stays 120x40); B types (70x20, child gets SIGWINCH); A
+    //     focuses (120x40 again); B owns again then disconnects (back to A).
+    void multiAttachSizeOwnership() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-10-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("desktop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("laptop-b (local)"));
+        winB.setMultiAttach(true);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QList<QJsonObject> evA;
+        QObject::connect(&winA, &DaemonControlClient::stateEvent, &winA, [&](const QJsonObject& e) { evA << e; });
+
+        const QString paneId = QStringLiteral("66666666-7777-4888-8999-aaaaaaaaaaaa");
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        ptyA.setSpawnMetadata({{QStringLiteral("paneId"), paneId}});
+        QByteArray outA;
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        // Every SIGWINCH prints the tty size the child sees.
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"),
+                            {QStringLiteral("-c"),
+                             QStringLiteral("stty -echo; trap 'echo WINCH $(stty size)' WINCH; echo SIZE_READY; "
+                                            "while :; do sleep 0.05; done")},
+                            dir.path(), {}, 120, 40, 0, 0),
+                 qPrintable(ptyA.lastError()));
+        auto closePty = qScopeGuard([&] { ptyA.closeSession(); });
+        const QString sid = ptyA.sessionId();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("SIZE_READY"), 3000);
+        QCOMPARE(daemon.sizeOwner(sid), winA.windowToken());
+
+        auto ptyB = std::make_unique<DaemonPty>();
+        ptyB->setWindowToken(winB.windowToken());
+        QVERIFY2(ptyB->attach(sid, 80, 24, 0, 0), qPrintable(ptyB->lastError()));
+        // A joining viewer does not take the size.
+        QCOMPARE(daemon.ptySize(sid), qMakePair(120, 40));
+        QCOMPARE(daemon.sizeOwner(sid), winA.windowToken());
+
+        ptyA.write("a");
+        QTest::qWait(100);
+        QCOMPARE(daemon.ptySize(sid), qMakePair(120, 40));
+
+        // Non-owner resize: stored, PTY untouched, no SIGWINCH.
+        outA.clear();
+        ptyB->resize(70, 20, 0, 0);
+        QTest::qWait(300);
+        QCOMPARE(daemon.ptySize(sid), qMakePair(120, 40));
+        QVERIFY2(!outA.contains("WINCH"), outA.constData());
+
+        // B types: B owns the size, the PTY resizes, the child sees SIGWINCH.
+        evA.clear();
+        ptyB->write("b");
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.ptySize(sid), qMakePair(70, 20), 3000);
+        QCOMPARE(daemon.sizeOwner(sid), winB.windowToken());
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("WINCH 20 70"), 3000);
+        auto sizeEvent = [&](int cols, int rows) {
+            for (const QJsonObject& e : evA) {
+                if (e.value(QStringLiteral("kind")).toString() == QLatin1String("session_size") &&
+                    e.value(QStringLiteral("sessionId")).toString() == sid &&
+                    e.value(QStringLiteral("cols")).toInt() == cols && e.value(QStringLiteral("rows")).toInt() == rows)
+                    return e;
+            }
+            return QJsonObject{};
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!sizeEvent(70, 20).isEmpty(), 3000);
+        QCOMPARE(sizeEvent(70, 20).value(QStringLiteral("ownerLabel")).toString(), QStringLiteral("laptop-b (local)"));
+
+        // A focuses the pane: A owns again (120x40, SIGWINCH).
+        outA.clear();
+        winA.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")}, {QStringLiteral("paneId"), paneId}});
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.ptySize(sid), qMakePair(120, 40), 3000);
+        QCOMPARE(daemon.sizeOwner(sid), winA.windowToken());
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("WINCH 40 120"), 3000);
+
+        // B takes it back by typing, then disconnects: ownership falls back to A.
+        ptyB->write("b");
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.ptySize(sid), qMakePair(70, 20), 3000);
+        outA.clear();
+        ptyB.reset(); // detaches without killing
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.ptySize(sid), qMakePair(120, 40), 3000);
+        QCOMPARE(daemon.sizeOwner(sid), winA.windowToken());
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("WINCH 40 120"), 3000);
+    }
+
+    // 11. Approval mode ownership on a --remote-managed daemon: A sets
+    //     review, B attaches with its local default ask -> daemon stays
+    //     review and says so in B's snapshot; B explicitly picks ask ->
+    //     daemon switches and A is told who changed it.
+    void multiAttachApprovalModeOwnership() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-11-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        const QString shellBase = dir.filePath(QStringLiteral("shellbase"));
+        QVERIFY(QDir().mkpath(shellBase));
+        shellintegration::setBaseDirectory(shellBase);
+        auto restoreBase = qScopeGuard([&] { shellintegration::setBaseDirectory(QString()); });
+        auto readMode = [&](const QString& name) {
+            QFile f(QDir(shellBase).filePath(name));
+            return f.open(QIODevice::ReadOnly) ? f.readAll().trimmed() : QByteArray();
+        };
+
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrl, cfgPath, /*remoteManaged=*/true);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+
+        QJsonObject ackA;
+        const int fdA = rawWindowAttach(sock, {{QStringLiteral("remote"), true},
+                                               {QStringLiteral("windowLabel"), QStringLiteral("laptop-a (remote)")},
+                                               {QStringLiteral("approvalMode"), QStringLiteral("review")},
+                                               {QStringLiteral("sandboxApprovalMode"), QStringLiteral("review")}},
+                                        ackA);
+        QVERIFY(fdA >= 0);
+        auto closeA = qScopeGuard([&] { ::close(fdA); });
+        QVERIFY(ackA.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(readMode(QStringLiteral("approval-mode")), QByteArray("review"));
+
+        QJsonObject ackB;
+        const int fdB = rawWindowAttach(sock, {{QStringLiteral("remote"), true},
+                                               {QStringLiteral("multiAttach"), true},
+                                               {QStringLiteral("windowLabel"), QStringLiteral("desktop-b (remote)")},
+                                               {QStringLiteral("approvalMode"), QStringLiteral("ask")},
+                                               {QStringLiteral("sandboxApprovalMode"), QStringLiteral("ask")}},
+                                        ackB);
+        QVERIFY(fdB >= 0);
+        auto closeB = qScopeGuard([&] { ::close(fdB); });
+        QVERIFY(ackB.value(QStringLiteral("ok")).toBool());
+        QVERIFY(ackB.value(QStringLiteral("capabilities")).toArray().contains(QStringLiteral("multi_window")));
+        const QJsonObject snapB = ackB.value(QStringLiteral("snapshot")).toObject();
+        QCOMPARE(snapB.value(QStringLiteral("approvalMode")).toString(), QStringLiteral("review"));
+        QCOMPARE(snapB.value(QStringLiteral("sandboxApprovalMode")).toString(), QStringLiteral("review"));
+        QTest::qWait(100);
+        QCOMPARE(readMode(QStringLiteral("approval-mode")), QByteArray("review"));
+
+        // B explicitly changes the mode -> host switches, A hears it.
+        sendRawWindowUpdate(fdB, {{QStringLiteral("kind"), QStringLiteral("approval_mode")},
+                                  {QStringLiteral("mode"), QStringLiteral("ask")},
+                                  {QStringLiteral("sandboxMode"), QStringLiteral("auto")}});
+        const QJsonObject modeEv = readStateEventOfKind(fdA, QStringLiteral("approval_mode"));
+        QCOMPARE(modeEv.value(QStringLiteral("mode")).toString(), QStringLiteral("ask"));
+        QCOMPARE(modeEv.value(QStringLiteral("sandboxMode")).toString(), QStringLiteral("auto"));
+        QCOMPARE(modeEv.value(QStringLiteral("changedBy")).toString(), QStringLiteral("desktop-b (remote)"));
+        QTRY_COMPARE_WITH_TIMEOUT(readMode(QStringLiteral("approval-mode")), QByteArray("ask"), 3000);
+        QCOMPARE(readMode(QStringLiteral("approval-mode-sandbox")), QByteArray("auto"));
+
+        // A reconnecting window (same token) with another local default does
+        // not change it either.
+        QJsonObject ackA2;
+        const int fdA2 = rawWindowAttach(sock, {{QStringLiteral("remote"), true},
+                                                {QStringLiteral("windowToken"), ackA.value(QStringLiteral("windowToken"))},
+                                                {QStringLiteral("windowLabel"), QStringLiteral("laptop-a (remote)")},
+                                                {QStringLiteral("approvalMode"), QStringLiteral("bypass")},
+                                                {QStringLiteral("sandboxApprovalMode"), QStringLiteral("bypass")}},
+                                         ackA2);
+        QVERIFY(fdA2 >= 0);
+        auto closeA2 = qScopeGuard([&] { ::close(fdA2); });
+        QVERIFY(ackA2.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(ackA2.value(QStringLiteral("snapshot")).toObject().value(QStringLiteral("approvalMode")).toString(),
+                 QStringLiteral("ask"));
+        QTest::qWait(100);
+        QCOMPARE(readMode(QStringLiteral("approval-mode")), QByteArray("ask"));
+
+        // session_auto_approve from one window also tells the other.
+        sendRawWindowUpdate(fdA2, {{QStringLiteral("kind"), QStringLiteral("session_auto_approve")},
+                                   {QStringLiteral("enabled"), true}});
+        QList<QJsonObject> seenB;
+        const QJsonObject autoEv = readStateEventOfKind(fdB, QStringLiteral("approval_mode"), 3000, &seenB);
+        QCOMPARE(autoEv.value(QStringLiteral("changedBy")).toString(), QStringLiteral("laptop-a (remote)"));
+        const bool sawApprovals = std::any_of(seenB.cbegin(), seenB.cend(), [](const QJsonObject& e) {
+            return e.value(QStringLiteral("kind")).toString() == QLatin1String("approvals") &&
+                   e.value(QStringLiteral("sessionAutoApprove")).toBool();
+        });
+        QVERIFY(sawApprovals);
+    }
+
+    // 12. Control-socket forward routing: pane_split goes to the window
+    //     holding the source pane; pane_read to the size owner; new_tab to
+    //     the most recently active window; a window disconnecting fails only
+    //     its own pending forwards.
+    void multiAttachForwardRouting() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-12-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        winB.setMultiAttach(true);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+
+        // Each window records forwarded actions; it answers unless told to hold.
+        QStringList gotA, gotB;
+        bool holdA = false, holdB = false;
+        int heldB = -1;
+        const QString newPaneId = QStringLiteral("99999999-aaaa-4bbb-8ccc-dddddddddddd");
+        auto answer = [&](DaemonControlClient& win, int reqId, const QJsonObject& req) {
+            QJsonObject resp{{QStringLiteral("ok"), true}};
+            if (req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split"))
+                resp[QStringLiteral("result")] =
+                    QJsonObject{{QStringLiteral("pane"), QJsonObject{{QStringLiteral("pane_id"), newPaneId}}}};
+            win.sendForwardResponse(reqId, resp);
+        };
+        QObject::connect(&winA, &DaemonControlClient::forwardRequest, &winA,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             gotA << req.value(QStringLiteral("action")).toString();
+                             if (!holdA) answer(winA, reqId, req);
+                         });
+        QObject::connect(&winB, &DaemonControlClient::forwardRequest, &winB,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             gotB << req.value(QStringLiteral("action")).toString();
+                             if (holdB) heldB = reqId;
+                             else answer(winB, reqId, req);
+                         });
+
+        // Source pane lives only in B; a shared pane has both, B owning its size.
+        const QString srcPane = QStringLiteral("77777777-8888-4999-8aaa-bbbbbbbbbbbb");
+        const QString sharedPane = QStringLiteral("88888888-9999-4aaa-8bbb-cccccccccccc");
+        const QString aPane = QStringLiteral("aaaaaaaa-1111-4222-8333-444444444444");
+        auto spawn = [&](DaemonPty& p, const QString& token, const QString& pane) {
+            p.setWindowToken(token);
+            p.setSpawnMetadata({{QStringLiteral("paneId"), pane}});
+            return p.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                           dir.path(), {}, 80, 24, 0, 0);
+        };
+        DaemonPty srcB, sharedB, aOnly;
+        QVERIFY(spawn(srcB, winB.windowToken(), srcPane));
+        QVERIFY(spawn(sharedB, winB.windowToken(), sharedPane));
+        QVERIFY(spawn(aOnly, winA.windowToken(), aPane));
+        auto closeAll = qScopeGuard([&] {
+            srcB.closeSession();
+            sharedB.closeSession();
+            aOnly.closeSession();
+        });
+        DaemonPty sharedA;
+        sharedA.setWindowToken(winA.windowToken());
+        QVERIFY(sharedA.attach(sharedB.sessionId(), 100, 30, 0, 0));
+        QCOMPARE(daemon.sizeOwner(sharedB.sessionId()), winB.windowToken());
+
+        // A becomes the most recently active window (focus on its own pane).
+        winA.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")}, {QStringLiteral("paneId"), aPane}});
+        QTest::qWait(100);
+
+        // new_tab -> most recently active window (A).
+        QVERIFY(callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("new_tab")}})
+                    .value(QStringLiteral("ok")).toBool());
+        QCOMPARE(gotA, QStringList{QStringLiteral("new_tab")});
+        QVERIFY(gotB.isEmpty());
+
+        // pane_split of a pane only B holds -> B, though A is more recent.
+        const QJsonObject split = callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_split")},
+                                                            {QStringLiteral("pane_id"), srcPane},
+                                                            {QStringLiteral("direction"), QStringLiteral("right")}});
+        QVERIFY2(split.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(split).toJson()));
+        QCOMPARE(gotB, QStringList{QStringLiteral("pane_split")});
+        QCOMPARE(gotA.size(), 1);
+
+        // pane_read of the shared pane -> its size owner (B), not the active A.
+        QVERIFY(callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                          {QStringLiteral("pane_id"), sharedPane}})
+                    .value(QStringLiteral("ok")).toBool());
+        QCOMPARE(gotB, (QStringList{QStringLiteral("pane_split"), QStringLiteral("pane_read")}));
+        QCOMPARE(gotA.size(), 1);
+
+        // Pending forwards on both windows; A disconnects -> only A's fails.
+        holdA = holdB = true;
+        QFuture<QJsonObject> toA = QtConcurrent::run([ctrl] {
+            return sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("focus_attention")}}, 8000);
+        });
+        QFuture<QJsonObject> toB = QtConcurrent::run([ctrl, sharedPane] {
+            return sendIpcSync(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                      {QStringLiteral("pane_id"), sharedPane}},
+                               8000);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(gotA.size() == 2 && gotB.size() == 3 && heldB > 0, 3000);
+        winA.detach();
+        QTRY_VERIFY_WITH_TIMEOUT(toA.isFinished(), 3000);
+        QCOMPARE(toA.result().value(QStringLiteral("ok")).toBool(true), false);
+        QTest::qWait(150);
+        QVERIFY(!toB.isFinished());
+        winB.sendForwardResponse(heldB, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{}}});
+        QTRY_VERIFY_WITH_TIMEOUT(toB.isFinished(), 3000);
+        QVERIFY(toB.result().value(QStringLiteral("ok")).toBool());
+    }
+
+    // 13. Live upgrade with two attached windows: A and B attached
+    //     side by side -> --takeover upgrade -> both reconnect without
+    //     already_attached, keeping the remote approval mode and the size owner.
+    void multiAttachLiveUpgrade() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-13-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        const QString shellBase = dir.filePath(QStringLiteral("shellbase"));
+        QVERIFY(QDir().mkpath(shellBase));
+        shellintegration::setBaseDirectory(shellBase);
+        auto restoreBase = qScopeGuard([&] { shellintegration::setBaseDirectory(QString()); });
+        DaemonPty::setSocketPathOverride(sock);
+
+        auto oldDaemon = std::make_unique<TestDaemon>(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                      cortlandd::kMaxRetainedExitedSessions, ctrl, cfgPath,
+                                                      /*remoteManaged=*/true);
+        oldDaemon->setBuildIdForTest(QStringLiteral("0.1.0-old-4b"));
+        QVERIFY2(oldDaemon->listen(), qPrintable(oldDaemon->lastError()));
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("laptop-a (local)"));
+        winA.setMultiAttach(true);
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desktop-b (local)"));
+        winB.setMultiAttach(true);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        const QString tokenA = winA.windowToken();
+        const QString tokenB = winB.windowToken();
+
+        // A explicitly picks review on the host.
+        winA.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_mode")},
+                               {QStringLiteral("mode"), QStringLiteral("review")},
+                               {QStringLiteral("sandboxMode"), QStringLiteral("review")}});
+
+        DaemonPty ptyA;
+        ptyA.setWindowToken(tokenA);
+        QByteArray outA;
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo UPGRADE_4B; cat")},
+                            dir.path(), {}, 100, 30, 0, 0),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        const pid_t childPid = ptyA.pid();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("UPGRADE_4B"), 3000);
+        DaemonPty ptyB;
+        ptyB.setWindowToken(tokenB);
+        QByteArray outB;
+        QObject::connect(&ptyB, &PtyBackend::output, &ptyB, [&](const QByteArray& d) { outB.append(d); });
+        QVERIFY2(ptyB.attach(sid, 90, 25, 0, 0), qPrintable(ptyB.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outB.contains("UPGRADE_4B"), 3000);
+        ptyB.write("B_OWNS\n");
+        QTRY_COMPARE_WITH_TIMEOUT(oldDaemon->ptySize(sid), qMakePair(90, 25), 3000);
+        QCOMPARE(oldDaemon->sizeOwner(sid), tokenB);
+
+        QSignalSpy reattachedA(&winA, &DaemonControlClient::reattached);
+        QSignalSpy reattachedB(&winB, &DaemonControlClient::reattached);
+        QSignalSpy disconnectedA(&winA, &DaemonControlClient::disconnected);
+        QSignalSpy disconnectedB(&winB, &DaemonControlClient::disconnected);
+
+        auto newDaemon = std::make_unique<TestDaemon>(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                      cortlandd::kMaxRetainedExitedSessions, ctrl, cfgPath,
+                                                      /*remoteManaged=*/true);
+        newDaemon->setBuildIdForTest(QStringLiteral("0.1.0-new-4b"));
+        bool handedOff = false;
+        QMetaObject::invokeMethod(
+            newDaemon->server, [&] { handedOff = newDaemon->server->takeoverAndListen(); },
+            Qt::BlockingQueuedConnection);
+        QVERIFY2(handedOff, qPrintable(newDaemon->lastError()));
+        oldDaemon.reset();
+
+        QTRY_VERIFY_WITH_TIMEOUT(reattachedA.count() >= 1 && reattachedB.count() >= 1, 8000);
+        QVERIFY(winA.isAttached() && winB.isAttached());
+        QVERIFY(!winA.alreadyAttached() && !winB.alreadyAttached());
+        QCOMPARE(disconnectedA.count(), 0);
+        QCOMPARE(disconnectedB.count(), 0);
+        QCOMPARE(winA.windowToken(), tokenA);
+        QCOMPARE(winB.windowToken(), tokenB);
+        QCOMPARE(winB.snapshot().value(QStringLiteral("approvalMode")).toString(), QStringLiteral("review"));
+        QCOMPARE(winA.snapshot().value(QStringLiteral("approvalMode")).toString(), QStringLiteral("review"));
+        QVERIFY(processAlive(childPid));
+
+        // Both PTYs are back; B still owns the size.
+        ptyB.write("POST_UPGRADE_B\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("POST_UPGRADE_B") && outB.contains("POST_UPGRADE_B"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(newDaemon->sizeOwner(sid), tokenB, 3000);
+        QCOMPARE(newDaemon->ptySize(sid), qMakePair(90, 25));
+        ptyB.closeSession();
+    }
+
+    // 14. Security and isolation: a sandboxed pane cannot reach
+    //     cortlandd.sock; an oversized, control-character windowLabel is
+    //     sanitized; windowToken never appears in window_list,
+    //     attachedWindow, or snapshot.windows.
+    void multiAttachSecurityAndIsolation() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-14-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+
+        // Sandboxed panes get the daemon socket masked and its env unset.
+        Sandbox::Options opts;
+        opts.homeDir = dir.filePath(QStringLiteral("home"));
+        QDir().mkpath(opts.homeDir);
+        opts.workspaceRoot = dir.filePath(QStringLiteral("ws"));
+        QDir().mkpath(opts.workspaceRoot);
+        opts.extraReadWrite = {dir.path()};
+        opts.daemonSocketPath = sock;
+        opts.unsetEnv = Sandbox::envToUnset({QStringLiteral("CORTLAND_DAEMON_SOCKET")});
+        QVERIFY(opts.unsetEnv.contains(QStringLiteral("CORTLAND_DAEMON_SOCKET")));
+        const QStringList args =
+            Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("true")}, opts);
+        bool masked = false;
+        for (int i = 0; i + 2 < args.size(); ++i) {
+            if (args[i] == QLatin1String("--ro-bind") && args[i + 1] == QLatin1String("/dev/null") && args[i + 2] == sock)
+                masked = true;
+        }
+        QVERIFY2(masked, qPrintable(args.join(' ')));
+
+        const QString longLabel = QStringLiteral("evil\x1b[31m\x07\nwindow ") + QString(200, QLatin1Char('x'));
+        QJsonObject ackA;
+        const int fdA = rawWindowAttach(sock, {{QStringLiteral("windowLabel"), longLabel}}, ackA);
+        QVERIFY(fdA >= 0);
+        auto closeA = qScopeGuard([&] { ::close(fdA); });
+        QVERIFY(ackA.value(QStringLiteral("ok")).toBool());
+        const QString tokenA = ackA.value(QStringLiteral("windowToken")).toString();
+        QVERIFY(!tokenA.isEmpty());
+
+        // A window without multiAttach sees A's sanitized label, never its token.
+        QJsonObject rejC;
+        const int fdC = rawWindowAttach(sock, {{QStringLiteral("windowLabel"), QStringLiteral("c")}}, rejC);
+        QVERIFY(fdC >= 0);
+        ::close(fdC);
+        QCOMPARE(rejC.value(QStringLiteral("ok")).toBool(true), false);
+        QCOMPARE(rejC.value(QStringLiteral("supportsMultiAttach")).toBool(), true);
+        const QString shownLabel =
+            rejC.value(QStringLiteral("attachedWindow")).toObject().value(QStringLiteral("label")).toString();
+        QVERIFY(shownLabel.size() <= 64);
+        QVERIFY(shownLabel.startsWith(QStringLiteral("evil")));
+        for (const QChar c : shownLabel) QVERIFY2(c.unicode() >= 0x20 && c.unicode() != 0x7f, qPrintable(shownLabel));
+        QVERIFY(!QJsonDocument(rejC).toJson().contains(tokenA.toUtf8()));
+
+        QJsonObject ackB;
+        const int fdB = rawWindowAttach(sock, {{QStringLiteral("windowLabel"), QStringLiteral("b")},
+                                               {QStringLiteral("multiAttach"), true}},
+                                        ackB);
+        QVERIFY(fdB >= 0);
+        auto closeB = qScopeGuard([&] { ::close(fdB); });
+        QVERIFY(ackB.value(QStringLiteral("ok")).toBool());
+        const QString tokenB = ackB.value(QStringLiteral("windowToken")).toString();
+        // B's snapshot lists both windows by id and label only.
+        const QJsonArray windows = ackB.value(QStringLiteral("snapshot")).toObject().value(QStringLiteral("windows")).toArray();
+        QCOMPARE(windows.size(), 2);
+        const QByteArray windowsJson = QJsonDocument(windows).toJson();
+        QVERIFY(!windowsJson.contains(tokenA.toUtf8()));
+        QVERIFY(!windowsJson.contains(tokenB.toUtf8()));
+        for (const QJsonValue& v : windows) {
+            QVERIFY(!v.toObject().contains(QStringLiteral("windowToken")));
+            QVERIFY(v.toObject().value(QStringLiteral("label")).toString().size() <= 64);
+        }
+
+        // A's window_list event: sanitized labels, no tokens.
+        const QJsonObject list = readStateEventOfKind(fdA, QStringLiteral("window_list"));
+        QCOMPARE(list.value(QStringLiteral("windows")).toArray().size(), 2);
+        const QByteArray listJson = QJsonDocument(list).toJson();
+        QVERIFY(!listJson.contains(tokenA.toUtf8()));
+        QVERIFY(!listJson.contains(tokenB.toUtf8()));
+        QVERIFY(!listJson.contains("\\u001b"));
+    }
+
+    // Same-window reattach: one window token, two PTY connections attach the
+    // same session in turn -> only the second stays attached and gets output
+    // (attachedCount 1), and it keeps the window's size ownership.
+    void multiAttachSameWindowReattachReplacesStale() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4b-same-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+
+        DaemonPty owner;
+        owner.setWindowToken(winA.windowToken());
+        QVERIFY2(owner.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo SAME_INIT; cat")},
+                             dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(owner.lastError()));
+        const QString sid = owner.sessionId();
+
+        DaemonPty first;
+        first.setWindowToken(winA.windowToken());
+        QByteArray outFirst;
+        QObject::connect(&first, &PtyBackend::output, &first, [&](const QByteArray& d) { outFirst.append(d); });
+        QVERIFY2(first.attach(sid, 100, 30, 0, 0), qPrintable(first.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(outFirst.contains("SAME_INIT"), 3000);
+
+        DaemonPty second;
+        second.setWindowToken(winA.windowToken());
+        QByteArray outSecond;
+        QObject::connect(&second, &PtyBackend::output, &second, [&](const QByteArray& d) { outSecond.append(d); });
+        QVERIFY2(second.attach(sid, 90, 25, 0, 0), qPrintable(second.lastError()));
+        auto killSession = qScopeGuard([&] { second.closeSession(); });
+        QTRY_VERIFY_WITH_TIMEOUT(outSecond.contains("SAME_INIT"), 3000);
+
+        QJsonArray listed;
+        QVERIFY(DaemonPty::listSessions(listed, sock));
+        QCOMPARE(listed.size(), 1);
+        QCOMPARE(listed.first().toObject().value(QStringLiteral("attachedCount")).toInt(), 1);
+        QCOMPARE(daemon.sizeOwner(sid), winA.windowToken());
+        QCOMPARE(daemon.ptySize(sid), qMakePair(90, 25));
+
+        outFirst.clear();
+        second.write("ONLY_SECOND\n");
+        QTRY_VERIFY_WITH_TIMEOUT(outSecond.contains("ONLY_SECOND"), 3000);
+        QTest::qWait(200);
+        QVERIFY(!outFirst.contains("ONLY_SECOND"));
+        // The replaced connection's input no longer reaches the PTY.
+        first.write("FROM_STALE\n");
+        QTest::qWait(200);
+        QVERIFY(!outSecond.contains("FROM_STALE"));
+    }
+
+    // 4a follow-up: a pane whose Spawn was rejected as displaced (another
+    // window took over at that moment) spawns again on take-back instead of
+    // staying paused with no session.
+    void takeoverDisplacedSpawnRespawnsOnTakeBack() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4a-respawn-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        // Panes use the window's token by default, as in the app.
+        DaemonPty::setDefaultWindowToken(winA.windowToken());
+
+        DaemonControlClient winB;
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000, /*takeover=*/true), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QTRY_VERIFY_WITH_TIMEOUT(winA.isDisplaced(), 3000);
+
+        // A's pane spawns with A's stale token: rejected as displaced, paused.
+        DaemonPty pane;
+        QSignalSpy started(&pane, &DaemonPty::started);
+        QSignalSpy failed(&pane, &DaemonPty::startFailed);
+        QByteArray out;
+        QObject::connect(&pane, &PtyBackend::output, &pane, [&](const QByteArray& d) { out.append(d); });
+        pane.startAsync(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo RESPAWNED; cat")},
+                        dir.path(), {}, 80, 24, 640, 384);
+        QTRY_VERIFY_WITH_TIMEOUT(pane.isPaused(), 3000);
+        QCOMPARE(started.count(), 0);
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(pane.sessionId().isEmpty());
+        QCOMPARE(daemon.sessionCount(), 0);
+
+        // A takes back: the pane spawns its session now.
+        QSignalSpy tookBack(&winA, &DaemonControlClient::takeoverFinished);
+        winA.startTakeover(3000);
+        QTRY_COMPARE_WITH_TIMEOUT(tookBack.count(), 1, 5000);
+        QVERIFY(tookBack.first().at(0).toBool());
+        DaemonPty::setDefaultWindowToken(winA.windowToken());
+        pane.resumeFromDisplacement();
+        QTRY_COMPARE_WITH_TIMEOUT(started.count(), 1, 5000);
+        QVERIFY(!pane.isPaused());
+        QVERIFY(!pane.sessionId().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(out.contains("RESPAWNED"), 3000);
+        QCOMPARE(daemon.sessionCount(), 1);
+        pane.closeSession();
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.sessionCount(), 0, 3000);
+    }
+
+    // Step 4c: the second window picks Attach alongside from the prompt
+    // (asynchronously); a session opened in A is listed in B, not opened;
+    // B viewing it learns A's size (with A's window id), focus moves the
+    // size, and B leaving gives it back to A.
+    void multiWindowUxAlongsideListingAndSizes() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4c-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        winA.setWindowLabel(QStringLiteral("desk (local)"));
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        MultiWindowState mwA;
+        mwA.setSelf(winA.windowId(), winA.windowLabel());
+        mwA.applySnapshot(winA.snapshot());
+        QCOMPARE(mwA.otherWindowCount(), 0);
+        QObject::connect(&winA, &DaemonControlClient::stateEvent, &mwA,
+                         [&](const QJsonObject& e) { mwA.applyStateEvent(e); });
+
+        // Same label on purpose: two windows on one host look alike, and
+        // only the window id tells them apart.
+        DaemonControlClient winB;
+        winB.setWindowLabel(QStringLiteral("desk (local)"));
+        QVERIFY(!winB.attach(sock, ctrl, false, 3000));
+        QVERIFY(winB.alreadyAttached());
+        QVERIFY(winB.supportsTakeover());
+        QVERIFY(winB.supportsMultiAttach());
+        QCOMPARE(winB.conflictWindowLabel(), QStringLiteral("desk (local)"));
+        QSignalSpy alongside(&winB, &DaemonControlClient::alongsideFinished);
+        QSignalSpy tookOver(&winB, &DaemonControlClient::takeoverFinished);
+        winB.startAttachAlongside(3000);
+        QVERIFY(winB.alongsideBusy());
+        QTRY_COMPARE_WITH_TIMEOUT(alongside.count(), 1, 5000);
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+        QCOMPARE(alongside.first().at(0).toBool(), true);
+        QCOMPARE(alongside.first().at(1).toString(), QStringLiteral("desk (local)"));
+        QCOMPARE(tookOver.count(), 0);
+        QVERIFY(!winB.alongsideBusy());
+        QVERIFY(winB.attachedAlongside());
+        QVERIFY(winB.multiAttach());
+        QVERIFY(!winB.displacedPrevious());
+        QVERIFY(!winA.isDisplaced());
+        QVERIFY(!winB.windowId().isEmpty() && winB.windowId() != winA.windowId());
+
+        MultiWindowState mwB;
+        mwB.setSelf(winB.windowId(), winB.windowLabel());
+        mwB.applySnapshot(winB.snapshot());
+        QObject::connect(&winB, &DaemonControlClient::stateEvent, &mwB,
+                         [&](const QJsonObject& e) { mwB.applyStateEvent(e); });
+        // Each window sees exactly one other.
+        QCOMPARE(mwB.otherWindowCount(), 1);
+        QCOMPARE(mwB.windowsSummary(), QStringLiteral("2 windows"));
+        QTRY_COMPARE_WITH_TIMEOUT(mwA.otherWindowCount(), 1, 3000);
+        QCOMPARE(mwA.otherWindows().first().toMap().value(QStringLiteral("windowId")).toString(), winB.windowId());
+
+        // A opens a session: B lists it and opens nothing.
+        const QString paneId = QStringLiteral("4c4c4c4c-1111-4222-8333-444444444444");
+        DaemonPty ptyA;
+        ptyA.setWindowToken(winA.windowToken());
+        ptyA.setSpawnMetadata({{QStringLiteral("paneId"), paneId}, {QStringLiteral("name"), QStringLiteral("builder")}});
+        QByteArray outA;
+        QObject::connect(&ptyA, &PtyBackend::output, &ptyA, [&](const QByteArray& d) { outA.append(d); });
+        QVERIFY2(ptyA.start(QStringLiteral("/bin/sh"),
+                            {QStringLiteral("-c"), QStringLiteral("echo UX_READY; while :; do sleep 0.05; done")},
+                            dir.path(), {}, 120, 40, 0, 0),
+                 qPrintable(ptyA.lastError()));
+        const QString sid = ptyA.sessionId();
+        QTRY_VERIFY_WITH_TIMEOUT(outA.contains("UX_READY"), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(mwB.openedElsewhere().size(), 1, 3000);
+        const QVariantMap listed = mwB.openedElsewhere().first().toMap();
+        QCOMPARE(listed.value(QStringLiteral("sessionId")).toString(), sid);
+        QCOMPARE(listed.value(QStringLiteral("paneId")).toString(), paneId);
+        QCOMPARE(listed.value(QStringLiteral("label")).toString(), QStringLiteral("builder"));
+        QVERIFY(mwA.openedElsewhere().isEmpty());
+        QCOMPARE(daemon.sessionCount(), 1);
+
+        // B opens it on request: B attaches as a non-owner and learns A's size.
+        const QVariantMap taken = mwB.takeOpenedElsewhere(sid);
+        QCOMPARE(taken.value(QStringLiteral("sessionId")).toString(), sid);
+        QVERIFY(mwB.openedElsewhere().isEmpty());
+        auto ptyB = std::make_unique<DaemonPty>();
+        ptyB->setWindowToken(winB.windowToken());
+        QVERIFY2(ptyB->attach(sid, 80, 24, 0, 0), qPrintable(ptyB->lastError()));
+        QCOMPARE(daemon.sizeOwner(sid), winA.windowToken());
+        QTRY_VERIFY_WITH_TIMEOUT(mwB.foreignSize(sid).has_value(), 3000);
+        QCOMPARE(mwB.foreignSize(sid)->cols, 120);
+        QCOMPARE(mwB.foreignSize(sid)->rows, 40);
+        QCOMPARE(mwB.foreignSize(sid)->ownerWindowId, winA.windowId());
+        QCOMPARE(MultiWindowState::sizeBadgeText(*mwB.foreignSize(sid)), QStringLiteral("120x40, sized by desk (local)"));
+        QVERIFY(!mwA.foreignSize(sid).has_value());
+
+        // B focuses the pane: B owns it; A now sees B's size.
+        winB.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")}, {QStringLiteral("paneId"), paneId}});
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.ptySize(sid), qMakePair(80, 24), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!mwB.foreignSize(sid).has_value(), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(mwA.foreignSize(sid).has_value(), 3000);
+        QCOMPARE(mwA.foreignSize(sid)->cols, 80);
+        QCOMPARE(mwA.foreignSize(sid)->ownerWindowId, winB.windowId());
+
+        // B's pane goes away: A owns it again and drops the override.
+        ptyB.reset();
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.ptySize(sid), qMakePair(120, 40), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!mwA.foreignSize(sid).has_value(), 3000);
+
+        // B leaves: A's indicator goes away.
+        winB.detach();
+        QTRY_COMPARE_WITH_TIMEOUT(mwA.otherWindowCount(), 0, 3000);
+        ptyA.closeSession();
+        QTRY_COMPARE_WITH_TIMEOUT(daemon.sessionCount(), 0, 3000);
+    }
+
+    // Step 4c: what the prompt reads. A 4b daemon offers both choices; a
+    // daemon without takeover (Step 3d) offers neither, and the window
+    // shows the update message instead.
+    void multiWindowUxPromptChoices() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-4c-old-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA;
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        DaemonControlClient winB;
+        QVERIFY(!winB.attach(sock, ctrl, false, 3000));
+        QVERIFY(winB.alreadyAttached());
+        // The rejection the prompt reads: a 4b daemon offers both choices.
+        QVERIFY(winB.property("takeoverSupported").toBool());
+        QVERIFY(winB.property("multiAttachSupported").toBool());
+
+        daemon.setDisableTakeoverForTest(true);
+        DaemonControlClient winC;
+        QVERIFY(!winC.attach(sock, ctrl, false, 3000));
+        QVERIFY(winC.alreadyAttached());
+        QVERIFY(!winC.property("takeoverSupported").toBool());
+        QVERIFY(!winC.property("multiAttachSupported").toBool());
     }
 };
 

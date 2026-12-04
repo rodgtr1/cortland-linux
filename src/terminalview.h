@@ -52,6 +52,14 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(Theme* theme READ theme WRITE setTheme)
     Q_PROPERTY(int columns READ columns NOTIFY gridChanged)
     Q_PROPERTY(int rows READ rows NOTIFY gridChanged)
+    // Another window owns this session's PTY size (Step 4c): the pane renders
+    // at that size, clipped, and shows this text ("120x40, sized by <label>")
+    // as a badge. Empty when this window owns the size.
+    Q_PROPERTY(QString sizeBadge READ sizeBadge NOTIFY sizeOverrideChanged)
+    // Rows of the grid drawn. While another window owns the size this leaves
+    // at least one row of the view free below them, where the badge goes,
+    // so the badge never covers terminal text.
+    Q_PROPERTY(int shownRows READ shownRows NOTIFY shownRowsChanged)
     Q_PROPERTY(qreal cellWidth READ cellWidth NOTIFY metricsChanged)
     Q_PROPERTY(qreal cellHeight READ cellHeight NOTIFY metricsChanged)
     Q_PROPERTY(qreal scrollPosition READ scrollPosition NOTIFY scrollChanged)
@@ -141,6 +149,16 @@ public:
     void setTheme(Theme* theme);
     int columns() const { return m_cols; }
     int rows() const { return m_rows; }
+    // The grid that fits the view, which is what the PTY is told; columns()
+    // and rows() differ from it only while another window owns the size.
+    int viewColumns() const { return m_viewCols; }
+    int viewRows() const { return m_viewRows; }
+    // Renders at `cols` x `rows` (another window's PTY size) without
+    // resizing the PTY, until clearSizeOverride(). `badge` labels it.
+    void setSizeOverride(int cols, int rows, const QString& badge);
+    void clearSizeOverride() { setSizeOverride(0, 0, QString()); }
+    QString sizeBadge() const { return m_sizeBadge; }
+    int shownRows() const;
     qreal cellWidth() const { return m_cellW; }
     qreal cellHeight() const { return m_cellH; }
     qreal scrollPosition() const;
@@ -285,6 +303,8 @@ signals:
     void tabIdChanged();
     void paneNameChanged();
     void daemonSessionIdChanged();
+    void sizeOverrideChanged();
+    void shownRowsChanged();
     void agentStateChanged();
     void branchChanged();
     void noticeChanged();
@@ -384,6 +404,18 @@ private:
     // alone resizes it too.
     int m_coreCols = -1, m_coreRows = -1, m_coreCellW = -1, m_coreCellH = -1, m_corePadding = -1;
     int m_cols = 80, m_rows = 24;
+    int m_viewCols = 80, m_viewRows = 24;
+    int m_overrideCols = 0, m_overrideRows = 0;
+    QString m_sizeBadge;
+    // Rows scrolled off the top while rendering a taller foreign size, so
+    // the cursor stays in view.
+    int m_paintOffsetRows = 0;
+    // The engine's whole grid while another window owns the size; m_frame
+    // then holds the part that fits the view.
+    Frame m_fullFrame;
+    int m_lastShownRows = -1;
+    void applyGrid();
+    void clipFrameToView(Frame& f);
     int m_padding = 8;
     struct PendingLaunch {
         QString program;

@@ -175,7 +175,7 @@ QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride
 }
 
 QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSessionIds,
-                                                  const QString& socketPathOverride) {
+                                                  const QString& socketPathOverride, bool includeAttached) {
     QJsonArray listed;
     if (!DaemonPty::listSessions(listed, socketPathOverride)) {
         return {
@@ -192,7 +192,7 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
         const QJsonObject s = val.toObject();
         const QString sid = s.value(QStringLiteral("sessionId")).toString().trimmed();
         if (sid.isEmpty()) continue;
-        if (s.value(QStringLiteral("attached")).toBool(false)) continue;
+        if (!includeAttached && s.value(QStringLiteral("attached")).toBool(false)) continue;
         if (claimed.contains(sid)) continue;
 
         const bool exited = s.value(QStringLiteral("exited")).toBool(false);

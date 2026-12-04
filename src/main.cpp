@@ -33,6 +33,8 @@
 #include "changesmodel.h"
 #include "config.h"
 #include "daemoncontrolclient.h"
+#include "multiwindow.h"
+#include "sizeclaim.h"
 #include "daemonpty.h"
 #include "remoteinstaller.h"
 #include "remotetransport.h"
@@ -132,7 +134,9 @@ int main(int argc, char* argv[]) {
                                     "Remove Cortland-managed cortlandd (~/.local/share/cortland/remote/) from --remote HOST, then exit.");
     QCommandLineOption takeoverOpt("takeover",
                                    "Take over sessions if another Cortland window is already attached.");
-    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt, uninstallOpt, takeoverOpt});
+    QCommandLineOption alongsideOpt("alongside",
+                                    "Attach alongside another Cortland window already attached to cortlandd, sharing its sessions.");
+    parser.addOptions({execOpt, dirOpt, scriptOpt, hooksOpt, remoteOpt, uninstallOpt, takeoverOpt, alongsideOpt});
 
     // `cortland -e prog arg1 -x arg2`, as xdg-terminal-exec calls it:
     // everything after -e is the command, never Cortland's own options, so
@@ -407,6 +411,52 @@ int main(int argc, char* argv[]) {
             ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove()),
             ApprovalDesk::effectiveMode(config.approvalMode(), desk.sessionAutoApprove(), config.sandboxAutoApprove()));
     }
+    // Step 4c: the other windows attached to this cortlandd, sessions they
+    // opened, and which window sizes each shared session.
+    MultiWindowState multiWindow;
+    multiWindow.setOpenHereCheck([&automation](const QString& sid) {
+        for (TerminalView* v : automation.panes()) {
+            if (v && v->daemonSessionId() == sid) return true;
+        }
+        return false;
+    });
+    auto applySessionSize = [&multiWindow](TerminalView* v) {
+        if (!v) return;
+        const auto size = multiWindow.foreignSize(v->daemonSessionId());
+        if (size)
+            v->setSizeOverride(size->cols, size->rows, MultiWindowState::sizeBadgeText(*size));
+        else
+            v->clearSizeOverride();
+    };
+    auto applySessionSizeFor = [&](const QString& sid) {
+        for (TerminalView* v : automation.panes()) {
+            if (v && v->daemonSessionId() == sid) applySessionSize(v);
+        }
+    };
+    // After every (re)attach: sizes are learned again from session_size.
+    auto resetMultiWindow = [&] {
+        multiWindow.forgetSizes();
+        multiWindow.setSelf(daemonControl.windowId(), daemonControl.windowLabel());
+        multiWindow.applySnapshot(daemonControl.snapshot());
+        for (TerminalView* v : automation.panes()) {
+            if (v) v->clearSizeOverride();
+        }
+    };
+    QObject::connect(&automation, &Automation::paneRegistered, &multiWindow, [&, applySessionSize](TerminalView* view) {
+        QObject::connect(view, &TerminalView::daemonSessionIdChanged, &multiWindow, [&multiWindow, view, applySessionSize] {
+            applySessionSize(view);
+            multiWindow.refreshOpenedElsewhere();
+        });
+        sizeclaim::claimWhenAttached(view, &daemonControl,
+                                     {[] { return QGuiApplication::applicationState() == Qt::ApplicationActive; },
+                                      [&automation] { return automation.property("currentPaneId").toString(); },
+                                      [&daemonControl](const QString& paneId) {
+                                          if (!daemonControl.isAttached()) return;
+                                          daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
+                                                                          {QStringLiteral("paneId"), paneId}});
+                                      }});
+        applySessionSize(view);
+    });
     std::unique_ptr<IpcServer> localServer;
     std::unique_ptr<IpcServer> localSandboxServer;
     std::unique_ptr<IpcServer> remoteRaiseServer;
@@ -431,6 +481,9 @@ int main(int argc, char* argv[]) {
         remotePendingConsent ? QVariantMap{} : session.checkDaemonOnStartup(isRemote ? QString() : daemonSock);
     bool daemonOwnsControl = false;
     const bool cliTakeover = parser.isSet(takeoverOpt);
+    // Step 4b: side-by-side attach without a prompt (the Attach alongside /
+    // Take over prompt is Step 4c). --takeover wins when both are given.
+    daemonControl.setMultiAttach(parser.isSet(alongsideOpt) && !cliTakeover);
     if (!remotePendingConsent && !daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
         if (!isRemote) DaemonPty::ensureDaemonRunning(daemonSock);
         daemonOwnsControl = daemonControl.attach(isRemote ? QString() : daemonSock,
@@ -487,6 +540,7 @@ int main(int argc, char* argv[]) {
             desk.setRemotePending(approvals);
             desk.setRemoteSessionAutoApprove(snap.value(QStringLiteral("sessionAutoApprove")).toBool(false));
             automation.applyDaemonSnapshot(snap);
+            resetMultiWindow();
         };
         hydrateSnapshot(daemonControl.snapshot());
 
@@ -546,6 +600,11 @@ int main(int argc, char* argv[]) {
                                    ev.value(QStringLiteral("decision")).toString());
                 return;
             }
+            const QString sizedSid = multiWindow.applyStateEvent(ev);
+            if (!sizedSid.isEmpty()) applySessionSizeFor(sizedSid);
+            if (kind == QLatin1String("window_list") || kind == QLatin1String("session_opened") ||
+                kind == QLatin1String("session_size"))
+                return;
             automation.applyDaemonStateEvent(ev);
         });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
@@ -666,6 +725,16 @@ int main(int argc, char* argv[]) {
     QObject::connect(&config, &Config::changed, &desk, applyApproval);
     QObject::connect(&desk, &ApprovalDesk::sessionAutoApproveChanged, &desk, applyApproval);
     applyApproval();
+    // A remote window picking a mode in Preferences is an explicit change: send
+    // it even when it matches this window's stored mode, since the host may
+    // enforce another window's choice (Step 4b, last explicit change wins).
+    QObject::connect(&daemonControl, &DaemonControlClient::approvalModeRequested, &desk, [&](const QString& picked) {
+        if (!isRemote) return;
+        const QString mode = ApprovalDesk::effectiveMode(picked, desk.sessionAutoApprove());
+        const QString sandboxMode =
+            ApprovalDesk::effectiveMode(picked, desk.sessionAutoApprove(), config.sandboxAutoApprove());
+        daemonControl.setApprovalMode(mode, sandboxMode, /*force=*/true);
+    });
     // Requests still waiting when Cortland quits: accepted, except always_ask
     // paths, which are rejected.
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &desk, &ApprovalDesk::drainAll);
@@ -765,22 +834,31 @@ int main(int argc, char* argv[]) {
                              if (v) v->pauseForDisplacement();
                          }
                          if (remoteWorkspace) remoteWorkspace->setPaused(true);
+                         // A paused window is attached nowhere: no indicator.
+                         multiWindow.clear();
                      });
+    auto afterPromptAttach = [&](bool wasDisplaced) {
+        DaemonPty::setDefaultWindowToken(daemonControl.windowToken());
+        attachDaemonControlUi();
+        resetMultiWindow();
+        if (isRemote) {
+            bindRemoteWorkspace();
+            remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
+            if (remoteWorkspace) remoteWorkspace->setPaused(false);
+        }
+        if (wasDisplaced) {
+            for (TerminalView* v : automation.panes()) {
+                if (v) v->resumeFromDisplacement();
+            }
+        }
+    };
     QObject::connect(&daemonControl, &DaemonControlClient::takeoverFinished, &automation,
-                     [&](bool ok, const QString&, bool wasDisplaced) {
-                         if (!ok) return;
-                         DaemonPty::setDefaultWindowToken(daemonControl.windowToken());
-                         attachDaemonControlUi();
-                         if (isRemote) {
-                             bindRemoteWorkspace();
-                             remoteHelper.setFsSupported(remoteWorkspace && remoteWorkspace->isSupported());
-                             if (remoteWorkspace) remoteWorkspace->setPaused(false);
-                         }
-                         if (wasDisplaced) {
-                             for (TerminalView* v : automation.panes()) {
-                                 if (v) v->resumeFromDisplacement();
-                             }
-                         }
+                     [afterPromptAttach](bool ok, const QString&, bool wasDisplaced) {
+                         if (ok) afterPromptAttach(wasDisplaced);
+                     });
+    QObject::connect(&daemonControl, &DaemonControlClient::alongsideFinished, &automation,
+                     [afterPromptAttach](bool ok, const QString&) {
+                         if (ok) afterPromptAttach(false);
                      });
 
     if (isRemote) {
@@ -849,12 +927,26 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
     engine.rootContext()->setContextProperty("remoteHelper", &remoteHelper);
     engine.rootContext()->setContextProperty("daemonControl", &daemonControl);
+    engine.rootContext()->setContextProperty("multiWindow", &multiWindow);
     engine.rootContext()->setContextProperty("integrations", &integrations);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+
+    // Focusing this window counts as focusing its current pane (Step 4c,
+    // decision 3): with several windows attached it takes the pane's size
+    // back; a lone window's focus changes nothing.
+    if (auto* rootWindow = qobject_cast<QQuickWindow*>(engine.rootObjects().first())) {
+        QObject::connect(rootWindow, &QWindow::activeChanged, &daemonControl, [&daemonControl, &automation, rootWindow] {
+            if (!rootWindow->isActive() || !daemonControl.isAttached()) return;
+            const QString paneId = automation.property("currentPaneId").toString();
+            if (paneId.isEmpty()) return;
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("focus")},
+                                            {QStringLiteral("paneId"), paneId}});
+        });
+    }
 
     if (::pipe2(g_sigPipe, O_NONBLOCK | O_CLOEXEC) == 0) {
         auto* sigNotifier = new QSocketNotifier(g_sigPipe[0], QSocketNotifier::Read, &app);

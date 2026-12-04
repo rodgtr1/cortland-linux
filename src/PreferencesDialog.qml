@@ -653,8 +653,14 @@ Dialog {
                                 Layout.fillWidth: true
                                 Layout.leftMargin: -8
                                 ButtonGroup.group: modeGroup
-                                checked: config.approvalMode === modelData.mode
-                                onClicked: config.setString("approval", "mode", modelData.mode)
+                                // A remote window shows the mode its host enforces, which
+                                // another attached window may have chosen.
+                                checked: (remoteHelper.isRemote && daemonControl.hostApprovalMode.length > 0
+                                          ? daemonControl.hostApprovalMode : config.approvalMode) === modelData.mode
+                                onClicked: {
+                                    config.setString("approval", "mode", modelData.mode)
+                                    if (remoteHelper.isRemote) daemonControl.requestApprovalMode(modelData.mode)
+                                }
                                 // With text set, Material puts the circle at the left instead
                                 // of centering it over the labels; it then lines up with the title.
                                 text: modelData.title

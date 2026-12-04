@@ -180,11 +180,15 @@ void DaemonServer::initStateSubsystem() {
                 if (id > 0) ev[QStringLiteral("id")] = id;
                 if (!paneId.isEmpty()) ev[QStringLiteral("pane_id")] = paneId;
                 broadcastIpcEvent(ev);
-                pushStateEvent({{QStringLiteral("kind"), QStringLiteral("diff")},
-                                {QStringLiteral("id"), id},
-                                {QStringLiteral("paneId"), paneId},
-                                {QStringLiteral("path"), path},
-                                {QStringLiteral("decision"), dec}});
+                QJsonObject stateEv{{QStringLiteral("kind"), QStringLiteral("diff")},
+                                    {QStringLiteral("id"), id},
+                                    {QStringLiteral("paneId"), paneId},
+                                    {QStringLiteral("path"), path},
+                                    {QStringLiteral("decision"), dec}};
+                if (!m_currentApprovalResolverLabel.isEmpty()) {
+                    stateEv[QStringLiteral("resolvedBy")] = m_currentApprovalResolverLabel;
+                }
+                pushStateEvent(stateEv);
             });
     connect(m_approvalDesk, &ApprovalDesk::parkedChanged, this, [this](const QString& paneId, bool parked) {
         if (DaemonSession* s = findSessionByPaneId(paneId); s && s->agent) {
@@ -198,6 +202,7 @@ void DaemonServer::initStateSubsystem() {
     connect(m_approvalDesk, &ApprovalDesk::sessionAutoApproveChanged, this, [this] {
         applyConfig();
         pushApprovalsChanged();
+        pushApprovalModeEvent(m_currentApprovalResolverLabel, /*force=*/m_explicitModeChange, m_currentModeChanger);
     });
 }
 
@@ -233,6 +238,8 @@ void DaemonServer::applyConfig() {
     policy.worktreeAutoApprove = a.value(QStringLiteral("worktree_auto_approve")).toBool();
     policy.sandboxAutoApprove = m_config ? m_config->sandboxAutoApprove() : true;
     m_approvalDesk->setPolicy(policy);
+    // A window's explicit change is announced (with changedBy) by its caller.
+    if (!m_explicitModeChange) pushApprovalModeEvent(QString(), /*force=*/false);
     m_approvalDesk->setContextLines(
         m_config ? m_config->value(QStringLiteral("diff"), QStringLiteral("context_lines"), 3).toInt() : 3);
     if (!m_config) return;
@@ -261,8 +268,13 @@ bool DaemonServer::startControlSockets() {
     if (!m_config) {
         m_config = new Config(m_configPath, this, /*createIfMissing=*/!m_remoteManaged);
         connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
-        if (m_remoteManaged && m_remoteApprovalMode.isEmpty()) {
-            m_remoteApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode"));
+        if (m_remoteManaged) {
+            if (m_remoteApprovalMode.isEmpty()) {
+                m_remoteApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode"));
+            }
+            if (m_remoteSandboxApprovalMode.isEmpty()) {
+                m_remoteSandboxApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode-sandbox"));
+            }
         }
         applyConfig();
     }
@@ -335,75 +347,245 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("agentState"), s->agentStateJson()}});
 }
 
+void DaemonServer::pushApprovalModeEvent(const QString& changedBy, bool force, DaemonClient* except) {
+    const QString mode = effectiveApprovalMode();
+    const QString sandboxMode = effectiveSandboxApprovalMode();
+    const bool changed = mode != m_notifiedApprovalMode || sandboxMode != m_notifiedSandboxApprovalMode;
+    m_notifiedApprovalMode = mode;
+    m_notifiedSandboxApprovalMode = sandboxMode;
+    if ((!changed && !force) || !hasAttachedWindow()) return;
+    QJsonObject ev{
+        {QStringLiteral("kind"), QStringLiteral("approval_mode")},
+        {QStringLiteral("mode"), mode},
+        {QStringLiteral("sandboxMode"), sandboxMode},
+    };
+    if (!changedBy.isEmpty()) ev[QStringLiteral("changedBy")] = changedBy;
+    pushStateEventExcept(ev, except);
+}
+
+bool DaemonServer::hasAttachedWindow() const {
+    for (const WindowAttachment& w : m_windows) {
+        if (w.client && !w.client->isClosed()) return true;
+    }
+    return false;
+}
+
+WindowAttachment* DaemonServer::findWindowByClient(DaemonClient* client) {
+    if (!client) return nullptr;
+    for (WindowAttachment& w : m_windows) {
+        if (w.client == client) return &w;
+    }
+    return nullptr;
+}
+
+WindowAttachment* DaemonServer::findWindowByToken(const QString& token) {
+    if (token.isEmpty()) return nullptr;
+    for (WindowAttachment& w : m_windows) {
+        if (w.windowToken == token) return &w;
+    }
+    return nullptr;
+}
+
+const WindowAttachment* DaemonServer::findWindowByTokenConst(const QString& token) const {
+    if (token.isEmpty()) return nullptr;
+    for (const WindowAttachment& w : m_windows) {
+        if (w.windowToken == token) return &w;
+    }
+    return nullptr;
+}
+
+QString DaemonServer::windowLabelForToken(const QString& token) const {
+    if (const WindowAttachment* w = findWindowByTokenConst(token)) {
+        return w->label.isEmpty() ? QStringLiteral("another window") : w->label;
+    }
+    return {};
+}
+
+QJsonArray DaemonServer::windowsListJson() const {
+    QJsonArray arr;
+    for (const WindowAttachment& w : m_windows) {
+        if (!w.client || w.client->isClosed()) continue;
+        arr.append(QJsonObject{
+            {QStringLiteral("windowId"), w.windowId},
+            {QStringLiteral("label"), w.label},
+            {QStringLiteral("remote"), w.remote},
+            {QStringLiteral("active"), !m_lastActiveWindowToken.isEmpty() && w.windowToken == m_lastActiveWindowToken},
+        });
+    }
+    return arr;
+}
+
+void DaemonServer::pushWindowList() {
+    if (!hasAttachedWindow()) return;
+    pushStateEvent({
+        {QStringLiteral("kind"), QStringLiteral("window_list")},
+        {QStringLiteral("windows"), windowsListJson()},
+    });
+}
+
+DaemonClient* DaemonServer::activeWindowClient(bool preferLocal) const {
+    if (!m_lastActiveWindowToken.isEmpty()) {
+        if (const WindowAttachment* w = findWindowByTokenConst(m_lastActiveWindowToken);
+            w && w->client && !w->client->isClosed()) {
+            return w->client;
+        }
+    }
+    const WindowAttachment* best = nullptr;
+    for (const WindowAttachment& w : m_windows) {
+        if (!w.client || w.client->isClosed()) continue;
+        if (!best || w.lastActiveMs > best->lastActiveMs ||
+            (preferLocal && w.lastActiveMs == best->lastActiveMs && !w.remote && best->remote)) {
+            best = &w;
+        }
+    }
+    return best ? best->client : nullptr;
+}
+
+DaemonClient* DaemonServer::localWindowClient() const {
+    if (!m_lastActiveWindowToken.isEmpty()) {
+        if (const WindowAttachment* w = findWindowByTokenConst(m_lastActiveWindowToken);
+            w && !w->remote && w->client && !w->client->isClosed()) {
+            return w->client;
+        }
+    }
+    const WindowAttachment* best = nullptr;
+    for (const WindowAttachment& w : m_windows) {
+        if (w.remote || !w.client || w.client->isClosed()) continue;
+        if (!best || w.lastActiveMs > best->lastActiveMs) best = &w;
+    }
+    return best ? best->client : nullptr;
+}
+
+DaemonClient* DaemonServer::windowForSession(const DaemonSession* session, bool preferSizeOwner) const {
+    if (!session || session->attachments.isEmpty()) return nullptr;
+    if (preferSizeOwner && !session->sizeOwnerWindowToken.isEmpty()) {
+        if (const WindowAttachment* w = findWindowByTokenConst(session->sizeOwnerWindowToken);
+            w && w->client && !w->client->isClosed()) {
+            return w->client;
+        }
+    }
+    const WindowAttachment* best = nullptr;
+    bool hasLegacyAttachment = false;
+    for (const PtyAttachment& a : session->attachments) {
+        if (!a.client || a.client->isClosed()) continue;
+        if (a.windowToken.isEmpty()) {
+            hasLegacyAttachment = true;
+            continue;
+        }
+        const WindowAttachment* w = findWindowByTokenConst(a.windowToken);
+        if (!w || !w->client || w->client->isClosed()) continue;
+        if (!best || w->lastActiveMs > best->lastActiveMs) best = w;
+    }
+    if (best) return best->client;
+    if (hasLegacyAttachment) return activeWindowClient(false);
+    return nullptr;
+}
+
+QString DaemonServer::effectiveApprovalMode() const {
+    if (m_remoteManaged && !m_remoteApprovalMode.isEmpty()) return m_remoteApprovalMode;
+    return m_config ? m_config->approvalMode() : QStringLiteral("ask");
+}
+
+QString DaemonServer::effectiveSandboxApprovalMode() const {
+    if (m_remoteManaged && !m_remoteSandboxApprovalMode.isEmpty()) return m_remoteSandboxApprovalMode;
+    const bool sessAuto = m_approvalDesk ? m_approvalDesk->sessionAutoApprove() : false;
+    const bool sbAuto = m_config ? m_config->sandboxAutoApprove() : true;
+    return ApprovalDesk::effectiveMode(effectiveApprovalMode(), sessAuto, sbAuto);
+}
+
 void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& payload) {
     const QJsonObject obj = QJsonDocument::fromJson(payload).object();
     const QString presentedToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
     const bool isRemote = obj.value(QStringLiteral("remote")).toBool(false);
     const bool takeover = !m_disableTakeover && obj.value(QStringLiteral("takeover")).toBool(false);
+    const bool multiAttach = !m_disableTakeover && obj.value(QStringLiteral("multiAttach")).toBool(false);
     const QString label = sanitizeWindowLabel(obj.value(QStringLiteral("windowLabel")).toString());
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+
+    // Prune entries whose control connection already closed (their
+    // disconnect may not have been processed yet); fail their forwards now,
+    // since onClientDisconnected will no longer find them.
+    for (int i = m_windows.size() - 1; i >= 0; --i) {
+        if (m_windows[i].client && !m_windows[i].client->isClosed()) continue;
+        const QString tok = m_windows[i].windowToken;
+        m_windows.removeAt(i);
+        failPendingForwardsForWindow(tok, QStringLiteral("Window disconnected"), m_windows.isEmpty());
+    }
 
     bool displacedPrevious = false;
     QJsonObject previousWindow;
+    bool replacedSameWindow = false;
+    QString existingWindowId;
+    const bool hadOtherWindows = !m_windows.isEmpty();
 
-    if (m_windowClient && m_windowClient != client && !m_windowClient->isClosed()) {
-        if (!presentedToken.isEmpty() && presentedToken == m_windowToken) {
-            // Same window reconnecting (e.g. after laptop sleep while the stale
-            // remote bridge connection is still open): replace the old client.
-            DaemonClient* stale = m_windowClient;
-            m_windowClient = nullptr;
+    if (WindowAttachment* same = findWindowByToken(presentedToken)) {
+        // Same window reconnecting (e.g. after laptop sleep while the stale
+        // remote bridge connection is still open): replace the old client.
+        replacedSameWindow = true;
+        existingWindowId = same->windowId;
+        if (same->client && same->client != client) {
+            DaemonClient* stale = same->client;
+            same->client = nullptr;
             stale->setWindowClient(false);
             stale->closeNow();
-        } else if (takeover) {
-            DaemonClient* oldClient = m_windowClient;
-            const QString oldToken = m_windowToken;
-            const QString oldLabel = m_windowLabel.isEmpty() ? QStringLiteral("another window") : m_windowLabel;
-            const bool oldRemote = m_windowRemote;
-            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        }
+        same->client = client;
+        same->label = label;
+        same->remote = isRemote;
+        same->attachedAtMs = nowMs;
+        same->acked = false;
+    } else if (!m_windows.isEmpty()) {
+        if (takeover) {
+            // Pick primary previous window label for the ack notice.
+            const WindowAttachment* primaryPrev = findWindowByTokenConst(m_lastActiveWindowToken);
+            if (!primaryPrev) primaryPrev = &m_windows.first();
+            previousWindow = QJsonObject{
+                {QStringLiteral("label"), primaryPrev->label.isEmpty() ? QStringLiteral("another window") : primaryPrev->label},
+                {QStringLiteral("remote"), primaryPrev->remote},
+            };
 
-            // 1. Notify the old window first and flush before closing.
-            oldClient->sendJson(FrameType::StateEvent, {
-                {QStringLiteral("kind"), QStringLiteral("window_displaced")},
-                {QStringLiteral("by"), QJsonObject{
-                    {QStringLiteral("label"), label},
-                    {QStringLiteral("remote"), isRemote},
-                }},
-                {QStringLiteral("atMs"), nowMs},
-            });
-            m_windowClient = nullptr;
-            m_windowToken.clear();
-            m_windowId.clear();
-            m_windowLabel.clear();
-            m_windowRemote = false;
-            m_windowAttachedAtMs = 0;
-            oldClient->setWindowClient(false);
-            oldClient->closeWhenFlushed();
+            const QList<WindowAttachment> oldWindows = m_windows;
+            m_windows.clear();
+            m_lastActiveWindowToken.clear();
+            QSet<QString> displacedTokens;
 
-            // 2. Fail any in-flight forwards owned by the old window.
-            failPendingForwards(QStringLiteral("Window displaced by takeover"), false);
-
-            // 3. Detach and close PTY connections bound to the old window (or
-            //    legacy PTY connections with no windowToken). Sessions stay live.
-            const QList<DaemonClient*> clients = m_clients.values();
-            for (DaemonClient* c : clients) {
-                if (!c || c == client || c == oldClient || c->isClosed()) continue;
-                const QString sid = c->attachedSessionId();
-                if (sid.isEmpty()) continue;
-                const QString ctok = c->windowToken();
-                if (!oldToken.isEmpty() && (ctok == oldToken || ctok.isEmpty())) {
-                    if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->attached == c) {
-                        s->attached = nullptr;
-                    }
-                    c->setAttachedSessionId({});
-                    c->closeNow();
+            // 1. Notify every displaced window first and flush before closing.
+            for (const WindowAttachment& oldWin : oldWindows) {
+                if (!oldWin.windowToken.isEmpty()) displacedTokens.insert(oldWin.windowToken);
+                if (oldWin.client && oldWin.client != client && !oldWin.client->isClosed()) {
+                    oldWin.client->sendJson(FrameType::StateEvent, {
+                        {QStringLiteral("kind"), QStringLiteral("window_displaced")},
+                        {QStringLiteral("by"), QJsonObject{
+                            {QStringLiteral("label"), label},
+                            {QStringLiteral("remote"), isRemote},
+                        }},
+                        {QStringLiteral("atMs"), nowMs},
+                    });
+                    oldWin.client->setWindowClient(false);
+                    oldWin.client->closeWhenFlushed();
                 }
             }
 
+            // 2. Fail any in-flight forwards owned by displaced windows.
+            failPendingForwards(QStringLiteral("Window displaced by takeover"), false);
+
+            // 3. Detach and close PTY connections bound to displaced windows (or
+            //    legacy PTY connections with no windowToken). Sessions stay live.
+            const QList<DaemonClient*> clients = m_clients.values();
+            for (DaemonClient* c : clients) {
+                if (!c || c == client || c->isClosed() || c->isWindowClient()) continue;
+                const QString sid = c->attachedSessionId();
+                if (sid.isEmpty()) continue;
+                const QString ctok = c->windowToken();
+                if (ctok.isEmpty() || displacedTokens.contains(ctok)) {
+                    detachPtyClient(c);
+                    c->closeNow();
+                }
+            }
             displacedPrevious = true;
-            previousWindow = QJsonObject{
-                {QStringLiteral("label"), oldLabel},
-                {QStringLiteral("remote"), oldRemote},
-            };
-        } else {
+        } else if (!multiAttach) {
+            const WindowAttachment* existing = findWindowByTokenConst(m_lastActiveWindowToken);
+            if (!existing) existing = &m_windows.first();
             QJsonObject rej{
                 {QStringLiteral("ok"), false},
                 {QStringLiteral("already_attached"), true},
@@ -411,10 +593,11 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
             };
             if (!m_disableTakeover) {
                 rej[QStringLiteral("supportsTakeover")] = true;
+                rej[QStringLiteral("supportsMultiAttach")] = true;
                 rej[QStringLiteral("attachedWindow")] = QJsonObject{
-                    {QStringLiteral("label"), m_windowLabel.isEmpty() ? QStringLiteral("another window") : m_windowLabel},
-                    {QStringLiteral("remote"), m_windowRemote},
-                    {QStringLiteral("attachedAtMs"), m_windowAttachedAtMs},
+                    {QStringLiteral("label"), existing->label.isEmpty() ? QStringLiteral("another window") : existing->label},
+                    {QStringLiteral("remote"), existing->remote},
+                    {QStringLiteral("attachedAtMs"), existing->attachedAtMs},
                 };
             }
             client->sendJson(FrameType::WindowAttachAck, rej);
@@ -422,23 +605,50 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         }
     }
 
-    m_windowClient = client;
+    QString assignedToken;
+    QString assignedId;
+    if (replacedSameWindow) {
+        assignedToken = presentedToken;
+        assignedId = existingWindowId;
+    } else {
+        assignedToken = (!displacedPrevious && !presentedToken.isEmpty())
+                            ? presentedToken
+                            : QUuid::createUuid().toString(QUuid::WithoutBraces);
+        assignedId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        WindowAttachment att;
+        att.client = client;
+        att.windowToken = assignedToken;
+        att.windowId = assignedId;
+        att.label = label;
+        att.remote = isRemote;
+        att.attachedAtMs = nowMs;
+        att.lastActiveMs = nowMs;
+        att.acked = false;
+        m_windows.append(att);
+        if (m_lastActiveWindowToken.isEmpty() || m_lastActiveWindowToken == assignedToken) {
+            m_lastActiveWindowToken = assignedToken;
+        }
+    }
     client->setWindowClient(true);
-    m_windowToken = (!displacedPrevious && !presentedToken.isEmpty())
-                        ? presentedToken
-                        : QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_windowId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_windowLabel = label;
-    m_windowRemote = isRemote;
-    m_windowAttachedAtMs = QDateTime::currentMSecsSinceEpoch();
+    client->setWindowToken(assignedToken);
 
-    if (obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
+    // Seed sessionAutoApprove only when no other window was already attached (or
+    // on takeover), so a joining window never overwrites daemon state passively.
+    if ((!hadOtherWindows || displacedPrevious) && obj.contains(QStringLiteral("sessionAutoApprove")) && m_approvalDesk) {
         m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("sessionAutoApprove")).toBool());
     }
+    // Step 4b Decision 4: on a remote-managed daemon, passive WindowAttach only
+    // seeds approval mode when the daemon has no mode set yet. Last explicit
+    // WindowUpdate wins; joining windows receive the daemon's current mode in
+    // WindowAttachAck.snapshot.
     if (m_remoteManaged && (obj.contains(QStringLiteral("approvalMode")) ||
                             obj.contains(QStringLiteral("sandboxApprovalMode")))) {
-        applyRemoteApprovalMode(obj.value(QStringLiteral("approvalMode")).toString(),
-                                obj.value(QStringLiteral("sandboxApprovalMode")).toString());
+        const QString seedMode = m_remoteApprovalMode.isEmpty() ? obj.value(QStringLiteral("approvalMode")).toString() : QString();
+        const QString seedSandbox =
+            m_remoteSandboxApprovalMode.isEmpty() ? obj.value(QStringLiteral("sandboxApprovalMode")).toString() : QString();
+        if (!seedMode.isEmpty() || !seedSandbox.isEmpty()) {
+            applyRemoteApprovalMode(seedMode, seedSandbox);
+        }
     }
     if (!isRemote && obj.value(QStringLiteral("windowEnv")).isArray()) {
         QStringList env;
@@ -462,8 +672,8 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         {QStringLiteral("ok"), true},
         {QStringLiteral("ownsControlSocket"), m_controlServer != nullptr},
         {QStringLiteral("controlSocketPath"), m_controlSocketPath},
-        {QStringLiteral("windowToken"), m_windowToken},
-        {QStringLiteral("windowId"), m_windowId},
+        {QStringLiteral("windowToken"), assignedToken},
+        {QStringLiteral("windowId"), assignedId},
         {QStringLiteral("snapshot"), buildStateSnapshot()},
     };
     if (displacedPrevious) {
@@ -485,15 +695,20 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     if (!m_disableTakeover) {
         caps.append(QStringLiteral("takeover"));
+        caps.append(QStringLiteral("multi_window"));
     }
     if (!caps.isEmpty()) {
         ack[QStringLiteral("capabilities")] = caps;
     }
     client->sendJson(FrameType::WindowAttachAck, ack);
+    if (WindowAttachment* w = findWindowByClient(client)) w->acked = true;
+    // A lone window learns the list from its snapshot; only tell the others.
+    if (m_windows.size() > 1) pushWindowList();
 }
 
 void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& payload) {
-    if (client != m_windowClient) return;
+    WindowAttachment* win = findWindowByClient(client);
+    if (!win) return;
     const QJsonObject obj = QJsonDocument::fromJson(payload).object();
     const QString kind = obj.value(QStringLiteral("kind")).toString();
 
@@ -510,7 +725,18 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
     }
 
     if (kind == QLatin1String("focus")) {
-        m_focusedPaneId = obj.value(QStringLiteral("paneId")).toString();
+        const QString paneId = obj.value(QStringLiteral("paneId")).toString();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        win->focusedPaneId = paneId;
+        win->lastActiveMs = nowMs;
+        m_lastActiveWindowToken = win->windowToken;
+        m_focusedPaneId = paneId;
+        if (DaemonSession* s = findSessionByPaneId(paneId)) {
+            if (PtyAttachment* att = s->findAttachmentByWindow(win->windowToken)) {
+                att->lastActiveMs = nowMs;
+                promoteSizeOwner(s, win->windowToken, att->client, /*forceApply=*/false);
+            }
+        }
         return;
     }
 
@@ -553,19 +779,32 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         const int id = obj.value(QStringLiteral("id")).toInt();
         const bool accepted = obj.value(QStringLiteral("accepted")).toBool();
         const QString remember = obj.value(QStringLiteral("remember")).toString();
+        m_currentApprovalResolverLabel = win->label;
         m_approvalDesk->resolve(id, accepted, remember);
+        m_currentApprovalResolverLabel.clear();
         return;
     }
 
     if (kind == QLatin1String("session_auto_approve")) {
-        if (m_approvalDesk) m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("enabled")).toBool());
+        if (m_approvalDesk) {
+            m_currentApprovalResolverLabel = win->label;
+            m_currentModeChanger = client;
+            m_explicitModeChange = true;
+            m_approvalDesk->setSessionAutoApprove(obj.value(QStringLiteral("enabled")).toBool());
+            m_explicitModeChange = false;
+            m_currentApprovalResolverLabel.clear();
+            m_currentModeChanger = nullptr;
+        }
         return;
     }
 
     if (kind == QLatin1String("approval_mode")) {
         if (m_remoteManaged) {
+            m_explicitModeChange = true;
             applyRemoteApprovalMode(obj.value(QStringLiteral("mode")).toString(),
                                     obj.value(QStringLiteral("sandboxMode")).toString());
+            m_explicitModeChange = false;
+            pushApprovalModeEvent(win->label, /*force=*/true, client);
         }
         return;
     }
@@ -577,10 +816,12 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
 }
 
 void DaemonServer::handleForwardResponse(DaemonClient* client, const QByteArray& payload) {
-    if (client != m_windowClient) return;
+    WindowAttachment* win = findWindowByClient(client);
+    if (!win) return;
     const QJsonObject obj = QJsonDocument::fromJson(payload).object();
     const int reqId = obj.value(QStringLiteral("reqId")).toInt();
     if (!m_pendingForwards.contains(reqId)) return;
+    if (m_pendingForwards.value(reqId).windowToken != win->windowToken) return;
     PendingForward pf = m_pendingForwards.take(reqId);
     const QJsonObject resp = obj.value(QStringLiteral("response")).toObject();
     const QJsonObject finalResp = resp.isEmpty() ? ipcFail(QStringLiteral("Invalid forwarded response")) : resp;
@@ -593,15 +834,18 @@ void DaemonServer::handleForwardResponse(DaemonClient* client, const QByteArray&
 }
 
 void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane,
-                                   std::function<void(const QJsonObject&)> onResponse) {
-    if (!m_windowClient || m_windowClient->isClosed()) {
+                                   std::function<void(const QJsonObject&)> onResponse, DaemonClient* targetWindow) {
+    DaemonClient* target = (targetWindow && !targetWindow->isClosed()) ? targetWindow : activeWindowClient(false);
+    if (!target || target->isClosed()) {
         const QJsonObject err = ipcFail(QStringLiteral("No window attached"), true);
         if (onResponse) onResponse(err);
         else if (conn && !conn->closed()) conn->reply(err);
         return;
     }
+    const WindowAttachment* win = findWindowByClient(target);
+    const QString winToken = win ? win->windowToken : target->windowToken();
     const int reqId = m_nextForwardReqId++;
-    m_pendingForwards.insert(reqId, PendingForward{conn, std::move(onResponse)});
+    m_pendingForwards.insert(reqId, PendingForward{conn, winToken, std::move(onResponse)});
     QJsonObject msg{
         {QStringLiteral("reqId"), reqId},
         {QStringLiteral("restricted"), conn ? conn->restricted() : false},
@@ -609,7 +853,7 @@ void DaemonServer::forwardToWindow(IpcConnection* conn, const QJsonObject& reque
         {QStringLiteral("request"), request},
     };
     if (!callerPane.isEmpty()) msg[QStringLiteral("callerPane")] = callerPane;
-    m_windowClient->sendJson(FrameType::ForwardRequest, msg);
+    target->sendJson(FrameType::ForwardRequest, msg);
 }
 
 void DaemonServer::failPendingForwards(const QString& error, bool noWindow) {
@@ -622,13 +866,38 @@ void DaemonServer::failPendingForwards(const QString& error, bool noWindow) {
     }
 }
 
-void DaemonServer::pushStateEvent(const QJsonObject& event) {
-    if (!m_windowClient || m_windowClient->isClosed()) return;
-    m_windowClient->sendJson(FrameType::StateEvent, event);
+void DaemonServer::failPendingForwardsForWindow(const QString& windowToken, const QString& error, bool noWindow) {
+    if (windowToken.isEmpty()) return;
+    QList<PendingForward> toFail;
+    for (auto it = m_pendingForwards.begin(); it != m_pendingForwards.end();) {
+        if (it.value().windowToken == windowToken) {
+            toFail.append(it.value());
+            it = m_pendingForwards.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (toFail.isEmpty()) return;
+    const QJsonObject err = ipcFail(error, noWindow);
+    for (const PendingForward& pf : toFail) {
+        if (pf.onResponse) pf.onResponse(err);
+        else if (pf.connection && !pf.connection->closed()) pf.connection->reply(err);
+    }
+}
+
+void DaemonServer::pushStateEvent(const QJsonObject& event) { pushStateEventExcept(event, nullptr); }
+
+void DaemonServer::pushStateEventExcept(const QJsonObject& event, DaemonClient* except) {
+    if (m_windows.isEmpty()) return;
+    const QByteArray encoded = encodeJsonFrame(FrameType::StateEvent, event);
+    const QList<WindowAttachment> windows = m_windows;
+    for (const WindowAttachment& w : windows) {
+        if (w.acked && w.client && w.client != except && !w.client->isClosed()) w.client->sendRaw(encoded);
+    }
 }
 
 void DaemonServer::pushApprovalsChanged() {
-    if (!m_windowClient || m_windowClient->isClosed() || !m_approvalDesk) return;
+    if (!hasAttachedWindow() || !m_approvalDesk) return;
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("approvals")},
                     {QStringLiteral("approvals"), pendingApprovalsJson(m_approvalDesk)},
                     {QStringLiteral("sessionAutoApprove"), m_approvalDesk->sessionAutoApprove()}});
@@ -647,6 +916,9 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         {QStringLiteral("sessions"), sessionsObj},
         {QStringLiteral("approvals"), pendingApprovalsJson(m_approvalDesk)},
         {QStringLiteral("sessionAutoApprove"), m_approvalDesk ? m_approvalDesk->sessionAutoApprove() : false},
+        {QStringLiteral("approvalMode"), effectiveApprovalMode()},
+        {QStringLiteral("sandboxApprovalMode"), effectiveSandboxApprovalMode()},
+        {QStringLiteral("windows"), windowsListJson()},
         {QStringLiteral("tasks"), taskSnap.value(QStringLiteral("tasks"))},
         {QStringLiteral("parentOf"), taskSnap.value(QStringLiteral("parentOf"))},
     };
@@ -932,7 +1204,9 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (!isUuid(paneId) || !AgentStateDetector::stateForToken(statusTok, s)) return invalid();
         DaemonSession* sess = findSessionByPaneId(paneId);
         if (!sess) {
-            if (m_windowClient) return forwardToWindow(conn, r, callerPaneId);
+            if (DaemonClient* localWin = localWindowClient()) {
+                return forwardToWindow(conn, r, callerPaneId, {}, localWin);
+            }
             conn->reply(ipcFail(QStringLiteral("Terminal pane not found")));
             return;
         }
@@ -1286,10 +1560,13 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (action == QLatin1String("pane_close")) {
         if (!isUuid(paneId)) return invalid();
-        if (m_windowClient && !m_windowClient->isClosed()) {
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (DaemonClient* targetWin = s ? windowForSession(s, false) : nullptr) {
+            return forwardToWindow(conn, req, callerPaneId, {}, targetWin);
+        }
+        if (!s && hasAttachedWindow()) {
             return forwardToWindow(conn, req, callerPaneId);
         }
-        DaemonSession* s = findSessionByPaneId(paneId);
         if (!s || s->exited) {
             conn->reply(ipcFail(QStringLiteral("Pane not found or cannot close the last pane")));
             return;
@@ -1337,30 +1614,45 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     }
 
     if (action == QLatin1String("new_tab") && req.value(QStringLiteral("local_only")).toBool(false)) {
-        if (!m_windowClient || m_windowClient->isClosed() || m_windowRemote) {
+        DaemonClient* localWin = localWindowClient();
+        if (!localWin) {
             conn->reply(ipcFail(QStringLiteral("No local window attached"), true));
             return;
         }
-        forwardToWindow(conn, req, callerPaneId);
+        forwardToWindow(conn, req, callerPaneId, {}, localWin);
+        return;
+    }
+
+    if (action == QLatin1String("new_tab")) {
+        forwardToWindow(conn, req, callerPaneId, {}, activeWindowClient(/*preferLocal=*/true));
         return;
     }
 
     // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
 
-    static const QSet<QString> kWindowActions = {
-        QStringLiteral("new_tab"),
+    static const QSet<QString> kPaneTargetedWindowActions = {
         QStringLiteral("pane_focus"),
-        QStringLiteral("focus_attention"),
         QStringLiteral("agent_ready"),
         QStringLiteral("agent_busy"),
         QStringLiteral("agent_done"),
         QStringLiteral("agent_idle"),
+    };
+    if (kPaneTargetedWindowActions.contains(action)) {
+        DaemonSession* s = !paneId.isEmpty() ? findSessionByPaneId(paneId) : nullptr;
+        DaemonClient* targetWin = s ? windowForSession(s, false) : nullptr;
+        if (!targetWin) targetWin = activeWindowClient(false);
+        forwardToWindow(conn, req, callerPaneId, {}, targetWin);
+        return;
+    }
+
+    static const QSet<QString> kWindowActions = {
+        QStringLiteral("focus_attention"),
         QStringLiteral("extension_validate"),
         QStringLiteral("extension_install"),
         QStringLiteral("extension_update"),
     };
     if (kWindowActions.contains(action)) {
-        forwardToWindow(conn, req, callerPaneId);
+        forwardToWindow(conn, req, callerPaneId, {}, activeWindowClient(false));
         return;
     }
 

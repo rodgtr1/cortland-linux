@@ -205,6 +205,46 @@ DaemonSession::~DaemonSession() {
     }
 }
 
+PtyAttachment* DaemonSession::findAttachment(DaemonClient* client) {
+    for (PtyAttachment& a : attachments) {
+        if (a.client == client) return &a;
+    }
+    return nullptr;
+}
+
+const PtyAttachment* DaemonSession::findAttachmentConst(DaemonClient* client) const {
+    for (const PtyAttachment& a : attachments) {
+        if (a.client == client) return &a;
+    }
+    return nullptr;
+}
+
+PtyAttachment* DaemonSession::findAttachmentByWindow(const QString& windowToken) {
+    if (windowToken.isEmpty()) return nullptr;
+    for (PtyAttachment& a : attachments) {
+        if (a.windowToken == windowToken) return &a;
+    }
+    return nullptr;
+}
+
+const PtyAttachment* DaemonSession::findAttachmentByWindowConst(const QString& windowToken) const {
+    if (windowToken.isEmpty()) return nullptr;
+    for (const PtyAttachment& a : attachments) {
+        if (a.windowToken == windowToken) return &a;
+    }
+    return nullptr;
+}
+
+bool DaemonSession::removeAttachment(DaemonClient* client) {
+    for (int i = attachments.size() - 1; i >= 0; --i) {
+        if (attachments[i].client == client) {
+            attachments.removeAt(i);
+            return true;
+        }
+    }
+    return false;
+}
+
 QString DaemonSession::paneId() const {
     const QString p = meta.value(QStringLiteral("paneId")).toString().trimmed();
     return p.isEmpty() ? id : p;
@@ -438,6 +478,7 @@ bool DaemonServer::takeoverAndListen() {
         qsizetype replayCapacity = kDefaultReplayCapacity;
         quint64 totalOutputBytes = 0;
         pid_t initialPid = 0;
+        QString sizeOwnerWindowToken;
         QByteArray replayData;
     };
     QList<StagedSession> staged;
@@ -530,6 +571,7 @@ bool DaemonServer::takeoverAndListen() {
         st.replayCapacity = qsizetype(std::max<qint64>(0, sObj.value(QStringLiteral("replayCapacity")).toInteger(m_defaultReplayCapacity)));
         st.totalOutputBytes = quint64(std::max<qint64>(0, sObj.value(QStringLiteral("totalOutputBytes")).toInteger(0)));
         st.initialPid = pid_t(sObj.value(QStringLiteral("initialPid")).toInteger(st.pid > 0 ? st.pid : 0));
+        st.sizeOwnerWindowToken = sObj.value(QStringLiteral("sizeOwnerWindowToken")).toString().trimmed();
         const qsizetype replayBytes = qsizetype(std::max<qint64>(0, sObj.value(QStringLiteral("replayBytes")).toInteger(0)));
         const int fdCount = sObj.value(QStringLiteral("fdCount")).toInt(0);
         const bool hasMaster = sObj.value(QStringLiteral("hasMasterFd")).toBool(false);
@@ -613,6 +655,7 @@ bool DaemonServer::takeoverAndListen() {
         session->exitCode = st.exitCode;
         session->exitedAtMs = st.exitedAtMs;
         session->initialPid = st.initialPid > 0 ? st.initialPid : st.pid;
+        session->handoffSizeOwnerToken = st.sizeOwnerWindowToken;
         if (!st.replayData.isEmpty()) session->replay.append(st.replayData);
         session->totalOutputBytes = std::max<quint64>(st.totalOutputBytes, quint64(st.replayData.size()));
 
@@ -667,20 +710,16 @@ void DaemonServer::close() {
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd shutting down"), true);
-    m_windowClient = nullptr;
-    m_windowToken.clear();
-    m_windowId.clear();
-    m_windowLabel.clear();
-    m_windowRemote = false;
-    m_windowAttachedAtMs = 0;
+    m_windows.clear();
+    m_lastActiveWindowToken.clear();
     if (m_acceptNotifier) {
         m_acceptNotifier->setEnabled(false);
         delete m_acceptNotifier;
         m_acceptNotifier = nullptr;
     }
     // The clients are deleted here without onClientDisconnected, so drop every
-    // session's pointer to them first: destroySession below reads s->attached.
-    for (DaemonSession* s : std::as_const(m_sessions)) s->attached = nullptr;
+    // session's attachment pointers first: destroySession below reads s->attachments.
+    for (DaemonSession* s : std::as_const(m_sessions)) s->attachments.clear();
     const QList<DaemonClient*> clients = m_clients.values();
     m_clients.clear();
     for (DaemonClient* c : clients) {
@@ -722,19 +761,41 @@ void DaemonServer::onAccept() {
 void DaemonServer::onClientDisconnected(DaemonClient* client) {
     if (!m_clients.remove(client)) return;
     cleanupClientFs(client);
-    if (m_windowClient == client) {
-        m_windowClient = nullptr;
-        m_windowToken.clear();
-        m_windowId.clear();
-        m_windowLabel.clear();
-        m_windowRemote = false;
-        m_windowAttachedAtMs = 0;
-        failPendingForwards(QStringLiteral("No window attached"), true);
+
+    bool windowRemoved = false;
+    QString removedWindowToken;
+    for (int i = m_windows.size() - 1; i >= 0; --i) {
+        if (m_windows[i].client == client) {
+            removedWindowToken = m_windows[i].windowToken;
+            m_windows.removeAt(i);
+            windowRemoved = true;
+            break;
+        }
     }
-    const QString sid = client->attachedSessionId();
-    if (!sid.isEmpty()) {
-        if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->attached == client) s->attached = nullptr;
+    if (windowRemoved) {
+        const bool noWindowsLeft = m_windows.isEmpty();
+        failPendingForwardsForWindow(removedWindowToken,
+                                     noWindowsLeft ? QStringLiteral("No window attached")
+                                                   : QStringLiteral("Window disconnected"),
+                                     noWindowsLeft);
+        if (m_lastActiveWindowToken == removedWindowToken) {
+            m_lastActiveWindowToken.clear();
+            qint64 bestMs = -1;
+            for (const WindowAttachment& w : std::as_const(m_windows)) {
+                if (!w.client || w.client->isClosed()) continue;
+                if (w.lastActiveMs > bestMs) {
+                    bestMs = w.lastActiveMs;
+                    m_lastActiveWindowToken = w.windowToken;
+                }
+            }
+            if (const WindowAttachment* active = findWindowByTokenConst(m_lastActiveWindowToken)) {
+                m_focusedPaneId = active->focusedPaneId;
+            }
+        }
+        if (!m_windows.isEmpty()) pushWindowList();
     }
+
+    detachPtyClient(client);
     client->deleteLater();
     updateIdleTimer();
 }
@@ -821,8 +882,7 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     }
     const QJsonObject obj = doc.object();
     const QString winToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
-    if (!winToken.isEmpty() && m_windowClient && !m_windowClient->isClosed() &&
-        !m_windowToken.isEmpty() && winToken != m_windowToken) {
+    if (!winToken.isEmpty() && hasAttachedWindow() && !findWindowByToken(winToken)) {
         client->sendJson(FrameType::Spawned, {
             {QStringLiteral("ok"), false},
             {QStringLiteral("displaced"), true},
@@ -945,13 +1005,18 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     }
 
     // Detach any previously attached session on this client connection.
-    const QString prev = client->attachedSessionId();
-    if (!prev.isEmpty()) {
-        if (DaemonSession* old = m_sessions.value(prev, nullptr); old && old->attached == client) old->attached = nullptr;
-    }
-    session->attached = client;
+    detachPtyClient(client);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    session->attachments.append(PtyAttachment{client, winToken, cols, rows, pixelWidth, pixelHeight, nowMs});
+    session->sizeOwnerWindowToken = winToken;
     client->setAttachedSessionId(sessionId);
-    if (!winToken.isEmpty()) client->setWindowToken(winToken);
+    if (!winToken.isEmpty()) {
+        client->setWindowToken(winToken);
+        if (WindowAttachment* w = findWindowByToken(winToken)) {
+            w->lastActiveMs = nowMs;
+            m_lastActiveWindowToken = winToken;
+        }
+    }
     m_sessions.insert(sessionId, session);
     session->initialPid = session->pty->pid();
     connectSessionAgent(session);
@@ -967,6 +1032,21 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     if (!session->paneId().isEmpty()) spawnedReply[QStringLiteral("paneId")] = session->paneId();
     if (session->isSandboxed()) spawnedReply[QStringLiteral("sandbox")] = true;
     client->sendJson(FrameType::Spawned, spawnedReply);
+
+    // Tell the other attached windows (Step 4b); the spawning window already
+    // has the pane, and a lone window gets nothing new.
+    if (m_windows.size() > 1) {
+        DaemonClient* spawner = winToken.isEmpty() ? nullptr : [&]() -> DaemonClient* {
+            const WindowAttachment* w = findWindowByTokenConst(winToken);
+            return w ? w->client : nullptr;
+        }();
+        pushStateEventExcept({
+            {QStringLiteral("kind"), QStringLiteral("session_opened")},
+            {QStringLiteral("sessionId"), sessionId},
+            {QStringLiteral("paneId"), session->paneId()},
+            {QStringLiteral("meta"), session->meta},
+        }, spawner);
+    }
 }
 
 void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload) {
@@ -977,8 +1057,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
     const QJsonObject obj = doc.object();
     const QString winToken = obj.value(QStringLiteral("windowToken")).toString().trimmed();
-    if (!winToken.isEmpty() && m_windowClient && !m_windowClient->isClosed() &&
-        !m_windowToken.isEmpty() && winToken != m_windowToken) {
+    if (!winToken.isEmpty() && hasAttachedWindow() && !findWindowByToken(winToken)) {
         client->sendJson(FrameType::Attached, {
             {QStringLiteral("ok"), false},
             {QStringLiteral("displaced"), true},
@@ -993,15 +1072,43 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         return;
     }
 
-    // Detach any previous client attached to this session (milestone 1: single client).
-    if (session->attached && session->attached != client) {
-        session->attached->setAttachedSessionId({});
-    }
+    const int cols = obj.value(QStringLiteral("cols")).toInt(session->lastCols);
+    const int rows = obj.value(QStringLiteral("rows")).toInt(session->lastRows);
+    const int pixelWidth = obj.value(QStringLiteral("pixelWidth")).toInt(session->lastPixelWidth);
+    const int pixelHeight = obj.value(QStringLiteral("pixelHeight")).toInt(session->lastPixelHeight);
+
     const QString prev = client->attachedSessionId();
     if (!prev.isEmpty() && prev != sessionId) {
-        if (DaemonSession* old = m_sessions.value(prev, nullptr); old && old->attached == client) old->attached = nullptr;
+        detachPtyClient(client);
     }
-    session->attached = client;
+    // Within one window an Attach replaces that window's previous connection
+    // to this session (4a behavior): after laptop sleep or an SSH drop the
+    // old connection can linger half-open. Detach it directly, without owner
+    // fallback, so this connection keeps the window's size ownership below;
+    // it gets no more output and its input is ignored. It is not closed: a
+    // still-live old DaemonPty would reconnect and re-attach, and the two
+    // connections would keep displacing each other. Different windows
+    // (tokens) still attach side by side.
+    if (!winToken.isEmpty()) {
+        for (int i = session->attachments.size() - 1; i >= 0; --i) {
+            DaemonClient* other = session->attachments[i].client;
+            if (other == client || session->attachments[i].windowToken != winToken) continue;
+            session->attachments.removeAt(i);
+            if (other && other->attachedSessionId() == sessionId) other->setAttachedSessionId({});
+        }
+    }
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (PtyAttachment* existing = session->findAttachment(client)) {
+        existing->windowToken = winToken;
+        if (cols > 0) existing->cols = cols;
+        if (rows > 0) existing->rows = rows;
+        existing->pixelWidth = std::max(0, pixelWidth);
+        existing->pixelHeight = std::max(0, pixelHeight);
+        existing->lastActiveMs = nowMs;
+    } else {
+        session->attachments.append(PtyAttachment{client, winToken, std::max(1, cols), std::max(1, rows),
+                                                  std::max(0, pixelWidth), std::max(0, pixelHeight), nowMs});
+    }
     client->setAttachedSessionId(sessionId);
     if (!winToken.isEmpty()) client->setWindowToken(winToken);
 
@@ -1009,7 +1116,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     const QByteArray replay = sendReplay ? session->replay.snapshot() : QByteArray();
     if (session->exited) {
         // Detached session already exited: deliver its replay and final exit
-        // code, then discard it so the user sees what happened while away.
+        // code, then discard it when no attachments remain.
         client->sendJson(FrameType::Attached, {
             {QStringLiteral("ok"), true},
             {QStringLiteral("sessionId"), session->id},
@@ -1025,8 +1132,9 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         }
         client->sendFrame(FrameType::ReplayDone);
         client->sendRaw(encodeExited(session->exitCode));
+        session->removeAttachment(client);
         client->setAttachedSessionId({});
-        destroySession(session->id, false);
+        if (session->attachments.isEmpty()) destroySession(session->id, false);
         return;
     }
 
@@ -1047,21 +1155,29 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
     client->sendFrame(FrameType::ReplayDone);
 
-    // Apply client size and ensure full-screen TUIs redraw (SIGWINCH even if
-    // dimensions did not change, since TIOCSWINSZ is a no-op when equal).
-    const int cols = obj.value(QStringLiteral("cols")).toInt(session->lastCols);
-    const int rows = obj.value(QStringLiteral("rows")).toInt(session->lastRows);
-    const int pixelWidth = obj.value(QStringLiteral("pixelWidth")).toInt(session->lastPixelWidth);
-    const int pixelHeight = obj.value(QStringLiteral("pixelHeight")).toInt(session->lastPixelHeight);
-    if (cols > 0 && rows > 0) {
-        const bool same = cols == session->lastCols && rows == session->lastRows &&
-                          pixelWidth == session->lastPixelWidth && pixelHeight == session->lastPixelHeight;
-        session->lastCols = cols;
-        session->lastRows = rows;
-        session->lastPixelWidth = pixelWidth;
-        session->lastPixelHeight = pixelHeight;
-        session->pty->resize(cols, rows, pixelWidth, pixelHeight);
-        if (same) session->pty->sendWinch();
+    // Size ownership on attach:
+    // - If recovering from a --takeover handoff and this is the saved sizeOwner,
+    //   reclaim ownership immediately.
+    // - If recovering from a handoff and another window was sizeOwner, defer
+    //   ownership with a short grace timer so the old owner can reconnect first.
+    // - Otherwise, if this is the first/only attached client (or no owner is
+    //   currently attached), become sizeOwner and apply size + SIGWINCH.
+    if (!session->handoffSizeOwnerToken.isEmpty()) {
+        if (!winToken.isEmpty() && winToken == session->handoffSizeOwnerToken) {
+            session->handoffSizeOwnerToken.clear();
+            promoteSizeOwner(session, winToken, client, /*forceApply=*/true);
+        } else {
+            scheduleHandoffSizeOwnerFallback(session->id);
+        }
+    } else if (session->attachments.size() == 1 ||
+               (!session->sizeOwnerWindowToken.isEmpty() && !session->findAttachmentByWindow(session->sizeOwnerWindowToken))) {
+        promoteSizeOwner(session, winToken, client, /*forceApply=*/true);
+    } else if (!winToken.isEmpty() && winToken == session->sizeOwnerWindowToken) {
+        promoteSizeOwner(session, winToken, client, /*forceApply=*/true);
+    } else {
+        // Another window owns the size: tell the joining window what it is,
+        // so it renders at the owner's size instead of its own (Step 4c).
+        pushSessionSize(session);
     }
 }
 
@@ -1069,9 +1185,21 @@ void DaemonServer::handleInput(DaemonClient* client, const QByteArray& payload) 
     const QString sid = client->attachedSessionId();
     if (sid.isEmpty() || payload.isEmpty()) return;
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty) {
-        s->lastUserInputMs = QDateTime::currentMSecsSinceEpoch();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        s->lastUserInputMs = nowMs;
         if (s->agent) s->agent->handleInput(payload);
         s->pty->write(payload);
+        if (PtyAttachment* att = s->findAttachment(client)) {
+            att->lastActiveMs = nowMs;
+        }
+        const QString tok = client->windowToken();
+        if (!tok.isEmpty()) {
+            if (WindowAttachment* w = findWindowByToken(tok)) {
+                w->lastActiveMs = nowMs;
+                m_lastActiveWindowToken = tok;
+            }
+        }
+        promoteSizeOwner(s, tok, client, /*forceApply=*/false);
     }
 }
 
@@ -1081,11 +1209,26 @@ void DaemonServer::handleResize(DaemonClient* client, const QByteArray& payload)
     int cols = 0, rows = 0, pxW = 0, pxH = 0;
     if (!decodeResize(payload, cols, rows, pxW, pxH)) return;
     if (DaemonSession* s = m_sessions.value(sid, nullptr); s && s->pty && cols > 0 && rows > 0) {
+        if (PtyAttachment* att = s->findAttachment(client)) {
+            att->cols = cols;
+            att->rows = rows;
+            att->pixelWidth = pxW;
+            att->pixelHeight = pxH;
+        }
+        const QString tok = client->windowToken();
+        // Only the size owner's resize reaches the PTY; another window's is
+        // stored for when it becomes the owner. Token-less (pre-4b) clients
+        // all count as one window. While a --takeover handoff waits for the
+        // old owner to reconnect, nobody resizes.
+        const bool isOwner = s->handoffSizeOwnerToken.isEmpty() && tok == s->sizeOwnerWindowToken;
+        if (!isOwner) return;
+        const bool changed = cols != s->lastCols || rows != s->lastRows;
         s->lastCols = cols;
         s->lastRows = rows;
         s->lastPixelWidth = pxW;
         s->lastPixelHeight = pxH;
         s->pty->resize(cols, rows, pxW, pxH);
+        if (changed) pushSessionSize(s);
     }
 }
 
@@ -1127,7 +1270,8 @@ void DaemonServer::handleList(DaemonClient* client) {
         QJsonObject entry{
             {QStringLiteral("sessionId"), s->id},
             {QStringLiteral("pid"), qint64(pid)},
-            {QStringLiteral("attached"), s->attached != nullptr},
+            {QStringLiteral("attached"), s->hasAttachments()},
+            {QStringLiteral("attachedCount"), int(s->attachments.size())},
             {QStringLiteral("exited"), s->exited},
             {QStringLiteral("exitCode"), s->exitCode},
             {QStringLiteral("replayBytes"), qint64(s->replay.size())},
@@ -1217,6 +1361,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
             {QStringLiteral("hasPidFd"), pidfd >= 0},
         };
         if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
+        if (!s->sizeOwnerWindowToken.isEmpty()) sObj[QStringLiteral("sizeOwnerWindowToken")] = s->sizeOwnerWindowToken;
         sObj[QStringLiteral("agentState")] = s->agentStateJson();
 
         const QByteArray sFrame = encodeJsonFrame(FrameType::HandoffSession, sObj);
@@ -1265,12 +1410,8 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
-    m_windowClient = nullptr;
-    m_windowToken.clear();
-    m_windowId.clear();
-    m_windowLabel.clear();
-    m_windowRemote = false;
-    m_windowAttachedAtMs = 0;
+    m_windows.clear();
+    m_lastActiveWindowToken.clear();
     if (m_acceptNotifier) {
         m_acceptNotifier->setEnabled(false);
         delete m_acceptNotifier;
@@ -1296,7 +1437,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     const QList<DaemonSession*> sessions = m_sessions.values();
     m_sessions.clear();
     for (DaemonSession* s : sessions) {
-        s->attached = nullptr;
+        s->attachments.clear();
         if (s->pty) {
             s->pty->disconnect();
             s->pty->release();
@@ -1323,8 +1464,12 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
         if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
     }
     checkOutputWaiters(sessionId, data);
-    if (s->attached && !s->attached->isClosed()) {
-        s->attached->sendFrame(FrameType::Output, data);
+    if (!s->attachments.isEmpty()) {
+        const QByteArray encoded = encodeFrame(FrameType::Output, data);
+        const QList<PtyAttachment> atts = s->attachments;
+        for (const PtyAttachment& a : atts) {
+            if (a.client && !a.client->isClosed()) a.client->sendRaw(encoded);
+        }
     }
 }
 
@@ -1334,9 +1479,19 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     if (s->agent) s->agent->processExited(s->isWorker());
     onWorkerSessionExited(s, exitCode);
     resolveOutputWaitersOnClose(sessionId);
-    if (s->attached && !s->attached->isClosed()) {
-        s->attached->sendRaw(encodeExited(exitCode));
-        s->attached->setAttachedSessionId({});
+    bool notifiedAny = false;
+    if (!s->attachments.isEmpty()) {
+        const QByteArray encoded = encodeExited(exitCode);
+        const QList<PtyAttachment> atts = s->attachments;
+        for (const PtyAttachment& a : atts) {
+            if (a.client && !a.client->isClosed()) {
+                a.client->sendRaw(encoded);
+                a.client->setAttachedSessionId({});
+                notifiedAny = true;
+            }
+        }
+    }
+    if (notifiedAny) {
         destroySession(sessionId, false);
         return;
     }
@@ -1407,16 +1562,113 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     resolveStatusWaiters(sid, {}, true);
     resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);
-    if (s->attached) {
-        if (s->attached->attachedSessionId() == sid) s->attached->setAttachedSessionId({});
-        s->attached = nullptr;
+    for (const PtyAttachment& a : std::as_const(s->attachments)) {
+        if (a.client && a.client->attachedSessionId() == sid) a.client->setAttachedSessionId({});
     }
+    s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
     delete s;
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
                     {QStringLiteral("sessionId"), sid},
                     {QStringLiteral("paneId"), pid}});
     updateIdleTimer();
+}
+
+void DaemonServer::detachPtyClient(DaemonClient* client) {
+    if (!client) return;
+    const QString sid = client->attachedSessionId();
+    client->setAttachedSessionId({});
+    if (sid.isEmpty()) return;
+    DaemonSession* s = m_sessions.value(sid, nullptr);
+    if (!s) return;
+    const QString tok = client->windowToken();
+    if (!s->removeAttachment(client)) return;
+    if (s->attachments.isEmpty()) {
+        s->sizeOwnerWindowToken.clear();
+        return;
+    }
+    const bool lostOwner =
+        (!tok.isEmpty() && tok == s->sizeOwnerWindowToken && !s->findAttachmentByWindow(tok)) ||
+        s->sizeOwnerWindowToken.isEmpty();
+    if (lostOwner) {
+        fallbackSizeOwner(s);
+    }
+}
+
+void DaemonServer::promoteSizeOwner(DaemonSession* session, const QString& windowToken, DaemonClient* fallbackClient,
+                                    bool forceApply) {
+    if (!session || session->exited || !session->pty) return;
+    const PtyAttachment* att = !windowToken.isEmpty() ? session->findAttachmentByWindowConst(windowToken) : nullptr;
+    if (!att && fallbackClient) att = session->findAttachmentConst(fallbackClient);
+    if (!att) return;
+
+    const bool hadHandoff = !session->handoffSizeOwnerToken.isEmpty();
+    const bool ownerChanged = (session->sizeOwnerWindowToken != windowToken) || hadHandoff;
+    session->handoffSizeOwnerToken.clear();
+    session->sizeOwnerWindowToken = windowToken;
+
+    if (!ownerChanged && !forceApply) return;
+
+    if (att->cols > 0 && att->rows > 0) {
+        const bool same = att->cols == session->lastCols && att->rows == session->lastRows &&
+                          att->pixelWidth == session->lastPixelWidth && att->pixelHeight == session->lastPixelHeight;
+        session->lastCols = att->cols;
+        session->lastRows = att->rows;
+        session->lastPixelWidth = att->pixelWidth;
+        session->lastPixelHeight = att->pixelHeight;
+        session->pty->resize(att->cols, att->rows, att->pixelWidth, att->pixelHeight);
+        if (same) session->pty->sendWinch();
+    }
+    pushSessionSize(session);
+}
+
+void DaemonServer::fallbackSizeOwner(DaemonSession* session) {
+    if (!session || session->exited || !session->pty || session->attachments.isEmpty()) return;
+    const PtyAttachment* best = nullptr;
+    qint64 bestMs = -1;
+    for (const PtyAttachment& a : std::as_const(session->attachments)) {
+        if (!a.client || a.client->isClosed()) continue;
+        qint64 score = a.lastActiveMs;
+        if (const WindowAttachment* w = findWindowByTokenConst(a.windowToken)) {
+            score = std::max(score, w->lastActiveMs);
+        }
+        if (!best || score > bestMs) {
+            best = &a;
+            bestMs = score;
+        }
+    }
+    if (!best) return;
+    promoteSizeOwner(session, best->windowToken, best->client, /*forceApply=*/true);
+    if (session->attachments.size() < 2) pushSessionSize(session, /*force=*/true);
+}
+
+void DaemonServer::scheduleHandoffSizeOwnerFallback(const QString& sessionId) {
+    QTimer::singleShot(1500, this, [this, sessionId] {
+        DaemonSession* s = m_sessions.value(sessionId, nullptr);
+        if (!s || s->exited || s->handoffSizeOwnerToken.isEmpty() || s->attachments.isEmpty()) return;
+        s->handoffSizeOwnerToken.clear();
+        fallbackSizeOwner(s);
+    });
+}
+
+void DaemonServer::pushSessionSize(const DaemonSession* session, bool force) {
+    if (!session || !hasAttachedWindow()) return;
+    // Size ownership only means something with several viewers; a lone
+    // window (Step 4a and earlier) never hears about its own size.
+    if (!force && session->attachments.size() < 2) return;
+    pushStateEvent({
+        {QStringLiteral("kind"), QStringLiteral("session_size")},
+        {QStringLiteral("sessionId"), session->id},
+        {QStringLiteral("cols"), session->lastCols},
+        {QStringLiteral("rows"), session->lastRows},
+        {QStringLiteral("ownerLabel"), windowLabelForToken(session->sizeOwnerWindowToken)},
+        // Lets each window tell whether it is the owner itself (labels of two
+        // windows on one host can match); never the token (section 5).
+        {QStringLiteral("ownerWindowId"), [&] {
+             const WindowAttachment* w = findWindowByTokenConst(session->sizeOwnerWindowToken);
+             return w ? w->windowId : QString();
+         }()},
+    });
 }
 
 void DaemonServer::updateIdleTimer() {
