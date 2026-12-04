@@ -67,8 +67,8 @@ struct TestDaemon {
                         int exitedRetentionMs = cortlandd::kDefaultExitedRetentionMs,
                         int maxRetainedExited = cortlandd::kMaxRetainedExitedSessions,
                         const QString& controlSock = {}, const QString& configPath = {},
-                        bool remoteManaged = false) {
-        server = new cortlandd::DaemonServer(sock, idleMs, cortlandd::kDefaultReplayCapacity,
+                        bool remoteManaged = false, qsizetype replayCapacity = cortlandd::kDefaultReplayCapacity) {
+        server = new cortlandd::DaemonServer(sock, idleMs, replayCapacity,
                                              exitedRetentionMs, maxRetainedExited, nullptr, controlSock, configPath,
                                              remoteManaged);
         server->moveToThread(&thread);
@@ -239,6 +239,57 @@ private slots:
         QCOMPARE(buf.snapshot(), QByteArray("4567890abc"));
         buf.append("0123456789xyz");
         QCOMPARE(buf.snapshot(), QByteArray("3456789xyz"));
+    }
+
+    // A replay that lost its oldest bytes starts with CAN and without the
+    // orphaned UTF-8 continuation bytes; an unwrapped replay is unchanged.
+    void replayStartsCleanAfterRingWraps() {
+        QCOMPARE(cortlandd::cleanReplayStart(QByteArray("\xa9\x80hi"), true), QByteArray("\x18hi"));
+        QCOMPARE(cortlandd::cleanReplayStart(QByteArray("\xa9hi"), false), QByteArray("\xa9hi"));
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-wrap-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, {},
+                          {}, false, 64);
+        QVERIFY2(server.listen(), qPrintable(server.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        // 40 two-byte characters then "Z": 81 bytes into a 64-byte ring, so
+        // the replay starts at byte 17, the second half of a character.
+        auto startAndDetach = [&](const QString& script, const QByteArray& marker) {
+            DaemonPty first;
+            QByteArray out;
+            connect(&first, &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+            if (!first.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script}, dir.path(), {}, 80, 24, 0, 0))
+                return QString();
+            if (!QTest::qWaitFor([&] { return out.contains(marker); }, 3000)) return QString();
+            return first.sessionId();
+        };
+        auto reattachReplay = [&](const QString& sid) {
+            DaemonPty second;
+            QByteArray replay;
+            QSignalSpy done(&second, &DaemonPty::replayDone);
+            connect(&second, &PtyBackend::output, this, [&](const QByteArray& d) {
+                if (second.isReplaying()) replay += d;
+            });
+            if (!second.attach(sid, 80, 24, 0, 0)) return QByteArray("attach failed");
+            if (!done.wait(3000) && done.isEmpty()) return QByteArray("no ReplayDone");
+            second.closeSession();
+            return replay;
+        };
+
+        const QString wrapped = startAndDetach(
+            QStringLiteral("for i in $(seq 40); do printf '\\303\\251'; done; printf Z; sleep 30"), "Z");
+        QVERIFY(!wrapped.isEmpty());
+        const QByteArray wrappedReplay = reattachReplay(wrapped);
+        QVERIFY2(wrappedReplay.startsWith("\x18\xc3\xa9"), wrappedReplay.toHex().constData());
+        QVERIFY(wrappedReplay.endsWith("Z"));
+        QCOMPARE(wrappedReplay.size(), 1 + 64 - 1);
+
+        const QString small = startAndDetach(QStringLiteral("printf 'small-\\303\\251'; sleep 30"), "small");
+        QVERIFY(!small.isEmpty());
+        QCOMPARE(reattachReplay(small), QByteArray("small-\xc3\xa9"));
     }
 
     void frameRoundTripBinary() {
@@ -2767,6 +2818,282 @@ private slots:
         DaemonPty::killAllSessions(sock);
     }
 
+    // Connects to a control socket and sends one request line without
+    // reading the reply; returns the fd (or -1).
+    static int sendIpcNoReply(const QString& sockPath, const QJsonObject& req) {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return -1;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(sockPath);
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        const QByteArray line = QJsonDocument(req).toJson(QJsonDocument::Compact) + '\n';
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            !cortlandd::writeAllFd(fd, line.constData(), line.size(), 2000)) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    }
+
+    // A `wait children` whose client went away doesn't swallow the next
+    // worker event: it is queued and the next wait returns it.
+    void waitChildrenKeepsEventsWhenWaiterLeft() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-waitgone-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString leadUuid = QStringLiteral("77777777-7777-4777-8777-777777777001");
+        const QString workerUuid = QStringLiteral("77777777-7777-4777-8777-777777777002");
+        const QString flag = dir.filePath(QStringLiteral("exit-now"));
+        {
+            DaemonPty leadPty;
+            leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}});
+            QVERIFY(leadPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 20")},
+                                  dir.path(), {}, 80, 24, 0, 0));
+            DaemonPty workerPty;
+            workerPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerUuid}});
+            QVERIFY(workerPty.start(QStringLiteral("/bin/sh"),
+                                    {QStringLiteral("-c"),
+                                     QStringLiteral("while [ ! -e '%1' ]; do sleep 0.05; done; exit 3").arg(flag)},
+                                    dir.path(), {}, 80, 24, 0, 0));
+        }
+        {
+            DaemonControlClient win;
+            win.setInitialTasksProvider([&] {
+                return QJsonObject{{QStringLiteral("parentOf"), QJsonObject{{workerUuid, leadUuid}}}};
+            });
+            QVERIFY2(win.attach(sock, ctrlSock, false, 2000), qPrintable(win.lastError()));
+            win.detach();
+        }
+
+        // A waiter that leaves before anything happens.
+        const int gone = sendIpcNoReply(ctrlSock, {{QStringLiteral("action"), QStringLiteral("wait_children")},
+                                                   {QStringLiteral("pane_id"), leadUuid},
+                                                   {QStringLiteral("timeout_ms"), 20000}});
+        QVERIFY(gone >= 0);
+        QTest::qWait(300);
+        ::close(gone);
+        QTest::qWait(100);
+
+        QFile f(flag);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        QTest::qWait(500);
+
+        const QJsonObject rep = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("wait_children")},
+                                                       {QStringLiteral("pane_id"), leadUuid},
+                                                       {QStringLiteral("timeout_ms"), 2000}},
+                                            4000);
+        QVERIFY2(rep.value(QStringLiteral("ok")).toBool(), QJsonDocument(rep).toJson().constData());
+        const QJsonObject result = rep.value(QStringLiteral("result")).toObject();
+        QVERIFY2(result.value(QStringLiteral("matched")).toBool(), QJsonDocument(rep).toJson().constData());
+        const QJsonArray events = result.value(QStringLiteral("events")).toArray();
+        QCOMPARE(events.size(), 1);
+        QCOMPARE(events.first().toObject().value(QStringLiteral("type")).toString(), QStringLiteral("exit"));
+        QCOMPARE(events.first().toObject().value(QStringLiteral("exit_code")).toInt(), 3);
+
+        DaemonPty::killAllSessions(sock);
+    }
+
+    // `task new` and a headless split ask git for the repository root; a slow
+    // git must not stall the daemon's event loop meanwhile.
+    void slowGitDoesNotBlockDaemonLoop() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-slowgit-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString fakes = dir.filePath(QStringLiteral("bin"));
+        const QString marks = dir.filePath(QStringLiteral("marks"));
+        QVERIFY(QDir().mkpath(fakes) && QDir().mkpath(marks));
+        {
+            QFile f(fakes + QStringLiteral("/git"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QStringLiteral("#!/bin/sh\ntouch '%1'/git.$$\nsleep 3\nexit 128\n").arg(marks).toUtf8());
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        // The daemon runs in this process: its git lookups see this PATH. Kept
+        // until the end, since they happen in the background.
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", (fakes + QStringLiteral(":/usr/bin:/bin")).toUtf8());
+        const auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        auto gitCalls = [&] { return QDir(marks).entryList(QDir::Files).size(); };
+        auto pingMs = [&] {
+            QElapsedTimer t;
+            t.start();
+            const QJsonObject rep = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("ping")}}, 10000);
+            return rep.value(QStringLiteral("ok")).toBool() ? t.elapsed() : qint64(-1);
+        };
+
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString leadUuid = QStringLiteral("88888888-8888-4888-8888-888888888001");
+        const QString go = dir.filePath(QStringLiteral("go"));
+        const QString result = dir.filePath(QStringLiteral("task.json"));
+        {
+            DaemonPty leadPty;
+            leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+            const QString script =
+                QStringLiteral("while [ ! -e '%1' ]; do sleep 0.05; done; \"$CTL\" task new 'slow git' > '%2.tmp'; "
+                               "mv '%2.tmp' '%2'; sleep 20")
+                    .arg(go, result);
+            QVERIFY(leadPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script}, dir.path(),
+                                  {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+                                   QStringLiteral("CORTLAND_PANE_ID=") + leadUuid, QStringLiteral("CTL=") + ctlBin},
+                                  80, 24, 0, 0));
+        }
+
+        // 1. A headless split (no window attached).
+        QJsonObject splitResp;
+        QThread* caller = QThread::create([&] {
+            splitResp = sendIpcSync(ctrlSock,
+                                    {{QStringLiteral("action"), QStringLiteral("pane_split")},
+                                     {QStringLiteral("pane_id"), leadUuid},
+                                     {QStringLiteral("direction"), QStringLiteral("right")},
+                                     {QStringLiteral("command"), QJsonArray{QStringLiteral("sleep"), QStringLiteral("20")}}},
+                                    10000);
+        });
+        caller->start();
+        QTRY_VERIFY_WITH_TIMEOUT(gitCalls() >= 1, 5000);
+        const qint64 duringSplit = pingMs();
+        QTRY_VERIFY_WITH_TIMEOUT(caller->isFinished(), 10000);
+        delete caller;
+        QVERIFY2(splitResp.value(QStringLiteral("ok")).toBool(), QJsonDocument(splitResp).toJson().constData());
+        QVERIFY2(duringSplit >= 0 && duringSplit < 1500, qPrintable(QString::number(duringSplit)));
+
+        // 2. `task new` from a pane whose repository root isn't known yet.
+        QTRY_VERIFY_WITH_TIMEOUT(gitCalls() >= 1, 1000);
+        const int before = gitCalls();
+        {
+            QFile g(go);
+            QVERIFY(g.open(QIODevice::WriteOnly));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(gitCalls() > before, 5000);
+        const qint64 duringTaskNew = pingMs();
+        QVERIFY2(duringTaskNew >= 0 && duringTaskNew < 1500, qPrintable(QString::number(duringTaskNew)));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(result), 10000);
+        QFile rf(result);
+        QVERIFY(rf.open(QIODevice::ReadOnly));
+        const QByteArray out = rf.readAll();
+        QVERIFY2(out.contains("\"task\"") && out.contains(".cortland/tasks/"), out.constData());
+
+        DaemonPty::killAllSessions(sock);
+    }
+
+    // A window gets only the task that changed, not every task with its log;
+    // a done task leaves memory once its workers' panes are gone (its file
+    // stays), and those panes leave parentOf.
+    void doneTasksEvictedAndPushesCarryOnlyChangedTask() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-taskstate-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString leadUuid = QStringLiteral("99999999-9999-4999-8999-999999999001");
+        const QString workerUuid = QStringLiteral("99999999-9999-4999-8999-999999999002");
+        for (const QString& id : {leadUuid, workerUuid}) {
+            DaemonPty pty;
+            pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), id}});
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 20")},
+                              dir.path(), {}, 80, 24, 0, 0));
+        }
+
+        auto makeTask = [&](const QString& id, bool withWorker) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = id;
+            t.request = QStringLiteral("request ") + id;
+            t.leadPane = leadUuid;
+            t.file = dir.filePath(id + QStringLiteral(".md"));
+            t.created = QDateTime::currentDateTimeUtc();
+            if (withWorker) {
+                t.workers << taskboard::Worker{id + QStringLiteral(".1"), workerUuid, QStringLiteral("impl"),
+                                               QStringLiteral("work"), {}, QStringLiteral("sleep 20"),
+                                               QStringLiteral("working")};
+                t.nextWorker = 2;
+            }
+            QString err;
+            taskboard::save(t.file, taskboard::render(t), &err);
+            return t;
+        };
+        const taskboard::Task a = makeTask(QStringLiteral("tevca"), true);
+        const taskboard::Task b = makeTask(QStringLiteral("tevcb"), false);
+
+        QJsonObject ack;
+        const int win = rawWindowAttach(sock,
+                                        {{QStringLiteral("initialTasks"),
+                                          QJsonArray{taskboard::toJson(a), taskboard::toJson(b)}},
+                                         {QStringLiteral("initialParentOf"), QJsonObject{{workerUuid, leadUuid}}}},
+                                        ack);
+        QVERIFY(win >= 0);
+        const auto closeWin = qScopeGuard([&] { ::close(win); });
+        // Attach still gets the full snapshot.
+        QCOMPARE(ack.value(QStringLiteral("snapshot")).toObject().value(QStringLiteral("tasks")).toArray().size(), 2);
+
+        auto ipc = [&](const QJsonObject& req) { return sendIpcSync(ctrlSock, req); };
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("task_note")},
+                     {QStringLiteral("task"), a.id},
+                     {QStringLiteral("text"), QStringLiteral("a note")}})
+                    .value(QStringLiteral("ok"))
+                    .toBool());
+        const QJsonObject noteEv = readStateEventOfKind(win, QStringLiteral("tasks"));
+        QVERIFY2(!noteEv.contains(QStringLiteral("tasks")), QJsonDocument(noteEv).toJson().constData());
+        QCOMPARE(noteEv.value(QStringLiteral("task")).toObject().value(QStringLiteral("id")).toString(), a.id);
+        QVERIFY(noteEv.value(QStringLiteral("parentOf")).toObject().contains(workerUuid));
+
+        // Finishing A closes its worker's pane; then A leaves memory.
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("task_done")},
+                     {QStringLiteral("task"), a.id},
+                     {QStringLiteral("force"), true},
+                     {QStringLiteral("text"), QStringLiteral("all finished")}})
+                    .value(QStringLiteral("ok"))
+                    .toBool());
+        QList<QJsonObject> seen;
+        QJsonObject removedEv;
+        QElapsedTimer t;
+        t.start();
+        while (removedEv.isEmpty() && t.elapsed() < 3000) {
+            const QJsonObject ev = readStateEventOfKind(win, QStringLiteral("tasks"), 3000, &seen);
+            if (ev.isEmpty()) break;
+            QVERIFY2(!ev.contains(QStringLiteral("tasks")), QJsonDocument(ev).toJson().constData());
+            if (ev.value(QStringLiteral("removed")).toArray().contains(a.id)) removedEv = ev;
+        }
+        QVERIFY2(!removedEv.isEmpty(), "no tasks event removing the done task");
+        QVERIFY(!removedEv.value(QStringLiteral("parentOf")).toObject().contains(workerUuid));
+
+        const QJsonObject statusA = ipc({{QStringLiteral("action"), QStringLiteral("task_status")}, {QStringLiteral("task"), a.id}});
+        QVERIFY2(!statusA.value(QStringLiteral("ok")).toBool(), QJsonDocument(statusA).toJson().constData());
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("task_status")}, {QStringLiteral("task"), b.id}})
+                    .value(QStringLiteral("ok"))
+                    .toBool());
+        QFile fa(a.file);
+        QVERIFY(fa.open(QIODevice::ReadOnly));
+        QVERIFY(fa.readAll().contains("all finished"));
+        // The worker's pane is gone from parentOf: nothing reports to the lead.
+        const QJsonObject wait = ipc({{QStringLiteral("action"), QStringLiteral("wait_children")},
+                                     {QStringLiteral("pane_id"), leadUuid},
+                                     {QStringLiteral("timeout_ms"), 200}});
+        QVERIFY2(!wait.value(QStringLiteral("ok")).toBool(), QJsonDocument(wait).toJson().constData());
+
+        DaemonPty::killAllSessions(sock);
+    }
+
     void forwardedTaskSpawnWorksWithWindowAttached() {
         const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
         if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
@@ -2834,9 +3161,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(outFile), 5000);
         QCOMPARE(splitForwardCount, 1);
         QVERIFY(!taskEvents.isEmpty());
-        const QJsonArray syncedTasks = taskEvents.last().value(QStringLiteral("tasks")).toArray();
-        QCOMPARE(syncedTasks.size(), 1);
-        QCOMPARE(syncedTasks.first().toObject().value(QStringLiteral("workers")).toArray().first().toObject()
+        // Pushes carry only the task that changed.
+        const QJsonObject syncedTask = taskEvents.last().value(QStringLiteral("task")).toObject();
+        QVERIFY(!taskEvents.last().contains(QStringLiteral("tasks")));
+        QCOMPARE(syncedTask.value(QStringLiteral("workers")).toArray().first().toObject()
                      .value(QStringLiteral("paneId")).toString(),
                  workerPaneUuid);
 
@@ -3206,6 +3534,221 @@ private slots:
         control.detach();
         DaemonPty::setRemoteTransport(nullptr);
         transport.stop();
+    }
+
+    // A fake bridge for RemoteTransport: answers Pings (all of them, or only
+    // the first with "once"), acks Open, then streams `total` bytes on that
+    // channel in `chunk`-byte Data packets every `gapMs`.
+    static QString writeFakeBridge(const QTemporaryDir& dir) {
+        const QString path = dir.filePath(QStringLiteral("fake_bridge.py"));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly)) return {};
+        f.write(R"PY(
+import os, select, struct, sys, time
+pongs, total, chunk, gap = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]) / 1000.0
+out = sys.stdout.buffer
+def send(ch, op, payload=b""):
+    out.write(struct.pack(">IIB", 5 + len(payload), ch, op) + payload)
+    out.flush()
+buf, answered, channel, sent, last = b"", 0, None, 0, 0.0
+while True:
+    wait = 0.05 if channel is None or sent >= total else max(0.0, last + gap - time.time())
+    r, _, _ = select.select([0], [], [], wait)
+    if r:
+        data = os.read(0, 65536)
+        if not data:
+            break
+        buf += data
+    while len(buf) >= 9:
+        n, ch, op = struct.unpack(">IIB", buf[:9])
+        if len(buf) < 4 + n:
+            break
+        payload, buf = buf[9:4 + n], buf[4 + n:]
+        if op == 5 and (pongs == "all" or answered == 0):
+            answered += 1
+            send(0, 6, payload)
+        elif op == 1:
+            send(ch, 2, b"\x01")
+            channel, last = ch, time.time()
+    if channel is not None and sent < total and time.time() >= last + gap:
+        n = min(chunk, total - sent)
+        send(channel, 3, bytes((sent + i) % 251 for i in range(n)) if n <= 4096 else (b"x" * n))
+        sent += n
+        last = time.time()
+)PY");
+        return path;
+    }
+
+    // A channel whose local reader falls behind pauses the link instead of
+    // being closed once 16 MiB queue up: all of a 24 MiB stream arrives.
+    void remoteTransportPausesBusyChannelInsteadOfClosing() {
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        QVERIFY2(!python.isEmpty(), "python3 not found on PATH");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-flow-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString script = writeFakeBridge(dir);
+        QVERIFY(!script.isEmpty());
+        constexpr qint64 kTotal = 24 * 1024 * 1024;
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("flow");
+        spec.transport = QStringLiteral("command");
+        spec.command = {python, script, QStringLiteral("all"), QString::number(kTotal), QStringLiteral("32768"),
+                        QStringLiteral("0")};
+        RemoteTransport transport(spec);
+        QString err;
+        QVERIFY2(transport.start(5000, &err), qPrintable(err));
+        const int fd = transport.openChannel(5000, &err);
+        QVERIFY2(fd >= 0, qPrintable(err));
+        const auto closeFd = qScopeGuard([&] {
+            ::close(fd);
+            transport.stop();
+        });
+
+        // Read nothing for a while: everything the fake sent piles up.
+        QTest::qWait(1500);
+        qint64 got = 0;
+        QElapsedTimer t;
+        t.start();
+        while (got < kTotal && t.elapsed() < 15000) {
+            pollfd p{fd, POLLIN, 0};
+            if (::poll(&p, 1, 200) <= 0) continue;
+            char buf[65536];
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            if (n <= 0) break;
+            got += n;
+        }
+        QCOMPARE(got, kTotal);
+        QVERIFY(transport.isConnected());
+    }
+
+    // On a slow link the Pong waits behind bulk data; inbound bytes alone
+    // keep the link alive. Once nothing at all arrives it still times out.
+    void remoteTransportSlowBulkTransferKeepsLinkAlive() {
+        const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+        QVERIFY2(!python.isEmpty(), "python3 not found on PATH");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-slowlink-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString script = writeFakeBridge(dir);
+        QVERIFY(!script.isEmpty());
+        constexpr qint64 kTotal = 30 * 1024;
+
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("slow");
+        spec.transport = QStringLiteral("command");
+        // Only the handshake Ping is answered; 1 KiB every 100 ms for 3 s.
+        spec.command = {python, script, QStringLiteral("once"), QString::number(kTotal), QStringLiteral("1024"),
+                        QStringLiteral("100")};
+        RemoteTransport transport(spec);
+        transport.setPingTimingForTest(200, 300);
+        QString err;
+        QVERIFY2(transport.start(5000, &err), qPrintable(err));
+        const int fd = transport.openChannel(5000, &err);
+        QVERIFY2(fd >= 0, qPrintable(err));
+        const auto closeFd = qScopeGuard([&] {
+            ::close(fd);
+            transport.stop();
+        });
+
+        qint64 got = 0;
+        QElapsedTimer t;
+        t.start();
+        while (got < kTotal && t.elapsed() < 8000) {
+            QVERIFY2(transport.isConnected(), qPrintable(QStringLiteral("disconnected after %1 of %2 bytes, %3 ms")
+                                                             .arg(got)
+                                                             .arg(kTotal)
+                                                             .arg(t.elapsed())));
+            pollfd p{fd, POLLIN, 0};
+            if (::poll(&p, 1, 50) <= 0) continue;
+            char buf[4096];
+            const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+            if (n <= 0) break;
+            got += n;
+        }
+        QCOMPARE(got, kTotal);
+        QVERIFY(t.elapsed() > 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(!transport.isConnected(), 3000);
+    }
+
+    // The bridge side of the same flow control: when cortlandd reads a
+    // channel slowly, the bridge stops reading stdin instead of closing the
+    // channel at 16 MiB, and tells the window it is still there meanwhile.
+    void bridgePausesStdinInsteadOfClosingChannel() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-bridgeflow-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("fake.sock"));
+        const int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(lfd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(sock);
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        QCOMPARE(::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        QCOMPARE(::listen(lfd, 4), 0);
+        int cfd = -1;
+        const auto closeFds = qScopeGuard([&] {
+            if (cfd >= 0) ::close(cfd);
+            ::close(lfd);
+        });
+
+        QProcess bridge;
+        bridge.start(daemonBin, {QStringLiteral("--bridge"), QStringLiteral("--socket"), sock,
+                                 QStringLiteral("--no-control-socket"), QStringLiteral("--no-linger-check")});
+        QVERIFY(bridge.waitForStarted(3000));
+        const auto stopBridge = qScopeGuard([&] {
+            bridge.closeWriteChannel();
+            if (!bridge.waitForFinished(3000)) bridge.kill();
+            bridge.waitForFinished(1000);
+        });
+
+        QByteArray fromBridge;
+        QList<cortlandd::MuxPacket> packets;
+        auto pump = [&] {
+            fromBridge += bridge.readAllStandardOutput();
+            cortlandd::MuxPacket pkt;
+            while (cortlandd::decodeMux(fromBridge, pkt) == cortlandd::MuxDecodeResult::Ok) packets << pkt;
+        };
+        bridge.write(cortlandd::encodeMux(1, cortlandd::MuxOp::Open));
+        QTRY_VERIFY_WITH_TIMEOUT((pump(), std::any_of(packets.cbegin(), packets.cend(), [](const auto& p) {
+                                     return p.op == cortlandd::MuxOp::OpenAck && p.channel == 1;
+                                 })),
+                                 3000);
+        pollfd lp{lfd, POLLIN, 0};
+        QVERIFY(::poll(&lp, 1, 2000) == 1);
+        cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        QVERIFY(cfd >= 0);
+
+        constexpr qint64 kTotal = 24 * 1024 * 1024;
+        const QByteArray chunk(32 * 1024, 'y');
+        for (qint64 sent = 0; sent < kTotal; sent += chunk.size()) {
+            bridge.write(cortlandd::encodeMux(1, cortlandd::MuxOp::Data, chunk));
+        }
+        // cortlandd reads nothing for a while.
+        QTest::qWait(2500);
+        pump();
+
+        qint64 got = 0;
+        QElapsedTimer t;
+        t.start();
+        while (got < kTotal && t.elapsed() < 20000) {
+            char buf[65536];
+            const ssize_t n = ::recv(cfd, buf, sizeof buf, 0);
+            if (n > 0) {
+                got += n;
+                continue;
+            }
+            if (n == 0) break;
+            QTest::qWait(5);
+        }
+        pump();
+        QCOMPARE(got, kTotal);
+        QVERIFY(std::none_of(packets.cbegin(), packets.cend(),
+                             [](const auto& p) { return p.op == cortlandd::MuxOp::Close && p.channel == 1; }));
+        // No Ping was sent, so a Pong is the paused bridge's keepalive.
+        QVERIFY(std::any_of(packets.cbegin(), packets.cend(),
+                            [](const auto& p) { return p.op == cortlandd::MuxOp::Pong && p.channel == 0; }));
     }
 
     void remoteDisconnectAndReconnect() {
@@ -7913,12 +8456,12 @@ private slots:
         // task new, run inside the pane (it becomes the lead), reaches both.
         ptyA.write(QStringLiteral("'%1' task new 'fan-out check'; echo TASK_NEW_DONE\n").arg(ctlBin).toUtf8());
         QTRY_VERIFY_WITH_TIMEOUT(outA.contains("TASK_NEW_DONE"), 5000);
-        auto hasTask = [](const QJsonObject& e) { return !e.value(QStringLiteral("tasks")).toArray().isEmpty(); };
+        auto hasTask = [](const QJsonObject& e) { return e.value(QStringLiteral("task")).isObject(); };
         QTRY_VERIFY_WITH_TIMEOUT(!find(evA, QStringLiteral("tasks"), hasTask).isEmpty() &&
                                      !find(evB, QStringLiteral("tasks"), hasTask).isEmpty(),
                                  3000);
         const QJsonObject taskObj =
-            find(evB, QStringLiteral("tasks"), hasTask).value(QStringLiteral("tasks")).toArray().first().toObject();
+            find(evB, QStringLiteral("tasks"), hasTask).value(QStringLiteral("task")).toObject();
         const QString taskId = taskObj.value(QStringLiteral("id")).toString();
         QVERIFY(!taskId.isEmpty());
 

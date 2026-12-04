@@ -36,7 +36,22 @@ namespace cortlandd {
 namespace {
 
 constexpr qsizetype kMaxStdoutBacklog = 4 * 1024 * 1024;
-constexpr qsizetype kMaxChannelOutbox = 16 * 1024 * 1024;
+// Flow control: while any channel has more than kChannelHighWater queued for
+// cortlandd, stop reading stdin (backpressure through ssh to the window), and
+// read again once all are under kChannelLowWater.
+constexpr qsizetype kChannelHighWater = 4 * 1024 * 1024;
+constexpr qsizetype kChannelLowWater = 1 * 1024 * 1024;
+// Read at most this much from stdin before decoding, so a pause takes effect
+// within one read.
+constexpr qsizetype kMaxStdinRead = 1024 * 1024;
+// Last resorts only: a channel this far behind is closed, and so is one
+// still over the high-water mark when no channel has taken a byte for this
+// long, so one stuck cortlandd connection can't hold stdin paused forever.
+constexpr qsizetype kMaxChannelOutbox = 64 * 1024 * 1024;
+constexpr qint64 kStalledChannelMs = 60000;
+// While stdin is paused the window's Pings go unread: tell it the bridge is
+// still there this often.
+constexpr qint64 kPausedKeepaliveMs = 1000;
 
 void setNonBlocking(int fd) {
     const int flags = ::fcntl(fd, F_GETFL);
@@ -324,13 +339,39 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
     }
 
     bool running = true;
+    bool stdinPaused = false;
+    QElapsedTimer keepalive;
+    keepalive.start();
+    QElapsedTimer lastChannelDrain;
+    lastChannelDrain.start();
     while (running) {
+        qsizetype maxChannelPending = 0;
+        for (const BridgeChannel& ch : std::as_const(channels)) {
+            maxChannelPending = std::max(maxChannelPending, ch.outbox.size() - ch.outboxOffset);
+        }
+        if (!stdinPaused && maxChannelPending >= kChannelHighWater) stdinPaused = true;
+        else if (stdinPaused && maxChannelPending <= kChannelLowWater) stdinPaused = false;
+        if (stdinPaused && keepalive.elapsed() >= kPausedKeepaliveMs) {
+            keepalive.restart();
+            queueStdout(encodeMux(0, MuxOp::Pong));
+        }
+        if (!stdinPaused) {
+            lastChannelDrain.restart();
+        } else if (lastChannelDrain.elapsed() >= kStalledChannelMs) {
+            QVector<uint32_t> stalled;
+            for (const BridgeChannel& ch : std::as_const(channels)) {
+                if (ch.outbox.size() - ch.outboxOffset >= kChannelHighWater) stalled.push_back(ch.id);
+            }
+            for (uint32_t id : stalled) closeChannel(id, true);
+            stdinPaused = false;
+        }
+
         const qsizetype stdoutPending = stdoutBuf.size() - stdoutOffset;
         const bool throttleReads = stdoutPending >= kMaxStdoutBacklog;
 
         QVector<pollfd> pfds;
         pfds.reserve(2 + channelOrder.size());
-        pfds.push_back(pollfd{STDIN_FILENO, POLLIN, 0});
+        pfds.push_back(pollfd{STDIN_FILENO, short(stdinPaused ? 0 : POLLIN), 0});
         pfds.push_back(pollfd{STDOUT_FILENO, short(stdoutPending > 0 ? POLLOUT : 0), 0});
 
         const int nCh = channelOrder.size();
@@ -381,9 +422,11 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
         // 2. Read incoming mux packets from stdin.
         if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             char buf[65536];
-            while (true) {
+            qsizetype readThisPass = 0;
+            while (readThisPass < kMaxStdinRead) {
                 const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
                 if (n > 0) {
+                    readThisPass += n;
                     stdinBuf.append(buf, n);
                     continue;
                 }
@@ -464,6 +507,7 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
                                              size_t(it->outbox.size() - it->outboxOffset), MSG_NOSIGNAL);
                     if (n > 0) {
                         it->outboxOffset += n;
+                        lastChannelDrain.restart();
                         continue;
                     }
                     if (n < 0 && errno == EINTR) continue;

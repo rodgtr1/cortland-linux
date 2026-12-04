@@ -45,6 +45,10 @@ public:
     // their request and then shut their write side) doesn't count, only
     // POLLHUP, which needs both directions closed.
     void watchForHangup();
+    // True now if the client is gone: closed() or, checked at once, both
+    // directions of its socket closed (POLLHUP), which watchForHangup only
+    // notices on its next tick.
+    bool peerGone() const;
     // The connecting process, from SO_PEERCRED; 0 when unknown.
     qint64 peerPid() const { return m_peerPid; }
     void setPeerPid(qint64 pid) { m_peerPid = pid; }

@@ -159,7 +159,8 @@ void DaemonServer::saveTask(const taskboard::Task& task) {
     if (!task.file.isEmpty() && !taskboard::save(task.file, taskboard::render(task), &error)) {
         logMessage(QStringLiteral("cortlandd"), QStringLiteral("saveTask(%1) failed: %2").arg(task.id, error));
     }
-    pushTasksState();
+    pushTaskChange(&task);
+    if (task.done) scheduleTaskEviction(task.id);
 }
 
 void DaemonServer::pushTasksState() {
@@ -167,6 +168,50 @@ void DaemonServer::pushTasksState() {
     QJsonObject ev = serializeTasksSnapshot();
     ev[QStringLiteral("kind")] = QStringLiteral("tasks");
     pushStateEvent(ev);
+}
+
+void DaemonServer::pushTaskChange(const taskboard::Task* changed, const QString& removedId) {
+    if (!hasAttachedWindow()) return;
+    QJsonObject parentOf;
+    for (auto it = m_parentOf.cbegin(); it != m_parentOf.cend(); ++it) parentOf[it.key()] = it.value();
+    QJsonObject ev{{QStringLiteral("kind"), QStringLiteral("tasks")}, {QStringLiteral("parentOf"), parentOf}};
+    if (changed) ev[QStringLiteral("task")] = taskboard::toJson(*changed);
+    if (!removedId.isEmpty()) ev[QStringLiteral("removed")] = QJsonArray{removedId};
+    pushStateEvent(ev);
+}
+
+void DaemonServer::scheduleTaskEviction(const QString& taskId) {
+    QMetaObject::invokeMethod(this, [this, taskId] { evictTaskIfFinished(taskId); }, Qt::QueuedConnection);
+}
+
+void DaemonServer::evictTaskIfFinished(const QString& taskId) {
+    const auto it = m_tasks.constFind(taskId);
+    if (it == m_tasks.cend() || !it->done) return;
+    for (const taskboard::Worker& w : it->workers) {
+        const DaemonSession* s = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
+        if (s && !s->exited) return;  // its exit is still to be logged
+    }
+    m_tasks.erase(it);
+    pushTaskChange(nullptr, taskId);
+}
+
+void DaemonServer::forgetPaneTaskState(const QString& paneId) {
+    // Another session can still carry the pane id (a respawn after takeover).
+    if (paneId.isEmpty() || findSessionByPaneId(paneId)) return;
+    bool changed = m_parentOf.remove(paneId) > 0;
+    for (auto it = m_parentOf.begin(); it != m_parentOf.end();) {
+        if (it.value() == paneId) {
+            it = m_parentOf.erase(it);
+            changed = true;
+        } else {
+            ++it;
+        }
+    }
+    m_childEvents.remove(paneId);
+    for (const taskboard::Task& t : std::as_const(m_tasks)) {
+        if (t.done && t.workerForPane(paneId)) scheduleTaskEviction(t.id);
+    }
+    if (changed) pushTaskChange(nullptr);
 }
 
 void DaemonServer::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
@@ -267,9 +312,18 @@ void DaemonServer::workerEvent(const QString& childId, QJsonObject event) {
     }
     event[QStringLiteral("at")] = isoNow();
 
+    // A waiter whose client went away can't take the event: drop it, and
+    // queue the event for the next wait unless a live waiter takes it.
     QList<ChildWaiter> waiting;
     for (int i = m_childWaiters.size() - 1; i >= 0; --i) {
-        if (m_childWaiters[i].lead == lead) waiting << m_childWaiters.takeAt(i);
+        if (m_childWaiters[i].lead != lead) continue;
+        const ChildWaiter w = m_childWaiters.takeAt(i);
+        if (w.connection && !w.connection->peerGone()) {
+            waiting << w;
+        } else if (w.timer) {
+            w.timer->stop();
+            w.timer->deleteLater();
+        }
     }
     if (waiting.isEmpty()) {
         QList<QJsonObject>& pending = m_childEvents[lead];
@@ -282,9 +336,7 @@ void DaemonServer::workerEvent(const QString& childId, QJsonObject event) {
             w.timer->stop();
             w.timer->deleteLater();
         }
-        if (w.connection && !w.connection->closed()) {
-            w.connection->reply(ipcOk({{QStringLiteral("matched"), true}, {QStringLiteral("events"), QJsonArray{event}}}));
-        }
+        w.connection->reply(ipcOk({{QStringLiteral("matched"), true}, {QStringLiteral("events"), QJsonArray{event}}}));
     }
 }
 
@@ -342,29 +394,38 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         QString cwd = lead->currentCwd();
         if (cwd.isEmpty() || cwd == QLatin1String("~")) cwd = QDir::homePath();
-        QString repoRoot = lead->repoRoot();
-        if (repoRoot.isEmpty()) repoRoot = worktree::repositoryRoot(cwd);
-        const QString dir = taskboard::tasksDir(repoRoot, cwd);
-        taskboard::Task t;
-        t.request = text;
-        t.title = r.value(QStringLiteral("name")).toString().simplified().left(80);
-        t.leadPane = caller;
-        t.created = QDateTime::currentDateTimeUtc();
-        QString error;
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            t.id = taskboard::newId([&](const QString& id) {
-                return m_tasks.contains(id) || QFileInfo::exists(QDir(dir).filePath(id + QStringLiteral(".md")));
-            });
-            if (t.id.isEmpty()) break;
-            t.file = QDir(dir).filePath(t.id + QStringLiteral(".md"));
-            if (taskboard::createNew(t.file, taskboard::render(t), &error)) {
-                m_tasks.insert(t.id, t);
-                pushTasksState();
-                conn->reply(ipcOk({{QStringLiteral("task"), t.id}, {QStringLiteral("file"), t.file}}));
-                return;
+        auto create = [this, conn = QPointer<IpcConnection>(conn), text, caller,
+                       title = r.value(QStringLiteral("name")).toString().simplified().left(80),
+                       cwd](const QString& repoRoot) {
+            if (!conn || conn->closed()) return;
+            const QString dir = taskboard::tasksDir(repoRoot, cwd);
+            taskboard::Task t;
+            t.request = text;
+            t.title = title;
+            t.leadPane = caller;
+            t.created = QDateTime::currentDateTimeUtc();
+            QString error;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                t.id = taskboard::newId([&](const QString& id) {
+                    return m_tasks.contains(id) || QFileInfo::exists(QDir(dir).filePath(id + QStringLiteral(".md")));
+                });
+                if (t.id.isEmpty()) break;
+                t.file = QDir(dir).filePath(t.id + QStringLiteral(".md"));
+                if (taskboard::createNew(t.file, taskboard::render(t), &error)) {
+                    m_tasks.insert(t.id, t);
+                    pushTaskChange(&m_tasks[t.id]);
+                    conn->reply(ipcOk({{QStringLiteral("task"), t.id}, {QStringLiteral("file"), t.file}}));
+                    return;
+                }
             }
+            conn->reply(ipcFail(error.isEmpty() ? QStringLiteral("Couldn't choose a task id") : error));
+        };
+        if (const QString repoRoot = lead->repoRoot(); !repoRoot.isEmpty()) {
+            create(repoRoot);
+        } else {
+            // git can take seconds: never on the daemon's event loop.
+            inBackground(this, [cwd] { return worktree::repositoryRoot(cwd); }, create);
         }
-        conn->reply(ipcFail(error.isEmpty() ? QStringLiteral("Couldn't choose a task id") : error));
         return;
     }
 
@@ -747,8 +808,6 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
         meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
     }
     if (!worktreeBranch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = worktreeBranch;
-    const QString repo = worktree::repositoryRoot(launch.workingDirectory);
-    if (!repo.isEmpty()) meta[QStringLiteral("repoRoot")] = repo;
     session->meta = meta;
 
     session->pty = new Pty(this);
@@ -769,6 +828,13 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
     m_sessions.insert(sessionId, session);
     connectSessionAgent(session);
     updateIdleTimer();
+    // The repository root comes from git, which can take seconds: found off
+    // the event loop and added to the session's metadata when known.
+    inBackground(this, [dir = launch.workingDirectory] { return worktree::repositoryRoot(dir); },
+                 [this, sessionId](const QString& repo) {
+                     DaemonSession* s = m_sessions.value(sessionId, nullptr);
+                     if (s && !repo.isEmpty()) s->meta[QStringLiteral("repoRoot")] = repo;
+                 });
     return session;
 }
 
@@ -881,7 +947,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
                     rollbackWorker();
                 }
             } else if (!parent.isEmpty()) {
-                pushTasksState();
+                pushTaskChange(nullptr);
             }
             if (cptr && !cptr->closed()) cptr->reply(out);
         }, targetWin);
@@ -965,7 +1031,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
                 saveTask(*t);
             }
         } else if (!parent.isEmpty()) {
-            pushTasksState();
+            pushTaskChange(nullptr);
         }
         conn->reply(ipcOk({{QStringLiteral("pane"), sessionPaneInfo(created)}}));
     };

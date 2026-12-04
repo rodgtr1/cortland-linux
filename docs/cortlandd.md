@@ -148,6 +148,15 @@ On `Attach`, `cortlandd` streams the ring buffer contents as `Output` frames
 (delivering `SIGWINCH` to the foreground process group even when dimensions are
 unchanged so full-screen TUIs redraw).
 
+When the ring has dropped older output, the replay may start inside an escape
+sequence or a UTF-8 character, so it is sent prefixed with CAN (`0x18`, which
+returns the terminal's parser to ground) and without leading UTF-8
+continuation bytes. `Attached.replayBytes` counts exactly the replay bytes that
+follow. The window mutes the terminal's replies to queries in the replay until
+it has fed that many bytes (or `ReplayDone` arrives); a fallback timer covers a
+daemon that sends neither, and it starts over while replay data is still
+arriving or waiting unread.
+
 **Known limitation:** State emitted before the oldest retained byte in the ring
 buffer is lost once evicted; if a detached program writes more than the buffer
 capacity, earlier scrollback and terminal mode transitions are not replayed.
@@ -542,8 +551,12 @@ frames (`kProtocolVersion` remains `2`):
   upgraded Step-2b daemon whose task table is empty).
 - **`WindowAttachAck.snapshot`:** adds optional `tasks` (serialized
   `taskboard::Task` list) and `parentOf` (`workerPaneId -> leadPaneId` map).
-- **`StateEvent` (`0x22`, Daemon → Window):** adds `kind: "tasks"` carrying
-  `{tasks, parentOf}` whenever task or worker state changes. `Automation`
+- **`StateEvent` (`0x22`, Daemon → Window):** adds `kind: "tasks"` whenever
+  task or worker state changes, with optional fields: `tasks` (the full list,
+  replacing the window's; sent when several tasks change at once), `task` (the
+  one task that changed, added or replaced by id), `removed` (ids of done
+  tasks `cortlandd` dropped from memory once their workers' panes were gone;
+  their files stay on disk), and `parentOf` (always the full map). `Automation`
   hydrates its local `m_tasks` / `m_parentOf` mirror from the snapshot and
   `tasks` events and emits `agentRowsChanged()`, keeping `paneTags`, worker
   badges, and the Agents panel in sync across detach/reattach.
@@ -672,7 +685,18 @@ Every packet over stdin/stdout uses a 9-byte header:
     the bridge).
   - `0x04 Close` (bidirectional): close `channel` cleanly.
   - `0x05 Ping` / `0x06 Pong` (bidirectional, `channel == 0`): 8-byte payload
-    for fast stall/wake detection and RTT measurement.
+    for fast stall/wake detection and RTT measurement. The window counts the
+    link alive on any bytes from the bridge, not only `Pong`, since a `Pong`
+    can wait behind bulk data on a slow link. A bridge that has stopped
+    reading stdin (flow control, below) sends an unsolicited empty `Pong`
+    every second meanwhile.
+
+Flow control: each side queues `Data` for a channel's local reader. When any
+channel has more than 4 MiB queued, that side stops reading the mux stream
+(the window its ssh/child stdout, the bridge its stdin), so backpressure
+reaches the sender through ssh, and reads again once every channel is under
+1 MiB. Channels are closed only as a last resort: past 64 MiB queued, or still
+over 4 MiB after a minute in which no channel took a byte.
   - `0x07 Notice` (S → C, `channel == 0`): UTF-8 warning from the remote bridge
     (e.g. systemd lingering disabled on the remote host), displayed once by the
     window.

@@ -233,6 +233,13 @@ void IpcConnection::watchForHangup() {
     m_hangupTimer->start();
 }
 
+bool IpcConnection::peerGone() const {
+    if (closed()) return true;
+    if (m_fd < 0) return false;  // answered through a reply callback
+    pollfd p{m_fd, 0, 0};
+    return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR));
+}
+
 bool IpcConnection::beginStream() {
     if (m_fd < 0) return false;
     m_streaming = true;

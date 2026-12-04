@@ -150,8 +150,10 @@ private:
     void closeSocket();
     void beginReconnect();
     void attemptReconnect();
-    void beginReplay();
+    // `expectedBytes`: the Attached reply's replayBytes, or -1 when unknown.
+    void beginReplay(qint64 expectedBytes = -1);
     void finishReplay();
+    void onReplayTimeout();
     void cancelReplay();
 
     int m_fd = -1;
@@ -182,6 +184,8 @@ private:
     uint64_t m_spawnGen = 0;
     bool m_forceReplayOnReconnect = false;
     bool m_replaying = false;
+    // Replay bytes still to come before muting ends; -1 when unknown.
+    qint64 m_replayRemaining = -1;
     bool m_serverPrepare = false;
     bool m_remoteReconnectHooked = false;
     uint64_t m_asyncGen = 0;

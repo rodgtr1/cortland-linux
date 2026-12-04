@@ -285,7 +285,17 @@ private:
     void pushApprovalsChanged();
     void pushApprovalModeEvent(const QString& changedBy, bool force, DaemonClient* except = nullptr);
     void pushStateEventExcept(const QJsonObject& event, DaemonClient* except);
+    // The full tasks snapshot (as on attach); used when several tasks change.
     void pushTasksState();
+    // Only what changed: one task (or the id of one dropped from memory),
+    // plus parentOf. Either may be omitted for a parentOf-only change.
+    void pushTaskChange(const taskboard::Task* changed, const QString& removedId = {});
+    // A done task whose workers' panes are all gone leaves memory; its file
+    // stays on disk. Runs from the event loop, never under a caller's Task&.
+    void scheduleTaskEviction(const QString& taskId);
+    void evictTaskIfFinished(const QString& taskId);
+    // A pane is gone for good: forget it in parentOf and its child events.
+    void forgetPaneTaskState(const QString& paneId);
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
     void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);

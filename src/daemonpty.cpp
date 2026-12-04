@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -612,6 +613,7 @@ struct AsyncOpResult {
     int initialPixelWidth = 0;
     int initialPixelHeight = 0;
     bool attachedExited = false;
+    qint64 replayBytes = -1;
     QJsonObject attachedAgentState;
     bool legacyDaemon = false;
     bool versionMismatch = false;
@@ -630,9 +632,16 @@ struct ReconnectResult {
     int initialRows = 24;
     int initialPixelWidth = 0;
     int initialPixelHeight = 0;
+    qint64 replayBytes = -1;
     QString sock;
     QString reason;
 };
+
+// The Attached reply's replayBytes, or -1 when the daemon didn't send it.
+qint64 attachedReplayBytes(const QJsonObject& attached) {
+    const QJsonValue v = attached.value(QStringLiteral("replayBytes"));
+    return v.isDouble() ? std::max<qint64>(0, v.toInteger()) : -1;
+}
 
 int queryLegacyV1SessionCount(const QString& sock) {
     int err = 0;
@@ -1100,7 +1109,7 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     m_attachedExited = obj.value(QStringLiteral("exited")).toBool(false);
     m_attachedAgentState = obj.value(QStringLiteral("agentState")).toObject();
     m_exited = false;
-    beginReplay();
+    beginReplay(attachedReplayBytes(obj));
     startAsyncIO();
     return true;
 }
@@ -1356,7 +1365,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         m_attachedExited = res.attachedExited;
         m_attachedAgentState = res.attachedAgentState;
         m_exited = false;
-        beginReplay();
+        beginReplay(res.replayBytes);
         startAsyncIO();
         if (m_lastCols != res.initialCols || m_lastRows != res.initialRows ||
             m_lastPixelWidth != res.initialPixelWidth || m_lastPixelHeight != res.initialPixelHeight) {
@@ -1409,6 +1418,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         out.sessionId = obj.value(QStringLiteral("sessionId")).toString(sessionId);
         out.pid = pid_t(obj.value(QStringLiteral("pid")).toInteger(0));
         out.attachedExited = obj.value(QStringLiteral("exited")).toBool(false);
+        out.replayBytes = attachedReplayBytes(obj);
         out.attachedAgentState = obj.value(QStringLiteral("agentState")).toObject();
         return out;
     }));
@@ -1445,6 +1455,19 @@ void DaemonPty::processFrame(const cortlandd::Frame& frame) {
     switch (frame.type) {
     case cortlandd::FrameType::Output:
         if (!frame.payload.isEmpty()) emit output(frame.payload);
+        if (m_replaying) {
+            // Muting ends once the replay the daemon announced has been fed,
+            // even if ReplayDone is still unread; while it is still arriving,
+            // the fallback timer starts over.
+            if (m_replayRemaining >= 0) {
+                m_replayRemaining -= frame.payload.size();
+                if (m_replayRemaining <= 0) {
+                    finishReplay();
+                    break;
+                }
+            }
+            if (m_replayTimer) m_replayTimer->start(replayTimeoutMs());
+        }
         break;
     case cortlandd::FrameType::Exited: {
         int code = -1;
@@ -1612,7 +1635,7 @@ void DaemonPty::attemptReconnect() {
             m_pid = res.pid;
             m_reconnecting = false;
             m_forceReplayOnReconnect = false;
-            beginReplay();
+            beginReplay(res.replayBytes);
             if (wantReplay) emit reconnectedWithReplay();
             startAsyncIO();
             if (m_lastCols != res.initialCols || m_lastRows != res.initialRows ||
@@ -1694,6 +1717,7 @@ void DaemonPty::attemptReconnect() {
             out.fd = std::move(owned);
             out.inbuf = std::move(inbuf);
             out.pid = pid_t(obj.value(QStringLiteral("pid")).toInteger(fallbackPid));
+            out.replayBytes = attachedReplayBytes(obj);
             return out;
         }
         out.displaced = obj.value(QStringLiteral("displaced")).toBool(false);
@@ -1833,18 +1857,38 @@ void DaemonPty::closeSession() {
     m_exited = true;
 }
 
-void DaemonPty::beginReplay() {
+void DaemonPty::beginReplay(qint64 expectedBytes) {
     m_replaying = true;
+    m_replayRemaining = expectedBytes;
+    if (expectedBytes == 0) {
+        // Nothing to replay: answer the terminal's queries from the start.
+        finishReplay();
+        return;
+    }
     if (!m_replayTimer) {
         m_replayTimer = new QTimer(this);
         m_replayTimer->setSingleShot(true);
-        connect(m_replayTimer, &QTimer::timeout, this, &DaemonPty::finishReplay);
+        connect(m_replayTimer, &QTimer::timeout, this, &DaemonPty::onReplayTimeout);
     }
     m_replayTimer->start(replayTimeoutMs());
 }
 
+void DaemonPty::onReplayTimeout() {
+    // Only a fallback for a daemon that never says the replay is over. A busy
+    // window may not have read this pane's replay yet: while some of it waits
+    // unread, keep muting.
+    if (!m_replaying) return;
+    int unread = 0;
+    if (!m_inbuf.isEmpty() || (m_fd >= 0 && ::ioctl(m_fd, FIONREAD, &unread) == 0 && unread > 0)) {
+        m_replayTimer->start(replayTimeoutMs());
+        return;
+    }
+    finishReplay();
+}
+
 void DaemonPty::finishReplay() {
     if (m_replayTimer) m_replayTimer->stop();
+    m_replayRemaining = -1;
     if (!m_replaying) return;
     m_replaying = false;
     emit replayDone();
@@ -1853,6 +1897,7 @@ void DaemonPty::finishReplay() {
 void DaemonPty::cancelReplay() {
     if (m_replayTimer) m_replayTimer->stop();
     m_replaying = false;
+    m_replayRemaining = -1;
 }
 
 void DaemonPty::closeSocket() {
