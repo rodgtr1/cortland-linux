@@ -2653,9 +2653,12 @@ private slots:
         QVERIFY(!QFileInfo::exists(ws + "/.envrc"));
         const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
         const QString joined = args.join(' ');
-        // Whatever was created is mounted read-only.
-        for (const QString& p : created)
-            QVERIFY2(joined.contains("--ro-bind " + p + " " + p), qPrintable(p));
+        // Whatever was created is mounted read-only, but for the handoffs
+        // folder an agent is asked to write, inside the read-only .cortland.
+        for (const QString& p : created) {
+            const QString flag = p == ws + "/.cortland/handoffs" ? "--bind " : "--ro-bind ";
+            QVERIFY2(joined.contains(flag + p + " " + p), qPrintable(p));
+        }
         QVERIFY(joined.contains("--bind " + home + "/.antigravity " + home + "/.antigravity"));
         // A sandbox's npm cache is its own tmpfs one, never the real ~/.npm.
         QVERIFY(!joined.contains(home + "/.npm"));
@@ -4960,6 +4963,148 @@ private slots:
             QCoreApplication::processEvents();
             QCOMPARE(sent, c.expectClaim ? QStringList{c.paneId} : QStringList{});
         }
+    }
+
+    // ---- cortlandd hardening (tfg49) ----------------------------------------
+
+    // 2a. A task file swapped for a symlink (to ~/.bashrc, say) or for
+    //     anything but a regular file is never written through.
+    void taskSaveRefusesSymlinkAndNonRegularFiles() {
+        QTemporaryDir dir;
+        const QString folder = taskboard::tasksDir(dir.path(), "/elsewhere");
+        QVERIFY(QDir().mkpath(folder));
+        const QString victim = dir.path() + "/bashrc";
+        {
+            QFile f(victim);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("# user bashrc\n");
+        }
+        const QString linked = folder + "/tk3f9.md";
+        QVERIFY(QFile::link(victim, linked));
+        QString error;
+        QVERIFY(!taskboard::save(linked, "injected", &error));
+        QVERIFY2(error.contains("Refusing"), qPrintable(error));
+        QFile f(victim);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("# user bashrc\n"));
+        QVERIFY(QFileInfo(linked).isSymLink());
+
+        // A dangling link is refused too (QSaveFile would create its target).
+        const QString dangling = folder + "/tk3fa.md";
+        QVERIFY(QFile::link(dir.path() + "/not-yet", dangling));
+        QVERIFY(!taskboard::save(dangling, "x", &error));
+        QVERIFY(!QFileInfo::exists(dir.path() + "/not-yet"));
+
+        // A directory in its place is refused.
+        QVERIFY(QDir().mkpath(folder + "/tk3fb.md"));
+        QVERIFY(!taskboard::save(folder + "/tk3fb.md", "x", &error));
+
+        // A regular file, and a new one, are written as before.
+        QVERIFY(taskboard::createNew(folder + "/tk3fc.md", "first", &error));
+        QVERIFY2(taskboard::save(folder + "/tk3fc.md", "second", &error), qPrintable(error));
+        QVERIFY2(taskboard::save(folder + "/tk3fd.md", "new", &error), qPrintable(error));
+    }
+
+    // 2b. The workspace's .cortland (task files Cortland writes) is read-only
+    //     in the sandbox, with a stand-in when missing; .cortland/handoffs,
+    //     which an agent is asked to write, stays writable.
+    void sandboxProtectsCortlandFolderButNotHandoffs() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home";
+        const QString ws = dir.path() + "/proj";
+        QDir().mkpath(home);
+        QDir().mkpath(ws + "/.git");
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        const QStringList created = Sandbox::ensureProtectedPlaceholders(o);
+        QVERIFY(created.contains(ws + "/.cortland"));
+        QVERIFY(created.contains(ws + "/.cortland/handoffs"));
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY2(joined.contains("--ro-bind " + ws + "/.cortland " + ws + "/.cortland"), qPrintable(joined));
+        QVERIFY2(joined.contains("--bind " + ws + "/.cortland/handoffs " + ws + "/.cortland/handoffs"),
+                 qPrintable(joined));
+        // The writable mount comes after (over) the read-only one.
+        QVERIFY(joined.indexOf("--ro-bind " + ws + "/.cortland ") < joined.indexOf("--bind " + ws + "/.cortland/handoffs"));
+
+        // A handoffs symlink pointing elsewhere is never mounted writable.
+        QDir(ws + "/.cortland/handoffs").removeRecursively();
+        QDir().mkpath(home + "/.ssh");
+        QVERIFY(QFile::link(home + "/.ssh", ws + "/.cortland/handoffs"));
+        const QString joined2 = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        QVERIFY2(!joined2.contains(ws + "/.cortland/handoffs"), qPrintable(joined2));
+    }
+
+    // 3. A daemon start failure hands the TerminalView an error that is a
+    //    reference into the DaemonPty; the view must not destroy that DaemonPty
+    //    inside the signal (it used to, then read the freed string).
+    void daemonStartFailureKeepsBackendAliveDuringSignal() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(800, 500));  // starts at componentComplete()
+        view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+        view.setProperty("shellIntegration", false);
+        view.setCommand(QStringLiteral("printf 'FALLBACK_OK\\n'; read -r _"));
+        view.componentComplete();
+        QPointer<DaemonPty> daemon = view.findChild<DaemonPty*>();
+        QVERIFY2(daemon, "expected a DaemonPty to be tried first");
+        bool aliveAfterView = false;
+        QString errSeen;
+        // Connected after the view's own handler, so it runs once that returns.
+        // (Context is not the view: the view disconnects its own slots.)
+        QObject observer;
+        connect(daemon.data(), &DaemonPty::startFailed, &observer, [&](const QString& err) {
+            aliveAfterView = !daemon.isNull();
+            errSeen = err;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(view.running(), 5000);
+        QVERIFY(aliveAfterView);
+        QVERIFY(!errSeen.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(daemon.isNull(), 3000);  // freed later, from the event loop
+        QVERIFY(!view.daemonBacked());
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("FALLBACK_OK")), 3000);
+    }
+
+    // 5c. A pane still attaching to its daemon session counts as busy, so
+    //     quitting doesn't close the session (and the saved id is kept).
+    void connectingPaneCountsAsBusy() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        // A socket that accepts but never answers: the attach stays in flight.
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-connecting-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QByteArray enc = QFile::encodeName(sock);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        const int lfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(lfd >= 0);
+        QCOMPARE(::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        QCOMPARE(::listen(lfd, 4), 0);
+        DaemonPty::setSocketPathOverride(sock);
+        auto restore = qScopeGuard([&] {
+            ::close(lfd);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+
+        TestTerminalView view;
+        view.classBegin();
+        view.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+        view.setProperty("shellIntegration", false);
+        view.setDaemonSessionId(QStringLiteral("session-still-attaching"));
+        view.setSize(QSizeF(800, 500));
+        view.componentComplete();
+        QVERIFY(view.daemonBacked());
+        QVERIFY(!view.running());
+        QVERIFY(view.isBusySession());
+        QCOMPARE(view.daemonSessionId(), QStringLiteral("session-still-attaching"));
     }
 };
 

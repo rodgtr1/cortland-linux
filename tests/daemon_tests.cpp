@@ -16,6 +16,7 @@
 #include <ghostty/vt.h>
 
 #include <cerrno>
+#include <poll.h>
 #include <csignal>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -198,6 +199,13 @@ void sendRawWindowUpdate(int fd, const QJsonObject& update) {
 }
 
 } // namespace
+
+struct TakeoverFixture {
+    std::unique_ptr<TestDaemon> oldDaemon;
+    QString sid;
+    pid_t childPid = 0;
+};
+
 
 class DaemonTests : public QObject {
     Q_OBJECT
@@ -4517,7 +4525,7 @@ private:
         const QString cleanBin = fakeHome + QStringLiteral("/.fake-usr-bin");
         QDir().mkpath(cleanBin);
         for (const char* tool : {"sh", "uname", "mkdir", "rm", "rmdir", "mv", "ln", "cat", "tar", "gzip", "sha256sum",
-                                 "awk", "chmod", "head", "basename", "printf", "sleep", "env"}) {
+                                 "awk", "chmod", "head", "basename", "printf", "sleep", "env", "base64"}) {
             const QString dst = cleanBin + QLatin1Char('/') + QString::fromLatin1(tool);
             if (!QFileInfo::exists(dst)) {
                 const QString src = QStandardPaths::findExecutable(QString::fromLatin1(tool));
@@ -8667,6 +8675,460 @@ private slots:
         QVERIFY(winC.alreadyAttached());
         QVERIFY(!winC.property("takeoverSupported").toBool());
         QVERIFY(!winC.property("multiAttachSupported").toBool());
+    }
+
+    // ---- cortlandd hardening (tfg49) ----------------------------------------
+
+    static bool invokeOn(cortlandd::DaemonServer* server, const std::function<bool()>& fn) {
+        bool out = false;
+        QMetaObject::invokeMethod(server, [&] { out = fn(); }, Qt::BlockingQueuedConnection);
+        return out;
+    }
+
+    static int bindRawListener(const QString& path, int backlog) {
+        const QByteArray encoded = QFile::encodeName(path);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return -1;
+        if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0 || ::listen(fd, backlog) < 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    }
+
+    // 1. The daemon's socket directory must be ours alone, the /tmp fallback
+    //    lives in the per-user directory, and a client refuses a socket served
+    //    by another uid.
+    void socketDirMustBePrivateAndPeerSameUser() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-priv-XXXXXX"));
+        QVERIFY(dir.isValid());
+        struct stat st {};
+
+        // A missing directory is created 0700.
+        const QString fresh = dir.filePath(QStringLiteral("fresh/sub"));
+        {
+            TestDaemon server(fresh + QStringLiteral("/d.sock"));
+            QVERIFY2(server.listen(), qPrintable(server.lastError()));
+        }
+        QCOMPARE(::lstat(QFile::encodeName(fresh).constData(), &st), 0);
+        QCOMPARE(int(st.st_mode & 0777), 0700);
+
+        // An existing directory other users can write is refused, not chmodded.
+        const QString open = dir.filePath(QStringLiteral("open"));
+        QVERIFY(QDir().mkdir(open));
+        QCOMPARE(::chmod(QFile::encodeName(open).constData(), 0777), 0);
+        {
+            TestDaemon server(open + QStringLiteral("/d.sock"));
+            QVERIFY(!server.listen());
+            QVERIFY2(server.lastError().contains(QStringLiteral("writable by other users")),
+                     qPrintable(server.lastError()));
+        }
+        QCOMPARE(::lstat(QFile::encodeName(open).constData(), &st), 0);
+        QCOMPARE(int(st.st_mode & 0777), 0777);
+        QVERIFY(!QFileInfo::exists(open + QStringLiteral("/d.sock")));
+
+        // A symlinked directory is refused, for listen and takeover alike.
+        const QString real = dir.filePath(QStringLiteral("real"));
+        QVERIFY(QDir().mkdir(real));
+        const QString link = dir.filePath(QStringLiteral("link"));
+        QVERIFY(QFile::link(real, link));
+        {
+            TestDaemon server(link + QStringLiteral("/d.sock"));
+            QVERIFY(!server.listen());
+            QVERIFY2(server.lastError().contains(QStringLiteral("symlink")), qPrintable(server.lastError()));
+            QVERIFY(!invokeOn(server.server, [&] { return server.server->takeoverAndListen(); }));
+        }
+        QVERIFY(!QFileInfo::exists(real + QStringLiteral("/d.sock")));
+
+        // The hashed fallback for an over-long control socket path is no longer
+        // loose in /tmp, where another user could bind it first.
+        const QString longCtrl =
+            QStringLiteral("/tmp/") + QString(110, QLatin1Char('a')) + QStringLiteral("/cortland.sock");
+        const QString fallback = cortlandd::resolveSocketPath(longCtrl, QString(),
+                                                              QStringLiteral("/home/u/.config/cortland/cortland.sock"),
+                                                              QStringLiteral("/run/user/1000"));
+        QVERIFY2(fallback.startsWith(QStringLiteral("/tmp/cortland-%1/cortlandd-").arg(quint64(::getuid()))),
+                 qPrintable(fallback));
+        QVERIFY(QFile::encodeName(fallback).size() <= cortlandd::kMaxUnixSocketPathBytes);
+
+        // SO_PEERCRED check used by clients and the takeover client.
+        int sv[2] = {-1, -1};
+        QCOMPARE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv), 0);
+        QVERIFY(cortlandd::peerUidMatches(sv[0]));
+        QVERIFY(!cortlandd::peerUidMatches(sv[0], ::getuid() + 1));
+        ::close(sv[0]);
+        ::close(sv[1]);
+    }
+
+    // 4a. A live daemon whose accept backlog is full (connect: EAGAIN) is not
+    //     stale: its socket must not be unlinked from under it.
+    void staleCheckKeepsLiveDaemonWithFullBacklog() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-backlog-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const int lfd = bindRawListener(sock, 0);
+        QVERIFY(lfd >= 0);
+        QList<int> clients;
+        bool full = false;
+        for (int i = 0; i < 64 && !full; ++i) {
+            const int c = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray enc = QFile::encodeName(sock);
+            std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+            if (::connect(c, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) < 0 && errno == EAGAIN) full = true;
+            clients << c;
+        }
+        auto cleanup = qScopeGuard([&] {
+            for (int c : clients) ::close(c);
+            ::close(lfd);
+        });
+        QVERIFY2(full, "could not fill the listen backlog");
+        struct stat before {};
+        QCOMPARE(::lstat(QFile::encodeName(sock).constData(), &before), 0);
+
+        TestDaemon server(sock);
+        QVERIFY(!server.listen());
+        QVERIFY2(server.lastError().contains(QStringLiteral("already listening")), qPrintable(server.lastError()));
+        struct stat after {};
+        QCOMPARE(::lstat(QFile::encodeName(sock).constData(), &after), 0);
+        QCOMPARE(after.st_ino, before.st_ino);
+    }
+
+    static void startOldDaemonWithSession(const QString& sock, const QString& dirPath, TakeoverFixture& fx) {
+        fx.oldDaemon = std::make_unique<TestDaemon>(sock);
+        fx.oldDaemon->setBuildIdForTest(QStringLiteral("0.1.0-old-hardening"));
+        QVERIFY2(fx.oldDaemon->listen(), qPrintable(fx.oldDaemon->lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty pty;  // detaches when it goes out of scope; the session stays
+        QByteArray out;
+        QObject::connect(&pty, &PtyBackend::output, &pty, [&](const QByteArray& d) { out.append(d); });
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("echo TK_LIVE; cat")},
+                           dirPath, {}, 80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(out.contains("TK_LIVE"), 3000);
+        fx.sid = pty.sessionId();
+        fx.childPid = pty.pid();
+    }
+
+    static void verifySessionUsable(const QString& sid) {
+        DaemonPty again;
+        QByteArray out;
+        QObject::connect(&again, &PtyBackend::output, &again, [&](const QByteArray& d) { out.append(d); });
+        QVERIFY2(again.attach(sid, 80, 24, 0, 0), qPrintable(again.lastError()));
+        again.write("AFTER_TAKEOVER\n");
+        QTRY_VERIFY_WITH_TIMEOUT(out.contains("AFTER_TAKEOVER"), 5000);
+        again.closeSession();
+    }
+
+    // 4b. Something binds the socket path in the gap between the old daemon's
+    //     unlink and the new daemon's bind: the new daemon renames its
+    //     pre-bound listener over it and keeps every adopted session.
+    void takeoverRenamesOverSquatterAndKeepsSessions() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-tk-sq-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        TakeoverFixture fx;
+        startOldDaemonWithSession(sock, dir.path(), fx);
+        if (QTest::currentTestFailed()) return;
+
+        auto newDaemon = std::make_unique<TestDaemon>(sock);
+        newDaemon->setBuildIdForTest(QStringLiteral("0.1.0-new-hardening"));
+        int squatFd = -1;
+        newDaemon->server->setAfterHandoffCommitHookForTest([&] { squatFd = bindRawListener(sock, 4); });
+        auto closeSquatter = qScopeGuard([&] {
+            if (squatFd >= 0) ::close(squatFd);
+        });
+        const bool handedOff = invokeOn(newDaemon->server, [&] { return newDaemon->server->takeoverAndListen(); });
+        QVERIFY2(handedOff, qPrintable(newDaemon->lastError()));
+        QVERIFY(squatFd >= 0);
+        fx.oldDaemon.reset();
+
+        QVERIFY(invokeOn(newDaemon->server, [&] { return newDaemon->server->isListening(); }));
+        QVERIFY(invokeOn(newDaemon->server, [&] { return newDaemon->server->sessionCount() == 1; }));
+        QVERIFY(processAlive(fx.childPid));
+        QVERIFY(QDir(dir.path()).entryList({QStringLiteral(".takeover-*")}, QDir::System | QDir::Hidden).isEmpty());
+        verifySessionUsable(fx.sid);
+    }
+
+    // 4c. If the new daemon cannot take the socket path at all after the
+    //     commit, it still adopts every session (never closes their PTYs) and
+    //     keeps retrying until the path frees up.
+    void takeoverKeepsSessionsWhenSocketPathStaysBusy() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-tk-busy-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        TakeoverFixture fx;
+        startOldDaemonWithSession(sock, dir.path(), fx);
+        if (QTest::currentTestFailed()) return;
+
+        auto newDaemon = std::make_unique<TestDaemon>(sock);
+        newDaemon->setBuildIdForTest(QStringLiteral("0.1.0-new-hardening"));
+        int squatFd = -1;
+        const QString tempSock = dir.filePath(QStringLiteral(".takeover-%1.sock").arg(quint64(::getpid())));
+        newDaemon->server->setAfterHandoffCommitHookForTest([&] {
+            // The pre-bound listener disappears (rename fails) and a live
+            // listener holds the real path (listen() fails).
+            ::unlink(QFile::encodeName(tempSock).constData());
+            squatFd = bindRawListener(sock, 4);
+        });
+        auto closeSquatter = qScopeGuard([&] {
+            if (squatFd >= 0) ::close(squatFd);
+        });
+        const bool handedOff = invokeOn(newDaemon->server, [&] { return newDaemon->server->takeoverAndListen(); });
+        QVERIFY2(handedOff, qPrintable(newDaemon->lastError()));
+        fx.oldDaemon.reset();
+        QVERIFY(squatFd >= 0);
+
+        QVERIFY(!invokeOn(newDaemon->server, [&] { return newDaemon->server->isListening(); }));
+        QVERIFY(invokeOn(newDaemon->server, [&] { return newDaemon->server->sessionCount() == 1; }));
+        QTest::qWait(200);
+        QVERIFY(processAlive(fx.childPid));
+
+        // The squatter goes away: the daemon binds the path on its own.
+        ::close(squatFd);
+        squatFd = -1;
+        QTRY_VERIFY_WITH_TIMEOUT(invokeOn(newDaemon->server, [&] { return newDaemon->server->isListening(); }), 5000);
+        verifySessionUsable(fx.sid);
+    }
+
+    // 5a. Closing a pane while it is still attaching kills the session it was
+    //     attaching to (no m_sessionId yet, so nothing else would).
+    void closingAttachingPaneKillsSession() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-close-attach-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        TestDaemon server(sock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        QString sid;
+        pid_t child = 0;
+        {
+            DaemonPty first;
+            QVERIFY2(first.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                                 dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(first.lastError()));
+            sid = first.sessionId();
+            child = first.pid();
+        }
+        QVERIFY(processAlive(child));
+
+        // Hold the daemon thread so the attach can't complete before the close.
+        QMetaObject::invokeMethod(server.server, [] { QThread::msleep(400); }, Qt::QueuedConnection);
+        DaemonPty pane;
+        pane.attachAsync(sid, 80, 24, 0, 0);
+        QVERIFY(pane.connecting());
+        QVERIFY(pane.sessionId().isEmpty());
+        pane.closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(!processAlive(child), 5000);
+    }
+
+    // 5b. Closing a pane after its Spawn is on the wire but before Spawned
+    //     arrives: the start worker still reads the reply and kills the new
+    //     session on the same connection.
+    void closingSpawningPaneKillsSessionOnceSpawnIsSent() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-close-spawn-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const int lfd = bindRawListener(sock, 4);
+        QVERIFY(lfd >= 0);
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty::setAutoStartEnabled(false);
+        auto restore = qScopeGuard([&] {
+            DaemonPty::setAutoStartEnabled(true);
+            ::close(lfd);
+        });
+
+        std::atomic<bool> spawnSeen{false};
+        std::atomic<bool> release{false};
+        std::atomic<bool> killSeen{false};
+        QThread* fake = QThread::create([&] {
+            pollfd p{lfd, POLLIN, 0};
+            if (::poll(&p, 1, 5000) <= 0) return;
+            const int c = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (c < 0) return;
+            cortlandd::Frame f;
+            if (!cortlandd::readFrameExactFd(c, f, 3000) || f.type != cortlandd::FrameType::Hello) {
+                ::close(c);
+                return;
+            }
+            const QByteArray ack =
+                cortlandd::encodeHelloAck(cortlandd::kProtocolVersion, true, {}, cortlandd::buildId());
+            cortlandd::writeAllFd(c, ack.constData(), ack.size(), 3000);
+            if (!cortlandd::readFrameExactFd(c, f, 3000) || f.type != cortlandd::FrameType::Spawn) {
+                ::close(c);
+                return;
+            }
+            spawnSeen = true;
+            QElapsedTimer t;
+            t.start();
+            while (!release && t.elapsed() < 5000) QThread::msleep(5);
+            const QByteArray spawned = cortlandd::encodeJsonFrame(
+                cortlandd::FrameType::Spawned,
+                {{QStringLiteral("ok"), true}, {QStringLiteral("sessionId"), QStringLiteral("fake-s1")},
+                 {QStringLiteral("pid"), 4242}});
+            cortlandd::writeAllFd(c, spawned.constData(), spawned.size(), 3000);
+            if (cortlandd::readFrameExactFd(c, f, 3000) && f.type == cortlandd::FrameType::Kill) {
+                killSeen = true;
+                const QByteArray ok = cortlandd::encodeFrame(cortlandd::FrameType::Ack);
+                cortlandd::writeAllFd(c, ok.constData(), ok.size(), 1000);
+            }
+            ::close(c);
+        });
+        fake->start();
+        auto joinFake = qScopeGuard([&] {
+            release = true;
+            fake->wait(10000);
+            delete fake;
+        });
+
+        DaemonPty pane;
+        pane.startAsync(QStringLiteral("/bin/sh"), {}, dir.path(), {}, 80, 24, 0, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(spawnSeen.load(), 5000);
+        pane.closeSession();
+        release = true;
+        QVERIFY(fake->wait(10000));
+        QVERIFY2(killSeen.load(), "closing a spawning pane left its session running");
+    }
+
+    // 2c. Task files reloaded from disk: an id that isn't a task id is never
+    //     loaded, nor is a task whose sandboxed lead names an unsandboxed
+    //     worker. An unsandboxed lead with a sandboxed worker (the delegate
+    //     setup) still reloads.
+    void reloadSkipsForgedAndSandboxEscalatingTasks() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-reload-forged-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString plainA = QStringLiteral("88888888-8888-4888-8888-888888888001");
+        const QString plainB = QStringLiteral("88888888-8888-4888-8888-888888888002");
+        const QString boxed = QStringLiteral("88888888-8888-4888-8888-888888888003");
+        auto spawn = [&](DaemonPty& pty, const QString& paneId, bool sandboxed) {
+            pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId},
+                                             {QStringLiteral("cwd"), dir.path()},
+                                             {QStringLiteral("sandbox"), sandboxed}});
+            return pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 15")},
+                             dir.path(), {}, 80, 24, 0, 0);
+        };
+        DaemonPty a, b, c;
+        QVERIFY(spawn(a, plainA, false));
+        QVERIFY(spawn(b, plainB, false));
+        QVERIFY(spawn(c, boxed, true));
+
+        const QString folder = taskboard::tasksDir({}, dir.path());
+        auto writeTask = [&](const QString& id, const QString& file, const QString& lead, const QString& worker) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = id;
+            t.request = QStringLiteral("r");
+            t.leadPane = lead;
+            t.file = QDir(folder).filePath(file);
+            t.created = QDateTime::currentDateTimeUtc();
+            t.workers << taskboard::Worker{id + QStringLiteral(".1"), worker, QStringLiteral("impl"), QStringLiteral("p"),
+                                           QStringLiteral("d"), QStringLiteral("worker"), QStringLiteral("working")};
+            t.nextWorker = 2;
+            QString err;
+            QVERIFY2(taskboard::createNew(t.file, taskboard::render(t), &err), qPrintable(err));
+        };
+        writeTask(QStringLiteral("tokay"), QStringLiteral("tokay.md"), plainA, plainB);        // control
+        writeTask(QStringLiteral("tmixa"), QStringLiteral("tmixa.md"), boxed, plainA);         // sandboxed lead: skipped
+        writeTask(QStringLiteral("tmixb"), QStringLiteral("tmixb.md"), plainB, boxed);         // sandboxed worker: reloads
+        writeTask(QStringLiteral("../evil"), QStringLiteral("tbad1.md"), plainA, plainB);      // forged id
+        if (QTest::currentTestFailed()) return;
+
+        // Any spawn reloads open tasks from the live sessions' directories.
+        DaemonPty trigger;
+        QVERIFY(spawn(trigger, QStringLiteral("88888888-8888-4888-8888-888888888004"), false));
+
+        auto status = [&](const QString& id) {
+            QJsonObject resp;
+            QThread* caller = QThread::create([&] {
+                resp = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("task_status")},
+                                              {QStringLiteral("task"), id}});
+            });
+            caller->start();
+            while (!caller->isFinished()) QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            caller->wait();
+            delete caller;
+            return resp.value(QStringLiteral("ok")).toBool();
+        };
+        QVERIFY(status(QStringLiteral("tokay")));
+        QVERIFY(!status(QStringLiteral("tmixa")));
+        QVERIFY(status(QStringLiteral("tmixb")));
+        QVERIFY(!status(QStringLiteral("../evil")));
+
+        for (DaemonPty* p : {&a, &b, &c, &trigger}) p->closeSession();
+    }
+
+    // 6. Every remote script reaches ssh as one line, `sh -c '…'`, so it runs
+    //    under sh whatever the login shell is (csh refuses a newline inside
+    //    quotes; fish reads its own syntax), and probe, install, update with
+    //    takeover, and uninstall still work through it.
+    void remoteScriptsRunUnderShCForAnyLoginShell() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-shc-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString fakeHome = dir.filePath(QStringLiteral("home"));
+        const QString fakeRuntime = dir.filePath(QStringLiteral("run"));
+        const QString bundleDir = dir.filePath(QStringLiteral("bundle"));
+        QVERIFY(QDir().mkpath(fakeHome));
+        QVERIFY(QDir().mkpath(fakeRuntime));
+        QVERIFY(createTestBundle(bundleDir, daemonBin, hostUnameArch(), QStringLiteral("0.1.0"),
+                                 QStringLiteral("0.1.0-shc-test"), nullptr, nullptr));
+
+        QStringList commands;
+        auto baseSsh = makeFakeSsh(fakeHome, fakeRuntime);
+        RemoteInstaller installer;
+        installer.setSshExec([&](const QString& h, const QString& cmd, const QByteArray& in, int t) {
+            commands << cmd;
+            // Like csh as the login shell: a newline in the command is fatal.
+            if (cmd.contains(QLatin1Char('\n'))) {
+                RemoteInstaller::SshExecResult r;
+                r.started = true;
+                r.exitCode = 1;
+                r.error = QStringLiteral("Unmatched '.");
+                return r;
+            }
+            return baseSsh(h, cmd, in, t);
+        });
+        installer.setBundleDirOverride(bundleDir);
+        installer.setAuditLogPathOverride(dir.filePath(QStringLiteral("audit.log")));
+        installer.setLocalBuildIdOverride(QStringLiteral("0.1.0-shc-test"));
+        RemoteHostSpec spec;
+        spec.name = QStringLiteral("simhost");
+        spec.transport = QStringLiteral("ssh");
+        spec.host = QStringLiteral("simhost");
+
+        const auto pr = installer.probe(spec, QStringLiteral("0.1.0"), QStringLiteral("0.1.0-shc-test"));
+        QCOMPARE(pr.status, RemoteInstaller::ProbeStatus::NeedsInstall);
+        const auto inst = installer.installOrUpdate(spec, pr.tarball, /*isUpdate=*/false);
+        QVERIFY2(inst.ok, qPrintable(inst.error));
+        QVERIFY(QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote/0.1.0/cortlandd")));
+        const auto again = installer.probe(spec, QStringLiteral("0.1.0"), QStringLiteral("0.1.0-shc-test"));
+        QVERIFY2(again.status != RemoteInstaller::ProbeStatus::Error, qPrintable(again.error));
+        const auto uninst = installer.uninstall(spec, /*forceStopSessions=*/true);
+        QVERIFY2(uninst.ok, qPrintable(uninst.error));
+        QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.local/share/cortland/remote")));
+
+        QVERIFY(commands.size() >= 4);
+        static const QRegularExpression wrapped(
+            QStringLiteral("^sh -c 'eval \"\\$\\(printf %s ([A-Za-z0-9+/=]+) \\| base64 -d\\)\"'$"));
+        for (const QString& cmd : commands) {
+            const QRegularExpressionMatch m = wrapped.match(cmd);
+            QVERIFY2(m.hasMatch(), qPrintable(cmd.left(200)));
+            const QByteArray script = QByteArray::fromBase64(m.captured(1).toLatin1());
+            QVERIFY2(script.contains('\n'), script.left(200).constData());  // multi-line scripts, one-line command
+        }
     }
 };
 

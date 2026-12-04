@@ -1400,17 +1400,29 @@ void DaemonServer::reloadOpenTasksFromSessions() {
     bool added = false;
     for (const QString& dir : candidateDirs) {
         for (const taskboard::Task& t : taskboard::loadOpenTasks(dir)) {
-            if (t.id.isEmpty() || m_tasks.contains(t.id)) continue;
-            bool anyLive = (!t.leadPane.isEmpty() && findSessionByPaneId(t.leadPane) != nullptr);
-            if (!anyLive) {
-                for (const taskboard::Worker& w : t.workers) {
-                    if (!w.paneId.isEmpty() && findSessionByPaneId(w.paneId) != nullptr) {
-                        anyLive = true;
-                        break;
-                    }
-                }
+            if (!taskboard::isTaskId(t.id) || m_tasks.contains(t.id)) continue;
+            // A task file is only text in a folder some pane may have been
+            // able to write. One whose sandboxed lead names an unsandboxed
+            // worker would let the sandboxed side message or close a pane
+            // outside the sandbox: not loaded. (An unsandboxed lead with
+            // sandboxed workers is the usual delegate setup and reloads.)
+            const DaemonSession* lead = t.leadPane.isEmpty() ? nullptr : findSessionByPaneId(t.leadPane);
+            bool anyLive = lead != nullptr;
+            bool mixed = false;
+            for (const taskboard::Worker& w : t.workers) {
+                const DaemonSession* ws = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
+                if (!ws) continue;
+                anyLive = true;
+                if (lead && lead->isSandboxed() && !ws->isSandboxed()) mixed = true;
             }
             if (!anyLive) continue;
+            if (mixed) {
+                logMessage(QStringLiteral("cortlandd"),
+                           QStringLiteral("not reloading task %1 from %2: its sandboxed lead names an "
+                                          "unsandboxed worker")
+                               .arg(t.id, dir));
+                continue;
+            }
             m_tasks.insert(t.id, t);
             for (const taskboard::Worker& w : t.workers) {
                 if (!w.paneId.isEmpty() && !t.leadPane.isEmpty()) m_parentOf.insert(w.paneId, t.leadPane);

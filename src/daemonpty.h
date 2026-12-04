@@ -186,6 +186,12 @@ private:
     bool m_remoteReconnectHooked = false;
     uint64_t m_asyncGen = 0;
     std::shared_ptr<std::atomic<bool>> m_cancelFlag;
+    // Set only by closeSession(): a start worker that already put Spawn on
+    // the wire kills the session it gets back instead of leaving it behind.
+    std::shared_ptr<std::atomic<bool>> m_closeFlag;
+    // The session an attachAsync() in flight is attaching to, so closing the
+    // pane before Attached arrives still kills it.
+    QString m_attachingSessionId;
     uint32_t m_protocolVersion = cortlandd::kProtocolVersion;
     int m_lastCols = 80;
     int m_lastRows = 24;

@@ -31,6 +31,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 
@@ -136,6 +137,12 @@ int connectUnixSocket(const QString& path, int& outErrno, int timeoutMs = 1000,
             }
             break;
         }
+    }
+    if (!cortlandd::peerUidMatches(fd)) {
+        // Someone else's socket at our path: never talk to it.
+        outErrno = EPERM;
+        ::close(fd);
+        return -1;
     }
     return fd;
 }
@@ -499,7 +506,7 @@ ConnectResult connectAndHandshakeWorker(const QString& sock, const QString& ctrl
     int err = 0;
     QString remoteErr;
     int fd = connectDaemonFd(sock, err, std::min(ioTimeoutMs, 2000), cancel, &remoteErr);
-    if (fd < 0 && !remote && !isCancelled(cancel) && allowAutoStart && autoStartEnabled) {
+    if (fd < 0 && err != EPERM && !remote && !isCancelled(cancel) && allowAutoStart && autoStartEnabled) {
         if (bin.isEmpty()) {
             res.error = QStringLiteral("cortlandd binary not found");
             return res;
@@ -1110,6 +1117,9 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
     const uint64_t gen = ++m_asyncGen;
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     m_cancelFlag = cancel;
+    auto closeRequested = std::make_shared<std::atomic<bool>>(false);
+    m_closeFlag = closeRequested;
+    m_attachingSessionId.clear();
 
     closeSocket();
     m_versionMismatch = false;
@@ -1213,7 +1223,8 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
         emit started();
     });
     watcher->setFuture(QtConcurrent::run([sock, ctrlSock, bin, autoStart, wantBuild, protoVer, timeoutMs, spawnFrame,
-                                          cols, rows, pixelWidth, pixelHeight, cancel]() -> AsyncOpResult {
+                                          cols, rows, pixelWidth, pixelHeight, cancel,
+                                          closeRequested]() -> AsyncOpResult {
         AsyncOpResult out;
         out.isStart = true;
         out.sock = sock;
@@ -1234,8 +1245,11 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
             out.error = QStringLiteral("failed to send Spawn to cortlandd");
             return out;
         }
+        // Spawn is on the wire, so the daemon may already be starting the
+        // session: read the reply even if the pane is closed meanwhile (not
+        // cancellable), so a close still finds the session and kills it.
         cortlandd::Frame reply;
-        if (!readFrameSyncFd(cr.fd.get(), cr.inbuf, reply, timeoutMs, cancel.get()) ||
+        if (!readFrameSyncFd(cr.fd.get(), cr.inbuf, reply, timeoutMs) ||
             reply.type != cortlandd::FrameType::Spawned) {
             out.error = QStringLiteral("did not receive Spawned from cortlandd");
             return out;
@@ -1244,6 +1258,17 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
         if (!obj.value(QStringLiteral("ok")).toBool(false)) {
             out.displaced = obj.value(QStringLiteral("displaced")).toBool(false);
             out.error = obj.value(QStringLiteral("error")).toString(QStringLiteral("spawn failed"));
+            return out;
+        }
+        if (closeRequested->load(std::memory_order_relaxed)) {
+            // The pane was closed while connecting: kill the new session on
+            // this same connection, as closeSession() would have.
+            const QByteArray killFrame = cortlandd::encodeFrame(cortlandd::FrameType::Kill);
+            if (writeAllSyncFd(cr.fd.get(), killFrame, 500)) {
+                cortlandd::Frame ack;
+                readFrameSyncFd(cr.fd.get(), cr.inbuf, ack, 500);
+            }
+            out.error = QStringLiteral("closed while connecting");
             return out;
         }
         out.ok = true;
@@ -1284,6 +1309,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
 
     m_connecting = true;
     m_replaying = true;
+    m_attachingSessionId = sessionId;
     const QString sock = socketPath();
     const QString ctrlSock = g_controlSocketPathOverride;
     const QString bin = daemonBinaryPath();
@@ -1308,6 +1334,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         AsyncOpResult res = watcher->result();
         if (m_closingSession || gen != m_asyncGen) return;
         m_connecting = false;
+        m_attachingSessionId.clear();
         if (!res.ok) {
             cancelReplay();
             if (res.displaced) {
@@ -1770,9 +1797,12 @@ void DaemonPty::closeSession() {
     const bool wasPaused = m_paused;
     m_paused = false;
     ++m_asyncGen;
+    if (m_closeFlag) m_closeFlag->store(true, std::memory_order_relaxed);
     if (m_cancelFlag) m_cancelFlag->store(true, std::memory_order_relaxed);
     if (m_reconnectTimer) m_reconnectTimer->stop();
     const bool wasReconnecting = m_reconnecting;
+    const bool wasConnecting = m_connecting;
+    const QString attachingSid = std::exchange(m_attachingSessionId, QString());
     m_connecting = false;
     m_reconnecting = false;
     m_reconnectInFlight = false;
@@ -1794,6 +1824,11 @@ void DaemonPty::closeSession() {
         const QString sid = m_sessionId;
         const QString sock = socketPath();
         (void)QtConcurrent::run([sid, sock] { DaemonPty::killSession(sid, sock); });
+    } else if (wasConnecting && !attachingSid.isEmpty()) {
+        // Closed while still attaching: no fd and no m_sessionId yet, but the
+        // session we were attaching to is the pane's, so kill it.
+        const QString sock = socketPath();
+        (void)QtConcurrent::run([attachingSid, sock] { DaemonPty::killSession(attachingSid, sock); });
     }
     m_exited = true;
 }
