@@ -163,7 +163,7 @@ void DaemonServer::saveTask(const taskboard::Task& task) {
 }
 
 void DaemonServer::pushTasksState() {
-    if (!m_windowClient || m_windowClient->isClosed()) return;
+    if (!hasAttachedWindow()) return;
     QJsonObject ev = serializeTasksSnapshot();
     ev[QStringLiteral("kind")] = QStringLiteral("tasks");
     pushStateEvent(ev);
@@ -529,12 +529,12 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             }
         }
         if (DaemonSession* s = findSessionByPaneId(w->paneId)) {
-            if (m_windowClient && !m_windowClient->isClosed() && s->attached) {
+            if (DaemonClient* targetWin = windowForSession(s)) {
                 QJsonObject closeReq{{QStringLiteral("action"), QStringLiteral("pane_close")},
                                      {QStringLiteral("pane_id"), w->paneId}};
                 forwardToWindow(conn, closeReq, callerPane, [conn](const QJsonObject&) {
                     if (conn && !conn->closed()) conn->reply(ipcOk());
-                });
+                }, targetWin);
                 return;
             }
             destroySession(s->id, true);
@@ -575,9 +575,9 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         for (const taskboard::Worker& w : task->workers) {
             DaemonSession* s = findSessionByPaneId(w.paneId);
             if (!s) continue;
-            if (m_windowClient && !m_windowClient->isClosed() && s->attached) {
-                pushStateEvent({{QStringLiteral("kind"), QStringLiteral("close_pane")},
-                                {QStringLiteral("paneId"), w.paneId}});
+            if (DaemonClient* targetWin = windowForSession(s)) {
+                targetWin->sendJson(FrameType::StateEvent, {{QStringLiteral("kind"), QStringLiteral("close_pane")},
+                                                            {QStringLiteral("paneId"), w.paneId}});
             } else {
                 destroySession(s->id, true);
             }
@@ -845,7 +845,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     // With a window attached AND the source pane attached to it, forward the
     // visual split to the window so QML builds the split layout; intercept the
     // response to bind task worker + parentOf state inside cortlandd.
-    if (m_windowClient && !m_windowClient->isClosed() && source->attached) {
+    if (DaemonClient* targetWin = windowForSession(source)) {
         QJsonObject fwd = r;
         fwd[QStringLiteral("action")] = QStringLiteral("pane_split");
         fwd[QStringLiteral("pane_id")] = paneId;
@@ -884,7 +884,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
                 pushTasksState();
             }
             if (cptr && !cptr->closed()) cptr->reply(out);
-        });
+        }, targetWin);
         return;
     }
 
@@ -1117,8 +1117,8 @@ void DaemonServer::handlePaneRead(IpcConnection* conn, const QJsonObject& r, con
         conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: pane_read")));
         return;
     }
-    if (m_windowClient && !m_windowClient->isClosed() && s->attached) {
-        forwardToWindow(conn, r, callerPane);
+    if (DaemonClient* targetWin = windowForSession(s, /*preferSizeOwner=*/true)) {
+        forwardToWindow(conn, r, callerPane, {}, targetWin);
         return;
     }
 
@@ -1171,8 +1171,8 @@ void DaemonServer::handleWaitOutput(IpcConnection* conn, const QJsonObject& r, c
         conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: wait_output")));
         return;
     }
-    if (m_windowClient && !m_windowClient->isClosed() && s->attached) {
-        forwardToWindow(conn, r, callerPane);
+    if (DaemonClient* targetWin = windowForSession(s, /*preferSizeOwner=*/true)) {
+        forwardToWindow(conn, r, callerPane, {}, targetWin);
         return;
     }
 
@@ -1308,6 +1308,12 @@ QJsonObject DaemonServer::serializeHandoffState() const {
     }
     obj[QStringLiteral("outbox")] = outbox;
     if (!m_windowEnv.isEmpty()) obj[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(m_windowEnv);
+    // Step 4b: daemon-owned window state that must survive --takeover.
+    if (!m_remoteApprovalMode.isEmpty()) obj[QStringLiteral("remoteApprovalMode")] = m_remoteApprovalMode;
+    if (!m_remoteSandboxApprovalMode.isEmpty())
+        obj[QStringLiteral("remoteSandboxApprovalMode")] = m_remoteSandboxApprovalMode;
+    if (!m_focusedPaneId.isEmpty()) obj[QStringLiteral("focusedPaneId")] = m_focusedPaneId;
+    if (!m_lastActiveWindowToken.isEmpty()) obj[QStringLiteral("lastActiveWindowToken")] = m_lastActiveWindowToken;
     return obj;
 }
 
@@ -1349,6 +1355,19 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
         QStringList env;
         for (const QJsonValue& v : state.value(QStringLiteral("windowEnv")).toArray()) env << v.toString();
         if (!env.isEmpty()) m_windowEnv = env;
+    }
+    if (!onlyIfEmpty) {
+        // Restore the daemon-owned approval mode before any window reattaches,
+        // so the first reconnecting window cannot overwrite it (Step 4b).
+        const QString mode = state.value(QStringLiteral("remoteApprovalMode")).toString();
+        const QString sbMode = state.value(QStringLiteral("remoteSandboxApprovalMode")).toString();
+        if (!mode.isEmpty()) m_remoteApprovalMode = mode;
+        if (!sbMode.isEmpty()) m_remoteSandboxApprovalMode = sbMode;
+        if (!mode.isEmpty() || !sbMode.isEmpty()) applyConfig();
+        const QString focused = state.value(QStringLiteral("focusedPaneId")).toString();
+        if (!focused.isEmpty()) m_focusedPaneId = focused;
+        const QString lastActive = state.value(QStringLiteral("lastActiveWindowToken")).toString();
+        if (!lastActive.isEmpty()) m_lastActiveWindowToken = lastActive;
     }
 }
 

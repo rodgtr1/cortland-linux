@@ -318,9 +318,10 @@ ApplicationWindow {
     }
 
     // Reopens every unattached cortlandd session (live or exited, bare shell
-    // or not), each in its own tab; never auto-kills orphan sessions.
+    // or not), each in its own tab; never auto-kills orphan sessions. A window
+    // attached alongside others also opens the sessions they have attached.
     function reopenOrphanSessions(claimedSessionIds) {
-        const res = session.reconcileOrphanSessions(claimedSessionIds || [])
+        const res = session.reconcileOrphanSessions(claimedSessionIds || [], "", daemonControl.attachedAlongside)
         const list = res.sessions || []
         if (list.length === 0) return 0
         const hadTabs = tabs.count > 0

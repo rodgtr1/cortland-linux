@@ -84,6 +84,31 @@ private:
     static constexpr qsizetype kMaxOutbox = 32 * 1024 * 1024;
 };
 
+struct PtyAttachment {
+    DaemonClient* client = nullptr;
+    QString windowToken;
+    int cols = 80;
+    int rows = 24;
+    int pixelWidth = 0;
+    int pixelHeight = 0;
+    qint64 lastActiveMs = 0;
+};
+
+struct WindowAttachment {
+    DaemonClient* client = nullptr;
+    QString windowToken;
+    QString windowId;
+    QString label;
+    bool remote = false;
+    qint64 attachedAtMs = 0;
+    qint64 lastActiveMs = 0;
+    QString focusedPaneId;
+    QStringList capabilities;
+    // False between WindowAttach and its WindowAttachAck: the window reads the
+    // ack as its first frame, so no StateEvent may reach it before then.
+    bool acked = true;
+};
+
 struct DaemonSession {
     QString id;
     Pty* pty = nullptr;
@@ -94,7 +119,9 @@ struct DaemonSession {
     // agent_summary and pane_list.
     StreamScanner scanner;
     ReplayBuffer replay;
-    DaemonClient* attached = nullptr;
+    QList<PtyAttachment> attachments;
+    QString sizeOwnerWindowToken;
+    QString handoffSizeOwnerToken;
     QString spawnCwd;
     QJsonObject meta;
     QVariantMap telemetry;
@@ -114,6 +141,13 @@ struct DaemonSession {
 
     explicit DaemonSession(qsizetype replayCap);
     ~DaemonSession();
+
+    bool hasAttachments() const { return !attachments.isEmpty(); }
+    PtyAttachment* findAttachment(DaemonClient* client);
+    const PtyAttachment* findAttachmentConst(DaemonClient* client) const;
+    PtyAttachment* findAttachmentByWindow(const QString& windowToken);
+    const PtyAttachment* findAttachmentByWindowConst(const QString& windowToken) const;
+    bool removeAttachment(DaemonClient* client);
 
     QString paneId() const;
     QString tabId() const;
@@ -155,7 +189,8 @@ public:
     QString controlSocketPath() const { return m_controlSocketPath; }
     QString sandboxControlSocketPath() const { return m_sandboxControlSocketPath; }
     bool ownsControlSocket() const { return m_controlServer != nullptr; }
-    bool hasAttachedWindow() const { return m_windowClient != nullptr; }
+    bool hasAttachedWindow() const;
+    int attachedWindowCount() const { return int(m_windows.size()); }
     ApprovalDesk* approvalDesk() const { return m_approvalDesk; }
     QString buildId() const { return m_buildId; }
     QString lastError() const { return m_lastError; }
@@ -170,6 +205,15 @@ public:
     void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
+    // Step 4b test hooks: a session's effective PTY size and its size owner.
+    QPair<int, int> sessionPtySizeForTest(const QString& sessionId) const {
+        const DaemonSession* s = m_sessions.value(sessionId, nullptr);
+        return s ? qMakePair(s->lastCols, s->lastRows) : qMakePair(0, 0);
+    }
+    QString sessionSizeOwnerForTest(const QString& sessionId) const {
+        const DaemonSession* s = m_sessions.value(sessionId, nullptr);
+        return s ? s->sizeOwnerWindowToken : QString();
+    }
 
 signals:
     void idleTimeout();
@@ -191,6 +235,23 @@ private:
     void onSessionOutput(const QString& sessionId, const QByteArray& data);
     void onSessionExited(const QString& sessionId, int exitCode);
     void destroySession(const QString& sessionId, bool terminateProcess);
+    void detachPtyClient(DaemonClient* client);
+    void promoteSizeOwner(DaemonSession* session, const QString& windowToken, DaemonClient* fallbackClient = nullptr,
+                          bool forceApply = false);
+    void fallbackSizeOwner(DaemonSession* session);
+    void scheduleHandoffSizeOwnerFallback(const QString& sessionId);
+    void pushSessionSize(const DaemonSession* session, bool force = false);
+    void pushWindowList();
+    QJsonArray windowsListJson() const;
+    QString windowLabelForToken(const QString& token) const;
+    WindowAttachment* findWindowByClient(DaemonClient* client);
+    WindowAttachment* findWindowByToken(const QString& token);
+    const WindowAttachment* findWindowByTokenConst(const QString& token) const;
+    DaemonClient* activeWindowClient(bool preferLocal = false) const;
+    DaemonClient* localWindowClient() const;
+    DaemonClient* windowForSession(const DaemonSession* session, bool preferSizeOwner = false) const;
+    QString effectiveApprovalMode() const;
+    QString effectiveSandboxApprovalMode() const;
     void pruneExitedSessions();
     void scheduleExitedPrune();
     void updateIdleTimer();
@@ -209,10 +270,14 @@ private:
     void handleForwardResponse(DaemonClient* client, const QByteArray& payload);
     void handleControlRequest(IpcConnection* conn, const QByteArray& line);
     void forwardToWindow(IpcConnection* conn, const QJsonObject& request, const QString& callerPane,
-                         std::function<void(const QJsonObject&)> onResponse = {});
+                         std::function<void(const QJsonObject&)> onResponse = {},
+                         DaemonClient* targetWindow = nullptr);
     void failPendingForwards(const QString& error, bool noWindow);
+    void failPendingForwardsForWindow(const QString& windowToken, const QString& error, bool noWindow);
     void pushStateEvent(const QJsonObject& event);
     void pushApprovalsChanged();
+    void pushApprovalModeEvent(const QString& changedBy, bool force, DaemonClient* except = nullptr);
+    void pushStateEventExcept(const QJsonObject& event, DaemonClient* except);
     void pushTasksState();
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
@@ -319,6 +384,7 @@ private:
     };
     struct PendingForward {
         QPointer<IpcConnection> connection;
+        QString windowToken;
         std::function<void(const QJsonObject&)> onResponse;
     };
 
@@ -347,12 +413,13 @@ private:
     QSocketNotifier* m_acceptNotifier = nullptr;
     QHash<QString, DaemonSession*> m_sessions;
     QSet<DaemonClient*> m_clients;
-    DaemonClient* m_windowClient = nullptr;
-    QString m_windowToken;
-    QString m_windowId;
-    QString m_windowLabel;
-    bool m_windowRemote = false;
-    qint64 m_windowAttachedAtMs = 0;
+    QList<WindowAttachment> m_windows;
+    QString m_lastActiveWindowToken;
+    QString m_currentApprovalResolverLabel;
+    QString m_notifiedApprovalMode;
+    DaemonClient* m_currentModeChanger = nullptr;
+    bool m_explicitModeChange = false;
+    QString m_notifiedSandboxApprovalMode;
     IpcServer* m_controlServer = nullptr;
     IpcServer* m_sandboxControlServer = nullptr;
     Config* m_config = nullptr;

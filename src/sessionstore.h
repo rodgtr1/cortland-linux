@@ -30,8 +30,12 @@ public:
     // Lists unattached cortlandd sessions not in `claimedSessionIds` and
     // returns descriptors for every one of them (live or exited, bare shell or
     // not) to reopen in new tabs, plus the notice text. Never kills sessions.
+    // With `includeAttached` (a window attached alongside another on a
+    // multi_window daemon, Step 4b), sessions attached in other windows are
+    // listed too.
     Q_INVOKABLE QVariantMap reconcileOrphanSessions(const QStringList& claimedSessionIds = {},
-                                                    const QString& socketPathOverride = {});
+                                                    const QString& socketPathOverride = {},
+                                                    bool includeAttached = false);
     static QString reopenedNoticeText(int count);
     static QString legacyDaemonNoticeText(int sessionCount);
     Q_INVOKABLE static QString quitPromptText(int daemonCount, const QStringList& localProcesses,

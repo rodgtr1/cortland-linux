@@ -30,6 +30,12 @@ class DaemonControlClient : public QObject {
     Q_PROPERTY(bool displaced READ isDisplaced NOTIFY displacedChanged)
     Q_PROPERTY(QString displacedByLabel READ displacedByLabel NOTIFY displacedChanged)
     Q_PROPERTY(bool displacedByRemote READ displacedByRemote NOTIFY displacedChanged)
+    // The approval mode the attached remote cortlandd enforces (Step 4b);
+    // empty when unknown (local daemon, or a daemon without multi_window).
+    Q_PROPERTY(QString hostApprovalMode READ hostApprovalMode NOTIFY hostApprovalModeChanged)
+    // Attached side by side with other windows (multiAttach on a daemon that
+    // advertises multi_window).
+    Q_PROPERTY(bool attachedAlongside READ attachedAlongside NOTIFY takeoverStateChanged)
 public:
     explicit DaemonControlClient(QObject* parent = nullptr);
     ~DaemonControlClient() override;
@@ -55,6 +61,13 @@ public:
     bool ownsControlSocket() const { return m_ownsControlSocket; }
     bool alreadyAttached() const { return m_alreadyAttached; }
     bool supportsTakeover() const { return m_supportsTakeover; }
+    bool supportsMultiAttach() const { return m_supportsMultiAttach; }
+    // Step 4b: attach alongside an already attached window instead of being
+    // rejected (sends multiAttach: true on WindowAttach and every reconnect).
+    void setMultiAttach(bool on) { m_multiAttach = on; }
+    bool multiAttach() const { return m_multiAttach; }
+    QString hostApprovalMode() const { return m_hostApprovalMode; }
+    bool attachedAlongside() const { return m_multiAttach && m_attached && hasCapability(QStringLiteral("multi_window")); }
     QJsonObject attachedWindow() const { return m_attachedWindow; }
     QString conflictWindowLabel() const;
     bool displacedPrevious() const { return m_displacedPrevious; }
@@ -112,7 +125,12 @@ public:
     // approval-mode-sandbox) to send on remote WindowAttach / reconnect.
     // When already attached in remote mode, immediately pushes an
     // approval_mode WindowUpdate.
-    void setApprovalMode(const QString& mode, const QString& sandboxMode = {});
+    // `force` sends the update even when the modes are unchanged (an explicit
+    // pick that matches this window's stored mode but not the host's).
+    void setApprovalMode(const QString& mode, const QString& sandboxMode = {}, bool force = false);
+    // From the UI: the user explicitly picked `mode`. Emits
+    // approvalModeRequested so the owner can compute the sandbox mode.
+    Q_INVOKABLE void requestApprovalMode(const QString& mode);
     QString approvalMode() const { return m_approvalMode; }
     QString sandboxApprovalMode() const { return m_sandboxApprovalMode; }
     // Optional provider returning {tasks: [...], parentOf: {...}} for migrating
@@ -132,6 +150,8 @@ signals:
     void displacedChanged();
     void takeoverStateChanged();
     void takeoverFinished(bool ok, const QString& previousLabel, bool wasDisplaced);
+    void hostApprovalModeChanged(const QString& mode, const QString& changedBy);
+    void approvalModeRequested(const QString& mode);
 
 private:
     bool attachInternal(const QString& daemonSocketPath, const QString& controlSocketPath, bool sessionAutoApprove,
@@ -146,12 +166,20 @@ private:
     void closeSocket();
     void beginReconnect();
     void attemptReconnect();
+    void afterAttach();
+    void sendApprovalModeUpdate();
+    void setHostApprovalMode(const QString& mode, const QString& changedBy);
 
     int m_fd = -1;
     bool m_attached = false;
     bool m_ownsControlSocket = false;
     bool m_alreadyAttached = false;
     bool m_supportsTakeover = false;
+    bool m_supportsMultiAttach = false;
+    bool m_multiAttach = false;
+    bool m_everAttached = false;
+    bool m_approvalModeDirty = false;
+    QString m_hostApprovalMode;
     bool m_displacedPrevious = false;
     bool m_pendingTakeover = false;
     bool m_takeoverInFlight = false;
