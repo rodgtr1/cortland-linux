@@ -10,6 +10,9 @@
 #include <QSaveFile>
 #include <QTimeZone>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace taskboard {
 
 namespace {
@@ -83,6 +86,15 @@ bool createNew(const QString& path, const QString& contents, QString* error) {
 }
 
 bool save(const QString& path, const QString& contents, QString* error) {
+    // QSaveFile follows a symlink and writes where it points: a task file
+    // swapped for a link to ~/.bashrc must not be written through. Only an
+    // existing regular file of ours is replaced (lstat: links not followed).
+    struct stat st {};
+    if (::lstat(QFile::encodeName(path).constData(), &st) == 0 &&
+        (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid())) {
+        if (error) *error = QStringLiteral("Refusing to write %1: not a regular file of this user").arg(path);
+        return false;
+    }
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
         if (error) *error = QStringLiteral("Couldn't write %1").arg(path);

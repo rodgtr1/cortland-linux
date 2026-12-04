@@ -130,7 +130,12 @@ const char* const kWorkspaceConfig[] = {".mcp.json", ".envrc"};
 // commands), read-only. A missing one is created empty first
 // (ensureProtectedPlaceholders; git doesn't see empty folders), or the
 // sandbox could create it with hooks in it.
-const char* const kWorkspaceConfigDirs[] = {".claude", ".codex", ".gemini", ".agents", ".pi"};
+// .cortland holds the task files Cortland itself writes (tasks/<id>.md): a
+// sandboxed agent must not plant a symlink or a forged task there.
+const char* const kWorkspaceConfigDirs[] = {".claude", ".codex", ".gemini", ".agents", ".pi", ".cortland"};
+// Inside those, what an agent is asked to write itself: handoff documents
+// (handoff.cpp). Writable again, with a stand-in like the folders above.
+const char* const kWorkspaceWritableDirs[] = {".cortland/handoffs"};
 
 // The environment kept inside (envToUnset).
 const char* const kEnvKeep[] = {
@@ -392,6 +397,12 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         }
         for (const char* rel : kWorkspaceConfig) m.protect(workspace + '/' + QLatin1String(rel));
         for (const char* rel : kWorkspaceConfigDirs) m.protect(workspace + '/' + QLatin1String(rel));
+        for (const char* rel : kWorkspaceWritableDirs) {
+            // Only a real folder in a real .cortland: a symlink on the way
+            // would mount wherever it points read-write.
+            const QString dir = workspace + '/' + QLatin1String(rel);
+            if (!QFileInfo(dir).isSymLink() && !QFileInfo(QFileInfo(dir).path()).isSymLink()) m.add(dir, true);
+        }
     }
     if (mounted && !opts.gitCommonDir.isEmpty() && !within(home, QDir::cleanPath(opts.gitCommonDir))) {
         const QString common = QDir::cleanPath(opts.gitCommonDir);
@@ -471,6 +482,7 @@ QStringList ensureProtectedPlaceholders(const Options& opts) {
     const QString workspace = QDir::cleanPath(opts.workspaceRoot);
     if (mountsWorkspace(workspace, home)) {
         for (const char* rel : kWorkspaceConfigDirs) make(workspace + '/' + QLatin1String(rel), nullptr);
+        for (const char* rel : kWorkspaceWritableDirs) make(workspace + '/' + QLatin1String(rel), nullptr);
         // Git's hooks folder, so a hook can't be added by creating it, and its
         // worktree list, so a worktree can't be registered somewhere else.
         for (const QString& gitDir : {QFileInfo(workspace + "/.git").isDir() ? workspace + "/.git" : QString(),

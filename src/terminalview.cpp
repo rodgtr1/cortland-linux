@@ -347,6 +347,9 @@ bool TerminalView::hasRunningProcess() const {
 }
 
 bool TerminalView::isBusySession() const {
+    // Still connecting or attaching: what the session is doing is unknown, so
+    // keep it (and the saved session id) rather than close it on quit.
+    if (m_connecting && m_pty && m_pty->isDaemonBacked()) return true;
     if (!m_running || !m_pty) return false;
     if (!m_argv.isEmpty() || !m_command.isEmpty()) return true;
     return hasRunningProcess();
@@ -593,7 +596,10 @@ void TerminalView::setSizeOverride(int cols, int rows, const QString& badge) {
 void TerminalView::attachBackend(PtyBackend* backend) {
     if (m_pty) {
         m_pty->disconnect(this);
-        delete m_pty;
+        // Often called from inside the old backend's own signal (startFailed,
+        // attachFailed): deleting it now would free the sender, and the error
+        // string the signal passed by reference, under its feet.
+        m_pty->deleteLater();
     }
     m_pty = backend;
     if (!m_pty) return;
@@ -658,7 +664,9 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     emit gridChanged();
 }
 
-void TerminalView::onDaemonAttachFailed(DaemonPty* daemon, const QString& targetSid, const QString& err) {
+// err arrives by value: the signal passes DaemonPty::m_lastError by
+// reference, and attachBackend() below lets go of that DaemonPty.
+void TerminalView::onDaemonAttachFailed(DaemonPty* daemon, const QString& targetSid, QString err) {
     if (m_pty != daemon) return;
     m_connecting = false;
     const QString reason = err.isEmpty()
@@ -694,7 +702,7 @@ void TerminalView::onDaemonStarted(DaemonPty* daemon) {
         sessionrecall::ledger::record(m_argv, dir.isEmpty() ? QDir::homePath() : dir);
 }
 
-void TerminalView::onDaemonStartFailed(DaemonPty* daemon, const QString& err) {
+void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
     if (m_pty != daemon) return;
     m_connecting = false;
     const bool isLegacy = daemon->legacyDaemon();

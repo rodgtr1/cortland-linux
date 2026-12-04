@@ -21,6 +21,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -29,7 +30,10 @@
 namespace cortlandd {
 namespace {
 
-bool isSocketAlive(const QString& path) {
+// A socket path is stale only when nothing answers it at all. A full backlog
+// (EAGAIN), a slow accept or any other error means a daemon may still own it,
+// and unlinking it would cut that daemon off from every new client.
+bool isSocketStale(const QString& path) {
     const QByteArray encoded = QFile::encodeName(path);
     sockaddr_un addr{};
     if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) return false;
@@ -40,7 +44,112 @@ bool isSocketAlive(const QString& path) {
     const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
     const int err = errno;
     ::close(fd);
-    return rc == 0 || err == EINPROGRESS;
+    return rc < 0 && (err == ECONNREFUSED || err == ENOENT);
+}
+
+// The socket directory must be ours alone: not a symlink, owned by this uid,
+// and writable by nobody else (or anyone could unlink and rebind the socket).
+// A directory we create here gets 0700; an existing one is never chmodded,
+// so a socket placed straight in /tmp is refused instead of loosening /tmp.
+bool ensurePrivateSocketDir(const QString& dir, QString& error) {
+    const QByteArray encoded = QFile::encodeName(dir);
+    struct stat st {};
+    const bool existed = ::lstat(encoded.constData(), &st) == 0;
+    if (!existed) {
+        if (!QDir().mkpath(dir)) {
+            error = QStringLiteral("cannot create socket directory: %1").arg(dir);
+            return false;
+        }
+        if (::chmod(encoded.constData(), 0700) != 0) {
+            error = QStringLiteral("cannot chmod socket directory %1: %2")
+                        .arg(dir, QString::fromLocal8Bit(std::strerror(errno)));
+            return false;
+        }
+        if (::lstat(encoded.constData(), &st) != 0) {
+            error = QStringLiteral("cannot stat socket directory: %1").arg(dir);
+            return false;
+        }
+    }
+    if (S_ISLNK(st.st_mode)) {
+        error = QStringLiteral("refusing socket directory %1: it is a symlink").arg(dir);
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        error = QStringLiteral("refusing socket directory %1: not a directory").arg(dir);
+        return false;
+    }
+    if (st.st_uid != ::geteuid()) {
+        error = QStringLiteral("refusing socket directory %1: owned by uid %2, not %3")
+                    .arg(dir)
+                    .arg(quint64(st.st_uid))
+                    .arg(quint64(::geteuid()));
+        return false;
+    }
+    if (st.st_mode & (S_IWGRP | S_IWOTH)) {
+        error = QStringLiteral("refusing socket directory %1: writable by other users (mode %2)")
+                    .arg(dir)
+                    .arg(QString::number(st.st_mode & 07777, 8));
+        return false;
+    }
+    return true;
+}
+
+// Holds an exclusive flock on <socket>.lock so two daemons starting at once
+// cannot both decide the socket is stale, unlink it, and bind.
+class SocketPathLock {
+public:
+    explicit SocketPathLock(const QString& socketPath) {
+        const QByteArray lockPath = QFile::encodeName(socketPath + QStringLiteral(".lock"));
+        m_fd = ::open(lockPath.constData(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (m_fd >= 0) {
+            while (::flock(m_fd, LOCK_EX) < 0 && errno == EINTR) {}
+        }
+    }
+    ~SocketPathLock() {
+        if (m_fd >= 0) ::close(m_fd);  // releases the flock
+    }
+    SocketPathLock(const SocketPathLock&) = delete;
+    SocketPathLock& operator=(const SocketPathLock&) = delete;
+
+private:
+    int m_fd = -1;
+};
+
+// Binds and listens on `path` (which must not exist). Returns the fd or -1.
+int bindListeningSocket(const QString& path, QString& error) {
+    const QByteArray encoded = QFile::encodeName(path);
+    sockaddr_un addr{};
+    if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) {
+        error = QStringLiteral("socket path exceeds AF_UNIX limit (%1 bytes)").arg(encoded.size());
+        return -1;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        error = QStringLiteral("socket() failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
+
+    const mode_t oldMask = ::umask(0077);
+    const int bindRc = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int bindErr = errno;
+    ::umask(oldMask);
+    if (bindRc < 0) {
+        ::close(fd);
+        error = QStringLiteral("bind(%1) failed: %2").arg(path, QString::fromLocal8Bit(std::strerror(bindErr)));
+        return -1;
+    }
+    ::chmod(encoded.constData(), 0600);
+
+    if (::listen(fd, 64) < 0) {
+        const int listenErr = errno;
+        ::close(fd);
+        ::unlink(encoded.constData());
+        error = QStringLiteral("listen() failed: %1").arg(QString::fromLocal8Bit(std::strerror(listenErr)));
+        return -1;
+    }
+    return fd;
 }
 
 } // namespace
@@ -366,13 +475,8 @@ DaemonServer::~DaemonServer() {
 
 bool DaemonServer::listen() {
     if (m_listenFd >= 0) return true;
-    const QFileInfo fi(m_socketPath);
-    const QString parentDir = fi.absolutePath();
-    if (!QDir().mkpath(parentDir)) {
-        m_lastError = QStringLiteral("cannot create socket directory: %1").arg(parentDir);
-        return false;
-    }
-    ::chmod(QFile::encodeName(parentDir).constData(), 0700);
+    const QString parentDir = QFileInfo(m_socketPath).absolutePath();
+    if (!ensurePrivateSocketDir(parentDir, m_lastError)) return false;
 
     const QByteArray encoded = QFile::encodeName(m_socketPath);
     sockaddr_un addr{};
@@ -381,41 +485,24 @@ bool DaemonServer::listen() {
         return false;
     }
 
-    if (QFileInfo::exists(m_socketPath)) {
-        if (isSocketAlive(m_socketPath)) {
-            m_lastError = QStringLiteral("cortlandd is already listening on %1").arg(m_socketPath);
-            return false;
+    int fd = -1;
+    {
+        const SocketPathLock lock(m_socketPath);
+        struct stat st {};
+        if (::lstat(encoded.constData(), &st) == 0) {
+            if (!isSocketStale(m_socketPath)) {
+                m_lastError = QStringLiteral("cortlandd is already listening on %1").arg(m_socketPath);
+                return false;
+            }
+            ::unlink(encoded.constData());
         }
-        ::unlink(encoded.constData());
+        fd = bindListeningSocket(m_socketPath, m_lastError);
     }
+    if (fd < 0) return false;
+    return finishListen(fd);
+}
 
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        m_lastError = QStringLiteral("socket() failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
-        return false;
-    }
-    addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path, encoded.constData(), size_t(encoded.size()));
-
-    const mode_t oldMask = ::umask(0077);
-    const int bindRc = ::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-    const int bindErr = errno;
-    ::umask(oldMask);
-    if (bindRc < 0) {
-        ::close(fd);
-        m_lastError = QStringLiteral("bind(%1) failed: %2").arg(m_socketPath, QString::fromLocal8Bit(std::strerror(bindErr)));
-        return false;
-    }
-    ::chmod(encoded.constData(), 0600);
-
-    if (::listen(fd, 64) < 0) {
-        const int listenErr = errno;
-        ::close(fd);
-        ::unlink(encoded.constData());
-        m_lastError = QStringLiteral("listen() failed: %1").arg(QString::fromLocal8Bit(std::strerror(listenErr)));
-        return false;
-    }
-
+bool DaemonServer::finishListen(int fd) {
     m_listenFd = fd;
     m_acceptNotifier = new QSocketNotifier(m_listenFd, QSocketNotifier::Read, this);
     connect(m_acceptNotifier, &QSocketNotifier::activated, this, &DaemonServer::onAccept);
@@ -431,8 +518,19 @@ bool DaemonServer::listen() {
     return true;
 }
 
+// After a takeover that could not bind the socket path, the adopted sessions
+// stay alive here and the daemon keeps trying until the path frees up.
+void DaemonServer::retryListenLater() {
+    QTimer::singleShot(500, this, [this] {
+        if (m_listenFd >= 0) return;
+        if (!listen()) retryListenLater();
+    });
+}
+
 bool DaemonServer::takeoverAndListen() {
     m_takeoverNoOp = false;
+    const QString parentDir = QFileInfo(m_socketPath).absolutePath();
+    if (!ensurePrivateSocketDir(parentDir, m_lastError)) return false;
     const QByteArray encoded = QFile::encodeName(m_socketPath);
     sockaddr_un addr{};
     if (encoded.size() >= qsizetype(sizeof(addr.sun_path))) {
@@ -455,6 +553,12 @@ bool DaemonServer::takeoverAndListen() {
         }
         m_lastError = QStringLiteral("takeover connect(%1) failed: %2")
                           .arg(m_socketPath, QString::fromLocal8Bit(std::strerror(err)));
+        logMessage(QStringLiteral("cortlandd"), m_lastError);
+        return false;
+    }
+    if (!peerUidMatches(fd)) {
+        ::close(fd);
+        m_lastError = QStringLiteral("takeover refused: %1 is served by another user").arg(m_socketPath);
         logMessage(QStringLiteral("cortlandd"), m_lastError);
         return false;
     }
@@ -496,11 +600,28 @@ bool DaemonServer::takeoverAndListen() {
         }
     };
 
+    // The new listener is bound at a private temp path before the commit and
+    // renamed over the real path once the old daemon lets go, so the swap is
+    // atomic and a failure to bind is found while the old daemon still owns
+    // every session.
+    const QString tempSocketPath =
+        QDir(parentDir).filePath(QStringLiteral(".takeover-%1.sock").arg(quint64(::getpid())));
+    const QByteArray tempEncoded = QFile::encodeName(tempSocketPath);
+    int tempListenFd = -1;
+    auto dropTempListener = [&] {
+        if (tempListenFd >= 0) {
+            ::close(tempListenFd);
+            tempListenFd = -1;
+            ::unlink(tempEncoded.constData());
+        }
+    };
+
     auto fail = [&](const QString& reason) -> bool {
         m_lastError = reason;
         logMessage(QStringLiteral("cortlandd"), QStringLiteral("takeover failed: %1").arg(reason));
         ::close(fd);
         closeStagedFds();
+        dropTempListener();
         return false;
     };
 
@@ -611,6 +732,13 @@ bool DaemonServer::takeoverAndListen() {
     }
     if (endFrame.type != FrameType::HandoffEnd) return fail(QStringLiteral("did not receive HandoffEnd"));
 
+    ::unlink(tempEncoded.constData());
+    {
+        QString bindErr;
+        tempListenFd = bindListeningSocket(tempSocketPath, bindErr);
+        if (tempListenFd < 0) return fail(QStringLiteral("cannot bind takeover socket: %1").arg(bindErr));
+    }
+
     // 4. Commit: old daemon will unlink m_socketPath, release all PTYs, and reply HandoffAck.
     const QByteArray commit = encodeFrame(FrameType::HandoffCommit);
     if (!writeAllFd(fd, commit.constData(), commit.size(), 5000))
@@ -624,19 +752,39 @@ bool DaemonServer::takeoverAndListen() {
         return fail(commitObj.value(QStringLiteral("error")).toString(QStringLiteral("HandoffCommit rejected")));
     ::close(fd);
 
-    // 5. Bind the socket path immediately (old daemon already unlinked it before HandoffAck).
+    if (m_afterCommitHook) m_afterCommitHook();
+
+    // 5. Move the listener we already bound onto the socket path. rename() is
+    //    atomic and replaces whatever is there, so no other process can slip
+    //    in between the old daemon's unlink and our bind. From here on the
+    //    sessions are ours: whatever happens, they are adopted, never closed.
     bool bound = false;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-        if (listen()) {
-            bound = true;
-            break;
+    {
+        const SocketPathLock lock(m_socketPath);
+        if (::rename(tempEncoded.constData(), encoded.constData()) == 0) {
+            const int listenFd = tempListenFd;
+            tempListenFd = -1;
+            bound = finishListen(listenFd);
+        } else {
+            logMessage(QStringLiteral("cortlandd"),
+                       QStringLiteral("takeover rename onto %1 failed: %2")
+                           .arg(m_socketPath, QString::fromLocal8Bit(std::strerror(errno))));
         }
-        ::usleep(10000);
     }
     if (!bound) {
-        closeStagedFds();
-        logMessage(QStringLiteral("cortlandd"), QStringLiteral("takeover listen failed: %1").arg(m_lastError));
-        return false;
+        dropTempListener();
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (listen()) {
+                bound = true;
+                break;
+            }
+            ::usleep(10000);
+        }
+    }
+    if (!bound) {
+        logMessage(QStringLiteral("cortlandd"),
+                   QStringLiteral("takeover listen failed: %1; keeping adopted sessions and retrying").arg(m_lastError));
+        retryListenLater();
     }
 
     // 6. Activate all adopted sessions.

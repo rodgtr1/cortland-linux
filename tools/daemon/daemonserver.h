@@ -206,6 +206,10 @@ public:
     void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
+    // Runs inside takeoverAndListen() right after the old daemon acknowledged
+    // HandoffCommit, before the new one owns the socket path.
+    void setAfterHandoffCommitHookForTest(std::function<void()> hook) { m_afterCommitHook = std::move(hook); }
+    bool isListening() const { return m_listenFd >= 0; }
     // Step 4b test hooks: a session's effective PTY size and its size owner.
     QPair<int, int> sessionPtySizeForTest(const QString& sessionId) const {
         const DaemonSession* s = m_sessions.value(sessionId, nullptr);
@@ -222,6 +226,8 @@ signals:
 
 private:
     void onAccept();
+    bool finishListen(int fd);
+    void retryListenLater();
     void onFrame(DaemonClient* client, Frame frame);
     void onClientDisconnected(DaemonClient* client);
     void handleHello(DaemonClient* client, const QByteArray& payload);
@@ -412,6 +418,7 @@ private:
     uint32_t m_protocolVersion = kProtocolVersion;
     QString m_buildId = cortlandd::buildId();
     int m_listenFd = -1;
+    std::function<void()> m_afterCommitHook;
     bool m_handoffInProgress = false;
     bool m_takeoverNoOp = false;
     bool m_rejectWindowAttach = false;

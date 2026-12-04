@@ -24,6 +24,16 @@ QString shellQuote(const QString& s) {
     return QLatin1Char('\'') + q + QLatin1Char('\'');
 }
 
+// ssh hands the remote command to the user's login shell, which may be fish
+// or csh rather than a POSIX sh, and csh refuses a newline inside quotes. So
+// every script runs as `sh -c` on a one-line argument made only of characters
+// every shell treats literally inside single quotes: sh decodes the script
+// from base64 and evals it. stdin is left alone (install streams the tarball).
+QString wrapForPosixShell(const QString& script) {
+    const QString b64 = QString::fromLatin1(script.toUtf8().toBase64());
+    return QStringLiteral("sh -c 'eval \"$(printf %s %1 | base64 -d)\"'").arg(b64);
+}
+
 QString parseVersionLine(const QString& line) {
     const QString trimmed = line.trimmed();
     if (trimmed.isEmpty()) return {};
@@ -253,8 +263,9 @@ RemoteInstaller::SshExecResult RemoteInstaller::runSsh(const QString& host, cons
         r.error = QStringLiteral("Invalid remote host name: %1").arg(host);
         return r;
     }
+    const QString wrappedCmd = wrapForPosixShell(remoteCmd);
     if (m_sshExec) {
-        return m_sshExec(host, remoteCmd, stdinData, timeoutMs);
+        return m_sshExec(host, wrappedCmd, stdinData, timeoutMs);
     }
 
     const QString sshOverride = qEnvironmentVariable("CORTLAND_REMOTE_SSH_BIN");
@@ -267,7 +278,7 @@ RemoteInstaller::SshExecResult RemoteInstaller::runSsh(const QString& host, cons
         QStringLiteral("ConnectTimeout=10"),
         QStringLiteral("--"),
         host,
-        remoteCmd,
+        wrappedCmd,
     };
 
     QProcess proc;

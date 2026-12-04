@@ -380,6 +380,16 @@ inline bool decodeExited(const QByteArray& payload, int& exitCode) {
     return true;
 }
 
+// True when the process on the other end of the connected Unix socket `fd`
+// runs as `uid` (SO_PEERCRED). Clients use it to refuse a socket some other
+// user bound at a path they expected to be cortlandd's.
+inline bool peerUidMatches(int fd, uid_t uid = ::getuid()) {
+    struct ucred cred{};
+    socklen_t len = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || len != sizeof(cred)) return false;
+    return cred.uid == uid;
+}
+
 inline QString defaultControlSocketPath(const QString& socketEnv = qEnvironmentVariable("CORTLAND_SOCKET_PATH")) {
     if (!socketEnv.isEmpty()) return socketEnv;
     return QDir::cleanPath(QDir::homePath() + QStringLiteral("/.config/cortland/cortland.sock"));
@@ -425,7 +435,11 @@ inline QString resolveSocketPath(const QString& controlSocketPath = {},
             QCryptographicHash::hash(QFile::encodeName(normalize(controlSocketPath)), QCryptographicHash::Sha256)
                 .toHex()
                 .left(12);
-        return QStringLiteral("/tmp/cortlandd-%1.sock").arg(QString::fromLatin1(hash));
+        // Under the per-user 0700 directory, never loose in /tmp where another
+        // user could bind the name first.
+        return QStringLiteral("/tmp/cortland-%1/cortlandd-%2.sock")
+            .arg(quint64(::getuid()))
+            .arg(QString::fromLatin1(hash));
     }
     return defaultSocketPath(daemonSocketEnv, xdgRuntimeDir);
 }

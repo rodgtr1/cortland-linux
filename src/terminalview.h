@@ -345,9 +345,9 @@ private:
     void start();
     void attachBackend(PtyBackend* backend);
     void onDaemonStarted(class DaemonPty* daemon);
-    void onDaemonStartFailed(class DaemonPty* daemon, const QString& err);
+    void onDaemonStartFailed(class DaemonPty* daemon, QString err);
     void onDaemonAttached(class DaemonPty* daemon);
-    void onDaemonAttachFailed(class DaemonPty* daemon, const QString& targetSid, const QString& err);
+    void onDaemonAttachFailed(class DaemonPty* daemon, const QString& targetSid, QString err);
     void startAtFallbackSize();
     void handleOutput(const QByteArray& data);
     void userInput(const QByteArray& bytes);
