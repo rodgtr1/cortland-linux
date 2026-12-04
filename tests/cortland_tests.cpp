@@ -54,6 +54,8 @@
 #include "singleinstance.h"
 #include "sessioncosts.h"
 #include "barstatus.h"
+#include "multiwindow.h"
+#include "sizeclaim.h"
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -4489,6 +4491,322 @@ private slots:
                 QMutexLocker lk(&inputMutex);
                 return receivedInput.contains("R") && receivedInput.contains("$y");
             }()), 3000);
+        }
+    }
+
+    // --- Step 4c: several windows ------------------------------------------------
+
+    void multiWindowListExcludesSelfAndIsEmptyAlone() {
+        MultiWindowState mw;
+        QSignalSpy changed(&mw, &MultiWindowState::windowsChanged);
+        mw.setSelf(QStringLiteral("w1"), QStringLiteral("desk (local)"));
+        // A lone window: nothing to show.
+        mw.applySnapshot({{QStringLiteral("windows"),
+                           QJsonArray{QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w1")},
+                                                  {QStringLiteral("label"), QStringLiteral("desk (local)")}}}}});
+        QCOMPARE(mw.otherWindowCount(), 0);
+        QVERIFY(mw.windowsSummary().isEmpty());
+        QVERIFY(mw.windowsTooltip().isEmpty());
+        QCOMPARE(changed.count(), 0);
+
+        // Another window with the same label is still another window.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("window_list")},
+                            {QStringLiteral("windows"),
+                             QJsonArray{QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w1")},
+                                                    {QStringLiteral("label"), QStringLiteral("desk (local)")}},
+                                        QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w2")},
+                                                    {QStringLiteral("label"), QStringLiteral("desk (local)")},
+                                                    {QStringLiteral("active"), true}},
+                                        QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w3")},
+                                                    {QStringLiteral("label"), QStringLiteral("laptop (remote)")},
+                                                    {QStringLiteral("remote"), true}}}}});
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(mw.otherWindowCount(), 2);
+        QCOMPARE(mw.windowsSummary(), QStringLiteral("3 windows"));
+        QCOMPARE(mw.windowsTooltip(),
+                 QStringLiteral("Also attached:\ndesk (local) (last active)\nlaptop (remote)"));
+
+        // The same list again changes nothing; a window leaving does.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("window_list")},
+                            {QStringLiteral("windows"),
+                             QJsonArray{QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w1")},
+                                                    {QStringLiteral("label"), QStringLiteral("desk (local)")}},
+                                        QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w2")},
+                                                    {QStringLiteral("label"), QStringLiteral("desk (local)")},
+                                                    {QStringLiteral("active"), true}},
+                                        QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w3")},
+                                                    {QStringLiteral("label"), QStringLiteral("laptop (remote)")},
+                                                    {QStringLiteral("remote"), true}}}}});
+        QCOMPARE(changed.count(), 1);
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("window_list")},
+                            {QStringLiteral("windows"),
+                             QJsonArray{QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w1")},
+                                                    {QStringLiteral("label"), QStringLiteral("desk (local)")}}}}});
+        QCOMPARE(mw.otherWindowCount(), 0);
+        QVERIFY(mw.windowsSummary().isEmpty());
+
+        // Displaced: everything goes.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("window_list")},
+                            {QStringLiteral("windows"),
+                             QJsonArray{QJsonObject{{QStringLiteral("windowId"), QStringLiteral("w9")},
+                                                    {QStringLiteral("label"), QStringLiteral("x")}}}}});
+        QCOMPARE(mw.otherWindowCount(), 1);
+        mw.clear();
+        QCOMPARE(mw.otherWindowCount(), 0);
+    }
+
+    void multiWindowListsSessionsOpenedElsewhere() {
+        MultiWindowState mw;
+        mw.setSelf(QStringLiteral("w1"), QStringLiteral("desk (local)"));
+        QStringList openHere{QStringLiteral("s-here")};
+        mw.setOpenHereCheck([&openHere](const QString& sid) { return openHere.contains(sid); });
+        QSignalSpy changed(&mw, &MultiWindowState::openedElsewhereChanged);
+
+        // Already open here (this window spawned it): not listed.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s-here")},
+                            {QStringLiteral("paneId"), QStringLiteral("p0")}});
+        QCOMPARE(changed.count(), 0);
+
+        mw.applyStateEvent(
+            {{QStringLiteral("kind"), QStringLiteral("session_opened")},
+             {QStringLiteral("sessionId"), QStringLiteral("s1")},
+             {QStringLiteral("paneId"), QStringLiteral("p1")},
+             {QStringLiteral("meta"),
+              QJsonObject{{QStringLiteral("paneId"), QStringLiteral("p1")},
+                          {QStringLiteral("cwd"), QStringLiteral("/work/cortland")},
+                          {QStringLiteral("argv"), QJsonArray{QStringLiteral("/usr/bin/claude"), QStringLiteral("--model")}},
+                          {QStringLiteral("sandbox"), true},
+                          {QStringLiteral("sandboxAllowNetwork"), false},
+                          {QStringLiteral("sandboxRoot"), QStringLiteral("/work/cortland")},
+                          {QStringLiteral("sandboxGitCommonDir"), QStringLiteral("/work/cortland/.git")}}}});
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s2")},
+                            {QStringLiteral("paneId"), QStringLiteral("p2")},
+                            {QStringLiteral("meta"), QJsonObject{{QStringLiteral("cwd"), QStringLiteral("/home/me/src")}}}});
+        // A repeat is ignored.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s2")},
+                            {QStringLiteral("paneId"), QStringLiteral("p2")}});
+        QCOMPARE(changed.count(), 2);
+        QVariantList listed = mw.openedElsewhere();
+        QCOMPARE(listed.size(), 2);
+        const QVariantMap first = listed.at(0).toMap();
+        QCOMPARE(first.value(QStringLiteral("sessionId")).toString(), QStringLiteral("s1"));
+        QCOMPARE(first.value(QStringLiteral("paneId")).toString(), QStringLiteral("p1"));
+        QCOMPARE(first.value(QStringLiteral("label")).toString(), QStringLiteral("claude"));
+        QCOMPARE(first.value(QStringLiteral("argv")).toStringList(),
+                 (QStringList{QStringLiteral("/usr/bin/claude"), QStringLiteral("--model")}));
+        const QVariantMap sandbox = first.value(QStringLiteral("sandbox")).toMap();
+        QCOMPARE(sandbox.value(QStringLiteral("sandbox")).toBool(), true);
+        QCOMPARE(sandbox.value(QStringLiteral("sandboxNetwork")).toBool(), false);
+        QCOMPARE(sandbox.value(QStringLiteral("confine")).toMap().value(QStringLiteral("root")).toString(),
+                 QStringLiteral("/work/cortland"));
+        QCOMPARE(listed.at(1).toMap().value(QStringLiteral("label")).toString(), QStringLiteral("src"));
+
+        // Renaming the pane in the other window relabels it.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("pane_renamed")},
+                            {QStringLiteral("paneId"), QStringLiteral("p2")},
+                            {QStringLiteral("name"), QStringLiteral("server")}});
+        QCOMPARE(mw.openedElsewhere().at(1).toMap().value(QStringLiteral("label")).toString(), QStringLiteral("server"));
+
+        // Opened here by request: taken off the list.
+        const QVariantMap taken = mw.takeOpenedElsewhere(QStringLiteral("s1"));
+        QCOMPARE(taken.value(QStringLiteral("sessionId")).toString(), QStringLiteral("s1"));
+        QVERIFY(mw.takeOpenedElsewhere(QStringLiteral("s1")).isEmpty());
+        QCOMPARE(mw.openedElsewhere().size(), 1);
+
+        // Opened here some other way (a reconnect): hidden from the list.
+        openHere << QStringLiteral("s2");
+        QCOMPARE(mw.openedElsewhere().size(), 0);
+        openHere.removeAll(QStringLiteral("s2"));
+
+        // Closed everywhere: gone.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s2")}});
+        QCOMPARE(mw.openedElsewhere().size(), 0);
+
+        // A reattach snapshot drops sessions the daemon no longer has.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s3")}});
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s4")}});
+        mw.applySnapshot({{QStringLiteral("sessions"),
+                           QJsonObject{{QStringLiteral("s4"), QJsonObject{{QStringLiteral("sessionId"), QStringLiteral("s4")}}}}}});
+        QCOMPARE(mw.openedElsewhere().size(), 1);
+        QCOMPARE(mw.openedElsewhere().first().toMap().value(QStringLiteral("sessionId")).toString(), QStringLiteral("s4"));
+        QCOMPARE(mw.openedElsewhere().first().toMap().value(QStringLiteral("label")).toString(), QStringLiteral("Terminal"));
+    }
+
+    void multiWindowSessionSizeOwnership() {
+        MultiWindowState mw;
+        mw.setSelf(QStringLiteral("w1"), QStringLiteral("desk (local)"));
+        QVERIFY(!mw.foreignSize(QStringLiteral("s1")).has_value());
+
+        // Another window (same label, other id) owns it: this window clips.
+        QCOMPARE(mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_size")},
+                                     {QStringLiteral("sessionId"), QStringLiteral("s1")},
+                                     {QStringLiteral("cols"), 120},
+                                     {QStringLiteral("rows"), 40},
+                                     {QStringLiteral("ownerLabel"), QStringLiteral("desk (local)")},
+                                     {QStringLiteral("ownerWindowId"), QStringLiteral("w2")}}),
+                 QStringLiteral("s1"));
+        auto size = mw.foreignSize(QStringLiteral("s1"));
+        QVERIFY(size.has_value());
+        QCOMPARE(size->cols, 120);
+        QCOMPARE(size->rows, 40);
+        QCOMPARE(MultiWindowState::sizeBadgeText(*size), QStringLiteral("120x40, sized by desk (local)"));
+
+        // This window owns it: nothing imposed.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_size")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s1")},
+                            {QStringLiteral("cols"), 80},
+                            {QStringLiteral("rows"), 24},
+                            {QStringLiteral("ownerLabel"), QStringLiteral("desk (local)")},
+                            {QStringLiteral("ownerWindowId"), QStringLiteral("w1")}});
+        QVERIFY(!mw.foreignSize(QStringLiteral("s1")).has_value());
+
+        // Without a window id the label decides.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_size")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s2")},
+                            {QStringLiteral("cols"), 100},
+                            {QStringLiteral("rows"), 30},
+                            {QStringLiteral("ownerLabel"), QStringLiteral("laptop (remote)")}});
+        QVERIFY(mw.foreignSize(QStringLiteral("s2")).has_value());
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_size")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s2")},
+                            {QStringLiteral("cols"), 100},
+                            {QStringLiteral("rows"), 30},
+                            {QStringLiteral("ownerLabel"), QStringLiteral("desk (local)")}});
+        QVERIFY(!mw.foreignSize(QStringLiteral("s2")).has_value());
+
+        // A closed session, or a reattach, forgets sizes.
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_size")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s3")},
+                            {QStringLiteral("cols"), 90},
+                            {QStringLiteral("rows"), 20},
+                            {QStringLiteral("ownerWindowId"), QStringLiteral("w2")}});
+        QVERIFY(mw.foreignSize(QStringLiteral("s3")).has_value());
+        QCOMPARE(mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
+                                     {QStringLiteral("sessionId"), QStringLiteral("s3")}}),
+                 QStringLiteral("s3"));
+        QVERIFY(!mw.foreignSize(QStringLiteral("s3")).has_value());
+        mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("session_size")},
+                            {QStringLiteral("sessionId"), QStringLiteral("s1")},
+                            {QStringLiteral("cols"), 90},
+                            {QStringLiteral("rows"), 20},
+                            {QStringLiteral("ownerWindowId"), QStringLiteral("w2")}});
+        mw.forgetSizes();
+        QVERIFY(!mw.foreignSize(QStringLiteral("s1")).has_value());
+        // Events this class does not handle return no session.
+        QVERIFY(mw.applyStateEvent({{QStringLiteral("kind"), QStringLiteral("agent_state")}}).isEmpty());
+    }
+
+    // Decision 3: a non-owner pane renders at the owner's size without
+    // telling the PTY, and goes back to its own size when the override ends.
+    void terminalViewSizeOverrideClipsWithoutResizingPty() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(400, 300));
+        view.setPaneId(QStringLiteral("pane-size-override"));
+        view.setProperty("shellProgram", QStringLiteral("/bin/sh"));
+        view.setProperty("shellArgs", QStringList{});
+        view.setProperty("shellIntegration", false);
+        view.setWorkingDirectory(dir.path());
+        // Set before the pane starts: applied once it has.
+        view.setSizeOverride(150, 50, QStringLiteral("150x50, sized by desk (local)"));
+        view.componentComplete();
+        QTRY_VERIFY_WITH_TIMEOUT(view.running(), 3000);
+        const int ownCols = view.viewColumns();
+        const int ownRows = view.viewRows();
+        QVERIFY(ownCols > 2 && ownCols < 150);
+        QVERIFY(ownRows > 1 && ownRows < 50);
+        QCOMPARE(view.columns(), 150);
+        QCOMPARE(view.rows(), 50);
+        QCOMPARE(view.sizeBadge(), QStringLiteral("150x50, sized by desk (local)"));
+        // Taller than the view: one row stays free for the badge.
+        QCOMPARE(view.shownRows(), ownRows - 1);
+        // The shell (the PTY) still has this view's own size.
+        view.sendText(QStringLiteral("stty size\n"));
+        const QString ownSize = QStringLiteral("%1 %2").arg(ownRows).arg(ownCols);
+        QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(ownSize), 3000);
+
+        // Resizing the view moves its own size (and the PTY's), not the grid.
+        QSignalSpy badge(&view, &TerminalView::sizeOverrideChanged);
+        view.setSize(QSizeF(500, 340));
+        QVERIFY(view.viewColumns() > ownCols);
+        QCOMPARE(view.columns(), 150);
+        view.setSizeOverride(150, 50, QStringLiteral("150x50, sized by desk (local)"));
+        QCOMPARE(badge.count(), 0);
+
+        // Shorter than the view: every row shows and the margin holds the badge.
+        QSignalSpy shown(&view, &TerminalView::shownRowsChanged);
+        view.setSizeOverride(20, 3, QStringLiteral("20x3, sized by desk (local)"));
+        QCOMPARE(view.shownRows(), 3);
+        QVERIFY(shown.count() >= 1);
+        QVERIFY(view.viewRows() > 3);
+
+        // This window owns the size again: back to its own grid, no badge.
+        view.clearSizeOverride();
+        QCOMPARE(view.shownRows(), view.rows());
+        QCOMPARE(badge.count(), 2);  // the 20x3 badge, then none
+        QVERIFY(view.sizeBadge().isEmpty());
+        QCOMPARE(view.columns(), view.viewColumns());
+        QCOMPARE(view.rows(), view.viewRows());
+    }
+
+    // Decision 3: a pane that starts running as the current pane of the
+    // active window (Open here, a reopened session) claims its session's
+    // size with a focus update; not when the window is inactive or the pane
+    // isn't the current one.
+    void paneClaimsSizeOnceAttachedInActiveWindow() {
+        QVERIFY(sizeclaim::shouldClaim(true, true, QStringLiteral("p1"), QStringLiteral("p1")));
+        QVERIFY(!sizeclaim::shouldClaim(false, true, QStringLiteral("p1"), QStringLiteral("p1")));
+        QVERIFY(!sizeclaim::shouldClaim(true, false, QStringLiteral("p1"), QStringLiteral("p1")));
+        QVERIFY(!sizeclaim::shouldClaim(true, true, QStringLiteral("p1"), QStringLiteral("p2")));
+        QVERIFY(!sizeclaim::shouldClaim(true, true, QString(), QString()));
+
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        struct Case {
+            QString paneId;
+            bool active;
+            QString current;
+            bool expectClaim;
+        };
+        const QList<Case> cases{
+            {QStringLiteral("pane-claim-active"), true, QStringLiteral("pane-claim-active"), true},
+            {QStringLiteral("pane-claim-inactive"), false, QStringLiteral("pane-claim-inactive"), false},
+            {QStringLiteral("pane-claim-other"), true, QStringLiteral("someone-else"), false},
+        };
+        for (const Case& c : cases) {
+            TestTerminalView view;
+            QStringList sent;
+            QObject context;
+            sizeclaim::claimWhenAttached(&view, &context,
+                                         {[&c] { return c.active; }, [&c] { return c.current; },
+                                          [&sent](const QString& paneId) { sent << paneId; }});
+            view.classBegin();
+            view.setSize(QSizeF(400, 300));
+            view.setPaneId(c.paneId);
+            view.setProperty("shellProgram", QStringLiteral("/bin/sh"));
+            view.setProperty("shellArgs", QStringList{});
+            view.setProperty("shellIntegration", false);
+            view.setWorkingDirectory(dir.path());
+            view.componentComplete();
+            QTRY_VERIFY_WITH_TIMEOUT(view.running(), 3000);
+            QCoreApplication::processEvents();
+            QCOMPARE(sent, c.expectClaim ? QStringList{c.paneId} : QStringList{});
         }
     }
 };

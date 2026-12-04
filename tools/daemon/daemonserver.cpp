@@ -1174,6 +1174,10 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         promoteSizeOwner(session, winToken, client, /*forceApply=*/true);
     } else if (!winToken.isEmpty() && winToken == session->sizeOwnerWindowToken) {
         promoteSizeOwner(session, winToken, client, /*forceApply=*/true);
+    } else {
+        // Another window owns the size: tell the joining window what it is,
+        // so it renders at the owner's size instead of its own (Step 4c).
+        pushSessionSize(session);
     }
 }
 
@@ -1658,6 +1662,12 @@ void DaemonServer::pushSessionSize(const DaemonSession* session, bool force) {
         {QStringLiteral("cols"), session->lastCols},
         {QStringLiteral("rows"), session->lastRows},
         {QStringLiteral("ownerLabel"), windowLabelForToken(session->sizeOwnerWindowToken)},
+        // Lets each window tell whether it is the owner itself (labels of two
+        // windows on one host can match); never the token (section 5).
+        {QStringLiteral("ownerWindowId"), [&] {
+             const WindowAttachment* w = findWindowByTokenConst(session->sizeOwnerWindowToken);
+             return w ? w->windowId : QString();
+         }()},
     });
 }
 

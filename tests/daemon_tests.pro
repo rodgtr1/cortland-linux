@@ -15,6 +15,7 @@ HEADERS += \
     ../src/approvals.h \
     ../src/config.h \
     ../src/daemoncontrolclient.h \
+    ../src/multiwindow.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
     ../src/droppaths.h \
@@ -61,6 +62,7 @@ SOURCES += \
     ../src/approvals.cpp \
     ../src/config.cpp \
     ../src/daemoncontrolclient.cpp \
+    ../src/multiwindow.cpp \
     ../src/daemonpty.cpp \
     ../src/droppaths.cpp \
     ../src/ipcserver.cpp \

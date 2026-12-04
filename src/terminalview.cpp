@@ -529,27 +529,65 @@ void TerminalView::relayout() {
     const int cols = std::max(2, int((width() - 2 * m_padding) / m_cellW));
     const int rows = std::max(1, int((height() - 2 * m_padding) / m_cellH));
     if (!m_started) {
-        m_cols = cols;
-        m_rows = rows;
+        m_viewCols = m_cols = cols;
+        m_viewRows = m_rows = rows;
         resizeCore();
         // QML sets properties (the command, the directory, the sandbox) in
         // any order, and a size can arrive before the rest: start only once
         // they are all in. componentComplete() lays out again.
         if (!isComponentComplete()) return;
         start();
+        applyGrid();
         return;
     }
-    if (cols == m_cols && rows == m_rows) {
+    // The PTY always hears this view's own size: the daemon keeps it for
+    // when this window owns the size again (docs/cortlandd.md, section 2).
+    if (cols != m_viewCols || rows != m_viewRows) {
+        m_viewCols = cols;
+        m_viewRows = rows;
+        if (m_pty) m_pty->resize(cols, rows, int(cols * m_cellW * m_dpr), int(rows * m_cellH * m_dpr));
+    }
+    applyGrid();
+}
+
+// Sizes the engine to the view, or to another window's PTY size while that
+// window owns it (decision 3: clip, never reflow to a size the PTY isn't).
+void TerminalView::applyGrid() {
+    const bool over = m_started && m_overrideCols > 0 && m_overrideRows > 0;
+    const int cols = over ? m_overrideCols : m_viewCols;
+    const int rows = over ? m_overrideRows : m_viewRows;
+    if (cols != m_cols || rows != m_rows) {
+        m_cols = cols;
+        m_rows = rows;
+        resizeCore();
+        emit gridChanged();
+    } else {
         resizeCore();  // the scale may have changed
-        requestFrame();
-        return;
     }
-    m_cols = cols;
-    m_rows = rows;
-    resizeCore();
-    if (m_pty) m_pty->resize(cols, rows, int(cols * m_cellW * m_dpr), int(rows * m_cellH * m_dpr));
-    emit gridChanged();
     requestFrame();
+    if (const int shown = shownRows(); shown != m_lastShownRows) {
+        m_lastShownRows = shown;
+        emit shownRowsChanged();
+    }
+}
+
+int TerminalView::shownRows() const {
+    if (!(m_started && m_overrideCols > 0 && m_overrideRows > 0)) return m_rows;
+    return std::min(m_overrideRows, std::max(1, m_viewRows - 1));
+}
+
+void TerminalView::setSizeOverride(int cols, int rows, const QString& badge) {
+    if (cols <= 0 || rows <= 0) {
+        cols = rows = 0;
+    }
+    const QString text = cols > 0 ? badge : QString();
+    if (cols == m_overrideCols && rows == m_overrideRows && text == m_sizeBadge) return;
+    m_overrideCols = cols;
+    m_overrideRows = rows;
+    const bool badgeChanged = text != m_sizeBadge;
+    m_sizeBadge = text;
+    if (m_started) applyGrid();
+    if (badgeChanged) emit sizeOverrideChanged();
 }
 
 void TerminalView::attachBackend(PtyBackend* backend) {
@@ -689,12 +727,12 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, const QString& err) {
                               QStringLiteral("cortlandd unavailable (%1); falling back to in-process PTY").arg(err));
     }
 
-    const int pxW = int(m_cols * m_cellW * m_dpr);
-    const int pxH = int(m_rows * m_cellH * m_dpr);
+    const int pxW = int(m_viewCols * m_cellW * m_dpr);
+    const int pxH = int(m_viewRows * m_cellH * m_dpr);
     auto* local = new Pty(this);
     local->setScopedToSelf(m_scopedToSelf);
     attachBackend(local);
-    m_running = local->start(pending.program, pending.args, pending.dir, pending.env, m_cols, m_rows, pxW, pxH);
+    m_running = local->start(pending.program, pending.args, pending.dir, pending.env, m_viewCols, m_viewRows, pxW, pxH);
     if (m_running && !queuedInput.isEmpty()) local->write(queuedInput);
 
     emit runningChanged();
@@ -709,8 +747,8 @@ void TerminalView::start() {
     m_fallbackStartTimer.stop();
     m_started = true;
 
-    const int pxW = int(m_cols * m_cellW * m_dpr);
-    const int pxH = int(m_rows * m_cellH * m_dpr);
+    const int pxW = int(m_viewCols * m_cellW * m_dpr);
+    const int pxH = int(m_viewRows * m_cellH * m_dpr);
 
     // Restoring a persisted or reopened daemon session: reattach asynchronously
     // so the UI thread never blocks on cortlandd. If attach fails, stay open in
@@ -727,7 +765,7 @@ void TerminalView::start() {
         connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
             if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
         });
-        daemon->attachAsync(targetSid, m_cols, m_rows, pxW, pxH);
+        daemon->attachAsync(targetSid, m_viewCols, m_viewRows, pxW, pxH);
         emit runningChanged();
         emit gridChanged();
         return;
@@ -769,7 +807,7 @@ void TerminalView::start() {
             prog = QStringLiteral("/bin/sh");
             args = {QStringLiteral("-c"), m_command};
         }
-        daemon->startAsync(prog, args, m_startDirectory, m_environment, m_cols, m_rows, pxW, pxH);
+        daemon->startAsync(prog, args, m_startDirectory, m_environment, m_viewCols, m_viewRows, pxW, pxH);
         emit runningChanged();
         emit gridChanged();
         return;
@@ -855,7 +893,7 @@ void TerminalView::start() {
     connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
         if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
     });
-    daemon->startAsync(program, args, dir, env, m_cols, m_rows, pxW, pxH);
+    daemon->startAsync(program, args, dir, env, m_viewCols, m_viewRows, pxW, pxH);
     emit runningChanged();
     emit gridChanged();
 }
@@ -872,10 +910,11 @@ void TerminalView::startAtFallbackSize() {
         cols = std::max(2, int((win->width() - 2 * m_padding) / m_cellW));
         rows = std::max(1, int((win->height() - 2 * m_padding) / m_cellH));
     }
-    m_cols = cols;
-    m_rows = rows;
+    m_viewCols = m_cols = cols;
+    m_viewRows = m_rows = rows;
     resizeCore();
     start();
+    applyGrid();
 }
 
 void TerminalView::componentComplete() {
@@ -935,7 +974,17 @@ void TerminalView::refreshScroll() {
 void TerminalView::updatePolish() {
     // Copying the engine's state happens on the GUI thread, once per frame
     // however much output arrived since the last one.
-    if (m_frameDirty && m_core->snapshot(m_frame)) {
+    // While another window owns the size, the engine's grid is larger or
+    // smaller than the view: copy it whole, then keep what fits.
+    const bool over = m_overrideCols > 0 && m_overrideRows > 0;
+    if (m_frameDirty && m_core->snapshot(over ? m_fullFrame : m_frame)) {
+        if (over) {
+            m_frame = m_fullFrame;
+            clipFrameToView(m_frame);
+        } else {
+            m_fullFrame = Frame{};
+            m_paintOffsetRows = 0;
+        }
         m_frameDirty = false;
         ++m_frameSerial;
         m_lastFrame.start();
@@ -947,6 +996,31 @@ void TerminalView::updatePolish() {
     }
     refreshScroll();
     update();
+}
+
+// Decision 3: a pane rendering another window's PTY size clips it to the
+// view rather than reflowing. Rows past the bottom and cells past the right
+// edge are dropped; when the cursor is below the view, the rows scroll up
+// just far enough that it shows.
+void TerminalView::clipFrameToView(Frame& f) {
+    const int visRows = shownRows();
+    const int visCols = std::max(2, m_viewCols);
+    const int total = int(f.rows_.size());
+    int offset = 0;
+    if (total > visRows && f.cursorY >= visRows) offset = std::min(f.cursorY - visRows + 1, total - visRows);
+    m_paintOffsetRows = offset;
+    if (offset > 0) f.rows_.remove(0, offset);
+    if (f.rows_.size() > visRows) f.rows_.resize(visRows);
+    for (FrameRow& row : f.rows_) {
+        if (row.cells.size() <= visCols) continue;
+        row.cells.resize(visCols);
+        // A wide character cut in half would spill past the edge.
+        if (row.cells.last().wide) row.cells.last() = FrameCell{};
+    }
+    f.cursorY -= offset;
+    if (f.cursorX >= visCols || f.cursorY < 0 || f.cursorY >= visRows) f.cursorVisible = false;
+    f.rows = int(f.rows_.size());
+    f.cols = std::min(f.cols, visCols);
 }
 
 bool TerminalView::isGridSafe(char32_t cp) {
@@ -1354,7 +1428,7 @@ void TerminalView::resetBlink() {
 
 QPoint TerminalView::cellAt(QPointF pos) const {
     const int x = int(std::floor((pos.x() - m_padding) / m_cellW));
-    const int y = int(std::floor((pos.y() - m_padding) / m_cellH));
+    const int y = int(std::floor((pos.y() - m_padding) / m_cellH)) + m_paintOffsetRows;
     return QPoint(std::clamp(x, 0, std::max(0, m_cols - 1)), std::clamp(y, 0, std::max(0, m_rows - 1)));
 }
 

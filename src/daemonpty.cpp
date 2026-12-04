@@ -1120,6 +1120,8 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
     m_lastRows = rows;
     m_lastPixelWidth = pixelWidth;
     m_lastPixelHeight = pixelHeight;
+    m_lastSpawn = {program, args, workingDirectory, environment};
+    m_respawnOnResume = false;
 
     const QString sock = socketPath();
     const QString ctrlSock = g_controlSocketPathOverride;
@@ -1158,6 +1160,7 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
     if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
     const QByteArray spawnFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Spawn, req);
 
+    m_spawnGen = gen;
     auto* watcher = new QFutureWatcher<AsyncOpResult>(this);
     connect(watcher, &QFutureWatcher<AsyncOpResult>::finished, this, [this, watcher, gen] {
         watcher->deleteLater();
@@ -1170,12 +1173,16 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
             }
             return;
         }
-        if (gen != m_asyncGen) return;
+        if (gen != m_asyncGen) {
+            if (m_paused && gen == m_pausedSpawnGen && !res.ok && res.displaced) m_respawnOnResume = true;
+            return;
+        }
         m_connecting = false;
         if (!res.ok) {
             if (res.displaced) {
                 m_lastError = res.error;
                 pauseForDisplacement();
+                m_respawnOnResume = true;
                 return;
             }
             m_legacyDaemon = res.legacyDaemon;
@@ -1471,6 +1478,7 @@ void DaemonPty::setDefaultWindowToken(const QString& token) {
 void DaemonPty::pauseForDisplacement() {
     if (m_paused) return;
     m_paused = true;
+    m_pausedSpawnGen = (m_connecting && m_sessionId.isEmpty() && m_spawnGen == m_asyncGen) ? m_spawnGen : 0;
     m_reconnecting = false;
     m_reconnectInFlight = false;
     m_forceReplayOnReconnect = false;
@@ -1484,6 +1492,11 @@ void DaemonPty::pauseForDisplacement() {
 void DaemonPty::resumeFromDisplacement() {
     if (!m_paused) return;
     m_paused = false;
+    if (m_respawnOnResume && m_sessionId.isEmpty() && !m_closingSession) {
+        startAsync(m_lastSpawn.program, m_lastSpawn.args, m_lastSpawn.workingDirectory, m_lastSpawn.environment,
+                   m_lastCols, m_lastRows, m_lastPixelWidth, m_lastPixelHeight);
+        return;
+    }
     if (m_exited || m_closingSession || m_sessionId.isEmpty()) return;
     m_forceReplayOnReconnect = true;
     beginReconnect();

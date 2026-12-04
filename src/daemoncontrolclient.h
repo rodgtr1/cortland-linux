@@ -36,6 +36,11 @@ class DaemonControlClient : public QObject {
     // Attached side by side with other windows (multiAttach on a daemon that
     // advertises multi_window).
     Q_PROPERTY(bool attachedAlongside READ attachedAlongside NOTIFY takeoverStateChanged)
+    // Step 4c: the attached window's daemon can also attach this window
+    // alongside it, so the prompt offers Attach alongside / Take over.
+    Q_PROPERTY(bool multiAttachSupported READ supportsMultiAttach NOTIFY takeoverStateChanged)
+    // The in-flight attach (takeoverBusy) is an Attach alongside.
+    Q_PROPERTY(bool alongsideBusy READ alongsideBusy NOTIFY takeoverStateChanged)
 public:
     explicit DaemonControlClient(QObject* parent = nullptr);
     ~DaemonControlClient() override;
@@ -56,6 +61,12 @@ public:
     // ("Take back here").
     void startTakeover(int timeoutMs = 5000);
     Q_INVOKABLE void requestTakeover();
+    // Step 4c: the prompt's "Attach alongside": sends WindowAttach with
+    // multiAttach: true off the UI thread, and keeps multiAttach for every
+    // reconnect after it. Emits alongsideFinished.
+    void startAttachAlongside(int timeoutMs = 5000);
+    Q_INVOKABLE void requestAttachAlongside();
+    bool alongsideBusy() const { return m_takeoverInFlight && m_alongsideInFlight; }
 
     bool isAttached() const { return m_attached; }
     bool ownsControlSocket() const { return m_ownsControlSocket; }
@@ -150,6 +161,8 @@ signals:
     void displacedChanged();
     void takeoverStateChanged();
     void takeoverFinished(bool ok, const QString& previousLabel, bool wasDisplaced);
+    // Attach alongside finished; `otherLabel` is the window already attached.
+    void alongsideFinished(bool ok, const QString& otherLabel);
     void hostApprovalModeChanged(const QString& mode, const QString& changedBy);
     void approvalModeRequested(const QString& mode);
 
@@ -165,6 +178,7 @@ private:
     void flushOutbox();
     void closeSocket();
     void beginReconnect();
+    void startAttachChoice(bool alongside, int timeoutMs);
     void attemptReconnect();
     void afterAttach();
     void sendApprovalModeUpdate();
@@ -183,6 +197,7 @@ private:
     bool m_displacedPrevious = false;
     bool m_pendingTakeover = false;
     bool m_takeoverInFlight = false;
+    bool m_alongsideInFlight = false;
     bool m_displaced = false;
     bool m_displacedByRemote = false;
     qint64 m_displacedAtMs = 0;

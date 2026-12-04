@@ -424,9 +424,18 @@ void DaemonControlClient::requestTakeover() {
     startTakeover(DaemonPty::isRemoteMode() ? 5000 : 2000);
 }
 
-void DaemonControlClient::startTakeover(int timeoutMs) {
+void DaemonControlClient::requestAttachAlongside() {
+    startAttachAlongside(DaemonPty::isRemoteMode() ? 5000 : 2000);
+}
+
+void DaemonControlClient::startTakeover(int timeoutMs) { startAttachChoice(/*alongside=*/false, timeoutMs); }
+
+void DaemonControlClient::startAttachAlongside(int timeoutMs) { startAttachChoice(/*alongside=*/true, timeoutMs); }
+
+void DaemonControlClient::startAttachChoice(bool alongside, int timeoutMs) {
     if (m_detaching || m_takeoverInFlight) return;
     m_takeoverInFlight = true;
+    m_alongsideInFlight = alongside;
     m_takeoverError.clear();
     m_reconnectInFlight = false;
     if (m_reconnectTimer) m_reconnectTimer->stop();
@@ -448,9 +457,12 @@ void DaemonControlClient::startTakeover(int timeoutMs) {
     const QString sandboxApprovalMode = m_sandboxApprovalMode;
 
     auto* watcher = new QFutureWatcher<ControlAttachResult>(this);
-    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this, [this, watcher, gen, wasDisplaced] {
+    const QString otherLabel = conflictWindowLabel();
+    connect(watcher, &QFutureWatcher<ControlAttachResult>::finished, this,
+            [this, watcher, gen, wasDisplaced, alongside, otherLabel] {
         watcher->deleteLater();
         m_takeoverInFlight = false;
+        m_alongsideInFlight = false;
         ControlAttachResult res = watcher->result();
         if (m_detaching || gen != m_asyncGen) return;
 
@@ -479,11 +491,16 @@ void DaemonControlClient::startTakeover(int timeoutMs) {
             m_capabilities = std::move(res.capabilities);
             m_tools = std::move(res.tools);
             m_snapshot = std::move(res.snapshot);
+            if (alongside) m_multiAttach = true;
             startAsyncIO();
             afterAttach();
             if (wasDisplaced) emit displacedChanged();
             emit takeoverStateChanged();
             emit reattached(m_snapshot);
+            if (alongside) {
+                emit alongsideFinished(true, otherLabel);
+                return;
+            }
             const QString prevLabel = m_previousWindow.value(QStringLiteral("label")).toString();
             emit takeoverFinished(true, prevLabel, wasDisplaced);
             return;
@@ -496,14 +513,18 @@ void DaemonControlClient::startTakeover(int timeoutMs) {
         m_lastError = res.error;
         m_takeoverError = res.error;
         emit takeoverStateChanged();
+        if (alongside) {
+            emit alongsideFinished(false, otherLabel);
+            return;
+        }
         emit takeoverFinished(false, QString(), wasDisplaced);
     });
     watcher->setFuture(QtConcurrent::run([daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks, label,
-                                          approvalMode, sandboxApprovalMode, timeoutMs, cancel]() -> ControlAttachResult {
+                                          approvalMode, sandboxApprovalMode, timeoutMs, cancel,
+                                          alongside]() -> ControlAttachResult {
         return performControlAttachWorker(daemonSock, controlSock, sessionAutoApprove, windowEnv, initTasks,
-                                          QString(), label, /*takeover=*/true, /*multiAttach=*/false, approvalMode,
-                                          sandboxApprovalMode,
-                                          timeoutMs, cancel.get());
+                                          QString(), label, /*takeover=*/!alongside, /*multiAttach=*/alongside,
+                                          approvalMode, sandboxApprovalMode, timeoutMs, cancel.get());
     }));
 }
 
@@ -514,6 +535,7 @@ void DaemonControlClient::detach() {
     m_reconnectInFlight = false;
     m_restarting = false;
     m_takeoverInFlight = false;
+    m_alongsideInFlight = false;
     if (m_reconnectTimer) {
         m_reconnectTimer->stop();
         delete m_reconnectTimer;

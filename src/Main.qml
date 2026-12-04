@@ -326,33 +326,46 @@ ApplicationWindow {
         if (list.length === 0) return 0
         const hadTabs = tabs.count > 0
         const taken = allPaneIds()
-        for (const s of list) {
-            let paneId = s.paneId || ""
-            if (paneId.length === 0 || taken.indexOf(paneId) >= 0)
-                paneId = paneLayout.newPaneId(taken)
-            taken.push(paneId)
-            const paneState = {
-                cwd: s.cwd || "",
-                command: s.command || "",
-                argv: s.argv || [],
-                name: s.name || "",
-                sandbox: s.sandbox,
-                sessionId: s.sessionId || ""
-            }
-            const panes = {}
-            panes[paneId] = paneState
-            const tabState = {
-                tree: paneLayout.leaf(paneId),
-                activePane: paneId,
-                title: s.title || "",
-                panes: panes
-            }
-            openTab(tabState, "", "", false)
-        }
+        for (const s of list)
+            openSessionTab(s, taken, false)
         if (!hadTabs && tabs.count > 0) selectTab(0)
         win.reopenedSessionCount = list.length
         win.reopenNotice = res.notice || ""
         return list.length
+    }
+
+    // Opens one cortlandd session descriptor (as reconcileOrphanSessions
+    // returns) in a tab of its own, attaching to the running session.
+    function openSessionTab(s, taken, select) {
+        let paneId = s.paneId || ""
+        if (paneId.length === 0 || taken.indexOf(paneId) >= 0)
+            paneId = paneLayout.newPaneId(taken)
+        taken.push(paneId)
+        const paneState = {
+            cwd: s.cwd || "",
+            command: s.command || "",
+            argv: s.argv || [],
+            name: s.name || "",
+            sandbox: s.sandbox,
+            sessionId: s.sessionId || ""
+        }
+        const panes = {}
+        panes[paneId] = paneState
+        const tabState = {
+            tree: paneLayout.leaf(paneId),
+            activePane: paneId,
+            title: s.title || "",
+            panes: panes
+        }
+        openTab(tabState, "", "", select)
+    }
+
+    // Step 4c (decision 5): a session another window opened is listed in
+    // the Agents view and opens here only on request.
+    function openElsewhereSession(sessionId) {
+        const s = multiWindow.takeOpenedElsewhere(sessionId)
+        if (!s.sessionId) return
+        openSessionTab(s, allPaneIds(), true)
     }
 
     function allClaimedSessionIds() {
@@ -596,6 +609,44 @@ ApplicationWindow {
                             }
                         }
                     }
+                }
+            }
+            // Step 4c: other windows attached to the same cortlandd. Hidden
+            // with one window, so a lone window looks as it always has.
+            Rectangle {
+                visible: multiWindow.otherWindowCount > 0
+                Layout.preferredHeight: 36
+                Layout.preferredWidth: windowsBadgeRow.implicitWidth + 20
+                color: appTheme.mantle
+                Rectangle {
+                    anchors.centerIn: parent
+                    height: 22
+                    width: windowsBadgeRow.implicitWidth + 14
+                    radius: 11
+                    color: appTheme.surface0
+                    border.color: appTheme.surface1
+                    Row {
+                        id: windowsBadgeRow
+                        anchors.centerIn: parent
+                        spacing: 6
+                        Rectangle {
+                            width: 7
+                            height: 7
+                            radius: 4
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: appTheme.accent
+                        }
+                        Text {
+                            text: multiWindow.windowsSummary
+                            color: appTheme.foreground
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                    HoverHandler { id: windowsBadgeHover }
+                    ToolTip.visible: windowsBadgeHover.hovered
+                    ToolTip.delay: 300
+                    ToolTip.text: multiWindow.windowsTooltip
                 }
             }
             TabStrip {
@@ -1269,6 +1320,14 @@ ApplicationWindow {
             win.reopenNotice = qsTr("Took over sessions from %1.")
                 .arg(previousLabel && previousLabel.length > 0 ? previousLabel : qsTr("another window"))
         }
+        function onAlongsideFinished(ok, otherLabel) {
+            if (!ok) return
+            takeoverDialog.close()
+            openInitialSessions()
+            win.reopenNoticePersistent = false
+            win.reopenNotice = qsTr("Attached alongside %1.")
+                .arg(otherLabel && otherLabel.length > 0 ? otherLabel : qsTr("another window"))
+        }
     }
 
     // Step 4a: Explicit takeover prompt (or unsupported-daemon message) when another window is attached.
@@ -1305,10 +1364,12 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                text: daemonControl.takeoverSupported
-                          ? qsTr("Taking over moves control of running terminals and agents to this window. The other window will be paused and told you took over. Nothing is stopped.")
-                          : qsTr("Update cortlandd on %1 to enable device takeover.")
+                text: !daemonControl.takeoverSupported
+                          ? qsTr("Update cortlandd on %1 to enable device takeover.")
                                 .arg(daemonControl.targetName)
+                          : daemonControl.multiAttachSupported
+                            ? qsTr("Attaching alongside shares running terminals and agents with the other window; both stay open. Taking over moves them to this window and pauses the other one. Nothing is stopped either way.")
+                            : qsTr("Taking over moves control of running terminals and agents to this window. The other window will be paused and told you took over. Nothing is stopped.")
                 font.pixelSize: 13
                 opacity: 0.85
                 wrapMode: Text.WordWrap
@@ -1339,10 +1400,21 @@ ApplicationWindow {
                 }
                 Button {
                     visible: daemonControl.takeoverSupported
+                    highlighted: !daemonControl.multiAttachSupported
+                    flat: daemonControl.multiAttachSupported
+                    enabled: !daemonControl.takeoverBusy
+                    text: daemonControl.takeoverBusy && !daemonControl.alongsideBusy ? qsTr("Taking over...")
+                                                                                     : qsTr("Take over here")
+                    onClicked: daemonControl.requestTakeover()
+                }
+                // Step 4c (decision 2): a daemon with side-by-side attach
+                // offers it next to takeover; neither happens without a click.
+                Button {
+                    visible: daemonControl.takeoverSupported && daemonControl.multiAttachSupported
                     highlighted: true
                     enabled: !daemonControl.takeoverBusy
-                    text: daemonControl.takeoverBusy ? qsTr("Taking over...") : qsTr("Take over here")
-                    onClicked: daemonControl.requestTakeover()
+                    text: daemonControl.alongsideBusy ? qsTr("Attaching...") : qsTr("Attach alongside")
+                    onClicked: daemonControl.requestAttachAlongside()
                 }
                 Button {
                     visible: !daemonControl.takeoverSupported
