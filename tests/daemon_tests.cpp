@@ -5287,14 +5287,17 @@ private slots:
         });
 
         // 1. Remote read_file / stat report writable accurately via access(W_OK).
+        // Root can write a file with no write bits (CI runs as root in a
+        // container), so there the read-only file is rightly writable.
+        const bool asRoot = ::geteuid() == 0;
         const workspace::StatResult roStat = backend.stat(fakeHome, roFile);
         QVERIFY2(roStat.ok, qPrintable(roStat.error));
         QVERIFY(roStat.exists);
-        QVERIFY(!roStat.writable);
+        QCOMPARE(roStat.writable, asRoot);
 
         const workspace::ReadFileResult roRead = backend.readFile(fakeHome, roFile);
         QVERIFY2(roRead.ok, qPrintable(roRead.error));
-        QVERIFY(!roRead.writable);
+        QCOMPARE(roRead.writable, asRoot);
         QCOMPARE(roRead.bytes, QByteArray("hello readonly\n"));
 
         const workspace::ReadFileResult rwRead = backend.readFile(fakeHome, rwFile);
