@@ -354,6 +354,13 @@ int main(int argc, char* argv[]) {
                 remoteConsentInfo.remoteVersion =
                     pr.remoteVersion.isEmpty() ? pr.remoteBuildId : pr.remoteVersion;
                 remoteConsentInfo.localVersion = app.applicationVersion();
+                // Same version, different build: name the builds, or the
+                // dialog reads "has 0.1.0; this Cortland is 0.1.0".
+                if (remoteConsentInfo.remoteVersion == remoteConsentInfo.localVersion &&
+                    !pr.remoteBuildId.isEmpty() && pr.remoteBuildId != cortlandd::buildId()) {
+                    remoteConsentInfo.remoteVersion = QStringLiteral("build %1").arg(pr.remoteBuildId);
+                    remoteConsentInfo.localVersion = QStringLiteral("build %1").arg(cortlandd::buildId());
+                }
                 remoteConsentInfo.tarballOk = pr.tarball.ok;
                 remoteConsentInfo.tarballError = pr.tarball.error;
                 remoteConsentInfo.tarballOfficial = pr.tarball.official;
