@@ -134,10 +134,33 @@ font. `bin/install` installs whatever is still missing (typically
 Omarchy it's just:
 
 ```sh
-git clone https://github.com/rodgtr1/cortland-linux
+git clone --branch v0.1.0 https://github.com/rodgtr1/cortland-linux
 cd cortland-linux
 bin/install        # installs missing packages, builds, and installs Cortland (asks for sudo)
 ```
+
+`v0.1.0` is the latest [release](https://github.com/rodgtr1/cortland-linux/releases).
+At a release tag, `bin/install` also downloads that release's `cortlandd`
+package, which Cortland installs on remote hosts for `cortland --remote HOST`
+(see [Persistent sessions](#persistent-sessions)). To update, fetch the next
+tag (`git fetch --tags && git checkout vX.Y.Z`) and run `bin/install` again.
+
+#### Building the latest yourself
+
+To run the newest code instead of a release, clone `main`:
+
+```sh
+git clone https://github.com/rodgtr1/cortland-linux
+cd cortland-linux
+bin/package-cortlandd   # optional: the remote-host package (needs Docker)
+bin/install
+```
+
+Everything works the same except remote hosts. A release's `cortlandd`
+package only matches that release's build, so on `main` you build it
+yourself with `bin/package-cortlandd` (it runs in Docker; set
+`DOCKER="sudo docker"` if your Docker needs sudo). It goes into `dist/`,
+and `bin/install` ships it. Without it, everything but remote hosts works.
 
 ### Other Arch-based distros
 
@@ -169,7 +192,10 @@ directory (or copy `build/cortland` and `build/tools/cortland-*` onto your
 - a monospace font (JetBrains Mono Nerd Font is the default look) and an
   emoji font
 
-Then `bin/build` (below).
+Then `bin/build` (below). For remote hosts, also put the remote-host
+package in `dist/`, where a build-directory Cortland looks for it: at a
+release tag run `bin/fetch-cortlandd-release`, on `main` run
+`bin/package-cortlandd`.
 
 ### After installing
 

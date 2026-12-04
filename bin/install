@@ -8,5 +8,13 @@ if ! command -v makepkg >/dev/null 2>&1; then
     echo "bin/install needs Arch's makepkg. On other distros, run bin/build (see the README)." >&2
     exit 1
 fi
+# At a release tag, ship that release's remote cortlandd (for cortland
+# --remote HOST) unless dist/ already holds this build's.
+build_id="$(sh "$ROOT/bin/build-id")"
+if ! grep -q "\"buildId\": *\"$build_id\"" "$ROOT/dist/manifest.json" 2>/dev/null &&
+    git -C "$ROOT" tag --points-at HEAD | grep -q '^v'; then
+    "$ROOT/bin/fetch-cortlandd-release" ||
+        echo "Couldn't fetch the release's cortlandd; remote hosts won't be installable from this package." >&2
+fi
 cd "$ROOT/pkgbuild"
 exec makepkg -fsi "$@"
