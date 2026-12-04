@@ -1,0 +1,49 @@
+#!/bin/sh
+# Downloads the remote cortlandd tarballs of a GitHub release into dist/,
+# where bin/install packages them and a build-dir Cortland finds them. They
+# let Cortland install cortlandd on remote hosts (cortland --remote HOST).
+#
+#   bin/fetch-cortlandd-release            # the release tag HEAD is at
+#   bin/fetch-cortlandd-release v0.1.0     # a given release
+#
+# The release must be the same build as this checkout (bin/build-id), or the
+# app would keep offering to update every host. Off a release tag, build the
+# tarball yourself with bin/package-cortlandd.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+REPO_URL="${CORTLAND_RELEASE_URL:-https://github.com/rodgtr1/cortland-linux/releases/download}"
+TAG="${1:-$(git -C "$ROOT" tag --points-at HEAD | grep '^v' | head -n1 || true)}"
+if [ -z "$TAG" ]; then
+    echo "fetch-cortlandd-release: this checkout isn't at a release tag. Check one out (git checkout v0.1.0) or build the tarball with bin/package-cortlandd." >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+echo "==> Downloading cortlandd for $TAG"
+curl -fsSL --retry 3 -o "$TMP/manifest.json" "$REPO_URL/$TAG/manifest.json"
+
+files="$(sed -n 's/.*"file": *"\([^"]*\)".*/\1/p' "$TMP/manifest.json")"
+[ -n "$files" ] || { echo "fetch-cortlandd-release: no tarballs listed in $TAG's manifest.json" >&2; exit 1; }
+for f in $files; do
+    curl -fsSL --retry 3 -o "$TMP/$f" "$REPO_URL/$TAG/$f"
+    curl -fsSL --retry 3 -o "$TMP/$f.sha256" "$REPO_URL/$TAG/$f.sha256"
+    (cd "$TMP" && sha256sum -c --quiet "$f.sha256")
+    # The manifest pins the same checksum the app verifies before installing.
+    want="$(sed -n "/\"file\": *\"$f\"/,/}/s/.*\"sha256\": *\"\([0-9a-f]*\)\".*/\1/p" "$TMP/manifest.json")"
+    have="$(cut -d' ' -f1 "$TMP/$f.sha256")"
+    [ "$want" = "$have" ] || { echo "fetch-cortlandd-release: $f checksum doesn't match manifest.json" >&2; exit 1; }
+done
+
+release_id="$(sed -n 's/.*"buildId": *"\([^"]*\)".*/\1/p' "$TMP/manifest.json")"
+local_id="$(sh "$ROOT/bin/build-id")"
+if [ "$release_id" != "$local_id" ]; then
+    echo "fetch-cortlandd-release: $TAG is build $release_id, this checkout is $local_id. Check out $TAG, or build the tarball with bin/package-cortlandd." >&2
+    exit 1
+fi
+
+rm -rf "$ROOT/dist"
+mkdir -p "$ROOT/dist"
+mv "$TMP"/* "$ROOT/dist/"
+echo "==> cortlandd $TAG ($release_id) in dist/: $(echo $files | tr '\n' ' ')"
