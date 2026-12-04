@@ -218,7 +218,9 @@ time Cortland starts.
 - **`delegate`** (opt-in, off by default; turn on in Preferences → Agents or
   `[skills] delegate = true`): hands a task to one worker agent in a split pane
   as a Cortland task, then independently reviews the diff and checks before
-  accepting. Only runs when you ask; each delegation starts a second agent
+  accepting. The worker runs the lead's own model unless you say "cheap" or
+  name another Claude, Codex or Gemini model (looked up in each CLI's model
+  list). Only runs when you ask; each delegation starts a second agent
   session. Cortland marks the copies it installs and never overwrites or
   removes a `delegate` skill directory you already have.
 
