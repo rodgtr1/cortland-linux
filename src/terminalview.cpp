@@ -763,7 +763,7 @@ void TerminalView::start() {
         connect(daemon, &DaemonPty::attachFailed, this,
                 [this, daemon, targetSid](const QString& err) { onDaemonAttachFailed(daemon, targetSid, err); });
         connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
-            if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
+            if (m_core) m_core->feed(QByteArrayLiteral("\x1b" "c"));
         });
         daemon->attachAsync(targetSid, m_viewCols, m_viewRows, pxW, pxH);
         emit runningChanged();
@@ -796,7 +796,7 @@ void TerminalView::start() {
         connect(daemon, &DaemonPty::startFailed, this,
                 [this, daemon](const QString& err) { onDaemonStartFailed(daemon, err); });
         connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
-            if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
+            if (m_core) m_core->feed(QByteArrayLiteral("\x1b" "c"));
         });
         QString prog;
         QStringList args;
@@ -891,7 +891,7 @@ void TerminalView::start() {
     connect(daemon, &DaemonPty::startFailed, this,
             [this, daemon](const QString& err) { onDaemonStartFailed(daemon, err); });
     connect(daemon, &DaemonPty::reconnectedWithReplay, this, [this] {
-        if (m_core) m_core->feed(QByteArrayLiteral("\x1bc"));
+        if (m_core) m_core->feed(QByteArrayLiteral("\x1b" "c"));
     });
     daemon->startAsync(program, args, dir, env, m_viewCols, m_viewRows, pxW, pxH);
     emit runningChanged();
