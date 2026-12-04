@@ -1,0 +1,169 @@
+name: Package cortlandd
+
+# Builds the self-contained cortlandd tarball that Cortland installs on remote
+# hosts, for x86_64 and aarch64, each on a native runner (an emulated ARM
+# build of Qt takes hours). On a v* tag the tarballs, their .sha256 files and
+# one merged manifest.json go to the GitHub release, where the app's download
+# fallback looks (releases/download/v<version>/<file>).
+#
+# The builder image (Ubuntu 22.04 + static Qt Core) lives on ghcr.io, tagged
+# by a hash of its Dockerfile, and is used by digest. It is rebuilt only when
+# the Dockerfile changes, so a normal run never downloads or compiles Qt.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - packaging/**
+      - bin/package-cortlandd
+      - bin/build-id
+      - .github/workflows/cortlandd-package.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cortlandd-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # bin/build-id runs git describe; the id must match the app built
+          # from the same commit, so it needs the history and tags.
+          fetch-depth: 0
+
+      - name: Install Zig (pinned in mise.toml)
+        uses: jdx/mise-action@v2
+
+      - name: Cache third-party downloads
+        uses: actions/cache@v4
+        with:
+          path: third_party/download
+          key: third-party-${{ matrix.arch }}-${{ hashFiles('bin/fetch-ghostty-vt', 'mise.toml') }}
+
+      - name: Log in to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get the builder image
+        id: builder
+        run: |
+          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          hash="$(sha256sum packaging/Dockerfile.cortlandd-builder | cut -c1-16)"
+          ref="ghcr.io/${owner}/cortlandd-builder:${{ matrix.arch }}-${hash}"
+          if docker pull "$ref"; then
+            echo "Reusing $ref"
+          else
+            echo "No builder for this Dockerfile yet: building $ref (compiles Qt, slow once)"
+            docker build -t "$ref" -f packaging/Dockerfile.cortlandd-builder packaging
+            if [ "${{ github.event_name }}" != pull_request ]; then
+              docker push "$ref"
+            fi
+          fi
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
+          # A pull request can't push, so its freshly built image has no
+          # digest; use the local tag then.
+          echo "image=${digest:-$ref}" >> "$GITHUB_OUTPUT"
+          echo "Builder: ${digest:-$ref}"
+
+      - name: Package
+        env:
+          BUILDER_IMAGE: ${{ steps.builder.outputs.image }}
+        run: |
+          version="$(sed -n "s/^pkgver=//p" pkgbuild/PKGBUILD)"
+          bin/package-cortlandd --arch ${{ matrix.arch }} --version "$version" --out "$PWD/dist"
+          mv dist/manifest.json "dist/manifest-${{ matrix.arch }}.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cortlandd-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  manifest:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Merge the per-arch manifests
+        run: |
+          python3 - <<'EOF'
+          import glob, json
+          merged = None
+          for path in sorted(glob.glob("dist/manifest-*.json")):
+              with open(path, encoding="utf-8") as f:
+                  m = json.load(f)
+              if merged is None:
+                  merged = {"version": m["version"], "buildId": m["buildId"], "arches": {}}
+              elif (m["version"], m["buildId"]) != (merged["version"], merged["buildId"]):
+                  raise SystemExit(f"{path}: build {m['buildId']} != {merged['buildId']}")
+              merged["arches"].update(m["arches"])
+          if not merged or set(merged["arches"]) != {"x86_64", "aarch64"}:
+              raise SystemExit("expected manifests for x86_64 and aarch64")
+          with open("dist/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(merged, f, indent=2)
+              f.write("\n")
+          print(json.dumps(merged, indent=2))
+          EOF
+          rm dist/manifest-*.json
+          (cd dist && sha256sum -c ./*.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cortlandd-release
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: manifest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cortlandd-release
+          path: dist
+
+      - name: Check the tag matches the packaged version
+        run: |
+          want="$(python3 -c 'import json; print(json.load(open("dist/manifest.json"))["version"])')"
+          if [ "${GITHUB_REF_NAME}" != "v${want}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} doesn't match the packaged version ${want} (pkgver in pkgbuild/PKGBUILD)." >&2
+            exit 1
+          fi
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "" --draft
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

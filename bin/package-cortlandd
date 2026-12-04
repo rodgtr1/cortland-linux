@@ -9,6 +9,7 @@
 # whole script under sudo, so git describe / buildId and dist/ file ownership
 # stay as the invoking user:
 #   DOCKER="sudo docker" ./bin/package-cortlandd --arch x86_64
+# Set BUILDER_IMAGE to use a prebuilt builder image instead of building one.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -52,17 +53,25 @@ if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
     "$ROOT/bin/fetch-ghostty-vt"
 fi
 
-IMAGE="cortland-cortlandd-builder:${ARCH}"
-echo "==> Ensuring builder image ${IMAGE} (${DOCKER_PLATFORM}, Ubuntu 22.04 / glibc 2.35, Qt 6 Core static no-ICU)..."
-t0="$(date +%s)"
-# shellcheck disable=SC2086
-$DOCKER build \
-    --platform "$DOCKER_PLATFORM" \
-    -t "$IMAGE" \
-    -f "$ROOT/packaging/Dockerfile.cortlandd-builder" \
-    "$ROOT/packaging"
-t1="$(date +%s)"
-echo "==> Builder image ready in $((t1 - t0))s"
+# BUILDER_IMAGE names a prebuilt builder (CI pulls it from ghcr.io, pinned by
+# digest), so Qt is never rebuilt; without it the image is built locally and
+# cached by Docker.
+if [ -n "${BUILDER_IMAGE:-}" ]; then
+    IMAGE="$BUILDER_IMAGE"
+    echo "==> Using prebuilt builder image ${IMAGE}"
+else
+    IMAGE="cortland-cortlandd-builder:${ARCH}"
+    echo "==> Ensuring builder image ${IMAGE} (${DOCKER_PLATFORM}, Ubuntu 22.04 / glibc 2.35, Qt 6 Core static no-ICU)..."
+    t0="$(date +%s)"
+    # shellcheck disable=SC2086
+    $DOCKER build \
+        --platform "$DOCKER_PLATFORM" \
+        -t "$IMAGE" \
+        -f "$ROOT/packaging/Dockerfile.cortlandd-builder" \
+        "$ROOT/packaging"
+    t1="$(date +%s)"
+    echo "==> Builder image ready in $((t1 - t0))s"
+fi
 
 mkdir -p "$OUT_DIR"
 TAR_NAME="cortlandd-${VERSION}-linux-${ARCH}.tar.gz"
