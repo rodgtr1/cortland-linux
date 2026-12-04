@@ -8996,8 +8996,10 @@ private slots:
     }
 
     // 2c. Task files reloaded from disk: an id that isn't a task id is never
-    //     loaded, nor is a task tying a sandboxed pane to an unsandboxed one.
-    void reloadSkipsForgedAndMixedSandboxTasks() {
+    //     loaded, nor is a task whose sandboxed lead names an unsandboxed
+    //     worker. An unsandboxed lead with a sandboxed worker (the delegate
+    //     setup) still reloads.
+    void reloadSkipsForgedAndSandboxEscalatingTasks() {
         QTemporaryDir dir(QStringLiteral("/tmp/cd-reload-forged-XXXXXX"));
         QVERIFY(dir.isValid());
         const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
@@ -9038,8 +9040,8 @@ private slots:
             QVERIFY2(taskboard::createNew(t.file, taskboard::render(t), &err), qPrintable(err));
         };
         writeTask(QStringLiteral("tokay"), QStringLiteral("tokay.md"), plainA, plainB);        // control
-        writeTask(QStringLiteral("tmixa"), QStringLiteral("tmixa.md"), boxed, plainA);         // sandboxed lead
-        writeTask(QStringLiteral("tmixb"), QStringLiteral("tmixb.md"), plainB, boxed);         // sandboxed worker
+        writeTask(QStringLiteral("tmixa"), QStringLiteral("tmixa.md"), boxed, plainA);         // sandboxed lead: skipped
+        writeTask(QStringLiteral("tmixb"), QStringLiteral("tmixb.md"), plainB, boxed);         // sandboxed worker: reloads
         writeTask(QStringLiteral("../evil"), QStringLiteral("tbad1.md"), plainA, plainB);      // forged id
         if (QTest::currentTestFailed()) return;
 
@@ -9061,7 +9063,7 @@ private slots:
         };
         QVERIFY(status(QStringLiteral("tokay")));
         QVERIFY(!status(QStringLiteral("tmixa")));
-        QVERIFY(!status(QStringLiteral("tmixb")));
+        QVERIFY(status(QStringLiteral("tmixb")));
         QVERIFY(!status(QStringLiteral("../evil")));
 
         for (DaemonPty* p : {&a, &b, &c, &trigger}) p->closeSession();

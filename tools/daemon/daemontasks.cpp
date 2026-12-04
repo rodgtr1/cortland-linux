@@ -1402,9 +1402,10 @@ void DaemonServer::reloadOpenTasksFromSessions() {
         for (const taskboard::Task& t : taskboard::loadOpenTasks(dir)) {
             if (!taskboard::isTaskId(t.id) || m_tasks.contains(t.id)) continue;
             // A task file is only text in a folder some pane may have been
-            // able to write. One that ties a sandboxed pane to an unsandboxed
-            // one (either way round) would hand the sandboxed side messages
-            // into, or reports from, a pane outside the sandbox: not loaded.
+            // able to write. One whose sandboxed lead names an unsandboxed
+            // worker would let the sandboxed side message or close a pane
+            // outside the sandbox: not loaded. (An unsandboxed lead with
+            // sandboxed workers is the usual delegate setup and reloads.)
             const DaemonSession* lead = t.leadPane.isEmpty() ? nullptr : findSessionByPaneId(t.leadPane);
             bool anyLive = lead != nullptr;
             bool mixed = false;
@@ -1412,13 +1413,13 @@ void DaemonServer::reloadOpenTasksFromSessions() {
                 const DaemonSession* ws = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
                 if (!ws) continue;
                 anyLive = true;
-                if (lead && ws->isSandboxed() != lead->isSandboxed()) mixed = true;
+                if (lead && lead->isSandboxed() && !ws->isSandboxed()) mixed = true;
             }
             if (!anyLive) continue;
             if (mixed) {
                 logMessage(QStringLiteral("cortlandd"),
-                           QStringLiteral("not reloading task %1 from %2: it ties a sandboxed pane to an "
-                                          "unsandboxed one")
+                           QStringLiteral("not reloading task %1 from %2: its sandboxed lead names an "
+                                          "unsandboxed worker")
                                .arg(t.id, dir));
                 continue;
             }
