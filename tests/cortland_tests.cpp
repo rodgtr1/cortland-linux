@@ -1190,6 +1190,158 @@ private slots:
     }
 
 
+    // --- reopened sessions: tab layouts kept by cortlandd ----------------------------------
+
+    static QVariantMap reopenDesc(const QString& sid, const QString& paneId, const QString& title = {}) {
+        return {{"sessionId", sid}, {"paneId", paneId}, {"cwd", "/tmp/" + sid}, {"title", title}};
+    }
+    // {"split": dir, "children": [a, b], "sizes": [x, 1 - x]}
+    static QVariantMap splitNode(const QString& dir, const QVariantMap& a, const QVariantMap& b, double x) {
+        return {{"split", dir}, {"children", QVariantList{a, b}}, {"sizes", QVariantList{x, 1.0 - x}}};
+    }
+    static QJsonObject tabLayoutJson(const QString& tabId, const QVariantMap& tree, const QString& active,
+                                     const QJsonObject& sessions, const QString& title = {}) {
+        return {{"tabId", tabId}, {"tree", QJsonObject::fromVariantMap(tree)}, {"activePane", active},
+                {"title", title}, {"sessions", sessions}};
+    }
+    static QStringList sessionIdsOf(const QVariantMap& tab) {
+        QStringList out;
+        const QVariantMap panes = tab["panes"].toMap();
+        for (const QString& id : PaneLayout::panes(tab["tree"].toMap()))
+            out << panes[id].toMap()["sessionId"].toString();
+        return out;
+    }
+
+    void reopenGroupsSessionsThatSharedATab() {
+        // pane-a | (pane-b over pane-c), at 30/70, pane-c active, plus a lone session.
+        const QVariantMap tree = splitNode("row", PaneLayout::leaf("pane-a"),
+                                           splitNode("column", PaneLayout::leaf("pane-b"),
+                                                     PaneLayout::leaf("pane-c"), 0.25),
+                                           0.3);
+        const QVariantList sessions{reopenDesc("s-a", "pane-a"), reopenDesc("s-lone", "pane-l", "lone"),
+                                    reopenDesc("s-b", "pane-b"), reopenDesc("s-c", "pane-c")};
+        const QJsonArray layouts{tabLayoutJson("tab-1", tree, "pane-c",
+                                               {{"pane-a", "s-a"}, {"pane-b", "s-b"}, {"pane-c", "s-c"}}, "work")};
+        const QVariantList tabs = SessionStore::groupReopenedTabs(sessions, layouts);
+        QCOMPARE(tabs.size(), 2);
+        const QVariantMap split = tabs[0].toMap();
+        QCOMPARE(split["tree"].toMap(), tree);
+        QCOMPARE(split["activePane"].toString(), QString("pane-c"));
+        QCOMPARE(split["title"].toString(), QString("work"));
+        QCOMPARE(sessionIdsOf(split), (QStringList{"s-a", "s-b", "s-c"}));
+        QCOMPARE(split["panes"].toMap()["pane-b"].toMap()["cwd"].toString(), QString("/tmp/s-b"));
+        // The lone session keeps a tab of its own, after the split tab
+        // (ordered by each tab's first session).
+        const QVariantMap lone = tabs[1].toMap();
+        QCOMPARE(lone["tree"].toMap(), PaneLayout::leaf("pane-l"));
+        QCOMPARE(lone["activePane"].toString(), QString("pane-l"));
+        QCOMPARE(lone["title"].toString(), QString("lone"));
+        QCOMPARE(sessionIdsOf(lone), QStringList{"s-lone"});
+    }
+
+    void reopenPrunesMissingPanesAndCollapses() {
+        const QVariantMap tree = splitNode("row", PaneLayout::leaf("pane-a"),
+                                           splitNode("column", PaneLayout::leaf("pane-b"),
+                                                     PaneLayout::leaf("pane-c"), 0.25),
+                                           0.3);
+        const QJsonObject listed{{"pane-a", "s-a"}, {"pane-b", "s-b"}, {"pane-c", "s-c"}};
+        // pane-b's session is gone (or claimed by a restored tab): the column
+        // collapses into pane-c, the row keeps its 30/70 split.
+        QVariantList tabs = SessionStore::groupReopenedTabs({reopenDesc("s-a", "pane-a"), reopenDesc("s-c", "pane-c")},
+                                                            {tabLayoutJson("t", tree, "pane-b", listed)});
+        QCOMPARE(tabs.size(), 1);
+        QVariantMap tab = tabs[0].toMap();
+        QCOMPARE(tab["tree"].toMap(), splitNode("row", PaneLayout::leaf("pane-a"), PaneLayout::leaf("pane-c"), 0.3));
+        // The active pane was pruned: the first remaining one is active.
+        QCOMPARE(tab["activePane"].toString(), QString("pane-a"));
+        QCOMPARE(sessionIdsOf(tab), (QStringList{"s-a", "s-c"}));
+
+        // Only one session left: a plain one-pane tab.
+        tabs = SessionStore::groupReopenedTabs({reopenDesc("s-c", "pane-c")}, {tabLayoutJson("t", tree, "pane-c", listed)});
+        QCOMPARE(tabs.size(), 1);
+        QCOMPARE(tabs[0].toMap()["tree"].toMap(), PaneLayout::leaf("pane-c"));
+
+        // A pane the layout names with no session (an editor, say) is dropped too.
+        tabs = SessionStore::groupReopenedTabs({reopenDesc("s-a", "pane-a"), reopenDesc("s-b", "pane-b")},
+                                               {tabLayoutJson("t", tree, "pane-a", {{"pane-a", "s-a"}, {"pane-b", "s-b"}})});
+        QCOMPARE(tabs.size(), 1);
+        QCOMPARE(tabs[0].toMap()["tree"].toMap(),
+                 splitNode("row", PaneLayout::leaf("pane-a"), PaneLayout::leaf("pane-b"), 0.3));
+    }
+
+    void reopenFallsBackToATabPerSession() {
+        const QVariantList sessions{reopenDesc("s-1", "pane-1", "one"), reopenDesc("s-2", "pane-2"),
+                                    reopenDesc("s-3", "")};
+        auto expectOnePerSession = [&](const QJsonArray& layouts) {
+            const QVariantList tabs = SessionStore::groupReopenedTabs(sessions, layouts);
+            QCOMPARE(tabs.size(), 3);
+            QStringList seen;
+            for (const QVariant& t : tabs) {
+                const QVariantMap tab = t.toMap();
+                QCOMPARE(PaneLayout::count(tab["tree"].toMap()), 1);
+                QVERIFY(PaneLayout::valid(tab["tree"].toMap()));
+                seen << sessionIdsOf(tab);
+            }
+            QCOMPARE(seen, (QStringList{"s-1", "s-2", "s-3"}));
+            QCOMPARE(tabs[0].toMap()["tree"].toMap(), PaneLayout::leaf("pane-1"));
+            QCOMPARE(tabs[0].toMap()["title"].toString(), QString("one"));
+            // A session with no pane id gets a fresh one.
+            QVERIFY(!PaneLayout::panes(tabs[2].toMap()["tree"].toMap()).first().isEmpty());
+        };
+        // An older daemon sends no layouts.
+        expectOnePerSession({});
+        // A layout naming none of these sessions.
+        expectOnePerSession({tabLayoutJson("t", PaneLayout::split(PaneLayout::leaf("x"), "x", "row", "y"), "x",
+                                           {{"x", "gone-1"}, {"y", "gone-2"}})});
+        // Malformed trees: duplicate panes, too many panes, a bad split.
+        const QVariantMap dup = splitNode("row", PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-1"), 0.5);
+        expectOnePerSession({tabLayoutJson("t", dup, "pane-1", {{"pane-1", "s-1"}})});
+        QVariantList kids;
+        for (const char* id : {"pane-1", "pane-2", "p3", "p4", "p5"}) kids << PaneLayout::leaf(QString::fromLatin1(id));
+        const QVariantMap five{{"split", "row"}, {"children", kids}};
+        expectOnePerSession({tabLayoutJson("t", five, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
+        const QVariantMap bad{{"split", "diagonal"},
+                              {"children", QVariantList{PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-2")}}};
+        expectOnePerSession({tabLayoutJson("t", bad, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
+    }
+
+    void reopenRenamesTakenPanesAndNewerLayoutWins() {
+        const QVariantMap tree = PaneLayout::split(PaneLayout::leaf("pane-1"), "pane-1", "column", "pane-2");
+        const QVariantList sessions{reopenDesc("s-1", "pane-1"), reopenDesc("s-2", "pane-2"),
+                                    reopenDesc("s-3", "pane-3")};
+        // pane-1 is already open in this window: it gets a new id in the tree.
+        QVariantList tabs = SessionStore::groupReopenedTabs(
+            sessions, {tabLayoutJson("t", tree, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})}, {"pane-1"});
+        QCOMPARE(tabs.size(), 2);
+        QVariantMap tab = tabs[0].toMap();
+        const QStringList ids = PaneLayout::panes(tab["tree"].toMap());
+        QCOMPARE(ids.size(), 2);
+        QVERIFY(ids[0] != "pane-1");
+        QCOMPARE(ids[1], QString("pane-2"));
+        QCOMPARE(tab["activePane"].toString(), ids[0]);
+        QCOMPARE(tab["tree"].toMap()["split"].toString(), QString("column"));
+        QCOMPARE(sessionIdsOf(tab), (QStringList{"s-1", "s-2"}));
+
+        // Two layouts naming s-2: the newer (later) one gets it.
+        const QJsonArray layouts{
+            tabLayoutJson("old", tree, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}}),
+            tabLayoutJson("new", PaneLayout::split(PaneLayout::leaf("pane-2"), "pane-2", "row", "pane-3"), "pane-3",
+                          {{"pane-2", "s-2"}, {"pane-3", "s-3"}}),
+        };
+        tabs = SessionStore::groupReopenedTabs(sessions, layouts);
+        QCOMPARE(tabs.size(), 2);
+        QCOMPARE(sessionIdsOf(tabs[0].toMap()), QStringList{"s-1"});
+        QCOMPARE(sessionIdsOf(tabs[1].toMap()), (QStringList{"s-2", "s-3"}));
+        QCOMPARE(tabs[1].toMap()["activePane"].toString(), QString("pane-3"));
+        QSet<QString> all;
+        for (const QVariant& t : tabs)
+            for (const QString& id : PaneLayout::panes(t.toMap()["tree"].toMap())) {
+                QVERIFY(!all.contains(id));
+                all.insert(id);
+            }
+    }
+
+
     // --- stream scanner ---------------------------------------------------------------------
 
     void scannerFindsAgentTokensAndMarks() {

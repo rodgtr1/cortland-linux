@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QObject>
 #include <QStringList>
 #include <QVariantMap>
@@ -32,10 +33,24 @@ public:
     // not) to reopen in new tabs, plus the notice text. Never kills sessions.
     // With `includeAttached` (a window attached alongside another on a
     // multi_window daemon, Step 4b), sessions attached in other windows are
-    // listed too.
+    // listed too. "tabs" holds the same sessions grouped into tabs by the
+    // daemon's stored tab layouts (see groupReopenedTabs), with pane ids
+    // that `takenPaneIds` doesn't hold.
     Q_INVOKABLE QVariantMap reconcileOrphanSessions(const QStringList& claimedSessionIds = {},
                                                     const QString& socketPathOverride = {},
-                                                    bool includeAttached = false);
+                                                    bool includeAttached = false,
+                                                    const QStringList& takenPaneIds = {});
+    // Groups session descriptors (as reconcileOrphanSessions lists them) into
+    // tabs: sessions a stored layout ({tabId, tree, activePane, title,
+    // sessions: {paneId: sessionId}}) names share one tab with that layout,
+    // its panes for sessions not in `sessions` removed and the tree collapsed;
+    // every other session gets a tab of its own, as do all of them when no
+    // layout fits. Each tab is {tree, activePane, title, panes: {paneId:
+    // descriptor}}, in the order of each tab's first session, and its pane ids
+    // are unique and not in `taken`. Newer layouts (later in the list) win a
+    // session two of them name.
+    static QVariantList groupReopenedTabs(const QVariantList& sessions, const QJsonArray& tabLayouts,
+                                          QStringList taken = {});
     static QString reopenedNoticeText(int count);
     static QString legacyDaemonNoticeText(int sessionCount);
     Q_INVOKABLE static QString quitPromptText(int daemonCount, const QStringList& localProcesses,

@@ -123,7 +123,10 @@ public:
     static bool killAllSessions(const QString& socketPathOverride = {}, QString* error = nullptr);
     // Sends Kill for a specific sessionId without attaching to it.
     static bool killSession(const QString& sessionId, const QString& socketPathOverride = {}, QString* error = nullptr);
-    static bool listSessions(QJsonArray& out, const QString& socketPathOverride = {}, QString* error = nullptr);
+    // `tabLayouts`, when given, gets the daemon's stored tab layouts
+    // (SessionList.tabLayouts; empty from daemons that don't keep them).
+    static bool listSessions(QJsonArray& out, const QString& socketPathOverride = {}, QString* error = nullptr,
+                             QJsonArray* tabLayouts = nullptr);
 
 signals:
     void started();

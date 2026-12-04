@@ -1314,6 +1314,7 @@ QJsonObject DaemonServer::serializeHandoffState() const {
         obj[QStringLiteral("remoteSandboxApprovalMode")] = m_remoteSandboxApprovalMode;
     if (!m_focusedPaneId.isEmpty()) obj[QStringLiteral("focusedPaneId")] = m_focusedPaneId;
     if (!m_lastActiveWindowToken.isEmpty()) obj[QStringLiteral("lastActiveWindowToken")] = m_lastActiveWindowToken;
+    if (!m_tabLayouts.isEmpty()) obj[QStringLiteral("tabLayouts")] = tabLayoutsJson();
     return obj;
 }
 
@@ -1368,6 +1369,12 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
         if (!focused.isEmpty()) m_focusedPaneId = focused;
         const QString lastActive = state.value(QStringLiteral("lastActiveWindowToken")).toString();
         if (!lastActive.isEmpty()) m_lastActiveWindowToken = lastActive;
+        // Oldest first, so a session listed by two tabs stays with the newer.
+        for (const QJsonValue& v : state.value(QStringLiteral("tabLayouts")).toArray()) {
+            const QJsonObject layout = v.toObject();
+            setTabLayout(layout.value(QStringLiteral("tabId")).toString(), layout,
+                         layout.value(QStringLiteral("updatedAtMs")).toInteger());
+        }
     }
 }
 

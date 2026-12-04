@@ -188,7 +188,10 @@ ApplicationWindow {
         // (the last tab's at quit, which follows).
         const closing = grids.itemAt(i)
         if (closing && win.recordsCosts && tabs.count > 1) automation.recordTabCosts(closing.tabId)
-        if (closing) closing.closeAllSessions()
+        if (closing) {
+            closing.closeAllSessions()
+            daemonControl.forgetTabLayout(closing.tabId)
+        }
         tabs.remove(i)
         if (tabs.count === 0) {
             if (userInitiated) {
@@ -284,6 +287,26 @@ ApplicationWindow {
         sessionSaveTimer.restart()
     }
 
+    // Every tab's split layout goes to cortlandd, so sessions that shared a
+    // tab reopen in one tab wherever they reopen: with restore_session off,
+    // in a remote window, or in a window attached alongside.
+    Timer {
+        id: tabLayoutTimer
+        interval: 300
+        onTriggered: win.pushTabLayouts()
+    }
+
+    function scheduleTabLayouts() {
+        tabLayoutTimer.restart()
+    }
+
+    function pushTabLayouts() {
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (g && g.tabId.length > 0) daemonControl.setTabLayout(g.tabId, g.daemonLayout())
+        }
+    }
+
     function stopAllSessions() {
         session.stopAllDaemonSessions()
     }
@@ -318,30 +341,31 @@ ApplicationWindow {
     }
 
     // Reopens every unattached cortlandd session (live or exited, bare shell
-    // or not), each in its own tab; never auto-kills orphan sessions. A window
-    // attached alongside others also opens the sessions they have attached.
+    // or not); never auto-kills orphan sessions. Sessions that shared a tab
+    // come back in one tab with its split layout when the daemon kept it,
+    // every other one in a tab of its own. A window attached alongside others
+    // also opens the sessions they have attached.
     function reopenOrphanSessions(claimedSessionIds) {
-        const res = session.reconcileOrphanSessions(claimedSessionIds || [], "", daemonControl.attachedAlongside)
+        const res = session.reconcileOrphanSessions(claimedSessionIds || [], "", daemonControl.attachedAlongside,
+                                                    allPaneIds())
         const list = res.sessions || []
         if (list.length === 0) return 0
         const hadTabs = tabs.count > 0
-        const taken = allPaneIds()
-        for (const s of list)
-            openSessionTab(s, taken, false)
+        for (const t of (res.tabs || [])) {
+            const panes = {}
+            for (const id in t.panes) panes[id] = sessionPaneState(t.panes[id])
+            openTab({ tree: t.tree, activePane: t.activePane, title: t.title || "", panes: panes }, "", "", false)
+        }
         if (!hadTabs && tabs.count > 0) selectTab(0)
         win.reopenedSessionCount = list.length
         win.reopenNotice = res.notice || ""
         return list.length
     }
 
-    // Opens one cortlandd session descriptor (as reconcileOrphanSessions
-    // returns) in a tab of its own, attaching to the running session.
-    function openSessionTab(s, taken, select) {
-        let paneId = s.paneId || ""
-        if (paneId.length === 0 || taken.indexOf(paneId) >= 0)
-            paneId = paneLayout.newPaneId(taken)
-        taken.push(paneId)
-        const paneState = {
+    // A pane's saved state for a cortlandd session descriptor (as
+    // reconcileOrphanSessions returns), attaching to the running session.
+    function sessionPaneState(s) {
+        return {
             cwd: s.cwd || "",
             command: s.command || "",
             argv: s.argv || [],
@@ -349,8 +373,16 @@ ApplicationWindow {
             sandbox: s.sandbox,
             sessionId: s.sessionId || ""
         }
+    }
+
+    // Opens one cortlandd session descriptor in a tab of its own.
+    function openSessionTab(s, taken, select) {
+        let paneId = s.paneId || ""
+        if (paneId.length === 0 || taken.indexOf(paneId) >= 0)
+            paneId = paneLayout.newPaneId(taken)
+        taken.push(paneId)
         const panes = {}
-        panes[paneId] = paneState
+        panes[paneId] = sessionPaneState(s)
         const tabState = {
             tree: paneLayout.leaf(paneId),
             activePane: paneId,
@@ -827,7 +859,10 @@ ApplicationWindow {
                             tree = state.tree
                         }
                         onEmptied: (userInitiated) => win.removeTab(index, userInitiated)
-                        onSessionDirty: win.scheduleSaveSession()
+                        onSessionDirty: { win.scheduleSaveSession(); win.scheduleTabLayouts() }
+                        onTreeChanged: win.scheduleTabLayouts()
+                        onActivePaneChanged: win.scheduleTabLayouts()
+                        onCustomTitleChanged: win.scheduleTabLayouts()
                         onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),

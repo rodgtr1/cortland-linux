@@ -1282,7 +1282,10 @@ void DaemonServer::handleList(DaemonClient* client) {
         entry[QStringLiteral("agentState")] = s->agentStateJson();
         arr.append(entry);
     }
-    client->sendJson(FrameType::SessionList, {{QStringLiteral("sessions"), arr}});
+    QJsonObject list{{QStringLiteral("sessions"), arr}};
+    // Additive (protocol v2): older windows read only "sessions".
+    if (!m_tabLayouts.isEmpty()) list[QStringLiteral("tabLayouts")] = tabLayoutsJson();
+    client->sendJson(FrameType::SessionList, list);
 }
 
 void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& payload) {
@@ -1562,6 +1565,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     resolveStatusWaiters(sid, {}, true);
     resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);
+    forgetSessionInTabLayouts(sid);
     for (const PtyAttachment& a : std::as_const(s->attachments)) {
         if (a.client && a.client->attachedSessionId() == sid) a.client->setAttachedSessionId({});
     }

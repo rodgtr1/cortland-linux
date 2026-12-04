@@ -706,6 +706,110 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     if (m_windows.size() > 1) pushWindowList();
 }
 
+namespace {
+// Bounds on what a window may store per tab: a tab holds at most 4 panes
+// (PaneLayout::kMaxPanes), and the layout is a small tree.
+constexpr int kMaxTabLayoutPanes = 4;
+constexpr int kMaxTabLayoutBytes = 16 * 1024;
+constexpr int kMaxTabLayouts = 256;
+}  // namespace
+
+void DaemonServer::setTabLayout(const QString& tabId, const QJsonObject& layout, qint64 atMs) {
+    if (tabId.isEmpty() || tabId.size() > 128) return;
+    QJsonObject sessions;
+    const QJsonObject listed = layout.value(QStringLiteral("sessions")).toObject();
+    for (auto it = listed.constBegin(); it != listed.constEnd(); ++it) {
+        const QString sid = it.value().toString();
+        if (!it.key().isEmpty() && !sid.isEmpty() && m_sessions.contains(sid)) sessions[it.key()] = sid;
+    }
+    if (sessions.isEmpty() || sessions.size() > kMaxTabLayoutPanes || !layout.value(QStringLiteral("tree")).isObject()) {
+        m_tabLayouts.remove(tabId);
+        return;
+    }
+    QJsonObject stored{
+        {QStringLiteral("tabId"), tabId},
+        {QStringLiteral("tree"), layout.value(QStringLiteral("tree")).toObject()},
+        {QStringLiteral("sessions"), sessions},
+        {QStringLiteral("updatedAtMs"), atMs > 0 ? atMs : QDateTime::currentMSecsSinceEpoch()},
+    };
+    const QString active = layout.value(QStringLiteral("activePane")).toString();
+    if (!active.isEmpty()) stored[QStringLiteral("activePane")] = active;
+    const QString title = layout.value(QStringLiteral("title")).toString();
+    if (!title.isEmpty()) stored[QStringLiteral("title")] = title;
+    if (QJsonDocument(stored).toJson(QJsonDocument::Compact).size() > kMaxTabLayoutBytes) return;
+
+    // A session belongs to the tab that listed it last (a pane moved to
+    // another tab or window leaves the old layout).
+    QSet<QString> mine;
+    for (const QJsonValue& v : sessions) mine.insert(v.toString());
+    for (auto it = m_tabLayouts.begin(); it != m_tabLayouts.end();) {
+        if (it.key() == tabId) {
+            ++it;
+            continue;
+        }
+        QJsonObject other = it.value().value(QStringLiteral("sessions")).toObject();
+        bool changed = false;
+        for (auto o = other.begin(); o != other.end();) {
+            if (mine.contains(o.value().toString())) {
+                o = other.erase(o);
+                changed = true;
+            } else {
+                ++o;
+            }
+        }
+        if (other.isEmpty()) {
+            it = m_tabLayouts.erase(it);
+            continue;
+        }
+        if (changed) it.value()[QStringLiteral("sessions")] = other;
+        ++it;
+    }
+    m_tabLayouts.insert(tabId, stored);
+    while (m_tabLayouts.size() > kMaxTabLayouts) {
+        auto oldest = m_tabLayouts.begin();
+        for (auto it = m_tabLayouts.begin(); it != m_tabLayouts.end(); ++it) {
+            if (it.value().value(QStringLiteral("updatedAtMs")).toInteger() <
+                oldest.value().value(QStringLiteral("updatedAtMs")).toInteger())
+                oldest = it;
+        }
+        m_tabLayouts.erase(oldest);
+    }
+}
+
+void DaemonServer::forgetSessionInTabLayouts(const QString& sessionId) {
+    for (auto it = m_tabLayouts.begin(); it != m_tabLayouts.end();) {
+        QJsonObject sessions = it.value().value(QStringLiteral("sessions")).toObject();
+        bool changed = false;
+        for (auto s = sessions.begin(); s != sessions.end();) {
+            if (s.value().toString() == sessionId) {
+                s = sessions.erase(s);
+                changed = true;
+            } else {
+                ++s;
+            }
+        }
+        if (sessions.isEmpty()) {
+            it = m_tabLayouts.erase(it);
+            continue;
+        }
+        if (changed) it.value()[QStringLiteral("sessions")] = sessions;
+        ++it;
+    }
+}
+
+QJsonArray DaemonServer::tabLayoutsJson() const {
+    QList<QJsonObject> list = m_tabLayouts.values();
+    std::stable_sort(list.begin(), list.end(), [](const QJsonObject& a, const QJsonObject& b) {
+        const qint64 ta = a.value(QStringLiteral("updatedAtMs")).toInteger();
+        const qint64 tb = b.value(QStringLiteral("updatedAtMs")).toInteger();
+        if (ta != tb) return ta < tb;
+        return a.value(QStringLiteral("tabId")).toString() < b.value(QStringLiteral("tabId")).toString();
+    });
+    QJsonArray out;
+    for (const QJsonObject& o : list) out.append(o);
+    return out;
+}
+
 void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& payload) {
     WindowAttachment* win = findWindowByClient(client);
     if (!win) return;
@@ -737,6 +841,11 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
                 promoteSizeOwner(s, win->windowToken, att->client, /*forceApply=*/false);
             }
         }
+        return;
+    }
+
+    if (kind == QLatin1String("tab_layout")) {
+        setTabLayout(obj.value(QStringLiteral("tabId")).toString(), obj.value(QStringLiteral("layout")).toObject());
         return;
     }
 

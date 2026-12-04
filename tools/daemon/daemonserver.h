@@ -8,6 +8,7 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QObject>
@@ -332,6 +333,15 @@ private:
     QJsonObject serializeTasksSnapshot() const;
     QJsonObject serializeHandoffState() const;
     void applyHandoffState(const QJsonObject& state, bool onlyIfEmpty = false);
+    // The split layout of a window's tab, so sessions that shared a tab reopen
+    // in one tab ("tab_layout" WindowUpdate, SessionList.tabLayouts,
+    // HandoffState.tabLayouts). `layout`: {tree, activePane, title,
+    // sessions: {paneId: sessionId}}; an empty one forgets the tab. Sessions
+    // the daemon doesn't have are dropped, and a session belongs to one tab:
+    // the last one to list it. `atMs` keeps a handed-off layout's age.
+    void setTabLayout(const QString& tabId, const QJsonObject& layout, qint64 atMs = 0);
+    void forgetSessionInTabLayouts(const QString& sessionId);
+    QJsonArray tabLayoutsJson() const;
 
     // Step 3b: remote filesystem, search, git, and watch RPCs (daemonfs.cpp).
     QStringList allowedProjectRoots() const;
@@ -427,6 +437,7 @@ private:
     telemetry::RateCard m_rates;
     QString m_focusedPaneId;
     QHash<QString, QString> m_tabTitles;
+    QHash<QString, QJsonObject> m_tabLayouts;  // by tab id, see setTabLayout
     QList<EventSubscriber> m_subscribers;
     QHash<QString, QJsonObject> m_lastAgentEvent;
     QList<StatusWaiter> m_statusWaiters;
