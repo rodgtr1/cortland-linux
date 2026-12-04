@@ -712,10 +712,10 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
 }
 
 namespace {
-// Bounds on what a window may store per tab: a tab holds at most 4 panes
+// Bounds on what a window may store per tab: a tab holds at most 16 panes
 // (PaneLayout::kMaxPanes), and the layout is a small tree.
-constexpr int kMaxTabLayoutPanes = 4;
-constexpr int kMaxTabLayoutBytes = 16 * 1024;
+constexpr int kMaxTabLayoutPanes = 16;
+constexpr int kMaxTabLayoutBytes = 32 * 1024;
 constexpr int kMaxTabLayouts = 256;
 }  // namespace
 

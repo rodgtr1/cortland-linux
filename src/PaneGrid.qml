@@ -81,7 +81,7 @@ Item {
 
     // Splits `target` with a changes pane beside it; false at the pane limit.
     function splitWithChanges(target, direction, newId, root, opts, focus) {
-        if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
+        if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         addChangesPane(newId, root, opts)
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
@@ -95,7 +95,7 @@ Item {
 
     // Splits `target` with an editor beside it; false at the pane limit.
     function splitWithEditor(target, direction, newId, path, line, column, focus, term) {
-        if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
+        if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         addEditorPane(newId, path, line, column, term)
         tree = paneLayout.split(tree, target, direction, newId)
         if (focus !== false) Qt.callLater(focusPane, newId)
@@ -143,7 +143,7 @@ Item {
     // Splits `target` ("row" = new pane to the right, "column" = below).
     // `sandbox` as for addPane; a sandboxed pane's splits stay sandboxed.
     function splitPane(target, direction, newId, cwd, argv, focus, sandbox) {
-        if (!paneLayout.canSplit(tree) || paneLayout.panes(tree).indexOf(target) < 0) return false
+        if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         const from = views[target]
         sandbox = Object.assign({}, sandbox || {})
         if (from && from.isTerminal && from.sandboxed) {

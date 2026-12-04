@@ -6,6 +6,7 @@
 #include "agentquestion.h"
 #include "ipcserver.h"
 #include "agentmail.h"
+#include "panelayout.h"
 #include "panenames.h"
 #include "sandbox.h"
 #include "sessioncosts.h"
@@ -1405,7 +1406,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
         if (parent.isEmpty())
             return c->reply(fail("report needs the request to come from inside a Cortland pane"));
     }
-    if (tabPaneCount(source->tabId()) >= 4)
+    if (tabPaneCount(source->tabId()) >= PaneLayout::kMaxPanes)
         return c->reply(fail("Unable to split pane (the tab may be at its pane limit)"));
     QString from = source->workingDirectory();
     QString worktreeRepo;

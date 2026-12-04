@@ -427,9 +427,53 @@ private slots:
         t = PaneLayout::split(t, "c", "column", "d");
         QCOMPARE(PaneLayout::panes(t), QStringList({"a", "b", "c", "d"}));
         QCOMPARE(t["children"].toList()[2].toMap()["split"].toString(), QString("column"));
-        // Four is the limit.
-        QCOMPARE(PaneLayout::split(t, "a", "row", "e"), t);
         QVERIFY(PaneLayout::valid(t));
+    }
+
+    // The old four-pane cap is gone: a tab takes up to kMaxPanes panes, as
+    // long as each stays at least kMinPaneWidth x kMinPaneHeight.
+    void layoutHoldsMoreThanFourPanes() {
+        QVERIFY(PaneLayout::kMaxPanes > 4);
+        QVariantMap t = PaneLayout::leaf("p0");
+        for (int i = 1; i < 8; ++i) {
+            const QString from = QStringLiteral("p%1").arg(i - 1);
+            QVERIFY2(PaneLayout::canSplitIn(t, from, i % 2 ? "row" : "column", 2560, 1440, 1), qPrintable(from));
+            t = PaneLayout::split(t, from, i % 2 ? "row" : "column", QStringLiteral("p%1").arg(i));
+        }
+        QCOMPARE(PaneLayout::count(t), 8);
+        QVERIFY(PaneLayout::valid(t));
+        const QVariantMap r = PaneLayout::rects(t, 2560, 1440, 1);
+        QCOMPARE(r.size(), 8);
+        for (const QVariant& v : r) {
+            QVERIFY(v.toMap()["width"].toDouble() >= PaneLayout::kMinPaneWidth);
+            QVERIFY(v.toMap()["height"].toDouble() >= PaneLayout::kMinPaneHeight);
+        }
+        // The divider and neighbour logic still find every pane.
+        QCOMPARE(PaneLayout::cycle(t, "p7", 1), QString("p0"));
+
+        // A row of panes stops splitting once a new pane would be too narrow.
+        QVariantMap row = PaneLayout::leaf("a0");
+        int n = 1;
+        while (PaneLayout::canSplitIn(row, QStringLiteral("a%1").arg(n - 1), "row", 800, 600, 1)) {
+            row = PaneLayout::split(row, QStringLiteral("a%1").arg(n - 1), "row", QStringLiteral("a%1").arg(n));
+            ++n;
+        }
+        QCOMPARE(n, 6);  // 800 px / 120 px minimum
+        // Without a size (headless), only the count limits.
+        QVERIFY(PaneLayout::canSplitIn(row, "a0", "row", 0, 0, 1));
+        QVERIFY(!PaneLayout::canSplitIn(row, "missing", "row", 0, 0, 1));
+
+        // kMaxPanes is the hard limit; a tree over it is refused on restore.
+        QVariantMap full = PaneLayout::leaf("q0");
+        for (int i = 1; i < PaneLayout::kMaxPanes; ++i)
+            full = PaneLayout::split(full, QStringLiteral("q%1").arg(i - 1), i % 2 ? "row" : "column", QStringLiteral("q%1").arg(i));
+        QCOMPARE(PaneLayout::count(full), PaneLayout::kMaxPanes);
+        QVERIFY(PaneLayout::valid(full));
+        QVERIFY(!PaneLayout::canSplit(full));
+        QCOMPARE(PaneLayout::split(full, "q0", "row", "extra"), full);
+        QVariantList leaves;
+        for (int i = 0; i <= PaneLayout::kMaxPanes; ++i) leaves << PaneLayout::leaf(QStringLiteral("z%1").arg(i));
+        QVERIFY(!PaneLayout::valid(QVariantMap{{"split", "row"}, {"children", leaves}}));
     }
 
     void layoutRemovesAndCollapses() {
@@ -1296,10 +1340,10 @@ private slots:
         // Malformed trees: duplicate panes, too many panes, a bad split.
         const QVariantMap dup = splitNode("row", PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-1"), 0.5);
         expectOnePerSession({tabLayoutJson("t", dup, "pane-1", {{"pane-1", "s-1"}})});
-        QVariantList kids;
-        for (const char* id : {"pane-1", "pane-2", "p3", "p4", "p5"}) kids << PaneLayout::leaf(QString::fromLatin1(id));
-        const QVariantMap five{{"split", "row"}, {"children", kids}};
-        expectOnePerSession({tabLayoutJson("t", five, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
+        QVariantList kids{PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-2")};
+        while (kids.size() <= PaneLayout::kMaxPanes) kids << PaneLayout::leaf(QStringLiteral("p%1").arg(kids.size() + 1));
+        const QVariantMap tooMany{{"split", "row"}, {"children", kids}};
+        expectOnePerSession({tabLayoutJson("t", tooMany, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
         const QVariantMap bad{{"split", "diagonal"},
                               {"children", QVariantList{PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-2")}}};
         expectOnePerSession({tabLayoutJson("t", bad, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});

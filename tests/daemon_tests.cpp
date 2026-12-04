@@ -47,6 +47,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "taskboard.h"
+#include "panelayout.h"
 #include "workspacebackend.h"
 #include "worktrees.h"
 
@@ -8547,13 +8548,11 @@ private slots:
         win.forgetTabLayout(QStringLiteral("tab-1"));
         QTRY_VERIFY_WITH_TIMEOUT(listedTabLayouts(sock).isEmpty(), 3000);
 
-        // Too many panes for one tab, or no tree: not stored.
+        // Too many panes for one tab (over PaneLayout::kMaxPanes), or no tree: not stored.
+        QVariantMap tooMany;
+        for (int i = 0; i <= PaneLayout::kMaxPanes; ++i) tooMany.insert(QStringLiteral("p%1").arg(i), sids[i % 2 ? 3 : 0]);
         win.setTabLayout(QStringLiteral("tab-3"), {{QStringLiteral("tree"), leafNode(paneIds[0])},
-                                                   {QStringLiteral("sessions"), QVariantMap{{QStringLiteral("p1"), sids[0]},
-                                                                                            {QStringLiteral("p2"), sids[3]},
-                                                                                            {QStringLiteral("p3"), sids[0]},
-                                                                                            {QStringLiteral("p4"), sids[3]},
-                                                                                            {QStringLiteral("p5"), sids[0]}}}});
+                                                   {QStringLiteral("sessions"), tooMany}});
         win.setTabLayout(QStringLiteral("tab-4"), {{QStringLiteral("sessions"), QVariantMap{{paneIds[0], sids[0]}}}});
         // tab-5 is stored; once it is listed, the two before it were handled.
         win.setTabLayout(QStringLiteral("tab-5"), {{QStringLiteral("tree"), leafNode(paneIds[3])},

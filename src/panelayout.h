@@ -17,7 +17,9 @@
 class PaneLayout : public QObject {
     Q_OBJECT
 public:
-    static constexpr int kMaxPanes = 4;
+    static constexpr int kMaxPanes = 16;
+    static constexpr qreal kMinPaneWidth = 120.0;
+    static constexpr qreal kMinPaneHeight = 60.0;
 
     using QObject::QObject;
 
@@ -37,6 +39,11 @@ public:
     Q_INVOKABLE static QStringList panes(const QVariantMap& tree);
     Q_INVOKABLE static int count(const QVariantMap& tree) { return int(panes(tree).size()); }
     Q_INVOKABLE static bool canSplit(const QVariantMap& tree) { return count(tree) < kMaxPanes; }
+    // True when splitting `paneId` in `direction` stays within kMaxPanes and
+    // leaves every resulting pane at least kMinPaneWidth x kMinPaneHeight when
+    // `width` and `height` are positive.
+    Q_INVOKABLE static bool canSplitIn(const QVariantMap& tree, const QString& paneId, const QString& direction,
+                                       qreal width, qreal height, qreal gap);
 
     // Pane rectangles within `bounds`, with `gap` pixels between panes:
     // {"pane-1": {x, y, width, height}, ...}
