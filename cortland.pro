@@ -1,5 +1,5 @@
 # Cortland: a terminal built for AI agents.
-QT += core gui qml quick quickcontrols2 dbus concurrent sql
+QT += core gui qml quick quickcontrols2 dbus concurrent sql network
 # The test driver delivers keys through the window-system path (QPA).
 QT += gui-private
 CONFIG += no_private_qt_headers_warning
@@ -62,6 +62,7 @@ HEADERS += \
     src/panenames.h \
     src/pathutil.h \
     src/agentmail.h \
+    src/agentinbox.h \
     src/taskboard.h \
     src/sessionstore.h \
     src/sandbox.h \
@@ -141,6 +142,7 @@ SOURCES += \
     src/panelaunch.cpp \
     src/panenames.cpp \
     src/agentmail.cpp \
+    src/agentinbox.cpp \
     src/taskboard.cpp \
     src/sessionstore.cpp \
     src/sandbox.cpp \

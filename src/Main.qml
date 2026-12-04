@@ -400,6 +400,14 @@ ApplicationWindow {
         openSessionTab(s, allPaneIds(), true)
     }
 
+    // An Agents inbox row with no pane (task spawn --headless): opens the
+    // running session in a tab of its own.
+    function openHeadlessSession(paneId) {
+        const s = automation.headlessDescriptor(paneId)
+        if (!s.sessionId) return
+        openSessionTab(s, allPaneIds(), true)
+    }
+
     function allClaimedSessionIds() {
         const claimed = []
         const st = sessionState()
@@ -531,7 +539,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
-    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("agents") }
+    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("git") }
     Shortcut { sequence: "Ctrl+Shift+H"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("hosts"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+E"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("files"); if (win.sidebarVisible) sidebar.focusPanel() } }
@@ -780,18 +788,8 @@ ApplicationWindow {
                 sidebarVisible: win.sidebarVisible
                 // Things waiting on you, once each: an agent held by a pending
                 // approval already counts through that approval.
-                badge: {
-                    let n = approvals.count
-                    const held = approvals.pending.map(a => a.paneId)
-                    const states = win.tabStates
-                    for (let i = 0; i < states.length; ++i) {
-                        if (states[i] !== "ready") continue
-                        const g = grids.itemAt(i)
-                        if (g && held.some(p => g.hasPane(p))) continue
-                        n++
-                    }
-                    return n
-                }
+                // Every agent in the inbox counts, panes and headless alike.
+                badge: approvals.count + automation.inboxNeedsYou
                 onPanelClicked: (id) => win.railClicked(id)
             }
 

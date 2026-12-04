@@ -29,6 +29,7 @@ Rectangle {
     function focusPanel() {
         if (panel === "search") searchPanel.focusField()
         else if (panel === "files") filesPanel.focusTree()
+        else if (panel === "agents") agentsPanel.focusInbox()
     }
 
     Rectangle {
@@ -55,6 +56,7 @@ Rectangle {
         currentIndex: Math.max(0, sidebar.order.indexOf(sidebar.panel))
 
         AgentsPanel {
+            id: agentsPanel
             onActivated: (paneId) => sidebar.activated(paneId)
         }
         GitPanel {

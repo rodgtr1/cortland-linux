@@ -6,6 +6,8 @@
 #include "agentquestion.h"
 #include "ipcserver.h"
 #include "agentmail.h"
+#include "agentinbox.h"
+#include "multiwindow.h"
 #include "panelayout.h"
 #include "panenames.h"
 #include "sandbox.h"
@@ -24,6 +26,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocalSocket>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QSet>
@@ -148,6 +151,15 @@ void Automation::registerPane(TerminalView* view) {
     if (id.isEmpty() || m_panes.value(id) == view) return;
     m_panes.insert(id, view);
     if (!m_order.contains(id)) m_order << id;
+    if (!m_registeredAt.contains(id)) m_registeredAt.insert(id, QDateTime::currentDateTimeUtc());
+    // A headless session opened in a pane here is a pane now (its running
+    // time still counts from when it started).
+    if (const auto h = m_headless.constFind(id); h != m_headless.cend() && h->startedAt.isValid())
+        m_registeredAt.insert(id, h->startedAt);
+    if (m_headless.remove(id)) {
+        m_headlessOrder.removeAll(id);
+        emit agentRowsChanged();
+    }
     // (Qt::UniqueConnection can't be used with a lambda; the check above
     // keeps a view from being connected twice.)
     connect(view, &TerminalView::agentStateChanged, this, [this, view] { onAgentState(view); });
@@ -600,6 +612,237 @@ QVariantList Automation::agentTabs() const {
     QVariantList out;
     for (const Row& r : rows) out << r.map;
     return out;
+}
+
+// --- the Agents inbox -------------------------------------------------------------------
+
+QVariantList Automation::agentInbox() const {
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    QSet<QString> held;  // panes with an edit waiting for review
+    if (m_desk)
+        for (const QVariant& a : m_desk->pending()) held << a.toMap().value("paneId").toString();
+
+    auto workerOf = [this](const QString& paneId, const taskboard::Task** task) -> const taskboard::Worker* {
+        for (const taskboard::Task& t : m_tasks)
+            if (const taskboard::Worker* w = t.workerForPane(paneId)) {
+                *task = &t;
+                return w;
+            }
+        return nullptr;
+    };
+    auto ledTask = [this](const QString& paneId) -> const taskboard::Task* {
+        for (const taskboard::Task& t : m_tasks)
+            if (!t.done && t.leadPane == paneId) return &t;
+        return nullptr;
+    };
+    auto oneLine = [](const QString& text) {
+        QString line = text.simplified();
+        return line.size() > 200 ? line.left(199) + QStringLiteral("…") : line;
+    };
+
+    struct Facts {
+        QString paneId, sessionId, tabId, state, name, cwd, repoRoot, branch;
+        bool headless = false, sandboxed = false, failed = false, exited = false;
+        int exitCode = 0;
+        QDateTime changedAt, startedAt, failedAt;
+    };
+    auto rowFor = [&](const Facts& f) {
+        const taskboard::Task* task = nullptr;
+        const taskboard::Worker* w = workerOf(f.paneId, &task);
+        if (!task) task = ledTask(f.paneId);
+        const agentinbox::Bucket bucket =
+            agentinbox::bucketFor(f.state, held.contains(f.paneId), f.failed, f.exited, f.exitCode);
+        QDateTime since = f.changedAt;
+        if (bucket == agentinbox::Failed && !f.exited && f.failedAt.isValid()) since = f.failedAt;
+        const qint64 sinceSeconds = since.isValid() ? std::max<qint64>(0, since.secsTo(now)) : 0;
+        const QString clock = elapsed(sinceSeconds);
+
+        const QString logTitle = m_sessionTitles.value(m_paneLog.value(f.paneId));
+        QString title = w ? taskboard::label(*w) : f.name;
+        if (title.isEmpty()) title = logTitle;
+        if (title.isEmpty()) title = m_tabTitles.value(f.tabId);
+        if (title.isEmpty()) title = QFileInfo(f.cwd).fileName();
+        if (title.isEmpty()) title = tr("Terminal");
+
+        QString status;
+        switch (bucket) {
+        case agentinbox::Asking: status = tr("Needs input · %1").arg(clock); break;
+        case agentinbox::Approval: status = tr("Edit waiting for review"); break;
+        case agentinbox::Failed:
+            status = f.exited ? tr("Exited %1").arg(f.exitCode) : tr("Command failed · %1").arg(clock);
+            break;
+        case agentinbox::Done:
+            status = f.exited ? tr("Exited") : tr("Done · %1").arg(clock);
+            break;
+        case agentinbox::Working: status = tr("Working · %1").arg(clock); break;
+        case agentinbox::Quiet: status = f.headless ? tr("Starting") : tr("Idle"); break;
+        }
+        if (w && (w->status == "waiting on lead" || w->status == "reported"))
+            status += QStringLiteral(" · ") + (w->status == "reported" ? tr("reported") : tr("asked its lead"));
+
+        // Its last word: what it last told its lead, else its session's title.
+        QString lastReply;
+        if (w && task) {
+            const QString label = taskboard::label(*w);
+            for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
+                if (it->from == label && it->kind != "note") {
+                    lastReply = oneLine(it->text);
+                    break;
+                }
+        }
+        if (lastReply.isEmpty() && logTitle != title) lastReply = oneLine(logTitle);
+
+        QVariantMap row{{"paneId", f.paneId},
+                        {"sessionId", f.sessionId},
+                        {"headless", f.headless},
+                        {"tabId", f.tabId},
+                        {"state", f.state},
+                        {"bucket", int(bucket)},
+                        {"bucketName", agentinbox::bucketName(bucket)},
+                        {"title", title},
+                        {"status", status},
+                        {"sinceSeconds", sinceSeconds},
+                        {"sandboxed", f.sandboxed},
+                        {"approvalWaiting", held.contains(f.paneId)},
+                        {"repo", QFileInfo(f.repoRoot.isEmpty() ? f.cwd : f.repoRoot).fileName()},
+                        {"branch", f.branch},
+                        {"lastReply", lastReply}};
+        if (task) row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
+        if (w) row["worker"] = w->id;
+        if (f.startedAt.isValid()) row["running"] = elapsed(std::max<qint64>(0, f.startedAt.secsTo(now)));
+        if (const auto u = usageFrom(m_telemetry.value(f.paneId)); u && u->assistantResponses > 0) {
+            QStringList parts;
+            if (u->model) parts << telemetry::shortModel(*u->model);
+            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) parts << telemetry::formatCost(*cost);
+            row["cost"] = parts.join(QStringLiteral(" · "));
+        }
+        return row;
+    };
+
+    QVariantList rows;
+    for (TerminalView* v : panes()) {
+        const QString id = v->paneId();
+        const QString state = v->agentState();
+        const taskboard::Task* task = nullptr;
+        const bool worker = workerOf(id, &task) != nullptr;
+        // A pane belongs in the inbox once an agent has shown up in it, or
+        // when it is a task's worker or lead, or a command failed there.
+        if (state == "idle" && m_telemetry.value(id).isEmpty() && !m_lastAgentEvent.contains(id) && !worker &&
+            !ledTask(id) && !m_failedAt.contains(id))
+            continue;
+        Facts f;
+        f.paneId = id;
+        f.sessionId = v->daemonSessionId();
+        f.tabId = v->tabId();
+        f.state = state;
+        f.name = v->paneName();
+        f.cwd = v->workingDirectory();
+        f.repoRoot = v->repoRoot();
+        f.branch = v->branch();
+        f.sandboxed = v->sandboxed();
+        f.failed = m_failedAt.contains(id);
+        f.failedAt = m_failedAt.value(id);
+        f.changedAt = v->agent() ? v->agent()->changedAt() : QDateTime();
+        f.startedAt = m_registeredAt.value(id);
+        rows << rowFor(f);
+    }
+    for (const QString& id : m_headlessOrder) {
+        if (pane(id) || !m_headless.contains(id)) continue;
+        const Headless& h = m_headless[id];
+        Facts f;
+        f.paneId = id;
+        f.sessionId = h.sessionId;
+        f.headless = true;
+        f.state = h.state;
+        f.name = h.meta.value("name").toString();
+        f.cwd = h.meta.value("cwd").toString();
+        f.repoRoot = h.meta.value("repoRoot").toString();
+        f.branch = h.meta.value("worktreeBranch").toString();
+        f.sandboxed = h.meta.value("sandbox").toBool();
+        f.exited = h.exited;
+        f.exitCode = h.exitCode;
+        f.changedAt = h.changedAt;
+        f.startedAt = h.startedAt;
+        rows << rowFor(f);
+    }
+    agentinbox::sort(rows);
+    return rows;
+}
+
+int Automation::inboxNeedsYou() const { return agentinbox::needsYou(agentInbox()); }
+
+void Automation::applyHeadlessAgentState(Headless& h, const QJsonObject& st) {
+    const QString state = st.value("state").toString();
+    if (!state.isEmpty()) h.state = state;
+    const qint64 ms = qint64(st.value("changedAtMs").toInteger(0));
+    h.changedAt = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC() : QDateTime::currentDateTimeUtc();
+}
+
+bool Automation::replyToAgent(const QString& paneId, const QString& text) {
+    if (text.isEmpty()) return false;
+    if (pane(paneId)) return sendToAgent(paneId, text);
+    const auto it = m_headless.constFind(paneId);
+    if (it == m_headless.cend() || it->exited) return false;
+    controlRequest({{"action", "pane_run"}, {"pane_id", paneId}, {"text", text}}, [](const QJsonObject& reply) {
+        if (!reply.value("ok").toBool()) qWarning() << "Couldn't reply to the agent:" << reply.value("error").toString();
+    });
+    return true;
+}
+
+namespace {
+// The last `lines` lines of `text`, without trailing blank lines.
+QString tailLines(const QString& text, int lines) {
+    QStringList all = text.split('\n');
+    while (!all.isEmpty() && all.last().trimmed().isEmpty()) all.removeLast();
+    if (lines > 0 && all.size() > lines) all = all.mid(all.size() - lines);
+    return all.join('\n');
+}
+} // namespace
+
+void Automation::readAgentOutput(const QString& paneId, int lines) {
+    lines = std::clamp(lines, 1, 200);
+    if (TerminalView* v = pane(paneId)) {
+        emit agentOutput(paneId, tailLines(v->readVisible(), lines));
+        return;
+    }
+    if (!m_headless.contains(paneId)) return;
+    QPointer<Automation> self(this);
+    // The whole screen: an agent's UI pads the bottom, which tailLines drops.
+    controlRequest({{"action", "pane_read"}, {"pane_id", paneId}}, [self, paneId, lines](const QJsonObject& reply) {
+        if (self && reply.value("ok").toBool())
+            emit self->agentOutput(paneId, tailLines(reply.value("result").toObject().value("text").toString(), lines));
+    });
+}
+
+QVariantMap Automation::headlessDescriptor(const QString& paneId) const {
+    const auto it = m_headless.constFind(paneId);
+    if (it == m_headless.cend() || pane(paneId)) return {};
+    return MultiWindowState::descriptorFromMeta(it->sessionId, it->paneId, it->meta);
+}
+
+void Automation::controlRequest(const QJsonObject& request, std::function<void(const QJsonObject&)> done) {
+    auto* socket = new QLocalSocket(this);
+    auto buffer = std::make_shared<QByteArray>();
+    auto finished = std::make_shared<bool>(false);
+    auto finish = [socket, done, finished](const QJsonObject& reply) {
+        if (*finished) return;
+        *finished = true;
+        socket->disconnect();
+        socket->abort();
+        socket->deleteLater();
+        done(reply);
+    };
+    connect(socket, &QLocalSocket::connected, socket,
+            [socket, request] { socket->write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n'); });
+    connect(socket, &QLocalSocket::readyRead, socket, [socket, buffer, finish] {
+        *buffer += socket->readAll();
+        const qsizetype nl = buffer->indexOf('\n');
+        if (nl >= 0) finish(QJsonDocument::fromJson(buffer->left(nl)).object());
+    });
+    connect(socket, &QLocalSocket::errorOccurred, socket, [finish] { finish({}); });
+    connect(socket, &QLocalSocket::disconnected, socket, [finish] { finish({}); });
+    QTimer::singleShot(5000, socket, [finish] { finish({}); });
+    socket->connectToServer(socketPath());
 }
 
 QVariantMap Automation::sessionTotals() const {
@@ -2146,6 +2389,8 @@ void Automation::setRateOverrides(const QVariantMap& overrides) {
 void Automation::setApprovalDesk(ApprovalDesk* desk) {
     m_desk = desk;
     connect(desk, &ApprovalDesk::decision, this, &Automation::emitDiffEvent);
+    // The inbox sorts an agent with an edit waiting above working ones.
+    connect(desk, &ApprovalDesk::pendingChanged, this, &Automation::agentRowsChanged);
     connect(desk, &ApprovalDesk::parkedChanged, this, [this](const QString& paneId, bool parked) {
         if (TerminalView* v = pane(paneId)) v->agent()->approvalParked(parked);
     });
@@ -2191,6 +2436,24 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
             }
         }
     }
+    m_headless.clear();
+    m_headlessOrder.clear();
+    for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
+        const QJsonObject st = it.value().toObject();
+        const QString paneId = st.value(QStringLiteral("paneId")).toString();
+        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || pane(paneId)) continue;
+        Headless h;
+        h.sessionId = it.key();
+        h.paneId = paneId;
+        h.meta = st.value(QStringLiteral("meta")).toObject();
+        const qint64 started = qint64(h.meta.value(QStringLiteral("startedAtMs")).toInteger(0));
+        if (started > 0) h.startedAt = QDateTime::fromMSecsSinceEpoch(started).toUTC();
+        h.exited = st.value(QStringLiteral("exited")).toBool();
+        h.exitCode = st.value(QStringLiteral("exitCode")).toInt();
+        applyHeadlessAgentState(h, st);
+        m_headless.insert(paneId, h);
+        m_headlessOrder << paneId;
+    }
     if (snapshot.contains(QStringLiteral("tasks"))) {
         m_tasks.clear();
         for (const QJsonValue& v : snapshot.value(QStringLiteral("tasks")).toArray()) {
@@ -2219,9 +2482,43 @@ QJsonObject Automation::exportTasksState() const {
 
 void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     const QString kind = event.value(QStringLiteral("kind")).toString();
+    if (kind == QLatin1String("session_opened")) {
+        const QJsonObject meta = event.value(QStringLiteral("meta")).toObject();
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        if (!meta.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || pane(paneId)) return;
+        Headless h;
+        h.sessionId = event.value(QStringLiteral("sessionId")).toString();
+        h.paneId = paneId;
+        h.meta = meta;
+        const qint64 started = qint64(meta.value(QStringLiteral("startedAtMs")).toInteger(0));
+        h.startedAt = started > 0 ? QDateTime::fromMSecsSinceEpoch(started).toUTC() : QDateTime::currentDateTimeUtc();
+        h.changedAt = h.startedAt;
+        if (!m_headless.contains(paneId)) m_headlessOrder << paneId;
+        m_headless.insert(paneId, h);
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("session_exited") || kind == QLatin1String("session_closed")) {
+        const QString sid = event.value(QStringLiteral("sessionId")).toString();
+        for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
+            if (it->sessionId != sid) continue;
+            if (kind == QLatin1String("session_closed")) {
+                m_headlessOrder.removeAll(it.key());
+                m_headless.erase(it);
+            } else {
+                it->exited = true;
+                it->exitCode = event.value(QStringLiteral("exitCode")).toInt();
+                it->changedAt = QDateTime::currentDateTimeUtc();
+            }
+            emit agentRowsChanged();
+            break;
+        }
+        if (kind == QLatin1String("session_exited")) return;
+    }
     if (kind == QLatin1String("agent_state")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
         const QJsonObject st = event.value(QStringLiteral("agentState")).toObject();
+        if (auto it = m_headless.find(paneId); it != m_headless.end()) applyHeadlessAgentState(*it, st);
         if (TerminalView* v = pane(paneId); v && v->agent()) {
             AgentStateDetector::State s = AgentStateDetector::Idle;
             if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
@@ -2254,6 +2551,8 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     }
     if (kind == QLatin1String("pane_renamed")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        if (auto it = m_headless.find(paneId); it != m_headless.end())
+            it->meta[QStringLiteral("name")] = event.value(QStringLiteral("name")).toString();
         if (TerminalView* v = pane(paneId)) {
             v->setPaneName(event.value(QStringLiteral("name")).toString());
         }

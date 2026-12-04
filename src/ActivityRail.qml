@@ -5,8 +5,8 @@ import QtQuick.Shapes
 // The 48px icon rail on the window's left edge, as in the Mac app: one icon
 // per sidebar panel, the selected one in the text color and the rest muted.
 // Clicking a new icon shows its panel; clicking the selected one toggles the
-// sidebar. The Agents icon carries a red badge counting tabs that need input
-// plus edits waiting for review.
+// sidebar. The Agents icon carries a red badge counting agents that need you
+// (asking for input, or failed) plus edits waiting for review.
 Rectangle {
     id: rail
     property string panel: "agents"
