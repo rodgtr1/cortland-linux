@@ -58,7 +58,11 @@ tar -xzf "$DL/libghostty-vt-$VERSION-deps.tar.gz"
 CACHE="$(mktemp -d)"
 trap 'rm -rf "$CACHE"' EXIT
 cd "libghostty-vt-$VERSION"
-ZIG_GLOBAL_CACHE_DIR="$CACHE" "$ZIG" build \
+# Ghostty's build reads its version from git when it sits in a repository.
+# Inside ours it would find Cortland's tags (v0.1.0) and abort ("tagged
+# releases must be in vX.Y.Z format matching build.zig"), so stop git's
+# search at third_party/ and let it use its own version.
+GIT_CEILING_DIRECTORIES="$TP" ZIG_GLOBAL_CACHE_DIR="$CACHE" "$ZIG" build \
   --prefix "$TP/ghostty-vt" \
   --system "../libghostty-vt-$VERSION-deps" \
   -Doptimize=ReleaseFast \
