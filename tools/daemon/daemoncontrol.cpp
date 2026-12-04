@@ -345,6 +345,11 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
                     {QStringLiteral("sessionId"), sessionId},
                     {QStringLiteral("paneId"), pid},
                     {QStringLiteral("agentState"), s->agentStateJson()}});
+    // Mail held while no agent ran here goes now that one does.
+    // Deferred: delivery feeds the detector, which must not re-enter here.
+    if (s->agent->state() != AgentStateDetector::Idle && m_outbox.contains(pid)) {
+        QTimer::singleShot(0, this, [this, pid] { flushOutbox(pid); });
+    }
 }
 
 void DaemonServer::pushApprovalModeEvent(const QString& changedBy, bool force, DaemonClient* except) {
@@ -1244,7 +1249,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     const bool restricted = conn->restricted();
     const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
                              action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
-                             action == QLatin1String("pane_split");
+                             action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve");
     const QString callerPaneId = needsCaller ? callerPaneForConnection(conn) : QString();
     const DaemonSession* callerSession = !callerPaneId.isEmpty() ? findSessionByPaneId(callerPaneId) : nullptr;
 
@@ -1667,6 +1672,23 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (!m_approvalDesk) {
             conn->reply(ipcFail(QStringLiteral("The approval desk is not available")));
             return;
+        }
+        // An agent must not approve edits, its own or another agent's, nor turn
+        // on auto-approve with --remember: only the person decides. From a pane
+        // the detector says runs an agent, or the approval's own pane, refuse.
+        // A plain shell pane, or a caller outside any pane, may still resolve.
+        if (!callerPaneId.isEmpty()) {
+            QString approvalPane;
+            for (const QVariant& item : m_approvalDesk->pending()) {
+                const QVariantMap m = item.toMap();
+                if (m.value(QStringLiteral("id")).toInt() == id) approvalPane = m.value(QStringLiteral("paneId")).toString();
+            }
+            if (callerPaneId == approvalPane || (callerSession && callerSession->agent &&
+                                                 callerSession->agent->state() != AgentStateDetector::Idle)) {
+                conn->reply(ipcFail(QStringLiteral(
+                    "Approvals are for the person to decide: they can't be resolved from an agent's pane")));
+                return;
+            }
         }
         if (!m_approvalDesk->resolve(id, accepted, remember)) {
             conn->reply(ipcFail(QStringLiteral("No pending approval %1").arg(id)));

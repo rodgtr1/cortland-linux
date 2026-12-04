@@ -158,6 +158,9 @@ struct DaemonSession {
     QString repoRoot() const;
     bool isWorker() const;
     bool acceptsMessages() const;
+    // A program is running and the agent detector says it is an agent (any
+    // state but idle): the only kind of pane mail is typed into.
+    bool runsAgent() const;
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
     QString sandboxRoot() const;
@@ -206,6 +209,10 @@ public:
     void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
+    int taskFileWritesForTest() const { return m_taskFileWrites; }
+    // Writes every task file with unsaved log entries now (done, eviction,
+    // handoff, shutdown).
+    void flushDirtyTasks();
     // Runs inside takeoverAndListen() right after the old daemon acknowledged
     // HandoffCommit, before the new one owns the socket path.
     void setAfterHandoffCommitHookForTest(std::function<void()> hook) { m_afterCommitHook = std::move(hook); }
@@ -332,6 +339,8 @@ private:
     void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                    const QString& text);
     void saveTask(const taskboard::Task& task);
+    void markTaskDirty(const taskboard::Task& task);
+    void writeTaskFile(const taskboard::Task& task);
     QJsonObject taskJson(const taskboard::Task& task) const;
     QString closeBlocker(const taskboard::Worker& worker) const;
     void deliverMail(const QString& paneId, const QString& envelope);
@@ -486,6 +495,11 @@ private:
     int m_nextForwardReqId = 1;
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;
+    // Task files changed by log entries, written together a moment later
+    // (250 ms) instead of once per entry; see markTaskDirty.
+    QTimer m_taskSaveTimer;
+    QSet<QString> m_dirtyTasks;
+    int m_taskFileWrites = 0;
     QString m_lastError;
 };
 

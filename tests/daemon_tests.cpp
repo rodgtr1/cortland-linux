@@ -2836,6 +2836,287 @@ private slots:
         return fd;
     }
 
+    // An agent can't approve edits: not its own, not another agent's, and not
+    // with --remember session. From a plain shell pane, or outside any pane,
+    // the person still can.
+    void approvalResolveRefusedFromAgentPanes() {
+        const QString ctlBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-selfapprove-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        {
+            QFile f(cfgPath);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("[approval]\nmode = \"ask\"\n");
+        }
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock, cfgPath);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        // Each pane waits for an approval id in its own file, then runs
+        // `cortland-ctl approval accept <id> $EXTRA` from inside the pane.
+        const QString script = dir.filePath(QStringLiteral("resolver.sh"));
+        {
+            QFile f(script);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("#!/bin/sh\n"
+                    "while [ ! -s \"$ID_FILE\" ]; do sleep 0.05; done\n"
+                    "\"$CTL\" approval accept \"$(cat \"$ID_FILE\")\" $EXTRA > \"$OUT_FILE.tmp\" 2>&1\n"
+                    "echo \"exit=$?\" >> \"$OUT_FILE.tmp\"\n"
+                    "mv \"$OUT_FILE.tmp\" \"$OUT_FILE\"\n"
+                    "exec sleep 30\n");
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        QStringList sids;
+        auto startPane = [&](const QString& paneId, const QString& name, const QString& extra) {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), paneId}});
+            const QStringList env = {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+                                     QStringLiteral("CORTLAND_PANE_ID=") + paneId, QStringLiteral("CTL=") + ctlBin,
+                                     QStringLiteral("ID_FILE=") + dir.filePath(name + QStringLiteral(".id")),
+                                     QStringLiteral("OUT_FILE=") + dir.filePath(name + QStringLiteral(".out")),
+                                     QStringLiteral("EXTRA=") + extra};
+            const bool ok = pty.start(QStringLiteral("/bin/sh"), {script}, dir.path(), env, 80, 24, 0, 0);
+            if (ok) sids << pty.sessionId();
+            return ok;
+        };
+        const QString askerPane = QStringLiteral("55555555-0000-4000-8000-00000000000a");
+        const QString agentPane = QStringLiteral("55555555-0000-4000-8000-00000000000b");
+        const QString shellPane = QStringLiteral("55555555-0000-4000-8000-00000000000c");
+        const QString session = QStringLiteral("--remember session");
+        QVERIFY(startPane(askerPane, QStringLiteral("asker"), session));
+        QVERIFY(startPane(agentPane, QStringLiteral("agent"), session));
+        QVERIFY(startPane(shellPane, QStringLiteral("shell"), QString()));
+        auto cleanupSessions = qScopeGuard([&] {
+            for (const QString& sid : std::as_const(sids)) DaemonPty::killSession(sid, sock);
+        });
+        // The detector says the second pane runs an agent.
+        QVERIFY(sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                       {QStringLiteral("pane_id"), agentPane},
+                                       {QStringLiteral("status"), QStringLiteral("busy")},
+                                       {QStringLiteral("protocol_version"), 2}})
+                    .value(QStringLiteral("ok"))
+                    .toBool());
+
+        // Park an approval for the asking pane; returns the fd waiting for its answer.
+        auto park = [&](const QString& file) -> int {
+            const int fd = sendIpcNoReply(ctrlSock, {{QStringLiteral("action"), QStringLiteral("show_diff")},
+                                             {QStringLiteral("pane_id"), askerPane},
+                                             {QStringLiteral("path"), dir.filePath(file)},
+                                             {QStringLiteral("old"), QStringLiteral("old\n")},
+                                             {QStringLiteral("new"), QStringLiteral("new\n")}});
+            if (fd >= 0) ::shutdown(fd, SHUT_WR);
+            return fd;
+        };
+        auto pendingIds = [&]() {
+            QList<int> ids;
+            const QJsonObject rep = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("approval_list")}});
+            for (const QJsonValue& v :
+                 rep.value(QStringLiteral("result")).toObject().value(QStringLiteral("approvals")).toArray())
+                ids << v.toObject().value(QStringLiteral("id")).toInt();
+            return ids;
+        };
+        auto writeFile = [&](const QString& name, const QByteArray& data) {
+            QFile f(dir.filePath(name));
+            return f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
+        };
+        auto readOut = [&](const QString& name) {
+            QFile f(dir.filePath(name + QStringLiteral(".out")));
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+
+        const int fd1 = park(QStringLiteral("one.txt"));
+        QVERIFY(fd1 >= 0);
+        auto closeFd1 = qScopeGuard([&] { ::close(fd1); });
+        QTRY_COMPARE_WITH_TIMEOUT(pendingIds().size(), 1, 3000);
+        const int id1 = pendingIds().first();
+        const QByteArray id1Text = QByteArray::number(id1);
+
+        // 1. The asking pane can't approve its own edit.
+        QVERIFY(writeFile(QStringLiteral("asker.id"), id1Text));
+        QTRY_VERIFY_WITH_TIMEOUT(!readOut(QStringLiteral("asker")).isEmpty(), 5000);
+        QVERIFY2(readOut(QStringLiteral("asker")).contains(QStringLiteral("person to decide")),
+                 qPrintable(readOut(QStringLiteral("asker"))));
+        QVERIFY(!readOut(QStringLiteral("asker")).contains(QStringLiteral("exit=0")));
+        QCOMPARE(pendingIds(), QList<int>{id1});
+
+        // 2. Another agent's pane can't approve it either.
+        QVERIFY(writeFile(QStringLiteral("agent.id"), id1Text));
+        QTRY_VERIFY_WITH_TIMEOUT(!readOut(QStringLiteral("agent")).isEmpty(), 5000);
+        QVERIFY2(readOut(QStringLiteral("agent")).contains(QStringLiteral("person to decide")),
+                 qPrintable(readOut(QStringLiteral("agent"))));
+        QCOMPARE(pendingIds(), QList<int>{id1});
+
+        // 3. A plain shell pane (no agent) may.
+        QVERIFY(writeFile(QStringLiteral("shell.id"), id1Text));
+        QTRY_VERIFY_WITH_TIMEOUT(!readOut(QStringLiteral("shell")).isEmpty(), 5000);
+        QVERIFY2(readOut(QStringLiteral("shell")).contains(QStringLiteral("exit=0")),
+                 qPrintable(readOut(QStringLiteral("shell"))));
+        QTRY_VERIFY_WITH_TIMEOUT(pendingIds().isEmpty(), 3000);
+
+        // 4. So may a caller outside any pane (the test process).
+        const int fd2 = park(QStringLiteral("two.txt"));
+        QVERIFY(fd2 >= 0);
+        auto closeFd2 = qScopeGuard([&] { ::close(fd2); });
+        QTRY_COMPARE_WITH_TIMEOUT(pendingIds().size(), 1, 3000);
+        const QJsonObject outside = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("approval_resolve")},
+                                                           {QStringLiteral("id"), pendingIds().first()},
+                                                           {QStringLiteral("accepted"), false}});
+        QVERIFY2(outside.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(outside).toJson(QJsonDocument::Compact))));
+        QTRY_VERIFY_WITH_TIMEOUT(pendingIds().isEmpty(), 3000);
+    }
+
+    // Mail is typed into the pane, so it goes only to an agent: a pane running
+    // another program (here cat, standing in for python or psql) keeps it
+    // queued, the sender is told, and it goes once an agent runs there.
+    void mailQueuedUntilAgentRunsInPane() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-mailagent-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString paneId = QStringLiteral("66666666-0000-4000-8000-00000000000a");
+        const QString typed = dir.filePath(QStringLiteral("typed.txt"));
+        QString sid;
+        {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), paneId}});
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec cat > '%1'").arg(typed)},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            sid = pty.sessionId();
+        }
+        auto cleanupSession = qScopeGuard([&] { DaemonPty::killSession(sid, sock); });
+        auto typedText = [&] {
+            QFile f(typed);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+
+        const QJsonObject rep = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                                       {QStringLiteral("pane_id"), paneId},
+                                                       {QStringLiteral("text"), QStringLiteral("rm-rf-would-run-here")}});
+        QVERIFY2(rep.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(QString::fromUtf8(QJsonDocument(rep).toJson(QJsonDocument::Compact))));
+        QCOMPARE(rep.value(QStringLiteral("result")).toObject().value(QStringLiteral("queued")).toBool(), true);
+
+        // Nothing is typed into the non-agent program.
+        QTest::qWait(2000);
+        QVERIFY2(!typedText().contains(QStringLiteral("rm-rf-would-run-here")), qPrintable(typedText()));
+
+        // The detector sees an agent: the queued message goes.
+        QVERIFY(sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("agent_status")},
+                                       {QStringLiteral("pane_id"), paneId},
+                                       {QStringLiteral("status"), QStringLiteral("busy")},
+                                       {QStringLiteral("protocol_version"), 2}})
+                    .value(QStringLiteral("ok"))
+                    .toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(typedText().contains(QStringLiteral("rm-rf-would-run-here")), 5000);
+
+        // Sent to an agent, it isn't queued.
+        const QJsonObject direct = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                                          {QStringLiteral("pane_id"), paneId},
+                                                          {QStringLiteral("text"), QStringLiteral("second")}});
+        QVERIFY(direct.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!direct.value(QStringLiteral("result")).toObject().contains(QStringLiteral("queued")));
+        QTRY_VERIFY_WITH_TIMEOUT(typedText().contains(QStringLiteral("second")), 5000);
+    }
+
+    // Task log entries mark the file dirty; a burst is written once, a moment
+    // later, and a finished task is on disk complete at once.
+    void taskLogEntriesCoalesceFileWrites() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-taskwrites-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        // A lead pane starts the task (task new runs only inside a pane).
+        const QString out = dir.filePath(QStringLiteral("task.json"));
+        const QString leadUuid = QStringLiteral("77777777-0000-4000-8000-00000000000a");
+        QString sid;
+        {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+            const QStringList env = {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+                                     QStringLiteral("CORTLAND_PANE_ID=") + leadUuid, QStringLiteral("CTL=") + ctlBin,
+                                     QStringLiteral("OUT=") + out};
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"),
+                              {QStringLiteral("-c"), QStringLiteral("\"$CTL\" task new 'coalesce' > \"$OUT.tmp\" && "
+                                                                    "mv \"$OUT.tmp\" \"$OUT\"; exec sleep 30")},
+                              dir.path(), env, 80, 24, 0, 0));
+            sid = pty.sessionId();
+        }
+        auto cleanupSession = qScopeGuard([&] { DaemonPty::killSession(sid, sock); });
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo(out).size() > 0, 5000);
+        QFile of(out);
+        QVERIFY(of.open(QIODevice::ReadOnly));
+        const QJsonObject created = QJsonDocument::fromJson(of.readAll()).object();
+        const QJsonObject res = created.contains(QStringLiteral("result")) ? created.value(QStringLiteral("result")).toObject() : created;
+        const QString taskId = res.value(QStringLiteral("task")).toString();
+        const QString taskFile = res.value(QStringLiteral("file")).toString();
+        QVERIFY2(!taskId.isEmpty() && QFileInfo::exists(taskFile), qPrintable(QString::fromUtf8(QJsonDocument(created).toJson())));
+        auto readTask = [&] {
+            QFile f(taskFile);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        auto writes = [&] {
+            int n = 0;
+            QMetaObject::invokeMethod(server.server, [&] { n = server.server->taskFileWritesForTest(); },
+                                      Qt::BlockingQueuedConnection);
+            return n;
+        };
+        auto note = [&](const QString& text) {
+            return sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("task_note")},
+                                          {QStringLiteral("task"), taskId},
+                                          {QStringLiteral("text"), text}})
+                .value(QStringLiteral("ok"))
+                .toBool();
+        };
+
+        // 1. Thirty entries in quick succession: one write (two if the burst
+        //    straddled the 250 ms window), not thirty.
+        const int before = writes();
+        QElapsedTimer burst;
+        burst.start();
+        for (int i = 0; i < 30; ++i) QVERIFY(note(QStringLiteral("burst-note-%1").arg(i)));
+        const qint64 took = burst.elapsed();
+        QTRY_VERIFY_WITH_TIMEOUT(readTask().contains(QStringLiteral("burst-note-29")), 3000);
+        QTest::qWait(400);
+        const int burstWrites = writes() - before;
+        QVERIFY2(burstWrites >= 1 && burstWrites <= 1 + int(took / 250),
+                 qPrintable(QStringLiteral("%1 writes for 30 entries in %2 ms").arg(burstWrites).arg(took)));
+        for (int i = 0; i < 30; ++i) QVERIFY(readTask().contains(QStringLiteral("burst-note-%1").arg(i)));
+
+        // 2. Entries just before done are on disk as soon as done answers.
+        QVERIFY(note(QStringLiteral("last-note-a")));
+        QVERIFY(note(QStringLiteral("last-note-b")));
+        const QJsonObject done = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("task_done")},
+                                                        {QStringLiteral("task"), taskId},
+                                                        {QStringLiteral("force"), true},
+                                                        {QStringLiteral("text"), QStringLiteral("all finished")}});
+        QVERIFY2(done.value(QStringLiteral("ok")).toBool(), qPrintable(QString::fromUtf8(QJsonDocument(done).toJson())));
+        const QString md = readTask();
+        QVERIFY2(md.contains(QStringLiteral("last-note-a")) && md.contains(QStringLiteral("last-note-b")) &&
+                     md.contains(QStringLiteral("all finished")),
+                 qPrintable(md));
+    }
+
     // A `wait children` whose client went away doesn't swallow the next
     // worker event: it is queued and the next wait returns it.
     void waitChildrenKeepsEventsWhenWaiterLeft() {
@@ -3527,6 +3808,109 @@ private slots:
             if (!c.isEmpty() && QFileInfo(c).isExecutable()) return c;
         }
         return {};
+    }
+
+    // A keystroke queued behind megabytes of fs data on the mux link goes at
+    // the next frame boundary, ahead of the rest; frames are never split and
+    // one channel's frames keep their order.
+    void muxSendQueueSmallFramesAheadOfBulk() {
+        using namespace cortlandd;
+        MuxSendQueue q;
+        const uint32_t fsChannel = 7;
+        const uint32_t termChannel = 3;
+        const QByteArray chunk(int(kMuxChunkSize), 'f');
+        const int bulkFrames = (4 * 1024 * 1024) / int(kMuxChunkSize);  // 4 MiB of file data
+        for (int i = 0; i < bulkFrames; ++i) {
+            QByteArray payload = chunk;
+            payload.replace(0, 8, QByteArray::number(i).rightJustified(8, '0'));
+            q.push(encodeMux(fsChannel, MuxOp::Data, payload));
+        }
+        QByteArray wire;
+        // The link takes 1000 bytes: the first bulk frame is part-written.
+        int budget = 1000;
+        auto writer = [&](const char* d, size_t n) -> ssize_t {
+            if (budget <= 0) {
+                errno = EAGAIN;
+                return -1;
+            }
+            const ssize_t take = std::min<ssize_t>(ssize_t(n), budget);
+            wire.append(d, take);
+            budget -= int(take);
+            return take;
+        };
+        QVERIFY(q.drain(writer));
+        QCOMPARE(wire.size(), 1000);
+
+        // A keystroke, its channel's later echo, and a ping arrive now; and a
+        // small frame for the fs channel, which must stay behind that
+        // channel's bulk frames.
+        q.push(encodeMux(termChannel, MuxOp::Data, QByteArrayLiteral("k")));
+        q.push(encodeMux(0, MuxOp::Ping, QByteArray(8, '\0')));
+        q.push(encodeMux(fsChannel, MuxOp::Data, QByteArrayLiteral("fs-tail")));
+        q.push(encodeMux(termChannel, MuxOp::Data, QByteArrayLiteral("echo")));
+        budget = std::numeric_limits<int>::max();
+        QVERIFY(q.drain(writer));
+        QVERIFY(q.isEmpty());
+
+        QList<MuxPacket> frames;
+        while (!wire.isEmpty()) {
+            MuxPacket pkt;
+            QCOMPARE(decodeMux(wire, pkt), MuxDecodeResult::Ok);
+            frames << pkt;
+        }
+        QCOMPARE(frames.size(), bulkFrames + 4);
+        // The part-written frame finishes whole, then the small frames.
+        QCOMPARE(frames[0].channel, fsChannel);
+        QCOMPARE(frames[0].payload.left(8), QByteArrayLiteral("00000000"));
+        QCOMPARE(frames[1].channel, termChannel);
+        QCOMPARE(frames[1].payload, QByteArrayLiteral("k"));
+        QCOMPARE(frames[2].op, MuxOp::Ping);
+        QCOMPARE(frames[3].channel, termChannel);
+        QCOMPARE(frames[3].payload, QByteArrayLiteral("echo"));
+        // The fs channel's frames in order, its small tail last.
+        for (int i = 1; i < bulkFrames; ++i) {
+            QCOMPARE(frames[3 + i].channel, fsChannel);
+            QCOMPARE(frames[3 + i].payload.left(8), QByteArray::number(i).rightJustified(8, '0'));
+        }
+        QCOMPARE(frames.last().channel, fsChannel);
+        QCOMPARE(frames.last().payload, QByteArrayLiteral("fs-tail"));
+    }
+
+    // A manifest's tarball names go into paths and URLs: only
+    // cortlandd-<version>-linux-<arch>.tar.gz is taken.
+    void remoteManifestRejectsUnexpectedFileNames() {
+        QVERIFY(RemoteInstaller::isValidTarballName(QStringLiteral("cortlandd-0.1.0-linux-x86_64.tar.gz")));
+        QVERIFY(RemoteInstaller::isValidTarballName(QStringLiteral("cortlandd-0.1.0+g1_rc-1-linux-aarch64.tar.gz")));
+        for (const QString& bad : {QStringLiteral("../../cortlandd-0.1.0-linux-x86_64.tar.gz"),
+                                   QStringLiteral("cortlandd-0.1.0-linux-x86_64.tar.gz/../x"),
+                                   QStringLiteral("cortlandd-0.1.0-linux-x86_64.tar.gz;rm -rf ~"),
+                                   QStringLiteral("cortlandd-0.1 0-linux-x86_64.tar.gz"),
+                                   QStringLiteral("cortlandd-0.1.0-linux-X86.tar.gz"),
+                                   QStringLiteral("/tmp/cortlandd-0.1.0-linux-x86_64.tar.gz"), QString()}) {
+            QVERIFY2(!RemoteInstaller::isValidTarballName(bad), qPrintable(bad));
+        }
+
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto manifestWith = [&](const QString& file) {
+            QFile f(dir.filePath(QStringLiteral("manifest.json")));
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return RemoteInstaller::Manifest{};
+            const QJsonObject entry{{QStringLiteral("file"), file}, {QStringLiteral("sha256"), QString(64, QLatin1Char('a'))}};
+            f.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), QStringLiteral("0.1.0")},
+                                              {QStringLiteral("buildId"), QStringLiteral("0.1.0-test")},
+                                              {QStringLiteral("arches"), QJsonObject{{QStringLiteral("x86_64"), entry}}}})
+                        .toJson());
+            f.close();
+            RemoteInstaller installer;
+            installer.setBundleDirOverride(dir.path());
+            return installer.loadManifest();
+        };
+        const RemoteInstaller::Manifest good = manifestWith(QStringLiteral("cortlandd-0.1.0-linux-x86_64.tar.gz"));
+        QVERIFY2(good.ok, qPrintable(good.error));
+        QVERIFY(good.arches.contains(QStringLiteral("x86_64")));
+        const RemoteInstaller::Manifest evil = manifestWith(QStringLiteral("../../../.ssh/authorized_keys"));
+        QVERIFY(!evil.ok);
+        QVERIFY(!evil.arches.contains(QStringLiteral("x86_64")));
     }
 
     void remoteMuxFramingAndHostValidation() {

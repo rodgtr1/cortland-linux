@@ -119,11 +119,27 @@ package() {
     local _want _have
     _want="$(sh bin/build-id)"
     _have="$(sed -n 's/.*"buildId": *"\([^"]*\)".*/\1/p' "$_dist/manifest.json")"
-    if [ "$_want" = "$_have" ]; then
+    # Every file name, in the manifest and in dist/, must look like
+    # cortlandd-<version>-linux-<arch>.tar.gz before it goes into a path.
+    local _re='^cortlandd-[0-9A-Za-z.+_-]+-linux-[a-z0-9_]+\.tar\.gz$' _bad=""
+    local _f _base
+    set -f
+    for _f in $(sed -n 's/.*"file": *"\([^"]*\)".*/\1/p' "$_dist/manifest.json"); do
+      printf '%s\n' "$_f" | grep -Eq "$_re" || _bad="$_f"
+    done
+    set +f
+    if [ -n "$_bad" ]; then
+      echo "Not shipping dist/: manifest.json lists an unexpected file name: $_bad" >&2
+    elif [ "$_want" = "$_have" ]; then
       install -Dm644 "$_dist/manifest.json" "$pkgdir/usr/share/cortland/remote/manifest.json"
-      local _f
       for _f in "$_dist"/cortlandd-*-linux-*.tar.gz "$_dist"/cortlandd-*-linux-*.tar.gz.sha256; do
-        [ -f "$_f" ] && install -Dm644 "$_f" "$pkgdir/usr/share/cortland/remote/$(basename "$_f")"
+        [ -f "$_f" ] || continue
+        _base="$(basename "$_f")"
+        if ! printf '%s\n' "${_base%.sha256}" | grep -Eq "$_re"; then
+          echo "Not shipping $_base: unexpected file name" >&2
+          continue
+        fi
+        install -Dm644 "$_f" "$pkgdir/usr/share/cortland/remote/$_base"
       done
     else
       echo "Not shipping dist/: its cortlandd is build $_have, this build is $_want. Run bin/package-cortlandd." >&2

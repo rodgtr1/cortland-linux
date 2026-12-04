@@ -386,6 +386,10 @@ bool DaemonSession::acceptsMessages() const {
     return ptyutil::isProcessBusy(pty->pid(), pty->foregroundPgrp(), isWorker());
 }
 
+bool DaemonSession::runsAgent() const {
+    return agent && agent->state() != AgentStateDetector::Idle && acceptsMessages();
+}
+
 bool DaemonSession::isSandboxed() const { return meta.value(QStringLiteral("sandbox")).toBool(false); }
 
 bool DaemonSession::sandboxAllowNetwork() const {
@@ -456,7 +460,11 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
       m_maxRetainedExited(std::max(0, maxRetainedExited)),
       m_fsPool(this),
       m_idleTimer(this),
-      m_exitedPruneTimer(this) {
+      m_exitedPruneTimer(this),
+      m_taskSaveTimer(this) {
+    m_taskSaveTimer.setSingleShot(true);
+    m_taskSaveTimer.setInterval(250);
+    connect(&m_taskSaveTimer, &QTimer::timeout, this, &DaemonServer::flushDirtyTasks);
     m_idleTimer.setSingleShot(true);
     connect(&m_idleTimer, &QTimer::timeout, this, [this] {
         const bool hasApprovals = m_approvalDesk && m_approvalDesk->count() > 0;
@@ -852,6 +860,7 @@ bool DaemonServer::takeoverAndListen() {
 }
 
 void DaemonServer::close() {
+    flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
@@ -1539,6 +1548,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         }
     }
 
+    flushDirtyTasks();  // the new daemon may reload tasks from their files
     const QByteArray stateFrame = encodeJsonFrame(FrameType::HandoffState, serializeHandoffState());
     if (!writeAllFd(hfd, stateFrame.constData(), stateFrame.size(), 5000)) {
         abortHandoff(QStringLiteral("failed to send HandoffState"));

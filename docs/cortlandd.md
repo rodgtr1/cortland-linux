@@ -568,7 +568,20 @@ frames (`kProtocolVersion` remains `2`):
   panes.
 - **Outbox delivery:** `cortlandd` maintains the per-pane mail outbox, pausing
   briefly when `handleInput` saw recent user keystrokes, and writes envelopes +
-  150 ms `\r` directly to the target session's PTY.
+  150 ms `\r` directly to the target session's PTY. Mail is typed into the
+  pane, so it goes only to a pane the agent detector says runs an agent (a
+  running program in any state but `idle`): never into a shell prompt or a
+  program such as `python` or `psql`, which would run it line by line.
+  Otherwise it stays queued (and survives `--takeover`) and goes when the
+  detector next sees an agent there; `pane_message`, `task_ask` and
+  `task_report` answer `{queued: true, note}` so the sender knows. Mail for a
+  pane that closes is dropped.
+- **Task file writes:** a log entry (`task_note`, messages, questions,
+  reports, exits, acceptances) marks the task dirty, and every dirty task file
+  is written once, 250 ms after the first entry of a burst, instead of being
+  rewritten and fsynced per entry. Windows still get the `tasks` push at once.
+  A finished task (`task_done`), a task about to be evicted, a `--takeover`
+  handoff and daemon shutdown write the dirty files at once.
 
 ## Migration & Live Upgrade (`--takeover`)
 
@@ -692,6 +705,14 @@ Every packet over stdin/stdout uses a 9-byte header:
     can wait behind bulk data on a slow link. A bridge that has stopped
     reading stdin (flow control, below) sends an unsolicited empty `Pong`
     every second meanwhile.
+
+Priority: each side's outbound queue to the link (`MuxSendQueue`,
+`src/remotemux.h`) writes frames whole, but a small frame goes ahead of
+queued bulk frames at the next frame boundary: every `channel == 0` frame
+(`Ping`, `Pong`, `Notice`) and any frame of at most 4 KiB payload for a
+channel with no bulk frame waiting (keystrokes, their echo, `Open`, `Close`,
+short replies). One channel's frames never pass each other, so a keystroke
+waits at most for the frame already on the wire, not for megabytes of fs data.
 
 Flow control: each side queues `Data` for a channel's local reader. When any
 channel has more than 4 MiB queued, that side stops reading the mux stream
@@ -1074,6 +1095,31 @@ pinned manifest** (no upload, no unpack, no run):
 `Details…` always displays the exact resolved source (local file path or
 release URL), the pinned SHA-256, and whether the build is official or an
 unofficial dev override before the user consents.
+
+Every tarball name in a manifest must match
+`^cortlandd-[0-9A-Za-z.+_-]+-linux-[a-z0-9_]+\.tar\.gz$` before it is used in a
+path, URL or `sed` pattern: `RemoteInstaller` drops an entry that doesn't,
+`bin/fetch-cortlandd-release` refuses the release, and the PKGBUILD doesn't
+ship `dist/`.
+
+#### Release Integrity (`.github/workflows/cortlandd-package.yml`)
+
+- Every GitHub Action in the workflows is pinned to a full commit SHA, with its
+  tag in a comment.
+- The builder image is pushed to ghcr.io only from the default branch or a
+  tag; a pull request or a manual run on another branch builds it locally and
+  uses it unpushed.
+- The release job attests build provenance for the tarballs and
+  `manifest.json` (`actions/attest-build-provenance`).
+  `bin/fetch-cortlandd-release` checks each file with `gh attestation verify
+  --repo rodgtr1/cortland-linux` when the GitHub CLI is installed and logged
+  in, refuses a file that fails, and otherwise says plainly that only the
+  checksums were checked (`CORTLAND_SKIP_ATTESTATION=1` skips it for releases
+  made before attestations).
+- Follow-up, not done: the app itself checks only the pinned SHA-256 of a
+  tarball against the manifest it ships with. Checking a signature in the app
+  (for the release-URL fallback, or a manifest from elsewhere) would need a
+  signing key and its management, which this change does not add.
 
 #### Packaging Script (`bin/package-cortlandd`)
 
@@ -1671,6 +1717,16 @@ entries (`windowToken`, `windowId`, `DaemonClient*`, `label`, `remote`,
   broadcasts the updated `approvals` list (clearing the card on every window)
   and `StateEvent {kind: "diff", id, paneId, path, decision, resolvedBy}` so
   other windows know the approval was already handled and by which window.
+- **No self-approval:** `approval_resolve` on the control socket
+  (`cortland-ctl approval accept|reject`, `cortland-api`, `cortland-mcp`) is
+  refused when the caller runs inside the approval's own pane or inside any
+  pane the agent detector says runs an agent (any state but `idle`): an agent
+  can neither approve its own or another agent's edits nor turn on
+  `--remember session`. A plain shell pane, a caller outside every pane, and
+  the window's own cards (`WindowUpdate`) still resolve. The window-side
+  `Automation` (no daemon) applies the same rule. The caller's pane is found
+  from its process ancestry, so a process that leaves the pane's tree
+  (`setsid`, a daemonized helper) counts as outside every pane.
 - **Agent questions and task `ask`:** Task questions (`task_ask`) travel via
   `StateEvent {kind: "tasks", ...}` and PTY output, both of which fan out to all
   attached windows. Any window can reply; the first reply enters the PTY and

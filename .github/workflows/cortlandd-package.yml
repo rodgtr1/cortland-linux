@@ -9,6 +9,12 @@ name: Package cortlandd
 # The builder image (Ubuntu 22.04 + static Qt Core) lives on ghcr.io, tagged
 # by a hash of its Dockerfile, and is used by digest. It is rebuilt only when
 # the Dockerfile changes, so a normal run never downloads or compiles Qt.
+# Only a run on the default branch or a tag may push it: a pull request or a
+# manual run on another branch builds it locally and uses it unpushed.
+#
+# Every action is pinned to a full commit SHA (its tag in the comment). The
+# release's files carry build provenance attestations; bin/fetch-cortlandd-release
+# checks them with `gh attestation verify`.
 
 on:
   push:
@@ -42,25 +48,28 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      # The builder image is pushed only from the default branch or a tag.
+      PUSH_BUILDER: ${{ github.event_name != 'pull_request' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/')) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # bin/build-id runs git describe; the id must match the app built
           # from the same commit, so it needs the history and tags.
           fetch-depth: 0
 
       - name: Install Zig (pinned in mise.toml)
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2.4.4
 
       - name: Cache third-party downloads
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: third_party/download
           key: third-party-${{ matrix.arch }}-${{ hashFiles('bin/fetch-ghostty-vt', 'mise.toml') }}
 
       - name: Log in to ghcr.io
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        if: env.PUSH_BUILDER == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -77,12 +86,12 @@ jobs:
           else
             echo "No builder for this Dockerfile yet: building $ref (compiles Qt, slow once)"
             docker build -t "$ref" -f packaging/Dockerfile.cortlandd-builder packaging
-            if [ "${{ github.event_name }}" != pull_request ]; then
+            if [ "$PUSH_BUILDER" = true ]; then
               docker push "$ref"
             fi
           fi
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
-          # A pull request can't push, so its freshly built image has no
+          # An unpushed image (a pull request, another branch) has no
           # digest; use the local tag then.
           echo "image=${digest:-$ref}" >> "$GITHUB_OUTPUT"
           echo "Builder: ${digest:-$ref}"
@@ -95,7 +104,7 @@ jobs:
           bin/package-cortlandd --arch ${{ matrix.arch }} --version "$version" --out "$PWD/dist"
           mv dist/manifest.json "dist/manifest-${{ matrix.arch }}.json"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cortlandd-${{ matrix.arch }}
           path: dist/
@@ -105,7 +114,7 @@ jobs:
     needs: package
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -133,7 +142,7 @@ jobs:
           rm dist/manifest-*.json
           (cd dist && sha256sum -c ./*.sha256)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cortlandd-release
           path: dist/
@@ -145,8 +154,10 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write      # to sign the provenance attestations
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: cortlandd-release
           path: dist
@@ -158,6 +169,13 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} doesn't match the packaged version ${want} (pkgver in pkgbuild/PKGBUILD)." >&2
             exit 1
           fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/cortlandd-*-linux-*.tar.gz
+            dist/manifest.json
 
       - name: Attach to the release
         env:

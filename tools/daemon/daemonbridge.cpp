@@ -303,22 +303,12 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
     setNonBlocking(STDOUT_FILENO);
 
     QByteArray stdinBuf;
-    QByteArray stdoutBuf;
-    qsizetype stdoutOffset = 0;
+    MuxSendQueue stdoutQueue;  // small frames go ahead of bulk ones
     QHash<uint32_t, BridgeChannel> channels;
     QVector<uint32_t> channelOrder;
     int rrCursor = 0;
 
-    auto queueStdout = [&](const QByteArray& bytes) {
-        if (stdoutOffset > 0 && stdoutOffset == stdoutBuf.size()) {
-            stdoutBuf.clear();
-            stdoutOffset = 0;
-        } else if (stdoutOffset > 65536) {
-            stdoutBuf.remove(0, stdoutOffset);
-            stdoutOffset = 0;
-        }
-        stdoutBuf.append(bytes);
-    };
+    auto queueStdout = [&](const QByteArray& frame) { stdoutQueue.push(frame); };
 
     auto closeChannel = [&](uint32_t id, bool notifyClient) {
         auto it = channels.find(id);
@@ -366,7 +356,7 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
             stdinPaused = false;
         }
 
-        const qsizetype stdoutPending = stdoutBuf.size() - stdoutOffset;
+        const qsizetype stdoutPending = stdoutQueue.pending();
         const bool throttleReads = stdoutPending >= kMaxStdoutBacklog;
 
         QVector<pollfd> pfds;
@@ -399,23 +389,8 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
         if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             break;
         }
-        if ((pfds[1].revents & POLLOUT) && stdoutBuf.size() > stdoutOffset) {
-            while (stdoutBuf.size() > stdoutOffset) {
-                const ssize_t n = ::write(STDOUT_FILENO, stdoutBuf.constData() + stdoutOffset,
-                                          size_t(stdoutBuf.size() - stdoutOffset));
-                if (n > 0) {
-                    stdoutOffset += n;
-                    continue;
-                }
-                if (n < 0 && errno == EINTR) continue;
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                running = false;
-                break;
-            }
-            if (stdoutOffset == stdoutBuf.size()) {
-                stdoutBuf.clear();
-                stdoutOffset = 0;
-            }
+        if ((pfds[1].revents & POLLOUT) && !stdoutQueue.isEmpty() && !stdoutQueue.writeTo(STDOUT_FILENO)) {
+            running = false;
         }
         if (!running) break;
 
@@ -536,22 +511,7 @@ int runBridge(const QString& socketPath, const QString& controlSocketPath, const
         if (!channelOrder.isEmpty()) rrCursor = (rrCursor + 1) % channelOrder.size();
 
         // Opportunistically flush newly queued stdout packets immediately.
-        while (running && stdoutBuf.size() > stdoutOffset) {
-            const ssize_t n = ::write(STDOUT_FILENO, stdoutBuf.constData() + stdoutOffset,
-                                      size_t(stdoutBuf.size() - stdoutOffset));
-            if (n > 0) {
-                stdoutOffset += n;
-                continue;
-            }
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            running = false;
-            break;
-        }
-        if (stdoutOffset == stdoutBuf.size()) {
-            stdoutBuf.clear();
-            stdoutOffset = 0;
-        }
+        if (running && !stdoutQueue.isEmpty() && !stdoutQueue.writeTo(STDOUT_FILENO)) running = false;
     }
 
     for (auto it = channels.begin(); it != channels.end(); ++it) {

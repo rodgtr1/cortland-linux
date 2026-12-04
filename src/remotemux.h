@@ -4,8 +4,14 @@
 #include <QString>
 #include <QtEndian>
 
+#include <QHash>
+
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <sys/types.h>
+#include <unistd.h>
 
 namespace cortlandd {
 
@@ -89,6 +95,88 @@ inline MuxDecodeResult decodeMux(QByteArray& buffer, MuxPacket& out) {
     buffer.remove(0, totalLen);
     return MuxDecodeResult::Ok;
 }
+
+// A Data frame this small (keystrokes, their echo, a short reply) is not
+// bulk: it may go ahead of bulk frames already queued.
+inline constexpr qsizetype kMuxSmallPayload = 4 * 1024;
+
+// The outbound side of the mux link (RemoteTransport -> bridge stdin, bridge
+// stdout -> RemoteTransport). Frames are written whole, in order, except
+// that a small frame goes ahead of queued bulk frames (fs reads, big
+// output), at the next frame boundary: a keystroke never waits behind
+// megabytes of file data. Small means channel 0 (ping, pong, notice), or a
+// frame of at most kMuxSmallPayload for a channel with no bulk frame waiting;
+// one channel's frames never pass each other.
+class MuxSendQueue {
+public:
+    // `frame` is one whole frame from encodeMux.
+    void push(const QByteArray& frame) {
+        if (frame.size() < 9) return;
+        const uint32_t channel = qFromBigEndian<uint32_t>(reinterpret_cast<const uchar*>(frame.constData()) + 4);
+        m_pending += frame.size();
+        if (channel == 0 || (frame.size() - 9 <= kMuxSmallPayload && m_bulkPerChannel.value(channel) == 0)) {
+            m_small.push_back(frame);
+            return;
+        }
+        m_bulk.push_back({channel, frame});
+        ++m_bulkPerChannel[channel];
+    }
+    qsizetype pending() const { return m_pending; }
+    bool isEmpty() const { return m_pending == 0; }
+
+    // Writes what `write(data, len)` (a ::write-like call) takes, until it
+    // would block or all is sent. False on an error other than EAGAIN/EINTR.
+    template <typename WriteFn>
+    bool drain(WriteFn&& write) {
+        while (true) {
+            if (m_offset >= m_current.size() && !takeNext()) return true;
+            const ssize_t n = write(m_current.constData() + m_offset, size_t(m_current.size() - m_offset));
+            if (n > 0) {
+                m_offset += n;
+                m_pending -= n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
+            return false;
+        }
+    }
+    bool writeTo(int fd) {
+        return drain([fd](const char* data, size_t len) { return ::write(fd, data, len); });
+    }
+
+private:
+    // The next bytes to write: every small frame waiting (one write for a
+    // run of keystrokes), else one bulk frame.
+    bool takeNext() {
+        m_current.clear();
+        m_offset = 0;
+        if (!m_small.empty()) {
+            while (!m_small.empty() && m_current.size() < 64 * 1024) {
+                m_current.append(m_small.front());
+                m_small.pop_front();
+            }
+            return true;
+        }
+        if (m_bulk.empty()) return false;
+        Bulk next = std::move(m_bulk.front());
+        m_bulk.pop_front();
+        if (--m_bulkPerChannel[next.channel] <= 0) m_bulkPerChannel.remove(next.channel);
+        m_current = std::move(next.frame);
+        return true;
+    }
+
+    struct Bulk {
+        uint32_t channel;
+        QByteArray frame;
+    };
+    std::deque<QByteArray> m_small;
+    std::deque<Bulk> m_bulk;
+    QHash<uint32_t, int> m_bulkPerChannel;
+    QByteArray m_current;
+    qsizetype m_offset = 0;
+    qsizetype m_pending = 0;
+};
 
 // Filters which environment variables from a `cortlandd --bridge` SSH session
 // are safe to forward into a persistent `systemd-run --user` `cortlandd` unit.
