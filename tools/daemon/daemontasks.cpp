@@ -154,13 +154,36 @@ const taskboard::Task* DaemonServer::taskOfWorkerConst(const QString& paneId, co
     return nullptr;
 }
 
-void DaemonServer::saveTask(const taskboard::Task& task) {
+void DaemonServer::writeTaskFile(const taskboard::Task& task) {
+    m_dirtyTasks.remove(task.id);
+    if (task.file.isEmpty()) return;
     QString error;
-    if (!task.file.isEmpty() && !taskboard::save(task.file, taskboard::render(task), &error)) {
+    ++m_taskFileWrites;
+    if (!taskboard::save(task.file, taskboard::render(task), &error)) {
         logMessage(QStringLiteral("cortlandd"), QStringLiteral("saveTask(%1) failed: %2").arg(task.id, error));
     }
+}
+
+void DaemonServer::saveTask(const taskboard::Task& task) {
+    writeTaskFile(task);
     pushTaskChange(&task);
     if (task.done) scheduleTaskEviction(task.id);
+}
+
+// A log entry: the file (rewritten and fsynced whole) is written once for a
+// burst of entries, at most 250 ms later; windows hear at once.
+void DaemonServer::markTaskDirty(const taskboard::Task& task) {
+    m_dirtyTasks.insert(task.id);
+    pushTaskChange(&task);
+    if (!m_taskSaveTimer.isActive()) m_taskSaveTimer.start();
+}
+
+void DaemonServer::flushDirtyTasks() {
+    m_taskSaveTimer.stop();
+    const QSet<QString> dirty = std::exchange(m_dirtyTasks, {});
+    for (const QString& id : dirty) {
+        if (const auto it = m_tasks.constFind(id); it != m_tasks.cend()) writeTaskFile(it.value());
+    }
 }
 
 void DaemonServer::pushTasksState() {
@@ -191,6 +214,7 @@ void DaemonServer::evictTaskIfFinished(const QString& taskId) {
         const DaemonSession* s = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
         if (s && !s->exited) return;  // its exit is still to be logged
     }
+    if (m_dirtyTasks.contains(taskId)) writeTaskFile(it.value());  // nothing unsaved leaves memory
     EvictedTask rec{it->id, it->file, it->leadPane, {}, {}};
     for (const taskboard::Worker& w : it->workers) {
         rec.workerIds << w.id;
@@ -247,6 +271,7 @@ void DaemonServer::forgetPaneTaskState(const QString& paneId) {
         }
     }
     m_childEvents.remove(paneId);
+    m_outbox.remove(paneId);  // mail held for a pane that is gone
     for (const taskboard::Task& t : std::as_const(m_tasks)) {
         if (t.done && t.workerForPane(paneId)) scheduleTaskEviction(t.id);
     }
@@ -256,7 +281,11 @@ void DaemonServer::forgetPaneTaskState(const QString& paneId) {
 void DaemonServer::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                              const QString& text) {
     task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), from, to, kind, agentmail::clean(text)};
-    saveTask(task);
+    if (task.done) {
+        saveTask(task);  // finished: on disk now, and up for eviction
+    } else {
+        markTaskDirty(task);
+    }
 }
 
 QJsonObject DaemonServer::taskJson(const taskboard::Task& t) const {
@@ -304,8 +333,15 @@ void DaemonServer::deliverMail(const QString& paneId, const QString& envelope) {
 void DaemonServer::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
     DaemonSession* s = findSessionByPaneId(paneId);
-    if (!s || !s->acceptsMessages()) {
-        m_outbox.remove(paneId);
+    if (!s || s->exited || !s->pty) {
+        m_outbox.remove(paneId);  // nobody left to read it
+        return;
+    }
+    // Mail is typed into the pane, so only an agent may receive it: into a
+    // shell, python or psql it would run line by line. It stays queued, and
+    // goes when the detector sees an agent there (onSessionAgentStateChanged).
+    if (!s->runsAgent()) {
+        if (m_outbox.value(paneId).isEmpty()) m_outbox.remove(paneId);
         return;
     }
     QStringList& queue = m_outbox[paneId];
@@ -390,7 +426,7 @@ void DaemonServer::onWorkerSessionExited(DaemonSession* session, int exitCode) {
     const QString target = worker ? worker->id : (name.isEmpty() ? id : name);
     const QString screen = headlessvt::readVisible(session->replay.snapshot(), session->lastCols, session->lastRows);
     const QString report = agentmail::exitReport(exitCode, screen, target);
-    if (DaemonSession* leadSess = findSessionByPaneId(lead); leadSess && leadSess->acceptsMessages()) {
+    if (DaemonSession* leadSess = findSessionByPaneId(lead); leadSess && !leadSess->exited) {
         deliverMail(lead, agentmail::wrap(senderLabel(id), report,
                                           {{QStringLiteral("task"), task ? task->id : QString()},
                                            {QStringLiteral("kind"), QStringLiteral("exit")}}));
@@ -562,14 +598,21 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         const QString kind = ask ? QStringLiteral("question") : QStringLiteral("report");
         w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
         DaemonSession* leadSess = findSessionByPaneId(t->leadPane);
-        const bool delivered = leadSess && leadSess->acceptsMessages();
-        if (delivered) {
+        const bool delivered = leadSess && leadSess->runsAgent();
+        const bool queued = leadSess && !leadSess->exited && !delivered;
+        if (delivered || queued) {
             deliverMail(t->leadPane, agentmail::wrap(taskboard::label(*w), text,
                                                      {{QStringLiteral("task"), t->id}, {QStringLiteral("kind"), kind}}));
         }
         logToTask(*t, taskboard::label(*w), QStringLiteral("lead"), kind, text);
         workerEvent(caller, {{QStringLiteral("type"), kind}});
-        conn->reply(ipcOk({{QStringLiteral("task"), t->id}, {QStringLiteral("delivered"), delivered}}));
+        QJsonObject result{{QStringLiteral("task"), t->id}, {QStringLiteral("delivered"), delivered}};
+        if (queued) {
+            result[QStringLiteral("queued")] = true;
+            result[QStringLiteral("note")] =
+                QStringLiteral("No agent is running in the lead's pane: the message is queued until one is");
+        }
+        conn->reply(ipcOk(result));
         return;
     }
 
@@ -724,11 +767,7 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         conn->reply(ipcFail(QStringLiteral("A pane can't send a message to itself")));
         return;
     }
-    if (!target->acceptsMessages()) {
-        conn->reply(ipcFail(QStringLiteral(
-            "That pane is at a shell prompt; messages go only to a running program, such as an agent")));
-        return;
-    }
+    const bool queued = !target->runsAgent();
     taskboard::Worker* fromWorker = nullptr;
     taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
     taskboard::Worker* toWorker = nullptr;
@@ -757,7 +796,14 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
         workerEvent(sender, {{QStringLiteral("type"), QStringLiteral("message")}});
     }
-    conn->reply(ipcOk({{QStringLiteral("from"), label}}));
+    QJsonObject result{{QStringLiteral("from"), label}};
+    if (queued) {
+        // Not typed into a shell or a non-agent program: kept until an agent runs there.
+        result[QStringLiteral("queued")] = true;
+        result[QStringLiteral("note")] =
+            QStringLiteral("No agent is running in that pane: the message is queued until one is");
+    }
+    conn->reply(ipcOk(result));
 }
 
 void DaemonServer::handleWaitChildren(IpcConnection* conn, const QJsonObject& r, const QString& paneId,

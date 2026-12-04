@@ -649,6 +649,12 @@ void Automation::onAgentState(TerminalView* view) {
     if (m_parentOf.contains(view->paneId()) && view->running() &&
         (view->agentState() == "done" || view->agentState() == "ready"))
         workerEvent(view->paneId(), {{"type", "agent_state"}, {"state", view->agentState()}});
+    // Mail held while no agent ran here goes now that one does (deferred:
+    // delivery feeds the detector).
+    if (view->agentState() != "idle" && m_outbox.contains(view->paneId())) {
+        const QString id = view->paneId();
+        QTimer::singleShot(0, this, [this, id] { flushOutbox(id); });
+    }
 }
 
 // --- messages between panes ----------------------------------------------------------
@@ -665,6 +671,10 @@ bool Automation::acceptsMessages(TerminalView* v) const {
     return v && v->running() && (v->isWorker() || v->hasRunningProcess());
 }
 
+// Mail is typed into the pane: only into an agent, never a shell or a
+// program such as python or psql that would run it line by line.
+bool Automation::runsAgent(TerminalView* v) const { return acceptsMessages(v) && v->agentState() != "idle"; }
+
 void Automation::deliver(const QString& paneId, const QString& envelope) {
     m_outbox[paneId] << envelope;
     flushOutbox(paneId);
@@ -673,8 +683,12 @@ void Automation::deliver(const QString& paneId, const QString& envelope) {
 void Automation::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
     TerminalView* v = pane(paneId);
-    if (!v || !acceptsMessages(v)) {
+    if (!v || !v->running()) {
         m_outbox.remove(paneId);  // nobody left to read it
+        return;
+    }
+    if (!runsAgent(v)) {  // held until an agent runs there (onAgentState)
+        if (m_outbox.value(paneId).isEmpty()) m_outbox.remove(paneId);
         return;
     }
     QStringList& queue = m_outbox[paneId];
@@ -740,7 +754,7 @@ void Automation::onPaneFinished(TerminalView* view, int exitCode) {
     taskboard::Task* task = taskOfWorker(id, &worker);
     const QString target = worker ? worker->id : name.isEmpty() ? id : name;
     const QString report = agentmail::exitReport(exitCode, view->readVisible(), target);
-    if (acceptsMessages(pane(lead)))
+    if (TerminalView* l = pane(lead); l && l->running())
         deliver(lead, agentmail::wrap(senderLabel(id), report, {{"task", task ? task->id : QString()}, {"kind", "exit"}}));
     if (task && worker) {
         if (!worker->status.startsWith("accepted"))
@@ -1174,12 +1188,19 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         const bool ask = action == "task_ask";
         const QString kind = ask ? QStringLiteral("question") : QStringLiteral("report");
         w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
-        const bool delivered = acceptsMessages(pane(t->leadPane));
-        if (delivered)
+        TerminalView* leadView = pane(t->leadPane);
+        const bool delivered = runsAgent(leadView);
+        const bool queued = !delivered && leadView && leadView->running();
+        if (delivered || queued)
             deliver(t->leadPane, agentmail::wrap(taskboard::label(*w), text, {{"task", t->id}, {"kind", kind}}));
         logToTask(*t, taskboard::label(*w), "lead", kind, text);
         workerEvent(caller, {{"type", kind}});
-        return c->reply(ok({{"task", t->id}, {"delivered", delivered}}));
+        QJsonObject result{{"task", t->id}, {"delivered", delivered}};
+        if (queued) {
+            result["queued"] = true;
+            result["note"] = "No agent is running in the lead's pane: the message is queued until one is";
+        }
+        return c->reply(ok(result));
     }
 
     if (action == "task_note") {
@@ -1748,8 +1769,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (!v) return c->reply(fail("Pane not found"));
         const QString sender = callerPane(c);
         if (sender == paneId) return c->reply(fail("A pane can't send a message to itself"));
-        if (!acceptsMessages(v))
-            return c->reply(fail("That pane is at a shell prompt; messages go only to a running program, such as an agent"));
+        const bool queued = !runsAgent(v);
         taskboard::Worker* fromWorker = nullptr;
         taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
         taskboard::Worker* toWorker = nullptr;
@@ -1775,7 +1795,12 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         }
         // A worker writing to its lead wakes the lead's wait.
         if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) workerEvent(sender, {{"type", "message"}});
-        return c->reply(ok({{"from", label}}));
+        QJsonObject result{{"from", label}};
+        if (queued) {
+            result["queued"] = true;
+            result["note"] = "No agent is running in that pane: the message is queued until one is";
+        }
+        return c->reply(ok(result));
     }
 
     if (action == "wait_children") {
@@ -2011,6 +2036,16 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return c->reply(fail(QStringLiteral("Invalid remember value \"%1\": expected none, file, folder, or session")
                                      .arg(remember)));
         if (!m_desk) return c->reply(fail("The approval desk is not available"));
+        // Only the person decides: not from an agent's pane, nor from the pane
+        // that asked (cortlandd does the same).
+        if (const QString caller = callerPane(c); !caller.isEmpty()) {
+            QString approvalPane;
+            for (const QVariant& item : m_desk->pending())
+                if (item.toMap().value("id").toInt() == id) approvalPane = item.toMap().value("paneId").toString();
+            const TerminalView* from = pane(caller);
+            if (caller == approvalPane || (from && from->agentState() != "idle"))
+                return c->reply(fail("Approvals are for the person to decide: they can't be resolved from an agent's pane"));
+        }
         if (!m_desk->resolve(id, accepted, remember))
             return c->reply(fail(QStringLiteral("No pending approval %1").arg(id)));
         return c->reply(ok());

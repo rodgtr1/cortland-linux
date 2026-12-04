@@ -174,6 +174,7 @@ private:
     // something in the foreground), not a bare shell prompt that would run
     // the text as a command.
     bool acceptsMessages(TerminalView* view) const;
+    bool runsAgent(TerminalView* view) const;
     // Queues an envelope for a pane; it's typed in, then Enter, once nobody
     // has typed there for a moment, one message at a time.
     void deliver(const QString& paneId, const QString& envelope);

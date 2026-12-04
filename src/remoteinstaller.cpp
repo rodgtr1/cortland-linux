@@ -10,6 +10,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QJsonObject>
 #include <QProcess>
 #include <QStandardPaths>
@@ -69,7 +70,8 @@ RemoteInstaller::Manifest parseManifestFile(const QString& path, bool official) 
         e.downloadBytes = ao.value(QStringLiteral("downloadBytes")).toVariant().toLongLong();
         e.unpackedBytes = ao.value(QStringLiteral("unpackedBytes")).toVariant().toLongLong();
         e.glibcBaseline = ao.value(QStringLiteral("glibcBaseline")).toString().trimmed();
-        if (!e.arch.isEmpty() && !e.file.isEmpty() && RemoteInstaller::isValidSha256Hex(e.sha256)) {
+        if (!e.arch.isEmpty() && RemoteInstaller::isValidTarballName(e.file) &&
+            RemoteInstaller::isValidSha256Hex(e.sha256)) {
             m.arches.insert(e.arch, e);
         }
     }
@@ -93,6 +95,11 @@ bool RemoteInstaller::isValidSha256Hex(const QString& s) {
         if (!ok) return false;
     }
     return true;
+}
+
+bool RemoteInstaller::isValidTarballName(const QString& name) {
+    static const QRegularExpression re(QStringLiteral("^cortlandd-[0-9A-Za-z.+_-]+-linux-[a-z0-9_]+\\.tar\\.gz$"));
+    return re.match(name).hasMatch();
 }
 
 bool RemoteInstaller::isValidVersionToken(const QString& v) {

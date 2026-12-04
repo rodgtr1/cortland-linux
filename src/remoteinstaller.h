@@ -143,6 +143,9 @@ public:
 
     static bool isValidSha256Hex(const QString& s);
     static bool isValidVersionToken(const QString& v);
+    // A manifest's tarball name, checked before it is used in a path or URL:
+    // cortlandd-<version>-linux-<arch>.tar.gz and nothing else.
+    static bool isValidTarballName(const QString& name);
     static QString fileSha256Hex(const QString& filePath, QString* error = nullptr);
     static bool verifyFileSha256(const QString& filePath, const QString& expectedSha256, QString* actualOut = nullptr,
                                  QString* error = nullptr);

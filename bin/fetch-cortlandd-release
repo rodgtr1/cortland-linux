@@ -9,10 +9,21 @@
 # The release must be the same build as this checkout (bin/build-id), or the
 # app would keep offering to update every host. Off a release tag, build the
 # tarball yourself with bin/package-cortlandd.
+#
+# Every file name in the manifest must look like
+# cortlandd-<version>-linux-<arch>.tar.gz before it is used in a path. With
+# the GitHub CLI (gh) installed and logged in, each file's build provenance
+# attestation is checked too (gh attestation verify); without it the script
+# says the files were checked against their checksums only.
+# CORTLAND_SKIP_ATTESTATION=1 skips that check (for releases made before
+# attestations existed).
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 REPO_URL="${CORTLAND_RELEASE_URL:-https://github.com/rodgtr1/cortland-linux/releases/download}"
+# The repository whose workflow must have built the files (gh attestation verify --repo).
+ATTEST_REPO="${CORTLAND_RELEASE_REPO:-rodgtr1/cortland-linux}"
+NAME_RE='^cortlandd-[0-9A-Za-z.+_-]+-linux-[a-z0-9_]+\.tar\.gz$'
 TAG="${1:-$(git -C "$ROOT" tag --points-at HEAD | grep '^v' | head -n1 || true)}"
 if [ -z "$TAG" ]; then
     echo "fetch-cortlandd-release: this checkout isn't at a release tag. Check one out (git checkout v0.1.0) or build the tarball with bin/package-cortlandd." >&2
@@ -24,8 +35,33 @@ trap 'rm -rf "$TMP"' EXIT
 echo "==> Downloading cortlandd for $TAG"
 curl -fsSL --retry 3 -o "$TMP/manifest.json" "$REPO_URL/$TAG/manifest.json"
 
+set -f  # no glob expansion of manifest names (back on before the final mv)
 files="$(sed -n 's/.*"file": *"\([^"]*\)".*/\1/p' "$TMP/manifest.json")"
 [ -n "$files" ] || { echo "fetch-cortlandd-release: no tarballs listed in $TAG's manifest.json" >&2; exit 1; }
+# Checked before any name reaches a path, a URL or a sed pattern below.
+for f in $files; do
+    if ! printf '%s\n' "$f" | grep -Eq "$NAME_RE"; then
+        echo "fetch-cortlandd-release: refusing $TAG: manifest.json lists an unexpected file name: $f" >&2
+        exit 1
+    fi
+done
+
+attest=none
+if [ "${CORTLAND_SKIP_ATTESTATION:-}" = 1 ]; then
+    attest=skipped
+elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    attest=gh
+fi
+verify_attestation() {
+    [ "$attest" = gh ] || return 0
+    if ! gh attestation verify "$1" --repo "$ATTEST_REPO" >/dev/null 2>"$TMP/attest.err"; then
+        echo "fetch-cortlandd-release: $(basename "$1") has no valid build provenance attestation from $ATTEST_REPO:" >&2
+        sed '/^[[:space:]]*$/d; s/^/    /' "$TMP/attest.err" >&2
+        echo "    (A release made before attestations existed: set CORTLAND_SKIP_ATTESTATION=1 to fetch it anyway.)" >&2
+        exit 1
+    fi
+}
+verify_attestation "$TMP/manifest.json"
 for f in $files; do
     curl -fsSL --retry 3 -o "$TMP/$f" "$REPO_URL/$TAG/$f"
     curl -fsSL --retry 3 -o "$TMP/$f.sha256" "$REPO_URL/$TAG/$f.sha256"
@@ -34,6 +70,7 @@ for f in $files; do
     want="$(sed -n "/\"file\": *\"$f\"/,/}/s/.*\"sha256\": *\"\([0-9a-f]*\)\".*/\1/p" "$TMP/manifest.json")"
     have="$(cut -d' ' -f1 "$TMP/$f.sha256")"
     [ "$want" = "$have" ] || { echo "fetch-cortlandd-release: $f checksum doesn't match manifest.json" >&2; exit 1; }
+    verify_attestation "$TMP/$f"
 done
 
 release_id="$(sed -n 's/.*"buildId": *"\([^"]*\)".*/\1/p' "$TMP/manifest.json")"
@@ -45,5 +82,12 @@ fi
 
 rm -rf "$ROOT/dist"
 mkdir -p "$ROOT/dist"
+rm -f "$TMP/attest.err"
+set +f
 mv "$TMP"/* "$ROOT/dist/"
 echo "==> cortlandd $TAG ($release_id) in dist/: $(echo $files | tr '\n' ' ')"
+case "$attest" in
+gh) echo "==> Build provenance verified (gh attestation verify, $ATTEST_REPO)" ;;
+skipped) echo "==> NOT verified: build provenance check skipped (CORTLAND_SKIP_ATTESTATION=1); checksums only" >&2 ;;
+*) echo "==> NOT verified: build provenance unchecked (install the GitHub CLI and run gh auth login to check it); checksums only" >&2 ;;
+esac

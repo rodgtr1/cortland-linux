@@ -490,24 +490,14 @@ void RemoteTransport::runLoop() {
             }
         } else {
             QByteArray pipeInBuf;
-            QByteArray pipeOutBuf;
-            qsizetype pipeOutOffset = 0;
+            cortlandd::MuxSendQueue pipeOut;  // small frames go ahead of bulk ones
             QByteArray stderrBuf;
             std::unordered_map<uint32_t, Channel> channels;
             QVector<uint32_t> channelOrder;
             std::unordered_map<uint32_t, std::shared_ptr<PendingOpen>> inflightOpens;
             int rrCursor = 0;
 
-            auto queueToChild = [&](const QByteArray& bytes) {
-                if (pipeOutOffset > 0 && pipeOutOffset == pipeOutBuf.size()) {
-                    pipeOutBuf.clear();
-                    pipeOutOffset = 0;
-                } else if (pipeOutOffset > 65536) {
-                    pipeOutBuf.remove(0, pipeOutOffset);
-                    pipeOutOffset = 0;
-                }
-                pipeOutBuf.append(bytes);
-            };
+            auto queueToChild = [&](const QByteArray& frame) { pipeOut.push(frame); };
 
             auto closeChannel = [&](uint32_t cid, bool notifyRemote) {
                 auto it = channels.find(cid);
@@ -598,7 +588,7 @@ void RemoteTransport::runLoop() {
                     break;
                 }
 
-                const qsizetype pipePending = pipeOutBuf.size() - pipeOutOffset;
+                const qsizetype pipePending = pipeOut.pending();
                 const bool throttleChannelReads = pipePending >= kMaxPipeBacklog;
 
                 QVector<pollfd> pfds;
@@ -654,24 +644,7 @@ void RemoteTransport::runLoop() {
                     alive = false;
                     break;
                 }
-                if ((pfds[2].revents & POLLOUT) && pipeOutBuf.size() > pipeOutOffset) {
-                    while (pipeOutBuf.size() > pipeOutOffset) {
-                        const ssize_t n = ::write(childIn, pipeOutBuf.constData() + pipeOutOffset,
-                                                  size_t(pipeOutBuf.size() - pipeOutOffset));
-                        if (n > 0) {
-                            pipeOutOffset += n;
-                            continue;
-                        }
-                        if (n < 0 && errno == EINTR) continue;
-                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                        alive = false;
-                        break;
-                    }
-                    if (pipeOutOffset == pipeOutBuf.size()) {
-                        pipeOutBuf.clear();
-                        pipeOutOffset = 0;
-                    }
-                }
+                if ((pfds[2].revents & POLLOUT) && !pipeOut.isEmpty() && !pipeOut.writeTo(childIn)) alive = false;
                 if (!alive) break;
 
                 // Read mux packets from child stdout
@@ -844,22 +817,7 @@ void RemoteTransport::runLoop() {
                 if (!channelOrder.isEmpty()) rrCursor = (rrCursor + 1) % channelOrder.size();
 
                 // Opportunistically flush writes to child stdin immediately.
-                while (alive && pipeOutBuf.size() > pipeOutOffset) {
-                    const ssize_t n = ::write(childIn, pipeOutBuf.constData() + pipeOutOffset,
-                                              size_t(pipeOutBuf.size() - pipeOutOffset));
-                    if (n > 0) {
-                        pipeOutOffset += n;
-                        continue;
-                    }
-                    if (n < 0 && errno == EINTR) continue;
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-                    alive = false;
-                    break;
-                }
-                if (pipeOutOffset == pipeOutBuf.size()) {
-                    pipeOutBuf.clear();
-                    pipeOutOffset = 0;
-                }
+                if (alive && !pipeOut.isEmpty() && !pipeOut.writeTo(childIn)) alive = false;
             }
 
             // Drain any remaining stderr for a helpful error message.
