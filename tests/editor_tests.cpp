@@ -2,6 +2,7 @@
 // editing, Send Selection to Agent's prompt, files (encodings, symlinks,
 // external changes, live reload), Format Document, and Markdown read mode.
 
+#include <unistd.h>
 #include <QtTest>
 
 #include <QDir>
@@ -996,34 +997,38 @@ private slots:
                  QStringLiteral("No write permission"));
 
         // 1. Local read-only file opens read-only with visible reason and refuses edits/saves.
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        const QString roPath = dir.filePath(QStringLiteral("readonly.cpp"));
-        writeFile(roPath, "int x = 1;\n");
-        QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
-        const auto restorePerms = qScopeGuard([&] {
-            QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
-                                              QFileDevice::ReadOther);
-        });
-
+        // Root can write a file with no write bits (CI runs as root in a container),
+        // so there the file is rightly writable; only the remote half runs.
         std::unique_ptr<QQuickItem> edit(makeTextEdit());
         QVERIFY(edit != nullptr);
-        EditorDocument localDoc;
-        localDoc.setTextDocument(textDocumentOf(edit.get()));
-        QVERIFY(localDoc.open(roPath));
-        QVERIFY(localDoc.readOnly());
-        QCOMPARE(localDoc.readOnlyReason(), QStringLiteral("No write permission"));
-        QVERIFY(!localDoc.canFormat());
-        QVERIFY(localDoc.toggleComment(0, 5).isEmpty());
-        const QString localSave = localDoc.save(false, false);
-        QCOMPARE(localSave, QStringLiteral("error:No write permission"));
+        if (::geteuid() != 0) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const QString roPath = dir.filePath(QStringLiteral("readonly.cpp"));
+            writeFile(roPath, "int x = 1;\n");
+            QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+            const auto restorePerms = qScopeGuard([&] {
+                QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup |
+                                                  QFileDevice::ReadOther);
+            });
 
-        // Restoring write permission and reloading clears read-only.
-        QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
-                                                  QFileDevice::ReadGroup | QFileDevice::ReadOther));
-        QVERIFY(localDoc.reload());
-        QVERIFY(!localDoc.readOnly());
-        QVERIFY(localDoc.readOnlyReason().isEmpty());
+            EditorDocument localDoc;
+            localDoc.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(localDoc.open(roPath));
+            QVERIFY(localDoc.readOnly());
+            QCOMPARE(localDoc.readOnlyReason(), QStringLiteral("No write permission"));
+            QVERIFY(!localDoc.canFormat());
+            QVERIFY(localDoc.toggleComment(0, 5).isEmpty());
+            const QString localSave = localDoc.save(false, false);
+            QCOMPARE(localSave, QStringLiteral("error:No write permission"));
+
+            // Restoring write permission and reloading clears read-only.
+            QVERIFY(QFile::setPermissions(roPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                                      QFileDevice::ReadGroup | QFileDevice::ReadOther));
+            QVERIFY(localDoc.reload());
+            QVERIFY(!localDoc.readOnly());
+            QVERIFY(localDoc.readOnlyReason().isEmpty());
+        }
 
         // 2. Remote read-only file owned by root opens read-only with 'Owned by root'.
         class MockReadOnlyBackend : public WorkspaceBackend {
