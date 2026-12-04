@@ -1023,6 +1023,16 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         QJsonObject entry = s->agentStateJson();
         entry[QStringLiteral("sessionId")] = s->id;
         entry[QStringLiteral("paneId")] = s->paneId();
+        // Additive: a session started with no pane (task spawn --headless)
+        // is listed in the window's Agents inbox from this.
+        if (s->meta.value(QStringLiteral("headless")).toBool()) {
+            entry[QStringLiteral("headless")] = true;
+            entry[QStringLiteral("meta")] = s->meta;
+            if (s->exited) {
+                entry[QStringLiteral("exited")] = true;
+                entry[QStringLiteral("exitCode")] = s->exitCode;
+            }
+        }
         sessionsObj[s->id] = entry;
     }
     const QJsonObject taskSnap = serializeTasksSnapshot();

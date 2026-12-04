@@ -575,6 +575,11 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         if (r.contains(QStringLiteral("cwd"))) split[QStringLiteral("cwd")] = r.value(QStringLiteral("cwd"));
         if (r.contains(QStringLiteral("worktree"))) split[QStringLiteral("worktree")] = r.value(QStringLiteral("worktree"));
+        // No pane: per request, else [tasks] headless_workers.
+        if (r.contains(QStringLiteral("headless")) ? r.value(QStringLiteral("headless")).toBool()
+                                                   : (m_config && m_config->headlessWorkers())) {
+            split[QStringLiteral("headless")] = true;
+        }
         for (const char* key : {"sandbox", "sandbox_network"}) {
             const QString k = QString::fromLatin1(key);
             if (r.contains(k)) split[k] = r.value(k);
@@ -905,6 +910,7 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
         meta[QStringLiteral("sandboxGitConfigProtected")] = launch.sandboxGitConfigProtected;
     }
     if (!worktreeBranch.isEmpty()) meta[QStringLiteral("worktreeBranch")] = worktreeBranch;
+    meta[QStringLiteral("startedAtMs")] = session->createdAtMs;
     session->meta = meta;
 
     session->pty = new Pty(this);
@@ -1005,10 +1011,14 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         }
     }
 
+    // `headless`: the new session gets no pane even with a window attached;
+    // it is listed in the window's Agents inbox and opens in a pane on request.
+    const bool headless = r.value(QStringLiteral("headless")).toBool(false);
+
     // With a window attached AND the source pane attached to it, forward the
     // visual split to the window so QML builds the split layout; intercept the
     // response to bind task worker + parentOf state inside cortlandd.
-    if (DaemonClient* targetWin = windowForSession(source)) {
+    if (DaemonClient* targetWin = headless ? nullptr : windowForSession(source)) {
         QJsonObject fwd = r;
         fwd[QStringLiteral("action")] = QStringLiteral("pane_split");
         fwd[QStringLiteral("pane_id")] = paneId;
@@ -1098,7 +1108,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         if (v.isString()) extraEnv << v.toString();
     }
     auto finishHeadless = [this, conn = QPointer<IpcConnection>(conn), argv, name, extraEnv, parent, workerKey,
-                           sandboxed, sandboxAllowNetwork, branch, rollbackWorker](const QString& finalCwd,
+                           sandboxed, sandboxAllowNetwork, branch, rollbackWorker, headless](const QString& finalCwd,
                                                                                    const QVariantMap& confine) {
         if (!conn || conn->closed()) {
             rollbackWorker();
@@ -1117,6 +1127,15 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
             return;
         }
         if (!parent.isEmpty()) m_parentOf.insert(newPaneId, parent);
+        if (headless) {
+            // Asked for no pane: windows list it in the Agents inbox (not as
+            // a session to reopen as a tab) until one opens it.
+            created->meta[QStringLiteral("headless")] = true;
+            pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_opened")},
+                            {QStringLiteral("sessionId"), created->id},
+                            {QStringLiteral("paneId"), newPaneId},
+                            {QStringLiteral("meta"), created->meta}});
+        }
         if (!workerKey.isEmpty()) {
             const QString tid = workerKey.section(QLatin1Char(' '), 0, 0);
             const QString wid = workerKey.section(QLatin1Char(' '), 1, 1);
@@ -1130,7 +1149,9 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         } else if (!parent.isEmpty()) {
             pushTaskChange(nullptr);
         }
-        conn->reply(ipcOk({{QStringLiteral("pane"), sessionPaneInfo(created)}}));
+        QJsonObject info = sessionPaneInfo(created);
+        if (headless) info[QStringLiteral("headless")] = true;
+        conn->reply(ipcOk({{QStringLiteral("pane"), info}}));
     };
 
     if (r.contains(QStringLiteral("worktree"))) {

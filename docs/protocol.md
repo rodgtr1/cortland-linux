@@ -1949,7 +1949,7 @@ any pane that isn't some task's worker (the person).
 | Action | Fields | Does |
 |---|---|---|
 | `task_new` | `text` (the request, verbatim, required), `name` (title) | Makes the calling pane the lead; replies `{task, file}`. |
-| `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree` | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. |
+| `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
 | `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
@@ -1979,7 +1979,7 @@ worker, and `leads` for a lead of an open task; `wait_children` events gain
 
 CLI: `task new <request | -> [--title t]`, `task spawn <task> [--role r]
 [--part text] [--done-when text] [--name n] [--direction d] [--cwd dir]
-[--worktree branch] [--brief | --no-brief] -- command…`, `task status
+[--worktree branch] [--brief | --no-brief] [--headless | --pane] -- command…`, `task status
 [task]`, `task note <task> <text | ->`, `task accept <worker> [message]`,
 `task close <worker> [--force]`, `task done <task> [--summary text]
 [--force]`, `ask <text | ->`, `report <text | ->` (`-` reads the text from

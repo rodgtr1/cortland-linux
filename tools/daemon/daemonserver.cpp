@@ -1268,6 +1268,8 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
     client->setAttachedSessionId(sessionId);
     if (!winToken.isEmpty()) client->setWindowToken(winToken);
+    // A session started with no pane has one now: it reopens like any other.
+    session->meta.remove(QStringLiteral("headless"));
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
     QByteArray replay;
@@ -1645,6 +1647,13 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     if (s->agent) s->agent->processExited(s->isWorker());
     onWorkerSessionExited(s, exitCode);
     resolveOutputWaitersOnClose(sessionId);
+    if (s->meta.value(QStringLiteral("headless")).toBool()) {
+        // No pane hears the exit: the windows' Agents inbox does.
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_exited")},
+                        {QStringLiteral("sessionId"), sessionId},
+                        {QStringLiteral("paneId"), s->paneId()},
+                        {QStringLiteral("exitCode"), exitCode}});
+    }
     bool notifiedAny = false;
     if (!s->attachments.isEmpty()) {
         const QByteArray encoded = encodeExited(exitCode);

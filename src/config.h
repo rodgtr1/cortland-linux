@@ -117,6 +117,8 @@ public:
     // sandboxed pane's workspace need no review. allow_network: sandboxed
     // panes keep the network. extra_rw / extra_ro: more paths to mount.
     bool sandboxEnabled() const { return flag("sandbox", "enabled", false); }
+    // [tasks] headless_workers: task workers start with no pane (Agents inbox).
+    bool headlessWorkers() const { return flag("tasks", "headless_workers", false); }
     bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }
     bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
     QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }

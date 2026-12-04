@@ -226,6 +226,10 @@ QJsonObject taskRequest(const QStringList& args) {
                 r["brief"] = false;
                 continue;
             }
+            if (a == "--headless" || a == "--pane") {
+                r["headless"] = a == "--headless";
+                continue;
+            }
             if (++i >= args.size()) throw CliError{a + " requires a value"};
             if (a == "--role") r["role"] = args[i];
             else if (a == "--part") r["text"] = args[i];
@@ -453,9 +457,12 @@ QJsonObject makeRequest(const QStringList& args) {
                                                    messages this pane, finishes a turn, or needs input
   task new <request, verbatim | -> [--title t]     start a task led by this pane; writes .cortland/tasks/<id>.md
   task spawn <task> [--role r] [--part text] [--done-when text] [--name n] [--direction d]
-             [--cwd dir] [--worktree branch] [--brief | --no-brief] -- command args...
+             [--cwd dir] [--worktree branch] [--brief | --no-brief] [--headless | --pane]
+             -- command args...
                       start worker <task>.<n>; an agent (claude, codex, pi, …) gets Cortland's brief
-                      as its prompt: the request verbatim, its part, and how to ask and report
+                      as its prompt: the request verbatim, its part, and how to ask and report;
+                      --headless starts it with no pane (listed in the Agents inbox; read, send,
+                      ask, report and wait work the same), --pane overrides [tasks] headless_workers
   task status [task] | task note <task> <text> | task accept <worker> [message]
   task close <worker> [--force] | task done <task> [--summary text] [--force]
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
@@ -671,6 +678,7 @@ int main(int argc, char** argv) {
         const QJsonObject p = result.value("pane").toObject();
         QJsonObject out{{"worker", p.value("worker")}, {"pane_id", p.value("pane_id")}, {"short_id", p.value("short_id")}};
         if (p.contains("name")) out["name"] = p.value("name");
+        if (p.value("headless").toBool()) out["headless"] = true;
         printLine(QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact)));
     } else if (a0 == "task" && (a1 == "new" || a1 == "status" || a1 == "accept" || a1 == "done")) {
         printJson(result);

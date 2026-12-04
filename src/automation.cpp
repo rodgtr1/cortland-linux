@@ -1140,6 +1140,9 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
 
     if (action == "task_spawn") {
         if (!task) return c->reply(fail("No task " + taskId));
+        // Without cortlandd every worker needs a pane to run in.
+        if (r.value("headless").toBool())
+            return c->reply(fail("A worker with no pane needs cortlandd ([sessions] in config.toml)"));
         if (task->done) return c->reply(fail(QStringLiteral("Task %1 is done").arg(task->id)));
         if (caller != task->leadPane) return c->reply(fail("Only the task's lead can start its workers"));
         QStringList argv;

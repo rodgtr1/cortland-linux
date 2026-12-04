@@ -73,6 +73,8 @@ QString MultiWindowState::applyStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("session_opened")) {
         const QString sid = event.value(QStringLiteral("sessionId")).toString().trimmed();
         if (sid.isEmpty() || (m_isOpenHere && m_isOpenHere(sid))) return {};
+        // A worker started with no pane is listed in the Agents inbox instead.
+        if (event.value(QStringLiteral("meta")).toObject().value(QStringLiteral("headless")).toBool()) return {};
         for (const QVariantMap& m : std::as_const(m_openedElsewhere)) {
             if (m.value(QStringLiteral("sessionId")).toString() == sid) return {};
         }
