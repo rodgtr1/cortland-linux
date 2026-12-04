@@ -4,7 +4,7 @@
 # two can never hash different file lists.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.1.1}"
 GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 2>/dev/null || true)"
 # Hash every file the remote package compiles: cortlandd and the helpers it
 # ships, read from their .pro files, so no source can change without the id

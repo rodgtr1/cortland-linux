@@ -32,7 +32,7 @@ int main(int argc, char* argv[]) {
 
     QCoreApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("cortlandd"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.1.1"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Cortland persistent PTY daemon."));
