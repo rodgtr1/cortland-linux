@@ -450,6 +450,21 @@ inline QString resolveSocketPath(const QString& controlSocketPath = {},
 // lost on replay. If a detached program prints more than `capacity` bytes,
 // earlier scrollback and terminal mode transitions (e.g. alternate screen or
 // palette changes emitted before the retained window) will not be replayed.
+// A replay whose oldest bytes were dropped can start inside an escape
+// sequence or a UTF-8 character. Prefix CAN (0x18), which returns a VT parser
+// to its ground state, and drop leading UTF-8 continuation bytes, so the
+// replay starts cleanly. `wrapped` false returns `replay` unchanged.
+inline QByteArray cleanReplayStart(const QByteArray& replay, bool wrapped) {
+    if (!wrapped || replay.isEmpty()) return replay;
+    qsizetype skip = 0;
+    while (skip < replay.size() && (uchar(replay.at(skip)) & 0xC0) == 0x80) ++skip;
+    QByteArray out;
+    out.reserve(1 + replay.size() - skip);
+    out.append('\x18');
+    out.append(replay.constData() + skip, replay.size() - skip);
+    return out;
+}
+
 class ReplayBuffer {
 public:
     explicit ReplayBuffer(qsizetype capacity = kDefaultReplayCapacity)

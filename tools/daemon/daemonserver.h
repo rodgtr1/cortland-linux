@@ -285,7 +285,31 @@ private:
     void pushApprovalsChanged();
     void pushApprovalModeEvent(const QString& changedBy, bool force, DaemonClient* except = nullptr);
     void pushStateEventExcept(const QJsonObject& event, DaemonClient* except);
+    // The full tasks snapshot (as on attach); used when several tasks change.
     void pushTasksState();
+    // Only what changed: one task (or the id of one dropped from memory),
+    // plus parentOf. Either may be omitted for a parentOf-only change.
+    void pushTaskChange(const taskboard::Task* changed, const QString& removedId = {});
+    // A done task whose workers' panes are all gone leaves memory; its file
+    // stays on disk. Runs from the event loop, never under a caller's Task&.
+    void scheduleTaskEviction(const QString& taskId);
+    void evictTaskIfFinished(const QString& taskId);
+    // A pane is gone for good: forget it in parentOf and its child events.
+    void forgetPaneTaskState(const QString& paneId);
+    // Done tasks evicted from m_tasks (newest last, at most
+    // kMaxEvictedTasks), so asking about one says it is done, not missing.
+    struct EvictedTask {
+        QString id;
+        QString file;
+        QString leadPane;
+        QStringList workerIds;
+        QStringList workerPanes;
+    };
+    // The evicted task named by a task id, a worker id or a worker pane id.
+    const EvictedTask* evictedTask(const QString& idOrPane) const;
+    // Replies for a request about an evicted task: status answers with the
+    // task from its file; anything else says it is already done.
+    void replyEvictedTask(IpcConnection* conn, const QString& action, const EvictedTask& t) const;
     QJsonObject buildStateSnapshot() const;
     void broadcastIpcEvent(const QJsonObject& event);
     void handleEventsSubscribe(IpcConnection* conn, const QJsonObject& request, const QString& callerPane);
@@ -450,6 +474,8 @@ private:
     QList<StatusWaiter> m_statusWaiters;
     QList<OutputWaiter> m_outputWaiters;
     QHash<QString, taskboard::Task> m_tasks;
+    QList<EvictedTask> m_evictedTasks;
+    static constexpr int kMaxEvictedTasks = 64;
     QHash<QString, QString> m_parentOf;
     QHash<QString, QStringList> m_outbox;
     QSet<QString> m_flushing;

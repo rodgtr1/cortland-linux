@@ -1261,7 +1261,12 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     if (!winToken.isEmpty()) client->setWindowToken(winToken);
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
-    const QByteArray replay = sendReplay ? session->replay.snapshot() : QByteArray();
+    QByteArray replay;
+    if (sendReplay) {
+        replay = session->replay.snapshot();
+        // Output was dropped from the front of the ring: start cleanly.
+        replay = cleanReplayStart(replay, session->totalOutputBytes > quint64(replay.size()));
+    }
     if (session->exited) {
         // Detached session already exited: deliver its replay and final exit
         // code, then discard it when no attachments remain.
@@ -1720,6 +1725,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
     delete s;
+    forgetPaneTaskState(pid);
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
                     {QStringLiteral("sessionId"), sid},
                     {QStringLiteral("paneId"), pid}});

@@ -352,7 +352,16 @@ bool TerminalView::isBusySession() const {
     if (m_connecting && m_pty && m_pty->isDaemonBacked()) return true;
     if (!m_running || !m_pty) return false;
     if (!m_argv.isEmpty() || !m_command.isEmpty()) return true;
-    return hasRunningProcess();
+    if (hasRunningProcess()) return true;
+    // Only a local process can be inspected (a remote pane has no pgrp here).
+    if (m_pty->foregroundPgrp() <= 0) return false;
+    const pid_t shell = shellPid();
+    if (shell <= 0) return false;
+    // The shell was replaced (`exec claude`): its pgrp is the foreground one,
+    // but it's a program, not a prompt. A job suspended with ^Z would die
+    // with the shell. A job sent to the background with `&` still counts as
+    // idle.
+    return !ptyutil::isBareShellProcess(shell) || ptyutil::hasStoppedJob(shell);
 }
 
 pid_t TerminalView::shellPid() const {

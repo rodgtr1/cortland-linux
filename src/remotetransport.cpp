@@ -31,7 +31,19 @@
 namespace {
 
 constexpr qsizetype kMaxPipeBacklog = 4 * 1024 * 1024;
-constexpr qsizetype kMaxChannelOutbox = 16 * 1024 * 1024;
+// Flow control: while any channel has more than kChannelHighWater queued for
+// its local reader, stop reading the bridge's stream (backpressure through
+// ssh to the remote), and read again once all are under kChannelLowWater.
+constexpr qsizetype kChannelHighWater = 4 * 1024 * 1024;
+constexpr qsizetype kChannelLowWater = 1 * 1024 * 1024;
+// Read at most this much from the bridge before decoding, so a pause takes
+// effect within one read.
+constexpr qsizetype kMaxBridgeRead = 1024 * 1024;
+// Last resorts only: a channel this far behind is closed, and so is one
+// still over the high-water mark when no channel has taken a byte for this
+// long, so one stuck reader can't hold the link paused forever.
+constexpr qsizetype kMaxChannelOutbox = 64 * 1024 * 1024;
+constexpr qint64 kStalledChannelMs = 60000;
 
 void setNonBlocking(int fd) {
     const int flags = ::fcntl(fd, F_GETFL);
@@ -521,8 +533,33 @@ void RemoteTransport::runLoop() {
 
             bool alive = true;
             QString disconnectReason;
+            bool inboundPaused = false;
+            QElapsedTimer lastChannelDrain;
+            lastChannelDrain.start();
 
             while (alive && !m_stopping.load(std::memory_order_acquire)) {
+                qsizetype maxChannelPending = 0;
+                for (const auto& [cid, ch] : channels) {
+                    maxChannelPending = std::max(maxChannelPending, ch.outbox.size() - ch.outboxOffset);
+                }
+                if (!inboundPaused && maxChannelPending >= kChannelHighWater) inboundPaused = true;
+                else if (inboundPaused && maxChannelPending <= kChannelLowWater) inboundPaused = false;
+                // While paused nothing is read from the link, so it can't be
+                // judged: the liveness clock starts over once reading resumes.
+                if (inboundPaused) {
+                    lastPongTimer.restart();
+                    if (lastChannelDrain.elapsed() >= kStalledChannelMs) {
+                        QVector<uint32_t> stalled;
+                        for (const auto& [cid, ch] : channels) {
+                            if (ch.outbox.size() - ch.outboxOffset >= kChannelHighWater) stalled.push_back(cid);
+                        }
+                        for (uint32_t cid : stalled) closeChannel(cid, true);
+                        inboundPaused = false;
+                    }
+                } else {
+                    lastChannelDrain.restart();
+                }
+
                 // Drain newly queued openChannel() requests.
                 QList<std::shared_ptr<PendingOpen>> newOpens;
                 {
@@ -567,7 +604,7 @@ void RemoteTransport::runLoop() {
                 QVector<pollfd> pfds;
                 pfds.reserve(4 + channelOrder.size());
                 pfds.push_back(pollfd{m_wakePipe[0], POLLIN, 0});
-                pfds.push_back(pollfd{childOut, POLLIN, 0});
+                pfds.push_back(pollfd{childOut, short(inboundPaused ? 0 : POLLIN), 0});
                 pfds.push_back(pollfd{childIn, short(pipePending > 0 ? POLLOUT : 0), 0});
                 pfds.push_back(pollfd{childErr, POLLIN, 0});
 
@@ -640,10 +677,15 @@ void RemoteTransport::runLoop() {
                 // Read mux packets from child stdout
                 if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
                     char buf[65536];
-                    while (true) {
+                    qsizetype readThisPass = 0;
+                    while (readThisPass < kMaxBridgeRead) {
                         const ssize_t n = ::read(childOut, buf, sizeof(buf));
                         if (n > 0) {
+                            readThisPass += n;
                             pipeInBuf.append(buf, n);
+                            // Any bytes from the bridge show the link is alive:
+                            // on a slow link a Pong can wait behind bulk data.
+                            lastPongTimer.restart();
                             continue;
                         }
                         if (n < 0 && errno == EINTR) continue;
@@ -773,6 +815,7 @@ void RemoteTransport::runLoop() {
                                                      size_t(ch.outbox.size() - ch.outboxOffset), MSG_NOSIGNAL);
                             if (n > 0) {
                                 ch.outboxOffset += n;
+                                lastChannelDrain.restart();
                                 continue;
                             }
                             if (n < 0 && errno == EINTR) continue;

@@ -504,6 +504,33 @@ bool isBareShellProcess(pid_t pid) {
     return true;
 }
 
+bool hasStoppedJob(pid_t shellPid) {
+    if (shellPid <= 0) return false;
+    // Walk the shell's descendants: a job suspended with ^Z sits in state T
+    // (stopped) or t (tracing stop) while the shell is back at its prompt.
+    QList<pid_t> queue{shellPid};
+    for (int visited = 0; !queue.isEmpty() && visited < 256; ++visited) {
+        const pid_t pid = queue.takeFirst();
+        QFile children(QStringLiteral("/proc/%1/task/%1/children").arg(pid));
+        if (!children.open(QIODevice::ReadOnly)) continue;
+        for (const QByteArray& c : children.readAll().split(' ')) {
+            bool ok = false;
+            const pid_t child = pid_t(c.trimmed().toLongLong(&ok));
+            if (!ok || child <= 0) continue;
+            QFile stat(QStringLiteral("/proc/%1/stat").arg(child));
+            if (!stat.open(QIODevice::ReadOnly)) continue;
+            const QByteArray raw = stat.readAll();
+            const qsizetype rparen = raw.lastIndexOf(')');
+            if (rparen >= 0 && rparen + 2 < raw.size()) {
+                const char state = raw.at(rparen + 2);
+                if (state == 'T' || state == 't') return true;
+            }
+            queue << child;
+        }
+    }
+    return false;
+}
+
 bool isProcessBusy(pid_t rootPid, pid_t fgPgrp, bool isCommandPane) {
     if (isCommandPane) return true;
     if (rootPid <= 0) return false;
@@ -512,6 +539,7 @@ bool isProcessBusy(pid_t rootPid, pid_t fgPgrp, bool isCommandPane) {
     const pid_t pgrp = fgPgrp > 0 ? fgPgrp : foregroundPgrpForPid(rootPid);
     if (pgrp > 0 && pgrp != rootPid && pgrp != shell) return true;
     if (!isBareShellProcess(shell)) return true;
+    if (hasStoppedJob(shell)) return true;
     return false;
 }
 

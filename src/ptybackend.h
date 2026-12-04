@@ -67,10 +67,14 @@ pid_t shellPidForRoot(pid_t rootPid);
 // not invoked with -c/-lc/--command).
 bool isBareShellProcess(pid_t pid);
 
+// True when any descendant of `shellPid` is stopped (a job suspended with ^Z).
+// A job sent to the background with `&` keeps running and doesn't count.
+bool hasStoppedJob(pid_t shellPid);
+
 // True when the session rooted at `rootPid` is busy: either it was launched as
 // a command pane (`isCommandPane`), or something other than its bare shell is
 // in the foreground (including inside bwrap), or the root/shell process is not
-// a bare interactive shell. Pass `fgPgrp <= 0` to read tpgid from /proc.
+// a bare interactive shell, or the shell holds a stopped job. Pass `fgPgrp <= 0` to read tpgid from /proc.
 bool isProcessBusy(pid_t rootPid, pid_t fgPgrp = -1, bool isCommandPane = false);
 
 } // namespace ptyutil

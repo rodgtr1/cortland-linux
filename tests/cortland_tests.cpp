@@ -4649,6 +4649,150 @@ private slots:
         }
     }
 
+    // Muting follows the replay itself, not a fixed timer: a replay that
+    // trickles in slower than the fallback timeout stays muted to its end,
+    // and muting ends once the announced replayBytes have been fed even
+    // before ReplayDone is read.
+    void replayMutingFollowsReplayBytes() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        auto writeAll = [](int fd, const QByteArray& data) {
+            qsizetype off = 0;
+            while (off < data.size()) {
+                const ssize_t n = ::send(fd, data.constData() + off, size_t(data.size() - off), MSG_NOSIGNAL);
+                if (n > 0) off += n;
+                else if (n < 0 && errno == EINTR) continue;
+                else return false;
+            }
+            return true;
+        };
+        const QByteArray queries = QByteArrayLiteral("\x1b[6n\x1b[?12$p");
+
+        // A mock cortlandd: replays `chunks` (one every `gapMs`) after
+        // Attached{replayBytes}, never sends ReplayDone, and sends a live
+        // query once `sendLive` is set.
+        auto run = [&](const QList<QByteArray>& chunks, int gapMs, int timeoutMs, auto&& check) {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-replay-bytes-XXXXXX"));
+            QVERIFY(dir.isValid());
+            const QString mockSock = dir.filePath(QStringLiteral("mock.sock"));
+            const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            QVERIFY(listenFd >= 0);
+            sockaddr_un addr{};
+            addr.sun_family = AF_UNIX;
+            const QByteArray sockBytes = mockSock.toUtf8();
+            ::memcpy(addr.sun_path, sockBytes.constData(), size_t(sockBytes.size()));
+            QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+            QCOMPARE(::listen(listenFd, 4), 0);
+
+            std::atomic<bool> stopServer{false};
+            std::atomic<bool> sendLive{false};
+            QMutex inputMutex;
+            QByteArray receivedInput;
+            std::thread serverThread([&] {
+                int cfd = -1;
+                while (!stopServer.load() && cfd < 0) {
+                    pollfd p{listenFd, POLLIN, 0};
+                    if (::poll(&p, 1, 50) <= 0) continue;
+                    cfd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+                }
+                if (cfd < 0) return;
+                QByteArray inbuf;
+                int nextChunk = -1;
+                QElapsedTimer sinceChunk;
+                bool liveSent = false;
+                while (!stopServer.load()) {
+                    if (nextChunk >= 0 && nextChunk < chunks.size() && sinceChunk.elapsed() >= gapMs) {
+                        writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::Output, chunks[nextChunk++]));
+                        sinceChunk.restart();
+                    }
+                    if (!liveSent && sendLive.load()) {
+                        liveSent = true;
+                        writeAll(cfd, cortlandd::encodeFrame(cortlandd::FrameType::Output,
+                                                             QByteArrayLiteral("LIVE\r\n") + queries +
+                                                                 QByteArrayLiteral("LIVE_END\r\n")));
+                    }
+                    pollfd p{cfd, POLLIN, 0};
+                    if (::poll(&p, 1, 10) <= 0) continue;
+                    char buf[4096];
+                    const ssize_t n = ::recv(cfd, buf, sizeof buf, 0);
+                    if (n <= 0) break;
+                    inbuf.append(buf, n);
+                    cortlandd::Frame frame;
+                    while (cortlandd::decodeFrame(inbuf, frame) == cortlandd::DecodeResult::Ok) {
+                        if (frame.type == cortlandd::FrameType::Hello) {
+                            QJsonObject ack{{QStringLiteral("ok"), true},
+                                            {QStringLiteral("protocolVersion"), int(cortlandd::kProtocolVersion)},
+                                            {QStringLiteral("buildId"), cortlandd::buildId()}};
+                            writeAll(cfd, cortlandd::encodeJsonFrame(cortlandd::FrameType::HelloAck, ack));
+                        } else if (frame.type == cortlandd::FrameType::Attach) {
+                            qint64 total = 0;
+                            for (const QByteArray& c : chunks) total += c.size();
+                            QJsonObject att{{QStringLiteral("ok"), true},
+                                            {QStringLiteral("sessionId"), QStringLiteral("replay-bytes-1")},
+                                            {QStringLiteral("pid"), qint64(getpid())},
+                                            {QStringLiteral("exited"), false},
+                                            {QStringLiteral("replayBytes"), total}};
+                            writeAll(cfd, cortlandd::encodeJsonFrame(cortlandd::FrameType::Attached, att));
+                            nextChunk = 0;
+                            sinceChunk.start();
+                        } else if (frame.type == cortlandd::FrameType::Input) {
+                            QMutexLocker lk(&inputMutex);
+                            receivedInput.append(frame.payload);
+                        }
+                    }
+                }
+                ::close(cfd);
+            });
+            DaemonPty::setReplayTimeoutMsForTest(timeoutMs);
+            DaemonPty::setSocketPathOverride(mockSock);
+            const auto cleanup = qScopeGuard([&] {
+                stopServer.store(true);
+                ::shutdown(listenFd, SHUT_RDWR);
+                ::close(listenFd);
+                if (serverThread.joinable()) serverThread.join();
+                DaemonPty::setReplayTimeoutMsForTest(0);
+                DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+            });
+
+            TestTerminalView view;
+            view.classBegin();
+            view.setSize(QSizeF(800, 500));
+            view.setPaneId(QStringLiteral("pane-replay-bytes"));
+            view.setWorkingDirectory(dir.path());
+            view.setDaemonSessionId(QStringLiteral("replay-bytes-1"));
+            view.componentComplete();
+            auto input = [&] {
+                QMutexLocker lk(&inputMutex);
+                return receivedInput;
+            };
+            check(view, input, sendLive);
+        };
+
+        // 1. A replay slower than the timeout: four chunks 150 ms apart with
+        //    a 250 ms fallback, the queries in the last chunk. None is answered.
+        run({QByteArrayLiteral("SLOW_A\r\n"), QByteArrayLiteral("SLOW_B\r\n"), QByteArrayLiteral("SLOW_C\r\n"),
+             QByteArrayLiteral("SLOW_D\r\n") + queries + QByteArrayLiteral("SLOW_END\r\n")},
+            150, 250, [&](TestTerminalView& view, auto input, std::atomic<bool>& sendLive) {
+                QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("SLOW_END")), 5000);
+                QTest::qWait(100);
+                QVERIFY2(input().isEmpty(), input().toHex().constData());
+                sendLive.store(true);
+                QTRY_VERIFY_WITH_TIMEOUT(input().contains("R") && input().contains("$y"), 3000);
+            });
+
+        // 2. With a fallback far away, muting ends as soon as the announced
+        //    bytes are in, though ReplayDone never comes.
+        run({QByteArrayLiteral("FAST_A\r\n"), QByteArrayLiteral("FAST_END\r\n")}, 20, 60000,
+            [&](TestTerminalView& view, auto input, std::atomic<bool>& sendLive) {
+                QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("FAST_END")), 3000);
+                sendLive.store(true);
+                QTRY_VERIFY_WITH_TIMEOUT(view.outputContains(QStringLiteral("LIVE_END")), 3000);
+                QTRY_VERIFY_WITH_TIMEOUT(input().contains("R") && input().contains("$y"), 3000);
+            });
+    }
+
     // --- Step 4c: several windows ------------------------------------------------
 
     void multiWindowListExcludesSelfAndIsEmptyAlone() {
@@ -5071,6 +5215,129 @@ private slots:
 
     // 5c. A pane still attaching to its daemon session counts as busy, so
     //     quitting doesn't close the session (and the saved id is kept).
+    // The window's task mirror takes cortlandd's pushes: the full list, one
+    // changed task, or the ids of tasks dropped from memory.
+    void automationAppliesSingleTaskPushes() {
+        Automation automation;
+        auto task = [](const QString& id, bool done) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = id;
+            t.leadPane = QStringLiteral("lead-pane");
+            t.done = done;
+            return taskboard::toJson(t);
+        };
+        auto ids = [&] {
+            QStringList out;
+            for (const QJsonValue& v : automation.exportTasksState().value(QStringLiteral("tasks")).toArray())
+                out << v.toObject().value(QStringLiteral("id")).toString();
+            out.sort();
+            return out;
+        };
+        automation.applyDaemonStateEvent({{QStringLiteral("kind"), QStringLiteral("tasks")},
+                                          {QStringLiteral("tasks"), QJsonArray{task(QStringLiteral("ta"), false),
+                                                                               task(QStringLiteral("tb"), false)}},
+                                          {QStringLiteral("parentOf"), QJsonObject{}}});
+        QCOMPARE(ids(), (QStringList{QStringLiteral("ta"), QStringLiteral("tb")}));
+
+        // One changed task replaces its old copy and leaves the others.
+        automation.applyDaemonStateEvent({{QStringLiteral("kind"), QStringLiteral("tasks")},
+                                          {QStringLiteral("task"), task(QStringLiteral("ta"), true)},
+                                          {QStringLiteral("parentOf"), QJsonObject{{QStringLiteral("w"), QStringLiteral("lead-pane")}}}});
+        QCOMPARE(ids(), (QStringList{QStringLiteral("ta"), QStringLiteral("tb")}));
+        const QJsonObject state = automation.exportTasksState();
+        for (const QJsonValue& v : state.value(QStringLiteral("tasks")).toArray()) {
+            const QJsonObject o = v.toObject();
+            QCOMPARE(o.value(QStringLiteral("done")).toBool(), o.value(QStringLiteral("id")).toString() == QLatin1String("ta"));
+        }
+        QCOMPARE(state.value(QStringLiteral("parentOf")).toObject().value(QStringLiteral("w")).toString(),
+                 QStringLiteral("lead-pane"));
+
+        // A new task is added; a removed one goes.
+        automation.applyDaemonStateEvent({{QStringLiteral("kind"), QStringLiteral("tasks")},
+                                          {QStringLiteral("task"), task(QStringLiteral("tc"), false)}});
+        automation.applyDaemonStateEvent({{QStringLiteral("kind"), QStringLiteral("tasks")},
+                                          {QStringLiteral("removed"), QJsonArray{QStringLiteral("ta")}},
+                                          {QStringLiteral("parentOf"), QJsonObject{}}});
+        QCOMPARE(ids(), (QStringList{QStringLiteral("tb"), QStringLiteral("tc")}));
+        QVERIFY(automation.exportTasksState().value(QStringLiteral("parentOf")).toObject().isEmpty());
+    }
+
+    // Quit keeps a pane whose shell holds a job suspended with ^Z, or whose
+    // shell was replaced by a program (`exec ...`); a job started with `&`
+    // at the prompt still leaves the pane idle.
+    void busySessionCountsStoppedJobsAndExecedPrograms() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        const QString daemonBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(daemonBin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-stopped-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        QProcess daemon;
+        daemon.start(daemonBin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(daemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+        const auto restore = qScopeGuard([&] {
+            DaemonPty::killAllSessions(sock);
+            daemon.terminate();
+            daemon.waitForFinished(3000);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+        DaemonPty::setSocketPathOverride(sock);
+
+        auto startShell = [&](TestTerminalView& v, const QString& paneId, const QString& prompt) {
+            v.classBegin();
+            v.setSize(QSizeF(800, 500));
+            v.setPaneId(paneId);
+            v.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+            v.setProperty("shellArgs", QStringList{QStringLiteral("--norc"), QStringLiteral("--noprofile")});
+            v.setProperty("shellIntegration", false);
+            v.setEnvironment({QStringLiteral("PS1=") + prompt + QStringLiteral("> ")});
+            v.setWorkingDirectory(dir.path());
+            v.componentComplete();
+        };
+
+        TestTerminalView jobs;
+        startShell(jobs, QStringLiteral("pane-stopped-job"), QStringLiteral("JOBS_P"));
+        QTRY_VERIFY_WITH_TIMEOUT(jobs.running() && jobs.outputContains(QStringLiteral("JOBS_P>")), 3000);
+        QVERIFY(!jobs.isBusySession());
+
+        // A background job keeps the pane idle.
+        jobs.sendText(QStringLiteral("sleep 30 & echo BG_$((40+2))\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(jobs.outputContains(QStringLiteral("BG_42")), 3000);
+        QTest::qWait(300);
+        QVERIFY(!jobs.isBusySession());
+
+        // A foreground job suspended with ^Z leaves the shell at its prompt
+        // with nothing in the foreground, but the pane is busy.
+        jobs.sendText(QStringLiteral("sleep 31\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(jobs.hasRunningProcess(), 3000);
+        jobs.sendText(QStringLiteral("\x1a"));
+        QTRY_VERIFY_WITH_TIMEOUT(jobs.outputContains(QStringLiteral("Stopped")), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!jobs.hasRunningProcess(), 3000);
+        QVERIFY(jobs.isBusySession());
+
+        // Ending the stopped job makes the pane idle again.
+        jobs.sendText(QStringLiteral("kill -9 %2; echo KILLED_$((40+2))\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(jobs.outputContains(QStringLiteral("KILLED_42")), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!jobs.isBusySession(), 3000);
+
+        // A shell replaced by a program is busy even though its own pgrp is
+        // the foreground one.
+        TestTerminalView execed;
+        startShell(execed, QStringLiteral("pane-execed"), QStringLiteral("EXEC_P"));
+        QTRY_VERIFY_WITH_TIMEOUT(execed.running() && execed.outputContains(QStringLiteral("EXEC_P>")), 3000);
+        QVERIFY(!execed.isBusySession());
+        execed.sendText(QStringLiteral("exec sleep 30\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(execed.isBusySession(), 3000);
+        QVERIFY(!execed.hasRunningProcess());
+    }
+
     void connectingPaneCountsAsBusy() {
         struct TestTerminalView : TerminalView {
             using TerminalView::classBegin;

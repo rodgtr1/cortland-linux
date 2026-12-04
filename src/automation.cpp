@@ -2222,6 +2222,8 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         return;
     }
     if (kind == QLatin1String("tasks")) {
+        // `tasks` is the whole list; `task` one that changed and `removed`
+        // the ids cortlandd dropped from memory.
         if (event.value(QStringLiteral("tasks")).isArray()) {
             m_tasks.clear();
             for (const QJsonValue& v : event.value(QStringLiteral("tasks")).toArray()) {
@@ -2229,6 +2231,11 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
                 if (!t.id.isEmpty()) m_tasks.insert(t.id, t);
             }
         }
+        if (event.value(QStringLiteral("task")).isObject()) {
+            const taskboard::Task t = taskboard::fromJson(event.value(QStringLiteral("task")).toObject());
+            if (!t.id.isEmpty()) m_tasks.insert(t.id, t);
+        }
+        for (const QJsonValue& v : event.value(QStringLiteral("removed")).toArray()) m_tasks.remove(v.toString());
         if (event.value(QStringLiteral("parentOf")).isObject()) {
             m_parentOf.clear();
             const QJsonObject po = event.value(QStringLiteral("parentOf")).toObject();
