@@ -22,8 +22,13 @@ make -j"$(nproc)"
 
 # Verify cortland and cortlandd carry the identical, non-dev build id so an
 # incremental build can never ship mismatched binaries that loop on --takeover.
-# The ids start with the version (pkgver), so read it rather than hardcode it.
-version="$(sed -n 's/^pkgver=//p' "$ROOT/pkgbuild/PKGBUILD" | sed 's/\./\\./g')"
+# The ids start with the version; take it from bin/build-id itself rather than
+# hardcode it (pkgbuild/ isn't in makepkg's copy of the source).
+version="$(sh "$ROOT/bin/build-id" | cut -d- -f1 | sed 's/\./\\./g')"
+if [ -z "$version" ]; then
+    echo "error: couldn't read the version from bin/build-id" >&2
+    exit 1
+fi
 gui_id="$(strings -el "$ROOT/build/cortland" | grep -m1 "^${version}-" || true)"
 daemon_id="$(strings -el "$ROOT/build/tools/cortlandd" | grep -m1 "^${version}-" || true)"
 if [ -z "$gui_id" ] || [ -z "$daemon_id" ] || [ "${gui_id%-dev}" != "$gui_id" ] || [ "${daemon_id%-dev}" != "$daemon_id" ] || [ "$gui_id" != "$daemon_id" ]; then
