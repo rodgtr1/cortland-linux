@@ -1274,6 +1274,15 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         } else {
             QString resolveErr;
             const QString resolved = panenames::resolve(paneId, paneDirectory(conn, callerSession), &resolveErr);
+            if (resolved.isEmpty() &&
+                (action == QLatin1String("task_accept") || action == QLatin1String("task_close"))) {
+                // A worker id of a done task already evicted from memory.
+                if (const EvictedTask* e = taskboard::isWorkerId(paneId.trimmed().toLower()) ? evictedTask(paneId) : nullptr;
+                    e && (!restricted || e->leadPane == callerPaneId)) {
+                    replyEvictedTask(conn, action, *e);
+                    return;
+                }
+            }
             if (resolved.isEmpty()) {
                 conn->reply(ipcFail(resolveErr));
                 return;

@@ -3077,8 +3077,6 @@ private slots:
         QVERIFY2(!removedEv.isEmpty(), "no tasks event removing the done task");
         QVERIFY(!removedEv.value(QStringLiteral("parentOf")).toObject().contains(workerUuid));
 
-        const QJsonObject statusA = ipc({{QStringLiteral("action"), QStringLiteral("task_status")}, {QStringLiteral("task"), a.id}});
-        QVERIFY2(!statusA.value(QStringLiteral("ok")).toBool(), QJsonDocument(statusA).toJson().constData());
         QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("task_status")}, {QStringLiteral("task"), b.id}})
                     .value(QStringLiteral("ok"))
                     .toBool());
@@ -3090,6 +3088,105 @@ private slots:
                                      {QStringLiteral("pane_id"), leadUuid},
                                      {QStringLiteral("timeout_ms"), 200}});
         QVERIFY2(!wait.value(QStringLiteral("ok")).toBool(), QJsonDocument(wait).toJson().constData());
+
+        DaemonPty::killAllSessions(sock);
+    }
+
+    // A done task evicted from memory still answers as done: status gives it
+    // back from its file, and note/done/accept say it is already done.
+    void evictedTaskAnswersAsDone() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-evicted-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        const QString leadUuid = QStringLiteral("99999999-9999-4999-8999-999999999101");
+        const QString workerUuid = QStringLiteral("99999999-9999-4999-8999-999999999102");
+        for (const QString& id : {leadUuid, workerUuid}) {
+            DaemonPty pty;
+            pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), id}});
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 20")},
+                              dir.path(), {}, 80, 24, 0, 0));
+        }
+        taskboard::Task t;
+        t.id = QStringLiteral("tevcd");
+        t.title = QStringLiteral("finished one");
+        t.request = QStringLiteral("do the thing");
+        t.leadPane = leadUuid;
+        t.file = dir.filePath(t.id + QStringLiteral(".md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        t.workers << taskboard::Worker{QStringLiteral("tevcd.1"), workerUuid, QStringLiteral("impl"),
+                                       QStringLiteral("work"), {}, QStringLiteral("sleep 20"),
+                                       QStringLiteral("working")};
+        t.nextWorker = 2;
+        QString err;
+        QVERIFY2(taskboard::save(t.file, taskboard::render(t), &err), qPrintable(err));
+        {
+            DaemonControlClient win;
+            win.setInitialTasksProvider([&] {
+                return QJsonObject{{QStringLiteral("tasks"), QJsonArray{taskboard::toJson(t)}},
+                                   {QStringLiteral("parentOf"), QJsonObject{{workerUuid, leadUuid}}}};
+            });
+            QVERIFY2(win.attach(sock, ctrlSock, false, 2000), qPrintable(win.lastError()));
+            win.detach();
+        }
+
+        auto ipc = [&](const QJsonObject& req) { return sendIpcSync(ctrlSock, req); };
+        auto json = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact); };
+        const QJsonObject done = ipc({{QStringLiteral("action"), QStringLiteral("task_done")},
+                                      {QStringLiteral("task"), t.id},
+                                      {QStringLiteral("force"), true},
+                                      {QStringLiteral("text"), QStringLiteral("wrapped up")}});
+        QVERIFY2(done.value(QStringLiteral("ok")).toBool(), json(done).constData());
+
+        // Evicted once the worker's pane is gone (queued after task_done).
+        const QString already = QStringLiteral("Task %1 is already done (%2)").arg(t.id, t.file);
+        QTRY_COMPARE_WITH_TIMEOUT(ipc({{QStringLiteral("action"), QStringLiteral("task_done")},
+                                       {QStringLiteral("task"), t.id},
+                                       {QStringLiteral("force"), true}})
+                                      .value(QStringLiteral("error"))
+                                      .toString(),
+                                  already, 3000);
+
+        // Status: ok, done, its file, and the task as the file has it.
+        const QJsonObject status =
+            ipc({{QStringLiteral("action"), QStringLiteral("task_status")}, {QStringLiteral("task"), t.id}});
+        QVERIFY2(status.value(QStringLiteral("ok")).toBool(), json(status).constData());
+        const QJsonObject result = status.value(QStringLiteral("result")).toObject();
+        QCOMPARE(result.value(QStringLiteral("task")).toString(), t.id);
+        QVERIFY(result.value(QStringLiteral("done")).toBool());
+        QCOMPARE(result.value(QStringLiteral("file")).toString(), t.file);
+        QCOMPARE(result.value(QStringLiteral("title")).toString(), t.title);
+        QCOMPARE(result.value(QStringLiteral("workers")).toArray().first().toObject().value(QStringLiteral("id")).toString(),
+                 QStringLiteral("tevcd.1"));
+
+        // Note, done again, and accept (by worker id and by pane id) say it's done.
+        for (const QJsonObject& req :
+             {QJsonObject{{QStringLiteral("action"), QStringLiteral("task_note")},
+                          {QStringLiteral("task"), t.id},
+                          {QStringLiteral("text"), QStringLiteral("late note")}},
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("task_done")},
+                          {QStringLiteral("task"), t.id},
+                          {QStringLiteral("force"), true}},
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("task_accept")},
+                          {QStringLiteral("pane_id"), QStringLiteral("tevcd.1")}},
+              QJsonObject{{QStringLiteral("action"), QStringLiteral("task_accept")},
+                          {QStringLiteral("pane_id"), workerUuid}}}) {
+            const QJsonObject rep = ipc(req);
+            QVERIFY2(!rep.value(QStringLiteral("ok")).toBool(), json(rep).constData());
+            QCOMPARE(rep.value(QStringLiteral("error")).toString(), already);
+        }
+        // An id that never existed is still missing.
+        const QJsonObject missing =
+            ipc({{QStringLiteral("action"), QStringLiteral("task_status")}, {QStringLiteral("task"), QStringLiteral("tzzzz")}});
+        QCOMPARE(missing.value(QStringLiteral("error")).toString(), QStringLiteral("No task tzzzz"));
+        QFile f(t.file);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QVERIFY(!f.readAll().contains("late note"));
 
         DaemonPty::killAllSessions(sock);
     }

@@ -556,8 +556,10 @@ frames (`kProtocolVersion` remains `2`):
   replacing the window's; sent when several tasks change at once), `task` (the
   one task that changed, added or replaced by id), `removed` (ids of done
   tasks `cortlandd` dropped from memory once their workers' panes were gone;
-  their files stay on disk), and `parentOf` (always the full map). `Automation`
-  hydrates its local `m_tasks` / `m_parentOf` mirror from the snapshot and
+  their files stay on disk; `cortlandd` remembers the last 64 such ids, also
+  across `--takeover`, so `task status` on one answers from its file and
+  `task note`/`done`/`accept` say it is already done), and `parentOf`
+  (always the full map). `Automation` hydrates its local `m_tasks` / `m_parentOf` mirror from the snapshot and
   `tasks` events and emits `agentRowsChanged()`, keeping `paneTags`, worker
   badges, and the Agents panel in sync across detach/reattach.
 - **`WindowUpdate` (`0x23`, Window → Daemon):** `pane_meta` adds optional

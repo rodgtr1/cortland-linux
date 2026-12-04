@@ -191,8 +191,47 @@ void DaemonServer::evictTaskIfFinished(const QString& taskId) {
         const DaemonSession* s = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
         if (s && !s->exited) return;  // its exit is still to be logged
     }
+    EvictedTask rec{it->id, it->file, it->leadPane, {}, {}};
+    for (const taskboard::Worker& w : it->workers) {
+        rec.workerIds << w.id;
+        if (!w.paneId.isEmpty()) rec.workerPanes << w.paneId;
+    }
+    m_evictedTasks.removeIf([&](const EvictedTask& e) { return e.id == rec.id; });
+    m_evictedTasks << rec;
+    while (m_evictedTasks.size() > kMaxEvictedTasks) m_evictedTasks.removeFirst();
     m_tasks.erase(it);
     pushTaskChange(nullptr, taskId);
+}
+
+const DaemonServer::EvictedTask* DaemonServer::evictedTask(const QString& idOrPane) const {
+    if (idOrPane.isEmpty()) return nullptr;
+    const QString key = idOrPane.trimmed().toLower();
+    for (auto it = m_evictedTasks.crbegin(); it != m_evictedTasks.crend(); ++it) {
+        if (it->id == key || it->workerIds.contains(key) || it->workerPanes.contains(key)) return &*it;
+    }
+    return nullptr;
+}
+
+void DaemonServer::replyEvictedTask(IpcConnection* conn, const QString& action, const EvictedTask& t) const {
+    if (action != QLatin1String("task_status")) {
+        conn->reply(ipcFail(QStringLiteral("Task %1 is already done (%2)").arg(t.id, t.file)));
+        return;
+    }
+    QJsonObject result{{QStringLiteral("task"), t.id},
+                       {QStringLiteral("file"), t.file},
+                       {QStringLiteral("done"), true},
+                       {QStringLiteral("lead"), t.leadPane}};
+    QFile f(t.file);
+    if (f.size() < 4 * 1024 * 1024 && f.open(QIODevice::ReadOnly)) {
+        if (const std::optional<taskboard::Task> parsed = taskboard::parse(QString::fromUtf8(f.readAll()));
+            parsed && parsed->id == t.id) {
+            taskboard::Task full = *parsed;
+            full.file = t.file;
+            full.done = true;
+            result = taskJson(full);
+        }
+    }
+    conn->reply(ipcOk(result));
 }
 
 void DaemonServer::forgetPaneTaskState(const QString& paneId) {
@@ -380,6 +419,12 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
     auto mayManage = [&](const taskboard::Task& t) {
         return caller == t.leadPane || (!restricted && !taskOfWorker(caller));
     };
+    // A done task evicted from memory: answered from its record, for whoever
+    // could have seen it (a sandboxed pane only for a task it led).
+    auto evicted = [&](const QString& key) -> const EvictedTask* {
+        const EvictedTask* e = evictedTask(key);
+        return e && (!restricted || e->leadPane == caller) ? e : nullptr;
+    };
 
     if (action == QLatin1String("task_new")) {
         if (text.trimmed().isEmpty()) return invalid();
@@ -532,6 +577,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         taskboard::Worker* w = nullptr;
         taskboard::Task* t = task ? task : taskOfWorker(caller, &w);
         if (!t) {
+            if (const EvictedTask* e = evicted(taskId)) return replyEvictedTask(conn, action, *e);
             conn->reply(ipcFail(taskId.isEmpty() ? QStringLiteral("Name the task") : QStringLiteral("No task %1").arg(taskId)));
             return;
         }
@@ -557,6 +603,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             }
         }
         if (!t) {
+            if (const EvictedTask* e = evicted(taskId)) return replyEvictedTask(conn, action, *e);
             conn->reply(ipcFail(taskId.isEmpty() ? QStringLiteral("Name the task") : QStringLiteral("No task %1").arg(taskId)));
             return;
         }
@@ -568,6 +615,9 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         taskboard::Worker* w = nullptr;
         taskboard::Task* t = isUuid(paneId) ? taskOfWorker(paneId, &w) : nullptr;
         if (!t) {
+            if (const EvictedTask* e = isUuid(paneId) ? evicted(paneId) : nullptr) {
+                return replyEvictedTask(conn, action, *e);
+            }
             conn->reply(ipcFail(QStringLiteral("That pane isn't a task's worker")));
             return;
         }
@@ -606,6 +656,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
 
     if (action == QLatin1String("task_done")) {
         if (!task) {
+            if (const EvictedTask* e = evicted(taskId)) return replyEvictedTask(conn, action, *e);
             conn->reply(ipcFail(QStringLiteral("No task %1").arg(taskId)));
             return;
         }
@@ -1367,6 +1418,15 @@ QJsonObject DaemonServer::serializeHandoffState() const {
         childEvents[it.key()] = arr;
     }
     obj[QStringLiteral("childEvents")] = childEvents;
+    QJsonArray evicted;
+    for (const EvictedTask& e : m_evictedTasks) {
+        evicted.append(QJsonObject{{QStringLiteral("id"), e.id},
+                                   {QStringLiteral("file"), e.file},
+                                   {QStringLiteral("lead"), e.leadPane},
+                                   {QStringLiteral("workerIds"), QJsonArray::fromStringList(e.workerIds)},
+                                   {QStringLiteral("workerPanes"), QJsonArray::fromStringList(e.workerPanes)}});
+    }
+    obj[QStringLiteral("evictedTasks")] = evicted;
 
     QJsonObject outbox;
     for (auto it = m_outbox.cbegin(); it != m_outbox.cend(); ++it) {
@@ -1398,6 +1458,22 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
         for (auto it = po.constBegin(); it != po.constEnd(); ++it) {
             if (!it.value().toString().isEmpty()) m_parentOf.insert(it.key(), it.value().toString());
         }
+    }
+    if (!onlyIfEmpty) {
+        for (const QJsonValue& v : state.value(QStringLiteral("evictedTasks")).toArray()) {
+            const QJsonObject o = v.toObject();
+            auto strings = [&](const char* key) {
+                QStringList out;
+                for (const QJsonValue& s : o.value(QLatin1String(key)).toArray()) out << s.toString();
+                return out;
+            };
+            const QString id = o.value(QStringLiteral("id")).toString();
+            if (!taskboard::isTaskId(id) || m_tasks.contains(id)) continue;
+            m_evictedTasks << EvictedTask{id, o.value(QStringLiteral("file")).toString(),
+                                          o.value(QStringLiteral("lead")).toString(), strings("workerIds"),
+                                          strings("workerPanes")};
+        }
+        while (m_evictedTasks.size() > kMaxEvictedTasks) m_evictedTasks.removeFirst();
     }
     if (!onlyIfEmpty && state.value(QStringLiteral("childEvents")).isObject()) {
         const QJsonObject ce = state.value(QStringLiteral("childEvents")).toObject();
