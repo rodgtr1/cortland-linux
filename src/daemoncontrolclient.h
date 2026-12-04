@@ -4,9 +4,11 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
+#include <QVariantMap>
 
 #include <atomic>
 #include <functional>
@@ -131,6 +133,13 @@ public:
     void startRestartAndReattach(int timeoutMs = 2000);
 
     void sendWindowUpdate(const QJsonObject& update);
+    // A tab's split layout for cortlandd to keep ({tree, activePane, title,
+    // sessions: {paneId: sessionId}}), so the tab's sessions reopen together.
+    // Sent only when it changed, and again after every (re)attach; a layout
+    // with no sessions, or forgetTabLayout, drops the tab. Daemons that don't
+    // keep layouts ignore it.
+    Q_INVOKABLE void setTabLayout(const QString& tabId, const QVariantMap& layout);
+    Q_INVOKABLE void forgetTabLayout(const QString& tabId);
     void sendForwardResponse(int reqId, const QJsonObject& response);
     // Stores the window's effective approval modes (approval-mode and
     // approval-mode-sandbox) to send on remote WindowAttach / reconnect.
@@ -235,5 +244,7 @@ private:
     int m_reconnectBackoffMs = 30;
     int m_reconnectTimeoutMs = kReconnectTimeoutMs;
     std::function<QJsonObject()> m_initialTasksProvider;
+    QHash<QString, QJsonObject> m_tabLayouts;  // last layout per tab id, resent on attach
+    void sendTabLayout(const QString& tabId, const QJsonObject& layout);
     static constexpr int kReconnectTimeoutMs = 5000;
 };

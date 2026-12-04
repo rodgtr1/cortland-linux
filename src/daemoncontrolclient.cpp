@@ -562,6 +562,30 @@ void DaemonControlClient::sendWindowUpdate(const QJsonObject& update) {
     sendAsync(cortlandd::encodeJsonFrame(cortlandd::FrameType::WindowUpdate, update));
 }
 
+void DaemonControlClient::sendTabLayout(const QString& tabId, const QJsonObject& layout) {
+    sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("tab_layout")},
+                      {QStringLiteral("tabId"), tabId},
+                      {QStringLiteral("layout"), layout}});
+}
+
+void DaemonControlClient::setTabLayout(const QString& tabId, const QVariantMap& layout) {
+    if (tabId.isEmpty()) return;
+    const QJsonObject obj = QJsonObject::fromVariantMap(layout);
+    if (obj.value(QStringLiteral("sessions")).toObject().isEmpty()) {
+        forgetTabLayout(tabId);
+        return;
+    }
+    auto it = m_tabLayouts.constFind(tabId);
+    if (it != m_tabLayouts.constEnd() && it.value() == obj) return;
+    m_tabLayouts.insert(tabId, obj);
+    sendTabLayout(tabId, obj);
+}
+
+void DaemonControlClient::forgetTabLayout(const QString& tabId) {
+    if (!m_tabLayouts.remove(tabId)) return;
+    sendTabLayout(tabId, QJsonObject{});
+}
+
 void DaemonControlClient::setApprovalMode(const QString& mode, const QString& sandboxMode, bool force) {
     if (!force && mode == m_approvalMode && sandboxMode == m_sandboxApprovalMode) return;
     m_approvalMode = mode;
@@ -595,6 +619,9 @@ void DaemonControlClient::setHostApprovalMode(const QString& mode, const QString
 
 void DaemonControlClient::afterAttach() {
     m_everAttached = true;
+    // A restarted daemon, or one that missed updates while detached, gets
+    // this window's tab layouts again.
+    for (auto it = m_tabLayouts.cbegin(); it != m_tabLayouts.cend(); ++it) sendTabLayout(it.key(), it.value());
     const bool remote = DaemonPty::isRemoteMode();
     if (remote && m_approvalModeDirty) {
         sendApprovalModeUpdate();

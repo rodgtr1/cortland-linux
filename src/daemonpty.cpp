@@ -886,8 +886,10 @@ bool DaemonPty::killSession(const QString& sessionId, const QString& socketPathO
     return ok;
 }
 
-bool DaemonPty::listSessions(QJsonArray& out, const QString& socketPathOverride, QString* error) {
+bool DaemonPty::listSessions(QJsonArray& out, const QString& socketPathOverride, QString* error,
+                             QJsonArray* tabLayouts) {
     out = {};
+    if (tabLayouts) *tabLayouts = {};
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
     int err = 0;
     QString remoteErr;
@@ -918,7 +920,9 @@ bool DaemonPty::listSessions(QJsonArray& out, const QString& socketPathOverride,
         if (error) *error = QStringLiteral("no SessionList reply");
         return false;
     }
-    out = QJsonDocument::fromJson(reply.payload).object().value(QStringLiteral("sessions")).toArray();
+    const QJsonObject list = QJsonDocument::fromJson(reply.payload).object();
+    out = list.value(QStringLiteral("sessions")).toArray();
+    if (tabLayouts) *tabLayouts = list.value(QStringLiteral("tabLayouts")).toArray();
     return true;
 }
 

@@ -138,6 +138,7 @@ Item {
         activePane = paneId
         v.forceActiveFocus()
     }
+    function focusActivePane() { focusPane(activePane) }
 
     // Splits `target` ("row" = new pane to the right, "column" = below).
     // `sandbox` as for addPane; a sandboxed pane's splits stay sandboxed.
@@ -269,6 +270,21 @@ Item {
                  title: customTitle, panes: paneStates }
     }
 
+    // The tab's layout for cortlandd (DaemonControlClient.setTabLayout): its
+    // terminal panes and their sessions, other panes left out.
+    function daemonLayout() {
+        let saved = tree
+        const sessions = {}
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isTerminal && v.daemonSessionId.length > 0) sessions[id] = v.daemonSessionId
+            else saved = paneLayout.remove(saved, id)
+        }
+        const ids = paneLayout.panes(saved)
+        return { tree: saved, activePane: ids.indexOf(activePane) >= 0 ? activePane : (ids[0] || ""),
+                 title: customTitle, sessions: sessions }
+    }
+
     onCurrentChanged: if (current) Qt.callLater(focusPane, activePane)
     onTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
     onCustomTitleChanged: automation.tabTitleChanged(tabId, title, customTitle.length > 0)
@@ -341,7 +357,9 @@ Item {
             Component.onCompleted: {
                 grid.setView(entryId, view)
                 if (grid.activePane.length === 0) grid.activePane = entryId
-                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
+                // The tab's active pane when the call runs: a restored tab sets
+                // its saved one after its first pane is created.
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusActivePane)
             }
             onActiveFocusChanged: if (activeFocus) {
                 grid.activePane = entryId
@@ -709,7 +727,7 @@ Item {
                 model.repositoryRoot = root
                 grid.setView(entryId, changesView)
                 if (grid.activePane.length === 0) grid.activePane = entryId
-                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusActivePane)
             }
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onOpenFile: (path) => grid.openFile(path, 0, 0)
@@ -744,7 +762,7 @@ Item {
                 if (term.length > 0) document.searchTerm = term
                 grid.setView(entryId, editorView)
                 if (grid.activePane.length === 0) grid.activePane = entryId
-                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusPane, entryId)
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusActivePane)
             }
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onCloseRequested: grid.closePaneRequested(entryId)

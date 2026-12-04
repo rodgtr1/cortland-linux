@@ -10,7 +10,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QHash>
 #include <QSet>
+
+#include <algorithm>
 
 SessionStore::SessionStore(const QString& path, QObject* parent)
     : QObject(parent),
@@ -174,12 +177,124 @@ QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride
     };
 }
 
+namespace {
+
+QVariantMap renamePanes(const QVariantMap& node, const QHash<QString, QString>& to) {
+    if (node.contains(QStringLiteral("pane"))) {
+        QVariantMap out = node;
+        const QString id = node.value(QStringLiteral("pane")).toString();
+        out[QStringLiteral("pane")] = to.value(id, id);
+        return out;
+    }
+    QVariantList children;
+    for (const QVariant& c : node.value(QStringLiteral("children")).toList()) children << renamePanes(c.toMap(), to);
+    QVariantMap out = node;
+    out[QStringLiteral("children")] = children;
+    return out;
+}
+
+}  // namespace
+
+QVariantList SessionStore::groupReopenedTabs(const QVariantList& sessions, const QJsonArray& tabLayouts,
+                                             QStringList taken) {
+    QHash<QString, int> indexOf;
+    for (int i = 0; i < sessions.size(); ++i) {
+        const QString sid = sessions[i].toMap().value(QStringLiteral("sessionId")).toString();
+        if (!sid.isEmpty() && !indexOf.contains(sid)) indexOf.insert(sid, i);
+    }
+
+    struct Group {
+        int pos = 0;
+        int single = -1;  // a session's own tab
+        QVariantMap tree;
+        QString activePane;
+        QString title;
+        QHash<QString, int> sessionOf;  // layout pane id -> index in `sessions`
+    };
+    QList<Group> groups;
+    QSet<int> used;
+    for (qsizetype l = tabLayouts.size() - 1; l >= 0; --l) {
+        const QJsonObject layout = tabLayouts.at(l).toObject();
+        QVariantMap tree = layout.value(QStringLiteral("tree")).toObject().toVariantMap();
+        if (!PaneLayout::valid(tree)) continue;
+        const QJsonObject listed = layout.value(QStringLiteral("sessions")).toObject();
+        Group g;
+        g.pos = int(sessions.size());
+        QSet<int> mine;
+        for (const QString& pane : PaneLayout::panes(tree)) {
+            const QString sid = listed.value(pane).toString();
+            const int idx = indexOf.value(sid, -1);
+            if (sid.isEmpty() || idx < 0 || used.contains(idx) || mine.contains(idx)) {
+                tree = PaneLayout::remove(tree, pane);
+                continue;
+            }
+            mine.insert(idx);
+            g.sessionOf.insert(pane, idx);
+            g.pos = std::min(g.pos, idx);
+        }
+        if (g.sessionOf.isEmpty() || !PaneLayout::valid(tree)) continue;
+        used.unite(mine);
+        g.tree = tree;
+        g.activePane = layout.value(QStringLiteral("activePane")).toString();
+        g.title = layout.value(QStringLiteral("title")).toString();
+        groups << g;
+    }
+    for (int i = 0; i < sessions.size(); ++i) {
+        if (used.contains(i)) continue;
+        Group g;
+        g.pos = i;
+        g.single = i;
+        groups << g;
+    }
+    std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.pos < b.pos; });
+
+    QVariantList out;
+    for (const Group& g : std::as_const(groups)) {
+        QVariantMap panes;
+        if (g.single >= 0) {
+            const QVariantMap s = sessions[g.single].toMap();
+            QString paneId = s.value(QStringLiteral("paneId")).toString();
+            if (paneId.isEmpty() || taken.contains(paneId)) paneId = PaneLayout::newPaneId(taken);
+            taken << paneId;
+            panes[paneId] = s;
+            out << QVariantMap{
+                {QStringLiteral("tree"), PaneLayout::leaf(paneId)},
+                {QStringLiteral("activePane"), paneId},
+                {QStringLiteral("title"), s.value(QStringLiteral("title")).toString()},
+                {QStringLiteral("panes"), panes},
+            };
+            continue;
+        }
+        QHash<QString, QString> rename;
+        for (const QString& pane : PaneLayout::panes(g.tree)) {
+            QString id = pane;
+            if (taken.contains(id)) id = PaneLayout::newPaneId(taken);
+            taken << id;
+            rename.insert(pane, id);
+            panes[id] = sessions[g.sessionOf.value(pane)];
+        }
+        const QVariantMap tree = renamePanes(g.tree, rename);
+        const QString active = rename.contains(g.activePane) ? rename.value(g.activePane)
+                                                             : PaneLayout::panes(tree).value(0);
+        out << QVariantMap{
+            {QStringLiteral("tree"), tree},
+            {QStringLiteral("activePane"), active},
+            {QStringLiteral("title"), g.title},
+            {QStringLiteral("panes"), panes},
+        };
+    }
+    return out;
+}
+
 QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSessionIds,
-                                                  const QString& socketPathOverride, bool includeAttached) {
+                                                  const QString& socketPathOverride, bool includeAttached,
+                                                  const QStringList& takenPaneIds) {
     QJsonArray listed;
-    if (!DaemonPty::listSessions(listed, socketPathOverride)) {
+    QJsonArray tabLayouts;
+    if (!DaemonPty::listSessions(listed, socketPathOverride, nullptr, &tabLayouts)) {
         return {
             {QStringLiteral("sessions"), QVariantList{}},
+            {QStringLiteral("tabs"), QVariantList{}},
             {QStringLiteral("count"), 0},
             {QStringLiteral("notice"), QString()},
         };
@@ -251,6 +366,7 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
     const int count = int(reopenList.size());
     return {
         {QStringLiteral("sessions"), reopenList},
+        {QStringLiteral("tabs"), groupReopenedTabs(reopenList, tabLayouts, takenPaneIds)},
         {QStringLiteral("count"), count},
         {QStringLiteral("notice"), reopenedNoticeText(count)},
     };

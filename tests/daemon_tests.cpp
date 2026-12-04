@@ -3714,6 +3714,138 @@ private slots:
         verifyPty.closeSession();
     }
 
+    // A remote window keeps its tab layouts in the remote cortlandd, and the
+    // next remote window (which never restores the local session file)
+    // reopens a 3-pane split tab as one tab with the same tree.
+    void remoteWindowReopensSplitTabAsOneTab() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        const QString guiBin = findBuiltCortlandGuiBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        if (guiBin.isEmpty()) QSKIP("built cortland GUI binary not found");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-remote-split-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString remoteSock = dir.filePath(QStringLiteral("d.sock"));
+        const QString remoteCtrl = dir.filePath(QStringLiteral("c.sock"));
+        const QString runDir = dir.filePath(QStringLiteral("run"));
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(runDir));
+        QVERIFY(QDir().mkpath(home));
+
+        TestDaemon remoteDaemon(remoteSock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                cortlandd::kMaxRetainedExitedSessions, remoteCtrl);
+        QVERIFY2(remoteDaemon.listen(), qPrintable(remoteDaemon.lastError()));
+        auto killRemote = qScopeGuard([&] { DaemonPty::killAllSessions(remoteSock); });
+
+        const QString cfgPath = dir.filePath(QStringLiteral("config.toml"));
+        {
+            QFile cfg(cfgPath);
+            QVERIFY(cfg.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            cfg.write(QStringLiteral("[behavior]\n"
+                                     "confirm_close = false\n"
+                                     "restore_session = false\n\n"
+                                     "[[remote.hosts]]\n"
+                                     "name = \"loopback\"\n"
+                                     "transport = \"command\"\n"
+                                     "command = [\"%1\", \"--bridge\", \"--socket\", \"%2\", \"--control-socket\", "
+                                     "\"%3\", \"--no-linger-check\"]\n")
+                          .arg(daemonBin, remoteSock, remoteCtrl)
+                          .toUtf8());
+        }
+        // Window 1 splits its tab into three panes, each running something.
+        const QString script1 = dir.filePath(QStringLiteral("split.txt"));
+        {
+            QFile f(script1);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("sleep 2500\n"
+                    "run sleep 300\n"
+                    "eval currentGrid.split(\"row\", newPaneId())\n"
+                    "sleep 1500\n"
+                    "run sleep 301\n"
+                    "eval currentGrid.split(\"column\", newPaneId())\n"
+                    "sleep 1500\n"
+                    "run sleep 302\n"
+                    "sleep 60000\n");
+        }
+        const QString script2 = dir.filePath(QStringLiteral("idle.txt"));
+        {
+            QFile f(script2);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write("sleep 60000\n");
+        }
+
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& key : env.keys())
+            if (key.startsWith(QLatin1String("CORTLAND_"))) env.remove(key);
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QString());
+        env.insert(QStringLiteral("CORTLAND_CONFIG_FILE"), cfgPath);
+        env.insert(QStringLiteral("HOME"), home);
+        env.insert(QStringLiteral("XDG_STATE_HOME"), dir.filePath(QStringLiteral("state")));
+        env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runDir);
+
+        auto layoutsWithSessions = [&](int count) {
+            QJsonArray sessions, layouts;
+            QJsonArray out;
+            if (!DaemonPty::listSessions(sessions, remoteSock, nullptr, &layouts)) return out;
+            for (const QJsonValue& v : layouts)
+                if (v.toObject().value(QStringLiteral("sessions")).toObject().size() == count) out.append(v);
+            return out;
+        };
+
+        QProcess win1;
+        win1.setProcessEnvironment(env);
+        win1.setProcessChannelMode(QProcess::MergedChannels);
+        win1.start(guiBin, {QStringLiteral("--remote"), QStringLiteral("loopback"), QStringLiteral("--script"), script1});
+        QVERIFY2(win1.waitForStarted(5000), qPrintable(win1.errorString()));
+        auto killWin1 = qScopeGuard([&] {
+            if (win1.state() != QProcess::NotRunning) {
+                win1.kill();
+                win1.waitForFinished(3000);
+            }
+        });
+        // The remote daemon holds one layout naming all three sessions.
+        QTRY_COMPARE_WITH_TIMEOUT(layoutsWithSessions(3).size(), 1, 20000);
+        const QJsonObject first = layoutsWithSessions(3).first().toObject();
+        QCOMPARE(first.value(QStringLiteral("tree")).toObject().value(QStringLiteral("split")).toString(),
+                 QStringLiteral("row"));
+        QTRY_COMPARE_WITH_TIMEOUT(remoteDaemon.sessionCount(), 3, 5000);
+
+        ::kill(pid_t(win1.processId()), SIGTERM);
+        QVERIFY2(win1.waitForFinished(5000), qPrintable(QString::fromUtf8(win1.readAll())));
+        QCOMPARE(win1.exitCode(), 0);
+        QCOMPARE(remoteDaemon.sessionCount(), 3);
+
+        // Window 2 reopens them in one tab: it sends that one tab's layout
+        // (under its own tab id), with the same tree and sessions.
+        QProcess win2;
+        win2.setProcessEnvironment(env);
+        win2.setProcessChannelMode(QProcess::MergedChannels);
+        win2.start(guiBin, {QStringLiteral("--remote"), QStringLiteral("loopback"), QStringLiteral("--script"), script2});
+        QVERIFY2(win2.waitForStarted(5000), qPrintable(win2.errorString()));
+        auto killWin2 = qScopeGuard([&] {
+            if (win2.state() != QProcess::NotRunning) {
+                win2.kill();
+                win2.waitForFinished(3000);
+            }
+        });
+        const QString firstTab = first.value(QStringLiteral("tabId")).toString();
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                                     const QJsonArray l = layoutsWithSessions(3);
+                                     return l.size() == 1 &&
+                                            l.first().toObject().value(QStringLiteral("tabId")).toString() != firstTab;
+                                 })(),
+                                 20000);
+        const QJsonObject second = layoutsWithSessions(3).first().toObject();
+        QCOMPARE(second.value(QStringLiteral("tree")).toObject(), first.value(QStringLiteral("tree")).toObject());
+        QCOMPARE(second.value(QStringLiteral("sessions")).toObject(), first.value(QStringLiteral("sessions")).toObject());
+        // No one-session tabs: every session is in the split tab.
+        QCOMPARE(layoutsWithSessions(1).size(), 0);
+
+        ::kill(pid_t(win2.processId()), SIGTERM);
+        QVERIFY2(win2.waitForFinished(5000), qPrintable(QString::fromUtf8(win2.readAll())));
+    }
+
     // ---- Step 3c: Remote install, update (with takeover), uninstall, checksum ----
 
     void remoteInstallOnConsentAndBoundary() {
@@ -7258,6 +7390,216 @@ private slots:
         QCOMPARE(finishedASpy.count(), 0);
 
         ptyA.closeSession();
+    }
+
+    // --- Reopened split layouts: cortlandd keeps each tab's layout ---
+
+    static QJsonArray listedTabLayouts(const QString& sock) {
+        QJsonArray sessions, layouts;
+        if (!DaemonPty::listSessions(sessions, sock, nullptr, &layouts)) return {};
+        return layouts;
+    }
+    static QJsonObject tabLayoutById(const QJsonArray& layouts, const QString& tabId) {
+        for (const QJsonValue& v : layouts)
+            if (v.toObject().value(QStringLiteral("tabId")).toString() == tabId) return v.toObject();
+        return {};
+    }
+    static QVariantMap splitTree(const QString& dir, const QVariantList& children, const QVariantList& sizes) {
+        return {{QStringLiteral("split"), dir}, {QStringLiteral("children"), children}, {QStringLiteral("sizes"), sizes}};
+    }
+    static QVariantMap leafNode(const QString& id) { return {{QStringLiteral("pane"), id}}; }
+
+    // A window's tab_layout updates are kept per tab, listed in SessionList,
+    // pruned as sessions go, and a session belongs to one tab; the reopen
+    // path groups sessions by them, and without them opens a tab each.
+    void tabLayoutsStoredListedAndPruned() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-tablayout-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient win;
+        QVERIFY2(win.attach(sock, ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detachWin = qScopeGuard([&] { win.detach(); });
+
+        const QStringList paneIds{QStringLiteral("pane-a01"), QStringLiteral("pane-b02"), QStringLiteral("pane-c03"),
+                                  QStringLiteral("pane-l04")};
+        QStringList sids;
+        for (const QString& paneId : paneIds) {
+            DaemonPty pty;
+            pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), dir.path()}});
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            sids << pty.sessionId();
+        }
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(sock); });
+
+        // No layout stored (SessionList as from an older daemon): every
+        // session reopens in a tab of its own.
+        QVERIFY(listedTabLayouts(sock).isEmpty());
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        QVariantMap res = store.reconcileOrphanSessions({}, sock);
+        QCOMPARE(res.value(QStringLiteral("sessions")).toList().size(), 4);
+        QCOMPARE(res.value(QStringLiteral("tabs")).toList().size(), 4);
+        for (const QVariant& t : res.value(QStringLiteral("tabs")).toList())
+            QCOMPARE(t.toMap().value(QStringLiteral("panes")).toMap().size(), 1);
+
+        // a | (b over c), c active; a session the daemon doesn't have is dropped.
+        const QVariantMap tree = splitTree(
+            QStringLiteral("row"),
+            {leafNode(paneIds[0]), splitTree(QStringLiteral("column"), {leafNode(paneIds[1]), leafNode(paneIds[2])},
+                                             {0.4, 0.6})},
+            {0.3, 0.7});
+        win.setTabLayout(QStringLiteral("tab-1"),
+                         {{QStringLiteral("tree"), tree},
+                          {QStringLiteral("activePane"), paneIds[2]},
+                          {QStringLiteral("title"), QStringLiteral("work")},
+                          {QStringLiteral("sessions"), QVariantMap{{paneIds[0], sids[0]},
+                                                                   {paneIds[1], sids[1]},
+                                                                   {paneIds[2], sids[2]},
+                                                                   {QStringLiteral("ghost"), QStringLiteral("nope")}}}});
+        QTRY_VERIFY_WITH_TIMEOUT(!tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-1")).isEmpty(), 3000);
+        QJsonObject stored = tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-1"));
+        QCOMPARE(stored.value(QStringLiteral("tree")).toObject().toVariantMap(), tree);
+        QCOMPARE(stored.value(QStringLiteral("activePane")).toString(), paneIds[2]);
+        QCOMPARE(stored.value(QStringLiteral("title")).toString(), QStringLiteral("work"));
+        QCOMPARE(stored.value(QStringLiteral("sessions")).toObject(),
+                 (QJsonObject{{paneIds[0], sids[0]}, {paneIds[1], sids[1]}, {paneIds[2], sids[2]}}));
+
+        // Reopen (also as a window attached alongside, which lists attached
+        // sessions): one split tab with the same tree, and the lone session.
+        for (const bool includeAttached : {false, true}) {
+            res = store.reconcileOrphanSessions({}, sock, includeAttached);
+            const QVariantList tabs = res.value(QStringLiteral("tabs")).toList();
+            QCOMPARE(tabs.size(), 2);
+            const QVariantMap split = tabs[0].toMap();
+            QCOMPARE(split.value(QStringLiteral("tree")).toMap(), tree);
+            QCOMPARE(split.value(QStringLiteral("activePane")).toString(), paneIds[2]);
+            QCOMPARE(split.value(QStringLiteral("title")).toString(), QStringLiteral("work"));
+            QCOMPARE(split.value(QStringLiteral("panes")).toMap().value(paneIds[1]).toMap().value(QStringLiteral("sessionId")).toString(),
+                     sids[1]);
+            QCOMPARE(tabs[1].toMap().value(QStringLiteral("panes")).toMap().keys(), QStringList{paneIds[3]});
+        }
+        // A session restored from the session file is claimed: its pane drops out.
+        res = store.reconcileOrphanSessions({sids[0]}, sock);
+        QCOMPARE(res.value(QStringLiteral("tabs")).toList().first().toMap().value(QStringLiteral("tree")).toMap(),
+                 splitTree(QStringLiteral("column"), {leafNode(paneIds[1]), leafNode(paneIds[2])}, {0.4, 0.6}));
+
+        // Another tab (or window) lists c: c leaves tab-1.
+        win.setTabLayout(QStringLiteral("tab-2"), {{QStringLiteral("tree"), leafNode(paneIds[2])},
+                                                   {QStringLiteral("activePane"), paneIds[2]},
+                                                   {QStringLiteral("sessions"), QVariantMap{{paneIds[2], sids[2]}}}});
+        QTRY_VERIFY_WITH_TIMEOUT(!tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-2")).isEmpty(), 3000);
+        stored = tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-1"));
+        QCOMPARE(stored.value(QStringLiteral("sessions")).toObject(),
+                 (QJsonObject{{paneIds[0], sids[0]}, {paneIds[1], sids[1]}}));
+
+        // A closed session leaves its layout; one with none left is dropped.
+        QVERIFY(DaemonPty::killSession(sids[1], sock));
+        auto tab1Sessions = [&] {
+            return tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-1")).value(QStringLiteral("sessions")).toObject();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(tab1Sessions().size(), 1, 3000);
+        QVERIFY(DaemonPty::killSession(sids[2], sock));
+        QTRY_VERIFY_WITH_TIMEOUT(tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-2")).isEmpty(), 3000);
+
+        // A tab closed in the window is forgotten.
+        win.forgetTabLayout(QStringLiteral("tab-1"));
+        QTRY_VERIFY_WITH_TIMEOUT(listedTabLayouts(sock).isEmpty(), 3000);
+
+        // Too many panes for one tab, or no tree: not stored.
+        win.setTabLayout(QStringLiteral("tab-3"), {{QStringLiteral("tree"), leafNode(paneIds[0])},
+                                                   {QStringLiteral("sessions"), QVariantMap{{QStringLiteral("p1"), sids[0]},
+                                                                                            {QStringLiteral("p2"), sids[3]},
+                                                                                            {QStringLiteral("p3"), sids[0]},
+                                                                                            {QStringLiteral("p4"), sids[3]},
+                                                                                            {QStringLiteral("p5"), sids[0]}}}});
+        win.setTabLayout(QStringLiteral("tab-4"), {{QStringLiteral("sessions"), QVariantMap{{paneIds[0], sids[0]}}}});
+        // tab-5 is stored; once it is listed, the two before it were handled.
+        win.setTabLayout(QStringLiteral("tab-5"), {{QStringLiteral("tree"), leafNode(paneIds[3])},
+                                                   {QStringLiteral("sessions"), QVariantMap{{paneIds[3], sids[3]}}}});
+        QTRY_VERIFY_WITH_TIMEOUT(!tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-5")).isEmpty(), 3000);
+        QCOMPARE(listedTabLayouts(sock).size(), 1);
+    }
+
+    // The stored layouts survive a --takeover live upgrade (HandoffState),
+    // and reopen as one split tab from the new daemon.
+    void tabLayoutsSurviveTakeoverHandoff() {
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-tlho-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("c.sock"));
+        qputenv("CORTLAND_DAEMON_BIN", bin.toUtf8());
+        const auto cleanupEnv = qScopeGuard([&] {
+            qunsetenv("CORTLAND_DAEMON_BUILD_ID");
+            qunsetenv("CORTLAND_DAEMON_BIN");
+            DaemonPty::killAllSessions(sock);
+        });
+
+        QProcess oldDaemon;
+        QProcessEnvironment oldEnv = QProcessEnvironment::systemEnvironment();
+        oldEnv.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("tl-old"));
+        oldEnv.remove(QStringLiteral("CORTLAND_SOCKET_PATH"));
+        oldDaemon.setProcessEnvironment(oldEnv);
+        oldDaemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"), ctrl,
+                              QStringLiteral("--idle-timeout"), QStringLiteral("10000")});
+        QVERIFY(oldDaemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrl), 3000);
+
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "tl-old");
+        DaemonPty::setSocketPathOverride(sock);
+        const QStringList paneIds{QStringLiteral("pane-h01"), QStringLiteral("pane-h02"), QStringLiteral("pane-h03")};
+        QStringList sids;
+        for (const QString& paneId : paneIds) {
+            DaemonPty pty;
+            pty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), dir.path()}});
+            QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                     qPrintable(pty.lastError()));
+            sids << pty.sessionId();
+        }
+        const QVariantMap tree = splitTree(
+            QStringLiteral("column"),
+            {splitTree(QStringLiteral("row"), {leafNode(paneIds[0]), leafNode(paneIds[1])}, {0.65, 0.35}),
+             leafNode(paneIds[2])},
+            {0.55, 0.45});
+        {
+            DaemonControlClient win;
+            QVERIFY2(win.attach(sock, ctrl, false, 3000), qPrintable(win.lastError()));
+            win.setTabLayout(QStringLiteral("tab-h"),
+                             {{QStringLiteral("tree"), tree},
+                              {QStringLiteral("activePane"), paneIds[1]},
+                              {QStringLiteral("title"), QStringLiteral("upgrade me")},
+                              {QStringLiteral("sessions"), QVariantMap{{paneIds[0], sids[0]},
+                                                                       {paneIds[1], sids[1]},
+                                                                       {paneIds[2], sids[2]}}}});
+            QTRY_VERIFY_WITH_TIMEOUT(!tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-h")).isEmpty(), 3000);
+            win.detach();
+        }
+        const QJsonObject before = tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-h"));
+
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "tl-new");
+        DaemonPty::setAutoStartEnabled(true);
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        QCOMPARE(store.checkDaemonOnStartup(sock).value(QStringLiteral("upgraded")).toBool(), true);
+        QVERIFY2(oldDaemon.waitForFinished(5000), "old cortlandd did not exit after handoff");
+        QCOMPARE(DaemonPty::probeDaemon(sock).buildId, QStringLiteral("tl-new"));
+
+        const QJsonObject after = tabLayoutById(listedTabLayouts(sock), QStringLiteral("tab-h"));
+        QCOMPARE(after, before);
+        const QVariantList tabs = store.reconcileOrphanSessions({}, sock).value(QStringLiteral("tabs")).toList();
+        QCOMPARE(tabs.size(), 1);
+        QCOMPARE(tabs[0].toMap().value(QStringLiteral("tree")).toMap(), tree);
+        QCOMPARE(tabs[0].toMap().value(QStringLiteral("activePane")).toString(), paneIds[1]);
+        QCOMPARE(tabs[0].toMap().value(QStringLiteral("title")).toString(), QStringLiteral("upgrade me"));
     }
 
     // --- Milestone 4, Step 4b: Side-by-Side Multi-Attach tests (cases 7-14) ---
