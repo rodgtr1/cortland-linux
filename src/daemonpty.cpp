@@ -1077,6 +1077,7 @@ bool DaemonPty::attach(const QString& sessionId, int cols, int rows, int pixelWi
     req[QStringLiteral("pixelHeight")] = pixelHeight;
     const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
     if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
+    if (m_keepHeadless) req[QStringLiteral("keepHeadless")] = true;
 
     if (!writeAllSync(cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req), std::min(ioTimeoutMs(), 2000))) {
         m_lastError = QStringLiteral("failed to send Attach to cortlandd");
@@ -1335,6 +1336,7 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
     req[QStringLiteral("pixelHeight")] = pixelHeight;
     const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
     if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
+    if (m_keepHeadless) req[QStringLiteral("keepHeadless")] = true;
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req);
 
     auto* watcher = new QFutureWatcher<AsyncOpResult>(this);
@@ -1620,6 +1622,7 @@ void DaemonPty::attemptReconnect() {
     req[QStringLiteral("replay")] = wantReplay;
     const QString winTok = !m_windowToken.isEmpty() ? m_windowToken : defaultWindowToken();
     if (!winTok.isEmpty()) req[QStringLiteral("windowToken")] = winTok;
+    if (m_keepHeadless) req[QStringLiteral("keepHeadless")] = true;
     const QByteArray attachFrame = cortlandd::encodeJsonFrame(cortlandd::FrameType::Attach, req);
 
     auto* watcher = new QFutureWatcher<ReconnectResult>(this);

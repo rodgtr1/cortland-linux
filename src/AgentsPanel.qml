@@ -1,11 +1,17 @@
 import QtQuick
 import QtQuick.Controls
 
-// The Agents panel, as in the Mac app: edits waiting for review on top, then
-// one row per tab that has an agent (or a failed command you haven't seen),
-// needing input first. Each row shows the tab, its state and how long it has
-// been in it, model, cost and turns, and how full the context window is.
-// Clicking a row switches to the tab. A session total sits at the bottom.
+// The Agents panel: edits waiting for review on top, then the inbox, one row
+// per agent session (in a pane, or headless in cortlandd), sorted by what
+// needs you: asking, approval waiting, failed, done, working. A task's
+// workers sit under their lead, indented on a thin tree line in compact rows
+// named for the worker; a group ranks by its most urgent member. A row shows
+// its name, a live one-line status, the task (on the lead), repo and branch,
+// what it last said, cost and time running; a hollow dot marks a worker with
+// no pane. A click or Enter brings the agent into the
+// main area at full size: its pane, or for a headless worker the agent view
+// (Main.qml), which detaches again when you leave it; Ctrl+Enter keeps a
+// headless worker in a tab of its own. A session total sits at the bottom.
 Rectangle {
     id: panel
     color: appTheme.mantle
@@ -14,19 +20,31 @@ Rectangle {
 
     signal activated(string paneId)
 
-    function stateColor(state) {
-        if (state === "ready") return appTheme.success
-        if (state === "working") return appTheme.warning
-        if (state === "done") return appTheme.accent
-        if (state === "failed") return appTheme.error
+    function bucketColor(bucket) {
+        if (bucket === "asking") return appTheme.success
+        if (bucket === "approval") return appTheme.palette(4)
+        if (bucket === "failed") return appTheme.error
+        if (bucket === "done") return appTheme.accent
+        if (bucket === "working") return appTheme.warning
         return appTheme.overlay0
     }
 
-    // Green while there is room, then yellow, then red near the limit.
-    function contextColor(fraction) {
-        if (fraction < 0.6) return appTheme.success
-        if (fraction < 0.85) return appTheme.warning
-        return appTheme.error
+    // A row with a pane goes to it; a headless one shows in the agent view,
+    // or with `keep` opens in a tab of its own.
+    function openAgent(row, keep) {
+        if (!row || !row.paneId) return
+        list.selectedPane = row.paneId
+        if (row.headless) {
+            if (keep) win.openHeadlessSession(row.paneId)
+            else win.showAgentView(row.paneId)
+        } else {
+            activated(row.paneId)
+        }
+    }
+    // Keys go to the inbox, with the agent that most needs you selected.
+    function focusInbox() {
+        if (list.selectedPane.length === 0 && list.count > 0) list.select(0)
+        list.forceActiveFocus()
     }
 
     // Edits waiting for review, oldest first.
@@ -119,6 +137,8 @@ Rectangle {
         }
     }
 
+    // The inbox. Up/Down select, Enter opens, Ctrl+Enter keeps a headless
+    // worker in a tab, Esc closes the agent view (or clears the selection).
     ListView {
         id: list
         anchors.top: elsewhere.bottom
@@ -127,42 +147,140 @@ Rectangle {
         anchors.bottom: footer.visible ? footer.top : parent.bottom
         clip: true
         spacing: 2
-        model: automation.agentTabs
+        // Updated in place by pane id, so a refresh or a selection never
+        // recreates the delegates (agentinbox.h).
+        model: automation.inboxModel
         boundsBehavior: Flickable.StopAtBounds
+        // Selection is by pane id (selectedPane), so it follows its agent
+        // when the inbox re-sorts; currentIndex only tracks it for scrolling.
+        keyNavigationEnabled: false
+        activeFocusOnTab: true
+        highlightFollowsCurrentItem: false
+        currentIndex: -1
+        property string selectedPane: ""
+        function selectedRow() {
+            const i = automation.inboxModel.indexOf(selectedPane)
+            return i >= 0 ? automation.inboxModel.get(i) : null
+        }
+        onSelectedPaneChanged: syncIndex()
+        onCountChanged: Qt.callLater(syncIndex)
+        function syncIndex() {
+            const i = automation.inboxModel.indexOf(selectedPane)
+            if (i < 0 && selectedPane.length > 0) selectedPane = ""
+            if (currentIndex !== i) currentIndex = i
+            if (i >= 0) positionViewAtIndex(i, ListView.Contain)
+        }
+        function select(index) {
+            const row = automation.inboxModel.get(index)
+            if (row.paneId) selectedPane = row.paneId
+            forceActiveFocus()
+        }
+
+        Keys.onPressed: (event) => {
+            if (event.key === Qt.Key_Down || event.key === Qt.Key_Up) {
+                const i = automation.inboxModel.indexOf(list.selectedPane)
+                const next = i < 0 ? 0 : i + (event.key === Qt.Key_Down ? 1 : -1)
+                if (next >= 0 && next < list.count) list.select(next)
+                event.accepted = true
+                return
+            }
+            if (event.key === Qt.Key_Escape) {
+                if (win.agentViewTabId.length > 0) {
+                    win.closeAgentView(true)
+                    // The tab shown in its place takes the keys as it comes
+                    // back; they stay here.
+                    Qt.callLater(list.forceActiveFocus)
+                }
+                else list.selectedPane = ""
+                event.accepted = true
+                return
+            }
+            const row = list.selectedRow()
+            if (!row) return
+            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                panel.openAgent(row, (event.modifiers & Qt.ControlModifier) !== 0)
+                event.accepted = true
+            }
+        }
 
         delegate: Item {
-            id: row
-            required property var modelData
-            readonly property bool active: win.currentGrid !== null && win.currentGrid.tabId === modelData.tabId
-            readonly property color stateColor: panel.stateColor(modelData.state)
-            readonly property var lines: modelData.telemetry || []
+            id: rowItem
+            required property var row
+            required property string paneId
+            required property int index
+            readonly property bool selected: list.selectedPane === paneId
+            readonly property bool active: row.viewing
+                                           || (!row.headless && win.currentGrid !== null
+                                               && win.currentGrid.tabId === row.tabId)
+            readonly property color tone: panel.bucketColor(row.bucketName)
+            // A worker under its lead: indented, compact.
+            readonly property bool nested: (row.depth || 0) > 0
+            readonly property real indent: nested ? 16 : 0
+            // The tree line runs down from the lead's dot, at its centre.
+            readonly property real treeX: 10 + dot.implicitWidth / 2
+            readonly property color treeColor: Qt.rgba(appTheme.overlay0.r, appTheme.overlay0.g,
+                                                       appTheme.overlay0.b, 0.45)
             width: list.width
-            height: column.y + column.implicitHeight + 8
+            height: column.y + column.implicitHeight + (nested ? 5 : 8)
 
             Rectangle {
                 anchors.fill: parent
-                visible: row.active
-                color: Qt.rgba(1, 1, 1, 0.04)
+                visible: rowItem.selected || rowItem.active || rowHover.hovered
+                color: rowItem.selected ? Qt.rgba(1, 1, 1, 0.07) : Qt.rgba(1, 1, 1, 0.035)
             }
             Rectangle {
-                visible: row.active
+                visible: rowItem.selected
                 x: 2
                 y: 6
                 width: 2
                 height: parent.height - 12
                 radius: 1
-                color: Qt.rgba(row.stateColor.r, row.stateColor.g, row.stateColor.b, 0.7)
+                color: Qt.rgba(rowItem.tone.r, rowItem.tone.g, rowItem.tone.b, 0.8)
             }
 
-            TapHandler { onTapped: panel.activated(row.modelData.paneId) }
+            // The tree: down from a lead's dot to its first worker, through
+            // each worker (spanning the gap between rows), and ending at the
+            // last one's dot with a short tick into each.
+            Rectangle {
+                visible: !rowItem.nested && (rowItem.row.children || 0) > 0
+                x: rowItem.treeX
+                y: dot.y + dot.implicitHeight
+                width: 1
+                height: rowItem.height - y
+                color: rowItem.treeColor
+            }
+            Rectangle {
+                visible: rowItem.nested
+                x: rowItem.treeX
+                y: -list.spacing
+                width: 1
+                height: (rowItem.row.groupLast ? dot.y + dot.implicitHeight / 2 : rowItem.height) - y
+                color: rowItem.treeColor
+            }
+            Rectangle {
+                visible: rowItem.nested
+                x: rowItem.treeX
+                y: dot.y + Math.round(dot.implicitHeight / 2)
+                width: dot.x - x - 2
+                height: 1
+                color: rowItem.treeColor
+            }
+
+            HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                gesturePolicy: TapHandler.ReleaseWithinBounds
+                onTapped: panel.openAgent(rowItem.row, false)
+            }
 
             Text {
                 id: dot
-                x: 10
-                y: 7
-                text: "●"
-                color: row.stateColor
-                font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                x: 10 + rowItem.indent
+                y: rowItem.nested ? 5 : 7
+                // Hollow for a worker with no pane.
+                text: rowItem.row.headless ? "○" : "●"
+                color: rowItem.tone
+                font.pixelSize: Math.round((rowItem.nested ? 9 : 10) * config.sidebarTextScale)
             }
 
             Column {
@@ -171,176 +289,92 @@ Rectangle {
                 anchors.leftMargin: 7
                 anchors.right: parent.right
                 anchors.rightMargin: 8
-                y: 5
-                spacing: 2
+                y: rowItem.nested ? 3 : 5
+                spacing: rowItem.nested ? 1 : 2
 
+                // Its name, with the time it has been running.
                 Item {
                     width: parent.width
                     height: titleText.implicitHeight
                     Text {
                         id: titleText
-                        width: parent.width - (sandboxPill.visible ? sandboxPill.width + 6 : 0)
-                        // What the session is about, once it has a title;
-                        // the tab's own name moves to the status line.
-                        text: row.modelData.sessionTitle || row.modelData.title || qsTr("Terminal")
+                        width: parent.width - runningText.implicitWidth - pills.width - 10
+                        text: rowItem.row.title
                         color: appTheme.foreground
-                        font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                        font.pixelSize: Math.round((rowItem.nested ? 12 : 13) * config.sidebarTextScale)
                         font.weight: Font.Medium
                         elide: Text.ElideRight
                     }
-                    // The tab has a sandboxed pane (sandbox.h).
-                    Rectangle {
-                        id: sandboxPill
-                        visible: row.modelData.sandboxed === true
+                    Row {
+                        id: pills
+                        anchors.right: runningText.left
+                        anchors.rightMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+                        Repeater {
+                            model: rowItem.row.sandboxed ? [qsTr("Sandboxed")] : []
+                            delegate: Rectangle {
+                                required property string modelData
+                                width: pillLabel.implicitWidth + 10
+                                height: pillLabel.implicitHeight + 2
+                                radius: height / 2
+                                color: "transparent"
+                                border.width: 1
+                                border.color: Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.45)
+                                Text {
+                                    id: pillLabel
+                                    anchors.centerIn: parent
+                                    text: parent.modelData
+                                    color: appTheme.accent
+                                    font.pixelSize: Math.round(9 * config.sidebarTextScale)
+                                    font.weight: Font.Medium
+                                }
+                            }
+                        }
+                    }
+                    Text {
+                        id: runningText
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        width: sandboxLabel.implicitWidth + 12
-                        height: sandboxLabel.implicitHeight + 2
-                        radius: height / 2
-                        color: "transparent"
-                        border.width: 1
-                        border.color: Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.45)
-                        Text {
-                            id: sandboxLabel
-                            anchors.centerIn: parent
-                            text: qsTr("Sandboxed")
-                            color: appTheme.accent
-                            font.pixelSize: Math.round(9 * config.sidebarTextScale)
-                            font.weight: Font.Medium
-                        }
+                        text: rowItem.row.running || ""
+                        color: appTheme.overlay0
+                        font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                        font.features: { "tnum": 1 }
                     }
                 }
-                // Status first, so a long folder or branch name can't elide it.
-                Item {
-                    width: parent.width
-                    height: detailText.implicitHeight
-                    Text {
-                        id: detailText
-                        width: Math.min(implicitWidth, parent.width)
-                        text: row.modelData.detail
-                        color: row.stateColor
-                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
-                        elide: Text.ElideRight
-                    }
-                    Text {
-                        visible: !!row.modelData.sessionTitle && !!row.modelData.title
-                        anchors.left: detailText.right
-                        anchors.right: parent.right
-                        text: "  \u00b7  " + (row.modelData.title || "")
-                        color: appTheme.subtext0
-                        font.pixelSize: Math.round(11 * config.sidebarTextScale)
-                        elide: Text.ElideRight
-                    }
-                }
-                // The tab's task and its workers; a worker opens its pane.
+                // The live one-line status, then the task: once, on its lead
+                // (or on a worker whose lead isn't listed).
                 Text {
-                    visible: row.modelData.task !== undefined
                     width: parent.width
-                    topPadding: 2
-                    text: row.modelData.task || ""
-                    color: appTheme.foreground
-                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
-                    font.weight: Font.Medium
+                    text: rowItem.row.status
+                          + (rowItem.row.task && !rowItem.nested ? "  ·  " + rowItem.row.task : "")
+                    color: rowItem.tone
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     elide: Text.ElideRight
                 }
-                Repeater {
-                    model: row.modelData.workers || []
-                    delegate: Item {
-                        id: workerRow
-                        required property var modelData
-                        width: column.width
-                        height: workerText.implicitHeight + 2
-                        readonly property color tone: {
-                            const t = modelData.tone
-                            if (t === "attention" || t === "bad") return appTheme.error
-                            if (t === "active") return appTheme.warning
-                            if (t === "waiting") return appTheme.palette(4)
-                            if (t === "good") return appTheme.success
-                            return appTheme.overlay0
-                        }
-                        Text {
-                            id: workerDot
-                            x: 2
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "●"
-                            color: workerRow.tone
-                            font.pixelSize: Math.round(7 * config.sidebarTextScale)
-                        }
-                        Text {
-                            id: workerText
-                            anchors.left: workerDot.right
-                            anchors.leftMargin: 5
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: workerRow.modelData.label + "  \u00b7  " + workerRow.modelData.status
-                            color: workerHover.hovered ? appTheme.foreground : appTheme.subtext0
-                            font.pixelSize: Math.round(11 * config.sidebarTextScale)
-                            elide: Text.ElideRight
-                        }
-                        HoverHandler { id: workerHover; cursorShape: Qt.PointingHandCursor }
-                        // Takes the tap for itself, so the row's own handler
-                        // (which opens the lead) doesn't fire too.
-                        TapHandler {
-                            gesturePolicy: TapHandler.ReleaseWithinBounds
-                            onTapped: panel.activated(workerRow.modelData.paneId)
-                        }
-                    }
-                }
-                Repeater {
-                    model: row.lines
-                    delegate: Text {
-                        id: line
-                        required property var modelData
-                        width: column.width
-                        text: modelData.text
-                        color: appTheme.overlay0
-                        font.pointSize: 8
-                        font.features: { "tnum": 1 }
-                        elide: Text.ElideRight
-                        HoverHandler { id: lineHover }
-                        ToolTip.visible: lineHover.hovered
-                        ToolTip.delay: 600
-                        ToolTip.text: modelData.tooltip
-                    }
-                }
-                // "N files changed" by the tab's agents this turn: opens the turn.
+                // Repo and branch, and what it has cost; a worker keeps only
+                // its branch and cost.
                 Text {
-                    id: filesLine
-                    readonly property var files: (turnTracker.changedFilesTick, turnTracker.rowFiles(row.modelData.paneIds || []))
-                    visible: files.count > 0
+                    readonly property string where: [rowItem.row.repo || "", rowItem.row.branch || ""]
+                                                    .filter(t => t.length > 0).join(" ⎇ ")
+                    visible: text.length > 0
                     width: parent.width
-                    text: files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count)
-                    color: filesHover.hovered ? appTheme.accent : appTheme.overlay0
-                    font.pointSize: 8
+                    text: [rowItem.nested ? (rowItem.row.branch ? "⎇ " + rowItem.row.branch : "") : where,
+                           rowItem.row.cost || ""].filter(t => t.length > 0).join("  ·  ")
+                    color: appTheme.subtext0
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.features: { "tnum": 1 }
                     elide: Text.ElideRight
-                    HoverHandler { id: filesHover; cursorShape: Qt.PointingHandCursor }
-                    TapHandler {
-                        onTapped: win.openChanges(filesLine.files.repositoryRoot, { followedPane: filesLine.files.paneId })
-                    }
                 }
-                // How full the context window is.
-                Item {
-                    visible: row.modelData.contextFraction !== undefined
-                    width: parent.width - 2
-                    height: 9
-                    Rectangle {
-                        y: 5
-                        width: parent.width
-                        height: 4
-                        radius: 2
-                        color: Qt.rgba(appTheme.surface1.r, appTheme.surface1.g, appTheme.surface1.b, 0.6)
-                        Rectangle {
-                            width: parent.width * Math.max(0.02, row.modelData.contextFraction || 0)
-                            height: parent.height
-                            radius: 2
-                            color: panel.contextColor(row.modelData.contextFraction || 0)
-                        }
-                    }
-                    HoverHandler { id: barHover }
-                    ToolTip.visible: barHover.hovered
-                    ToolTip.delay: 600
-                    ToolTip.text: row.modelData.contextTooltip || ""
+                // What it last said.
+                Text {
+                    visible: (rowItem.row.lastReply || "").length > 0
+                    width: parent.width
+                    text: "“" + (rowItem.row.lastReply || "") + "”"
+                    color: appTheme.overlay0
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                    font.italic: true
+                    elide: Text.ElideRight
                 }
             }
         }
@@ -351,7 +385,7 @@ Rectangle {
             y: 40
             width: parent.width - 24
             horizontalAlignment: Text.AlignHCenter
-            text: qsTr("No agent activity.\nAgent states from Claude/Codex\nsessions appear here.")
+            text: qsTr("No agent activity.\nAgents in panes, and workers started\nwith no pane, appear here.")
             color: appTheme.overlay0
             font.pixelSize: Math.round(12 * config.sidebarTextScale)
             wrapMode: Text.WordWrap

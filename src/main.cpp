@@ -609,9 +609,9 @@ int main(int argc, char* argv[]) {
             }
             const QString sizedSid = multiWindow.applyStateEvent(ev);
             if (!sizedSid.isEmpty()) applySessionSizeFor(sizedSid);
-            if (kind == QLatin1String("window_list") || kind == QLatin1String("session_opened") ||
-                kind == QLatin1String("session_size"))
-                return;
+            // session_opened also reaches automation: a headless worker
+            // (meta.headless) is listed in its Agents inbox.
+            if (kind == QLatin1String("window_list") || kind == QLatin1String("session_size")) return;
             automation.applyDaemonStateEvent(ev);
         });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,

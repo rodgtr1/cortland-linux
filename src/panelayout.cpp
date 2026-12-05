@@ -165,6 +165,21 @@ QVariantMap PaneLayout::split(const QVariantMap& tree, const QString& paneId, co
     return splitIn(tree, paneId, dir, newId, done);
 }
 
+bool PaneLayout::canSplitIn(const QVariantMap& tree, const QString& paneId, const QString& direction, qreal width,
+                            qreal height, qreal gap) {
+    if (!canSplit(tree) || !panes(tree).contains(paneId)) return false;
+    if (width <= 0 || height <= 0) return true;
+    const QString sentinel = QStringLiteral("__probe__");
+    const QVariantMap next = split(tree, paneId, direction, sentinel);
+    const QVariantMap all = rects(next, width, height, gap);
+    const QVariantMap a = all.value(paneId).toMap();
+    const QVariantMap b = all.value(sentinel).toMap();
+    if (a.isEmpty() || b.isEmpty()) return false;
+    const bool row = direction != QLatin1String("column");
+    if (row) return a.value("width").toDouble() >= kMinPaneWidth && b.value("width").toDouble() >= kMinPaneWidth;
+    return a.value("height").toDouble() >= kMinPaneHeight && b.value("height").toDouble() >= kMinPaneHeight;
+}
+
 QVariantMap PaneLayout::remove(const QVariantMap& tree, const QString& paneId) { return removeIn(tree, paneId); }
 
 QStringList PaneLayout::panes(const QVariantMap& tree) {

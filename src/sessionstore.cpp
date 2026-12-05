@@ -313,6 +313,8 @@ QVariantMap SessionStore::reconcileOrphanSessions(const QStringList& claimedSess
         const bool exited = s.value(QStringLiteral("exited")).toBool(false);
         const pid_t pid = pid_t(s.value(QStringLiteral("pid")).toInteger(0));
         const QJsonObject meta = s.value(QStringLiteral("meta")).toObject();
+        // A worker started with no pane stays in the Agents inbox until opened.
+        if (meta.value(QStringLiteral("headless")).toBool()) continue;
 
         QStringList argv;
         for (const QJsonValue& a : meta.value(QStringLiteral("argv")).toArray()) argv << a.toString();

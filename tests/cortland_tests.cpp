@@ -1,6 +1,11 @@
 #include <QDir>
 #include <QFile>
 #include <QQuickWindow>
+#include <QQuickItem>
+#include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QAbstractItemModelTester>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QJsonArray>
@@ -55,6 +60,9 @@
 #include "sessioncosts.h"
 #include "barstatus.h"
 #include "multiwindow.h"
+#include "agentinbox.h"
+#include <QLocalServer>
+#include <QLocalSocket>
 #include "sizeclaim.h"
 
 class CortlandTests : public QObject {
@@ -427,9 +435,53 @@ private slots:
         t = PaneLayout::split(t, "c", "column", "d");
         QCOMPARE(PaneLayout::panes(t), QStringList({"a", "b", "c", "d"}));
         QCOMPARE(t["children"].toList()[2].toMap()["split"].toString(), QString("column"));
-        // Four is the limit.
-        QCOMPARE(PaneLayout::split(t, "a", "row", "e"), t);
         QVERIFY(PaneLayout::valid(t));
+    }
+
+    // The old four-pane cap is gone: a tab takes up to kMaxPanes panes, as
+    // long as each stays at least kMinPaneWidth x kMinPaneHeight.
+    void layoutHoldsMoreThanFourPanes() {
+        QVERIFY(PaneLayout::kMaxPanes > 4);
+        QVariantMap t = PaneLayout::leaf("p0");
+        for (int i = 1; i < 8; ++i) {
+            const QString from = QStringLiteral("p%1").arg(i - 1);
+            QVERIFY2(PaneLayout::canSplitIn(t, from, i % 2 ? "row" : "column", 2560, 1440, 1), qPrintable(from));
+            t = PaneLayout::split(t, from, i % 2 ? "row" : "column", QStringLiteral("p%1").arg(i));
+        }
+        QCOMPARE(PaneLayout::count(t), 8);
+        QVERIFY(PaneLayout::valid(t));
+        const QVariantMap r = PaneLayout::rects(t, 2560, 1440, 1);
+        QCOMPARE(r.size(), 8);
+        for (const QVariant& v : r) {
+            QVERIFY(v.toMap()["width"].toDouble() >= PaneLayout::kMinPaneWidth);
+            QVERIFY(v.toMap()["height"].toDouble() >= PaneLayout::kMinPaneHeight);
+        }
+        // The divider and neighbour logic still find every pane.
+        QCOMPARE(PaneLayout::cycle(t, "p7", 1), QString("p0"));
+
+        // A row of panes stops splitting once a new pane would be too narrow.
+        QVariantMap row = PaneLayout::leaf("a0");
+        int n = 1;
+        while (PaneLayout::canSplitIn(row, QStringLiteral("a%1").arg(n - 1), "row", 800, 600, 1)) {
+            row = PaneLayout::split(row, QStringLiteral("a%1").arg(n - 1), "row", QStringLiteral("a%1").arg(n));
+            ++n;
+        }
+        QCOMPARE(n, 6);  // 800 px / 120 px minimum
+        // Without a size (headless), only the count limits.
+        QVERIFY(PaneLayout::canSplitIn(row, "a0", "row", 0, 0, 1));
+        QVERIFY(!PaneLayout::canSplitIn(row, "missing", "row", 0, 0, 1));
+
+        // kMaxPanes is the hard limit; a tree over it is refused on restore.
+        QVariantMap full = PaneLayout::leaf("q0");
+        for (int i = 1; i < PaneLayout::kMaxPanes; ++i)
+            full = PaneLayout::split(full, QStringLiteral("q%1").arg(i - 1), i % 2 ? "row" : "column", QStringLiteral("q%1").arg(i));
+        QCOMPARE(PaneLayout::count(full), PaneLayout::kMaxPanes);
+        QVERIFY(PaneLayout::valid(full));
+        QVERIFY(!PaneLayout::canSplit(full));
+        QCOMPARE(PaneLayout::split(full, "q0", "row", "extra"), full);
+        QVariantList leaves;
+        for (int i = 0; i <= PaneLayout::kMaxPanes; ++i) leaves << PaneLayout::leaf(QStringLiteral("z%1").arg(i));
+        QVERIFY(!PaneLayout::valid(QVariantMap{{"split", "row"}, {"children", leaves}}));
     }
 
     void layoutRemovesAndCollapses() {
@@ -1296,10 +1348,10 @@ private slots:
         // Malformed trees: duplicate panes, too many panes, a bad split.
         const QVariantMap dup = splitNode("row", PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-1"), 0.5);
         expectOnePerSession({tabLayoutJson("t", dup, "pane-1", {{"pane-1", "s-1"}})});
-        QVariantList kids;
-        for (const char* id : {"pane-1", "pane-2", "p3", "p4", "p5"}) kids << PaneLayout::leaf(QString::fromLatin1(id));
-        const QVariantMap five{{"split", "row"}, {"children", kids}};
-        expectOnePerSession({tabLayoutJson("t", five, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
+        QVariantList kids{PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-2")};
+        while (kids.size() <= PaneLayout::kMaxPanes) kids << PaneLayout::leaf(QStringLiteral("p%1").arg(kids.size() + 1));
+        const QVariantMap tooMany{{"split", "row"}, {"children", kids}};
+        expectOnePerSession({tabLayoutJson("t", tooMany, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
         const QVariantMap bad{{"split", "diagonal"},
                               {"children", QVariantList{PaneLayout::leaf("pane-1"), PaneLayout::leaf("pane-2")}}};
         expectOnePerSession({tabLayoutJson("t", bad, "pane-1", {{"pane-1", "s-1"}, {"pane-2", "s-2"}})});
@@ -5217,6 +5269,450 @@ private slots:
     //     quitting doesn't close the session (and the saved id is kept).
     // The window's task mirror takes cortlandd's pushes: the full list, one
     // changed task, or the ids of tasks dropped from memory.
+    // --- the Agents inbox ------------------------------------------------------------------
+
+    // Asking, then approval waiting, then failed, then done, then working;
+    // the longest waiting first within each.
+    void inboxSortsByWhatNeedsYou() {
+        using namespace agentinbox;
+        QCOMPARE(bucketFor("ready", false, false, false, 0), Asking);
+        QCOMPARE(bucketFor("ready", true, false, false, 0), Asking);
+        QCOMPARE(bucketFor("working", true, false, false, 0), Approval);
+        QCOMPARE(bucketFor("working", false, true, false, 0), Failed);
+        QCOMPARE(bucketFor("working", false, false, true, 2), Failed);
+        QCOMPARE(bucketFor("working", false, false, true, 0), Done);
+        QCOMPARE(bucketFor("done", false, false, false, 0), Done);
+        QCOMPARE(bucketFor("working", false, false, false, 0), Working);
+        QCOMPARE(bucketFor("idle", false, false, false, 0), Quiet);
+
+        auto row = [](const QString& id, Bucket b, qint64 since, bool held = false) {
+            return QVariant(QVariantMap{{"paneId", id}, {"bucket", int(b)}, {"sinceSeconds", since},
+                                        {"approvalWaiting", held}});
+        };
+        QVariantList rows{row("working-old", Working, 500), row("quiet", Quiet, 900), row("done", Done, 10),
+                          row("asking-new", Asking, 5),     row("failed", Failed, 1), row("approval", Approval, 3, true),
+                          row("asking-old", Asking, 60),    row("working-new", Working, 2)};
+        sort(rows);
+        QStringList order;
+        for (const QVariant& v : rows) order << v.toMap().value("paneId").toString();
+        QCOMPARE(order, (QStringList{"asking-old", "asking-new", "approval", "failed", "done", "working-old",
+                                     "working-new", "quiet"}));
+        // Asking and failed need you; the approval counts through its edit.
+        QCOMPARE(needsYou(rows), 3);
+    }
+
+    // Ten workers started with no pane are each a row, with their state, from
+    // cortlandd's snapshot and pushes; they leave the inbox when closed, and
+    // become a pane's row once one opens them.
+    void inboxListsHeadlessWorkers() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tinbx";
+        task.title = "fan out";
+        task.leadPane = "lead-pane";
+        QJsonObject sessions;
+        const QStringList states{"working", "ready", "done", "idle", "working",
+                                 "working", "done", "ready", "working", "idle"};
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        for (int i = 0; i < 10; ++i) {
+            const QString pane = QStringLiteral("headless-%1").arg(i);
+            task.workers << taskboard::Worker{QStringLiteral("tinbx.%1").arg(i + 1), pane, "impl",
+                                              "part", {}, "claude", "working"};
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane},
+                {"state", states[i]},
+                {"changedAtMs", nowMs - (i + 1) * 1000},
+                {"headless", true},
+                {"meta", QJsonObject{{"paneId", pane}, {"cwd", "/tmp/repo"}, {"argv", QJsonArray{"claude"}},
+                                     {"worktreeBranch", "inbox-b"}, {"startedAtMs", nowMs - 60000}}}};
+        }
+        // A plain session in the snapshot is not a headless worker.
+        sessions["plain"] = QJsonObject{{"paneId", "plain-pane"}, {"state", "working"}};
+        task.workers[3].status = "reported";
+        task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), "tinbx.4 impl", "lead", "report",
+                                     "All green.\nDetails follow."};
+        task.nextWorker = 11;
+        automation.applyDaemonSnapshot({{"sessions", sessions},
+                                        {"tasks", QJsonArray{taskboard::toJson(task)}},
+                                        {"parentOf", QJsonObject{}}});
+
+        QVariantList rows = automation.agentInbox();
+        QCOMPARE(rows.size(), 10);
+        QStringList buckets;
+        QSet<QString> panes;
+        for (const QVariant& v : rows) {
+            const QVariantMap r = v.toMap();
+            QVERIFY(r.value("headless").toBool());
+            QVERIFY(r.value("worker").toString().startsWith("tinbx."));
+            QCOMPARE(r.value("task").toString(), QStringLiteral("tinbx · fan out"));
+            QCOMPARE(r.value("repo").toString(), QStringLiteral("repo"));
+            QCOMPARE(r.value("branch").toString(), QStringLiteral("inbox-b"));
+            QCOMPARE(r.value("running").toString(), QStringLiteral("1m 0s"));
+            QVERIFY(!r.value("status").toString().isEmpty());
+            buckets << r.value("bucketName").toString();
+            panes << r.value("paneId").toString();
+        }
+        QCOMPARE(panes.size(), 10);
+        QCOMPARE(buckets, (QStringList{"asking", "asking", "done", "done", "working", "working", "working", "working",
+                                       "quiet", "quiet"}));
+        // The longest waiting first: headless-7 changed state before headless-1.
+        QCOMPARE(rows[0].toMap().value("paneId").toString(), QStringLiteral("headless-7"));
+        QVERIFY(rows[0].toMap().value("status").toString().startsWith("Needs input"));
+        QCOMPARE(automation.inboxNeedsYou(), 2);
+        // What it last told its lead, on one line.
+        for (const QVariant& v : rows)
+            if (v.toMap().value("paneId") == "headless-3") {
+                QCOMPARE(v.toMap().value("lastReply").toString(), QStringLiteral("All green. Details follow."));
+                QVERIFY(v.toMap().value("status").toString().endsWith("reported"));
+            }
+
+        // Live state, an exit, and a new worker announced by session_opened.
+        QSignalSpy changed(&automation, &Automation::agentRowsChanged);
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "sid4"}, {"paneId", "headless-4"},
+                                          {"agentState", QJsonObject{{"state", "ready"}, {"changedAtMs", nowMs}}}});
+        automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", "sid5"}, {"paneId", "headless-5"},
+                                          {"exitCode", 3}});
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sid10"}, {"paneId", "headless-10"},
+                                          {"meta", QJsonObject{{"paneId", "headless-10"}, {"headless", true},
+                                                               {"name", "extra"}}}});
+        // One opened by another window (no meta.headless) is not ours.
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "other"}, {"paneId", "x-pane"},
+                                          {"meta", QJsonObject{{"paneId", "x-pane"}}}});
+        QVERIFY(changed.count() >= 3);
+        rows = automation.agentInbox();
+        QCOMPARE(rows.size(), 11);
+        QCOMPARE(automation.inboxNeedsYou(), 4);
+        QHash<QString, QVariantMap> byPane;
+        for (const QVariant& v : rows) byPane.insert(v.toMap().value("paneId").toString(), v.toMap());
+        QCOMPARE(byPane["headless-4"].value("bucketName").toString(), QStringLiteral("asking"));
+        QCOMPARE(byPane["headless-5"].value("bucketName").toString(), QStringLiteral("failed"));
+        QCOMPARE(byPane["headless-5"].value("status").toString(), QStringLiteral("Exited 3"));
+        QCOMPARE(byPane["headless-10"].value("title").toString(), QStringLiteral("extra"));
+        QCOMPARE(byPane["headless-10"].value("status").toString(), QStringLiteral("Starting"));
+        QVERIFY(automation.isHeadless("headless-10"));
+
+        // Opening one in a pane: the descriptor attaches to the running session.
+        const QVariantMap d = automation.headlessDescriptor("headless-2");
+        QCOMPARE(d.value("sessionId").toString(), QStringLiteral("sid2"));
+        QCOMPARE(d.value("paneId").toString(), QStringLiteral("headless-2"));
+        QCOMPARE(d.value("cwd").toString(), QStringLiteral("/tmp/repo"));
+        QVERIFY(automation.headlessDescriptor("plain-pane").isEmpty());
+
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sid10"}});
+        QCOMPARE(automation.agentInbox().size(), 10);
+        QVERIFY(!automation.isHeadless("headless-10"));
+    }
+
+    // The inbox's list model moves, updates, inserts and removes rows by pane
+    // id and never resets, so a ListView keeps each row's delegate (and a
+    // click's grab on it) across a refresh, a re-sort or a selection.
+    void inboxModelKeepsRowsInPlace() {
+        AgentInboxModel model;
+        QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        auto row = [](const QString& id, const QString& status) {
+            return QVariant(QVariantMap{{"paneId", id}, {"status", status}});
+        };
+        model.setRows({row("a", "Working"), row("b", "Working"), row("c", "Done")});
+        QCOMPARE(model.count(), 3);
+
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("inbox", &model);
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\n"
+                          "ListView { width: 200; height: 400; model: inbox\n"
+                          "  delegate: Item { required property string paneId; required property var row;\n"
+                          "    property string status: row.status; width: 200; height: 20 } }",
+                          QUrl());
+        std::unique_ptr<QObject> view(component.create());
+        QVERIFY2(view, qPrintable(component.errorString()));
+        auto delegates = [&] {
+            QHash<QString, QObject*> out;
+            for (int i = 0; i < model.count(); ++i) {
+                QQuickItem* item = nullptr;
+                QMetaObject::invokeMethod(view.get(), "itemAtIndex", Q_RETURN_ARG(QQuickItem*, item), Q_ARG(int, i));
+                if (item) out.insert(item->property("paneId").toString(), item);
+            }
+            return out;
+        };
+        const QHash<QString, QObject*> before = delegates();
+        QCOMPARE(before.size(), 3);
+
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy moved(&model, &QAbstractItemModel::rowsMoved);
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+
+        // The same rows again (the five-second tick): nothing at all.
+        model.setRows({row("a", "Working"), row("b", "Working"), row("c", "Done")});
+        QCOMPARE(changed.count() + inserted.count() + removed.count() + moved.count() + reset.count(), 0);
+
+        // One row's status changes and the inbox re-sorts it to the top.
+        model.setRows({row("c", "Needs input"), row("a", "Working"), row("b", "Working")});
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 0);
+        QCOMPARE(removed.count(), 0);
+        QCOMPARE(moved.count(), 1);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(model.indexOf("c"), 0);
+        QCOMPARE(model.get(0).value("status").toString(), QStringLiteral("Needs input"));
+        QHash<QString, QObject*> after = delegates();
+        QCOMPARE(after, before);
+        QCOMPARE(after["c"]->property("status").toString(), QStringLiteral("Needs input"));
+
+        // A row comes and one goes: only those.
+        model.setRows({row("c", "Needs input"), row("d", "Starting"), row("b", "Working")});
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 1);
+        QCOMPARE(removed.count(), 1);
+        QCOMPARE(model.indexOf("a"), -1);
+        QCOMPARE(model.indexOf("d"), 1);
+        after = delegates();
+        QCOMPARE(after["c"], before["c"]);
+        QCOMPARE(after["b"], before["b"]);
+
+        // Through Automation: a selection in the panel is QML's own and never
+        // reaches the model; the agent view showing a row only updates it.
+        Automation automation;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QJsonObject sessions;
+        for (int i = 0; i < 3; ++i) {
+            const QString pane = QStringLiteral("hl-%1").arg(i);
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane}, {"state", "working"}, {"changedAtMs", nowMs - (i + 1) * 1000}, {"headless", true},
+                {"meta", QJsonObject{{"paneId", pane}, {"cwd", "/tmp/repo"}, {"startedAtMs", nowMs - 60000}}}};
+        }
+        automation.applyDaemonSnapshot({{"sessions", sessions}});
+        QTRY_COMPARE(automation.inboxModel()->count(), 3);
+        AgentInboxModel* m = automation.inboxModel();
+        QSignalSpy mReset(m, &QAbstractItemModel::modelReset);
+        QSignalSpy mInserted(m, &QAbstractItemModel::rowsInserted);
+        QSignalSpy mRemoved(m, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy mChanged(m, &QAbstractItemModel::dataChanged);
+        automation.setAgentViewPane("hl-1");
+        automation.refreshInbox();
+        QCOMPARE(mReset.count() + mInserted.count() + mRemoved.count(), 0);
+        QCOMPARE(mChanged.count(), 1);
+        QVERIFY(m->get(m->indexOf("hl-1")).value("viewing").toBool());
+        emit automation.agentRowsChanged();
+        automation.refreshInbox();
+        QCOMPARE(mReset.count() + mInserted.count() + mRemoved.count(), 0);
+    }
+
+    // A task's workers group under their lead: the lead first, even when its
+    // workers have waited longer; the group ranks by its most urgent member;
+    // a worker whose lead isn't listed, or a loop of leads, stands alone.
+    void inboxGroupsWorkersUnderTheirLead() {
+        using namespace agentinbox;
+        auto row = [](const QString& id, Bucket b, qint64 since, const QString& parent = {}) {
+            QVariantMap m{{"paneId", id}, {"bucket", int(b)}, {"sinceSeconds", since}};
+            if (!parent.isEmpty()) m["parentPane"] = parent;
+            return QVariant(m);
+        };
+        auto order = [](const QVariantList& rows) {
+            QStringList out;
+            for (const QVariant& v : rows) out << v.toMap().value("paneId").toString();
+            return out;
+        };
+        auto field = [](const QVariantList& rows, const QString& id, const char* key) {
+            for (const QVariant& v : rows)
+                if (v.toMap().value("paneId") == id) return v.toMap().value(key);
+            return QVariant();
+        };
+
+        // All done: the lead heads its group though its workers finished earlier.
+        QVariantList rows{row("w1", Done, 300, "lead"), row("w2", Done, 200, "lead"), row("lead", Done, 10),
+                          row("w3", Done, 100, "lead")};
+        sort(rows);
+        QCOMPARE(order(rows), (QStringList{"lead", "w1", "w2", "w3"}));
+        QCOMPARE(field(rows, "lead", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "lead", "children").toInt(), 3);
+        QCOMPARE(field(rows, "w1", "depth").toInt(), 1);
+        QVERIFY(!field(rows, "w2", "groupLast").toBool());
+        QVERIFY(field(rows, "w3", "groupLast").toBool());
+
+        // A worker asking lifts its group above a working agent on its own,
+        // and comes first in its group; the group stays together.
+        rows = {row("solo", Working, 900),        row("lead", Working, 5),          row("w1", Working, 50, "lead"),
+                row("w2", Asking, 3, "lead"),     row("w3", Done, 40, "lead"),      row("other", Done, 1000),
+                row("orphan", Asking, 1, "gone"), row("loop-a", Failed, 2, "loop-b"), row("loop-b", Working, 2, "loop-a")};
+        sort(rows);
+        QCOMPARE(order(rows), (QStringList{"lead", "w2", "w3", "w1", "orphan", "loop-a", "other", "solo", "loop-b"}));
+        QCOMPARE(field(rows, "orphan", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "loop-a", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "loop-b", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "solo", "children").toInt(), 0);
+        // Every member that needs you still counts.
+        QCOMPARE(needsYou(rows), 3);
+
+        // A worker's lead that is itself a worker: both under the top lead.
+        rows = {row("sub", Working, 1, "mid"), row("mid", Working, 2, "top"), row("top", Done, 3)};
+        sort(rows);
+        QCOMPARE(order(rows), (QStringList{"top", "mid", "sub"}));
+        QCOMPARE(field(rows, "sub", "depth").toInt(), 1);
+
+        // Regrouping in the model is moves and data changes, never a reset.
+        AgentInboxModel model;
+        QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        rows = {row("solo", Working, 900), row("lead", Working, 5), row("w1", Working, 50, "lead"),
+                row("w2", Working, 3, "lead")};
+        sort(rows);
+        model.setRows(rows);
+        QCOMPARE(model.get(0).value("paneId").toString(), QStringLiteral("solo"));
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy moved(&model, &QAbstractItemModel::rowsMoved);
+        rows = {row("solo", Working, 900), row("lead", Working, 5), row("w1", Working, 50, "lead"),
+                row("w2", Asking, 3, "lead")};
+        sort(rows);
+        model.setRows(rows);
+        QCOMPARE(order(model.rows()), (QStringList{"lead", "w2", "w1", "solo"}));
+        // The lead's pane goes: its workers stand alone, still in place.
+        rows = {row("solo", Working, 900), row("w1", Working, 50, "lead"), row("w2", Asking, 3, "lead")};
+        sort(rows);
+        model.setRows(rows);
+        QCOMPARE(order(model.rows()), (QStringList{"w2", "solo", "w1"}));
+        QCOMPARE(model.get(0).value("depth").toInt(), 0);
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 0);
+        QCOMPARE(removed.count(), 1);
+        QVERIFY(moved.count() > 0);
+    }
+
+    // Through Automation: a lead pane and three headless workers. Each worker
+    // is titled by its name (else its role, else its id) and listed under its
+    // lead, which carries the task; done, the lead still comes first.
+    void inboxListsWorkersByNameUnderTheirLead() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tgrp1";
+        task.title = "group";
+        task.leadPane = "lead-pane";
+        task.created = QDateTime::currentDateTimeUtc();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QJsonObject sessions;
+        const QStringList names{"count", "", ""};
+        const QStringList roles{"impl", "files", ""};
+        for (int i = 0; i < 3; ++i) {
+            const QString pane = QStringLiteral("grp-%1").arg(i);
+            task.workers << taskboard::Worker{QStringLiteral("tgrp1.%1").arg(i + 1), pane, roles[i], "part", {},
+                                              "claude", "working"};
+            QJsonObject meta{{"paneId", pane}, {"headless", true}, {"cwd", "/tmp/repo"}};
+            if (!names[i].isEmpty()) meta["name"] = names[i];
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs - (i + 1) * 60000}, {"headless", true},
+                {"meta", meta}};
+        }
+        task.nextWorker = 4;
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}});
+
+        TerminalView lead;
+        lead.setPaneId("lead-pane");
+        lead.setTabId("lead-tab");
+        lead.agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+
+        auto check = [&] {
+            const QVariantList rows = automation.agentInbox();
+            QStringList order, titles;
+            for (const QVariant& v : rows) {
+                order << v.toMap().value("paneId").toString();
+                titles << v.toMap().value("title").toString();
+            }
+            QCOMPARE(order, (QStringList{"lead-pane", "grp-2", "grp-1", "grp-0"}));
+            QCOMPARE(titles.mid(1), (QStringList{"tgrp1.3", "files", "count"}));
+            QCOMPARE(rows[0].toMap().value("task").toString(), QStringLiteral("tgrp1 · group"));
+            QCOMPARE(rows[0].toMap().value("children").toInt(), 3);
+            for (int i = 1; i < 4; ++i) {
+                QCOMPARE(rows[i].toMap().value("parentPane").toString(), QStringLiteral("lead-pane"));
+                QCOMPARE(rows[i].toMap().value("depth").toInt(), 1);
+            }
+        };
+        check();
+        // The task done: its lead still heads the workers still listed.
+        task.done = true;
+        automation.applyDaemonStateEvent({{"kind", "tasks"},
+                                          {"tasks", QJsonArray{taskboard::toJson(task)}},
+                                          {"parentOf", QJsonObject{}}});
+        check();
+    }
+
+    // The agent view shows a headless worker in a pane of the window without
+    // making it a pane: it stays one headless row, its worker stays open when
+    // the view closes, and only keeping it in a tab makes it a pane. The lead's
+    // header counts headless workers.
+    void agentViewKeepsWorkerHeadless() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tview";
+        task.title = "view";
+        task.leadPane = "lead-pane";
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QJsonObject sessions;
+        for (int i = 1; i <= 2; ++i) {
+            const QString pane = QStringLiteral("worker-%1").arg(i);
+            task.workers << taskboard::Worker{QStringLiteral("tview.%1").arg(i), pane, "impl", "part", {}, "claude",
+                                              "working"};
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane}, {"state", "working"}, {"changedAtMs", nowMs}, {"headless", true},
+                {"meta", QJsonObject{{"paneId", pane}, {"cwd", "/tmp/repo"}, {"startedAtMs", nowMs}}}};
+        }
+        task.nextWorker = 3;
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}});
+
+        TerminalView lead;
+        lead.setPaneId("lead-pane");
+        lead.setTabId("lead-tab");
+        auto leadStatus = [&] { return automation.paneTags().value("lead-pane").toMap().value("status").toString(); };
+        QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+        auto rowsFor = [&](const QString& paneId) {
+            QVariantList out;
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId") == paneId) out << v;
+            return out;
+        };
+
+        // Shown in the agent view: still headless, one row, still counted.
+        automation.setAgentViewPane("worker-1");
+        {
+            TerminalView shown;
+            shown.setTabId("view-tab");
+            shown.setPaneId("worker-1");
+            QVERIFY(automation.pane("worker-1") == &shown);
+            QVERIFY(automation.isHeadless("worker-1"));
+            QCOMPARE(rowsFor("worker-1").size(), 1);
+            QVERIFY(rowsFor("worker-1")[0].toMap().value("headless").toBool());
+            QVERIFY(rowsFor("worker-1")[0].toMap().value("viewing").toBool());
+            QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+            // A fresh snapshot while it shows keeps it headless.
+            automation.applyDaemonSnapshot({{"sessions", sessions}});
+            QVERIFY(automation.isHeadless("worker-1"));
+            automation.setAgentViewPane("");
+        }
+        // The view closed: the worker is still headless and still open.
+        QVERIFY(!automation.pane("worker-1"));
+        QVERIFY(automation.isHeadless("worker-1"));
+        QCOMPARE(rowsFor("worker-1").size(), 1);
+        QVERIFY(!rowsFor("worker-1")[0].toMap().value("viewing").toBool());
+        QCOMPARE(rowsFor("worker-1")[0].toMap().value("worker").toString(), QStringLiteral("tview.1"));
+        QVERIFY(!rowsFor("worker-1")[0].toMap().value("status").toString().contains("closed"));
+        QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+
+        // Kept as a tab: a pane now, and no longer headless.
+        TerminalView kept;
+        kept.setTabId("kept-tab");
+        kept.setPaneId("worker-1");
+        QVERIFY(!automation.isHeadless("worker-1"));
+        QCOMPARE(rowsFor("worker-1").size(), 1);
+        QVERIFY(!rowsFor("worker-1")[0].toMap().value("headless").toBool());
+        QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+
+        // An exited headless worker isn't counted as open.
+        automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", "sid2"}, {"paneId", "worker-2"},
+                                          {"exitCode", 0}});
+        QCOMPARE(leadStatus(), QStringLiteral("1 worker"));
+    }
+
     void automationAppliesSingleTaskPushes() {
         Automation automation;
         auto task = [](const QString& id, bool done) {

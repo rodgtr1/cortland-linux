@@ -229,6 +229,6 @@ StageAction stageAction(const Section& section, const Source& source);
 enum class ShowOnAgentDone { Split, Tab, Off };
 ShowOnAgentDone showOnAgentDone(const QString& configValue);  // unknown reads as Split
 enum class Placement { Reuse, Split, Tab, None };
-Placement placement(ShowOnAgentDone setting, bool hasOpenPane, int panesInAgentTab, int maxPanesPerTab);
+Placement placement(ShowOnAgentDone setting, bool hasOpenPane, int panesInAgentTab, int maxPanesPerTab = 16);
 
 } // namespace changes

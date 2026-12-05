@@ -712,10 +712,10 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
 }
 
 namespace {
-// Bounds on what a window may store per tab: a tab holds at most 4 panes
+// Bounds on what a window may store per tab: a tab holds at most 16 panes
 // (PaneLayout::kMaxPanes), and the layout is a small tree.
-constexpr int kMaxTabLayoutPanes = 4;
-constexpr int kMaxTabLayoutBytes = 16 * 1024;
+constexpr int kMaxTabLayoutPanes = 16;
+constexpr int kMaxTabLayoutBytes = 32 * 1024;
 constexpr int kMaxTabLayouts = 256;
 }  // namespace
 
@@ -1023,6 +1023,16 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         QJsonObject entry = s->agentStateJson();
         entry[QStringLiteral("sessionId")] = s->id;
         entry[QStringLiteral("paneId")] = s->paneId();
+        // Additive: a session started with no pane (task spawn --headless)
+        // is listed in the window's Agents inbox from this.
+        if (s->meta.value(QStringLiteral("headless")).toBool()) {
+            entry[QStringLiteral("headless")] = true;
+            entry[QStringLiteral("meta")] = s->meta;
+            if (s->exited) {
+                entry[QStringLiteral("exited")] = true;
+                entry[QStringLiteral("exitCode")] = s->exitCode;
+            }
+        }
         sessionsObj[s->id] = entry;
     }
     const QJsonObject taskSnap = serializeTasksSnapshot();

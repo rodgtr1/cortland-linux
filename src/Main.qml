@@ -134,7 +134,7 @@ ApplicationWindow {
     // or empty for a fresh one running `command` in `cwd`; `sandbox`
     // ({sandbox, sandboxNetwork}) overrides [sandbox] for the fresh one.
     function openTab(state, cwd, command, select, sandbox) {
-        const tabId = paneLayout.newId()
+        const tabId = state && state.presetTabId ? state.presetTabId : paneLayout.newId()
         if (!state || !state.tree) {
             const paneId = newPaneId()
             const panes = {}
@@ -184,6 +184,11 @@ ApplicationWindow {
 
     function removeTab(i, userInitiated) {
         if (i < 0 || i >= tabs.count) return
+        // The agent view's tab detaches; its worker runs on, headless.
+        if (agentViewTabId.length > 0 && tabs.get(i).entryTabId === agentViewTabId) {
+            closeAgentView()
+            return
+        }
         // Its agents' spending goes in the cost history before it's gone
         // (the last tab's at quit, which follows).
         const closing = grids.itemAt(i)
@@ -243,6 +248,10 @@ ApplicationWindow {
     function closeTab(i) {
         const g = grids.itemAt(i)
         if (!g) return
+        if (g.agentView) {
+            closeAgentView()
+            return
+        }
         // The tab by id: while the dialog is up, tabs can be moved or closed,
         // and the index would then name another tab.
         const tabId = g.tabId
@@ -259,6 +268,11 @@ ApplicationWindow {
     function closePaneIn(g, id) {
         const v = g.views[id]
         if (!v) return
+        // The agent view's pane detaches; its worker runs on, headless.
+        if (g.agentView) {
+            closeAgentView()
+            return
+        }
         confirmThen(v.hasRunningProcess() ? [v.foregroundProcess()] : [],
                     qsTr("Close this pane? It is still running %1."), () => g.removePane(id, true),
                     v.isEditorPane && v.modified ? [v.document.fileName] : [],
@@ -269,7 +283,8 @@ ApplicationWindow {
         const out = []
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
-            if (!g) continue
+            // The agent view's session isn't a tab's: it stays headless.
+            if (!g || g.agentView) continue
             // A tab holding only changes panes saves nothing.
             const state = g.sessionState()
             if (paneLayout.count(state.tree) > 0) out.push(state)
@@ -303,7 +318,7 @@ ApplicationWindow {
     function pushTabLayouts() {
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
-            if (g && g.tabId.length > 0) daemonControl.setTabLayout(g.tabId, g.daemonLayout())
+            if (g && !g.agentView && g.tabId.length > 0) daemonControl.setTabLayout(g.tabId, g.daemonLayout())
         }
     }
 
@@ -314,7 +329,7 @@ ApplicationWindow {
     function closeIdleSessions() {
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
-            if (g) g.closeIdleSessions()
+            if (g && !g.agentView) g.closeIdleSessions()
         }
     }
 
@@ -376,7 +391,7 @@ ApplicationWindow {
     }
 
     // Opens one cortlandd session descriptor in a tab of its own.
-    function openSessionTab(s, taken, select) {
+    function openSessionTab(s, taken, select, presetTabId) {
         let paneId = s.paneId || ""
         if (paneId.length === 0 || taken.indexOf(paneId) >= 0)
             paneId = paneLayout.newPaneId(taken)
@@ -387,7 +402,8 @@ ApplicationWindow {
             tree: paneLayout.leaf(paneId),
             activePane: paneId,
             title: s.title || "",
-            panes: panes
+            panes: panes,
+            presetTabId: presetTabId || ""
         }
         openTab(tabState, "", "", select)
     }
@@ -398,6 +414,98 @@ ApplicationWindow {
         const s = multiWindow.takeOpenedElsewhere(sessionId)
         if (!s.sessionId) return
         openSessionTab(s, allPaneIds(), true)
+    }
+
+    // An Agents inbox row with no pane (task spawn --headless): keeps the
+    // running session in a tab of its own, an ordinary pane from then on.
+    // From the agent view, that view gives way to the tab.
+    function openHeadlessSession(paneId) {
+        const s = automation.headlessDescriptor(paneId)
+        if (!s.sessionId) return
+        if (automation.agentViewPane === paneId) closeAgentView(true)
+        s.title = workerTitle(paneId, s)
+        // Its own id stays its own: the closing view's pane doesn't take it.
+        openSessionTab(s, allPaneIds().filter(id => id !== paneId), true)
+        scheduleSaveSession()
+    }
+
+    // A headless worker's tab title: its inbox row's ("t5vzc.1 impl"),
+    // else its own name, else the session's title.
+    function workerTitle(paneId, s) {
+        const row = automation.inboxModel.get(automation.inboxModel.indexOf(paneId))
+        return row.title || s.label || s.name || s.title || ""
+    }
+
+    // The agent view: a headless worker shown at full size in a tab of its
+    // own, a real terminal attached to its session, until you leave it
+    // (another tab or inbox row, Close, or Esc in the inbox). Then it
+    // detaches and the worker goes on with no pane, still in the inbox and
+    // not reopened at launch. "Keep as tab" makes it an ordinary tab. One
+    // at a time.
+    property string agentViewTabId: ""
+    property string agentViewLabel: ""
+    // The tab to go back to when the view is closed while showing.
+    property string agentViewReturnTab: ""
+    function showAgentView(paneId) {
+        if (agentViewTabId.length > 0 && automation.agentViewPane === paneId) {
+            const at = tabIndexOf(agentViewTabId)
+            if (at >= 0) {
+                selectTab(at)
+                grids.itemAt(at).focusActivePane()
+                return
+            }
+        }
+        const s = automation.headlessDescriptor(paneId)
+        if (!s.sessionId) return
+        const back = agentViewTabId.length > 0 ? agentViewReturnTab
+                                               : (currentGrid ? currentGrid.tabId : "")
+        closeAgentView(true)
+        agentViewReturnTab = back
+        s.title = workerTitle(paneId, s)
+        agentViewLabel = s.title
+        automation.agentViewPane = paneId
+        agentViewTabId = paneLayout.newId()
+        openSessionTab(s, allPaneIds().filter(id => id !== paneId), true, agentViewTabId)
+    }
+    // `keepFocus`: leave the keys where they are (Esc in the inbox), rather
+    // than in the tab shown in its place.
+    function closeAgentView(keepFocus) {
+        if (agentViewTabId.length === 0) return
+        const at = tabIndexOf(agentViewTabId)
+        const showing = at >= 0 && at === stack.currentIndex
+        const g = grids.itemAt(stack.currentIndex)
+        const keep = showing ? agentViewReturnTab : (g ? g.tabId : "")
+        agentViewTabId = ""
+        agentViewReturnTab = ""
+        automation.agentViewPane = ""
+        if (at < 0) return
+        // No closeAllSessions: removing the tab only detaches its pane.
+        tabs.remove(at)
+        tabOrder++
+        if (tabs.count === 0) {
+            openTab(null, expandHome(config.defaultCwd), "")
+            return
+        }
+        const back = tabIndexOf(keep)
+        stack.currentIndex = back >= 0 ? back : Math.min(at, tabs.count - 1)
+        const now = grids.itemAt(stack.currentIndex)
+        if (showing && now && !keepFocus) Qt.callLater(now.focusActivePane)
+    }
+    // Leaving the agent view's tab for another closes the view.
+    Connections {
+        target: stack
+        function onCurrentIndexChanged() {
+            if (win.agentViewTabId.length === 0) return
+            const g = grids.itemAt(stack.currentIndex)
+            if (g && g.tabId === win.agentViewTabId) return
+            Qt.callLater(win.leaveAgentView)
+        }
+    }
+    function leaveAgentView() {
+        if (agentViewTabId.length === 0) return
+        const g = grids.itemAt(stack.currentIndex)
+        if (g && g.tabId === agentViewTabId) return
+        closeAgentView()
     }
 
     function allClaimedSessionIds() {
@@ -465,7 +573,9 @@ ApplicationWindow {
         let unsaved = []
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
-            if (!g) continue
+            // The agent view's worker runs on headless whatever quitting does
+            // to it, as the other headless workers do: no reason to ask.
+            if (!g || g.agentView) continue
             daemonCount += g.runningDaemonCount()
             localRunning = localRunning.concat(g.runningProcesses(true))
             unsaved = unsaved.concat(g.unsavedFiles())
@@ -531,7 +641,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+F"; context: Qt.ApplicationShortcut; onActivated: if (win.currentGrid) win.currentGrid.openFind() }
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
-    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("agents") }
+    Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("git") }
     Shortcut { sequence: "Ctrl+Shift+H"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("hosts"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+E"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("files"); if (win.sidebarVisible) sidebar.focusPanel() } }
@@ -780,18 +890,8 @@ ApplicationWindow {
                 sidebarVisible: win.sidebarVisible
                 // Things waiting on you, once each: an agent held by a pending
                 // approval already counts through that approval.
-                badge: {
-                    let n = approvals.count
-                    const held = approvals.pending.map(a => a.paneId)
-                    const states = win.tabStates
-                    for (let i = 0; i < states.length; ++i) {
-                        if (states[i] !== "ready") continue
-                        const g = grids.itemAt(i)
-                        if (g && held.some(p => g.hasPane(p))) continue
-                        n++
-                    }
-                    return n
-                }
+                // Every agent in the inbox counts, panes and headless alike.
+                badge: approvals.count + automation.inboxNeedsYou
                 onPanelClicked: (id) => win.railClicked(id)
             }
 
@@ -843,6 +943,68 @@ ApplicationWindow {
                         required property int index
                         tabId: entryTabId
                         current: StackLayout.isCurrentItem
+                        agentView: entryTabId === win.agentViewTabId
+                        // StackLayout misses sizing a tab put in where one was
+                        // just taken out (one agent view for another): the
+                        // stack's size, always.
+                        width: stack.width
+                        height: stack.height
+                        topInset: agentView ? agentViewBar.height : 0
+
+                        // The agent view's bar: what it shows, and the way
+                        // to keep it as a tab or close it.
+                        Rectangle {
+                            id: agentViewBar
+                            visible: grid.agentView
+                            width: parent.width
+                            height: Math.round(28 * config.sidebarTextScale)
+                            color: appTheme.mantle
+                            Rectangle {
+                                anchors.bottom: parent.bottom
+                                width: parent.width
+                                height: 1
+                                color: appTheme.surface1
+                            }
+                            Text {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 10
+                                anchors.right: agentViewActions.left
+                                anchors.rightMargin: 10
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: qsTr("%1 · no pane, shown here until you leave it").arg(win.agentViewLabel)
+                                color: appTheme.subtext0
+                                font.pixelSize: Math.round(12 * config.sidebarTextScale)
+                                elide: Text.ElideRight
+                            }
+                            Row {
+                                id: agentViewActions
+                                anchors.right: parent.right
+                                anchors.rightMargin: 10
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 14
+                                Repeater {
+                                    model: [{ label: qsTr("Keep as tab"), act: "keep" },
+                                            { label: qsTr("Close"), act: "close" }]
+                                    delegate: Text {
+                                        id: agentViewAction
+                                        required property var modelData
+                                        text: modelData.label
+                                        color: agentViewActionHover.hovered ? appTheme.accent : appTheme.overlay0
+                                        font.pixelSize: Math.round(12 * config.sidebarTextScale)
+                                        HoverHandler { id: agentViewActionHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler {
+                                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                                            onTapped: {
+                                                if (agentViewAction.modelData.act === "keep")
+                                                    Qt.callLater(win.openHeadlessSession, automation.agentViewPane)
+                                                else
+                                                    Qt.callLater(win.closeAgentView)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         Component.onCompleted: {
                             const state = win.pendingTabs[entryTabId]

@@ -1,4 +1,4 @@
-QT += core gui qml quick quickcontrols2 testlib dbus concurrent sql
+QT += core gui qml quick quickcontrols2 testlib dbus concurrent sql network
 CONFIG += c++20 testcase
 include(../cortland_build_id.pri)
 # Tests build structs from just the fields a case is about.
@@ -40,6 +40,7 @@ HEADERS += \
     ../src/panelaunch.h \
     ../src/panenames.h \
     ../src/agentmail.h \
+    ../src/agentinbox.h \
     ../src/taskboard.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
@@ -95,6 +96,7 @@ SOURCES += \
     ../src/panelaunch.cpp \
     ../src/panenames.cpp \
     ../src/agentmail.cpp \
+    ../src/agentinbox.cpp \
     ../src/taskboard.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \

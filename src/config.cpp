@@ -342,6 +342,12 @@ allowed_origins = []
 # delegate: hand a task to a worker agent in a split pane and review it.
 delegate = false
 
+[tasks]
+# headless_workers: start `cortland-ctl task spawn` workers with no pane. They
+# run in cortlandd and are listed in the Agents inbox, where Enter opens one in
+# a pane. --headless and --pane on task spawn override this per worker.
+headless_workers = false
+
 [sessions]
 # Persistent terminal sessions (cortlandd). When true, quitting Cortland leaves
 # shells and agents running in cortlandd and reattaches them on the next launch.

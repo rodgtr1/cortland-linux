@@ -775,6 +775,7 @@ void TerminalView::start() {
         m_connecting = true;
         m_attachFailed = false;
         auto* daemon = new DaemonPty(this);
+        daemon->setKeepHeadless(m_keepHeadless);
         attachBackend(daemon);
         connect(daemon, &DaemonPty::attached, this, [this, daemon] { onDaemonAttached(daemon); });
         connect(daemon, &DaemonPty::attachFailed, this,

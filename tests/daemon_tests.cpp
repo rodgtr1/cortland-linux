@@ -47,6 +47,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "taskboard.h"
+#include "panelayout.h"
 #include "workspacebackend.h"
 #include "worktrees.h"
 
@@ -3547,6 +3548,187 @@ private slots:
                  workerPaneUuid);
 
         winClient.detach();
+        leadPty.closeSession();
+    }
+
+    // task spawn --headless with a window attached: no pane is asked of the
+    // window; ten workers run in cortlandd, each announced to the window and
+    // listed in its snapshot with its state, and each still reports, reads
+    // and takes a reply by worker id.
+    void headlessTaskSpawnWithWindowAttached() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-headless-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        QVERIFY(server.ownsControlSocket());
+
+        DaemonControlClient winClient;
+        int splitForwardCount = 0;
+        QList<QJsonObject> opened;
+        connect(&winClient, &DaemonControlClient::forwardRequest, this,
+                [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                    if (req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split")) ++splitForwardCount;
+                    winClient.sendForwardResponse(reqId, {{QStringLiteral("ok"), false},
+                                                          {QStringLiteral("error"), QStringLiteral("not here")}});
+                });
+        connect(&winClient, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& ev) {
+            if (ev.value(QStringLiteral("kind")).toString() == QLatin1String("session_opened")) opened << ev;
+        });
+        QVERIFY2(winClient.attach(sock, ctrlSock, false, 2000), qPrintable(winClient.lastError()));
+        auto cleanup = qScopeGuard([&] {
+            winClient.detach();
+            DaemonPty::killAllSessions(sock);
+        });
+
+        DaemonPty::setSocketPathOverride(sock);
+        constexpr int kWorkers = 10;
+        const QString leadUuid = QStringLiteral("57575757-5757-4575-8575-575757575001");
+        const QString outFile = dir.filePath(QStringLiteral("spawned.txt"));
+        const QString leadScript = dir.filePath(QStringLiteral("lead.sh"));
+        {
+            QFile f(leadScript);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            // Each worker reports, then waits for a line and echoes it.
+            f.write("#!/bin/sh\n"
+                    "set -e\n"
+                    "TASK_JSON=$(\"$CTL\" task new \"fan out\")\n"
+                    "TASK_ID=$(printf '%s' \"$TASK_JSON\" | sed -n 's/.*\"task\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                    "i=0\n"
+                    "while [ $i -lt 10 ]; do\n"
+                    "  \"$CTL\" task spawn \"$TASK_ID\" --headless --role w$i --part \"part $i\" --no-brief -- "
+                    "/bin/sh -c '\"$0\" report \"ready $1\"; read line; echo \"got:$line\"; sleep 30' \"$CTL\" $i >> \"$OUT_FILE.tmp\"\n"
+                    "  i=$((i+1))\n"
+                    "done\n"
+                    "mv \"$OUT_FILE.tmp\" \"$OUT_FILE\"\n"
+                    "sleep 30\n");
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        DaemonPty leadPty;
+        leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+        const QStringList env = {
+            QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock,
+            QStringLiteral("CORTLAND_PANE_ID=") + leadUuid,
+            QStringLiteral("CTL=") + ctlBin,
+            QStringLiteral("OUT_FILE=") + outFile,
+        };
+        QVERIFY2(leadPty.start(QStringLiteral("/bin/sh"), {leadScript}, dir.path(), env, 80, 24, 0, 0),
+                 qPrintable(leadPty.lastError()));
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(outFile), 15000);
+        QCOMPARE(splitForwardCount, 0);  // no pane was asked of the window
+        QFile out(outFile);
+        QVERIFY(out.open(QIODevice::ReadOnly));
+        QStringList workers, panes;
+        for (const QByteArray& line : out.readAll().split('\n')) {
+            if (line.trimmed().isEmpty()) continue;
+            const QJsonObject o = QJsonDocument::fromJson(line).object();
+            QVERIFY2(o.value(QStringLiteral("headless")).toBool(), line.constData());
+            workers << o.value(QStringLiteral("worker")).toString();
+            panes << o.value(QStringLiteral("pane_id")).toString();
+        }
+        QCOMPARE(workers.size(), kWorkers);
+        const QString taskId = workers.first().section(QLatin1Char('.'), 0, 0);
+
+        // The window heard of each, marked headless (its Agents inbox).
+        QTRY_COMPARE_WITH_TIMEOUT(opened.size(), kWorkers, 3000);
+        for (const QJsonObject& ev : opened) {
+            QVERIFY(ev.value(QStringLiteral("meta")).toObject().value(QStringLiteral("headless")).toBool());
+            QVERIFY(panes.contains(ev.value(QStringLiteral("paneId")).toString()));
+        }
+
+        auto ipc = [&](const QJsonObject& req) { return sendIpcSync(ctrlSock, req, 5000); };
+        // Every worker reported to its lead, from no pane.
+        auto statuses = [&] {
+            QStringList st;
+            const QJsonObject rep = ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                         {QStringLiteral("task"), taskId}});
+            for (const QJsonValue& w : rep.value(QStringLiteral("result")).toObject().value(QStringLiteral("workers")).toArray())
+                st << w.toObject().value(QStringLiteral("status")).toString();
+            return st;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(statuses(), QStringList(kWorkers, QStringLiteral("reported")), 15000);
+
+        // Reply to one without opening it, by worker id: text, then Enter.
+        const QString target = workers[3];
+        const QJsonObject sent = ipc({{QStringLiteral("action"), QStringLiteral("pane_run")},
+                                      {QStringLiteral("pane_id"), target},
+                                      {QStringLiteral("text"), QStringLiteral("carry on")}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), QJsonDocument(sent).toJson().constData());
+        auto screen = [&](const QString& who) {
+            return ipc({{QStringLiteral("action"), QStringLiteral("pane_read")}, {QStringLiteral("pane_id"), who}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(screen(target).contains(QStringLiteral("got:carry on")), 5000);
+        QVERIFY(!screen(workers[4]).contains(QStringLiteral("got:")));
+
+        // pane_list shows all ten; a fresh window's snapshot lists them as
+        // headless with their agent state, and they don't reopen as tabs.
+        int listed = 0;
+        for (const QJsonValue& v : ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray())
+            if (panes.contains(v.toObject().value(QStringLiteral("pane_id")).toString())) ++listed;
+        QCOMPARE(listed, kWorkers);
+        winClient.detach();
+        DaemonControlClient again;
+        QVERIFY2(again.attach(sock, ctrlSock, false, 2000), qPrintable(again.lastError()));
+        int headless = 0;
+        const QJsonObject snapSessions = again.snapshot().value(QStringLiteral("sessions")).toObject();
+        for (const QJsonValue& v : snapSessions) {
+            const QJsonObject e = v.toObject();
+            if (!e.value(QStringLiteral("headless")).toBool()) continue;
+            ++headless;
+            QVERIFY(panes.contains(e.value(QStringLiteral("paneId")).toString()));
+            QVERIFY(!e.value(QStringLiteral("state")).toString().isEmpty());
+            QVERIFY(e.value(QStringLiteral("meta")).toObject().contains(QStringLiteral("startedAtMs")));
+        }
+        QCOMPARE(headless, kWorkers);
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        const QVariantList reopen = store.reconcileOrphanSessions({}, sock, true).value(QStringLiteral("sessions")).toList();
+        for (const QVariant& v : reopen) QVERIFY(!panes.contains(v.toMap().value(QStringLiteral("paneId")).toString()));
+        again.detach();
+
+        QString sid;
+        for (auto it = snapSessions.begin(); it != snapSessions.end(); ++it)
+            if (it.value().toObject().value(QStringLiteral("paneId")).toString() == panes[0]) sid = it.key();
+        QVERIFY(!sid.isEmpty());
+        auto isHeadless = [&] {
+            QJsonArray listed;
+            if (!DaemonPty::listSessions(listed, sock)) return false;
+            for (const QJsonValue& v : listed)
+                if (v.toObject().value(QStringLiteral("sessionId")).toString() == sid)
+                    return v.toObject().value(QStringLiteral("meta")).toObject().value(QStringLiteral("headless")).toBool();
+            return false;
+        };
+
+        // The agent view attaches only to show it (keepHeadless): typing
+        // reaches the worker, and once the view detaches the session is
+        // still headless, so it stays in the inbox and out of the tabs.
+        {
+            DaemonPty viewer;
+            viewer.setKeepHeadless(true);
+            QVERIFY2(viewer.attach(sid, 100, 30, 0, 0), qPrintable(viewer.lastError()));
+            QVERIFY(isHeadless());
+            viewer.write(QByteArrayLiteral("from the view\n"));
+            QTRY_VERIFY_WITH_TIMEOUT(screen(workers[0]).contains(QStringLiteral("got:from the view")), 5000);
+        }
+        QVERIFY(isHeadless());
+        const QVariantList reopenAfterView =
+            store.reconcileOrphanSessions({}, sock, true).value(QStringLiteral("sessions")).toList();
+        for (const QVariant& v : reopenAfterView) QVERIFY(v.toMap().value(QStringLiteral("paneId")).toString() != panes[0]);
+
+        // Opening one in a pane (an attach without keepHeadless: the view's
+        // "Keep as tab") makes it an ordinary session again.
+        {
+            DaemonPty opener;
+            QVERIFY2(opener.attach(sid, 80, 24, 0, 0), qPrintable(opener.lastError()));
+        }
+        QVERIFY(!isHeadless());
         leadPty.closeSession();
     }
 
@@ -8547,13 +8729,11 @@ private slots:
         win.forgetTabLayout(QStringLiteral("tab-1"));
         QTRY_VERIFY_WITH_TIMEOUT(listedTabLayouts(sock).isEmpty(), 3000);
 
-        // Too many panes for one tab, or no tree: not stored.
+        // Too many panes for one tab (over PaneLayout::kMaxPanes), or no tree: not stored.
+        QVariantMap tooMany;
+        for (int i = 0; i <= PaneLayout::kMaxPanes; ++i) tooMany.insert(QStringLiteral("p%1").arg(i), sids[i % 2 ? 3 : 0]);
         win.setTabLayout(QStringLiteral("tab-3"), {{QStringLiteral("tree"), leafNode(paneIds[0])},
-                                                   {QStringLiteral("sessions"), QVariantMap{{QStringLiteral("p1"), sids[0]},
-                                                                                            {QStringLiteral("p2"), sids[3]},
-                                                                                            {QStringLiteral("p3"), sids[0]},
-                                                                                            {QStringLiteral("p4"), sids[3]},
-                                                                                            {QStringLiteral("p5"), sids[0]}}}});
+                                                   {QStringLiteral("sessions"), tooMany}});
         win.setTabLayout(QStringLiteral("tab-4"), {{QStringLiteral("sessions"), QVariantMap{{paneIds[0], sids[0]}}}});
         // tab-5 is stored; once it is listed, the two before it were handled.
         win.setTabLayout(QStringLiteral("tab-5"), {{QStringLiteral("tree"), leafNode(paneIds[3])},
