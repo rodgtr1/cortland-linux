@@ -3539,13 +3539,17 @@ private slots:
 
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(outFile), 5000);
         QCOMPARE(splitForwardCount, 1);
-        QVERIFY(!taskEvents.isEmpty());
+        // The push that carries the worker's pane can land just after the
+        // spawn reply the script waited for, so wait for it.
+        auto lastWorkerPane = [&] {
+            if (taskEvents.isEmpty()) return QString();
+            return taskEvents.last().value(QStringLiteral("task")).toObject()
+                .value(QStringLiteral("workers")).toArray().first().toObject()
+                .value(QStringLiteral("paneId")).toString();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(lastWorkerPane(), workerPaneUuid, 5000);
         // Pushes carry only the task that changed.
-        const QJsonObject syncedTask = taskEvents.last().value(QStringLiteral("task")).toObject();
         QVERIFY(!taskEvents.last().contains(QStringLiteral("tasks")));
-        QCOMPARE(syncedTask.value(QStringLiteral("workers")).toArray().first().toObject()
-                     .value(QStringLiteral("paneId")).toString(),
-                 workerPaneUuid);
 
         winClient.detach();
         leadPty.closeSession();
