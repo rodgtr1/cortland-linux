@@ -1,0 +1,11 @@
+# Shown once, when the package is first installed.
+post_install() {
+  if command -v omarchy-shell >/dev/null 2>&1; then
+    echo "==> Cortland works with Omarchy: agents in the bar, Super+Shift+J to the"
+    echo "    agent needing you, and Cortland as your default terminal. All optional:"
+    echo "    Preferences (Ctrl+,) → Integrations. Cortland also asks once on first launch."
+  else
+    echo "==> Optional desktop integrations (a status bar module, a global shortcut,"
+    echo "    the default terminal) are in Preferences (Ctrl+,) → Integrations."
+  fi
+}
