@@ -67,7 +67,7 @@ jobs:
           get() { # name dockerfile
             hash="$(sha256sum "packaging/$2" | cut -c1-16)"
             ref="ghcr.io/${owner}/$1:x86_64-${hash}"
-            if docker pull "$ref"; then
+            if docker pull "$ref" >&2; then
               echo "Reusing $ref" >&2
             else
               echo "Building $ref (slow once)" >&2
