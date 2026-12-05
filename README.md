@@ -218,6 +218,31 @@ the section, since `gh` runs on this machine.
 
 ## Install
 
+### One line, any distro
+
+```sh
+curl -fsSL https://cortland.app/install.sh | sh
+```
+
+On Arch and Arch-based distros it builds the latest release with `makepkg`
+from [`aur/cortland`](aur/cortland/PKGBUILD) (makepkg asks for your password
+to install the package). Everywhere else (Ubuntu 22.04+, Debian 12+, Fedora,
+...) it downloads the release's AppImage, checks its SHA-256, and unpacks it
+into `~/.local/share/cortland/app/`, with `cortland` in `~/.local/bin` and an
+entry in the app launcher. No root and no FUSE needed; Qt is bundled.
+
+Run it again to upgrade. `sh -s -- --version v0.1.2` installs a given
+release, `--uninstall` removes Cortland (settings stay), `--appimage` uses
+the AppImage on Arch too, and `--help` lists the rest. The AppImage also runs
+on its own (`chmod +x Cortland-*.AppImage`, then open it); x86_64 only for
+now.
+
+From an AppImage, `cortlandd` and the hook helpers don't run from the
+AppImage itself, which is gone once the window closes: Cortland copies them
+(static builds, no Qt needed) to `~/.local/share/cortland/runtime/<build>/`
+and puts `cortland-ctl` and the helpers in `~/.local/bin`. To build the
+AppImage yourself: `bin/build-appimage` (needs Docker or Podman).
+
 ### Omarchy
 
 Cortland was made on Omarchy, which already ships most of what it needs: Qt 6

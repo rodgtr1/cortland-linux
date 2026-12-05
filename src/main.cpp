@@ -65,6 +65,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "shellintegration.h"
+#include "portableruntime.h"
 #include "terminalview.h"
 #include "theme.h"
 #include "translator.h"
@@ -101,6 +102,9 @@ void handleQuitSignal(int) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    // Before anything starts a process: the AppImage runtime's variables
+    // must not reach the shells in panes.
+    portableruntime::captureEnvironment();
     // GTK's accessibility bridge, loaded with the desktop's platform theme,
     // warns on every launch when no accessibility bus is running. Off while Qt
     // starts, then removed again so pane shells inherit a normal environment.
@@ -165,6 +169,14 @@ int main(int argc, char* argv[]) {
     if (command.isEmpty() && parser.isSet(execOpt)) command = parser.value(execOpt);  // --exec=CMD
 
     AgentInstaller agentInstaller;
+    // From the AppImage or its extracted tree: stage the stable runtime and
+    // put the helpers (cortland-ctl, the hooks) in ~/.local/bin, where a
+    // package would have put them in /usr/bin.
+    if (portableruntime::active()) {
+        if (!agentInstaller.installHelpers())
+            fprintf(stderr, "cortland: %s\n", qPrintable(agentInstaller.lastError()));
+        QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { portableruntime::pruneUnused(); });
+    }
     if (parser.isSet(hooksOpt)) {
         int failures = 0;
         for (const QString& agent : AgentInstaller::agentIds()) {

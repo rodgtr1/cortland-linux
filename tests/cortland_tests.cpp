@@ -26,6 +26,7 @@
 
 #include "agenthooks.h"
 #include "agentinstaller.h"
+#include "portableruntime.h"
 #include "agentquestion.h"
 #include "agentstate.h"
 #include "approvals.h"
@@ -5970,6 +5971,50 @@ private slots:
         QVERIFY(!view.running());
         QVERIFY(view.isBusySession());
         QCOMPARE(view.daemonSessionId(), QStringLiteral("session-still-attaching"));
+    }
+
+    // --- AppImage runtime (portableruntime) ---------------------------------------------
+    // cortlandd and the helpers are staged out of the bundle into
+    // runtime/<build id>/, current points at the newest, and a build's folder
+    // is pruned only once nothing runs from it.
+    void portableRuntimeStagesAndPrunes() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString bundle = tmp.path() + "/bundle", root = tmp.path() + "/runtime";
+        QVERIFY(QDir().mkpath(bundle));
+        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+            QVERIFY(QFile::copy("/bin/sleep", bundle + "/" + f));
+
+        QString error;
+        const QString a = portableruntime::stage(bundle, root, "0.1.2-aaa", &error);
+        QVERIFY2(!a.isEmpty(), qPrintable(error));
+        QCOMPARE(a, root + "/0.1.2-aaa");
+        QVERIFY(QFileInfo(a + "/cortlandd").isExecutable());
+        QVERIFY(QFileInfo::exists(a + "/.complete"));
+        QCOMPARE(QFileInfo(root + "/current").symLinkTarget(), a);
+        // Staging the same build again reuses the folder.
+        QCOMPARE(portableruntime::stage(bundle, root, "0.1.2-aaa"), a);
+        // An id never escapes the runtime folder.
+        QCOMPARE(portableruntime::stage(bundle, tmp.path() + "/other", "../x/y"), tmp.path() + "/other/build-.._x_y");
+
+        // A process running from build a keeps its folder through an upgrade.
+        QProcess running;
+        running.start(a + "/cortlandd", {"30"});
+        QVERIFY(running.waitForStarted());
+        auto stop = qScopeGuard([&] { running.kill(); running.waitForFinished(); });
+        const QString b = portableruntime::stage(bundle, root, "0.1.3-bbb");
+        QCOMPARE(QFileInfo(root + "/current").symLinkTarget(), b);
+        QVERIFY(QFileInfo::exists(a));
+        running.kill();
+        running.waitForFinished();
+        portableruntime::prune(root, "0.1.3-bbb");
+        QVERIFY(!QFileInfo::exists(a));
+        QVERIFY(QFileInfo::exists(b + "/cortlandd"));
+
+        // A half-copied leftover is replaced.
+        QFile::remove(b + "/.complete");
+        QCOMPARE(portableruntime::stage(bundle, root, "0.1.3-bbb"), b);
+        QVERIFY(QFileInfo::exists(b + "/.complete"));
     }
 };
 

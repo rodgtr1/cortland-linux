@@ -76,6 +76,7 @@ HEADERS += \
     src/ptyprocess.h \
     src/daemonprotocol.h \
     src/daemonpty.h \
+    src/portableruntime.h \
     src/daemoncontrolclient.h \
     src/multiwindow.h \
     src/sizeclaim.h \
@@ -156,6 +157,7 @@ SOURCES += \
     src/scriptrunner.cpp \
     src/ptyprocess.cpp \
     src/daemonpty.cpp \
+    src/portableruntime.cpp \
     src/daemoncontrolclient.cpp \
     src/multiwindow.cpp \
     src/remoteinstaller.cpp \

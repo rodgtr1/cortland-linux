@@ -1,0 +1,102 @@
+#!/bin/sh
+# Builds Cortland-<version>-<arch>.AppImage (and its .sha256) in an Ubuntu
+# 22.04 container, so it runs on any distro with glibc 2.35 or newer:
+#
+#   bin/build-appimage [--version 0.1.2] [--out dist/appimage]
+#
+# Two containers: bin/package-cortlandd builds cortlandd and the helpers
+# statically (they are copied out of the AppImage to a stable folder, see
+# src/portableruntime.h), then packaging/Dockerfile.appimage-builder builds
+# the window against Qt 6.12 and bundles it with linuxdeploy.
+#
+# Uses docker, or podman when docker isn't usable (DOCKER=... to choose).
+# Set APPIMAGE_BUILDER_IMAGE / BUILDER_IMAGE to use prebuilt builder images.
+# Work files (build tree, ccache, downloads) persist in build-appimage/.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+ARCH="x86_64"
+VERSION="$(sed -n 's/^pkgver=//p' "$ROOT/aur/cortland/PKGBUILD" 2>/dev/null || true)"
+[ -n "$VERSION" ] || VERSION="$(sed -n 's/^pkgver=//p' "$ROOT/pkgbuild/PKGBUILD")"
+OUT_DIR="$ROOT/dist/appimage"
+WORK="$ROOT/build-appimage"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --version) VERSION="${2#v}"; shift 2 ;;
+        --out) OUT_DIR="$2"; shift 2 ;;
+        -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+case "$(uname -m)" in
+    x86_64) ;;
+    *) echo "bin/build-appimage builds x86_64 only for now." >&2; exit 1 ;;
+esac
+
+if [ -z "${DOCKER:-}" ]; then
+    if docker info >/dev/null 2>&1; then
+        DOCKER=docker
+    elif command -v podman >/dev/null 2>&1; then
+        DOCKER=podman
+    else
+        echo "bin/build-appimage needs docker or podman." >&2
+        exit 1
+    fi
+fi
+# Rootless podman: map our uid to the same uid inside, so files the
+# containers write stay ours (bin/package-cortlandd runs with --user).
+case "$DOCKER" in
+    podman*) export PODMAN_USERNS=keep-id ;;
+esac
+export DOCKER
+
+BUILD_ID="$(sh "$ROOT/bin/build-id" "$VERSION")"
+echo "==> Cortland $VERSION, build $BUILD_ID"
+mkdir -p "$WORK" "$OUT_DIR"
+
+# 1. Static cortlandd + helpers (and the remote-host package, for free).
+#    The static-Qt builder is reused from ghcr.io when CI has published the
+#    one for this Dockerfile, so Qt isn't compiled locally.
+if [ -z "${BUILDER_IMAGE:-}" ]; then
+    owner="$(git -C "$ROOT" remote get-url origin 2>/dev/null | sed -E 's#.*[:/]([^/]+)/[^/]+$#\1#' | tr '[:upper:]' '[:lower:]')"
+    ref="ghcr.io/${owner:-rodgtr1}/cortlandd-builder:$ARCH-$(sha256sum "$ROOT/packaging/Dockerfile.cortlandd-builder" | cut -c1-16)"
+    # shellcheck disable=SC2086
+    if $DOCKER image inspect "$ref" >/dev/null 2>&1 || $DOCKER pull "$ref" >/dev/null 2>&1; then
+        export BUILDER_IMAGE="$ref"
+    fi
+fi
+"$ROOT/bin/package-cortlandd" --arch "$ARCH" --version "$VERSION" --out "$WORK/remote"
+rm -rf "$WORK/static"
+mkdir -p "$WORK/static"
+tar -xzf "$WORK/remote/cortlandd-$VERSION-linux-$ARCH.tar.gz" -C "$WORK/static"
+
+# 2. The builder image.
+if [ -n "${APPIMAGE_BUILDER_IMAGE:-}" ]; then
+    IMAGE="$APPIMAGE_BUILDER_IMAGE"
+else
+    IMAGE="cortland-appimage-builder:$ARCH"
+    # shellcheck disable=SC2086
+    $DOCKER build -t "$IMAGE" -f "$ROOT/packaging/Dockerfile.appimage-builder" "$ROOT/packaging"
+fi
+
+# 3. A clean copy of the source (tracked and new files, as in the working
+#    tree), mtimes kept so the build in $WORK/build stays incremental.
+rm -rf "$WORK/src"
+mkdir -p "$WORK/src"
+(cd "$ROOT" && git ls-files -z -co --exclude-standard | grep -zv '^build-appimage/' |
+    xargs -0 sh -c 'for f; do [ -e "$f" ] && printf "%s\0" "$f"; done' _ |
+    tar --null -T - -cf -) | tar -xf - -C "$WORK/src"
+
+# 4. Build and pack.
+# shellcheck disable=SC2086
+$DOCKER run --rm \
+    --user "$(id -u):$(id -g)" \
+    -v "$WORK:/work" \
+    -v "$OUT_DIR:/work/out" \
+    -e HOME=/tmp -e LANG=C.UTF-8 \
+    -e "BUILD_ID=$BUILD_ID" -e "VERSION=$VERSION" -e "ARCH=$ARCH" \
+    "$IMAGE" sh /work/src/packaging/appimage/build-in-container.sh
+
+echo "==> Built:"
+ls -lh "$OUT_DIR/Cortland-$VERSION-$ARCH.AppImage" "$OUT_DIR/Cortland-$VERSION-$ARCH.AppImage.sha256"

@@ -52,6 +52,7 @@ HEADERS += \
     ../src/ptyprocess.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
+    ../src/portableruntime.h \
     ../src/remotemux.h \
     ../src/remoteinstaller.h \
     ../src/remotetransport.h \
@@ -107,6 +108,7 @@ SOURCES += \
     ../src/ipcserver.cpp \
     ../src/ptyprocess.cpp \
     ../src/daemonpty.cpp \
+    ../src/portableruntime.cpp \
     ../src/remotetransport.cpp \
     ../src/remoteinstaller.cpp \
     ../src/sshhosts.cpp \

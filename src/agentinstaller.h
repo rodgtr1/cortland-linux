@@ -50,11 +50,14 @@ public:
     static QString shellQuotedIfNeeded(const QString& path);
     static QString ensureCodexHooksEnabled(const QString& config);
 
+    // Copies cortland-ctl and the hook helpers into binDirectory(); run at
+    // startup by the AppImage, whose own copies vanish when it quits.
+    bool installHelpers();
+
 signals:
     void changed();
 
 private:
-    bool installHelpers();
     bool installClaude();
     bool installCodex();
     bool installPi();

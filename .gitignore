@@ -20,3 +20,6 @@ tests/fixtures/sessionrecall/home/.cache/
 /.claude/
 /.cortland/
 /dist/
+
+# bin/build-appimage work files
+/build-appimage/

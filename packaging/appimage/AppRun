@@ -1,0 +1,7 @@
+#!/bin/sh
+# Entry point of the Cortland AppImage and of the tree install.sh extracts.
+# Sets no environment: the bundled Qt is found through RPATH and
+# usr/bin/qt.conf, so nothing like LD_LIBRARY_PATH leaks into the shells and
+# agents Cortland starts.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/cortland" "$@"

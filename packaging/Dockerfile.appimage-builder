@@ -1,0 +1,152 @@
+# Builder image for the Cortland AppImage (bin/build-appimage).
+# Base: Ubuntu 22.04 LTS (glibc 2.35), so the AppImage runs on Ubuntu 22.04+,
+# Debian 12+, Fedora 36+ and Arch.
+#
+# Holds everything the GUI build needs that Ubuntu 22.04 lacks or ships too
+# old: Qt 6.12 (Qt's official binaries via aqtinstall, bundled into the
+# AppImage), tree-sitter (static), toml++ (header-only), Zig (for
+# libghostty-vt), linuxdeploy + its Qt plugin, appimagetool and the static
+# type2 runtime (no libfuse2 needed on the user's machine).
+#
+# Every download is pinned by SHA-256. The AppImage tools are extracted here,
+# so the build needs no FUSE. CI caches the image on ghcr.io by this file's
+# hash, so a pinned "continuous" download is fetched once per Dockerfile
+# change, never per build.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    ccache \
+    curl \
+    file \
+    git \
+    patchelf \
+    pkg-config \
+    python3 \
+    python3-pip \
+    python3-venv \
+    squashfs-tools \
+    xz-utils \
+    zsync \
+    desktop-file-utils \
+    libgl1-mesa-dev \
+    libegl1-mesa-dev \
+    libglib2.0-0 \
+    libdbus-1-3 \
+    libfontconfig1 \
+    libfreetype6 \
+    libxkbcommon0 \
+    libxkbcommon-dev \
+    libxkbcommon-x11-0 \
+    libwayland-client0 \
+    libwayland-cursor0 \
+    libwayland-egl1 \
+    libx11-xcb1 \
+    libxcb-cursor0 \
+    libxcb-icccm4 \
+    libxcb-image0 \
+    libxcb-keysyms1 \
+    libxcb-randr0 \
+    libxcb-render-util0 \
+    libxcb-shape0 \
+    libxcb-sync1 \
+    libxcb-xfixes0 \
+    libxcb-xinerama0 \
+    libxcb-xinput0 \
+    libxcb-xkb1 \
+    libsm6 \
+    libice6 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Qt from Qt's own binaries (built on an older glibc than 2.35).
+ARG QT_VER=6.12.1
+ARG AQT_VER=3.3.0
+RUN set -eux; \
+    python3 -m venv /opt/aqt; \
+    /opt/aqt/bin/pip install --no-cache-dir "aqtinstall==${AQT_VER}"; \
+    /opt/aqt/bin/aqt install-qt linux desktop "${QT_VER}" linux_gcc_64 -m qtimageformats -O /opt/qt; \
+    rm -rf /opt/aqt /root/.cache; \
+    ln -s "/opt/qt/${QT_VER}/gcc_64" /opt/qt/current; \
+    # SQLite is the only SQL driver Cortland uses; the others need client
+    # libraries (Firebird, ODBC, ...) linuxdeploy's Qt plugin can't find.
+    find /opt/qt/current/plugins/sqldrivers -type f ! -name libqsqlite.so -delete; \
+    test -x /opt/qt/current/bin/qmake
+ENV PATH="/opt/qt/current/bin:${PATH}"
+
+# Header-only toml++ (src/config.cpp); same pin as the cortlandd builder.
+ARG TOMLPP_VER=3.4.0
+ARG TOMLPP_SHA256=6b5172ad4dd6519aec67b919181fa7a38a2234131e5b2afa232dfe444819783e
+RUN set -eux; \
+    mkdir -p /usr/local/include/toml++; \
+    curl -fsSL --retry 3 -o /usr/local/include/toml++/toml.hpp \
+      "https://raw.githubusercontent.com/marzer/tomlplusplus/v${TOMLPP_VER}/toml.hpp"; \
+    echo "${TOMLPP_SHA256}  /usr/local/include/toml++/toml.hpp" | sha256sum -c -
+
+# tree-sitter runtime, static only (no .so), so -ltree-sitter links it in.
+ARG TS_VER=0.26.13
+ARG TS_SHA256=ece24c3c5e2a76384075e830c7139b59fce8fb01e4ef8436fab08bbe10444c89
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSL --retry 3 -o ts.tar.gz "https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v${TS_VER}.tar.gz"; \
+    echo "${TS_SHA256}  ts.tar.gz" | sha256sum -c -; \
+    tar -xzf ts.tar.gz; \
+    cd "tree-sitter-${TS_VER}"; \
+    make -j"$(nproc)" libtree-sitter.a CFLAGS="-O2 -fPIC"; \
+    install -Dm644 libtree-sitter.a /usr/local/lib/libtree-sitter.a; \
+    mkdir -p /usr/local/include/tree_sitter; \
+    install -m644 lib/include/tree_sitter/api.h /usr/local/include/tree_sitter/api.h; \
+    cd /tmp; rm -rf ts.tar.gz "tree-sitter-${TS_VER}"
+
+# minisign (not packaged in 22.04) for bin/fetch-ghostty-vt's signature check.
+ARG MINISIGN_VER=0.12
+ARG MINISIGN_SHA256=9a599b48ba6eb7b1e80f12f36b94ceca7c00b7a5173c95c3efc88d9822957e73
+RUN set -eux; \
+    curl -fsSL --retry 3 -o /tmp/minisign.tar.gz "https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VER}/minisign-${MINISIGN_VER}-linux.tar.gz"; \
+    echo "${MINISIGN_SHA256}  /tmp/minisign.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/minisign.tar.gz -C /tmp minisign-linux/x86_64/minisign; \
+    install -m755 /tmp/minisign-linux/x86_64/minisign /usr/local/bin/minisign; \
+    rm -rf /tmp/minisign.tar.gz /tmp/minisign-linux
+
+# Zig, the version mise.toml pins, for bin/fetch-ghostty-vt.
+ARG ZIG_VER=0.17.1
+ARG ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+RUN set -eux; \
+    curl -fsSL --retry 3 -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz"; \
+    echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum -c -; \
+    mkdir -p /opt/zig; \
+    tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1; \
+    rm /tmp/zig.tar.xz; \
+    ln -s /opt/zig/zig /usr/local/bin/zig
+
+# linuxdeploy, its Qt plugin, appimagetool, and the static type2 runtime.
+ARG LINUXDEPLOY_URL=https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+ARG LINUXDEPLOY_SHA256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d
+ARG LINUXDEPLOY_QT_URL=https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+ARG LINUXDEPLOY_QT_SHA256=cfc1055b2b9dbc08412b579f20990b7b41a17b61beaa5847dc9477c96c9e9617
+ARG APPIMAGETOOL_URL=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+ARG APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+ARG RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+ARG RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+RUN set -eux; \
+    fetch() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
+    cd /tmp; \
+    for t in linuxdeploy linuxdeploy-plugin-qt appimagetool; do \
+      case "$t" in \
+        linuxdeploy) fetch t.AppImage "$LINUXDEPLOY_URL" "$LINUXDEPLOY_SHA256" ;; \
+        linuxdeploy-plugin-qt) fetch t.AppImage "$LINUXDEPLOY_QT_URL" "$LINUXDEPLOY_QT_SHA256" ;; \
+        appimagetool) fetch t.AppImage "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" ;; \
+      esac; \
+      chmod +x t.AppImage; \
+      ./t.AppImage --appimage-extract >/dev/null; \
+      mv squashfs-root "/opt/$t"; \
+      rm t.AppImage; \
+      printf '#!/bin/sh\nexec /opt/%s/AppRun "$@"\n' "$t" > "/usr/local/bin/$t"; \
+      chmod +x "/usr/local/bin/$t"; \
+    done; \
+    mkdir -p /opt/appimage; \
+    fetch /opt/appimage/runtime-x86_64 "$RUNTIME_URL" "$RUNTIME_SHA256"
+
+ENV LANG=C.UTF-8
