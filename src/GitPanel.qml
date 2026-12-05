@@ -284,6 +284,8 @@ Item {
     Item {
         id: prSection
         readonly property string st: prModel.state
+        // Checks and the send buttons only matter while the PR can still change.
+        readonly property bool prOpen: st === "pullRequest" && prModel.prState !== "closed" && prModel.prState !== "merged"
         readonly property bool shown: panel.hasRepository
                                       && (st === "missing" || st === "unauthenticated" || st === "none"
                                           || st === "pullRequest" || st === "error")
@@ -368,7 +370,7 @@ Item {
                 }
                 Text {
                     id: checksText
-                    visible: prModel.checks.length > 0
+                    visible: prSection.prOpen && prModel.checks.length > 0
                     textFormat: Text.StyledText
                     text: (prModel.passed > 0 ? "<font color='" + appTheme.success + "'>✓ " + prModel.passed + "</font>  " : "")
                           + (prModel.failed > 0 ? "<font color='" + appTheme.error + "'>✗ " + prModel.failed + "</font>  " : "")
@@ -376,17 +378,17 @@ Item {
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     HoverHandler { id: checksHover }
                     ToolTip.visible: checksHover.hovered
-                    ToolTip.text: prModel.checks.map(c => (c.state === "passed" ? "✓ " : c.state === "failed" ? "✗ "
+                    ToolTip.text: qsTr("✓ passed   ✗ failed   ● running") + "\n\n" + prModel.checks.map(c => (c.state === "passed" ? "✓ " : c.state === "failed" ? "✗ "
                                                           : c.state === "pending" ? "● " : "– ") + c.name).join("\n")
                 }
                 Text {
-                    visible: prModel.checks.length === 0
+                    visible: prSection.prOpen && prModel.checks.length === 0
                     text: qsTr("No checks")
                     color: appTheme.overlay0
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
                 }
                 Text {
-                    visible: prModel.reviewDecision.length > 0
+                    visible: prSection.prOpen && prModel.reviewDecision.length > 0
                     text: prModel.reviewDecision === "APPROVED" ? qsTr("Approved")
                           : prModel.reviewDecision === "CHANGES_REQUESTED" ? qsTr("Changes requested")
                           : qsTr("Review required")
@@ -396,14 +398,14 @@ Item {
                 }
             }
             SmallButton {
-                visible: prSection.st === "pullRequest" && prModel.failed > 0
+                visible: prSection.prOpen && prModel.failed > 0
                 width: parent.width
                 label: prModel.operation === "failures" ? qsTr("Fetching logs…") : qsTr("Send failures to agent")
                 enabled: prModel.operation.length === 0
                 onClicked: prModel.sendFailuresToAgent()
             }
             SmallButton {
-                visible: prSection.st === "pullRequest"
+                visible: prSection.prOpen
                 width: parent.width
                 label: prModel.operation === "reviews" ? qsTr("Fetching comments…") : qsTr("Send review comments to agent")
                 enabled: prModel.operation.length === 0

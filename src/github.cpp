@@ -648,7 +648,10 @@ void PullRequestModel::applySnapshot(const gh::Snapshot& s) {
 
 void PullRequestModel::schedulePoll(int previousPending) {
     // Only a PR with checks still running is worth polling, and only on screen.
-    if (!m_snapshot.pr || pending() == 0 || !m_panelVisible) {
+    // A closed or merged PR's leftover runs don't matter any more.
+    const bool open = m_snapshot.pr && m_snapshot.pr->displayState() != QLatin1String("closed")
+                      && m_snapshot.pr->displayState() != QLatin1String("merged");
+    if (!open || pending() == 0 || !m_panelVisible) {
         m_poll.stop();
         m_pollMs = kPollMs;
         return;
