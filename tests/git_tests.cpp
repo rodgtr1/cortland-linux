@@ -44,6 +44,8 @@
 #include "turncoordinator.h"
 #include "config.h"
 #include "verify.h"
+#include "sandbox.h"
+#include <QProcess>
 
 using git::FileStatus;
 using turns::AgentState;
@@ -272,6 +274,7 @@ struct VerifyRig {
     QStringList sent;  // "pane: text"
     QString clipboard;
     std::unique_ptr<VerifyModel> model;
+    QString bwrap;  // empty: no bubblewrap
     VerifyRig() {
         repo.write("a.txt", "a\n");
         repo.commitAll("init");
@@ -286,7 +289,7 @@ struct VerifyRig {
             },
             [this](const QString& text) { clipboard = text; },
             [] { return false; },
-            [] { return QString(); },
+            [this] { return bwrap; },
         });
     }
     QVariantMap state_() { return model->stateFor(repo.path); }
@@ -4667,6 +4670,71 @@ max_auto_rounds = 3
         QVERIFY(!rig.model->isRunning(rig.repo.path));
         QVERIFY(!reply.isEmpty());
         QVERIFY(!reply.value("ok").toBool());
+    }
+
+    // A real bwrap run with a sandboxed pane's own arguments: the check can
+    // write in the repository, but not outside it, and doesn't see what the
+    // sandbox hides from home.
+    void verifySandboxedChecksRunInThePaneSandbox() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+        {
+            QProcess probe;
+            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--", "true"});
+            if (!probe.waitForFinished(5000) || probe.exitCode() != 0) QSKIP("bwrap can't create a sandbox here");
+        }
+        VerifyRig rig;
+        QTemporaryDir homeDir;
+        const QString home = QFileInfo(homeDir.path()).canonicalFilePath();
+        QDir().mkpath(home + "/.ssh");
+        QFile key(home + "/.ssh/id_ed25519");
+        QVERIFY(key.open(QIODevice::WriteOnly));
+        key.write("SECRET-KEY\n");
+        key.close();
+        QTemporaryDir elsewhere;  // a host folder outside the workspace
+        const QString outsideTmp = QFileInfo(elsewhere.path()).canonicalFilePath() + "/escaped";
+        const QString outsideHome = home + "/escaped";
+
+        Sandbox::Options opts;
+        opts.workspaceRoot = rig.repo.path;
+        opts.workingDirectory = rig.repo.path;
+        opts.homeDir = home;
+        const QStringList paneArgs = Sandbox::buildArgs("claude", {}, opts);
+        rig.panes[0].sandboxed = true;
+        rig.panes[0].sandboxRoot = rig.repo.path;
+        rig.panes[0].sandboxArgs = paneArgs;
+        rig.bwrap = Sandbox::bwrapPath();
+        rig.global["commands"] = QVariantList{
+            QVariantMap{{"name", "inside"}, {"run", "echo made > made-in-sandbox.txt && cat made-in-sandbox.txt"}},
+            QVariantMap{{"name", "tmp"}, {"run", "mkdir -p " + QFileInfo(outsideTmp).path() + " && touch " + outsideTmp + " && ls " + outsideTmp}},
+            QVariantMap{{"name", "home"}, {"run", "touch " + outsideHome + "; ls " + outsideHome}},
+            QVariantMap{{"name", "ssh"}, {"run", "cat " + home + "/.ssh/id_ed25519"}},
+        };
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY2(finished.wait(15000), QJsonDocument::fromVariant(rig.state_()).toJson().constData());
+        const QVariantList checks = rig.state_().value("checks").toList();
+        QCOMPARE(checks.size(), 4);
+        auto check = [&](int i) { return checks[i].toMap(); };
+        // (1) Writes in the repository reach the host.
+        QVERIFY2(check(0).value("state").toString() == "passed", qPrintable(check(0).value("outputTail").toString()));
+        QCOMPARE(check(0).value("outputTail").toString(), QString("made"));
+        QVERIFY(QFile::exists(rig.repo.file("made-in-sandbox.txt")));
+        // (2) Nothing outside it does: /tmp and home are the sandbox's own
+        // empty tmpfs, gone when the check ends.
+        QCOMPARE(check(1).value("state").toString(), QString("passed"));  // ran, inside
+        QCOMPARE(check(2).value("state").toString(), QString("passed"));
+        QVERIFY(!QFile::exists(outsideTmp));
+        QVERIFY(!QFile::exists(outsideHome));
+        // The same command outside a sandbox does reach the host (the test
+        // tells the two apart).
+        QCOMPARE(QProcess::execute("sh", {"-c", "touch " + outsideTmp}), 0);
+        QVERIFY(QFile::exists(outsideTmp));
+        // (3) The key in home isn't there.
+        QCOMPARE(check(3).value("state").toString(), QString("failed"));
+        QVERIFY(!check(3).value("outputTail").toString().contains("SECRET-KEY"));
+        QVERIFY(check(3).value("outputTail").toString().contains("No such file"));
+        // The pane's own arguments were used, with the root as the directory.
+        QVERIFY(paneArgs.contains("--tmpfs"));
     }
 
     void verifyRemoteWindowsDontRun() {
