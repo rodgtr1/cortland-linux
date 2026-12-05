@@ -1,6 +1,7 @@
 #include "agentinstaller.h"
 
 #include "agenthooks.h"
+#include "portableruntime.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -137,6 +138,8 @@ bool AgentInstaller::installHelpers() {
     // This build's helpers: next to the app (packaged in /usr/bin) or in the
     // build tree's tools directory.
     QString source = m_helperSource;
+    // From the AppImage: the stable, static copies (see portableruntime.h).
+    if (source.isEmpty()) source = portableruntime::runtimeDirectory();
     if (source.isEmpty()) {
         const QString appDir = QCoreApplication::applicationDirPath();
         source = QFileInfo::exists(appDir + "/cortland-agent-status") ? appDir : appDir + "/tools";

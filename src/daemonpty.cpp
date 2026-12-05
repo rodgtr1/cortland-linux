@@ -1,5 +1,6 @@
 #include "daemonpty.h"
 
+#include "portableruntime.h"
 #include "ptyprocess.h"
 #include "remotetransport.h"
 
@@ -773,6 +774,12 @@ int DaemonPty::replayTimeoutMs() { return g_replayTimeoutMs.load(std::memory_ord
 QString DaemonPty::daemonBinaryPath() {
     const QString envBin = qEnvironmentVariable("CORTLAND_DAEMON_BIN");
     if (!envBin.isEmpty()) return QFileInfo(envBin).isExecutable() ? envBin : QString();
+    // From the AppImage (or its extracted tree): the daemon outlives the
+    // window, so it runs from the stable copy, never the bundle.
+    if (portableruntime::active()) {
+        const QString dir = portableruntime::runtimeDirectory();
+        if (!dir.isEmpty()) return dir + QStringLiteral("/cortlandd");
+    }
     const QString appDir = QCoreApplication::applicationDirPath();
     if (!appDir.isEmpty()) {
         const QString sibling = appDir + QStringLiteral("/cortlandd");

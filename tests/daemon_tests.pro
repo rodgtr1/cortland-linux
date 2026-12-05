@@ -18,6 +18,7 @@ HEADERS += \
     ../src/multiwindow.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
+    ../src/portableruntime.h \
     ../src/droppaths.h \
     ../src/ipcserver.h \
     ../src/panelaunch.h \
@@ -64,6 +65,7 @@ SOURCES += \
     ../src/daemoncontrolclient.cpp \
     ../src/multiwindow.cpp \
     ../src/daemonpty.cpp \
+    ../src/portableruntime.cpp \
     ../src/droppaths.cpp \
     ../src/ipcserver.cpp \
     ../src/panelaunch.cpp \

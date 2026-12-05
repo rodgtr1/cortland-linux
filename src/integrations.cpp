@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 
 #include "editor/editortext.h"
+#include "portableruntime.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -18,6 +19,15 @@
 Integrations::Integrations(const QString& home, const QString& ctlPath, QObject* parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_ctl(ctlPath),
       m_runsCommands(home.isEmpty()) {
+    // From the AppImage: the copy in ~/.local/bin (installed at startup), or
+    // the stable runtime's, never the bundle's, which is gone once it quits.
+    if (m_ctl.isEmpty() && portableruntime::active()) {
+        for (const QString& c : {m_home + "/.local/bin/cortland-ctl", portableruntime::currentDirectory() + "/cortland-ctl"})
+            if (QFileInfo(c).isExecutable()) {
+                m_ctl = c;
+                break;
+            }
+    }
     if (m_ctl.isEmpty()) {
         // Installed beside the app; in a development build, in build/tools.
         const QString dir = QCoreApplication::applicationDirPath();
