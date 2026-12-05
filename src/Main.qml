@@ -423,9 +423,17 @@ ApplicationWindow {
         const s = automation.headlessDescriptor(paneId)
         if (!s.sessionId) return
         if (automation.agentViewPane === paneId) closeAgentView(true)
+        s.title = workerTitle(paneId, s)
         // Its own id stays its own: the closing view's pane doesn't take it.
         openSessionTab(s, allPaneIds().filter(id => id !== paneId), true)
         scheduleSaveSession()
+    }
+
+    // A headless worker's tab title: its inbox row's ("t5vzc.1 impl"),
+    // else its own name, else the session's title.
+    function workerTitle(paneId, s) {
+        const row = automation.inboxModel.get(automation.inboxModel.indexOf(paneId))
+        return row.title || s.label || s.name || s.title || ""
     }
 
     // The agent view: a headless worker shown at full size in a tab of its
@@ -453,7 +461,8 @@ ApplicationWindow {
                                                : (currentGrid ? currentGrid.tabId : "")
         closeAgentView(true)
         agentViewReturnTab = back
-        agentViewLabel = s.label || s.name || ""
+        s.title = workerTitle(paneId, s)
+        agentViewLabel = s.title
         automation.agentViewPane = paneId
         agentViewTabId = paneLayout.newId()
         openSessionTab(s, allPaneIds().filter(id => id !== paneId), true, agentViewTabId)
