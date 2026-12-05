@@ -51,6 +51,10 @@ open an issue when you hit one.
   its part, and the task file under `.cortland/tasks/` logs their questions
   and reports. Workers can run with no pane at all (see [Agent
   inbox](#agent-inbox)), so a task can fan out as wide as the work needs.
+- **Checks after every turn.** List your project's test and lint commands and
+  Cortland runs them after each agent turn that changes files, shows the
+  results with the diff, and can hand failures back to the agent. See
+  [Checks](#checks).
 - **Pull requests.** Open a PR from the Git panel or the changes pane, watch
   its CI checks, and send failing logs or review comments back to the agent.
   Uses your `gh` login; see [Pull requests](#pull-requests).
@@ -155,6 +159,37 @@ can run with no pane, and the Agents panel tells you which ones need you.
 
 `Ctrl+Shift+A` opens the inbox with the keys in it (`↑`/`↓` to move). The
 macOS app doesn't have this yet.
+
+## Checks
+
+Put your project's checks in `.cortland/verify.toml`, or in `[verify]` in
+`~/.config/cortland/config.toml` for every repository:
+
+```toml
+commands = [
+  "cargo test",
+  { name = "lint", run = "cargo clippy -- -D warnings" },
+]
+```
+
+- **After every turn that changes files**, Cortland runs them one after
+  another in the repository (or worktree) root and shows each result: in the
+  changes pane, under Checks in the Git panel, and on the agent's row in the
+  Agents panel. Click a check to read its output. When everything passes it
+  folds to one green line.
+- **Send failures to agent** sends each failed command with its exit code and
+  the end of its output. Set `auto_send = true` to send them without asking,
+  at most `max_auto_rounds` times in a row (2 by default).
+- **Only your own file runs unasked.** A `verify.toml` you made on this
+  machine runs as it is. One that came with a clone or pull opens a dialog
+  listing its commands: **Allow once**, **Always allow for this repo**, or
+  **Don't run**. If the file changes, Cortland asks again.
+- **Sandboxed panes** run their checks inside the same sandbox.
+- **Agents can run them too:** `cortland-ctl verify --wait` prints the results
+  as JSON and exits 1 when a check fails.
+
+Each command has `timeout_seconds` (600 by default). Panes on a remote host
+don't run checks.
 
 ## Pull requests
 
