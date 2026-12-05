@@ -1269,7 +1269,10 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     client->setAttachedSessionId(sessionId);
     if (!winToken.isEmpty()) client->setWindowToken(winToken);
     // A session started with no pane has one now: it reopens like any other.
-    session->meta.remove(QStringLiteral("headless"));
+    // Not when the window only shows it for a while (the Agents inbox's
+    // agent view, keepHeadless): it stays headless, listed in the inbox and
+    // not reopened in a tab, once that view detaches.
+    if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) session->meta.remove(QStringLiteral("headless"));
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
     QByteArray replay;

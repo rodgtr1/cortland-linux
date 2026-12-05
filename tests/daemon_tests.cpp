@@ -3693,23 +3693,42 @@ private slots:
         for (const QVariant& v : reopen) QVERIFY(!panes.contains(v.toMap().value(QStringLiteral("paneId")).toString()));
         again.detach();
 
-        // Opening one in a pane (attaching to its session) makes it an
-        // ordinary session again.
         QString sid;
         for (auto it = snapSessions.begin(); it != snapSessions.end(); ++it)
             if (it.value().toObject().value(QStringLiteral("paneId")).toString() == panes[0]) sid = it.key();
         QVERIFY(!sid.isEmpty());
+        auto isHeadless = [&] {
+            QJsonArray listed;
+            if (!DaemonPty::listSessions(listed, sock)) return false;
+            for (const QJsonValue& v : listed)
+                if (v.toObject().value(QStringLiteral("sessionId")).toString() == sid)
+                    return v.toObject().value(QStringLiteral("meta")).toObject().value(QStringLiteral("headless")).toBool();
+            return false;
+        };
+
+        // The agent view attaches only to show it (keepHeadless): typing
+        // reaches the worker, and once the view detaches the session is
+        // still headless, so it stays in the inbox and out of the tabs.
+        {
+            DaemonPty viewer;
+            viewer.setKeepHeadless(true);
+            QVERIFY2(viewer.attach(sid, 100, 30, 0, 0), qPrintable(viewer.lastError()));
+            QVERIFY(isHeadless());
+            viewer.write(QByteArrayLiteral("from the view\n"));
+            QTRY_VERIFY_WITH_TIMEOUT(screen(workers[0]).contains(QStringLiteral("got:from the view")), 5000);
+        }
+        QVERIFY(isHeadless());
+        const QVariantList reopenAfterView =
+            store.reconcileOrphanSessions({}, sock, true).value(QStringLiteral("sessions")).toList();
+        for (const QVariant& v : reopenAfterView) QVERIFY(v.toMap().value(QStringLiteral("paneId")).toString() != panes[0]);
+
+        // Opening one in a pane (an attach without keepHeadless: the view's
+        // "Keep as tab") makes it an ordinary session again.
         {
             DaemonPty opener;
             QVERIFY2(opener.attach(sid, 80, 24, 0, 0), qPrintable(opener.lastError()));
         }
-        bool stillHeadless = true;
-        QJsonArray afterOpen;
-        QVERIFY(DaemonPty::listSessions(afterOpen, sock));
-        for (const QJsonValue& v : afterOpen)
-            if (v.toObject().value(QStringLiteral("sessionId")).toString() == sid)
-                stillHeadless = v.toObject().value(QStringLiteral("meta")).toObject().value(QStringLiteral("headless")).toBool();
-        QVERIFY(!stillHeadless);
+        QVERIFY(!isHeadless());
         leadPty.closeSession();
     }
 

@@ -92,6 +92,10 @@ class TerminalView : public QQuickItem {
     // Stable cortlandd session id for this pane, persisted in session.json so
     // a relaunch reattaches instead of starting a new shell.
     Q_PROPERTY(QString daemonSessionId READ daemonSessionId WRITE setDaemonSessionId NOTIFY daemonSessionIdChanged)
+    // Attaches to daemonSessionId only to show it for a while: a headless
+    // session stays headless (the Agents inbox's agent view). Set before
+    // the pane starts.
+    Q_PROPERTY(bool keepHeadless MEMBER m_keepHeadless NOTIFY keepHeadlessChanged)
     Q_PROPERTY(bool daemonBacked READ daemonBacked NOTIFY runningChanged)
     Q_PROPERTY(bool reattachedExited READ reattachedExited NOTIFY runningChanged)
     Q_PROPERTY(bool attachFailed READ attachFailed NOTIFY runningChanged)
@@ -303,6 +307,7 @@ signals:
     void tabIdChanged();
     void paneNameChanged();
     void daemonSessionIdChanged();
+    void keepHeadlessChanged();
     void sizeOverrideChanged();
     void shownRowsChanged();
     void agentStateChanged();
@@ -474,6 +479,7 @@ private:
     QString m_tabId;
     QString m_paneName;
     QString m_daemonSessionId;
+    bool m_keepHeadless = false;
     bool m_reattachedExited = false;
     bool m_attachFailed = false;
     bool m_scopedToSelf = false;

@@ -86,7 +86,7 @@ Immediately after connecting, the client sends `Hello` and waits for `HelloAck`:
 |---|---|---|---|
 | `Spawn` | `0x03` | C → S | UTF-8 JSON: `{sessionId?, program, args, cwd, env, replaceEnv?, cols, rows, pixelWidth, pixelHeight, scopedToSelf, replayCapacity?, meta?}` |
 | `Spawned` | `0x04` | S → C | UTF-8 JSON: `{ok, sessionId?, pid?, error?}` |
-| `Attach` | `0x05` | C → S | UTF-8 JSON: `{sessionId, cols, rows, pixelWidth, pixelHeight, replay?}` (`replay` defaults to `true`; `false` skips replay on transparent reconnect) |
+| `Attach` | `0x05` | C → S | UTF-8 JSON: `{sessionId, cols, rows, pixelWidth, pixelHeight, replay?, keepHeadless?}` (`replay` defaults to `true`; `false` skips replay on transparent reconnect. An attach clears a headless session's `meta.headless`, so it reopens like any other; `keepHeadless: true`, the Agents inbox's agent view, leaves it set) |
 | `Attached` | `0x06` | S → C | UTF-8 JSON: `{ok, sessionId?, pid?, exited?, exitCode?, replayBytes?, error?}` |
 | `Input` | `0x07` | C → S | Raw PTY input bytes |
 | `Output` | `0x08` | S → C | Raw PTY output bytes |

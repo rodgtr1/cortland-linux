@@ -79,6 +79,10 @@ public:
     void setServerPrepare(bool on) { m_serverPrepare = on; }
     void setServerSpawnOptions(const QJsonObject& opts) { m_serverSpawnOpts = opts; }
     void setWindowToken(const QString& token) { m_windowToken = token; }
+    // Attach (and reattach) without making a headless session an ordinary
+    // one: for a view that shows it only for a while (the agent view).
+    void setKeepHeadless(bool on) { m_keepHeadless = on; }
+    bool keepHeadless() const { return m_keepHeadless; }
     QString windowToken() const { return m_windowToken; }
     void setProtocolVersionForTest(uint32_t v) { m_protocolVersion = v; }
 
@@ -203,6 +207,7 @@ private:
     int m_lastPixelHeight = 0;
     QString m_sessionId;
     QString m_windowToken;
+    bool m_keepHeadless = false;
     QString m_lastError;
     QJsonObject m_spawnMeta;
     QJsonObject m_serverSpawnOpts;
