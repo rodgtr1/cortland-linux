@@ -51,6 +51,9 @@ open an issue when you hit one.
   its part, and the task file under `.cortland/tasks/` logs their questions
   and reports. Workers can run with no pane at all (see [Agent
   inbox](#agent-inbox)), so a task can fan out as wide as the work needs.
+- **Pull requests.** Open a PR from the Git panel or the changes pane, watch
+  its CI checks, and send failing logs or review comments back to the agent.
+  Uses your `gh` login; see [Pull requests](#pull-requests).
 - **Continue in Fresh Session** (right-click a tab): the agent writes a
   handoff file, and a new tab starts a fresh session of the same CLI that
   picks up from it. The original tab is left alone.
@@ -64,7 +67,7 @@ open an issue when you hit one.
   Agent and git settings that could run code later on your machine are
   read-only inside it. Needs `bwrap` (the `bubblewrap` package).
 - **The rest of an editor's sidebar.** Files (with git status), Search
-  (ripgrep), Git (stage, commit, push, pull), SSH hosts, quick open
+  (ripgrep), Git (stage, commit, push, pull, pull requests), SSH hosts, quick open
   (`Ctrl+Shift+O`), and a command palette (`Ctrl+Shift+P`) that also runs your
   tagged skills.
 - **A built-in editor, if you want one.** Off by default: files open in
@@ -152,6 +155,31 @@ can run with no pane, and the Agents panel tells you which ones need you.
 
 `Ctrl+Shift+A` opens the inbox with the keys in it (`↑`/`↓` to move). The
 macOS app doesn't have this yet.
+
+## Pull requests
+
+Cortland works with GitHub through the GitHub CLI, so there's nothing to log
+in to: install `gh` and run `gh auth login` once. Without it, the Git panel
+says so and nothing else changes.
+
+- **Open a PR.** On a branch other than the default, the Git panel's Pull
+  request section (and the changes pane's header) has **Open PR…**. The title
+  comes from your last commit and the description lists the branch's commits;
+  tick **Draft** if it isn't ready. A branch that hasn't been pushed is pushed
+  first. A PR opened anywhere else shows up too.
+- **Follow it.** The section shows the PR's number and title (click to open it
+  in the browser), whether it's open, draft, merged, or closed, its CI checks
+  (✓ passed, ✗ failed, ● running), and the review decision. Cortland checks
+  again while checks are running and the panel is open, less often the longer
+  they take, and stops once they finish or the PR closes.
+- **Hand it to the agent.** **Send failures to agent** sends each failed check
+  with its link and the end of its GitHub Actions log. **Send review comments
+  to agent** sends the reviews and the comments on specific lines. They go to
+  the agent working in that repository or worktree, or to the clipboard if
+  there isn't one.
+
+GitHub only for now. Panes on a remote host (`cortland --remote`) don't show
+the section, since `gh` runs on this machine.
 
 ## Install
 
