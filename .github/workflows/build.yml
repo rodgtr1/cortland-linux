@@ -3,7 +3,10 @@ name: Build and test
 on:
   push:
     branches: [main]
+    # A docs-only change can't break the build or the tests.
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
 
 jobs:
@@ -12,9 +15,12 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install base tools
-        run: pacman -Syu --noconfirm --needed git base-devel
+        run: pacman -Syu --noconfirm --needed git base-devel ccache
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The history back to the push's base, to see what it changed.
+          fetch-depth: 0
 
       - name: Install the PKGBUILD's dependencies
         # Read from the PKGBUILD so this list can't drift from what
@@ -29,6 +35,26 @@ jobs:
           path: third_party/download
           key: third-party-${{ hashFiles('bin/fetch-ghostty-vt', 'bin/fetch-tree-sitter-grammars', 'mise.toml') }}
 
+      # ccache keeps compiled objects between runs, so a push recompiles only
+      # what it changed (the app, each test suite and the helpers all compile
+      # the same sources). Arch's wrappers in /usr/lib/ccache/bin go first on
+      # PATH, so qmake's plain g++ is ccache.
+      - name: Cache compiled objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ccache
+          key: ccache-${{ github.sha }}
+          restore-keys: ccache-
+
+      - name: Set up ccache
+        run: |
+          echo "/usr/lib/ccache/bin" >> "$GITHUB_PATH"
+          echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESS=1" >> "$GITHUB_ENV"
+          ccache --zero-stats
+
       - name: Build
         run: bin/build
 
@@ -39,7 +65,31 @@ jobs:
           git config --global init.defaultBranch main
           bin/test
 
+      - name: Show ccache hits
+        if: always()
+        run: ccache --show-stats
+
+      # makepkg compiles everything again from a clean tree, so it runs only
+      # when the push could change how the package builds, and on manual runs.
+      - name: Did packaging change?
+        id: packaging
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          base="${BASE:-$BEFORE}"
+          if [ "$EVENT" = workflow_dispatch ] || [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if git diff --name-only "$base" HEAD | grep -qE '^(pkgbuild/|bin/(build|build-id|install|fetch-)|.*\.pr[oi]$|third_party/|mise\.toml$|\.github/workflows/build\.yml$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check the package builds
+        if: steps.packaging.outputs.changed == 'true'
         # makepkg refuses to run as root.
         run: |
           useradd -m builder
