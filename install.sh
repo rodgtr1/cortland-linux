@@ -20,6 +20,11 @@
 #   -h, --help        this help
 set -eu
 
+# Everything is inside main(), called on the last line: if a curl | sh
+# download is cut off, the shell sees an unfinished function and runs
+# nothing. (Not indented, so the heredocs' terminators stay at column 0.)
+main() {
+
 REPO="rodgtr1/cortland-linux"
 GITHUB="https://github.com/$REPO"
 RAW="https://raw.githubusercontent.com/$REPO"
@@ -287,3 +292,6 @@ elif is_arch && [ -z "$url" ]; then
 else
     install_appimage
 fi
+}
+
+main "$@"
