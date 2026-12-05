@@ -131,7 +131,12 @@ private slots:
     // Rounding is asked of hyprctl at start and when Hyprland's event socket
     // says the config reloaded, never on a timer.
     void themeFollowsHyprlandReloadsWithoutPolling() {
-        QTemporaryDir dir, bin;  // the fakes apart from the watched theme folder
+        QTemporaryDir root, bin;  // the fakes apart from the watched theme folder
+        // Theme watches its folder's parent too, so the folder gets a private
+        // one: a parent of /tmp would reload (and ask hyprctl again) whenever
+        // anything else touches /tmp, as other tests running at once do.
+        const QString themeDir = root.path() + "/current";
+        QVERIFY(QDir().mkpath(themeDir));
         const QString value = bin.path() + "/rounding", calls = bin.path() + "/calls";
         write(value, "4");
         const QString hyprctl = bin.path() + "/hyprctl";
@@ -152,7 +157,7 @@ private slots:
         QCOMPARE(::bind(server, reinterpret_cast<sockaddr*>(&addr), sizeof addr), 0);
         QCOMPARE(::listen(server, 4), 0);
 
-        Theme theme(dir.path(), nullptr, hyprctl, sock);
+        Theme theme(themeDir, nullptr, hyprctl, sock);
         QVERIFY(theme.followingHyprland());
         QTRY_COMPARE(theme.radius(), 4);
         const int client = ::accept(server, nullptr, nullptr);
