@@ -7,6 +7,7 @@
         <file alias="Sidebar.qml">Sidebar.qml</file>
         <file alias="WorktreesPanel.qml">WorktreesPanel.qml</file>
         <file alias="GitPanel.qml">GitPanel.qml</file>
+        <file alias="PullRequestDialog.qml">PullRequestDialog.qml</file>
         <file alias="FilesPanel.qml">FilesPanel.qml</file>
         <file alias="SearchPanel.qml">SearchPanel.qml</file>
         <file alias="FilterList.qml">FilterList.qml</file>
@@ -26,6 +27,8 @@
         <file alias="SessionsPanel.qml">SessionsPanel.qml</file>
         <file alias="EditorPane.qml">EditorPane.qml</file>
         <file alias="ThemedDialog.qml">ThemedDialog.qml</file>
+        <file alias="ThemedTextField.qml">ThemedTextField.qml</file>
+        <file alias="ThemedTextArea.qml">ThemedTextArea.qml</file>
         <file alias="VectorIcon.qml">VectorIcon.qml</file>
         <file alias="editor/queries/swift.scm">editor/queries/swift.scm</file>
         <file alias="editor/queries/go.scm">editor/queries/go.scm</file>

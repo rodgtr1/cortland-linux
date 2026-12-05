@@ -1,0 +1,8 @@
+{"number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN", "isDraft": false,
+"title": "Add PRs", "baseRefName": "main", "headRefName": "feature", "reviewDecision": "",
+"statusCheckRollup": [
+{"__typename": "CheckRun", "name": "build", "workflowName": "CI", "status": "COMPLETED",
+"conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/111/job/1"},
+{"__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "IN_PROGRESS",
+"conclusion": "", "detailsUrl": "https://github.com/o/r/actions/runs/111/job/2"},
+{"__typename": "StatusContext", "context": "netlify", "state": "SUCCESS", "targetUrl": "https://n"}]}

@@ -1,0 +1,70 @@
+{
+  "number": 7,
+  "url": "https://github.com/o/r/pull/7",
+  "state": "OPEN",
+  "isDraft": true,
+  "title": "Add PRs",
+  "baseRefName": "main",
+  "headRefName": "feature",
+  "reviewDecision": "CHANGES_REQUESTED",
+  "statusCheckRollup": [
+    {
+      "__typename": "CheckRun",
+      "name": "build",
+      "workflowName": "CI",
+      "status": "COMPLETED",
+      "conclusion": "FAILURE",
+      "detailsUrl": "https://github.com/o/r/actions/runs/111/job/1",
+      "startedAt": "2026-12-01T10:00:00Z"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "lint",
+      "workflowName": "CI",
+      "status": "COMPLETED",
+      "conclusion": "FAILURE",
+      "detailsUrl": "https://github.com/o/r/actions/runs/100/job/2",
+      "startedAt": "2026-12-01T09:00:00Z"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "lint",
+      "workflowName": "CI",
+      "status": "COMPLETED",
+      "conclusion": "SUCCESS",
+      "detailsUrl": "https://github.com/o/r/actions/runs/111/job/3",
+      "startedAt": "2026-12-01T10:00:00Z"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "test",
+      "workflowName": "CI",
+      "status": "IN_PROGRESS",
+      "conclusion": "",
+      "detailsUrl": "https://github.com/o/r/actions/runs/111/job/4",
+      "startedAt": "2026-12-01T10:00:00Z"
+    },
+    {
+      "__typename": "CheckRun",
+      "name": "docs",
+      "workflowName": "CI",
+      "status": "COMPLETED",
+      "conclusion": "SKIPPED",
+      "detailsUrl": "",
+      "startedAt": "2026-12-01T10:00:00Z"
+    },
+    {
+      "__typename": "StatusContext",
+      "context": "ci/circleci",
+      "state": "ERROR",
+      "targetUrl": "https://circleci.com/gh/o/r/77",
+      "startedAt": "2026-12-01T10:00:00Z"
+    },
+    {
+      "__typename": "StatusContext",
+      "context": "netlify",
+      "state": "SUCCESS",
+      "targetUrl": "https://app.netlify.com/x"
+    }
+  ]
+}

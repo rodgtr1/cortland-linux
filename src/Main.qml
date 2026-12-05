@@ -895,6 +895,12 @@ ApplicationWindow {
                 onPanelClicked: (id) => win.railClicked(id)
             }
 
+            // Where Send failures / review comments to agent goes first.
+            Binding {
+                target: prModel
+                property: "focusedPane"
+                value: win.currentGrid ? win.currentGrid.activePane : ""
+            }
             Sidebar {
                 id: sidebar
                 visible: win.sidebarVisible
@@ -1390,7 +1396,7 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap
                 opacity: 0.7
             }
-            TextField {
+            ThemedTextField {
                 id: paneRenameField
                 width: parent.width
                 placeholderText: qsTr("e.g. reviewer")
@@ -1428,7 +1434,7 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap
                 opacity: 0.7
             }
-            TextField {
+            ThemedTextField {
                 id: renameField
                 width: parent.width
                 onAccepted: renameDialog.accept()

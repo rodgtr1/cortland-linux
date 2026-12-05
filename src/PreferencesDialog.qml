@@ -223,16 +223,13 @@ Dialog {
         }
         fallback: ""
     }
-    component NumberField: TextField {
+    component NumberField: ThemedTextField {
         id: nf
         property string section
         property string key
         property int fallback
         property int minimum: 0
         Layout.preferredWidth: 100
-        implicitHeight: 38
-        topPadding: 8
-        bottomPadding: 8
         horizontalAlignment: TextInput.AlignRight
         validator: IntValidator { bottom: nf.minimum }
         text: String(dialog.num(section, key, fallback))
@@ -244,14 +241,11 @@ Dialog {
             }
         }
     }
-    component GlobField: TextField {
+    component GlobField: ThemedTextField {
         id: gf
         property string section
         property string key
         Layout.fillWidth: true
-        implicitHeight: 38
-        topPadding: 8
-        bottomPadding: 8
         text: dialog.list(section, key)
         onEditingFinished: config.setStringList(section, key, dialog.splitList(text))
         Connections {

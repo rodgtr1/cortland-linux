@@ -31,6 +31,7 @@
 #include "gitdiff.h"
 #include "gitpanelmodel.h"
 #include "gitservice.h"
+#include "github.h"
 #include "gitwatch.h"
 #include "links.h"
 #include "mergeconflicts.h"
@@ -242,6 +243,12 @@ void seedChanges(const Repo& r) {
     r.write("c.txt", "c\n");
     r.write(".gitignore", "*.log\n");
     r.commitAll("initial");
+}
+
+// A file from tests/fixtures/gh.
+QByteArray ghFixture(const QString& name) {
+    QFile f(QString(GH_FIXTURES) + '/' + name);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
 }
 
 } // namespace
@@ -3901,6 +3908,350 @@ private slots:
         ChangesModel outsideRepo;
         QCOMPARE(outsideRepo.message(), QStringLiteral("git isn't installed on devbox"));
         QCOMPARE(backend.gitCalls.load(), 0);
+    }
+
+    // MARK: - GitHub pull requests (gh)
+
+    void ghMapsCheckRunAndStatusStates() {
+        using gh::CheckState;
+        QCOMPARE(gh::checkRunState("COMPLETED", "SUCCESS"), CheckState::Passed);
+        QCOMPARE(gh::checkRunState("COMPLETED", "FAILURE"), CheckState::Failed);
+        QCOMPARE(gh::checkRunState("COMPLETED", "CANCELLED"), CheckState::Failed);
+        QCOMPARE(gh::checkRunState("COMPLETED", "TIMED_OUT"), CheckState::Failed);
+        QCOMPARE(gh::checkRunState("COMPLETED", "ACTION_REQUIRED"), CheckState::Failed);
+        QCOMPARE(gh::checkRunState("COMPLETED", "STARTUP_FAILURE"), CheckState::Failed);
+        QCOMPARE(gh::checkRunState("COMPLETED", "SKIPPED"), CheckState::Skipped);
+        QCOMPARE(gh::checkRunState("COMPLETED", "NEUTRAL"), CheckState::Skipped);
+        QCOMPARE(gh::checkRunState("IN_PROGRESS", ""), CheckState::Pending);
+        QCOMPARE(gh::checkRunState("QUEUED", ""), CheckState::Pending);
+        QCOMPARE(gh::checkRunState("WAITING", ""), CheckState::Pending);
+        QCOMPARE(gh::statusContextState("SUCCESS"), CheckState::Passed);
+        QCOMPARE(gh::statusContextState("FAILURE"), CheckState::Failed);
+        QCOMPARE(gh::statusContextState("ERROR"), CheckState::Failed);
+        QCOMPARE(gh::statusContextState("PENDING"), CheckState::Pending);
+        QCOMPARE(gh::statusContextState("EXPECTED"), CheckState::Pending);
+    }
+
+    void ghReadsRunIdFromDetailsUrl() {
+        QCOMPARE(gh::runIdFromUrl("https://github.com/o/r/actions/runs/123456789/job/987654321"), qint64(123456789));
+        QCOMPARE(gh::runIdFromUrl("https://github.com/o/r/actions/runs/42"), qint64(42));
+        // A check run's own page and other CI services have no Actions run.
+        QCOMPARE(gh::runIdFromUrl("https://github.com/o/r/runs/555"), qint64(0));
+        QCOMPARE(gh::runIdFromUrl("https://circleci.com/gh/o/r/77"), qint64(0));
+        QCOMPARE(gh::runIdFromUrl(""), qint64(0));
+    }
+
+    void ghParsesPullRequestWithMixedRollup() {
+        const QByteArray json = ghFixture("pr-mixed.json");
+        const auto pr = gh::parsePullRequest(json);
+        QVERIFY(pr);
+        QCOMPARE(pr->number, 7);
+        QCOMPARE(pr->title, QString("Add PRs"));
+        QCOMPARE(pr->base, QString("main"));
+        QCOMPARE(pr->head, QString("feature"));
+        QCOMPARE(pr->reviewDecision, QString("CHANGES_REQUESTED"));
+        QCOMPARE(pr->displayState(), QString("draft"));
+        // The lint re-run replaced the older failure.
+        QCOMPARE(pr->checks.size(), 6);
+        QCOMPARE(pr->count(gh::CheckState::Passed), 2);
+        QCOMPARE(pr->count(gh::CheckState::Failed), 2);
+        QCOMPARE(pr->count(gh::CheckState::Pending), 1);
+        QCOMPARE(pr->count(gh::CheckState::Skipped), 1);
+        QCOMPARE(pr->checks[0].runId, qint64(111));
+        QCOMPARE(pr->checks[0].workflow, QString("CI"));
+        QCOMPARE(pr->checks[4].name, QString("ci/circleci"));
+        QCOMPARE(pr->checks[4].url, QString("https://circleci.com/gh/o/r/77"));
+        QCOMPARE(pr->checks[4].runId, qint64(0));
+
+        auto merged = gh::parsePullRequest("{\"number\": 1, \"state\": \"MERGED\", \"isDraft\": false}");
+        QCOMPARE(merged->displayState(), QString("merged"));
+        QVERIFY(merged->checks.isEmpty());
+        QCOMPARE(gh::parsePullRequest("{\"number\": 2, \"state\": \"OPEN\"}")->displayState(), QString("open"));
+        QVERIFY(!gh::parsePullRequest("not json"));
+        QVERIFY(!gh::parsePullRequest("[]"));
+    }
+
+    void ghParsesRepoReviewsAndCreateOutput() {
+        const auto repo = gh::parseRepoInfo(
+            ghFixture("repo-trunk.json"));
+        QVERIFY(repo);
+        QCOMPARE(repo->defaultBranch, QString("trunk"));
+        QCOMPARE(repo->nameWithOwner, QString("o/r"));
+        QVERIFY(!gh::parseRepoInfo("{}"));
+
+        const QByteArray top = ghFixture("reviews-top.json");
+        const auto reviews = gh::parseReviews(top);
+        QCOMPARE(reviews.size(), 2);
+        QCOMPARE(reviews[0].author, QString("alice"));
+        QCOMPARE(reviews[0].state, QString("CHANGES_REQUESTED"));
+        QCOMPARE(gh::parseComments(top).size(), 1);
+        const auto inl = gh::parseInlineComments(ghFixture("inline-two.json"));
+        QCOMPARE(inl.size(), 2);
+        QCOMPARE(inl[0].line, 12);
+        QVERIFY(!inl[0].outdated);
+        QCOMPARE(inl[1].line, 5);
+        QVERIFY(inl[1].outdated);
+
+        QCOMPARE(gh::urlFromCreateOutput("\nCreating pull request for feature into main in o/r\n\n"
+                                         "https://github.com/o/r/pull/8\n"),
+                 QString("https://github.com/o/r/pull/8"));
+        QCOMPARE(gh::urlFromCreateOutput("nothing"), QString());
+        QVERIFY(gh::isNoPullRequest("no pull requests found for branch \"feature\"\n"));
+        QVERIFY(!gh::isNoPullRequest("HTTP 502"));
+        QVERIFY(gh::isAuthFailure("To get started with GitHub CLI, please run:  gh auth login"));
+        QVERIFY(!gh::isAuthFailure("no pull requests found"));
+    }
+
+    void ghTidiesFailedLogTail() {
+        QString log;
+        log += "build\tSet up job\t2026-12-01T10:00:00.1234567Z Starting\n";
+        for (int i = 1; i <= 10; ++i)
+            log += QString("build\tRun tests\t2026-12-01T10:00:0%1.0000000Z \x1b[31mline %2\x1b[0m\n").arg(i % 10).arg(i);
+        const QString all = gh::tidyFailedLog(log, 0);
+        QVERIFY(all.startsWith("[build / Set up job]\nStarting\n[build / Run tests]\nline 1\n"));
+        QVERIFY(!all.contains("\x1b"));
+        QVERIFY(!all.contains("2026-12-01"));
+        const QString tail = gh::tidyFailedLog(log, 3);
+        QCOMPARE(tail, QString("line 8\nline 9\nline 10"));
+        // Output that is not in gh's column format passes through.
+        QCOMPARE(gh::tidyFailedLog("plain\ntext\n\n", 10), QString("plain\ntext"));
+    }
+
+    void ghBuildsFailureAndReviewPrompts() {
+        gh::PullRequest pr;
+        pr.number = 7;
+        pr.title = "Add PRs";
+        pr.url = "https://github.com/o/r/pull/7";
+        pr.checks = {{"build", "CI", gh::CheckState::Failed, "https://github.com/o/r/actions/runs/111/job/1", 111, {}},
+                     {"lint", "CI", gh::CheckState::Passed, "https://x", 111, {}},
+                     {"ci/circleci", "", gh::CheckState::Failed, "https://circleci.com/gh/o/r/77", 0, {}}};
+        const QString p = gh::failurePrompt(pr, {{"build (CI)", 111, "[build / Run tests]\nexpected 1, got 2"}});
+        QVERIFY(p.startsWith("CI checks failed on pull request #7 \"Add PRs\" (https://github.com/o/r/pull/7)."));
+        QVERIFY(p.contains("- build (CI): https://github.com/o/r/actions/runs/111/job/1"));
+        QVERIFY(p.contains("- ci/circleci: https://circleci.com/gh/o/r/77"));
+        QVERIFY(!p.contains("- lint"));
+        QVERIFY(p.contains("build (CI) (run 111)"));
+        QVERIFY(p.contains("expected 1, got 2"));
+
+        QVERIFY(gh::reviewPrompt(pr, {{"bob", "APPROVED", ""}}, {}, {}).isEmpty());
+        const QString r = gh::reviewPrompt(pr, {{"alice", "CHANGES_REQUESTED", "Needs tests."}, {"bob", "APPROVED", ""}},
+                                           {{"carol", "Can you rename it?"}},
+                                           {{"alice", "src/b.cpp", 3, false, "Typo"},
+                                            {"alice", "src/a.cpp", 12, false, "Off by one"},
+                                            {"bob", "src/a.cpp", 5, true, "Old note"}});
+        QVERIFY(r.startsWith("Review feedback on pull request #7"));
+        QVERIFY(r.contains("- alice (changes requested):\n  Needs tests."));
+        QVERIFY(!r.contains("bob (approved)"));
+        QVERIFY(r.contains("- carol:\n  Can you rename it?"));
+        // Inline comments by path, then line.
+        const int a5 = r.indexOf("src/a.cpp:5 (bob, outdated)");
+        const int a12 = r.indexOf("src/a.cpp:12 (alice)");
+        const int b3 = r.indexOf("src/b.cpp:3 (alice)");
+        QVERIFY(a5 > 0 && a5 < a12 && a12 < b3);
+    }
+
+    void ghPicksAgentPaneAndDraft() {
+        const QList<reviewcomments::AgentPane> panes{
+            {"shell", "Shell", "/repo", false},
+            {"other", "Opus · other", "/elsewhere", true},
+            {"a1", "Opus · repo", "/repo/sub", true},
+            {"a2", "Sonnet · repo", "/repo", true},
+        };
+        QCOMPARE(gh::pickAgentPane(panes, "/repo", "a2"), QString("a2"));
+        QCOMPARE(gh::pickAgentPane(panes, "/repo", "shell"), QString("a1"));
+        QCOMPARE(gh::pickAgentPane(panes, "/repo", ""), QString("a1"));
+        QCOMPARE(gh::pickAgentPane(panes, "/rep", "a1"), QString());
+        QCOMPARE(gh::pickAgentPane(panes, "/nowhere", "other"), QString());
+
+        auto d = gh::draftFrom({}, "feature/x");
+        QCOMPARE(d.title, QString("feature/x"));
+        QVERIFY(d.body.isEmpty());
+        d = gh::draftFrom({"Only commit"}, "b");
+        QCOMPARE(d.title, QString("Only commit"));
+        QVERIFY(d.body.isEmpty());
+        d = gh::draftFrom({"First", "Second"}, "b");
+        QCOMPARE(d.title, QString("Second"));
+        QCOMPARE(d.body, QString("- First\n- Second"));
+    }
+
+    // The process paths against a fake `gh` on PATH, from a linked worktree:
+    // gh must run with the worktree as its directory (the branch it sees).
+    void ghModelDrivesFakeGhFromWorktree() {
+        QTemporaryDir fakes;
+        const QString fdir = QFileInfo(fakes.path()).canonicalFilePath();
+        // The fake gh and its answers: tests/fixtures/gh.
+        for (const QString& name : QDir(GH_FIXTURES).entryList(QDir::Files))
+            QVERIFY(QFile::copy(QString(GH_FIXTURES) + '/' + name, fdir + '/' + name));
+        QFile::setPermissions(fdir + "/gh", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        // Keep PATH (and the fake's directory) until the test ends: the
+        // background gh calls look the name up when they start.
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", (fdir + ":/usr/bin:/bin").toUtf8());
+        qputenv("FAKE_GH_DIR", fdir.toUtf8());
+        const auto restore = qScopeGuard([oldPath] {
+            qputenv("PATH", oldPath);
+            qunsetenv("FAKE_GH_DIR");
+        });
+
+        // origin (bare) <- main repo; the PR branch lives in a linked worktree.
+        Repo origin(false);
+        Repo::gitIn(origin.path, {"init", "-q", "--bare", "-b", "main"});
+        Repo repo;
+        repo.write("a.txt", "a\n");
+        repo.commitAll("initial");
+        repo.git({"remote", "add", "origin", origin.path});
+        repo.git({"push", "-q", "-u", "origin", "main"});
+        QTemporaryDir wtParent;
+        const QString wt = QFileInfo(wtParent.path()).canonicalFilePath() + "/wt";
+        repo.git({"worktree", "add", "-q", "-b", "feature", wt});
+        Repo::gitIn(wt, {"commit", "-q", "--allow-empty", "-m", "First change"});
+        Repo::gitIn(wt, {"commit", "-q", "--allow-empty", "-m", "Second change"});
+
+        QStringList sent;
+        QString sentTo;
+        QString clipboard;
+        bool noAgents = false;
+        PullRequestModel model;
+        model.setEnvironment({
+            [&] {
+                if (noAgents) return QList<reviewcomments::AgentPane>{};
+                return QList<reviewcomments::AgentPane>{{"shell", "Shell", wt, false},
+                                                        {"main-agent", "Opus · main", repo.path, true},
+                                                        {"wt-agent", "Opus · wt", wt + "/src", true}};
+            },
+            [&](const QString& pane, const QString& text) {
+                sentTo = pane;
+                sent << text;
+                return true;
+            },
+            [&](const QString& text) { clipboard = text; },
+            [](const QString&) {},
+        });
+        QSignalSpy refreshed(&model, &PullRequestModel::refreshed);
+        model.setRepository(wt, "feature");
+        QCOMPARE(refreshed.count(), 0);  // hidden: only marked stale
+        model.setPanelVisible(true);
+        QVERIFY(refreshed.wait(10000));
+        QCOMPARE(model.state(), QString("pullRequest"));
+        QCOMPARE(model.number(), 7);
+        QCOMPARE(model.failed(), 1);
+        QCOMPARE(model.pending(), 1);
+        QCOMPARE(model.passed(), 1);
+        QCOMPARE(model.defaultBranch(), QString("main"));
+        // Checks are pending and the panel shows: polling, from 30 s.
+        QVERIFY(model.polling());
+        QCOMPARE(model.pollIntervalMs(), 2 * PullRequestModel::kPollMs);
+        model.setPanelVisible(false);
+        QVERIFY(!model.polling());
+
+        auto log = [&] {
+            QFile f(fdir + "/log");
+            (void)f.open(QIODevice::ReadOnly);
+            return QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+        };
+        // Every gh call that depends on the repository ran in the worktree.
+        for (const QString& line : log()) {
+            if (line.endsWith("|auth status")) continue;
+            QCOMPARE(line.section('|', 0, 0), wt);
+        }
+        QVERIFY(log().contains(wt + "|pr view --json number,url,state,isDraft,title,baseRefName,headRefName,"
+                                    "reviewDecision,statusCheckRollup"));
+
+        // Send failures: the failed check, its log tail, to the worktree's agent.
+        QSignalSpy handed(&model, &PullRequestModel::handedOff);
+        model.setFocusedPane("main-agent");  // not in this worktree
+        model.sendFailuresToAgent();
+        QVERIFY(handed.wait(10000));
+        QCOMPARE(sentTo, QString("wt-agent"));
+        QVERIFY(sent.last().contains("- build (CI): https://github.com/o/r/actions/runs/111/job/1"));
+        QVERIFY(sent.last().contains("FAIL: widget_test expected 3"));
+        QVERIFY(handed.last().at(0).toString().contains("Opus · wt"));
+
+        model.sendReviewCommentsToAgent();
+        QVERIFY(handed.wait(10000));
+        QVERIFY(sent.last().contains("Rename foo."));
+        QVERIFY(sent.last().contains("src/a.cpp:4 (alice):\n  Off by one"));
+
+        // No agent in the worktree: the prompt goes to the clipboard instead.
+        noAgents = true;
+        const int sentBefore = sent.size();
+        model.sendFailuresToAgent();
+        QVERIFY(handed.wait(10000));
+        QCOMPARE(sent.size(), sentBefore);
+        QVERIFY(clipboard.contains("FAIL: widget_test expected 3"));
+        QVERIFY(handed.last().at(0).toString().contains("clipboard"));
+        noAgents = false;
+
+        // Open PR: the draft from the branch's commits, then create, which
+        // pushes the upstream-less branch first.
+        QSignalSpy draft(&model, &PullRequestModel::createDraftReady);
+        model.prepareCreate();
+        QVERIFY(draft.wait(10000));
+        QCOMPARE(draft.last().at(0).toString(), QString("Second change"));
+        QCOMPARE(draft.last().at(1).toString(), QString("- First change\n- Second change"));
+        QSignalSpy created(&model, &PullRequestModel::created);
+        QSignalSpy createFailed(&model, &PullRequestModel::createFailed);
+        model.create("My PR", "Body text", true);
+        QVERIFY(created.wait(20000));
+        QCOMPARE(createFailed.count(), 0);
+        QCOMPARE(created.last().at(0).toString(), QString("https://github.com/o/r/pull/8"));
+        QVERIFY(log().contains(wt + "|pr create --head feature --title My PR --body Body text --base main --draft"));
+        QVERIFY(Repo::gitIn(origin.path, {"branch", "--list", "feature"}).contains("feature"));
+
+        // No PR for the branch: Open PR, no error, and no polling.
+        QFile mode(fdir + "/mode");
+        QVERIFY(mode.open(QIODevice::WriteOnly));
+        mode.write("nopr");
+        mode.close();
+        refreshed.clear();
+        model.setPanelVisible(true);
+        model.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(!model.loading() && refreshed.count() > 0, 10000);
+        QCOMPARE(model.state(), QString("none"));
+        QVERIFY(model.error().isEmpty());
+        QVERIFY(!model.polling());
+
+        // Logged out: the hint, nothing else.
+        QVERIFY(mode.open(QIODevice::WriteOnly));
+        mode.write("unauthed");
+        mode.close();
+        refreshed.clear();
+        model.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(!model.loading() && refreshed.count() > 0, 10000);
+        QCOMPARE(model.state(), QString("unauthenticated"));
+        QCOMPARE(model.hint(), QString("Run gh auth login to open PRs"));
+        QVERIFY(model.error().isEmpty());
+
+        // After `gh auth login`, the next refresh re-checks and recovers.
+        QVERIFY(mode.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        mode.close();
+        refreshed.clear();
+        model.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(!model.loading() && refreshed.count() > 0, 10000);
+        QCOMPARE(model.state(), QString("pullRequest"));
+
+        // gh not installed.
+        qputenv("PATH", "/nonexistent-bin");
+        refreshed.clear();
+        model.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(!model.loading() && refreshed.count() > 0, 10000);
+        QCOMPARE(model.state(), QString("missing"));
+        QCOMPARE(model.hint(), QString("Install the GitHub CLI (gh) to open PRs"));
+    }
+
+    void ghModelHiddenWithoutRepositoryOrBranch() {
+        PullRequestModel model;
+        QSignalSpy refreshed(&model, &PullRequestModel::refreshed);
+        model.setPanelVisible(true);
+        QCOMPARE(model.state(), QString("hidden"));
+        model.refresh();
+        QVERIFY(!model.loading());
+        model.setRepository("/repo", "(abc1234)");  // detached HEAD
+        QCOMPARE(model.state(), QString("hidden"));
+        QVERIFY(!model.loading());
+        QCOMPARE(refreshed.count(), 0);
+        QVERIFY(model.hint().isEmpty());
     }
 };
 
