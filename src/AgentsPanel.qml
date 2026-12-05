@@ -7,11 +7,12 @@ import QtQuick.Controls
 // workers sit under their lead, indented on a thin tree line in compact rows
 // named for the worker; a group ranks by its most urgent member. A row shows
 // its name, a live one-line status, the task (on the lead), repo and branch,
-// what it last said, cost and time running; a hollow dot marks a worker with
-// no pane. A click or Enter brings the agent into the
-// main area at full size: its pane, or for a headless worker the agent view
-// (Main.qml), which detaches again when you leave it; Ctrl+Enter keeps a
-// headless worker in a tab of its own. A session total sits at the bottom.
+// what it last said, cost, turns and time running, the files its last turn
+// changed (a link to them) and a context bar; a worker row keeps only a thin
+// context bar of those. A hollow dot marks a worker with no pane. A click or
+// Enter brings the agent into the main area at full size: its pane, or for a
+// headless worker the agent view (Main.qml), which detaches again when you
+// leave it; Ctrl+Enter keeps a headless worker in a tab of its own. A session total sits at the bottom.
 Rectangle {
     id: panel
     color: appTheme.mantle
@@ -27,6 +28,11 @@ Rectangle {
         if (bucket === "done") return appTheme.accent
         if (bucket === "working") return appTheme.warning
         return appTheme.overlay0
+    }
+    function contextColor(fraction) {
+        if (fraction < 0.6) return appTheme.success
+        if (fraction < 0.85) return appTheme.warning
+        return appTheme.error
     }
 
     // A row with a pane goes to it; a headless one shows in the agent view,
@@ -359,8 +365,13 @@ Rectangle {
                                                     .filter(t => t.length > 0).join(" ⎇ ")
                     visible: text.length > 0
                     width: parent.width
+                    // Turns so far follow the cost, except on a compact worker row.
+                    readonly property string usage: [rowItem.row.cost || "",
+                                                     rowItem.nested || rowItem.row.turns === undefined
+                                                         ? "" : rowItem.row.turns + "t"]
+                                                    .filter(t => t.length > 0).join(" · ")
                     text: [rowItem.nested ? (rowItem.row.branch ? "⎇ " + rowItem.row.branch : "") : where,
-                           rowItem.row.cost || ""].filter(t => t.length > 0).join("  ·  ")
+                           usage].filter(t => t.length > 0).join("  ·  ")
                     color: appTheme.subtext0
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.features: { "tnum": 1 }
@@ -375,6 +386,54 @@ Rectangle {
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.italic: true
                     elide: Text.ElideRight
+                }
+                // "N files changed" by its agent this turn: opens the turn.
+                // Not on a compact worker row.
+                Text {
+                    id: filesLine
+                    readonly property var files: rowItem.nested || rowItem.row.headless
+                                                 ? ({ count: 0 })
+                                                 : (turnTracker.changedFilesTick,
+                                                    turnTracker.rowFiles([rowItem.paneId]))
+                    visible: files.count > 0
+                    width: parent.width
+                    text: files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count)
+                    color: filesHover.hovered ? appTheme.accent : appTheme.overlay0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.features: { "tnum": 1 }
+                    elide: Text.ElideRight
+                    HoverHandler { id: filesHover; cursorShape: Qt.PointingHandCursor }
+                    // Takes the tap, so the row's own handler doesn't fire too.
+                    TapHandler {
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: win.openChanges(filesLine.files.repositoryRoot,
+                                                  { followedPane: filesLine.files.paneId })
+                    }
+                }
+                // How full the context window is; a thin bar on a worker row.
+                Item {
+                    id: contextBar
+                    visible: rowItem.row.contextFraction !== undefined
+                    readonly property real fraction: rowItem.row.contextFraction || 0
+                    width: parent.width - 2
+                    height: rowItem.nested ? 4 : 9
+                    Rectangle {
+                        y: rowItem.nested ? 2 : 5
+                        width: parent.width
+                        height: rowItem.nested ? 2 : 4
+                        radius: height / 2
+                        color: Qt.rgba(appTheme.surface1.r, appTheme.surface1.g, appTheme.surface1.b, 0.6)
+                        Rectangle {
+                            width: parent.width * Math.max(0.02, contextBar.fraction)
+                            height: parent.height
+                            radius: height / 2
+                            color: panel.contextColor(contextBar.fraction)
+                        }
+                    }
+                    HoverHandler { id: barHover }
+                    ToolTip.visible: barHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: rowItem.row.contextTooltip || ""
                 }
             }
         }

@@ -5403,6 +5403,75 @@ private slots:
         QVERIFY(!automation.isHeadless("headless-10"));
     }
 
+    // A row carries its agent's usage for the panel: model and cost, turns,
+    // and how full its context window is (the bar and its tooltip), from the
+    // snapshot's telemetry and from live telemetry events, by pane id.
+    void inboxRowsCarryContextAndTurns() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tctx1";
+        task.title = "context";
+        task.leadPane = "h-lead";
+        task.workers << taskboard::Worker{"tctx1.1", "h-w1", "impl", "part", {}, "claude", "working"};
+        task.nextWorker = 2;
+        telemetry::TranscriptUsage u;
+        u.model = QStringLiteral("claude-opus-4-6");
+        u.inputTokens = 1000;
+        u.outputTokens = 200;
+        u.assistantResponses = 4;
+        u.userPrompts = 3;
+        u.contextTokens = 50000;
+        u.reportedContextWindow = 200000;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        auto session = [&](const QString& pane, bool withTelemetry) {
+            QJsonObject s{{"paneId", pane},
+                          {"state", "working"},
+                          {"changedAtMs", nowMs},
+                          {"headless", true},
+                          {"meta", QJsonObject{{"paneId", pane}, {"cwd", "/tmp/repo"}, {"argv", QJsonArray{"claude"}}}}};
+            if (withTelemetry) s["telemetry"] = u.toJson();
+            return s;
+        };
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s-lead", session("h-lead", true)},
+                                                                 {"s-w1", session("h-w1", false)}}},
+                                        {"tasks", QJsonArray{taskboard::toJson(task)}},
+                                        {"parentOf", QJsonObject{}}});
+        auto byPane = [&] {
+            QHash<QString, QVariantMap> out;
+            for (const QVariant& v : automation.agentInbox()) out.insert(v.toMap().value("paneId").toString(), v.toMap());
+            return out;
+        };
+        QHash<QString, QVariantMap> rows = byPane();
+        QCOMPARE(rows.size(), 2);
+        const QVariantMap lead = rows["h-lead"];
+        QCOMPARE(lead.value("depth").toInt(), 0);
+        QCOMPARE(lead.value("turns").toInt(), 3);
+        QVERIFY(lead.value("cost").toString().startsWith(telemetry::shortModel(*u.model)));
+        QCOMPARE(lead.value("contextFraction").toDouble(), 0.25);
+        QCOMPARE(lead.value("contextTooltip").toString(),
+                 QStringLiteral("context %1 / %2 (25%)")
+                     .arg(telemetry::compactTokens(50000), telemetry::compactTokens(200000)));
+        // No usage reported yet: no bar, no turns.
+        QCOMPARE(rows["h-w1"].value("depth").toInt(), 1);
+        QVERIFY(!rows["h-w1"].contains("contextFraction"));
+        QVERIFY(!rows["h-w1"].contains("turns"));
+
+        // A worker's telemetry arrives by pane id; nearly full rounds and clamps.
+        u.contextTokens = 190000;
+        u.userPrompts = 1;
+        automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "h-w1"}, {"telemetry", u.toJson()}});
+        rows = byPane();
+        QCOMPARE(rows["h-w1"].value("turns").toInt(), 1);
+        QCOMPARE(rows["h-w1"].value("contextFraction").toDouble(), 0.95);
+        QVERIFY(rows["h-w1"].value("contextTooltip").toString().endsWith("(95%)"));
+        u.contextTokens = 250000;
+        automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "h-w1"}, {"telemetry", u.toJson()}});
+        QCOMPARE(byPane()["h-w1"].value("contextFraction").toDouble(), 1.0);
+        // Telemetry reset: the bar goes.
+        automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "h-w1"}, {"telemetry", QJsonObject{}}});
+        QVERIFY(!byPane()["h-w1"].contains("contextFraction"));
+    }
+
     // The inbox's list model moves, updates, inserts and removes rows by pane
     // id and never resets, so a ListView keeps each row's delegate (and a
     // click's grab on it) across a refresh, a re-sort or a selection.

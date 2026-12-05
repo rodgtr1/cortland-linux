@@ -755,6 +755,15 @@ QVariantList Automation::agentInbox() const {
             if (u->model) parts << telemetry::shortModel(*u->model);
             if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) parts << telemetry::formatCost(*cost);
             row["cost"] = parts.join(QStringLiteral(" · "));
+            row["turns"] = u->userPrompts;
+            // How full its context window is, for the row's bar.
+            if (const auto fraction = u->contextFraction()) {
+                row["contextFraction"] = *fraction;
+                row["contextTooltip"] = QStringLiteral("context %1 / %2 (%3%)")
+                                            .arg(telemetry::compactTokens(u->contextTokens),
+                                                 telemetry::compactTokens(u->contextWindow()))
+                                            .arg(qRound(*fraction * 100));
+            }
         }
         return row;
     };
@@ -2172,9 +2181,10 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         } else {
             m_telemetry.remove(paneId);
         }
-        // Usage for panes that are gone is dropped; the reporter is kept.
+        // Usage for panes that are gone is dropped; the reporter, and
+        // headless workers (no pane, still in the inbox), are kept.
         for (const QString& id : m_telemetry.keys())
-            if (id != paneId && !pane(id)) m_telemetry.remove(id);
+            if (id != paneId && !pane(id) && !m_headless.contains(id)) m_telemetry.remove(id);
         for (const QString& id : m_paneLog.keys())
             if (id != paneId && !pane(id)) m_paneLog.remove(id);
         // The session the pane is now in. A SessionStart means a new one even
