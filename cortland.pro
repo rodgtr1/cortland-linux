@@ -42,6 +42,7 @@ HEADERS += \
     src/sshhosts.h \
     src/droppaths.h \
     src/gitservice.h \
+    src/github.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
     src/turncoordinator.h \
@@ -122,6 +123,7 @@ SOURCES += \
     src/sshhosts.cpp \
     src/droppaths.cpp \
     src/gitservice.cpp \
+    src/github.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \
     src/turncoordinator.cpp \

@@ -1,0 +1,20 @@
+#!/bin/sh
+echo "$(pwd -P)|$*" >> "$FAKE_GH_DIR/log"
+mode=$(cat "$FAKE_GH_DIR/mode" 2>/dev/null)
+# Logged out, as real gh: every command fails and says to log in.
+if [ "$mode" = unauthed ]; then
+  echo "To get started with GitHub CLI, please run:  gh auth login" >&2
+  exit 4
+fi
+case "$*" in
+  "auth status") ;;
+  "repo view --json"*) cat "$FAKE_GH_DIR/repo.json" ;;
+  "pr view --json number"*)
+    if [ "$mode" = nopr ]; then echo 'no pull requests found for branch "feature"' >&2; exit 1; fi
+    cat "$FAKE_GH_DIR/pr.json" ;;
+  "run view 111 --log-failed") cat "$FAKE_GH_DIR/log.txt" ;;
+  "pr view 7 --json reviews,comments") cat "$FAKE_GH_DIR/reviews.json" ;;
+  "api repos/{owner}/{repo}/pulls/7/comments"*) cat "$FAKE_GH_DIR/inline.json" ;;
+  "pr create"*) echo "Creating pull request"; echo "https://github.com/o/r/pull/8" ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac

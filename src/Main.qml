@@ -895,6 +895,12 @@ ApplicationWindow {
                 onPanelClicked: (id) => win.railClicked(id)
             }
 
+            // Where Send failures / review comments to agent goes first.
+            Binding {
+                target: prModel
+                property: "focusedPane"
+                value: win.currentGrid ? win.currentGrid.activePane : ""
+            }
             Sidebar {
                 id: sidebar
                 visible: win.sidebarVisible

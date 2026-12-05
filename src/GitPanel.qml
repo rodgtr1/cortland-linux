@@ -19,8 +19,12 @@ Item {
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
 
     onDirectoryChanged: gitModel.setDirectory(directory)
-    onShownChanged: gitModel.panelVisible = shown
-    Component.onCompleted: { gitModel.setDirectory(directory); gitModel.panelVisible = shown }
+    onShownChanged: { gitModel.panelVisible = shown; prModel.panelVisible = shown }
+    Component.onCompleted: {
+        gitModel.setDirectory(directory)
+        gitModel.panelVisible = shown
+        prModel.panelVisible = shown
+    }
 
     readonly property bool gitMissing: gitModel.gitMissingMessage.length > 0
     readonly property bool hasRepository: !gitMissing && gitModel.repositoryRoot.length > 0
@@ -273,11 +277,161 @@ Item {
         }
     }
 
+    // --- Pull request (gh) --------------------------------------------------------------
+    // Nothing for a repository gh can't serve (not on GitHub, the default
+    // branch, a remote workspace); one hint line when gh is missing or logged
+    // out; else Open PR, or the PR with its checks and review state.
+    Item {
+        id: prSection
+        readonly property string st: prModel.state
+        readonly property bool shown: panel.hasRepository
+                                      && (st === "missing" || st === "unauthenticated" || st === "none"
+                                          || st === "pullRequest" || st === "error")
+        visible: shown
+        anchors.top: buttons.bottom
+        anchors.topMargin: shown ? 10 : 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: shown ? prColumn.implicitHeight + 8 : 0
+
+        Rectangle { width: parent.width; height: 1; color: appTheme.surface0 }
+        Column {
+            id: prColumn
+            x: 12
+            y: 8
+            width: parent.width - 24
+            spacing: 4
+
+            Text {
+                width: parent.width
+                text: qsTr("Pull request").toLocaleUpperCase(Qt.locale())
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                font.weight: Font.DemiBold
+            }
+            // gh missing or logged out: the one line that says what to do.
+            Text {
+                visible: prModel.hint.length > 0
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: prModel.hint
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(12 * config.sidebarTextScale)
+            }
+            Text {
+                visible: prSection.st === "error"
+                width: parent.width
+                elide: Text.ElideRight
+                text: prModel.error
+                color: appTheme.error
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                HoverHandler { id: prErrorHover }
+                ToolTip.visible: prErrorHover.hovered
+                ToolTip.text: prModel.error
+            }
+            SmallButton {
+                visible: prSection.st === "none"
+                width: parent.width
+                label: prModel.operation === "create" ? qsTr("Opening PR…") : qsTr("Open PR…")
+                enabled: prModel.operation.length === 0
+                onClicked: prDialog.ask()
+            }
+
+            // #N title: opens the PR in the browser.
+            Text {
+                visible: prSection.st === "pullRequest"
+                width: parent.width
+                elide: Text.ElideRight
+                text: "#" + prModel.number + " " + prModel.title
+                color: prTitleHover.hovered ? appTheme.accent : appTheme.foreground
+                font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                font.underline: prTitleHover.hovered
+                HoverHandler { id: prTitleHover; cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: prModel.openInBrowser() }
+                ToolTip.visible: prTitleHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: qsTr("Open in browser: %1").arg(prModel.url)
+            }
+            // State · checks · review decision.
+            Row {
+                visible: prSection.st === "pullRequest"
+                spacing: 8
+                Text {
+                    text: prModel.prState === "draft" ? qsTr("Draft")
+                          : prModel.prState === "merged" ? qsTr("Merged")
+                          : prModel.prState === "closed" ? qsTr("Closed") : qsTr("Open")
+                    color: prModel.prState === "merged" ? appTheme.palette(5)
+                           : prModel.prState === "closed" ? appTheme.error
+                           : prModel.prState === "draft" ? appTheme.overlay0 : appTheme.success
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.weight: Font.DemiBold
+                }
+                Text {
+                    id: checksText
+                    visible: prModel.checks.length > 0
+                    textFormat: Text.StyledText
+                    text: (prModel.passed > 0 ? "<font color='" + appTheme.success + "'>✓ " + prModel.passed + "</font>  " : "")
+                          + (prModel.failed > 0 ? "<font color='" + appTheme.error + "'>✗ " + prModel.failed + "</font>  " : "")
+                          + (prModel.pending > 0 ? "<font color='" + appTheme.warning + "'>● " + prModel.pending + "</font>" : "")
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    HoverHandler { id: checksHover }
+                    ToolTip.visible: checksHover.hovered
+                    ToolTip.text: prModel.checks.map(c => (c.state === "passed" ? "✓ " : c.state === "failed" ? "✗ "
+                                                          : c.state === "pending" ? "● " : "– ") + c.name).join("\n")
+                }
+                Text {
+                    visible: prModel.checks.length === 0
+                    text: qsTr("No checks")
+                    color: appTheme.overlay0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                }
+                Text {
+                    visible: prModel.reviewDecision.length > 0
+                    text: prModel.reviewDecision === "APPROVED" ? qsTr("Approved")
+                          : prModel.reviewDecision === "CHANGES_REQUESTED" ? qsTr("Changes requested")
+                          : qsTr("Review required")
+                    color: prModel.reviewDecision === "APPROVED" ? appTheme.success
+                           : prModel.reviewDecision === "CHANGES_REQUESTED" ? appTheme.error : appTheme.overlay0
+                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                }
+            }
+            SmallButton {
+                visible: prSection.st === "pullRequest" && prModel.failed > 0
+                width: parent.width
+                label: prModel.operation === "failures" ? qsTr("Fetching logs…") : qsTr("Send failures to agent")
+                enabled: prModel.operation.length === 0
+                onClicked: prModel.sendFailuresToAgent()
+            }
+            SmallButton {
+                visible: prSection.st === "pullRequest"
+                width: parent.width
+                label: prModel.operation === "reviews" ? qsTr("Fetching comments…") : qsTr("Send review comments to agent")
+                enabled: prModel.operation.length === 0
+                onClicked: prModel.sendReviewCommentsToAgent()
+            }
+            Text {
+                id: handoffNote
+                visible: text.length > 0
+                width: parent.width
+                wrapMode: Text.WordWrap
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                Timer { id: handoffClear; interval: 8000; onTriggered: handoffNote.text = "" }
+                Connections {
+                    target: prModel
+                    function onHandedOff(note) { handoffNote.text = note; handoffClear.restart() }
+                }
+            }
+        }
+    }
+
+    PullRequestDialog { id: prDialog }
+
     // --- uncommitted files ---------------------------------------------------------------
     ListView {
         id: fileList
         visible: panel.hasRepository
-        anchors.top: buttons.bottom
+        anchors.top: prSection.bottom
         anchors.topMargin: 8
         anchors.left: parent.left
         anchors.right: parent.right

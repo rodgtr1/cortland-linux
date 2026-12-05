@@ -291,6 +291,26 @@ FocusScope {
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
             spacing: 8
+            // Open PR / PR #N, from the Git panel's model when it follows this
+            // repository (focusing this pane makes it do so).
+            BarButton {
+                readonly property bool ours: prModel.repositoryRoot.length > 0
+                                             && prModel.repositoryRoot === changes.repositoryRoot
+                visible: ours && (prModel.state === "none" || prModel.state === "pullRequest")
+                enabled: prModel.operation.length === 0
+                label: prModel.state === "pullRequest" ? qsTr("PR #%1").arg(prModel.number)
+                       : prModel.operation === "create" ? qsTr("Opening PR…") : qsTr("Open PR…")
+                tip: prModel.state === "pullRequest" ? qsTr("Open %1 in the browser").arg(prModel.url)
+                     : qsTr("Push this branch and open a pull request with gh")
+                onClicked: prModel.state === "pullRequest" ? prModel.openInBrowser() : prDialog.ask()
+                onOursChanged: if (ours && pane.visible) prModel.ensureFresh()
+                Connections {
+                    target: pane
+                    function onVisibleChanged() {
+                        if (pane.visible && prModel.repositoryRoot === changes.repositoryRoot) prModel.ensureFresh()
+                    }
+                }
+            }
             BarButton {
                 visible: changes.showsUndoRewind
                 enabled: changes.undoRewindEnabled
@@ -1163,6 +1183,8 @@ FocusScope {
     }
 
     // --- dialogs ---------------------------------------------------------------------
+    PullRequestDialog { id: prDialog }
+
     ThemedDialog {
         id: rewindDialog
         parent: Overlay.overlay

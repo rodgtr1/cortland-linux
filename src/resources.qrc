@@ -7,6 +7,7 @@
         <file alias="Sidebar.qml">Sidebar.qml</file>
         <file alias="WorktreesPanel.qml">WorktreesPanel.qml</file>
         <file alias="GitPanel.qml">GitPanel.qml</file>
+        <file alias="PullRequestDialog.qml">PullRequestDialog.qml</file>
         <file alias="FilesPanel.qml">FilesPanel.qml</file>
         <file alias="SearchPanel.qml">SearchPanel.qml</file>
         <file alias="FilterList.qml">FilterList.qml</file>

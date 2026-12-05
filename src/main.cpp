@@ -8,6 +8,7 @@
 #include <QTemporaryDir>
 #include <QFile>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QLoggingCategory>
@@ -46,6 +47,7 @@
 #include "filetreemodel.h"
 #include "integrations.h"
 #include "gitpanelmodel.h"
+#include "github.h"
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
 #include "sshhosts.h"
@@ -828,6 +830,29 @@ int main(int argc, char* argv[]) {
 
     WorktreeModel worktreeModel;
     GitPanelModel gitModel;
+    // The Git panel's Pull request section follows the panel's repository
+    // and branch, and refreshes after the panel's own push or commit.
+    PullRequestModel prModel;
+    prModel.setEnvironment({
+        [&automation] {
+            QList<reviewcomments::AgentPane> out;
+            for (const QVariant& v : automation.reviewAgentPanes()) {
+                const QVariantMap m = v.toMap();
+                out << reviewcomments::AgentPane{m.value("id").toString(), m.value("label").toString(),
+                                                 m.value("directory").toString(), m.value("runsAgent").toBool()};
+            }
+            return out;
+        },
+        [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+        [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
+        [](const QString& url) { QDesktopServices::openUrl(QUrl(url)); },
+    });
+    QObject::connect(&gitModel, &GitPanelModel::changed, &prModel,
+                     [&] { prModel.setRepository(gitModel.repositoryRoot(), gitModel.branch()); });
+    QObject::connect(&gitModel, &GitPanelModel::operationFinished, &prModel,
+                     [&](const QString&, bool success, const QString&) {
+                         if (success) prModel.refresh();
+                     });
     FileTreeModel fileTree;
     SearchModel searchModel;
     Desktop desktop;
@@ -926,6 +951,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("recall", &recall);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("gitModel", &gitModel);
+    engine.rootContext()->setContextProperty("prModel", &prModel);
     engine.rootContext()->setContextProperty("fileTree", &fileTree);
     engine.rootContext()->setContextProperty("searchModel", &searchModel);
     engine.rootContext()->setContextProperty("desktop", &desktop);

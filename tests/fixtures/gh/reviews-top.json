@@ -1,0 +1,26 @@
+{
+  "reviews": [
+    {
+      "author": {
+        "login": "alice"
+      },
+      "state": "CHANGES_REQUESTED",
+      "body": "Needs tests."
+    },
+    {
+      "author": {
+        "login": "bob"
+      },
+      "state": "APPROVED",
+      "body": ""
+    }
+  ],
+  "comments": [
+    {
+      "author": {
+        "login": "carol"
+      },
+      "body": "Nice work"
+    }
+  ]
+}

@@ -6,6 +6,8 @@ TARGET = git_tests
 TEMPLATE = app
 
 INCLUDEPATH += ../src
+# The fake gh and its JSON answers for the pull request tests.
+DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
 
 HEADERS += \
     ../src/changes.h \
@@ -22,6 +24,7 @@ HEADERS += \
     ../src/sshhosts.h \
     ../src/gitbranch.h \
     ../src/gitservice.h \
+    ../src/github.h \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
     ../src/reviewcomments.h \
@@ -45,6 +48,7 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/gitbranch.cpp \
     ../src/gitservice.cpp \
+    ../src/github.cpp \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \
     ../src/reviewcomments.cpp \
