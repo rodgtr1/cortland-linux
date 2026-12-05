@@ -26,7 +26,6 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLocalSocket>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QSet>
@@ -127,6 +126,13 @@ Automation::Automation(QObject* parent) : QObject(parent), m_rates(telemetry::de
     tick->setInterval(5000);
     connect(tick, &QTimer::timeout, this, &Automation::agentRowsChanged);
     tick->start();
+    // The inbox's model follows the rows once per burst of changes.
+    m_inboxModel = new AgentInboxModel(this);
+    connect(this, &Automation::agentRowsChanged, this, [this] {
+        if (m_inboxRefreshQueued) return;
+        m_inboxRefreshQueued = true;
+        QTimer::singleShot(0, this, &Automation::refreshInbox);
+    });
 }
 
 Automation::~Automation() {
@@ -156,7 +162,8 @@ void Automation::registerPane(TerminalView* view) {
     // time still counts from when it started).
     if (const auto h = m_headless.constFind(id); h != m_headless.cend() && h->startedAt.isValid())
         m_registeredAt.insert(id, h->startedAt);
-    if (m_headless.remove(id)) {
+    // The agent view's pane only shows a headless session: it stays one.
+    if (id != m_agentViewPane && m_headless.remove(id)) {
         m_headlessOrder.removeAll(id);
         emit agentRowsChanged();
     }
@@ -186,7 +193,18 @@ void Automation::registerPane(TerminalView* view) {
                 }
                 emit agentRowsChanged();
             });
-    connect(view, &QObject::destroyed, this, [this, id] {
+    connect(view, &QObject::destroyed, this, [this, id, view] {
+        // Another view has this pane id now (the agent view's session was
+        // kept in a tab): nothing of the pane's is gone.
+        if (TerminalView* now = m_panes.value(id).data(); now && now != view) return;
+        // The agent view closed: its session runs on, headless, and its
+        // worker is still open. Only the view is gone.
+        if (m_headless.contains(id)) {
+            m_panes.remove(id);
+            m_order.removeAll(id);
+            emit agentRowsChanged();
+            return;
+        }
         m_paneLog.remove(id);
         m_parentOf.remove(id);
         for (auto it = m_parentOf.begin(); it != m_parentOf.end();)
@@ -695,6 +713,8 @@ QVariantList Automation::agentInbox() const {
         QVariantMap row{{"paneId", f.paneId},
                         {"sessionId", f.sessionId},
                         {"headless", f.headless},
+                        // Shown in the window's agent view right now.
+                        {"viewing", f.headless && f.paneId == m_agentViewPane},
                         {"tabId", f.tabId},
                         {"state", f.state},
                         {"bucket", int(bucket)},
@@ -722,6 +742,7 @@ QVariantList Automation::agentInbox() const {
     QVariantList rows;
     for (TerminalView* v : panes()) {
         const QString id = v->paneId();
+        if (m_headless.contains(id)) continue;  // the agent view's: listed as headless below
         const QString state = v->agentState();
         const taskboard::Task* task = nullptr;
         const bool worker = workerOf(id, &task) != nullptr;
@@ -747,7 +768,7 @@ QVariantList Automation::agentInbox() const {
         rows << rowFor(f);
     }
     for (const QString& id : m_headlessOrder) {
-        if (pane(id) || !m_headless.contains(id)) continue;
+        if (!m_headless.contains(id)) continue;
         const Headless& h = m_headless[id];
         Facts f;
         f.paneId = id;
@@ -778,71 +799,27 @@ void Automation::applyHeadlessAgentState(Headless& h, const QJsonObject& st) {
     h.changedAt = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC() : QDateTime::currentDateTimeUtc();
 }
 
-bool Automation::replyToAgent(const QString& paneId, const QString& text) {
-    if (text.isEmpty()) return false;
-    if (pane(paneId)) return sendToAgent(paneId, text);
-    const auto it = m_headless.constFind(paneId);
-    if (it == m_headless.cend() || it->exited) return false;
-    controlRequest({{"action", "pane_run"}, {"pane_id", paneId}, {"text", text}}, [](const QJsonObject& reply) {
-        if (!reply.value("ok").toBool()) qWarning() << "Couldn't reply to the agent:" << reply.value("error").toString();
-    });
-    return true;
-}
-
-namespace {
-// The last `lines` lines of `text`, without trailing blank lines.
-QString tailLines(const QString& text, int lines) {
-    QStringList all = text.split('\n');
-    while (!all.isEmpty() && all.last().trimmed().isEmpty()) all.removeLast();
-    if (lines > 0 && all.size() > lines) all = all.mid(all.size() - lines);
-    return all.join('\n');
-}
-} // namespace
-
-void Automation::readAgentOutput(const QString& paneId, int lines) {
-    lines = std::clamp(lines, 1, 200);
-    if (TerminalView* v = pane(paneId)) {
-        emit agentOutput(paneId, tailLines(v->readVisible(), lines));
-        return;
-    }
-    if (!m_headless.contains(paneId)) return;
-    QPointer<Automation> self(this);
-    // The whole screen: an agent's UI pads the bottom, which tailLines drops.
-    controlRequest({{"action", "pane_read"}, {"pane_id", paneId}}, [self, paneId, lines](const QJsonObject& reply) {
-        if (self && reply.value("ok").toBool())
-            emit self->agentOutput(paneId, tailLines(reply.value("result").toObject().value("text").toString(), lines));
-    });
-}
-
 QVariantMap Automation::headlessDescriptor(const QString& paneId) const {
     const auto it = m_headless.constFind(paneId);
-    if (it == m_headless.cend() || pane(paneId)) return {};
+    if (it == m_headless.cend()) return {};
     return MultiWindowState::descriptorFromMeta(it->sessionId, it->paneId, it->meta);
 }
 
-void Automation::controlRequest(const QJsonObject& request, std::function<void(const QJsonObject&)> done) {
-    auto* socket = new QLocalSocket(this);
-    auto buffer = std::make_shared<QByteArray>();
-    auto finished = std::make_shared<bool>(false);
-    auto finish = [socket, done, finished](const QJsonObject& reply) {
-        if (*finished) return;
-        *finished = true;
-        socket->disconnect();
-        socket->abort();
-        socket->deleteLater();
-        done(reply);
-    };
-    connect(socket, &QLocalSocket::connected, socket,
-            [socket, request] { socket->write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n'); });
-    connect(socket, &QLocalSocket::readyRead, socket, [socket, buffer, finish] {
-        *buffer += socket->readAll();
-        const qsizetype nl = buffer->indexOf('\n');
-        if (nl >= 0) finish(QJsonDocument::fromJson(buffer->left(nl)).object());
-    });
-    connect(socket, &QLocalSocket::errorOccurred, socket, [finish] { finish({}); });
-    connect(socket, &QLocalSocket::disconnected, socket, [finish] { finish({}); });
-    QTimer::singleShot(5000, socket, [finish] { finish({}); });
-    socket->connectToServer(socketPath());
+TerminalView* Automation::paneHere(const QString& paneId) const {
+    TerminalView* v = pane(paneId);
+    return v && paneId != m_agentViewPane ? v : nullptr;
+}
+
+void Automation::setAgentViewPane(const QString& paneId) {
+    if (paneId == m_agentViewPane) return;
+    m_agentViewPane = paneId;
+    emit agentViewPaneChanged();
+    emit agentRowsChanged();
+}
+
+void Automation::refreshInbox() {
+    m_inboxRefreshQueued = false;
+    m_inboxModel->setRows(agentInbox());
 }
 
 QVariantMap Automation::sessionTotals() const {
@@ -1287,7 +1264,8 @@ QVariantMap Automation::paneTags() const {
                 int waiting = 0, open = 0;
                 for (const taskboard::Worker& w : t.workers) {
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
-                    if (pane(w.paneId)) ++open;
+                    // Its workers with a pane, and those with none (headless).
+                    if (pane(w.paneId) || (m_headless.contains(w.paneId) && !m_headless[w.paneId].exited)) ++open;
                 }
                 tag = {{"title", t.id},
                        {"role", t.title.isEmpty() ? tr("lead") : tr("lead · %1").arg(t.title)},
@@ -2441,7 +2419,7 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
     for (auto it = sessions.constBegin(); it != sessions.constEnd(); ++it) {
         const QJsonObject st = it.value().toObject();
         const QString paneId = st.value(QStringLiteral("paneId")).toString();
-        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || pane(paneId)) continue;
+        if (!st.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) continue;
         Headless h;
         h.sessionId = it.key();
         h.paneId = paneId;
@@ -2485,7 +2463,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("session_opened")) {
         const QJsonObject meta = event.value(QStringLiteral("meta")).toObject();
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
-        if (!meta.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || pane(paneId)) return;
+        if (!meta.value(QStringLiteral("headless")).toBool() || paneId.isEmpty() || paneHere(paneId)) return;
         Headless h;
         h.sessionId = event.value(QStringLiteral("sessionId")).toString();
         h.paneId = paneId;

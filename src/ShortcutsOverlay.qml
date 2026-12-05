@@ -49,6 +49,7 @@ Popup {
             ["Ctrl+Shift+.", qsTr("Show or hide hidden files in the Files panel")]]],
         [qsTr("Agents"), [
             ["Ctrl+Shift+J", qsTr("Jump to the next agent needing you")],
+            ["Enter  ·  Ctrl+Enter", qsTr("In the inbox: show the agent, or keep a headless one in a tab")],
             ["Ctrl+Shift+Enter", qsTr("Accept the oldest edit waiting for review")],
             ["Ctrl+Shift+Backspace", qsTr("Reject the oldest edit waiting for review")],
             ["Ctrl+Shift+S", qsTr("Session Recall: find and resume past sessions")]]],

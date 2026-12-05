@@ -13,6 +13,12 @@ Item {
     property string activePane: ""
     property string customTitle: ""
     property bool current: false
+    // The Agents inbox's agent view: one headless session shown for now.
+    // Its pane attaches without making the session a pane (keepHeadless),
+    // takes no splits, and the tab is never saved.
+    property bool agentView: false
+    // Room above the panes (the agent view's bar).
+    property int topInset: 0
     // Pane views by id, filled as delegates are created. Always replaced,
     // never changed in place, so bindings on it (activeView, title) update.
     property var views: ({})
@@ -23,8 +29,13 @@ Item {
         views = next
     }
     readonly property int gap: 1
-    readonly property var rects: paneLayout.rects(tree, width, height, gap)
-    readonly property var dividerList: paneLayout.dividers(tree, width, height, gap)
+    readonly property var rects: {
+        const r = paneLayout.rects(tree, width, Math.max(0, height - topInset), gap)
+        if (topInset > 0)
+            for (const id in r) r[id] = Object.assign({}, r[id], { y: r[id].y + topInset })
+        return r
+    }
+    readonly property var dividerList: paneLayout.dividers(tree, width, Math.max(0, height - topInset), gap)
     readonly property var activeView: views[activePane] || null
     readonly property string title: {
         if (customTitle.length > 0) return customTitle
@@ -81,6 +92,7 @@ Item {
 
     // Splits `target` with a changes pane beside it; false at the pane limit.
     function splitWithChanges(target, direction, newId, root, opts, focus) {
+        if (agentView) return false
         if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         addChangesPane(newId, root, opts)
         tree = paneLayout.split(tree, target, direction, newId)
@@ -95,6 +107,7 @@ Item {
 
     // Splits `target` with an editor beside it; false at the pane limit.
     function splitWithEditor(target, direction, newId, path, line, column, focus, term) {
+        if (agentView) return false
         if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         addEditorPane(newId, path, line, column, term)
         tree = paneLayout.split(tree, target, direction, newId)
@@ -143,6 +156,7 @@ Item {
     // Splits `target` ("row" = new pane to the right, "column" = below).
     // `sandbox` as for addPane; a sandboxed pane's splits stay sandboxed.
     function splitPane(target, direction, newId, cwd, argv, focus, sandbox) {
+        if (agentView) return false
         if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         const from = views[target]
         sandbox = Object.assign({}, sandbox || {})
@@ -322,6 +336,7 @@ Item {
             tabId: grid.tabId
             paneName: startName
             daemonSessionId: startSessionId
+            keepHeadless: grid.agentView
             argv: JSON.parse(startArgv)
             sandboxed: startSandbox
             sandboxAllowNetwork: startSandboxNetwork

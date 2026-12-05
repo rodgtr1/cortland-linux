@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QAbstractListModel>
 #include <QString>
 #include <QVariantList>
 
@@ -31,3 +32,33 @@ void sort(QVariantList& rows);
 int needsYou(const QVariantList& rows);
 
 }  // namespace agentinbox
+
+// The inbox's rows for its ListView, kept in place: setRows() diffs the new
+// sorted rows against the shown ones by paneId, so a row that stays keeps
+// its delegate (moved when the order changes, its data updated), and only
+// rows that come or go are inserted or removed. Never reset.
+class AgentInboxModel : public QAbstractListModel {
+    Q_OBJECT
+    Q_PROPERTY(int count READ count NOTIFY countChanged)
+public:
+    enum Roles { PaneIdRole = Qt::UserRole + 1, RowRole };
+    explicit AgentInboxModel(QObject* parent = nullptr) : QAbstractListModel(parent) {}
+
+    int rowCount(const QModelIndex& parent = {}) const override { return parent.isValid() ? 0 : int(m_rows.size()); }
+    QVariant data(const QModelIndex& index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    int count() const { return int(m_rows.size()); }
+    const QVariantList& rows() const { return m_rows; }
+    void setRows(const QVariantList& rows);
+    // The row at `index`, or an empty map.
+    Q_INVOKABLE QVariantMap get(int index) const;
+    // The index of the row for `paneId`, or -1.
+    Q_INVOKABLE int indexOf(const QString& paneId) const;
+
+signals:
+    void countChanged();
+
+private:
+    QVariantList m_rows;
+};

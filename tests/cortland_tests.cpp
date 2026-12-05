@@ -1,6 +1,11 @@
 #include <QDir>
 #include <QFile>
 #include <QQuickWindow>
+#include <QQuickItem>
+#include <QQmlComponent>
+#include <QQmlContext>
+#include <QQmlEngine>
+#include <QAbstractItemModelTester>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QJsonArray>
@@ -5398,56 +5403,176 @@ private slots:
         QVERIFY(!automation.isHeadless("headless-10"));
     }
 
-    // Replying to a headless worker types the text and Enter through
-    // cortlandd (pane_run), and its output is read with pane_read; neither
-    // needs a pane.
-    void inboxRepliesToHeadlessWorker() {
-        QTemporaryDir dir(QStringLiteral("/tmp/ct-inbox-XXXXXX"));
-        QVERIFY(dir.isValid());
-        const QString sock = dir.filePath("c.sock");
-        QLocalServer server;
-        QVERIFY(server.listen(sock));
-        const QString savedSocket = Automation::socketPath();
-        Automation::setSocketPath(sock);
-        auto restore = qScopeGuard([&] { Automation::setSocketPath(savedSocket); });
+    // The inbox's list model moves, updates, inserts and removes rows by pane
+    // id and never resets, so a ListView keeps each row's delegate (and a
+    // click's grab on it) across a refresh, a re-sort or a selection.
+    void inboxModelKeepsRowsInPlace() {
+        AgentInboxModel model;
+        QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        auto row = [](const QString& id, const QString& status) {
+            return QVariant(QVariantMap{{"paneId", id}, {"status", status}});
+        };
+        model.setRows({row("a", "Working"), row("b", "Working"), row("c", "Done")});
+        QCOMPARE(model.count(), 3);
 
-        QList<QJsonObject> requests;
-        connect(&server, &QLocalServer::newConnection, this, [&] {
-            QLocalSocket* c = server.nextPendingConnection();
-            connect(c, &QLocalSocket::readyRead, c, [&, c] {
-                if (!c->canReadLine()) return;
-                const QJsonObject req = QJsonDocument::fromJson(c->readLine()).object();
-                requests << req;
-                QJsonObject reply{{"ok", true}};
-                if (req.value("action") == "pane_read")
-                    reply["result"] = QJsonObject{{"text", "one\ntwo\nthree\nfour\n\n\n"}};
-                c->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
-                c->flush();
-            });
-        });
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("inbox", &model);
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\n"
+                          "ListView { width: 200; height: 400; model: inbox\n"
+                          "  delegate: Item { required property string paneId; required property var row;\n"
+                          "    property string status: row.status; width: 200; height: 20 } }",
+                          QUrl());
+        std::unique_ptr<QObject> view(component.create());
+        QVERIFY2(view, qPrintable(component.errorString()));
+        auto delegates = [&] {
+            QHash<QString, QObject*> out;
+            for (int i = 0; i < model.count(); ++i) {
+                QQuickItem* item = nullptr;
+                QMetaObject::invokeMethod(view.get(), "itemAtIndex", Q_RETURN_ARG(QQuickItem*, item), Q_ARG(int, i));
+                if (item) out.insert(item->property("paneId").toString(), item);
+            }
+            return out;
+        };
+        const QHash<QString, QObject*> before = delegates();
+        QCOMPARE(before.size(), 3);
 
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy moved(&model, &QAbstractItemModel::rowsMoved);
+        QSignalSpy changed(&model, &QAbstractItemModel::dataChanged);
+
+        // The same rows again (the five-second tick): nothing at all.
+        model.setRows({row("a", "Working"), row("b", "Working"), row("c", "Done")});
+        QCOMPARE(changed.count() + inserted.count() + removed.count() + moved.count() + reset.count(), 0);
+
+        // One row's status changes and the inbox re-sorts it to the top.
+        model.setRows({row("c", "Needs input"), row("a", "Working"), row("b", "Working")});
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 0);
+        QCOMPARE(removed.count(), 0);
+        QCOMPARE(moved.count(), 1);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(model.indexOf("c"), 0);
+        QCOMPARE(model.get(0).value("status").toString(), QStringLiteral("Needs input"));
+        QHash<QString, QObject*> after = delegates();
+        QCOMPARE(after, before);
+        QCOMPARE(after["c"]->property("status").toString(), QStringLiteral("Needs input"));
+
+        // A row comes and one goes: only those.
+        model.setRows({row("c", "Needs input"), row("d", "Starting"), row("b", "Working")});
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 1);
+        QCOMPARE(removed.count(), 1);
+        QCOMPARE(model.indexOf("a"), -1);
+        QCOMPARE(model.indexOf("d"), 1);
+        after = delegates();
+        QCOMPARE(after["c"], before["c"]);
+        QCOMPARE(after["b"], before["b"]);
+
+        // Through Automation: a selection in the panel is QML's own and never
+        // reaches the model; the agent view showing a row only updates it.
         Automation automation;
-        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sidR"}, {"paneId", "worker-r"},
-                                          {"meta", QJsonObject{{"paneId", "worker-r"}, {"headless", true}}}});
-        QVERIFY(!automation.replyToAgent("nobody", "hi"));
-        QVERIFY(!automation.replyToAgent("worker-r", ""));
-        QVERIFY(automation.replyToAgent("worker-r", "yes, go ahead"));
-        QTRY_COMPARE(requests.size(), 1);
-        QCOMPARE(requests[0].value("action").toString(), QStringLiteral("pane_run"));
-        QCOMPARE(requests[0].value("pane_id").toString(), QStringLiteral("worker-r"));
-        QCOMPARE(requests[0].value("text").toString(), QStringLiteral("yes, go ahead"));
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QJsonObject sessions;
+        for (int i = 0; i < 3; ++i) {
+            const QString pane = QStringLiteral("hl-%1").arg(i);
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane}, {"state", "working"}, {"changedAtMs", nowMs - (i + 1) * 1000}, {"headless", true},
+                {"meta", QJsonObject{{"paneId", pane}, {"cwd", "/tmp/repo"}, {"startedAtMs", nowMs - 60000}}}};
+        }
+        automation.applyDaemonSnapshot({{"sessions", sessions}});
+        QTRY_COMPARE(automation.inboxModel()->count(), 3);
+        AgentInboxModel* m = automation.inboxModel();
+        QSignalSpy mReset(m, &QAbstractItemModel::modelReset);
+        QSignalSpy mInserted(m, &QAbstractItemModel::rowsInserted);
+        QSignalSpy mRemoved(m, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy mChanged(m, &QAbstractItemModel::dataChanged);
+        automation.setAgentViewPane("hl-1");
+        automation.refreshInbox();
+        QCOMPARE(mReset.count() + mInserted.count() + mRemoved.count(), 0);
+        QCOMPARE(mChanged.count(), 1);
+        QVERIFY(m->get(m->indexOf("hl-1")).value("viewing").toBool());
+        emit automation.agentRowsChanged();
+        automation.refreshInbox();
+        QCOMPARE(mReset.count() + mInserted.count() + mRemoved.count(), 0);
+    }
 
-        QSignalSpy output(&automation, &Automation::agentOutput);
-        automation.readAgentOutput("worker-r", 2);
-        QTRY_COMPARE(output.count(), 1);
-        QCOMPARE(requests[1].value("action").toString(), QStringLiteral("pane_read"));
-        QCOMPARE(output[0][0].toString(), QStringLiteral("worker-r"));
-        QCOMPARE(output[0][1].toString(), QStringLiteral("three\nfour"));
+    // The agent view shows a headless worker in a pane of the window without
+    // making it a pane: it stays one headless row, its worker stays open when
+    // the view closes, and only keeping it in a tab makes it a pane. The lead's
+    // header counts headless workers.
+    void agentViewKeepsWorkerHeadless() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tview";
+        task.title = "view";
+        task.leadPane = "lead-pane";
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QJsonObject sessions;
+        for (int i = 1; i <= 2; ++i) {
+            const QString pane = QStringLiteral("worker-%1").arg(i);
+            task.workers << taskboard::Worker{QStringLiteral("tview.%1").arg(i), pane, "impl", "part", {}, "claude",
+                                              "working"};
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane}, {"state", "working"}, {"changedAtMs", nowMs}, {"headless", true},
+                {"meta", QJsonObject{{"paneId", pane}, {"cwd", "/tmp/repo"}, {"startedAtMs", nowMs}}}};
+        }
+        task.nextWorker = 3;
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}});
 
-        // An exited worker takes no reply.
-        automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", "sidR"}, {"paneId", "worker-r"},
+        TerminalView lead;
+        lead.setPaneId("lead-pane");
+        lead.setTabId("lead-tab");
+        auto leadStatus = [&] { return automation.paneTags().value("lead-pane").toMap().value("status").toString(); };
+        QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+        auto rowsFor = [&](const QString& paneId) {
+            QVariantList out;
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId") == paneId) out << v;
+            return out;
+        };
+
+        // Shown in the agent view: still headless, one row, still counted.
+        automation.setAgentViewPane("worker-1");
+        {
+            TerminalView shown;
+            shown.setTabId("view-tab");
+            shown.setPaneId("worker-1");
+            QVERIFY(automation.pane("worker-1") == &shown);
+            QVERIFY(automation.isHeadless("worker-1"));
+            QCOMPARE(rowsFor("worker-1").size(), 1);
+            QVERIFY(rowsFor("worker-1")[0].toMap().value("headless").toBool());
+            QVERIFY(rowsFor("worker-1")[0].toMap().value("viewing").toBool());
+            QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+            // A fresh snapshot while it shows keeps it headless.
+            automation.applyDaemonSnapshot({{"sessions", sessions}});
+            QVERIFY(automation.isHeadless("worker-1"));
+            automation.setAgentViewPane("");
+        }
+        // The view closed: the worker is still headless and still open.
+        QVERIFY(!automation.pane("worker-1"));
+        QVERIFY(automation.isHeadless("worker-1"));
+        QCOMPARE(rowsFor("worker-1").size(), 1);
+        QVERIFY(!rowsFor("worker-1")[0].toMap().value("viewing").toBool());
+        QCOMPARE(rowsFor("worker-1")[0].toMap().value("worker").toString(), QStringLiteral("tview.1"));
+        QVERIFY(!rowsFor("worker-1")[0].toMap().value("status").toString().contains("closed"));
+        QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+
+        // Kept as a tab: a pane now, and no longer headless.
+        TerminalView kept;
+        kept.setTabId("kept-tab");
+        kept.setPaneId("worker-1");
+        QVERIFY(!automation.isHeadless("worker-1"));
+        QCOMPARE(rowsFor("worker-1").size(), 1);
+        QVERIFY(!rowsFor("worker-1")[0].toMap().value("headless").toBool());
+        QCOMPARE(leadStatus(), QStringLiteral("2 workers"));
+
+        // An exited headless worker isn't counted as open.
+        automation.applyDaemonStateEvent({{"kind", "session_exited"}, {"sessionId", "sid2"}, {"paneId", "worker-2"},
                                           {"exitCode", 0}});
-        QVERIFY(!automation.replyToAgent("worker-r", "too late"));
+        QCOMPARE(leadStatus(), QStringLiteral("1 worker"));
     }
 
     void automationAppliesSingleTaskPushes() {

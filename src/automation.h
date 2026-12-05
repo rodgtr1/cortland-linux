@@ -10,8 +10,7 @@
 #include <QStringList>
 #include <QVariantMap>
 
-#include <functional>
-
+#include "agentinbox.h"
 #include "panenames.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
@@ -38,10 +37,18 @@ class Automation : public QObject {
     Q_PROPERTY(QVariantList agentTabs READ agentTabs NOTIFY agentRowsChanged)
     // The Agents inbox: one row per agent session, in a pane here or
     // headless in cortlandd, sorted by what needs the person (agentinbox.h).
-    // Each row: {paneId, sessionId, headless, tabId, state, bucket,
+    // Each row: {paneId, sessionId, headless, viewing, tabId, state, bucket,
     // bucketName, title, task, repo, branch, lastReply, cost, running,
     // status, sinceSeconds, sandboxed}.
     Q_PROPERTY(QVariantList agentInbox READ agentInbox NOTIFY agentRowsChanged)
+    // The same rows as a list model the Agents panel shows, updated in
+    // place by paneId so its delegates survive a refresh (agentinbox.h).
+    Q_PROPERTY(AgentInboxModel* inboxModel READ inboxModel CONSTANT)
+    // The headless session the window shows for now in its agent view, by
+    // pane id, kept current by QML; empty when none. Its pane there doesn't
+    // make it a pane: it stays a headless row, and closing the view isn't
+    // closing the worker.
+    Q_PROPERTY(QString agentViewPane READ agentViewPane WRITE setAgentViewPane NOTIFY agentViewPaneChanged)
     // How many inbox rows need the person (asking or failed).
     Q_PROPERTY(int inboxNeedsYou READ inboxNeedsYou NOTIFY agentRowsChanged)
     // "Session · $1.23 · 456k tokens" across every pane, empty until
@@ -109,17 +116,18 @@ public:
     QVariantList agentTabs() const;
     QVariantList agentInbox() const;
     int inboxNeedsYou() const;
-    // Types `text` and Enter into an agent: a pane here directly, a headless
-    // session through cortlandd (pane_run). False when there is no such agent.
-    Q_INVOKABLE bool replyToAgent(const QString& paneId, const QString& text);
-    // Fetches an agent's last `lines` lines of output; agentOutput answers
-    // (at once for a pane here, later for a headless session).
-    Q_INVOKABLE void readAgentOutput(const QString& paneId, int lines);
+    AgentInboxModel* inboxModel() const { return m_inboxModel; }
+    // Puts agentInbox() in inboxModel now (it follows agentRowsChanged on
+    // its own, a moment later).
+    void refreshInbox();
     // A headless session's reopen descriptor (as MultiWindowState gives
     // them), for opening it in a pane; empty when there is none.
     Q_INVOKABLE QVariantMap headlessDescriptor(const QString& paneId) const;
-    // Whether `paneId` is a headless session (no pane here).
-    Q_INVOKABLE bool isHeadless(const QString& paneId) const { return m_headless.contains(paneId) && !pane(paneId); }
+    // Whether `paneId` is a headless session (no pane here, or only the
+    // agent view's).
+    Q_INVOKABLE bool isHeadless(const QString& paneId) const { return m_headless.contains(paneId); }
+    QString agentViewPane() const { return m_agentViewPane; }
+    void setAgentViewPane(const QString& paneId);
     QVariantMap sessionTotals() const;
     QVariantMap paneTags() const;
     QVariantMap shortIds() const;
@@ -181,8 +189,7 @@ signals:
     // show_diff with empty old and new: open the file for reading.
     void openFileRequested(const QString& path);
     void telemetryChanged(const QString& paneId);
-    // readAgentOutput's answer: the last lines, without trailing blank ones.
-    void agentOutput(const QString& paneId, const QString& text);
+    void agentViewPaneChanged();
     void agentStatesChanged();
     void agentRowsChanged();
     // A pane's failed-command mark was set (a command failed while the
@@ -321,9 +328,11 @@ private:
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);
     // When each pane here joined, for its row's running time.
     QHash<QString, QDateTime> m_registeredAt;
-    // Sends one request to the control socket (cortlandd when it runs) and
-    // hands its reply to `done` (an empty object when there was none).
-    void controlRequest(const QJsonObject& request, std::function<void(const QJsonObject&)> done);
+    // A pane here that makes its session a pane: not the agent view's.
+    TerminalView* paneHere(const QString& paneId) const;
+    QString m_agentViewPane;
+    AgentInboxModel* m_inboxModel = nullptr;
+    bool m_inboxRefreshQueued = false;
     QHash<QString, taskboard::Task> m_tasks;  // by task id
     QHash<int, QString> m_pendingWorkers;     // pane_split request -> "task worker-id"
     int m_nextRequest = 1;
