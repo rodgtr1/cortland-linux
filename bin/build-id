@@ -4,7 +4,7 @@
 # two can never hash different file lists.
 set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-VERSION="${1:-0.1.2}"
+VERSION="${1:-0.1.3}"
 # Tags excluded: the commit hash alone, so an annotated tag (which describe
 # would use) can't make a local build's id differ from CI's.
 GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 --exclude "*" 2>/dev/null || true)"
