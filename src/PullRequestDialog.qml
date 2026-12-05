@@ -50,34 +50,29 @@ ThemedDialog {
             color: appTheme.overlay0
             font.pixelSize: 12
         }
-        TextField {
+        Label {
+            text: qsTr("Title")
+            color: appTheme.foreground
+            font.pixelSize: 12
+        }
+        ThemedTextField {
             id: titleField
             width: parent.width
-            placeholderText: qsTr("Title")
+            placeholderText: qsTr("What this pull request does")
             enabled: !dialog.busy
-            selectByMouse: true
         }
-        Rectangle {
+        Item { width: 1; height: 2 }
+        Label {
+            text: qsTr("Description")
+            color: appTheme.foreground
+            font.pixelSize: 12
+        }
+        ThemedTextArea {
+            id: bodyField
             width: parent.width
             height: 160
-            radius: Math.min(4, appTheme.radius)
-            color: appTheme.background
-            border.color: bodyField.activeFocus ? appTheme.accent : appTheme.surface0
-            ScrollView {
-                anchors.fill: parent
-                anchors.margins: 1
-                TextArea {
-                    id: bodyField
-                    wrapMode: TextEdit.Wrap
-                    placeholderText: qsTr("Description (optional)")
-                    enabled: !dialog.busy
-                    color: appTheme.foreground
-                    selectionColor: appTheme.accent
-                    selectedTextColor: appTheme.accentForeground
-                    font.pixelSize: 12
-                    background: null
-                }
-            }
+            placeholderText: qsTr("Optional. Shown as the pull request's body on GitHub.")
+            enabled: !dialog.busy
         }
         CheckBox {
             id: draftBox

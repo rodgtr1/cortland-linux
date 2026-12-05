@@ -1396,7 +1396,7 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap
                 opacity: 0.7
             }
-            TextField {
+            ThemedTextField {
                 id: paneRenameField
                 width: parent.width
                 placeholderText: qsTr("e.g. reviewer")
@@ -1434,7 +1434,7 @@ ApplicationWindow {
                 wrapMode: Text.WordWrap
                 opacity: 0.7
             }
-            TextField {
+            ThemedTextField {
                 id: renameField
                 width: parent.width
                 onAccepted: renameDialog.accept()
