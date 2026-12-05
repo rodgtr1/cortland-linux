@@ -429,11 +429,118 @@ Item {
 
     PullRequestDialog { id: prDialog }
 
+    // --- the project's checks (verify.h) ---------------------------------------------------
+    // The same results as the changes pane's Checks row, and Run checks.
+    // Hidden when the repository has nothing to run.
+    Item {
+        id: checksSection
+        readonly property string root: panel.hasRepository ? gitModel.repositoryRoot : ""
+        readonly property var vs: { verifyModel.revision; return verifyModel.stateFor(root) }
+        readonly property string status: vs.status || "off"
+        readonly property var checks: vs.checks || []
+        readonly property bool shown: root.length > 0 && status !== "off"
+        onRootChanged: if (root.length > 0) verifyModel.refresh(root)
+        Connections {
+            target: gitModel
+            // A verify.toml added, edited or committed changes what runs.
+            function onChanged() { if (checksSection.root.length > 0) verifyModel.refresh(checksSection.root) }
+        }
+        function symbol(state) {
+            switch (state) {
+            case "passed": return "✓"
+            case "failed": case "timedOut": return "✗"
+            case "running": return "●"
+            case "queued": return "○"
+            default: return "–"
+            }
+        }
+        function tone(state) {
+            switch (state) {
+            case "passed": return appTheme.success
+            case "failed": case "timedOut": return appTheme.error
+            case "running": return appTheme.warning
+            default: return appTheme.overlay0
+            }
+        }
+
+        visible: shown
+        anchors.top: prSection.bottom
+        anchors.topMargin: shown ? (prSection.shown ? 6 : 10) : 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: shown ? checksColumn.implicitHeight + 8 : 0
+
+        Rectangle { width: parent.width; height: 1; color: appTheme.surface0 }
+        Column {
+            id: checksColumn
+            x: 12
+            y: 8
+            width: parent.width - 24
+            spacing: 4
+            Text {
+                text: qsTr("Checks").toLocaleUpperCase(Qt.locale())
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                font.weight: Font.DemiBold
+            }
+            // ✓ test  ✗ lint  ● build, or why there's nothing to show.
+            Text {
+                id: checksLine
+                width: parent.width
+                elide: Text.ElideRight
+                textFormat: Text.StyledText
+                readonly property bool hasResults: (checksSection.status === "running" || checksSection.status === "done")
+                                                   && checksSection.checks.length > 0
+                text: hasResults
+                      ? checksSection.checks.map(c => "<font color='" + checksSection.tone(c.state) + "'>"
+                                                 + checksSection.symbol(c.state) + "</font> "
+                                                 + c.name.replace(/&/g, "&amp;").replace(/</g, "&lt;")).join("&nbsp;&nbsp;&nbsp;")
+                        + (checksSection.vs.stale ? "&nbsp;&nbsp;&nbsp;<font color='" + appTheme.overlay0 + "'>" + qsTr("(stale)") + "</font>" : "")
+                      : checksSection.status === "idle" ? qsTr("Not run yet")
+                      : checksSection.status === "untrusted" ? qsTr("Waiting for your OK to run .cortland/verify.toml")
+                      : checksSection.status === "declined" ? qsTr("Checks off for this repo")
+                      : (checksSection.vs.reason || "")
+                color: checksSection.status === "error" || checksSection.status === "unavailable" ? appTheme.error
+                       : hasResults ? appTheme.foreground : appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                opacity: hasResults && checksSection.vs.stale ? 0.7 : 1
+                HoverHandler { id: checksLineHover }
+                ToolTip.visible: checksLineHover.hovered && checksLine.hasResults
+                ToolTip.delay: 400
+                ToolTip.text: qsTr("✓ passed   ✗ failed   ● running   ○ waiting") + "\n\n"
+                              + checksSection.checks.map(c => checksSection.symbol(c.state) + " " + c.name + ": " + c.command).join("\n")
+                              + "\n\n" + qsTr("The changes pane shows each check's output.")
+            }
+            Text {
+                visible: (checksSection.vs.note || "").length > 0
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: checksSection.vs.note || ""
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+            }
+            SmallButton {
+                visible: checksSection.status === "untrusted" || checksSection.status === "declined"
+                width: parent.width
+                label: checksSection.status === "declined" ? qsTr("Change…") : qsTr("Review…")
+                onClicked: verifyModel.review(checksSection.root)
+            }
+            SmallButton {
+                visible: checksSection.status === "idle" || checksSection.status === "done"
+                         || checksSection.status === "running" || checksSection.status === "unavailable"
+                width: parent.width
+                label: checksSection.status === "running" ? qsTr("Running…") : qsTr("Run checks")
+                enabled: checksSection.status !== "running"
+                onClicked: verifyModel.run(checksSection.root)
+            }
+        }
+    }
+
     // --- uncommitted files ---------------------------------------------------------------
     ListView {
         id: fileList
         visible: panel.hasRepository
-        anchors.top: prSection.bottom
+        anchors.top: checksSection.bottom
         anchors.topMargin: 8
         anchors.left: parent.left
         anchors.right: parent.right

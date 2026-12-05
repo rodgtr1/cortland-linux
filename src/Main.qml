@@ -1442,6 +1442,26 @@ ApplicationWindow {
         }
     }
 
+    // A repository's verify.toml that came from its remote waits for an
+    // answer (verify.h): one question at a time.
+    VerifyDialog {
+        id: verifyDialog
+        onOpenFile: (path) => win.openInEditor(path)
+        onClosed: Qt.callLater(() => {
+            if (!verifyDialog.visible && !alertDialog.visible && win.currentGrid)
+                win.currentGrid.focusPane(win.currentGrid.activePane)
+        })
+    }
+    // An answer that couldn't be saved: said where it can't be missed.
+    Connections {
+        target: verifyModel
+        function onTrustSaveFailed(root, message) {
+            alertDialog.title = qsTr("Couldn't save your answer")
+            alertDialog.text = message
+            alertDialog.open()
+        }
+    }
+
     ThemedDialog {
         id: alertDialog
         property string text: ""

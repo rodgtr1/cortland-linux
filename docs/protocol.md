@@ -2143,8 +2143,12 @@ the `agents` array as formatted JSON.
 
 Runs a repository's checks, the same ones Cortland runs after an agent turn
 that changed files: `[verify] commands` in config.toml, or the repository's
-`.cortland/verify.toml` once the person has allowed it (its commands replace
-the global list; any change to the file needs allowing again). Each command
+`.cortland/verify.toml` (its commands replace the global list). A
+verify.toml made on that machine (untracked, edited and not committed, or
+last committed there and on no remote-tracking ref) runs without asking; one
+that came from a remote runs only once the person has answered Cortland's
+dialog with Allow once (until the next turn) or Always allow (for that
+content: any change asks again). Each command
 runs through `sh -c` in the pane's repository or worktree root, one after
 another, all of them; a sandboxed agent's checks run in its sandbox.
 
@@ -2182,8 +2186,10 @@ gets the restarted run's results.
 
 **Errors:** `"Terminal pane not found"`; `"That pane isn't in a git
 repository"`; `"No checks for this repository: …"` when no commands are
-configured; `"This repository's .cortland/verify.toml hasn't been allowed yet:
-…"` when it waits for the person's answer in the changes pane; a parse error
+configured; `"This repository's .cortland/verify.toml came from its remote
+and hasn't been allowed: …"` when it waits for the person's answer (the
+request also brings up the dialog in that window); `"Checks are off for this
+repository …"` after Don't run; a parse error
 in verify.toml; why a sandboxed agent's checks can't run (no bubblewrap, or
 the repository isn't its sandbox's workspace); `"Checks don't run in a remote
 window"`.

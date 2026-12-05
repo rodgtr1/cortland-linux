@@ -1,5 +1,6 @@
 #include "verify.h"
 #include "config.h"
+#include "gitservice.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -11,6 +12,7 @@
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QUrl>
 #include <QTimer>
 #include <algorithm>
 #include <csignal>
@@ -117,40 +119,166 @@ QString mainRepository(const QString& root) {
 
 // --- trust ---------------------------------------------------------------------------
 
+// --- provenance ----------------------------------------------------------------------
+
+QString describeRemote(const QString& urlIn) {
+    QString url = urlIn.trimmed();
+    if (url.isEmpty()) return {};
+    QString host, path;
+    if (url.contains(QStringLiteral("://"))) {
+        const QUrl u(url);
+        if (u.scheme() == QLatin1String("file")) return QDir::cleanPath(u.path());
+        host = u.host();
+        path = u.path();
+    } else {
+        // scp-like: [user@]host:path, where the colon comes before any slash.
+        const int colon = url.indexOf(':');
+        const int slash = url.indexOf('/');
+        if (colon > 0 && (slash < 0 || colon < slash)) {
+            host = url.left(colon).section('@', -1);
+            path = url.mid(colon + 1);
+        } else {
+            return QDir::cleanPath(url);  // a local path
+        }
+    }
+    while (path.startsWith('/')) path.remove(0, 1);
+    while (path.endsWith('/')) path.chop(1);
+    if (path.endsWith(QLatin1String(".git"))) path.chop(4);
+    if (host.isEmpty()) return path;
+    return path.isEmpty() ? host : host + '/' + path;
+}
+
+Provenance provenance(const QString& root) {
+    Provenance p;
+    const QString rel = QStringLiteral(".cortland/verify.toml");
+    git::RunOptions opts;
+    opts.timeoutMs = 5000;
+    opts.optionalLocks = false;
+    auto run = [&](const QStringList& args) { return git::runGit(root, args, opts); };
+    // When git can't tell, ask: never trust by accident.
+    auto unsure = [&] {
+        p.fetched = true;
+        p.why = QStringLiteral("unknown");
+        return p;
+    };
+
+    const git::ProcessResult inside = run({QStringLiteral("rev-parse"), QStringLiteral("--is-inside-work-tree")});
+    if (!inside.started || inside.timedOut) return unsure();
+    if (!inside.succeeded()) {
+        p.why = QStringLiteral("no git");  // not a repository: nothing was fetched
+        return p;
+    }
+    // Not tracked (untracked or ignored): made on this machine.
+    const git::ProcessResult tracked = run({QStringLiteral("ls-files"), QStringLiteral("--error-unmatch"),
+                                            QStringLiteral("--"), rel});
+    if (!tracked.started || tracked.timedOut) return unsure();
+    if (!tracked.succeeded()) {
+        p.why = QStringLiteral("untracked");
+        return p;
+    }
+    // Tracked with edits not committed (in the index or the working tree):
+    // what's there now was written here.
+    const git::ProcessResult diff = run({QStringLiteral("diff"), QStringLiteral("--quiet"), QStringLiteral("HEAD"),
+                                         QStringLiteral("--"), rel});
+    if (!diff.started || diff.timedOut) return unsure();
+    if (diff.exitCode == 1) {
+        p.why = QStringLiteral("modified");
+        return p;
+    }
+    if (diff.exitCode != 0) {
+        // No HEAD yet: staged in a new repository.
+        if (!run({QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                  QStringLiteral("HEAD")}).succeeded()) {
+            p.why = QStringLiteral("modified");
+            return p;
+        }
+        return unsure();
+    }
+    const git::ProcessResult log = run({QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%H"),
+                                        QStringLiteral("--"), rel});
+    const QString commit = QString::fromUtf8(log.stdoutBytes).trimmed();
+    if (!log.succeeded() || commit.isEmpty()) return unsure();
+    // On a remote-tracking ref: it came with a clone, pull or fetch.
+    const git::ProcessResult refs = run({QStringLiteral("for-each-ref"), QStringLiteral("--contains"), commit,
+                                         QStringLiteral("--format=%(refname)"), QStringLiteral("refs/remotes")});
+    if (!refs.succeeded()) return unsure();
+    const QStringList names = QString::fromUtf8(refs.stdoutBytes).split('\n', Qt::SkipEmptyParts);
+    if (names.isEmpty()) {
+        p.why = QStringLiteral("local commit");
+        return p;
+    }
+    p.fetched = true;
+    p.why = QStringLiteral("remote commit");
+    // refs/remotes/<remote>/<branch>: the remote's URL, preferring origin.
+    QString remote = names.first().section('/', 2, 2);
+    for (const QString& n : names)
+        if (n.section('/', 2, 2) == QLatin1String("origin")) remote = QStringLiteral("origin");
+    const git::ProcessResult url = run({QStringLiteral("remote"), QStringLiteral("get-url"), remote});
+    if (url.succeeded()) p.remote = describeRemote(QString::fromUtf8(url.stdoutBytes));
+    return p;
+}
+
+// --- trust ---------------------------------------------------------------------------
+
 TrustStore::TrustStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
 
 QString TrustStore::defaultPath() {
     const QString state = qEnvironmentVariable("XDG_STATE_HOME");
-    const QString base = state.isEmpty() ? QDir::homePath() + QStringLiteral("/.local/state") : state;
+    // A relative XDG_STATE_HOME is invalid by the spec: use the default.
+    const QString base = state.isEmpty() || QDir::isRelativePath(state) ? QDir::homePath() + QStringLiteral("/.local/state")
+                                                                        : state;
     return base + QStringLiteral("/cortland/verify-trust.json");
 }
 
-QHash<QString, QString> TrustStore::load() const {
-    QHash<QString, QString> out;
+// {repository: {"allowed": hash} | {"denied": hash}}; a plain string is an
+// allowed hash (the first format).
+QHash<QString, QVariantMap> TrustStore::load() const {
+    QHash<QString, QVariantMap> out;
     QFile f(m_path);
     if (!f.open(QIODevice::ReadOnly)) return out;
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
-    for (auto it = o.begin(); it != o.end(); ++it) out.insert(it.key(), it.value().toString());
+    for (auto it = o.begin(); it != o.end(); ++it) {
+        if (it.value().isString()) out.insert(it.key(), {{QStringLiteral("allowed"), it.value().toString()}});
+        else if (it.value().isObject()) out.insert(it.key(), it.value().toObject().toVariantMap());
+    }
     return out;
 }
 
-bool TrustStore::isAllowed(const QString& repository, const QString& hash) const {
-    if (repository.isEmpty() || hash.isEmpty()) return false;
-    return load().value(QDir::cleanPath(repository)) == hash;
+TrustStore::Answer TrustStore::answer(const QString& repository, const QString& hash) const {
+    if (repository.isEmpty() || hash.isEmpty()) return Answer::None;
+    const QVariantMap m = load().value(QDir::cleanPath(repository));
+    if (m.value(QStringLiteral("allowed")).toString() == hash) return Answer::Allowed;
+    if (m.value(QStringLiteral("denied")).toString() == hash) return Answer::Denied;
+    return Answer::None;
 }
 
-bool TrustStore::allow(const QString& repository, const QString& hash) {
-    if (repository.isEmpty() || hash.isEmpty()) return false;
-    QHash<QString, QString> all = load();
-    all.insert(QDir::cleanPath(repository), hash);
+bool TrustStore::allow(const QString& repository, const QString& hash, QString* error) {
+    return record(repository, hash, QStringLiteral("allowed"), error);
+}
+
+bool TrustStore::deny(const QString& repository, const QString& hash, QString* error) {
+    return record(repository, hash, QStringLiteral("denied"), error);
+}
+
+bool TrustStore::record(const QString& repository, const QString& hash, const QString& key, QString* error) {
+    auto fail = [&](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (repository.isEmpty() || hash.isEmpty()) return fail(QStringLiteral("nothing to record"));
+    QHash<QString, QVariantMap> all = load();
+    all.insert(QDir::cleanPath(repository), {{key, hash}});
     QJsonObject o;
-    for (auto it = all.cbegin(); it != all.cend(); ++it) o.insert(it.key(), it.value());
-    QDir().mkpath(QFileInfo(m_path).absolutePath());
+    for (auto it = all.cbegin(); it != all.cend(); ++it) o.insert(it.key(), QJsonObject::fromVariantMap(it.value()));
+    const QString dir = QFileInfo(m_path).absolutePath();
+    if (!QDir().mkpath(dir)) return fail(QStringLiteral("couldn't create the folder %1").arg(dir));
     QSaveFile f(m_path);
-    if (!f.open(QIODevice::WriteOnly)) return false;
+    if (!f.open(QIODevice::WriteOnly)) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
     f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
-    return f.commit();
+    if (!f.commit()) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
+    if (error) error->clear();
+    return true;
 }
 
 // --- output --------------------------------------------------------------------------
@@ -388,10 +516,25 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
         } else if (file.settings.hasCommands && !file.settings.commands.isEmpty()) {
             r.fromFile = true;
             for (const Command& c : file.settings.commands) r.fileCommands << c.command;
-            if (m_trust->isAllowed(r.repository, file.hash)) {
+            const TrustStore::Answer answer = m_trust->answer(r.repository, file.hash);
+            bool trusted = answer == TrustStore::Answer::Allowed || r.onceHash == file.hash;
+            if (!trusted && answer == TrustStore::Answer::None) {
+                // Made here or fetched (verify::provenance)? Looked up once per content.
+                if (r.checkedHash != file.hash) {
+                    const Provenance p = provenance(root);
+                    r.checkedHash = file.hash;
+                    r.localHash = p.fetched ? QString() : file.hash;
+                    r.remote = p.remote;
+                    // Remembered, so pushing it later doesn't make it ask. A
+                    // failed save only means looking again next session.
+                    if (!p.fetched) m_trust->allow(r.repository, file.hash);
+                }
+                trusted = r.localHash == file.hash;
+            }
+            if (trusted) {
                 r.settings = merge(global, file.settings, file.table);
             } else {
-                status = r.declinedHash == file.hash ? "declined" : "untrusted";
+                status = answer == TrustStore::Answer::Denied ? "declined" : "untrusted";
                 r.settings = {};
             }
         } else {
@@ -402,6 +545,11 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
     }
     if (status.isEmpty()) status = r.settings.commands.isEmpty() ? "off" : r.checks.isEmpty() ? "idle" : "done";
     r.status = status;
+    // Answered (here, in another window, or the file changed): no question.
+    if (status != "untrusted" && status != "declined") {
+        m_askQueue.removeAll(r.root);
+        r.promptNote.clear();
+    }
     return r;
 }
 
@@ -445,7 +593,40 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("timeoutSeconds"), r.checksTimeout},
             {QStringLiteral("pane"), r.pane},
             {QStringLiteral("note"), r.note},
+            {QStringLiteral("remote"), r.remote},
+            {QStringLiteral("hash"), r.fileHash},
+            {QStringLiteral("asked"), m_askQueue.contains(r.root)},
             {QStringLiteral("trigger"), trigger}};
+}
+
+QVariantMap VerifyModel::paneChecks() const {
+    QVariantMap out;
+    for (auto it = m_paneResults.cbegin(); it != m_paneResults.cend(); ++it) out.insert(it.key(), it.value());
+    for (const Root* r : std::as_const(m_roots))
+        if (r->run && !r->pane.isEmpty()) out.insert(r->pane, QStringLiteral("running"));
+    return out;
+}
+
+QVariantMap VerifyModel::prompt() {
+    for (const QString& root : std::as_const(m_askQueue)) {
+        const Root* r = m_roots.value(root);
+        if (!r || (r->status != "untrusted" && r->status != "declined")) continue;
+        QString name = QFileInfo(r->repository).fileName();
+        if (name.isEmpty()) name = r->repository;
+        return {{QStringLiteral("root"), r->root},
+                {QStringLiteral("repoName"), name},
+                {QStringLiteral("file"), repoFilePath(r->root)},
+                {QStringLiteral("commands"), r->fileCommands},
+                {QStringLiteral("remote"), r->remote},
+                {QStringLiteral("hash"), r->fileHash},
+                {QStringLiteral("declined"), r->status == "declined"},
+                {QStringLiteral("note"), r->promptNote}};
+    }
+    return {};
+}
+
+void VerifyModel::ask(Root& r) {
+    if (!m_askQueue.contains(r.root)) m_askQueue << r.root;
 }
 
 void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
@@ -454,10 +635,16 @@ void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
     const QString root = QDir::cleanPath(rootIn);
     // A run in progress tests code this turn has changed: start over.
     if (Root* existing = m_roots.value(root); existing && existing->run) cancel(*existing);
+    // Allow once and a dismissed question last until the next turn.
+    if (Root* existing = m_roots.value(root)) {
+        existing->onceHash.clear();
+        existing->dismissedHash.clear();
+    }
     Root& r = load(root);
     ++r.changeSeq;
     r.pane = paneId;
     if (r.status == "idle" || r.status == "done") start(r, paneId, Trigger::Turn);
+    else if (r.status == "untrusted") ask(r);
     if (!r.run) failWaiters(r);
     bump();
 }
@@ -476,45 +663,91 @@ bool VerifyModel::run(const QString& rootIn) {
     Root& r = load(root);
     bool started = false;
     if (r.status == "idle" || r.status == "done") started = start(r, r.pane, Trigger::Manual);
+    else if (r.status == "untrusted") ask(r);  // asked for: the question comes back
     if (!r.run) failWaiters(r);
     bump();
     return started;
 }
 
-void VerifyModel::allow(const QString& rootIn) {
-    const QString root = QDir::cleanPath(rootIn);
-    Root* r = m_roots.value(root);
-    if (!r || r->run || (r->status != "untrusted" && r->status != "declined")) return;
-    const QString shown = r->fileHash;
-    // Allow exactly what the prompt showed: re-read, and if the file has
-    // changed since, ask about the new content instead.
-    const RepoFile now = readRepoFile(root);
-    if (now.hash != shown) {
-        load(root);
+VerifyModel::Root* VerifyModel::answering(const QString& rootIn, const QString& hash) {
+    Root* r = m_roots.value(QDir::cleanPath(rootIn));
+    if (!r || r->run) return nullptr;
+    // Decide only about what the dialog showed: if the file changed since,
+    // show the new content instead.
+    const RepoFile now = readRepoFile(r->root);
+    if (hash.isEmpty() || now.hash != hash || r->fileHash != hash) {
+        load(r->root);
+        if (r->status == "untrusted" || r->status == "declined") {
+            ask(*r);
+            r->promptNote = tr("The file changed while this was open. This is its new content.");
+        }
         bump();
-        return;
+        return nullptr;
     }
-    m_trust->allow(r->repository, shown);
-    r->declinedHash.clear();
-    load(root);
+    m_askQueue.removeAll(r->root);
+    r->promptNote.clear();
+    return r;
+}
+
+void VerifyModel::allowOnce(const QString& root, const QString& hash) {
+    Root* r = answering(root, hash);
+    if (!r) return;
+    r->onceHash = hash;
+    r->dismissedHash.clear();
+    load(r->root);
     // The turn that asked is still waiting for its checks.
     if (r->status == "idle" || r->status == "done") start(*r, r->pane, r->changeSeq > 0 ? Trigger::Turn : Trigger::Manual);
     bump();
 }
 
-void VerifyModel::notNow(const QString& rootIn) {
-    Root* r = m_roots.value(QDir::cleanPath(rootIn));
-    if (!r || r->status != "untrusted") return;
-    r->declinedHash = r->fileHash;
-    r->status = "declined";
+void VerifyModel::allowAlways(const QString& root, const QString& hash) {
+    Root* r = answering(root, hash);
+    if (!r) return;
+    QString error;
+    if (!m_trust->allow(r->repository, hash, &error)) {
+        // Runs now anyway, as Allow once, and says so where it's seen.
+        r->onceHash = hash;
+        r->note = tr("Couldn't save “Always allow” (%1), so it applies until the next turn and Cortland will ask "
+                     "again.").arg(error);
+        emit trustSaveFailed(r->root, r->note);
+    }
+    r->dismissedHash.clear();
+    load(r->root);
+    if (r->status == "idle" || r->status == "done") start(*r, r->pane, r->changeSeq > 0 ? Trigger::Turn : Trigger::Manual);
     bump();
 }
 
-void VerifyModel::reconsider(const QString& rootIn) {
+void VerifyModel::deny(const QString& root, const QString& hash) {
+    Root* r = answering(root, hash);
+    if (!r) return;
+    r->onceHash.clear();
+    QString error;
+    if (!m_trust->deny(r->repository, hash, &error)) {
+        r->dismissedHash = hash;
+        r->note = tr("Couldn't save “Don't run” (%1): nothing runs, but Cortland will ask again after the next turn.")
+                      .arg(error);
+        emit trustSaveFailed(r->root, r->note);
+    }
+    load(r->root);
+    failWaiters(*r);
+    bump();
+}
+
+void VerifyModel::dismiss(const QString& rootIn) {
     Root* r = m_roots.value(QDir::cleanPath(rootIn));
     if (!r) return;
-    r->declinedHash.clear();
-    load(r->root);
+    m_askQueue.removeAll(r->root);
+    r->promptNote.clear();
+    if (r->status == "untrusted") r->dismissedHash = r->fileHash;
+    bump();
+}
+
+void VerifyModel::review(const QString& rootIn) {
+    if (rootIn.isEmpty()) return;
+    const QString root = QDir::cleanPath(rootIn);
+    if (Root* existing = m_roots.value(root); existing && existing->run) return;
+    Root& r = load(root);
+    if (r.status == "untrusted" || r.status == "declined") ask(r);
     bump();
 }
 
@@ -686,6 +919,7 @@ void VerifyModel::complete(Root& r) {
     if (!r.pane.isEmpty()) {
         if (failed > 0) m_failedPanes.insert(r.pane);
         else m_failedPanes.remove(r.pane);
+        m_paneResults.insert(r.pane, failed > 0 ? QStringLiteral("failed") : QStringLiteral("passed"));
     }
     if (failed == 0) {
         if (!r.pane.isEmpty()) m_autoRounds.remove(r.pane);
@@ -760,9 +994,15 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
     Root* existing = m_roots.value(root);
     if (!existing || !existing->run) {
         Root& r = load(root);
-        if (r.status == "untrusted" || r.status == "declined")
-            return fail(tr("This repository's .cortland/verify.toml hasn't been allowed yet: allow it in the "
-                           "changes pane first"));
+        if (r.status == "untrusted") {
+            ask(r);
+            bump();
+            return fail(tr("This repository's .cortland/verify.toml came from its remote and hasn't been allowed: "
+                           "answer the question in Cortland's window (Allow once or Always allow) first"));
+        }
+        if (r.status == "declined")
+            return fail(tr("Checks are off for this repository (Don't run was chosen for its .cortland/verify.toml): "
+                           "change that from the changes pane"));
         if (r.status == "error") return fail(r.reason);
         if (r.status == "off")
             return fail(tr("No checks for this repository: set [verify] commands in config.toml or the repository's "

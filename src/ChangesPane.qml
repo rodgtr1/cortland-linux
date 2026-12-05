@@ -398,68 +398,12 @@ FocusScope {
             id: checksColumn
             width: parent.width
 
-            // The trust prompt: a repository's verify.toml runs nothing until
-            // it's allowed, and asks again whenever it changes.
-            Item {
-                visible: checksBar.status === "untrusted"
-                width: parent.width
-                height: visible ? trustColumn.implicitHeight + 16 : 0
-                Column {
-                    id: trustColumn
-                    x: 12
-                    y: 8
-                    width: parent.width - 24
-                    spacing: 6
-                    Text {
-                        width: parent.width
-                        text: qsTr("This repo wants to run after agent turns:")
-                        color: appTheme.foreground
-                        font.pixelSize: 12
-                        font.weight: Font.DemiBold
-                        wrapMode: Text.WordWrap
-                    }
-                    Repeater {
-                        model: checksBar.vs.commands || []
-                        delegate: Text {
-                            required property string modelData
-                            width: trustColumn.width
-                            leftPadding: 10
-                            text: modelData
-                            color: appTheme.foreground
-                            font.family: pane.mono
-                            font.pixelSize: 11
-                            wrapMode: Text.WrapAnywhere
-                        }
-                    }
-                    Text {
-                        width: parent.width
-                        text: qsTr("From %1. Allow runs these as you, now and after each turn that changes files, until the file changes.")
-                              .arg(".cortland/verify.toml")
-                        color: appTheme.overlay0
-                        font.pixelSize: 11
-                        wrapMode: Text.WordWrap
-                    }
-                    Row {
-                        spacing: 8
-                        BarButton {
-                            label: qsTr("Allow")
-                            tip: qsTr("Run these commands for this repository")
-                            onClicked: verifyModel.allow(checksBar.root)
-                        }
-                        BarButton {
-                            label: qsTr("Not now")
-                            tip: qsTr("Don't run them; ask again when the file changes")
-                            onClicked: verifyModel.notNow(checksBar.root)
-                        }
-                    }
-                }
-            }
-
             // One row: the checks at a glance, or why there are none.
+            // A repository's verify.toml that came from its remote is asked
+            // about in a dialog (VerifyDialog.qml); here it only says so.
             Item {
-                visible: checksBar.status !== "untrusted"
                 width: parent.width
-                height: visible ? 30 : 0
+                height: 30
                 Row {
                     id: checksRow
                     x: 12
@@ -516,7 +460,9 @@ FocusScope {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: text.length > 0
                         text: checksBar.status === "idle" ? qsTr("not run yet")
-                              : checksBar.status === "declined" ? qsTr("this repo's checks are off for now")
+                              : checksBar.status === "untrusted" ? (checksBar.vs.asked ? qsTr("waiting for your answer about .cortland/verify.toml")
+                                                                                       : qsTr("not run: .cortland/verify.toml needs your OK"))
+                              : checksBar.status === "declined" ? qsTr("Checks off for this repo")
                               : checksBar.status === "error" || checksBar.status === "unavailable" ? checksBar.vs.reason
                               : checksBar.vs.stale ? qsTr("stale: files changed since")
                               : ""
@@ -540,13 +486,13 @@ FocusScope {
                         onClicked: verifyModel.sendFailures(checksBar.root)
                     }
                     BarButton {
-                        visible: checksBar.status === "declined"
-                        label: qsTr("Review…")
-                        tip: qsTr("Show what this repo's .cortland/verify.toml wants to run")
-                        onClicked: verifyModel.reconsider(checksBar.root)
+                        visible: checksBar.status === "declined" || checksBar.status === "untrusted"
+                        label: checksBar.status === "declined" ? qsTr("Change…") : qsTr("Review…")
+                        tip: qsTr("Show what this repo's .cortland/verify.toml runs, and choose whether it may")
+                        onClicked: verifyModel.review(checksBar.root)
                     }
                     BarButton {
-                        visible: checksBar.status !== "declined" && checksBar.status !== "error"
+                        visible: checksBar.status !== "declined" && checksBar.status !== "error" && checksBar.status !== "untrusted"
                         enabled: checksBar.status !== "running"
                         label: checksBar.status === "running" ? qsTr("Running…") : qsTr("Run checks")
                         tip: qsTr("Run this project's checks now")

@@ -395,13 +395,16 @@ Rectangle {
                                                  ? ({ count: 0 })
                                                  : (turnTracker.changedFilesTick,
                                                     turnTracker.rowFiles([rowItem.paneId]))
-                    // Its last checks failed (verify.h): a mark after the count.
-                    readonly property bool checksFailed: verifyModel.failedPanes[rowItem.paneId] === true
+                    // Its checks (verify.h), after the count: ✗ failed, ✓ passed
+                    // (subtle), ● running.
+                    readonly property string checks: verifyModel.paneChecks[rowItem.paneId] || ""
                     visible: files.count > 0
                     width: parent.width
                     textFormat: Text.StyledText
                     text: (files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count))
-                          + (checksFailed ? "  <font color='" + appTheme.error + "'>" + qsTr("✗ checks") + "</font>" : "")
+                          + (checks === "failed" ? "  <font color='" + appTheme.error + "'>" + qsTr("✗ checks") + "</font>"
+                             : checks === "running" ? "  <font color='" + appTheme.warning + "'>" + qsTr("● checks") + "</font>"
+                             : checks === "passed" ? "  " + qsTr("✓ checks") : "")
                     color: filesHover.hovered ? appTheme.accent : appTheme.overlay0
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     font.features: { "tnum": 1 }

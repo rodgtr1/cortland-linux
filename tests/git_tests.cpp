@@ -301,6 +301,19 @@ struct VerifyRig {
         QDir().mkpath(repo.file(".cortland"));
         repo.write(".cortland/verify.toml", toml);
     }
+    // A verify.toml that came from a remote: committed and on origin's
+    // remote-tracking ref (as after a clone or pull).
+    QTemporaryDir originDir;
+    void writeFetched(const QByteArray& toml) {
+        writeFile(toml);
+        repo.commitAll("verify.toml");
+        if (repo.git({"remote"}).trimmed().isEmpty()) {
+            Repo::gitIn(originDir.path(), {"init", "-q", "--bare", "-b", "main"});
+            repo.git({"remote", "add", "origin", originDir.path()});
+        }
+        repo.git({"push", "-q", "-u", "origin", "main"});
+    }
+    QVariantMap prompt() { return model->prompt(); }
 };
 
 
@@ -4380,6 +4393,102 @@ max_auto_rounds = 3
         // Another instance reads the same file.
         verify::TrustStore again(store.path());
         QVERIFY(again.isAllowed("/repo", "bbb"));
+        // Don't run is an answer too, for that content only.
+        QVERIFY(store.deny("/repo", "ccc"));
+        QVERIFY(store.answer("/repo", "ccc") == verify::TrustStore::Answer::Denied);
+        QVERIFY(store.answer("/repo", "bbb") == verify::TrustStore::Answer::None);
+        QVERIFY(!store.isAllowed("/repo", "ccc"));
+        // The first format (a plain hash) still reads as allowed.
+        QFile old(state.filePath("old.json"));
+        QVERIFY(old.open(QIODevice::WriteOnly));
+        old.write(R"({"/repo": "ddd"})");
+        old.close();
+        QVERIFY(verify::TrustStore(old.fileName()).isAllowed("/repo", "ddd"));
+        // A store that can't be written says why.
+        QFile blocker(state.filePath("blocker"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));
+        blocker.close();
+        verify::TrustStore broken(state.filePath("blocker/cortland/verify-trust.json"));
+        QString error;
+        QVERIFY(!broken.allow("/repo", "aaa", &error));
+        QVERIFY2(error.contains("blocker"), qPrintable(error));
+        QVERIFY(!broken.deny("/repo", "aaa", &error));
+        QVERIFY(!error.isEmpty());
+    }
+
+    void verifyDescribesRemotes() {
+        QCOMPARE(verify::describeRemote("git@github.com:owner/repo.git"), QString("github.com/owner/repo"));
+        QCOMPARE(verify::describeRemote("https://github.com/owner/repo"), QString("github.com/owner/repo"));
+        QCOMPARE(verify::describeRemote("https://user@gitlab.com/group/sub/repo.git/"), QString("gitlab.com/group/sub/repo"));
+        QCOMPARE(verify::describeRemote("ssh://git@host.example:2222/owner/repo.git"), QString("host.example/owner/repo"));
+        QCOMPARE(verify::describeRemote("/srv/git/repo.git"), QString("/srv/git/repo.git"));
+        QCOMPARE(verify::describeRemote("file:///srv/git/repo.git"), QString("/srv/git/repo.git"));
+        QCOMPARE(verify::describeRemote(""), QString());
+    }
+
+    // Only a verify.toml that arrived from a remote is asked about.
+    void verifyProvenanceRule() {
+        const QString rel = ".cortland/verify.toml";
+        Repo origin(false);
+        Repo::gitIn(origin.path, {"init", "-q", "--bare", "-b", "main"});
+        Repo a;
+        a.write("a.txt", "a\n");
+        a.commitAll("init");
+        a.git({"remote", "add", "origin", origin.path});
+        a.git({"push", "-q", "-u", "origin", "main"});
+
+        // Not a repository: nothing came from anywhere.
+        QTemporaryDir plain;
+        QVERIFY(!verify::provenance(plain.path()).fetched);
+        // Untracked.
+        a.write(rel, "commands = [\"true\"]\n");
+        verify::Provenance p = verify::provenance(a.path);
+        QVERIFY(!p.fetched);
+        QCOMPARE(p.why, QString("untracked"));
+        // Ignored.
+        a.write(".gitignore", ".cortland/\n");
+        p = verify::provenance(a.path);
+        QVERIFY(!p.fetched);
+        QCOMPARE(p.why, QString("untracked"));
+        a.remove(".gitignore");
+        // Staged, uncommitted.
+        a.git({"add", rel});
+        QCOMPARE(verify::provenance(a.path).why, QString("modified"));
+        // Committed here, on no remote ref.
+        a.commitAll("verify");
+        p = verify::provenance(a.path);
+        QVERIFY(!p.fetched);
+        QCOMPARE(p.why, QString("local commit"));
+        // Pushed: now on origin/main, as for anyone who clones it.
+        a.git({"push", "-q", "origin", "main"});
+
+        // A clone gets it from the remote: asked, and the dialog names where from.
+        QTemporaryDir cloneParent;
+        const QString clonePath = QFileInfo(cloneParent.path()).canonicalFilePath() + "/clone";
+        Repo::gitIn(cloneParent.path(), {"clone", "-q", origin.path, clonePath});
+        p = verify::provenance(clonePath);
+        QVERIFY(p.fetched);
+        QCOMPARE(p.why, QString("remote commit"));
+        QCOMPARE(p.remote, origin.path);
+        // A remote on GitHub shows as host/owner/repo.
+        Repo::gitIn(clonePath, {"remote", "set-url", "origin", "git@github.com:someone/project.git"});
+        QCOMPARE(verify::provenance(clonePath).remote, QString("github.com/someone/project"));
+        // Edited in the clone and not committed: the content there is local.
+        QFile f(clonePath + "/" + rel);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write("timeout_seconds = 5\n");
+        f.close();
+        QCOMPARE(verify::provenance(clonePath).why, QString("modified"));
+        QVERIFY(!verify::provenance(clonePath).fetched);
+        // ... and once committed there (not pushed), still local.
+        Repo::gitIn(clonePath, {"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "-am", "edit"});
+        QCOMPARE(verify::provenance(clonePath).why, QString("local commit"));
+        // Made in `a` but pushed before Cortland looked: git can't tell it from
+        // a fetched one, so it's asked (the model remembers content it saw
+        // while it was still local, so pushing that doesn't ask).
+        a.write("b.txt", "b\n");
+        a.commitAll("b");
+        QVERIFY(verify::provenance(a.path).fetched);
     }
 
     void verifyStripsAnsiAndKeepsTheTail() {
@@ -4520,83 +4629,259 @@ max_auto_rounds = 3
         QVERIFY(!rig.state_().value("stale").toBool());
 
         // A later turn that can't run its checks leaves the results stale:
-        // here the repository's file appears and isn't allowed yet.
-        rig.writeFile("commands = [\"true\"]\n");
+        // here a fetched verify.toml appears and isn't allowed yet.
+        rig.writeFetched("commands = [\"true\"]\n");
         rig.model->turnFinished("p1", rig.repo.path);
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
         QVERIFY(rig.state_().value("stale").toBool());
         QVERIFY(!rig.model->isRunning(rig.repo.path));
     }
 
-    void verifyRepoFileNeedsTrustAndReasksOnChange() {
+    // A verify.toml made here runs without a question, and its content is
+    // remembered, so pushing it later doesn't ask either.
+    void verifyLocalFileRunsWithoutAsking() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString ran = scratch.filePath("ran");
+        rig.writeFile(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(rig.prompt().isEmpty());
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+        verify::TrustStore store(rig.state.filePath("trust.json"));
+        QVERIFY(store.isAllowed(rig.repo.path, verify::readRepoFile(rig.repo.path).hash));
+        // Committed and pushed: the same content, already known.
+        QFile::remove(ran);
+        rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(rig.prompt().isEmpty());
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+    }
+
+    // A fetched file: nothing runs, and the dialog's question describes it.
+    // Escape (dismiss) asks again at the next turn.
+    void verifyFetchedFileAsks() {
         VerifyRig rig;
         QTemporaryDir scratch;
         const QString ran = scratch.filePath("ran");
         rig.setCommands({"true"});  // global commands, replaced by the file's
-        rig.writeFile(QString("[verify]\ncommands = [\"touch %1\"]\n").arg(ran).toUtf8());
-        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.writeFetched(QString("[verify]\ncommands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        QVERIFY(rig.prompt().isEmpty());  // nothing asks before a turn needs it
 
-        // Seen for the first time: nothing runs, the prompt lists the commands.
         rig.model->turnFinished("p1", rig.repo.path);
         QVariantMap s = rig.state_();
         QCOMPARE(s.value("status").toString(), QString("untrusted"));
-        QCOMPARE(s.value("commands").toStringList(), QStringList{"touch " + ran});
+        QVERIFY(s.value("asked").toBool());
+        QVariantMap q = rig.prompt();
+        QCOMPARE(q.value("root").toString(), rig.repo.path);
+        QCOMPARE(q.value("repoName").toString(), QFileInfo(rig.repo.path).fileName());
+        QCOMPARE(q.value("commands").toStringList(), QStringList{"touch " + ran});
+        QCOMPARE(q.value("remote").toString(), rig.originDir.path());
+        QCOMPARE(q.value("hash").toString(), verify::readRepoFile(rig.repo.path).hash);
+        QVERIFY(q.value("file").toString().endsWith("/.cortland/verify.toml"));
         QVERIFY(!rig.model->isRunning(rig.repo.path));
         QVERIFY(!rig.model->run(rig.repo.path));  // the button doesn't get around it
         bool replied = false;
         rig.model->runForPane("p1", true, [&](const QVariantMap& r) {
             replied = true;
             QVERIFY(!r.value("ok").toBool());
-            QVERIFY(r.value("error").toString().contains("allow"));
+            QVERIFY(r.value("error").toString().contains("allowed"));
         });
         QVERIFY(replied);
+
+        // Escape: the question goes away, nothing runs.
+        rig.model->dismiss(rig.repo.path);
+        QVERIFY(rig.prompt().isEmpty());
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QVERIFY(!rig.state_().value("asked").toBool());
+        // Run checks or cortland-ctl verify bring it back.
+        rig.model->runForPane("p1", false, [](const QVariantMap&) {});
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
+        rig.model->dismiss(rig.repo.path);
+        rig.model->run(rig.repo.path);
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
+        rig.model->dismiss(rig.repo.path);
+        // So does the next turn.
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         QTest::qWait(200);
         QVERIFY(!QFile::exists(ran));
+    }
 
-        // Not now: still nothing, until reconsidered.
-        rig.model->notNow(rig.repo.path);
-        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
+    void verifyAllowOnceRunsUntilTheNextTurn() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString log = scratch.filePath("log");
+        rig.writeFetched(QString("commands = [\"echo run >> %1\"]\n").arg(log).toUtf8());
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
         rig.model->turnFinished("p1", rig.repo.path);
-        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
-        QVERIFY(!QFile::exists(ran));
-        rig.model->reconsider(rig.repo.path);
-        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
-
-        // A file changed after the prompt showed isn't allowed by its Allow.
-        rig.writeFile(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
-        rig.model->allow(rig.repo.path);
-        s = rig.state_();
-        QCOMPARE(s.value("status").toString(), QString("untrusted"));
-        QCOMPARE(s.value("commands").toStringList().size(), 2);
-        QVERIFY(!QFile::exists(ran));
-
-        // Allow: the waiting turn's checks run.
-        rig.model->allow(rig.repo.path);
+        const QString hash = rig.prompt().value("hash").toString();
+        rig.model->allowOnce(rig.repo.path, hash);
+        QVERIFY(rig.prompt().isEmpty());
         QVERIFY(finished.wait(5000));
-        QVERIFY(QFile::exists(ran));
-        QCOMPARE(rig.state_().value("checks").toList().size(), 2);
-
-        // Allowed content runs on the next turn without asking.
-        QFile::remove(ran);
-        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("trigger").toString(), QString("turn"));
+        // Until the next turn, Run checks works.
+        QVERIFY(rig.model->run(rig.repo.path));
         QVERIFY(finished.wait(5000));
-        QVERIFY(QFile::exists(ran));
-
-        // An agent edits the file: it asks again and doesn't run.
-        QFile::remove(ran);
-        rig.writeFile(QString("commands = [\"touch %1\", \"echo changed\"]\n").arg(ran).toUtf8());
+        // The next turn asks again and runs nothing.
         rig.model->turnFinished("p1", rig.repo.path);
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         QTest::qWait(200);
+        QFile f(log);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("run\nrun\n"));
+        // Nothing was saved.
+        QVERIFY(!verify::TrustStore(rig.state.filePath("trust.json")).isAllowed(rig.repo.path, hash));
+    }
+
+    void verifyAlwaysAllowPersistsAndReasksOnChange() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString ran = scratch.filePath("ran");
+        rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        const QString shown = rig.prompt().value("hash").toString();
+
+        // The file changes (a pull) while the dialog is open: the answer is for
+        // what it showed, so nothing is decided and it shows the new content.
+        rig.writeFetched(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
+        rig.model->allowAlways(rig.repo.path, shown);
+        QVariantMap q = rig.prompt();
+        QCOMPARE(q.value("commands").toStringList().size(), 2);
+        QVERIFY(q.value("hash").toString() != shown);
+        QVERIFY(q.value("note").toString().contains("changed"));
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
         QVERIFY(!QFile::exists(ran));
 
-        // A new model (a restart) remembers the allowed content only.
+        // Always allow: the waiting turn's checks run, and the next turn's.
+        rig.model->allowAlways(rig.repo.path, q.value("hash").toString());
+        QVERIFY(rig.prompt().isEmpty());
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+        QFile::remove(ran);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(rig.prompt().isEmpty());
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+
+        // A restart remembers it.
         VerifyModel again(nullptr, rig.state.filePath("trust.json"));
         again.setEnvironment({[&] { return rig.global; }, [&] { return rig.panes; }, {}, {}, {}, {}});
-        QCOMPARE(again.stateFor(rig.repo.path).value("status").toString(), QString("untrusted"));
-        rig.writeFile(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
-        again.refresh(rig.repo.path);
         QCOMPARE(again.stateFor(rig.repo.path).value("status").toString(), QString("idle"));
+
+        // A pull that changes the file asks again and doesn't run.
+        QFile::remove(ran);
+        rig.writeFetched(QString("commands = [\"touch %1\", \"echo changed\"]\n").arg(ran).toUtf8());
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
+        QTest::qWait(200);
+        QVERIFY(!QFile::exists(ran));
+    }
+
+    void verifyDontRunPersists() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString ran = scratch.filePath("ran");
+        rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        rig.model->turnFinished("p1", rig.repo.path);
+        rig.model->deny(rig.repo.path, rig.prompt().value("hash").toString());
+        QVERIFY(rig.prompt().isEmpty());
+        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
+        // Turns don't ask, and nothing runs.
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(rig.prompt().isEmpty());
+        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
+        QVariantMap reply;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { reply = r; });
+        QVERIFY(reply.value("error").toString().contains("off"));
+        // A restart remembers it.
+        VerifyModel again(nullptr, rig.state.filePath("trust.json"));
+        again.setEnvironment({[&] { return rig.global; }, [&] { return rig.panes; }, {}, {}, {}, {}});
+        QCOMPARE(again.stateFor(rig.repo.path).value("status").toString(), QString("declined"));
+        // Change… shows the question again, and it can be allowed from there.
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->review(rig.repo.path);
+        QVariantMap q = rig.prompt();
+        QVERIFY(q.value("declined").toBool());
+        rig.model->allowOnce(rig.repo.path, q.value("hash").toString());
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+        QTest::qWait(50);
+        QVERIFY(rig.prompt().isEmpty());
+        // A changed file is a new question.
+        rig.writeFetched(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QVERIFY(!rig.prompt().value("declined").toBool());
+    }
+
+    // An answer that can't be saved says so, and still does what it can.
+    void verifyTrustSaveFailureIsSurfaced() {
+        VerifyRig rig;
+        QFile blocker(rig.state.filePath("blocker"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));
+        blocker.close();
+        rig.model = std::make_unique<VerifyModel>(nullptr, rig.state.filePath("blocker/trust.json"));
+        rig.model->setEnvironment({[&] { return rig.global; }, [&] { return rig.panes; }, {}, {}, {}, {}});
+        QTemporaryDir scratch;
+        const QString ran = scratch.filePath("ran");
+        rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        QSignalSpy failed(rig.model.get(), &VerifyModel::trustSaveFailed);
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        rig.model->allowAlways(rig.repo.path, rig.prompt().value("hash").toString());
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(failed.first().value(1).toString().contains("blocker"));
+        QVERIFY(rig.state_().value("note").toString().contains("Couldn't save"));
+        // It runs this turn anyway, and asks again at the next.
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
+        // Don't run that can't be saved: nothing runs, and that's said too.
+        rig.model->deny(rig.repo.path, rig.prompt().value("hash").toString());
+        QCOMPARE(failed.count(), 2);
+        QVERIFY(rig.prompt().isEmpty());
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+    }
+
+    // Two repositories waiting: one question at a time, in turn order.
+    void verifyQuestionsQueue() {
+        VerifyRig rig;
+        VerifyRig other;
+        rig.writeFetched("commands = [\"true\"]\n");
+        // The second repository's file reaches the same model.
+        other.writeFetched("commands = [\"false\"]\n");
+        rig.panes << VerifyModel::PaneInfo{"p2", other.repo.path, other.repo.path, false, {}, {}, true, "other"};
+        rig.model->turnFinished("p1", rig.repo.path);
+        rig.model->turnFinished("p2", other.repo.path);
+        rig.model->turnFinished("p1", rig.repo.path);  // already waiting: not twice
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
+        rig.model->dismiss(rig.repo.path);
+        QCOMPARE(rig.prompt().value("root").toString(), other.repo.path);
+        rig.model->dismiss(other.repo.path);
+        QVERIFY(rig.prompt().isEmpty());
+    }
+
+    void verifyPaneChecksForTheAgentsPanel() {
+        VerifyRig rig;
+        rig.setCommands({"sleep 0.3"});
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.model->paneChecks().value("p1").toString(), QString("running"));
+        QVERIFY(finished.wait(5000));
+        QCOMPARE(rig.model->paneChecks().value("p1").toString(), QString("passed"));
+        rig.setCommands({"exit 1"});
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(finished.wait(5000));
+        QCOMPARE(rig.model->paneChecks().value("p1").toString(), QString("failed"));
+        QVERIFY(rig.model->failedPanes().contains("p1"));
     }
 
     void verifyAutoSendStopsAfterTheRoundLimit() {
@@ -4663,9 +4948,9 @@ max_auto_rounds = 3
         QVariantMap reply;
         rig.model->runForPane("p1", true, [&](const QVariantMap& r) { reply = r; });
         QVERIFY(rig.model->isRunning(rig.repo.path));
-        // A turn adds a verify.toml that isn't allowed: nothing restarts, and
-        // the waiting caller is told rather than left hanging.
-        rig.writeFile("commands = [\"true\"]\n");
+        // A pull brings a verify.toml that isn't allowed: nothing restarts,
+        // and the waiting caller is told rather than left hanging.
+        rig.writeFetched("commands = [\"true\"]\n");
         rig.model->turnFinished("p1", rig.repo.path);
         QVERIFY(!rig.model->isRunning(rig.repo.path));
         QVERIFY(!reply.isEmpty());

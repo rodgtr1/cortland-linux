@@ -257,8 +257,10 @@ show_on_agent_done = "split"
 # after its first word, or a table naming it:
 #   commands = ["cargo test", { name = "lint", run = "cargo clippy -- -D warnings" }]
 # A repository can set the same keys in .cortland/verify.toml (at the top
-# level or under [verify]); its commands replace these for that repository,
-# and run only once you allow them (and again after the file changes).
+# level or under [verify]); its commands replace these for that repository.
+# A file made on this machine runs as it is; one that came from the
+# repository's remote (a clone or pull) runs only after you allow it, and
+# Cortland asks again whenever it changes.
 commands = []
 # timeout_seconds: how long one command may run before it's stopped.
 timeout_seconds = 600
