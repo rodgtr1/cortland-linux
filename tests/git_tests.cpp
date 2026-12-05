@@ -42,6 +42,8 @@
 #include "sshhosts.h"
 #include "turnsnapshots.h"
 #include "turncoordinator.h"
+#include "config.h"
+#include "verify.h"
 
 using git::FileStatus;
 using turns::AgentState;
@@ -252,6 +254,52 @@ QByteArray ghFixture(const QString& name) {
 }
 
 } // namespace
+
+QVariantMap tomlTable(const QByteArray& text) {
+    QVariantMap out;
+    QString error;
+    if (!Config::parse(text, out, error)) qWarning("toml: %s", qPrintable(error));
+    return out;
+}
+
+
+// A model over a temporary repository with fake panes.
+struct VerifyRig {
+    QTemporaryDir state;
+    Repo repo;
+    QVariantMap global;
+    QList<VerifyModel::PaneInfo> panes;
+    QStringList sent;  // "pane: text"
+    QString clipboard;
+    std::unique_ptr<VerifyModel> model;
+    VerifyRig() {
+        repo.write("a.txt", "a\n");
+        repo.commitAll("init");
+        model = std::make_unique<VerifyModel>(nullptr, state.filePath("trust.json"));
+        panes << VerifyModel::PaneInfo{"p1", repo.path, repo.path, false, {}, {}, true, "Opus · repo"};
+        model->setEnvironment({
+            [this] { return global; },
+            [this] { return panes; },
+            [this](const QString& id, const QString& text) {
+                sent << id + ": " + text;
+                return true;
+            },
+            [this](const QString& text) { clipboard = text; },
+            [] { return false; },
+            [] { return QString(); },
+        });
+    }
+    QVariantMap state_() { return model->stateFor(repo.path); }
+    void setCommands(const QStringList& commands, int timeout = 600) {
+        global["commands"] = QVariant(commands);
+        global["timeout_seconds"] = timeout;
+    }
+    void writeFile(const QByteArray& toml) {
+        QDir().mkpath(repo.file(".cortland"));
+        repo.write(".cortland/verify.toml", toml);
+    }
+};
+
 
 class GitTests : public QObject {
     Q_OBJECT
@@ -4252,6 +4300,383 @@ private slots:
         QVERIFY(!model.loading());
         QCOMPARE(refreshed.count(), 0);
         QVERIFY(model.hint().isEmpty());
+    }
+
+    // --- verify checks -------------------------------------------------------------
+
+    void verifyParsesBothCommandShapes() {
+        const QVariantMap top = tomlTable(R"([verify]
+commands = ["cargo test --all", { name = "lint", run = "cargo clippy" }, "cargo fmt --check", "./scripts/check.sh", "", 7]
+timeout_seconds = 30
+auto_send = true
+max_auto_rounds = 3
+)");
+        const verify::Settings s = verify::settingsFrom(top.value("verify").toMap());
+        QVERIFY(s.hasCommands);
+        QCOMPARE(s.commands.size(), 4);
+        QCOMPARE(s.commands[0], (verify::Command{"cargo", "cargo test --all"}));
+        QCOMPARE(s.commands[1], (verify::Command{"lint", "cargo clippy"}));
+        QCOMPARE(s.commands[2], (verify::Command{"cargo 2", "cargo fmt --check"}));
+        QCOMPARE(s.commands[3], (verify::Command{"check.sh", "./scripts/check.sh"}));
+        QCOMPARE(s.timeoutSeconds, 30);
+        QVERIFY(s.autoSend);
+        QCOMPARE(s.maxAutoRounds, 3);
+
+        // Defaults.
+        const verify::Settings d = verify::settingsFrom({});
+        QVERIFY(!d.hasCommands);
+        QCOMPARE(d.timeoutSeconds, 600);
+        QVERIFY(!d.autoSend);
+        QCOMPARE(d.maxAutoRounds, 2);
+    }
+
+    void verifyRepoFileOverridesGlobal() {
+        const verify::Settings global = verify::settingsFrom(
+            tomlTable("commands = [\"make test\"]\ntimeout_seconds = 100\nauto_send = true\n"));
+        // Top level.
+        verify::RepoFile top = verify::parseRepoFile("commands = [\"npm test\", \"npm run lint\"]\nmax_auto_rounds = 5\n");
+        QVERIFY(top.error.isEmpty());
+        verify::Settings m = verify::merge(global, top.settings, top.table);
+        QCOMPARE(m.commands.size(), 2);
+        QCOMPARE(m.commands[0].command, QString("npm test"));
+        QCOMPARE(m.commands[1].name, QString("npm 2"));
+        QCOMPARE(m.timeoutSeconds, 100);  // not set by the repo
+        QVERIFY(m.autoSend);
+        QCOMPARE(m.maxAutoRounds, 5);
+        // Under [verify].
+        verify::RepoFile under = verify::parseRepoFile("[verify]\ncommands = [{ name = \"unit\", run = \"pytest -q\" }]\nauto_send = false\n");
+        m = verify::merge(global, under.settings, under.table);
+        QCOMPARE(m.commands, (QList<verify::Command>{{"unit", "pytest -q"}}));
+        QVERIFY(!m.autoSend);
+        // No commands of its own: the global list stays.
+        verify::RepoFile keys = verify::parseRepoFile("timeout_seconds = 5\n");
+        m = verify::merge(global, keys.settings, keys.table);
+        QCOMPARE(m.commands.size(), 1);
+        QCOMPARE(m.timeoutSeconds, 5);
+        // A broken file says so.
+        QVERIFY(!verify::parseRepoFile("commands = [\n").error.isEmpty());
+        // Same content, same hash; any change, another.
+        QCOMPARE(verify::parseRepoFile("a = 1\n").hash, verify::parseRepoFile("a = 1\n").hash);
+        QVERIFY(verify::parseRepoFile("a = 1\n").hash != verify::parseRepoFile("a = 2\n").hash);
+    }
+
+    void verifyTrustStoreAllowsExactContent() {
+        QTemporaryDir state;
+        verify::TrustStore store(state.filePath("cortland/verify-trust.json"));
+        QVERIFY(!store.isAllowed("/repo", "aaa"));
+        QVERIFY(store.allow("/repo", "aaa"));
+        QVERIFY(store.isAllowed("/repo", "aaa"));
+        QVERIFY(store.isAllowed("/repo/", "aaa"));
+        QVERIFY(!store.isAllowed("/repo", "bbb"));   // changed content
+        QVERIFY(!store.isAllowed("/other", "aaa"));  // another repository
+        QVERIFY(store.allow("/repo", "bbb"));
+        QVERIFY(!store.isAllowed("/repo", "aaa"));  // one hash per repository
+        QVERIFY(store.isAllowed("/repo", "bbb"));
+        // Only the owner can read or write it.
+        QCOMPARE(QFile(store.path()).permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions{});
+        // Another instance reads the same file.
+        verify::TrustStore again(store.path());
+        QVERIFY(again.isAllowed("/repo", "bbb"));
+    }
+
+    void verifyStripsAnsiAndKeepsTheTail() {
+        QCOMPARE(verify::stripAnsi("\x1b[1;31merror\x1b[0m: \x1b]8;;http://x\x07link\x1b]8;;\x07 done\x1b(B"),
+                 QString("error: link done"));
+        QCOMPARE(verify::tidyOutput("a\r\nprogress 10%\rprogress 100%\nb  \n\n\n"),
+                 QString("a\nprogress 100%\nb"));
+        QByteArray many;
+        for (int i = 1; i <= 300; ++i) many += "line " + QByteArray::number(i) + "\n";
+        const QString tail = verify::tidyOutput(many, 200);
+        QCOMPARE(tail.split('\n').size(), 200);
+        QVERIFY(tail.startsWith("line 101\n"));
+        QVERIFY(tail.endsWith("line 300"));
+    }
+
+    void verifyFailurePromptCapsOutput() {
+        QList<verify::CheckResult> checks;
+        QString longTail;
+        for (int i = 1; i <= 200; ++i) longTail += QString("err %1\n").arg(i);
+        longTail.chop(1);
+        checks << verify::CheckResult{"test", "make test", verify::State::Failed, 2, 10, longTail}
+               << verify::CheckResult{"lint", "make lint", verify::State::Passed, 0, 10, "fine"}
+               << verify::CheckResult{"slow", "make slow", verify::State::TimedOut, -1, 10, ""};
+        const QString p = verify::failurePrompt(checks, 30, 150);
+        QVERIFY(p.contains("2 of this project's checks failed"));
+        QVERIFY(p.contains("test: `make test` (exit code 2)"));
+        QVERIFY(p.contains("slow: `make slow` (timed out after 30 s)"));
+        QVERIFY(!p.contains("make lint"));
+        QVERIFY(p.contains("Last 75 lines"));
+        QVERIFY(p.contains("err 200"));
+        QVERIFY(p.contains("err 126"));
+        QVERIFY(!p.contains("err 125\n"));
+        QVERIFY(p.contains("(no output)"));
+        // Nothing failed, no prompt.
+        QVERIFY(verify::failurePrompt({checks[1]}, 30).isEmpty());
+    }
+
+    void verifyAutoSendRoundLimit() {
+        verify::Settings s;
+        QVERIFY(!verify::shouldAutoSend(s, 0));  // off by default
+        s.autoSend = true;
+        s.maxAutoRounds = 2;
+        QVERIFY(verify::shouldAutoSend(s, 0));
+        QVERIFY(verify::shouldAutoSend(s, 1));
+        QVERIFY(!verify::shouldAutoSend(s, 2));
+        s.maxAutoRounds = 0;
+        QVERIFY(!verify::shouldAutoSend(s, 0));
+    }
+
+    void verifySandboxedArgsKeepThePaneSandbox() {
+        const QStringList pane{"--ro-bind", "/usr", "/usr", "--bind", "/w/repo", "/w/repo", "--unsetenv", "SECRET",
+                               "--chdir", "/w/repo/sub", "--", "claude", "--x"};
+        QString error;
+        const QStringList a = verify::sandboxedArgs(pane, "/w/repo", "/w/repo", "make test", &error);
+        QVERIFY(error.isEmpty());
+        QCOMPARE(a, (QStringList{"--ro-bind", "/usr", "/usr", "--bind", "/w/repo", "/w/repo", "--unsetenv", "SECRET",
+                                 "--chdir", "/w/repo", "--", "sh", "-c", "make test"}));
+        QVERIFY(verify::sandboxedArgs(pane, "/w/repo", "/w/other", "x", &error).isEmpty());
+        QVERIFY(error.contains("workspace"));
+        QVERIFY(verify::sandboxedArgs(pane, "", "/w/repo", "x", &error).isEmpty());
+        QVERIFY(verify::sandboxedArgs({"--bind", "a", "b"}, "/w/repo", "/w/repo", "x", &error).isEmpty());
+    }
+
+    void verifyMainRepositoryOfAWorktree() {
+        Repo repo;
+        repo.write("a.txt", "a\n");
+        repo.commitAll("init");
+        QTemporaryDir wt;
+        const QString wtPath = QFileInfo(wt.path()).canonicalFilePath() + "/wt";
+        repo.git({"worktree", "add", "-q", "-b", "side", wtPath});
+        QCOMPARE(verify::mainRepository(wtPath), repo.path);
+        QCOMPARE(verify::mainRepository(repo.path), repo.path);
+    }
+
+    void verifyRunsRealCommands() {
+        VerifyRig rig;
+        rig.setCommands({"echo ok; echo \"\x1b[32mgreen\x1b[0m\"", "echo broken >&2; exit 3", "sleep 30"}, 1);
+        QCOMPARE(rig.state_().value("status").toString(), QString("idle"));
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(rig.model->isRunning(rig.repo.path));
+        QCOMPARE(rig.state_().value("status").toString(), QString("running"));
+        QVERIFY(finished.wait(10000));
+        const QVariantMap s = rig.state_();
+        QCOMPARE(s.value("status").toString(), QString("done"));
+        const QVariantList checks = s.value("checks").toList();
+        QCOMPARE(checks.size(), 3);
+        QCOMPARE(checks[0].toMap().value("state").toString(), QString("passed"));
+        QCOMPARE(checks[0].toMap().value("outputTail").toString(), QString("ok\ngreen"));
+        QCOMPARE(checks[1].toMap().value("state").toString(), QString("failed"));
+        QCOMPARE(checks[1].toMap().value("exitCode").toInt(), 3);
+        QCOMPARE(checks[1].toMap().value("outputTail").toString(), QString("broken"));
+        QCOMPARE(checks[2].toMap().value("state").toString(), QString("timedOut"));
+        QVERIFY(checks[2].toMap().value("durationMs").toLongLong() >= 900);
+        QVERIFY(checks[2].toMap().value("durationMs").toLongLong() < 5000);
+        QCOMPARE(s.value("passed").toInt(), 1);
+        QCOMPARE(s.value("failed").toInt(), 2);
+        QVERIFY(rig.model->failedPanes().contains("p1"));
+        QVERIFY(rig.sent.isEmpty());  // auto_send is off
+
+        // Send failures goes to the turn's agent.
+        rig.model->sendFailures(rig.repo.path);
+        QCOMPARE(rig.sent.size(), 1);
+        QVERIFY(rig.sent[0].startsWith("p1: "));
+        QVERIFY(rig.sent[0].contains("exit code 3"));
+        QVERIFY(rig.sent[0].contains("broken"));
+        QVERIFY(rig.state_().value("note").toString().contains("Opus"));
+    }
+
+    void verifyTimeoutKillsTheWholeGroup() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString marker = scratch.filePath("late");
+        // A background child that would write after the timeout.
+        rig.setCommands({QString("(sleep 2; touch %1) & sleep 30").arg(marker)}, 1);
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->run(rig.repo.path);
+        QVERIFY(finished.wait(10000));
+        QTest::qWait(2500);
+        QVERIFY(!QFile::exists(marker));
+    }
+
+    void verifyCoalescesAndMarksStale() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString log = scratch.filePath("log");
+        rig.setCommands({QString("echo start >> %1; sleep 1; echo end >> %1").arg(log)});
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(log), 3000);
+        // Another turn finishes while it runs: it starts over.
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(finished.wait(10000));
+        QCOMPARE(finished.count(), 1);
+        QFile f(log);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("start\nstart\nend\n"));
+        QVERIFY(!rig.state_().value("stale").toBool());
+
+        // A later turn that can't run its checks leaves the results stale:
+        // here the repository's file appears and isn't allowed yet.
+        rig.writeFile("commands = [\"true\"]\n");
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QVERIFY(rig.state_().value("stale").toBool());
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+    }
+
+    void verifyRepoFileNeedsTrustAndReasksOnChange() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString ran = scratch.filePath("ran");
+        rig.setCommands({"true"});  // global commands, replaced by the file's
+        rig.writeFile(QString("[verify]\ncommands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+
+        // Seen for the first time: nothing runs, the prompt lists the commands.
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVariantMap s = rig.state_();
+        QCOMPARE(s.value("status").toString(), QString("untrusted"));
+        QCOMPARE(s.value("commands").toStringList(), QStringList{"touch " + ran});
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QVERIFY(!rig.model->run(rig.repo.path));  // the button doesn't get around it
+        bool replied = false;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) {
+            replied = true;
+            QVERIFY(!r.value("ok").toBool());
+            QVERIFY(r.value("error").toString().contains("allow"));
+        });
+        QVERIFY(replied);
+        QTest::qWait(200);
+        QVERIFY(!QFile::exists(ran));
+
+        // Not now: still nothing, until reconsidered.
+        rig.model->notNow(rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
+        QVERIFY(!QFile::exists(ran));
+        rig.model->reconsider(rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+
+        // A file changed after the prompt showed isn't allowed by its Allow.
+        rig.writeFile(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
+        rig.model->allow(rig.repo.path);
+        s = rig.state_();
+        QCOMPARE(s.value("status").toString(), QString("untrusted"));
+        QCOMPARE(s.value("commands").toStringList().size(), 2);
+        QVERIFY(!QFile::exists(ran));
+
+        // Allow: the waiting turn's checks run.
+        rig.model->allow(rig.repo.path);
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+        QCOMPARE(rig.state_().value("checks").toList().size(), 2);
+
+        // Allowed content runs on the next turn without asking.
+        QFile::remove(ran);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(finished.wait(5000));
+        QVERIFY(QFile::exists(ran));
+
+        // An agent edits the file: it asks again and doesn't run.
+        QFile::remove(ran);
+        rig.writeFile(QString("commands = [\"touch %1\", \"echo changed\"]\n").arg(ran).toUtf8());
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QTest::qWait(200);
+        QVERIFY(!QFile::exists(ran));
+
+        // A new model (a restart) remembers the allowed content only.
+        VerifyModel again(nullptr, rig.state.filePath("trust.json"));
+        again.setEnvironment({[&] { return rig.global; }, [&] { return rig.panes; }, {}, {}, {}, {}});
+        QCOMPARE(again.stateFor(rig.repo.path).value("status").toString(), QString("untrusted"));
+        rig.writeFile(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
+        again.refresh(rig.repo.path);
+        QCOMPARE(again.stateFor(rig.repo.path).value("status").toString(), QString("idle"));
+    }
+
+    void verifyAutoSendStopsAfterTheRoundLimit() {
+        VerifyRig rig;
+        rig.global["commands"] = QVariantList{"exit 1"};
+        rig.global["auto_send"] = true;
+        rig.global["max_auto_rounds"] = 2;
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        for (int round = 1; round <= 3; ++round) {
+            rig.model->turnFinished("p1", rig.repo.path);
+            QVERIFY(finished.wait(5000));
+        }
+        QCOMPARE(rig.sent.size(), 2);
+        QCOMPARE(rig.model->autoRounds("p1"), 2);
+        QVERIFY(rig.state_().value("note").toString().contains("automatic"));
+        // A manual run's failure isn't sent on its own either.
+        rig.model->run(rig.repo.path);
+        QVERIFY(finished.wait(5000));
+        QCOMPARE(rig.sent.size(), 2);
+        // Passing resets the count.
+        rig.global["commands"] = QVariantList{"true"};
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(finished.wait(5000));
+        QCOMPARE(rig.model->autoRounds("p1"), 0);
+        QVERIFY(!rig.model->failedPanes().contains("p1"));
+        rig.global["commands"] = QVariantList{"exit 1"};
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(finished.wait(5000));
+        QCOMPARE(rig.sent.size(), 3);
+    }
+
+    void verifyControlRunWaitsAndSkipsWhatCantRun() {
+        VerifyRig rig;
+        // No commands anywhere.
+        QVariantMap reply;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { reply = r; });
+        QVERIFY(!reply.value("ok").toBool());
+        QVERIFY(reply.value("error").toString().contains("No checks"));
+        rig.model->runForPane("nope", true, [&](const QVariantMap& r) { reply = r; });
+        QVERIFY(!reply.value("ok").toBool());
+
+        rig.setCommands({"echo hi"});
+        reply.clear();
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { reply = r; });
+        QVERIFY(reply.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!reply.isEmpty(), 5000);
+        QVERIFY(reply.value("ok").toBool());
+        QCOMPARE(reply.value("checks").toList().first().toMap().value("outputTail").toString(), QString("hi"));
+        QCOMPARE(reply.value("trigger").toString(), QString("control"));
+
+        // A sandboxed pane in the checkout without bubblewrap: not run, and why.
+        rig.panes[0].sandboxed = true;
+        rig.panes[0].sandboxRoot = rig.repo.path;
+        rig.panes[0].sandboxArgs = {"--chdir", rig.repo.path, "--", "claude"};
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("unavailable"));
+        QVERIFY(rig.state_().value("reason").toString().contains("bubblewrap"));
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+    }
+
+    void verifyWaitingCallerHearsWhenARunIsDropped() {
+        VerifyRig rig;
+        rig.setCommands({"sleep 5"});
+        QVariantMap reply;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { reply = r; });
+        QVERIFY(rig.model->isRunning(rig.repo.path));
+        // A turn adds a verify.toml that isn't allowed: nothing restarts, and
+        // the waiting caller is told rather than left hanging.
+        rig.writeFile("commands = [\"true\"]\n");
+        rig.model->turnFinished("p1", rig.repo.path);
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QVERIFY(!reply.isEmpty());
+        QVERIFY(!reply.value("ok").toBool());
+    }
+
+    void verifyRemoteWindowsDontRun() {
+        VerifyRig rig;
+        rig.setCommands({"true"});
+        VerifyModel model(nullptr, rig.state.filePath("trust.json"));
+        model.setEnvironment({[&] { return rig.global; }, [&] { return rig.panes; }, {}, {}, [] { return true; }, {}});
+        model.turnFinished("p1", rig.repo.path);
+        QVERIFY(!model.isRunning(rig.repo.path));
+        QCOMPARE(model.stateFor(rig.repo.path).value("status").toString(), QString("off"));
     }
 };
 

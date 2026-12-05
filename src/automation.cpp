@@ -61,7 +61,7 @@ bool typesValid(const QJsonObject& r) {
                                         "type", "telemetry", "url", "name", "task", "role", "part",
                                         "done_when", "exec", "log_path", "agent", "remember"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
-                                      "raise", "accepted"};
+                                      "raise", "accepted", "wait"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -1765,7 +1765,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
                                          "pane_rename",  "events",      "wait_agent_status", "wait_output",
                                          "pane_message", "wait_children", "task_accept", "task_close",
-                                         "pane_sandbox_info", "approval_list", "agent_summary"};
+                                         "pane_sandbox_info", "approval_list", "agent_summary", "verify_run"};
     if (targeted.contains(action) && !(c->restricted() && action == "approval_list") && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
@@ -1909,6 +1909,43 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             list << agentListItem(v, now);
         }
         return c->reply(ok({{"agents", list}}));
+    }
+
+    // Linux addition: runs the per-project checks (verify.h) for a pane's
+    // repository; with `wait`, answers with the results when they finish.
+    if (action == "verify_run") {
+        const QString target = r.contains("pane_id") ? paneId : callerPane(c);
+        if (target.isEmpty())
+            return c->reply(fail("verify needs a pane: run it inside one, or name one with --pane"));
+        if (!isUuid(target)) return invalid();
+        TerminalView* v = pane(target);
+        if (!v) return c->reply(fail("Terminal pane not found"));
+        if (restricted && !mayDrive(c, v)) return refuse();
+        if (!m_verify) return c->reply(fail("Checks aren't available in this window"));
+        QPointer<IpcConnection> conn(c);
+        m_verify(target, r.value("wait").toBool(), [conn](const QVariantMap& result) {
+            if (!conn) return;
+            if (!result.value("ok").toBool()) return conn->reply(fail(result.value("error").toString()));
+            QJsonObject out{{"root", result.value("root").toString()}, {"status", result.value("status").toString()}};
+            if (result.contains("checks")) {
+                QJsonArray checks;
+                for (const QVariant& v : result.value("checks").toList()) {
+                    const QVariantMap m = v.toMap();
+                    checks << QJsonObject{{"name", m.value("name").toString()},
+                                          {"command", m.value("command").toString()},
+                                          {"state", m.value("state").toString() == "timedOut" ? QStringLiteral("timed_out")
+                                                                                              : m.value("state").toString()},
+                                          {"exit_code", m.value("exitCode").toInt()},
+                                          {"duration_ms", m.value("durationMs").toLongLong()},
+                                          {"output_tail", m.value("outputTail").toString()}};
+                }
+                out["checks"] = checks;
+                out["passed"] = result.value("passed").toInt();
+                out["failed"] = result.value("failed").toInt();
+            }
+            conn->reply(ok(out));
+        });
+        return;
     }
 
     if (action == "agent_summary") {

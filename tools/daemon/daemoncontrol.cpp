@@ -1259,7 +1259,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     const bool restricted = conn->restricted();
     const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
                              action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
-                             action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve");
+                             action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve") ||
+                             action == QLatin1String("verify_run");
     const QString callerPaneId = needsCaller ? callerPaneForConnection(conn) : QString();
     const DaemonSession* callerSession = !callerPaneId.isEmpty() ? findSessionByPaneId(callerPaneId) : nullptr;
 
@@ -1280,7 +1281,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("approval_list"),    QStringLiteral("agent_summary"),    QStringLiteral("pane_split"),
         QStringLiteral("pane_focus"),       QStringLiteral("pane_read"),        QStringLiteral("wait_output"),
         QStringLiteral("pane_message"),     QStringLiteral("wait_children"),    QStringLiteral("task_accept"),
-        QStringLiteral("task_close"),
+        QStringLiteral("task_close"),       QStringLiteral("verify_run"),
     };
     if (kNamedTargetActions.contains(action) && req.value(QStringLiteral("pane_id")).isString() && !paneId.isEmpty()) {
         if (isUuid(paneId)) {
@@ -1779,6 +1780,24 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     }
 
     // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
+
+    // The per-project checks run in the window that shows the pane, for the
+    // caller's pane unless one is named.
+    if (action == QLatin1String("verify_run")) {
+        if (paneId.isEmpty()) paneId = callerPaneId;
+        if (paneId.isEmpty()) {
+            conn->reply(ipcFail(QStringLiteral("verify needs a pane: run it inside one, or name one with --pane")));
+            return;
+        }
+        if (!isUuid(paneId)) return invalid();
+        req[QStringLiteral("pane_id")] = paneId;
+        DaemonSession* s = findSessionByPaneId(paneId);
+        if (s && restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        DaemonClient* targetWin = s ? windowForSession(s, false) : nullptr;
+        if (!targetWin) targetWin = activeWindowClient(false);
+        forwardToWindow(conn, req, callerPaneId, {}, targetWin);
+        return;
+    }
 
     static const QSet<QString> kPaneTargetedWindowActions = {
         QStringLiteral("pane_focus"),

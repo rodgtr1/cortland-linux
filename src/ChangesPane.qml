@@ -340,10 +340,302 @@ FocusScope {
         }
     }
 
+    // --- checks: the project's test and lint commands after a turn (verify.h) ---------
+    Rectangle {
+        id: checksBar
+        readonly property string root: changes.sourceKind === "uncommitted" ? changes.repositoryRoot : ""
+        readonly property var vs: { verifyModel.revision; return verifyModel.stateFor(root) }
+        readonly property string status: vs.status || "off"
+        readonly property var checks: vs.checks || []
+        readonly property bool shown: root.length > 0 && status !== "off"
+        // The check whose output shows below the row; -1 for none.
+        property int expanded: -1
+        readonly property var expandedCheck: expanded >= 0 && expanded < checks.length ? checks[expanded] : null
+        onRootChanged: { expanded = -1; if (root.length > 0) verifyModel.refresh(root) }
+        Connections {
+            target: pane
+            function onVisibleChanged() { if (pane.visible && checksBar.root.length > 0) verifyModel.refresh(checksBar.root) }
+        }
+
+        function symbol(state) {
+            switch (state) {
+            case "passed": return "✓"
+            case "failed": case "timedOut": return "✗"
+            case "running": return "●"
+            case "queued": return "○"
+            default: return "–"
+            }
+        }
+        function tone(state) {
+            switch (state) {
+            case "passed": return appTheme.success
+            case "failed": case "timedOut": return appTheme.error
+            case "running": return appTheme.warning
+            default: return appTheme.overlay0
+            }
+        }
+        function detail(c) {
+            const secs = (c.durationMs / 1000).toFixed(c.durationMs < 10000 ? 1 : 0)
+            switch (c.state) {
+            case "passed": return qsTr("passed in %1 s").arg(secs)
+            case "failed": return c.exitCode >= 0 ? qsTr("failed with exit code %1 after %2 s").arg(c.exitCode).arg(secs)
+                                                  : qsTr("failed after %1 s").arg(secs)
+            case "timedOut": return qsTr("timed out after %1 s").arg(vs.timeoutSeconds)
+            case "running": return qsTr("running")
+            case "queued": return qsTr("waiting to run")
+            default: return qsTr("stopped: a newer turn restarted the checks")
+            }
+        }
+
+        anchors.top: bar.bottom
+        width: parent.width
+        visible: shown
+        height: shown ? checksColumn.implicitHeight : 0
+        color: appTheme.mantle
+        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: appTheme.surface0 }
+
+        Column {
+            id: checksColumn
+            width: parent.width
+
+            // The trust prompt: a repository's verify.toml runs nothing until
+            // it's allowed, and asks again whenever it changes.
+            Item {
+                visible: checksBar.status === "untrusted"
+                width: parent.width
+                height: visible ? trustColumn.implicitHeight + 16 : 0
+                Column {
+                    id: trustColumn
+                    x: 12
+                    y: 8
+                    width: parent.width - 24
+                    spacing: 6
+                    Text {
+                        width: parent.width
+                        text: qsTr("This repo wants to run after agent turns:")
+                        color: appTheme.foreground
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.WordWrap
+                    }
+                    Repeater {
+                        model: checksBar.vs.commands || []
+                        delegate: Text {
+                            required property string modelData
+                            width: trustColumn.width
+                            leftPadding: 10
+                            text: modelData
+                            color: appTheme.foreground
+                            font.family: pane.mono
+                            font.pixelSize: 11
+                            wrapMode: Text.WrapAnywhere
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        text: qsTr("From %1. Allow runs these as you, now and after each turn that changes files, until the file changes.")
+                              .arg(".cortland/verify.toml")
+                        color: appTheme.overlay0
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                    Row {
+                        spacing: 8
+                        BarButton {
+                            label: qsTr("Allow")
+                            tip: qsTr("Run these commands for this repository")
+                            onClicked: verifyModel.allow(checksBar.root)
+                        }
+                        BarButton {
+                            label: qsTr("Not now")
+                            tip: qsTr("Don't run them; ask again when the file changes")
+                            onClicked: verifyModel.notNow(checksBar.root)
+                        }
+                    }
+                }
+            }
+
+            // One row: the checks at a glance, or why there are none.
+            Item {
+                visible: checksBar.status !== "untrusted"
+                width: parent.width
+                height: visible ? 30 : 0
+                Row {
+                    id: checksRow
+                    x: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 10
+                    width: parent.width - 24 - checksButtons.width
+                    clip: true
+                    Text {
+                        id: checksLabel
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Checks")
+                        color: appTheme.foreground
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                        HoverHandler { id: keyHover }
+                        ToolTip.visible: keyHover.hovered && checksBar.checks.length > 0
+                        ToolTip.delay: 400
+                        ToolTip.text: qsTr("✓ passed   ✗ failed   ● running   ○ waiting") + "\n\n"
+                                      + checksBar.checks.map(c => checksBar.symbol(c.state) + " " + c.name + ": " + c.command
+                                                                  + " (" + checksBar.detail(c) + ")").join("\n")
+                    }
+                    Repeater {
+                        model: (checksBar.status === "running" || checksBar.status === "done") ? checksBar.checks : []
+                        delegate: Rectangle {
+                            id: chip
+                            required property var modelData
+                            required property int index
+                            readonly property bool open: checksBar.expanded === index
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: chipText.implicitWidth + 12
+                            height: 20
+                            radius: Math.min(4, appTheme.radius)
+                            color: open ? appTheme.surface1 : chipHover.hovered ? appTheme.surface0 : "transparent"
+                            opacity: checksBar.vs.stale ? 0.55 : 1
+                            Text {
+                                id: chipText
+                                anchors.centerIn: parent
+                                textFormat: Text.StyledText
+                                text: "<font color='" + checksBar.tone(chip.modelData.state) + "'>"
+                                      + checksBar.symbol(chip.modelData.state) + "</font> " + pane.escaped(chip.modelData.name)
+                                color: appTheme.foreground
+                                font.pixelSize: 11
+                            }
+                            HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
+                            TapHandler { onTapped: checksBar.expanded = chip.open ? -1 : chip.index }
+                            ToolTip.visible: chipHover.hovered
+                            ToolTip.delay: 400
+                            ToolTip.text: chip.modelData.command + "\n" + checksBar.detail(chip.modelData)
+                                          + (chip.modelData.state === "running" || chip.modelData.state === "queued"
+                                             ? "" : "\n" + qsTr("Click to show its output"))
+                        }
+                    }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: text.length > 0
+                        text: checksBar.status === "idle" ? qsTr("not run yet")
+                              : checksBar.status === "declined" ? qsTr("this repo's checks are off for now")
+                              : checksBar.status === "error" || checksBar.status === "unavailable" ? checksBar.vs.reason
+                              : checksBar.vs.stale ? qsTr("stale: files changed since")
+                              : ""
+                        color: checksBar.status === "error" || checksBar.status === "unavailable" ? appTheme.error
+                                                                                                    : appTheme.overlay0
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                        width: Math.min(implicitWidth, Math.max(60, checksRow.width - checksLabel.width - 20))
+                    }
+                }
+                Row {
+                    id: checksButtons
+                    anchors.right: parent.right
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 8
+                    BarButton {
+                        visible: checksBar.status === "done" && checksBar.vs.failed > 0
+                        label: bar.tight ? qsTr("Send failures") : qsTr("Send failures to agent")
+                        tip: qsTr("Send each failed command, its exit code and the end of its output to the agent")
+                        onClicked: verifyModel.sendFailures(checksBar.root)
+                    }
+                    BarButton {
+                        visible: checksBar.status === "declined"
+                        label: qsTr("Review…")
+                        tip: qsTr("Show what this repo's .cortland/verify.toml wants to run")
+                        onClicked: verifyModel.reconsider(checksBar.root)
+                    }
+                    BarButton {
+                        visible: checksBar.status !== "declined" && checksBar.status !== "error"
+                        enabled: checksBar.status !== "running"
+                        label: checksBar.status === "running" ? qsTr("Running…") : qsTr("Run checks")
+                        tip: qsTr("Run this project's checks now")
+                        onClicked: verifyModel.run(checksBar.root)
+                    }
+                }
+            }
+
+            // A note: where failures went, or why they weren't sent.
+            Item {
+                visible: (checksBar.vs.note || "").length > 0
+                width: parent.width
+                height: visible ? 22 : 0
+                Text {
+                    x: 12
+                    width: parent.width - 48
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: checksBar.vs.note || ""
+                    color: appTheme.overlay0
+                    font.pixelSize: 11
+                    elide: Text.ElideRight
+                }
+                Text {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 12
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "×"
+                    color: appTheme.foreground
+                    TapHandler { onTapped: verifyModel.clearNote(checksBar.root) }
+                }
+            }
+
+            // The clicked check's output tail.
+            Rectangle {
+                visible: checksBar.expandedCheck !== null
+                width: parent.width
+                height: visible ? Math.min(outputText.implicitHeight + 34, Math.max(120, pane.height * 0.4)) : 0
+                color: appTheme.background
+                Rectangle { width: parent.width; height: 1; color: appTheme.surface0 }
+                Text {
+                    id: outputHeader
+                    x: 12
+                    y: 6
+                    width: parent.width - 24
+                    text: checksBar.expandedCheck ? checksBar.expandedCheck.command + "  ·  " + checksBar.detail(checksBar.expandedCheck) : ""
+                    color: checksBar.expandedCheck ? checksBar.tone(checksBar.expandedCheck.state) : appTheme.foreground
+                    font.family: pane.mono
+                    font.pixelSize: 11
+                    elide: Text.ElideRight
+                }
+                Flickable {
+                    id: outputFlick
+                    anchors.top: outputHeader.bottom
+                    anchors.topMargin: 6
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: 12
+                    anchors.bottomMargin: 6
+                    clip: true
+                    contentWidth: width
+                    contentHeight: outputText.implicitHeight
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    // The end of the output is what matters: start there.
+                    onContentHeightChanged: contentY = Math.max(0, contentHeight - height)
+                    TextEdit {
+                        id: outputText
+                        width: outputFlick.width - 14
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.WrapAnywhere
+                        text: checksBar.expandedCheck
+                              ? (checksBar.expandedCheck.outputTail.length > 0 ? checksBar.expandedCheck.outputTail : qsTr("(no output)"))
+                              : ""
+                        color: appTheme.foreground
+                        selectionColor: Qt.alpha(appTheme.accent, 0.4)
+                        font.family: pane.mono
+                        font.pixelSize: Math.max(10, pane.diffSize - 2)
+                    }
+                }
+            }
+        }
+    }
+
     Rectangle {
         id: noteBar
         visible: changes.note.length > 0
-        anchors.top: bar.bottom
+        anchors.top: checksBar.bottom
         width: parent.width
         height: visible ? 26 : 0
         color: appTheme.surface0

@@ -43,6 +43,7 @@ HEADERS += \
     src/droppaths.h \
     src/gitservice.h \
     src/github.h \
+    src/verify.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
     src/turncoordinator.h \
@@ -124,6 +125,7 @@ SOURCES += \
     src/droppaths.cpp \
     src/gitservice.cpp \
     src/github.cpp \
+    src/verify.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \
     src/turncoordinator.cpp \

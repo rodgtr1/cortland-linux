@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <QStringList>
 #include <QVariantMap>
+#include <functional>
 
 #include "agentinbox.h"
 #include "panenames.h"
@@ -106,6 +107,11 @@ public:
     // The pane a request's process runs in, found by walking up from the
     // connecting process to a pane's own process. Empty from outside Cortland.
     QString callerPane(IpcConnection* connection) const;
+    // cortland-ctl verify (VerifyModel::runForPane): `done` gets {ok, error}
+    // or the run's state.
+    using VerifyHandler = std::function<void(const QString& paneId, bool wait,
+                                             std::function<void(const QVariantMap& result)> done)>;
+    void setVerifyHandler(VerifyHandler handler) { m_verify = std::move(handler); }
     // The pane a worker reports to (it was started with `report`), or empty.
     Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
@@ -298,6 +304,7 @@ private:
     // titled pane's; empty when the person named the tab.
     QString sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
+    VerifyHandler m_verify;
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to
