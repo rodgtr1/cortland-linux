@@ -445,24 +445,6 @@ Item {
             // A verify.toml added, edited or committed changes what runs.
             function onChanged() { if (checksSection.root.length > 0) verifyModel.refresh(checksSection.root) }
         }
-        function symbol(state) {
-            switch (state) {
-            case "passed": return "✓"
-            case "failed": case "timedOut": return "✗"
-            case "running": return "●"
-            case "queued": return "○"
-            default: return "–"
-            }
-        }
-        function tone(state) {
-            switch (state) {
-            case "passed": return appTheme.success
-            case "failed": case "timedOut": return appTheme.error
-            case "running": return appTheme.warning
-            default: return appTheme.overlay0
-            }
-        }
-
         visible: shown
         anchors.top: prSection.bottom
         anchors.topMargin: shown ? (prSection.shown ? 6 : 10) : 0
@@ -483,34 +465,43 @@ Item {
                 font.pixelSize: Math.round(11 * config.sidebarTextScale)
                 font.weight: Font.DemiBold
             }
-            // ✓ test  ✗ lint  ● build, or why there's nothing to show.
-            Text {
-                id: checksLine
+            // "1 of 3 failed · 12s ago" and a pill per check, or why
+            // there's nothing to show.
+            CheckSummary {
+                id: checksSummary
+                vs: checksSection.vs
                 width: parent.width
                 elide: Text.ElideRight
-                textFormat: Text.StyledText
-                readonly property bool hasResults: (checksSection.status === "running" || checksSection.status === "done")
-                                                   && checksSection.checks.length > 0
-                text: hasResults
-                      ? checksSection.checks.map(c => "<font color='" + checksSection.tone(c.state) + "'>"
-                                                 + checksSection.symbol(c.state) + "</font> "
-                                                 + c.name.replace(/&/g, "&amp;").replace(/</g, "&lt;")).join("&nbsp;&nbsp;&nbsp;")
-                        + (checksSection.vs.stale ? "&nbsp;&nbsp;&nbsp;<font color='" + appTheme.overlay0 + "'>" + qsTr("(stale)") + "</font>" : "")
-                      : checksSection.status === "idle" ? qsTr("Not run yet")
+                fontSize: Math.round(11 * config.sidebarTextScale)
+            }
+            Flow {
+                visible: checksSummary.hasResults
+                width: parent.width
+                spacing: 4
+                Repeater {
+                    model: checksSummary.hasResults ? checksSection.checks : []
+                    delegate: CheckPill {
+                        required property var modelData
+                        check: modelData
+                        interactive: false
+                        fontSize: Math.round(11 * config.sidebarTextScale)
+                        opacity: checksSection.vs.stale ? 0.7 : 1
+                        tip: modelData.command + "\n" + qsTr("The changes pane shows its output.")
+                    }
+                }
+            }
+            Text {
+                visible: !checksSummary.hasResults && text.length > 0
+                width: parent.width
+                elide: Text.ElideRight
+                text: checksSection.status === "idle" ? qsTr("Not run yet")
                       : checksSection.status === "checking" ? qsTr("Checking where .cortland/verify.toml came from…")
                       : checksSection.status === "untrusted" ? qsTr("Waiting for your OK to run .cortland/verify.toml")
                       : checksSection.status === "declined" ? qsTr("Checks off for this repo")
                       : (checksSection.vs.reason || "")
                 color: checksSection.status === "error" || checksSection.status === "unavailable" ? appTheme.error
-                       : hasResults ? appTheme.foreground : appTheme.overlay0
+                                                                                                    : appTheme.overlay0
                 font.pixelSize: Math.round(11 * config.sidebarTextScale)
-                opacity: hasResults && checksSection.vs.stale ? 0.7 : 1
-                HoverHandler { id: checksLineHover }
-                ToolTip.visible: checksLineHover.hovered && checksLine.hasResults
-                ToolTip.delay: 400
-                ToolTip.text: qsTr("✓ passed   ✗ failed   ● running   ○ waiting") + "\n\n"
-                              + checksSection.checks.map(c => checksSection.symbol(c.state) + " " + c.name + ": " + c.command).join("\n")
-                              + "\n\n" + qsTr("The changes pane shows each check's output.")
             }
             Text {
                 visible: (checksSection.vs.note || "").length > 0

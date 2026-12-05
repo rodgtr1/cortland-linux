@@ -4577,13 +4577,18 @@ max_auto_rounds = 3
         VerifyRig rig;
         rig.setCommands({"echo ok; echo \"\x1b[32mgreen\x1b[0m\"", "echo broken >&2; exit 3", "sleep 30"}, 1);
         QCOMPARE(rig.state_().value("status").toString(), QString("idle"));
+        QCOMPARE(rig.state_().value("finishedMs").toLongLong(), 0);
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        const qint64 before = QDateTime::currentMSecsSinceEpoch();
         rig.turn();
         QVERIFY(rig.model->isRunning(rig.repo.path));
         QCOMPARE(rig.state_().value("status").toString(), QString("running"));
         QVERIFY(finished.wait(10000));
         const QVariantMap s = rig.state_();
         QCOMPARE(s.value("status").toString(), QString("done"));
+        // When they finished, for the summary's "12s ago".
+        QVERIFY(s.value("finishedMs").toLongLong() >= before);
+        QVERIFY(s.value("finishedMs").toLongLong() <= QDateTime::currentMSecsSinceEpoch());
         const QVariantList checks = s.value("checks").toList();
         QCOMPARE(checks.size(), 3);
         QCOMPARE(checks[0].toMap().value("state").toString(), QString("passed"));

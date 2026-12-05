@@ -3,6 +3,7 @@
 #include "gitservice.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -597,6 +598,7 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("checks"), checks},
             {QStringLiteral("running"), bool(r.run)},
             {QStringLiteral("stale"), !r.run && r.ranSeq >= 0 && r.ranSeq < r.changeSeq},
+            {QStringLiteral("finishedMs"), r.finishedMs},
             {QStringLiteral("passed"), passed},
             {QStringLiteral("failed"), failed},
             {QStringLiteral("timeoutSeconds"), r.checksTimeout},
@@ -966,6 +968,7 @@ void VerifyModel::complete(Root& r) {
     const int seq = r.run ? r.run->seq : r.changeSeq;
     r.run.reset();
     r.ranSeq = seq;
+    r.finishedMs = QDateTime::currentMSecsSinceEpoch();
     r.status = "done";
     int failed = 0;
     for (const CheckResult& c : r.checks)

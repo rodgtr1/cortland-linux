@@ -318,6 +318,7 @@ private:
         Trigger trigger = Trigger::Manual;
         int changeSeq = 0;      // turns that changed files
         int ranSeq = -1;        // the changeSeq the shown checks are for
+        qint64 finishedMs = 0;  // when the shown checks finished (epoch ms); 0 for never
         QString note;
         std::unique_ptr<Run> run;
         QList<std::function<void(const QVariantMap&)>> waiters;

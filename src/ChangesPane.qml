@@ -213,21 +213,24 @@ FocusScope {
         id: bb
         property string label
         property string tip
+        // The action to take: filled with the accent.
+        property bool primary: false
         signal clicked()
         implicitWidth: bbText.implicitWidth + 16
         implicitHeight: 22
         radius: Math.min(4, appTheme.radius)
-        color: bbHover.hovered && enabled ? Qt.lighter(appTheme.mantle, 1.4) : appTheme.mantle
-        border.color: appTheme.surface0
+        color: primary ? (bbHover.hovered && enabled ? Qt.lighter(appTheme.accent, 1.1) : appTheme.accent)
+                       : bbHover.hovered && enabled ? Qt.lighter(appTheme.mantle, 1.4) : appTheme.mantle
+        border.color: primary ? "transparent" : appTheme.surface1
         opacity: enabled ? 1 : 0.5
         Text {
             id: bbText
             anchors.centerIn: parent
             text: bb.label
-            color: appTheme.foreground
+            color: bb.primary ? appTheme.accentForeground : appTheme.foreground
             font.pixelSize: 11
         }
-        HoverHandler { id: bbHover }
+        HoverHandler { id: bbHover; cursorShape: bb.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
         TapHandler { onTapped: if (bb.enabled) bb.clicked() }
         ToolTip.visible: bbHover.hovered && tip.length > 0
         ToolTip.delay: 600
@@ -343,6 +346,7 @@ FocusScope {
     // --- checks: the project's test and lint commands after a turn (verify.h) ---------
     Rectangle {
         id: checksBar
+        objectName: "checksBar"
         readonly property string root: changes.sourceKind === "uncommitted" ? changes.repositoryRoot : ""
         readonly property var vs: { verifyModel.revision; return verifyModel.stateFor(root) }
         readonly property string status: vs.status || "off"
@@ -350,22 +354,19 @@ FocusScope {
         readonly property bool shown: root.length > 0 && status !== "off"
         // The check whose output shows below the row; -1 for none.
         property int expanded: -1
-        readonly property var expandedCheck: expanded >= 0 && expanded < checks.length ? checks[expanded] : null
+        readonly property var expandedCheck: !collapsed && expanded >= 0 && expanded < checks.length ? checks[expanded] : null
+        // Every check passed: the row folds into one green pill until
+        // clicked; a new run or any failure shows every pill again.
+        readonly property bool allPassed: status === "done" && checks.length > 0 && (vs.passed || 0) === checks.length
+        property bool showAll: false
+        readonly property bool collapsed: allPassed && !showAll
+        onStatusChanged: if (status === "running") showAll = false
         onRootChanged: { expanded = -1; if (root.length > 0) verifyModel.refresh(root) }
         Connections {
             target: pane
             function onVisibleChanged() { if (pane.visible && checksBar.root.length > 0) verifyModel.refresh(checksBar.root) }
         }
 
-        function symbol(state) {
-            switch (state) {
-            case "passed": return "✓"
-            case "failed": case "timedOut": return "✗"
-            case "running": return "●"
-            case "queued": return "○"
-            default: return "–"
-            }
-        }
         function tone(state) {
             switch (state) {
             case "passed": return appTheme.success
@@ -398,74 +399,90 @@ FocusScope {
             id: checksColumn
             width: parent.width
 
-            // One row: the checks at a glance, or why there are none.
-            // A repository's verify.toml that came from its remote is asked
+            // One row: a summary and a pill per check on the left, the
+            // actions on the right; or why there are no results. A
+            // repository's verify.toml that came from its remote is asked
             // about in a dialog (VerifyDialog.qml); here it only says so.
             Item {
                 width: parent.width
-                height: 30
-                Row {
+                height: Math.max(32, checksRow.implicitHeight + 10)
+                Flow {
                     id: checksRow
                     x: 12
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 10
-                    width: parent.width - 24 - checksButtons.width
-                    clip: true
+                    spacing: 6
+                    width: parent.width - 24 - checksButtons.width - 17
                     Text {
                         id: checksLabel
-                        anchors.verticalCenter: parent.verticalCenter
+                        height: 22
+                        verticalAlignment: Text.AlignVCenter
+                        rightPadding: 4
                         text: qsTr("Checks")
                         color: appTheme.foreground
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
-                        HoverHandler { id: keyHover }
-                        ToolTip.visible: keyHover.hovered && checksBar.checks.length > 0
-                        ToolTip.delay: 400
-                        ToolTip.text: qsTr("✓ passed   ✗ failed   ● running   ○ waiting") + "\n\n"
-                                      + checksBar.checks.map(c => checksBar.symbol(c.state) + " " + c.name + ": " + c.command
-                                                                  + " (" + checksBar.detail(c) + ")").join("\n")
+                    }
+                    // Every check passed: one green pill, which opens the row.
+                    CheckPill {
+                        visible: checksBar.collapsed
+                        check: ({ state: "passed" })
+                        label: (checksBar.checks.length === 1 ? qsTr("Check passed") : qsTr("All %1 checks passed").arg(checksBar.checks.length))
+                               + (summary.when.length > 0 ? "  ·  " + summary.when : "")
+                        chevron: "▼"
+                        tip: qsTr("Show each check")
+                        onClicked: checksBar.showAll = true
+                    }
+                    CheckSummary {
+                        id: summary
+                        vs: checksBar.vs
+                        visible: !checksBar.collapsed && headline.length > 0
+                        height: 22
+                        verticalAlignment: Text.AlignVCenter
+                        rightPadding: 2
                     }
                     Repeater {
-                        model: (checksBar.status === "running" || checksBar.status === "done") ? checksBar.checks : []
-                        delegate: Rectangle {
+                        model: !checksBar.collapsed && (checksBar.status === "running" || checksBar.status === "done") ? checksBar.checks : []
+                        delegate: CheckPill {
                             id: chip
                             required property var modelData
                             required property int index
-                            readonly property bool open: checksBar.expanded === index
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: chipText.implicitWidth + 12
-                            height: 20
-                            radius: Math.min(4, appTheme.radius)
-                            color: open ? appTheme.surface1 : chipHover.hovered ? appTheme.surface0 : "transparent"
-                            opacity: checksBar.vs.stale ? 0.55 : 1
-                            Text {
-                                id: chipText
-                                anchors.centerIn: parent
-                                textFormat: Text.StyledText
-                                text: "<font color='" + checksBar.tone(chip.modelData.state) + "'>"
-                                      + checksBar.symbol(chip.modelData.state) + "</font> " + pane.escaped(chip.modelData.name)
-                                color: appTheme.foreground
-                                font.pixelSize: 11
-                            }
-                            HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
-                            TapHandler { onTapped: checksBar.expanded = chip.open ? -1 : chip.index }
-                            ToolTip.visible: chipHover.hovered
-                            ToolTip.delay: 400
-                            ToolTip.text: chip.modelData.command + "\n" + checksBar.detail(chip.modelData)
-                                          + (chip.modelData.state === "running" || chip.modelData.state === "queued"
-                                             ? "" : "\n" + qsTr("Click to show its output"))
+                            readonly property bool settled: modelData.state !== "running" && modelData.state !== "queued"
+                            readonly property bool failed: modelData.state === "failed" || modelData.state === "timedOut"
+                            check: modelData
+                            open: checksBar.expanded === index
+                            chevron: failed ? (open ? "▲" : "▼") : ""
+                            height: 22
+                            opacity: checksBar.vs.stale ? 0.7 : 1
+                            onClicked: checksBar.expanded = open ? -1 : index
+                            tip: modelData.command + "\n" + checksBar.detail(modelData)
+                                 + (settled ? "\n" + (open ? qsTr("Click to hide its output") : qsTr("Click to show its output")) : "")
                         }
                     }
+                    // All passed and opened: fold it back into one pill.
                     Text {
-                        anchors.verticalCenter: parent.verticalCenter
+                        visible: checksBar.allPassed && checksBar.showAll
+                        height: 22
+                        verticalAlignment: Text.AlignVCenter
+                        leftPadding: 2
+                        text: "▲"
+                        color: hideHover.hovered ? appTheme.foreground : appTheme.overlay0
+                        font.pixelSize: 8
+                        HoverHandler { id: hideHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: { checksBar.showAll = false; checksBar.expanded = -1 } }
+                        ToolTip.visible: hideHover.hovered
+                        ToolTip.delay: 400
+                        ToolTip.text: qsTr("Fold into one pill")
+                    }
+                    Text {
                         visible: text.length > 0
+                        height: 22
+                        verticalAlignment: Text.AlignVCenter
                         text: checksBar.status === "idle" ? qsTr("not run yet")
                               : checksBar.status === "checking" ? qsTr("checking where .cortland/verify.toml came from…")
                               : checksBar.status === "untrusted" ? (checksBar.vs.asked ? qsTr("waiting for your answer about .cortland/verify.toml")
                                                                                        : qsTr("not run: .cortland/verify.toml needs your OK"))
                               : checksBar.status === "declined" ? qsTr("Checks off for this repo")
                               : checksBar.status === "error" || checksBar.status === "unavailable" ? checksBar.vs.reason
-                              : checksBar.vs.stale ? qsTr("stale: files changed since")
                               : ""
                         color: checksBar.status === "error" || checksBar.status === "unavailable" ? appTheme.error
                                                                                                     : appTheme.overlay0
@@ -474,14 +491,25 @@ FocusScope {
                         width: Math.min(implicitWidth, Math.max(60, checksRow.width - checksLabel.width - 20))
                     }
                 }
+                // Results on the left, actions on the right, a rule between.
+                Rectangle {
+                    anchors.right: checksButtons.left
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 1
+                    height: 18
+                    color: appTheme.surface1
+                    visible: checksButtons.implicitWidth > 0
+                }
                 Row {
                     id: checksButtons
                     anchors.right: parent.right
                     anchors.rightMargin: 12
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 8
+                    spacing: 6
                     BarButton {
                         visible: checksBar.status === "done" && checksBar.vs.failed > 0
+                        primary: true
                         label: bar.tight ? qsTr("Send failures") : qsTr("Send failures to agent")
                         tip: qsTr("Send each failed command, its exit code and the end of its output to the agent")
                         onClicked: verifyModel.sendFailures(checksBar.root)
