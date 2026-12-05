@@ -18,7 +18,9 @@ open an issue when you hit one.
 
 ## What it does
 
-- **Agents at a glance.** The Agents panel shows each agent's state (working,
+- **Agents at a glance.** The Agents panel is an inbox sorted by what needs
+  you, with a task's workers grouped under its lead (see [Agent
+  inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), context usage, and cost, under a title for the
   session: the agent's own, or one made by your local Ollama (never a cloud
   model). `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
@@ -38,7 +40,7 @@ open an issue when you hit one.
   agent keeps working; reopen it and they're back with their output. Run them
   on another machine with `cortland --remote <host>`. See
   [Persistent sessions](#persistent-sessions) below.
-- **Panes and workers.** Up to four splits per tab, and session restore.
+- **Panes and workers.** Up to 16 panes per tab, and session restore.
   Every pane has a short id (`#482`) on its tab or header, accepted anywhere a
   pane is named. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
@@ -47,7 +49,8 @@ open an issue when you hit one.
   each message, so it can be trusted. `task …` goes further: a lead pane
   splits a request among workers, each briefed with the request verbatim and
   its part, and the task file under `.cortland/tasks/` logs their questions
-  and reports.
+  and reports. Workers can run with no pane at all (see [Agent
+  inbox](#agent-inbox)), so a task can fan out as wide as the work needs.
 - **Continue in Fresh Session** (right-click a tab): the agent writes a
   handoff file, and a new tab starts a fresh session of the same CLI that
   picks up from it. The original tab is left alone.
@@ -122,6 +125,33 @@ service's socket is `$XDG_RUNTIME_DIR/cortland/cortlandd.sock` (mode `0600`)
 and its log is `~/.local/state/cortland/cortlandd.log`. The macOS app doesn't
 have this yet. [`docs/cortlandd.md`](docs/cortlandd.md) has the design and
 protocol.
+
+## Agent inbox
+
+Running ten agents shouldn't mean watching ten terminals. A task's workers
+can run with no pane, and the Agents panel tells you which ones need you.
+
+- **Workers with no pane.** `cortland-ctl task spawn <task> --headless --
+  claude` starts a worker in `cortlandd` without opening anything, even with
+  the window open. Its questions, reports, and edit approvals reach you as
+  usual, and `send`, `pane read`, and `wait` work by its worker id
+  (`t4tuw.2`). There's no limit on how many a task starts. Set `[tasks]
+  headless_workers = true` to make it the default; `--pane` overrides it for
+  one worker.
+- **Sorted by what needs you.** The inbox lists every agent: asking, approval
+  waiting, failed, done, then working. A task's workers sit indented under
+  its lead, by name, and the group moves up when any of them needs you. The
+  badge on the Agents icon counts what's waiting.
+- **Open one at full size.** Click a row or press `Enter`. An agent in a pane
+  is focused; a worker with no pane opens in a tab of its own, a real
+  terminal you can type in and approve from. Leave it (another tab, **Close**,
+  or `Esc` in the inbox) and it goes back to running with no pane. **Keep as
+  tab** (or `Ctrl+Enter`) keeps it as an ordinary tab.
+- **More panes when you want them.** A tab holds up to 16 panes; a split
+  stops when a pane would get too small to use.
+
+`Ctrl+Shift+A` opens the inbox with the keys in it (`↑`/`↓` to move). The
+macOS app doesn't have this yet.
 
 ## Install
 
