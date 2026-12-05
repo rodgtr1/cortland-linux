@@ -395,9 +395,25 @@ Rectangle {
                                                  ? ({ count: 0 })
                                                  : (turnTracker.changedFilesTick,
                                                     turnTracker.rowFiles([rowItem.paneId]))
+                    // Its checks (verify.h), after the count: "1 check failed"
+                    // in red, "checks running" in amber, "checks passed" in the
+                    // line's own muted colour.
+                    readonly property string checks: verifyModel.paneChecks[rowItem.paneId] || ""
+                    readonly property int failedCount: {
+                        if (checks !== "failed" || !files.repositoryRoot) return 0
+                        const vs = (verifyModel.revision, verifyModel.stateFor(files.repositoryRoot))
+                        return vs.pane === rowItem.paneId ? (vs.failed || 0) : 0
+                    }
                     visible: files.count > 0
                     width: parent.width
-                    text: files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count)
+                    textFormat: Text.StyledText
+                    text: (files.count === 1 ? qsTr("1 file changed") : qsTr("%1 files changed").arg(files.count))
+                          + (checks === "failed" ? "  ·  <font color='" + appTheme.error + "'>"
+                                                   + (failedCount === 1 ? qsTr("1 check failed")
+                                                      : failedCount > 1 ? qsTr("%1 checks failed").arg(failedCount)
+                                                      : qsTr("checks failed")) + "</font>"
+                             : checks === "running" ? "  ·  <font color='" + appTheme.warning + "'>" + qsTr("checks running") + "</font>"
+                             : checks === "passed" ? "  ·  " + qsTr("checks passed") : "")
                     color: filesHover.hovered ? appTheme.accent : appTheme.overlay0
                     font.pixelSize: Math.round(11 * config.sidebarTextScale)
                     font.features: { "tnum": 1 }

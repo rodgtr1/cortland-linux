@@ -1,0 +1,355 @@
+#pragma once
+
+#include <QByteArray>
+#include <QElapsedTimer>
+#include <QHash>
+#include <QList>
+#include <QObject>
+#include <QPointer>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
+#include <functional>
+#include <memory>
+#include <optional>
+
+class QProcess;
+class QTimer;
+
+// Per-project checks: after an agent turn that changed files, Cortland runs
+// the project's test and lint commands in the repository (or worktree) and
+// shows the results in the changes pane, where failures can go back to the
+// agent.
+//
+// Where the commands come from:
+//   - config.toml `[verify]`: commands, timeout_seconds, auto_send,
+//     max_auto_rounds. These are the person's own and run without asking.
+//   - `.cortland/verify.toml` in the repository, with the same keys at the
+//     top level or under `[verify]`. Its `commands` replace the global list
+//     for that repository. A file made on this machine runs without asking
+//     (see `provenance`); one that came from a remote (a clone, a pull) runs
+//     nothing until the person answers a dialog: Allow once, Always allow
+//     (for that exact content: any change asks again) or Don't run. Answers
+//     live in $XDG_STATE_HOME/cortland/verify-trust.json, keyed by the main
+//     repository (its worktrees share the answer).
+//
+// `commands` is a list whose entries are either a shell string, named after
+// its first word ("cargo test" is "cargo"), or an inline table naming it:
+//   commands = ["cargo test", { name = "lint", run = "cargo clippy -- -D warnings" }]
+//
+// Each command runs through `sh -c` with the root as its directory, one after
+// another, all of them whatever the earlier ones did.
+namespace verify {
+
+struct Command {
+    QString name;
+    QString command;
+    bool operator==(const Command&) const = default;
+};
+
+struct Settings {
+    QList<Command> commands;
+    int timeoutSeconds = 600;
+    bool autoSend = false;
+    int maxAutoRounds = 2;
+    bool hasCommands = false;  // the source set `commands` (possibly empty)
+};
+
+constexpr int kDefaultTimeoutSeconds = 600;
+constexpr int kTailLines = 200;
+constexpr int kPromptLines = 150;
+// Output kept per command while it runs (the tail is cut from this).
+constexpr int kMaxOutputBytes = 512 * 1024;
+
+// The commands list: strings and {name, run} tables; duplicate names get
+// " 2", " 3". Entries that are neither, or are empty, are skipped.
+QList<Command> parseCommands(const QVariant& list);
+// Settings from a `[verify]` table (or a verify.toml's top level).
+Settings settingsFrom(const QVariantMap& table);
+// The repository's verify settings beat the global ones key by key; its
+// commands replace the global list.
+Settings merge(const Settings& global, const Settings& repo, const QVariantMap& repoTable);
+
+// `.cortland/verify.toml` under a root.
+struct RepoFile {
+    bool exists = false;
+    QByteArray content;
+    QString hash;   // sha256 of content, hex
+    QString error;  // a parse error; nothing from the file is used then
+    QVariantMap table;  // the [verify] table, or the top level
+    Settings settings;
+};
+QString repoFilePath(const QString& root);
+RepoFile parseRepoFile(const QByteArray& content);
+RepoFile readRepoFile(const QString& root);
+
+// The main repository a worktree belongs to (its .git file's gitdir, up to
+// the `.git` directory's parent); the root itself otherwise.
+QString mainRepository(const QString& root);
+
+// Where a repository's verify.toml content came from.
+//
+// Only a file that arrived from somewhere else is asked about. One made on
+// this machine is trusted without asking: not tracked by git (untracked or
+// ignored), tracked with uncommitted edits (the working-tree content is
+// local), or tracked with its latest commit on no remote-tracking ref (made
+// here, not fetched). Asked: its latest commit is on a remote ref, so it came
+// with a clone, pull or fetch. Commit authors aren't consulted (anyone can
+// write any name in one).
+//
+// An agent writing the file gains nothing from this: an unsandboxed agent can
+// already run any command itself, and a sandboxed pane's checks run in its
+// own sandbox.
+struct Provenance {
+    bool fetched = false;  // came from a remote: ask
+    QString remote;        // where from, for the dialog ("github.com/o/r"); may be empty
+    QString why;           // "no git", "untracked", "modified", "local commit", "remote commit"
+};
+Provenance provenance(const QString& root);
+// A remote URL as host/owner/repo (scp-like, ssh:// and https:// forms); a
+// local path as itself.
+QString describeRemote(const QString& url);
+
+// The answers about verify.toml content, by main repository: one per
+// repository (a new answer replaces the old one), for that content's hash.
+class TrustStore {
+public:
+    enum class Answer { None, Allowed, Denied };
+    // Empty: $XDG_STATE_HOME/cortland/verify-trust.json.
+    explicit TrustStore(const QString& path = {});
+    static QString defaultPath();
+    QString path() const { return m_path; }
+    Answer answer(const QString& repository, const QString& hash) const;
+    bool isAllowed(const QString& repository, const QString& hash) const {
+        return answer(repository, hash) == Answer::Allowed;
+    }
+    // Records the answer. False, with `error` saying why, when it couldn't
+    // be written.
+    bool allow(const QString& repository, const QString& hash, QString* error = nullptr);
+    bool deny(const QString& repository, const QString& hash, QString* error = nullptr);
+
+private:
+    bool record(const QString& repository, const QString& hash, const QString& key, QString* error);
+    QHash<QString, QVariantMap> load() const;
+    QString m_path;
+};
+
+// Terminal output made readable: UTF-8, ANSI/OSC escapes removed, a line
+// rewritten with \r keeps its last version, the last `maxLines` lines with
+// trailing blank lines dropped.
+QString stripAnsi(const QString& text);
+QString tidyOutput(const QByteArray& raw, int maxLines = kTailLines);
+
+enum class State { Queued, Running, Passed, Failed, TimedOut, Cancelled };
+QString stateName(State s);
+
+struct CheckResult {
+    QString name;
+    QString command;
+    State state = State::Queued;
+    int exitCode = -1;
+    qint64 durationMs = 0;
+    QString outputTail;
+};
+
+// The prompt that hands failures to an agent: each failed or timed-out
+// command with its exit code and the tail of its output, at most
+// `maxLines` lines of output across all of them. Empty when none failed.
+QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int maxLines = kPromptLines);
+
+// Whether a run whose checks failed is handed to the agent on its own,
+// given how many consecutive automatic rounds that agent has had.
+bool shouldAutoSend(const Settings& s, int roundsSoFar);
+
+// bwrap arguments for running `sh -c command` in `root` inside the same
+// sandbox as a pane, from the pane's own bwrap arguments: its mounts and
+// environment, with --chdir set to root. Empty (and `error` set) when root
+// isn't inside the pane's sandbox workspace or the arguments aren't bwrap's.
+QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
+                          const QString& command, QString* error = nullptr);
+
+QVariantMap toVariant(const CheckResult& c);
+
+} // namespace verify
+
+// The checks of every repository root the window has seen: what runs, the
+// question about a fetched verify.toml, the results, and handing failures to
+// the agent. One run per root at a time; a turn finishing while one runs
+// cancels it and starts again.
+//
+// The question: when a repository's verify.toml came from a remote and has
+// no answer, the root joins a queue and `prompt` describes the first one; the
+// window shows it as a dialog, one at a time. It's asked when a turn there
+// finishes (unless dismissed this turn), and when Run checks, cortland-ctl
+// verify or Review… needs it. The answers:
+//   Allow once   - runs until the next turn finishes, then asks again.
+//   Always allow - saved for this content; a change to the file asks again.
+//   Don't run    - saved for this content: no checks, no question, until the
+//                  file changes (Change… in the changes pane asks again).
+//   dismiss      - Escape / closing it: nothing runs, and it asks again
+//                  when the next turn finishes.
+class VerifyModel : public QObject {
+    Q_OBJECT
+    // Bumped on every change, for QML bindings on stateFor.
+    Q_PROPERTY(int revision READ revision NOTIFY changed)
+    // Panes whose last checks failed: {paneId: true}.
+    Q_PROPERTY(QVariantMap failedPanes READ failedPanes NOTIFY changed)
+    // Each pane's checks, for the Agents panel: {paneId: "running" | "passed"
+    // | "failed"}; panes whose turn hasn't been checked aren't in it.
+    Q_PROPERTY(QVariantMap paneChecks READ paneChecks NOTIFY changed)
+    // The question to show now: {root, repoName, file, commands, remote,
+    // hash, note}; empty when nothing waits for an answer.
+    Q_PROPERTY(QVariantMap prompt READ prompt NOTIFY changed)
+
+public:
+    struct PaneInfo {
+        QString id;
+        QString directory;
+        QString root;  // the repository or worktree root it is in
+        bool sandboxed = false;
+        QString sandboxRoot;
+        QStringList sandboxArgs;
+        bool runsAgent = false;
+        QString label;
+    };
+    struct Environment {
+        // The [verify] table of config.toml.
+        std::function<QVariantMap()> globalTable;
+        // Every open pane.
+        std::function<QList<PaneInfo>()> panes;
+        std::function<bool(const QString& paneId, const QString& text)> sendToAgent;
+        std::function<void(const QString& text)> copyToClipboard;
+        // The window works on a remote host: its files aren't here.
+        std::function<bool()> isRemote;
+        // bwrap's path; empty when it isn't installed.
+        std::function<QString()> bwrapPath;
+    };
+
+    explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
+    ~VerifyModel() override;
+    void setEnvironment(const Environment& e) { m_env = e; }
+
+    int revision() const { return m_revision; }
+    QVariantMap failedPanes() const;
+    QVariantMap paneChecks() const;
+    QVariantMap prompt();
+
+    // A root's checks: {root, status, reason, commands, file, checks, running,
+    // stale, passed, failed, pane, note, trigger}. status is "off" (nothing
+    // to run), "checking" (looking up, off the GUI thread, whether the
+    // repository's verify.toml was made here or fetched: nothing runs yet, and
+    // a turn, Run checks or cortland-ctl verify meanwhile waits for it),
+    // "untrusted" (the repository's verify.toml waits for an answer:
+    // `commands` lists what would run, `asked` whether the dialog is up or
+    // queued), "declined" (Don't run), "error" (verify.toml doesn't parse),
+    // "unavailable" (`reason` says why), "idle" (never ran), "running" or "done".
+    Q_INVOKABLE QVariantMap stateFor(const QString& root);
+    // Re-reads a root's settings (the changes pane calls it when it shows).
+    Q_INVOKABLE void refresh(const QString& root);
+    // Re-reads every root's settings (config.toml changed).
+    void reloadAll();
+    // Run checks now (the button). False when they can't run (status says why).
+    Q_INVOKABLE bool run(const QString& root);
+    // The dialog's answers, for the content it showed (`hash`): when the file
+    // has changed since, nothing is decided and the dialog shows the new
+    // content instead.
+    Q_INVOKABLE void allowOnce(const QString& root, const QString& hash);
+    Q_INVOKABLE void allowAlways(const QString& root, const QString& hash);
+    Q_INVOKABLE void deny(const QString& root, const QString& hash);
+    // Escape: nothing runs; asked again when the next turn finishes.
+    Q_INVOKABLE void dismiss(const QString& root);
+    // Shows the question again (Review… / Change…).
+    Q_INVOKABLE void review(const QString& root);
+    Q_INVOKABLE void sendFailures(const QString& root);
+    Q_INVOKABLE void clearNote(const QString& root);
+
+    // TurnCoordinator::turnFinishedWithChanges.
+    void turnFinished(const QString& paneId, const QString& root);
+
+    // cortland-ctl verify: runs the checks for the pane's root. `done` gets
+    // {ok, error} at once without `wait`, or the results when the run ends.
+    void runForPane(const QString& paneId, bool wait, std::function<void(const QVariantMap& result)> done);
+
+    // For tests.
+    bool isRunning(const QString& root) const;
+    int autoRounds(const QString& paneId) const { return m_autoRounds.value(paneId); }
+
+    enum class Trigger { Turn, Manual, Control };
+
+signals:
+    void changed();
+    // A run ended with every command finished (not cancelled).
+    void finished(const QString& root, const QVariantMap& state);
+    // Failures went somewhere; `note` says where.
+    void handedOff(const QString& root, const QString& note);
+    // An answer couldn't be saved to the trust file; `message` says why.
+    void trustSaveFailed(const QString& root, const QString& message);
+
+private:
+    struct Run;
+    struct Root {
+        QString root;
+        QString repository;
+        verify::Settings settings;
+        QString status = "off";
+        QString reason;
+        QString fileHash;       // the verify.toml content the status is for
+        QStringList fileCommands;  // for the prompt
+        bool fromFile = false;
+        QString remote;         // where a fetched file came from
+        QString onceHash;       // Allow once: until the next turn finishes
+        QString dismissedHash;  // dismissed: until the next turn finishes
+        QString localHash;      // content found to be made here (provenance)
+        QString checkedHash;    // content whose provenance was looked up
+        QString checkingHash;   // content whose provenance is being looked up
+        // What waits for the lookup: a finished turn (its pane), Run checks,
+        // Review…, cortland-ctl verify calls.
+        bool pendingTurn = false;
+        QString pendingTurnPane;
+        bool pendingRun = false;
+        bool pendingReview = false;
+        QList<std::function<void()>> pendingControl;
+        QString promptNote;     // shown in the dialog (the file changed)
+        QList<verify::CheckResult> checks;
+        int checksTimeout = verify::kDefaultTimeoutSeconds;
+        QString pane;           // whose turn it was
+        Trigger trigger = Trigger::Manual;
+        int changeSeq = 0;      // turns that changed files
+        int ranSeq = -1;        // the changeSeq the shown checks are for
+        qint64 finishedMs = 0;  // when the shown checks finished (epoch ms); 0 for never
+        QString note;
+        std::unique_ptr<Run> run;
+        QList<std::function<void(const QVariantMap&)>> waiters;
+    };
+
+    Root& load(const QString& root);
+    bool start(Root& r, const QString& paneId, Trigger trigger, QString* error = nullptr);
+    void cancel(Root& r);
+    void startNext(const QString& root);
+    void finishCommand(const QString& root, int index, verify::State state, int exitCode);
+    void complete(Root& r);
+    // Answers waiting cortland-ctl verify --wait calls when no run follows.
+    void failWaiters(Root& r);
+    QVariantMap stateOf(const Root& r) const;
+    void ask(Root& r);
+    // The provenance lookup for `hash` ended: record it and do what waited.
+    void checked(const QString& root, const QString& hash, const verify::Provenance& p);
+    void afterTurn(Root& r, const QString& paneId);
+    // The root the dialog answered, still showing `hash`; null (and the
+    // dialog updated) when the file changed since.
+    Root* answering(const QString& root, const QString& hash);
+    QString deliver(Root& r, bool automatic);
+    std::optional<PaneInfo> paneInfo(const QString& paneId) const;
+    void bump();
+
+    Environment m_env;
+    std::unique_ptr<verify::TrustStore> m_trust;
+    QHash<QString, Root*> m_roots;
+    QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
+    QSet<QString> m_failedPanes;
+    QHash<QString, QString> m_paneResults;  // "passed" / "failed" by pane
+    QStringList m_askQueue;                 // roots waiting for an answer
+    int m_revision = 0;
+};

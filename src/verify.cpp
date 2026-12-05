@@ -1,0 +1,1087 @@
+#include "verify.h"
+#include "config.h"
+#include "gitservice.h"
+
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QUrl>
+#include <QTimer>
+#include <algorithm>
+#include <csignal>
+#include <unistd.h>
+
+namespace verify {
+
+// --- settings ------------------------------------------------------------------------
+
+QList<Command> parseCommands(const QVariant& value) {
+    QList<Command> out;
+    QHash<QString, int> seen;
+    for (const QVariant& entry : value.toList()) {
+        Command c;
+        if (entry.typeId() == QMetaType::QString) {
+            c.command = entry.toString().trimmed();
+            c.name = c.command.section(QRegularExpression(QStringLiteral("\\s+")), 0, 0);
+        } else if (entry.typeId() == QMetaType::QVariantMap) {
+            const QVariantMap m = entry.toMap();
+            c.command = m.value(QStringLiteral("run")).toString().trimmed();
+            c.name = m.value(QStringLiteral("name")).toString().trimmed();
+            if (c.name.isEmpty()) c.name = c.command.section(QRegularExpression(QStringLiteral("\\s+")), 0, 0);
+        }
+        if (c.command.isEmpty()) continue;
+        // A path as the first word names it by the file: ./scripts/check.sh is check.sh.
+        if (c.name.contains('/')) c.name = c.name.section('/', -1);
+        const int n = ++seen[c.name];
+        if (n > 1) c.name += QStringLiteral(" %1").arg(n);
+        out << c;
+    }
+    return out;
+}
+
+Settings settingsFrom(const QVariantMap& table) {
+    Settings s;
+    if (table.contains(QStringLiteral("commands"))) {
+        s.hasCommands = true;
+        s.commands = parseCommands(table.value(QStringLiteral("commands")));
+    }
+    bool ok = false;
+    const int t = table.value(QStringLiteral("timeout_seconds")).toInt(&ok);
+    if (ok && t > 0) s.timeoutSeconds = std::min(t, 24 * 3600);
+    if (table.contains(QStringLiteral("auto_send"))) s.autoSend = table.value(QStringLiteral("auto_send")).toBool();
+    const int rounds = table.value(QStringLiteral("max_auto_rounds")).toInt(&ok);
+    if (ok && rounds >= 0) s.maxAutoRounds = std::min(rounds, 20);
+    return s;
+}
+
+Settings merge(const Settings& global, const Settings& repo, const QVariantMap& repoTable) {
+    Settings s = global;
+    if (repo.hasCommands) {
+        s.commands = repo.commands;
+        s.hasCommands = true;
+    }
+    if (repoTable.contains(QStringLiteral("timeout_seconds"))) s.timeoutSeconds = repo.timeoutSeconds;
+    if (repoTable.contains(QStringLiteral("auto_send"))) s.autoSend = repo.autoSend;
+    if (repoTable.contains(QStringLiteral("max_auto_rounds"))) s.maxAutoRounds = repo.maxAutoRounds;
+    return s;
+}
+
+QString repoFilePath(const QString& root) { return QDir(root).filePath(QStringLiteral(".cortland/verify.toml")); }
+
+RepoFile parseRepoFile(const QByteArray& content) {
+    RepoFile f;
+    f.exists = true;
+    f.content = content;
+    f.hash = QString::fromLatin1(QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
+    QVariantMap top;
+    QString error;
+    if (!Config::parse(content, top, error)) {
+        f.error = error;
+        return f;
+    }
+    f.table = top.value(QStringLiteral("verify")).typeId() == QMetaType::QVariantMap
+                  ? top.value(QStringLiteral("verify")).toMap()
+                  : top;
+    f.settings = settingsFrom(f.table);
+    return f;
+}
+
+RepoFile readRepoFile(const QString& root) {
+    QFile file(repoFilePath(root));
+    if (root.isEmpty() || !file.open(QIODevice::ReadOnly)) return {};
+    // A verify.toml is a few lines; anything huge isn't one.
+    return parseRepoFile(file.read(256 * 1024));
+}
+
+QString mainRepository(const QString& root) {
+    const QString dotGit = QDir(root).filePath(QStringLiteral(".git"));
+    const QFileInfo info(dotGit);
+    if (!info.isFile()) return QDir::cleanPath(root);
+    QFile f(dotGit);
+    if (!f.open(QIODevice::ReadOnly)) return QDir::cleanPath(root);
+    const QString line = QString::fromUtf8(f.readLine()).trimmed();
+    if (!line.startsWith(QStringLiteral("gitdir:"))) return QDir::cleanPath(root);
+    QString gitdir = line.mid(7).trimmed();
+    if (QDir::isRelativePath(gitdir)) gitdir = QDir(root).filePath(gitdir);
+    gitdir = QDir::cleanPath(gitdir);
+    // <main>/.git/worktrees/<name>
+    const int at = gitdir.lastIndexOf(QStringLiteral("/.git/worktrees/"));
+    if (at < 0) return QDir::cleanPath(root);
+    return gitdir.left(at);
+}
+
+// --- trust ---------------------------------------------------------------------------
+
+// --- provenance ----------------------------------------------------------------------
+
+QString describeRemote(const QString& urlIn) {
+    QString url = urlIn.trimmed();
+    if (url.isEmpty()) return {};
+    QString host, path;
+    if (url.contains(QStringLiteral("://"))) {
+        const QUrl u(url);
+        if (u.scheme() == QLatin1String("file")) return QDir::cleanPath(u.path());
+        host = u.host();
+        path = u.path();
+    } else {
+        // scp-like: [user@]host:path, where the colon comes before any slash.
+        const int colon = url.indexOf(':');
+        const int slash = url.indexOf('/');
+        if (colon > 0 && (slash < 0 || colon < slash)) {
+            host = url.left(colon).section('@', -1);
+            path = url.mid(colon + 1);
+        } else {
+            return QDir::cleanPath(url);  // a local path
+        }
+    }
+    while (path.startsWith('/')) path.remove(0, 1);
+    while (path.endsWith('/')) path.chop(1);
+    if (path.endsWith(QLatin1String(".git"))) path.chop(4);
+    if (host.isEmpty()) return path;
+    return path.isEmpty() ? host : host + '/' + path;
+}
+
+Provenance provenance(const QString& root) {
+    Provenance p;
+    const QString rel = QStringLiteral(".cortland/verify.toml");
+    git::RunOptions opts;
+    opts.timeoutMs = 5000;
+    opts.optionalLocks = false;
+    auto run = [&](const QStringList& args) { return git::runGit(root, args, opts); };
+    // When git can't tell, ask: never trust by accident.
+    auto unsure = [&] {
+        p.fetched = true;
+        p.why = QStringLiteral("unknown");
+        return p;
+    };
+
+    const git::ProcessResult inside = run({QStringLiteral("rev-parse"), QStringLiteral("--is-inside-work-tree")});
+    if (!inside.started || inside.timedOut) return unsure();
+    if (!inside.succeeded()) {
+        p.why = QStringLiteral("no git");  // not a repository: nothing was fetched
+        return p;
+    }
+    // Not tracked (untracked or ignored): made on this machine.
+    const git::ProcessResult tracked = run({QStringLiteral("ls-files"), QStringLiteral("--error-unmatch"),
+                                            QStringLiteral("--"), rel});
+    if (!tracked.started || tracked.timedOut) return unsure();
+    if (!tracked.succeeded()) {
+        p.why = QStringLiteral("untracked");
+        return p;
+    }
+    // Tracked with edits not committed (in the index or the working tree):
+    // what's there now was written here.
+    const git::ProcessResult diff = run({QStringLiteral("diff"), QStringLiteral("--quiet"), QStringLiteral("HEAD"),
+                                         QStringLiteral("--"), rel});
+    if (!diff.started || diff.timedOut) return unsure();
+    if (diff.exitCode == 1) {
+        p.why = QStringLiteral("modified");
+        return p;
+    }
+    if (diff.exitCode != 0) {
+        // No HEAD yet: staged in a new repository.
+        if (!run({QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                  QStringLiteral("HEAD")}).succeeded()) {
+            p.why = QStringLiteral("modified");
+            return p;
+        }
+        return unsure();
+    }
+    const git::ProcessResult log = run({QStringLiteral("log"), QStringLiteral("-1"), QStringLiteral("--format=%H"),
+                                        QStringLiteral("--"), rel});
+    const QString commit = QString::fromUtf8(log.stdoutBytes).trimmed();
+    if (!log.succeeded() || commit.isEmpty()) return unsure();
+    // On a remote-tracking ref: it came with a clone, pull or fetch.
+    const git::ProcessResult refs = run({QStringLiteral("for-each-ref"), QStringLiteral("--contains"), commit,
+                                         QStringLiteral("--format=%(refname)"), QStringLiteral("refs/remotes")});
+    if (!refs.succeeded()) return unsure();
+    const QStringList names = QString::fromUtf8(refs.stdoutBytes).split('\n', Qt::SkipEmptyParts);
+    if (names.isEmpty()) {
+        p.why = QStringLiteral("local commit");
+        return p;
+    }
+    p.fetched = true;
+    p.why = QStringLiteral("remote commit");
+    // refs/remotes/<remote>/<branch>: the remote's URL, preferring origin.
+    QString remote = names.first().section('/', 2, 2);
+    for (const QString& n : names)
+        if (n.section('/', 2, 2) == QLatin1String("origin")) remote = QStringLiteral("origin");
+    const git::ProcessResult url = run({QStringLiteral("remote"), QStringLiteral("get-url"), remote});
+    if (url.succeeded()) p.remote = describeRemote(QString::fromUtf8(url.stdoutBytes));
+    return p;
+}
+
+// --- trust ---------------------------------------------------------------------------
+
+TrustStore::TrustStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+
+QString TrustStore::defaultPath() {
+    const QString state = qEnvironmentVariable("XDG_STATE_HOME");
+    // A relative XDG_STATE_HOME is invalid by the spec: use the default.
+    const QString base = state.isEmpty() || QDir::isRelativePath(state) ? QDir::homePath() + QStringLiteral("/.local/state")
+                                                                        : state;
+    return base + QStringLiteral("/cortland/verify-trust.json");
+}
+
+// {repository: {"allowed": hash} | {"denied": hash}}; a plain string is an
+// allowed hash (the first format).
+QHash<QString, QVariantMap> TrustStore::load() const {
+    QHash<QString, QVariantMap> out;
+    QFile f(m_path);
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    for (auto it = o.begin(); it != o.end(); ++it) {
+        if (it.value().isString()) out.insert(it.key(), {{QStringLiteral("allowed"), it.value().toString()}});
+        else if (it.value().isObject()) out.insert(it.key(), it.value().toObject().toVariantMap());
+    }
+    return out;
+}
+
+TrustStore::Answer TrustStore::answer(const QString& repository, const QString& hash) const {
+    if (repository.isEmpty() || hash.isEmpty()) return Answer::None;
+    const QVariantMap m = load().value(QDir::cleanPath(repository));
+    if (m.value(QStringLiteral("allowed")).toString() == hash) return Answer::Allowed;
+    if (m.value(QStringLiteral("denied")).toString() == hash) return Answer::Denied;
+    return Answer::None;
+}
+
+bool TrustStore::allow(const QString& repository, const QString& hash, QString* error) {
+    return record(repository, hash, QStringLiteral("allowed"), error);
+}
+
+bool TrustStore::deny(const QString& repository, const QString& hash, QString* error) {
+    return record(repository, hash, QStringLiteral("denied"), error);
+}
+
+bool TrustStore::record(const QString& repository, const QString& hash, const QString& key, QString* error) {
+    auto fail = [&](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (repository.isEmpty() || hash.isEmpty()) return fail(QStringLiteral("nothing to record"));
+    QHash<QString, QVariantMap> all = load();
+    all.insert(QDir::cleanPath(repository), {{key, hash}});
+    QJsonObject o;
+    for (auto it = all.cbegin(); it != all.cend(); ++it) o.insert(it.key(), QJsonObject::fromVariantMap(it.value()));
+    const QString dir = QFileInfo(m_path).absolutePath();
+    if (!QDir().mkpath(dir)) return fail(QStringLiteral("couldn't create the folder %1").arg(dir));
+    QSaveFile f(m_path);
+    if (!f.open(QIODevice::WriteOnly)) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
+    if (!f.commit()) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
+    if (error) error->clear();
+    return true;
+}
+
+// --- output --------------------------------------------------------------------------
+
+QString stripAnsi(const QString& text) {
+    // CSI (colours, cursor moves), OSC (titles, hyperlinks) ended by BEL or
+    // ST, charset selection, other two-character escapes, then any control
+    // character left but tab and newline.
+    static const QRegularExpression csi(QStringLiteral("\x1b\\[[0-?]*[ -/]*[@-~]"));
+    static const QRegularExpression osc(QStringLiteral("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?"));
+    static const QRegularExpression charset(QStringLiteral("\x1b[()*+][0-9A-Za-z]"));
+    static const QRegularExpression other(QStringLiteral("\x1b[@-Z\\\\-_=>78]?"));
+    static const QRegularExpression controls(QStringLiteral("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]"));
+    QString s = text;
+    s.remove(csi);
+    s.remove(osc);
+    s.remove(charset);
+    s.remove(other);
+    s.remove(controls);
+    return s;
+}
+
+QString tidyOutput(const QByteArray& raw, int maxLines) {
+    QString text = QString::fromUtf8(raw);
+    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    QStringList out;
+    for (const QString& line : text.split('\n')) {
+        QString kept = line;
+        if (kept.contains('\r')) {
+            // A progress line rewritten in place: what was last drawn.
+            const QStringList parts = kept.split('\r');
+            kept.clear();
+            for (auto it = parts.crbegin(); it != parts.crend(); ++it)
+                if (!stripAnsi(*it).trimmed().isEmpty()) {
+                    kept = *it;
+                    break;
+                }
+        }
+        kept = stripAnsi(kept);
+        while (kept.endsWith(' ') || kept.endsWith('\t')) kept.chop(1);
+        out << kept;
+    }
+    while (!out.isEmpty() && out.last().isEmpty()) out.removeLast();
+    while (!out.isEmpty() && out.first().isEmpty()) out.removeFirst();
+    if (maxLines > 0 && out.size() > maxLines) out = out.mid(out.size() - maxLines);
+    return out.join('\n');
+}
+
+QString stateName(State s) {
+    switch (s) {
+    case State::Queued: return QStringLiteral("queued");
+    case State::Running: return QStringLiteral("running");
+    case State::Passed: return QStringLiteral("passed");
+    case State::Failed: return QStringLiteral("failed");
+    case State::TimedOut: return QStringLiteral("timedOut");
+    case State::Cancelled: return QStringLiteral("cancelled");
+    }
+    return {};
+}
+
+// --- prompts -------------------------------------------------------------------------
+
+QString failurePrompt(const QList<CheckResult>& checks, int timeoutSeconds, int maxLines) {
+    QList<const CheckResult*> failed;
+    for (const CheckResult& c : checks)
+        if (c.state == State::Failed || c.state == State::TimedOut) failed << &c;
+    if (failed.isEmpty()) return {};
+    const int each = std::max(1, maxLines / int(failed.size()));
+    QStringList p;
+    p << (failed.size() == 1 ? QStringLiteral("This project's check failed after your changes. Please fix it:")
+                             : QStringLiteral("%1 of this project's checks failed after your changes. Please fix them:")
+                                   .arg(failed.size()));
+    for (const CheckResult* c : failed) {
+        p << QString();
+        const QString how = c->state == State::TimedOut
+                                ? QStringLiteral("timed out after %1 s").arg(timeoutSeconds)
+                                : QStringLiteral("exit code %1").arg(c->exitCode);
+        p << QStringLiteral("%1: `%2` (%3)").arg(c->name, c->command, how);
+        QStringList lines = c->outputTail.split('\n');
+        if (c->outputTail.isEmpty()) lines.clear();
+        const bool cut = lines.size() > each;
+        if (cut) lines = lines.mid(lines.size() - each);
+        if (lines.isEmpty()) {
+            p << QStringLiteral("(no output)");
+            continue;
+        }
+        p << (cut ? QStringLiteral("Last %1 lines of its output:").arg(each) : QStringLiteral("Its output:"));
+        p << QStringLiteral("```");
+        p << lines;
+        p << QStringLiteral("```");
+    }
+    p << QString();
+    p << QStringLiteral("Run the failing commands yourself to check your fix.");
+    return p.join('\n');
+}
+
+bool shouldAutoSend(const Settings& s, int roundsSoFar) { return s.autoSend && roundsSoFar < s.maxAutoRounds; }
+
+// --- sandbox -------------------------------------------------------------------------
+
+QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
+                          const QString& command, QString* error) {
+    auto fail = [&](const QString& why) {
+        if (error) *error = why;
+        return QStringList{};
+    };
+    const QString ws = QDir::cleanPath(sandboxRoot);
+    const QString r = QDir::cleanPath(root);
+    if (sandboxRoot.isEmpty())
+        return fail(QStringLiteral("its sandbox has no workspace mounted"));
+    if (!(r == ws || r.startsWith(ws + '/')))
+        return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
+    const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
+    if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
+    QStringList out = paneArgs.mid(0, end);
+    bool chdir = false;
+    for (qsizetype i = 0; i + 1 < out.size(); ++i) {
+        if (out[i] == QLatin1String("--chdir")) {
+            out[i + 1] = r;
+            chdir = true;
+            ++i;
+        }
+    }
+    if (!chdir) out << QStringLiteral("--chdir") << r;
+    out << QStringLiteral("--") << QStringLiteral("sh") << QStringLiteral("-c") << command;
+    if (error) error->clear();
+    return out;
+}
+
+QVariantMap toVariant(const CheckResult& c) {
+    return {{QStringLiteral("name"), c.name},
+            {QStringLiteral("command"), c.command},
+            {QStringLiteral("state"), stateName(c.state)},
+            {QStringLiteral("exitCode"), c.exitCode},
+            {QStringLiteral("durationMs"), c.durationMs},
+            {QStringLiteral("outputTail"), c.outputTail}};
+}
+
+} // namespace verify
+
+// --- VerifyModel -------------------------------------------------------------------------
+
+using namespace verify;
+
+struct VerifyModel::Run {
+    QList<Command> commands;
+    QString program;           // sh, or bwrap
+    QStringList sandboxArgs;   // the pane's, when sandboxed
+    QString sandboxRoot;
+    int index = -1;
+    int seq = 0;
+    bool timedOut = false;
+    QPointer<QProcess> process;
+    QTimer* timer = nullptr;
+    QElapsedTimer clock;
+    QByteArray output;
+
+    ~Run() {
+        delete timer;
+        stop();
+    }
+    void stop() {
+        if (!process) return;
+        QProcess* p = process;
+        process = nullptr;
+        QObject::disconnect(p, nullptr, nullptr, nullptr);
+        const qint64 pid = p->processId();
+        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        if (p->state() != QProcess::NotRunning) p->kill();
+        QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
+        if (p->state() == QProcess::NotRunning) p->deleteLater();
+    }
+};
+
+VerifyModel::VerifyModel(QObject* parent, const QString& trustPath)
+    : QObject(parent), m_trust(std::make_unique<TrustStore>(trustPath)) {}
+
+VerifyModel::~VerifyModel() {
+    for (Root* r : std::as_const(m_roots)) delete r;
+}
+
+void VerifyModel::bump() {
+    ++m_revision;
+    emit changed();
+}
+
+QVariantMap VerifyModel::failedPanes() const {
+    QVariantMap out;
+    for (const QString& p : m_failedPanes) out.insert(p, true);
+    return out;
+}
+
+bool VerifyModel::isRunning(const QString& root) const {
+    const Root* r = m_roots.value(QDir::cleanPath(root));
+    return r && r->run;
+}
+
+std::optional<VerifyModel::PaneInfo> VerifyModel::paneInfo(const QString& paneId) const {
+    if (paneId.isEmpty() || !m_env.panes) return std::nullopt;
+    for (const PaneInfo& p : m_env.panes())
+        if (p.id == paneId) return p;
+    return std::nullopt;
+}
+
+VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
+    const QString root = QDir::cleanPath(rootIn);
+    Root*& slot = m_roots[root];
+    if (!slot) {
+        slot = new Root;
+        slot->root = root;
+        slot->repository = mainRepository(root);
+    }
+    Root& r = *slot;
+    if (r.run) return r;  // settings stay as the run started with them
+
+    r.reason.clear();
+    r.fromFile = false;
+    r.fileHash.clear();
+    r.fileCommands.clear();
+    if (m_env.isRemote && m_env.isRemote()) {
+        r.status = "off";
+        r.settings = {};
+        return r;
+    }
+    const Settings global = settingsFrom(m_env.globalTable ? m_env.globalTable() : QVariantMap{});
+    const RepoFile file = readRepoFile(root);
+    r.settings = global;
+    QString status;
+    if (file.exists) {
+        r.fileHash = file.hash;
+        if (!file.error.isEmpty()) {
+            status = "error";
+            r.reason = tr(".cortland/verify.toml: %1").arg(file.error);
+            r.settings = {};
+        } else if (file.settings.hasCommands && !file.settings.commands.isEmpty()) {
+            r.fromFile = true;
+            for (const Command& c : file.settings.commands) r.fileCommands << c.command;
+            const TrustStore::Answer answer = m_trust->answer(r.repository, file.hash);
+            bool trusted = answer == TrustStore::Answer::Allowed || r.onceHash == file.hash;
+            bool checking = false;
+            if (!trusted && answer == TrustStore::Answer::None) {
+                // Made here or fetched (verify::provenance)? Looked up once per
+                // content, off the GUI thread: git can take seconds to answer
+                // in a big repository. Nothing runs until it has.
+                if (r.checkedHash != file.hash) {
+                    checking = true;
+                    if (r.checkingHash != file.hash) {
+                        r.checkingHash = file.hash;
+                        const QString hash = file.hash;
+                        auto* watcher = new QFutureWatcher<Provenance>(this);
+                        connect(watcher, &QFutureWatcher<Provenance>::finished, this, [this, watcher, root, hash] {
+                            watcher->deleteLater();
+                            checked(root, hash, watcher->result());
+                        });
+                        watcher->setFuture(QtConcurrent::run([root] { return provenance(root); }));
+                    }
+                }
+                trusted = !checking && r.localHash == file.hash;
+            }
+            if (trusted) {
+                r.settings = merge(global, file.settings, file.table);
+            } else {
+                status = checking ? "checking" : answer == TrustStore::Answer::Denied ? "declined" : "untrusted";
+                r.settings = {};
+            }
+        } else {
+            // No commands of its own (or an explicit empty list): nothing in
+            // it runs anything, so it applies without asking.
+            r.settings = merge(global, file.settings, file.table);
+        }
+    }
+    if (status.isEmpty()) status = r.settings.commands.isEmpty() ? "off" : r.checks.isEmpty() ? "idle" : "done";
+    r.status = status;
+    // Answered (here, in another window, or the file changed): no question.
+    if (status != "untrusted" && status != "declined") {
+        m_askQueue.removeAll(r.root);
+        r.promptNote.clear();
+    }
+    return r;
+}
+
+void VerifyModel::refresh(const QString& root) {
+    if (root.isEmpty()) return;
+    load(root);
+    bump();
+}
+
+void VerifyModel::reloadAll() {
+    for (Root* r : std::as_const(m_roots)) load(r->root);
+    bump();
+}
+
+QVariantMap VerifyModel::stateFor(const QString& root) {
+    if (root.isEmpty()) return {{QStringLiteral("status"), QStringLiteral("off")}};
+    const QString key = QDir::cleanPath(root);
+    if (!m_roots.contains(key)) load(key);
+    return stateOf(*m_roots.value(key));
+}
+
+QVariantMap VerifyModel::stateOf(const Root& r) const {
+    QVariantList checks;
+    int passed = 0, failed = 0;
+    for (const CheckResult& c : r.checks) {
+        checks << toVariant(c);
+        if (c.state == State::Passed) ++passed;
+        if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
+    }
+    QString trigger = r.trigger == Trigger::Turn ? "turn" : r.trigger == Trigger::Control ? "control" : "manual";
+    return {{QStringLiteral("root"), r.root},
+            {QStringLiteral("status"), r.run ? QStringLiteral("running") : r.status},
+            {QStringLiteral("reason"), r.reason},
+            {QStringLiteral("commands"), r.fileCommands},
+            {QStringLiteral("file"), repoFilePath(r.root)},
+            {QStringLiteral("checks"), checks},
+            {QStringLiteral("running"), bool(r.run)},
+            {QStringLiteral("stale"), !r.run && r.ranSeq >= 0 && r.ranSeq < r.changeSeq},
+            {QStringLiteral("finishedMs"), r.finishedMs},
+            {QStringLiteral("passed"), passed},
+            {QStringLiteral("failed"), failed},
+            {QStringLiteral("timeoutSeconds"), r.checksTimeout},
+            {QStringLiteral("pane"), r.pane},
+            {QStringLiteral("note"), r.note},
+            {QStringLiteral("remote"), r.remote},
+            {QStringLiteral("hash"), r.fileHash},
+            {QStringLiteral("asked"), m_askQueue.contains(r.root)},
+            {QStringLiteral("trigger"), trigger}};
+}
+
+QVariantMap VerifyModel::paneChecks() const {
+    QVariantMap out;
+    for (auto it = m_paneResults.cbegin(); it != m_paneResults.cend(); ++it) out.insert(it.key(), it.value());
+    for (const Root* r : std::as_const(m_roots))
+        if (r->run && !r->pane.isEmpty()) out.insert(r->pane, QStringLiteral("running"));
+    return out;
+}
+
+QVariantMap VerifyModel::prompt() {
+    for (const QString& root : std::as_const(m_askQueue)) {
+        const Root* r = m_roots.value(root);
+        if (!r || (r->status != "untrusted" && r->status != "declined")) continue;
+        QString name = QFileInfo(r->repository).fileName();
+        if (name.isEmpty()) name = r->repository;
+        return {{QStringLiteral("root"), r->root},
+                {QStringLiteral("repoName"), name},
+                {QStringLiteral("file"), repoFilePath(r->root)},
+                {QStringLiteral("commands"), r->fileCommands},
+                {QStringLiteral("remote"), r->remote},
+                {QStringLiteral("hash"), r->fileHash},
+                {QStringLiteral("declined"), r->status == "declined"},
+                {QStringLiteral("note"), r->promptNote}};
+    }
+    return {};
+}
+
+void VerifyModel::ask(Root& r) {
+    if (!m_askQueue.contains(r.root)) m_askQueue << r.root;
+}
+
+void VerifyModel::checked(const QString& root, const QString& hash, const Provenance& p) {
+    Root* r = m_roots.value(root);
+    if (!r || r->checkingHash != hash) return;
+    r->checkingHash.clear();
+    r->checkedHash = hash;
+    r->localHash = p.fetched ? QString() : hash;
+    r->remote = p.remote;
+    // Remembered, so pushing it later doesn't make it ask. A failed save only
+    // means looking again next session.
+    if (!p.fetched) m_trust->allow(r->repository, hash);
+    if (r->run) {  // a run of other content started meanwhile; it reloads later
+        bump();
+        return;
+    }
+    Root& now = load(root);
+    // If the file changed meanwhile, load() started another lookup: what
+    // waits keeps waiting for that one.
+    if (now.status != "checking") {
+        const bool turn = std::exchange(now.pendingTurn, false);
+        const QString turnPane = std::exchange(now.pendingTurnPane, {});
+        const bool runNow = std::exchange(now.pendingRun, false);
+        const bool review = std::exchange(now.pendingReview, false);
+        const auto control = std::exchange(now.pendingControl, {});
+        if (turn) afterTurn(now, turnPane);
+        else if (runNow) run(root);
+        if (review && (now.status == "untrusted" || now.status == "declined")) ask(now);
+        for (const auto& c : control) c();
+    }
+    bump();
+}
+
+// What a finished turn does once the root's settings are known.
+void VerifyModel::afterTurn(Root& r, const QString& paneId) {
+    if (r.status == "idle" || r.status == "done") start(r, paneId, Trigger::Turn);
+    else if (r.status == "untrusted") ask(r);
+    else if (r.status == "checking") {
+        r.pendingTurn = true;
+        r.pendingTurnPane = paneId;
+    }
+    if (!r.run && r.status != "checking") failWaiters(r);
+}
+
+void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
+    if (rootIn.isEmpty()) return;
+    if (m_env.isRemote && m_env.isRemote()) return;
+    const QString root = QDir::cleanPath(rootIn);
+    // A run in progress tests code this turn has changed: start over.
+    if (Root* existing = m_roots.value(root); existing && existing->run) cancel(*existing);
+    // Allow once and a dismissed question last until the next turn.
+    if (Root* existing = m_roots.value(root)) {
+        existing->onceHash.clear();
+        existing->dismissedHash.clear();
+    }
+    Root& r = load(root);
+    ++r.changeSeq;
+    r.pane = paneId;
+    afterTurn(r, paneId);
+    bump();
+}
+
+void VerifyModel::failWaiters(Root& r) {
+    const auto waiters = std::exchange(r.waiters, {});
+    const QString why = r.reason.isEmpty() ? tr("The checks stopped before finishing (status: %1)").arg(r.status)
+                                           : r.reason;
+    for (const auto& w : waiters) w({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
+}
+
+bool VerifyModel::run(const QString& rootIn) {
+    if (rootIn.isEmpty()) return false;
+    const QString root = QDir::cleanPath(rootIn);
+    if (Root* existing = m_roots.value(root); existing && existing->run) cancel(*existing);
+    Root& r = load(root);
+    bool started = false;
+    if (r.status == "idle" || r.status == "done") started = start(r, r.pane, Trigger::Manual);
+    else if (r.status == "untrusted") ask(r);  // asked for: the question comes back
+    else if (r.status == "checking") r.pendingRun = true;
+    if (!r.run && r.status != "checking") failWaiters(r);
+    bump();
+    return started;
+}
+
+VerifyModel::Root* VerifyModel::answering(const QString& rootIn, const QString& hash) {
+    Root* r = m_roots.value(QDir::cleanPath(rootIn));
+    if (!r || r->run) return nullptr;
+    // Decide only about what the dialog showed: if the file changed since,
+    // show the new content instead.
+    const RepoFile now = readRepoFile(r->root);
+    if (hash.isEmpty() || now.hash != hash || r->fileHash != hash) {
+        load(r->root);
+        if (r->status == "checking") {
+            r->pendingReview = true;
+            r->promptNote = tr("The file changed while this was open. This is its new content.");
+        } else if (r->status == "untrusted" || r->status == "declined") {
+            ask(*r);
+            r->promptNote = tr("The file changed while this was open. This is its new content.");
+        }
+        bump();
+        return nullptr;
+    }
+    m_askQueue.removeAll(r->root);
+    r->promptNote.clear();
+    return r;
+}
+
+void VerifyModel::allowOnce(const QString& root, const QString& hash) {
+    Root* r = answering(root, hash);
+    if (!r) return;
+    r->onceHash = hash;
+    r->dismissedHash.clear();
+    load(r->root);
+    // The turn that asked is still waiting for its checks.
+    if (r->status == "idle" || r->status == "done") start(*r, r->pane, r->changeSeq > 0 ? Trigger::Turn : Trigger::Manual);
+    bump();
+}
+
+void VerifyModel::allowAlways(const QString& root, const QString& hash) {
+    Root* r = answering(root, hash);
+    if (!r) return;
+    QString error;
+    if (!m_trust->allow(r->repository, hash, &error)) {
+        // Runs now anyway, as Allow once, and says so where it's seen.
+        r->onceHash = hash;
+        r->note = tr("Couldn't save “Always allow” (%1), so it applies until the next turn and Cortland will ask "
+                     "again.").arg(error);
+        emit trustSaveFailed(r->root, r->note);
+    }
+    r->dismissedHash.clear();
+    load(r->root);
+    if (r->status == "idle" || r->status == "done") start(*r, r->pane, r->changeSeq > 0 ? Trigger::Turn : Trigger::Manual);
+    bump();
+}
+
+void VerifyModel::deny(const QString& root, const QString& hash) {
+    Root* r = answering(root, hash);
+    if (!r) return;
+    r->onceHash.clear();
+    QString error;
+    if (!m_trust->deny(r->repository, hash, &error)) {
+        r->dismissedHash = hash;
+        r->note = tr("Couldn't save “Don't run” (%1): nothing runs, but Cortland will ask again after the next turn.")
+                      .arg(error);
+        emit trustSaveFailed(r->root, r->note);
+    }
+    load(r->root);
+    failWaiters(*r);
+    bump();
+}
+
+void VerifyModel::dismiss(const QString& rootIn) {
+    Root* r = m_roots.value(QDir::cleanPath(rootIn));
+    if (!r) return;
+    m_askQueue.removeAll(r->root);
+    r->promptNote.clear();
+    if (r->status == "untrusted") r->dismissedHash = r->fileHash;
+    bump();
+}
+
+void VerifyModel::review(const QString& rootIn) {
+    if (rootIn.isEmpty()) return;
+    const QString root = QDir::cleanPath(rootIn);
+    if (Root* existing = m_roots.value(root); existing && existing->run) return;
+    Root& r = load(root);
+    if (r.status == "untrusted" || r.status == "declined") ask(r);
+    else if (r.status == "checking") r.pendingReview = true;
+    bump();
+}
+
+void VerifyModel::clearNote(const QString& rootIn) {
+    Root* r = m_roots.value(QDir::cleanPath(rootIn));
+    if (!r || r->note.isEmpty()) return;
+    r->note.clear();
+    bump();
+}
+
+bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString* error) {
+    auto unavailable = [&](const QString& why) {
+        r.status = "unavailable";
+        r.reason = why;
+        if (error) *error = why;
+        return false;
+    };
+    if (r.settings.commands.isEmpty()) return false;
+
+    // Code a sandboxed agent wrote runs in its sandbox: the turn's pane when
+    // it is sandboxed, else any sandboxed pane in this checkout.
+    std::optional<PaneInfo> sandbox;
+    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
+    for (const PaneInfo& p : panes)
+        if (p.id == paneId && p.sandboxed) sandbox = p;
+    if (!sandbox)
+        for (const PaneInfo& p : panes)
+            if (p.sandboxed && (QDir::cleanPath(p.root) == r.root || QDir::cleanPath(p.sandboxRoot) == r.root)) {
+                sandbox = p;
+                break;
+            }
+
+    auto run = std::make_unique<Run>();
+    run->commands = r.settings.commands;
+    run->seq = r.changeSeq;
+    run->program = QStringLiteral("sh");
+    if (sandbox) {
+        const QString bwrap = m_env.bwrapPath ? m_env.bwrapPath() : QString();
+        if (bwrap.isEmpty())
+            return unavailable(tr("Checks don't run for a sandboxed agent without bubblewrap installed."));
+        QString why;
+        if (sandboxedArgs(sandbox->sandboxArgs, sandbox->sandboxRoot, r.root, QStringLiteral("true"), &why).isEmpty())
+            return unavailable(tr("Checks don't run here: a sandboxed agent works in this repository, and %1.").arg(why));
+        run->program = bwrap;
+        run->sandboxArgs = sandbox->sandboxArgs;
+        run->sandboxRoot = sandbox->sandboxRoot;
+    }
+
+    r.reason.clear();
+    r.trigger = trigger;
+    r.pane = paneId.isEmpty() ? r.pane : paneId;
+    r.checksTimeout = r.settings.timeoutSeconds;
+    r.checks.clear();
+    for (const Command& c : run->commands) r.checks << CheckResult{c.name, c.command, State::Queued, -1, 0, {}};
+    r.run = std::move(run);
+    r.status = "running";
+    const QString root = r.root;
+    QTimer::singleShot(0, this, [this, root] { startNext(root); });
+    return true;
+}
+
+void VerifyModel::cancel(Root& r) {
+    if (!r.run) return;
+    r.run.reset();
+    for (CheckResult& c : r.checks)
+        if (c.state == State::Queued || c.state == State::Running) c.state = State::Cancelled;
+    r.status = r.checks.isEmpty() ? "idle" : "done";
+}
+
+void VerifyModel::startNext(const QString& root) {
+    Root* r = m_roots.value(root);
+    if (!r || !r->run) return;
+    Run* run = r->run.get();
+    if (run->process) return;  // already started (a duplicate singleShot)
+    const int index = run->index + 1;
+    if (index >= run->commands.size()) {
+        complete(*r);
+        return;
+    }
+    run->index = index;
+    run->timedOut = false;
+    run->output.clear();
+    r->checks[index].state = State::Running;
+
+    auto* p = new QProcess;
+    run->process = p;
+    p->setWorkingDirectory(root);
+    p->setProcessChannelMode(QProcess::MergedChannels);
+    p->setStandardInputFile(QProcess::nullDevice());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("NO_COLOR"), QStringLiteral("1"));
+    env.insert(QStringLiteral("CORTLAND_VERIFY"), QStringLiteral("1"));
+    p->setProcessEnvironment(env);
+    // Its own process group, so a timeout or a restart stops what it started too.
+    p->setChildProcessModifier([] { ::setpgid(0, 0); });
+    const QString command = run->commands[index].command;
+    QStringList args;
+    if (run->sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
+    else args = sandboxedArgs(run->sandboxArgs, run->sandboxRoot, root, command);
+
+    connect(p, &QProcess::readyRead, this, [run, p] {
+        if (run->process != p) return;
+        run->output += p->readAll();
+        if (run->output.size() > kMaxOutputBytes) run->output = run->output.right(kMaxOutputBytes);
+    });
+    connect(p, &QProcess::finished, this, [this, root, run, p, index](int code, QProcess::ExitStatus status) {
+        Root* r = m_roots.value(root);
+        if (!r || r->run.get() != run || run->process != p) return;
+        run->output += p->readAll();
+        const State s = run->timedOut ? State::TimedOut
+                        : status == QProcess::NormalExit && code == 0 ? State::Passed
+                                                                      : State::Failed;
+        finishCommand(root, index, s, status == QProcess::NormalExit ? code : -1);
+    });
+    connect(p, &QProcess::errorOccurred, this, [this, root, run, p, index](QProcess::ProcessError e) {
+        if (e != QProcess::FailedToStart) return;
+        Root* r = m_roots.value(root);
+        if (!r || r->run.get() != run || run->process != p) return;
+        run->output += tr("Couldn't start: %1").arg(p->errorString()).toUtf8();
+        finishCommand(root, index, State::Failed, -1);
+    });
+
+    delete run->timer;
+    run->timer = new QTimer;
+    run->timer->setSingleShot(true);
+    connect(run->timer, &QTimer::timeout, this, [run, p] {
+        if (run->process != p) return;
+        run->timedOut = true;
+        const qint64 pid = p->processId();
+        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        p->kill();
+    });
+    run->clock.start();
+    p->start(run->program, args);
+    run->timer->start(r->settings.timeoutSeconds * 1000);
+    bump();
+}
+
+void VerifyModel::finishCommand(const QString& root, int index, State state, int exitCode) {
+    Root* r = m_roots.value(root);
+    if (!r || !r->run) return;
+    Run* run = r->run.get();
+    if (run->timer) run->timer->stop();
+    CheckResult& c = r->checks[index];
+    c.state = state;
+    c.exitCode = exitCode;
+    c.durationMs = run->clock.elapsed();
+    c.outputTail = tidyOutput(run->output, kTailLines);
+    // Kill whatever it left behind in its group, then let the process go.
+    if (QProcess* p = run->process) {
+        run->process = nullptr;
+        const qint64 pid = p->processId();
+        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+        QObject::disconnect(p, nullptr, this, nullptr);
+        p->deleteLater();
+    }
+    bump();
+    QTimer::singleShot(0, this, [this, root] { startNext(root); });
+}
+
+void VerifyModel::complete(Root& r) {
+    const int seq = r.run ? r.run->seq : r.changeSeq;
+    r.run.reset();
+    r.ranSeq = seq;
+    r.finishedMs = QDateTime::currentMSecsSinceEpoch();
+    r.status = "done";
+    int failed = 0;
+    for (const CheckResult& c : r.checks)
+        if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
+    if (!r.pane.isEmpty()) {
+        if (failed > 0) m_failedPanes.insert(r.pane);
+        else m_failedPanes.remove(r.pane);
+        m_paneResults.insert(r.pane, failed > 0 ? QStringLiteral("failed") : QStringLiteral("passed"));
+    }
+    if (failed == 0) {
+        if (!r.pane.isEmpty()) m_autoRounds.remove(r.pane);
+        r.note.clear();
+    } else if (r.trigger == Trigger::Turn && !r.pane.isEmpty() && r.settings.autoSend) {
+        const int rounds = m_autoRounds.value(r.pane);
+        if (shouldAutoSend(r.settings, rounds)) {
+            m_autoRounds[r.pane] = rounds + 1;
+            deliver(r, true);
+        } else {
+            r.note = tr("Checks failed again after %n automatic round(s); send them yourself when you're ready.", "",
+                        r.settings.maxAutoRounds);
+        }
+    }
+    const QVariantMap state = stateOf(r);
+    const auto waiters = std::exchange(r.waiters, {});
+    for (const auto& w : waiters) {
+        QVariantMap m = state;
+        m.insert(QStringLiteral("ok"), true);
+        w(m);
+    }
+    bump();
+    emit finished(r.root, state);
+}
+
+QString VerifyModel::deliver(Root& r, bool automatic) {
+    const QString text = failurePrompt(r.checks, r.checksTimeout);
+    if (text.isEmpty()) return {};
+    // The agent whose turn it was, else any agent in this checkout.
+    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
+    QList<PaneInfo> targets;
+    for (const PaneInfo& p : panes)
+        if (p.id == r.pane && p.runsAgent) targets << p;
+    for (const PaneInfo& p : panes)
+        if (p.id != r.pane && p.runsAgent && QDir::cleanPath(p.root) == r.root) targets << p;
+    for (const PaneInfo& p : targets) {
+        if (m_env.sendToAgent && m_env.sendToAgent(p.id, text)) {
+            const QString who = p.label.isEmpty() ? tr("the agent") : p.label;
+            r.note = automatic ? tr("Sent the failures to %1 automatically (round %2 of %3).")
+                                     .arg(who)
+                                     .arg(m_autoRounds.value(r.pane))
+                                     .arg(r.settings.maxAutoRounds)
+                               : tr("Sent the failures to %1.").arg(who);
+            emit handedOff(r.root, r.note);
+            return p.id;
+        }
+    }
+    if (automatic) {
+        r.note = tr("Checks failed, and no agent is running here to send them to.");
+    } else {
+        if (m_env.copyToClipboard) m_env.copyToClipboard(text);
+        r.note = tr("No agent is running in this repository, so the failures were copied to the clipboard.");
+    }
+    emit handedOff(r.root, r.note);
+    return {};
+}
+
+void VerifyModel::sendFailures(const QString& rootIn) {
+    Root* r = m_roots.value(QDir::cleanPath(rootIn));
+    if (!r || r->run) return;
+    deliver(*r, false);
+    bump();
+}
+
+void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<void(const QVariantMap&)> done) {
+    auto fail = [&](const QString& why) { done({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}}); };
+    if (m_env.isRemote && m_env.isRemote()) return fail(tr("Checks don't run in a remote window"));
+    const std::optional<PaneInfo> info = paneInfo(paneId);
+    if (!info) return fail(tr("Terminal pane not found"));
+    if (info->root.isEmpty()) return fail(tr("That pane isn't in a git repository"));
+    const QString root = QDir::cleanPath(info->root);
+    Root* existing = m_roots.value(root);
+    if (!existing || !existing->run) {
+        Root& r = load(root);
+        if (r.status == "checking") {
+            // Answered once the lookup ends, as if asked then.
+            r.pendingControl << [this, paneId, wait, done = std::move(done)]() mutable {
+                runForPane(paneId, wait, std::move(done));
+            };
+            return;
+        }
+        if (r.status == "untrusted") {
+            ask(r);
+            bump();
+            return fail(tr("This repository's .cortland/verify.toml came from its remote and hasn't been allowed: "
+                           "answer the question in Cortland's window (Allow once or Always allow) first"));
+        }
+        if (r.status == "declined")
+            return fail(tr("Checks are off for this repository (Don't run was chosen for its .cortland/verify.toml): "
+                           "change that from the changes pane"));
+        if (r.status == "error") return fail(r.reason);
+        if (r.status == "off")
+            return fail(tr("No checks for this repository: set [verify] commands in config.toml or the repository's "
+                           ".cortland/verify.toml"));
+        QString error;
+        if (!start(r, paneId, Trigger::Control, &error)) {
+            bump();
+            return fail(error.isEmpty() ? tr("The checks couldn't start") : error);
+        }
+        bump();
+    }
+    Root& r = *m_roots.value(root);
+    if (!wait) {
+        done({{QStringLiteral("ok"), true}, {QStringLiteral("root"), root}, {QStringLiteral("status"), "running"}});
+        return;
+    }
+    r.waiters << std::move(done);
+}

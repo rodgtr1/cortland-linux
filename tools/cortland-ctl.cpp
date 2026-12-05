@@ -431,6 +431,23 @@ QJsonObject makeRequest(const QStringList& args) {
         if (args.size() < 3) throw CliError{"send requires a pane and a message"};
         return {{"action", "pane_message"}, {"pane_id", args[1]}, {"text", args.mid(2).join(' ')}};
     }
+    if (cmd == "verify") {
+        QJsonObject r{{"action", "verify_run"}, {"wait", false}};
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--wait") {
+                r["wait"] = true;
+            } else if (args[i] == "--pane") {
+                if (++i >= args.size()) throw CliError{"--pane requires a pane"};
+                r["pane_id"] = args[i];
+            } else {
+                throw CliError{"verify supports only --pane <pane> and --wait"};
+            }
+        }
+        // The pane this shell runs in, unless one is named.
+        if (!r.contains("pane_id") && qEnvironmentVariableIsSet("CORTLAND_PANE_ID"))
+            r["pane_id"] = qEnvironmentVariable("CORTLAND_PANE_ID");
+        return r;
+    }
     if (cmd == "wait") return waitRequest(args.mid(1));
     if (cmd == "worktree") return worktreeRequest(args.mid(1));
     if (cmd == "approval") return approvalRequest(args.mid(1));
@@ -496,6 +513,9 @@ QJsonObject makeRequest(const QStringList& args) {
   worktree list [--cwd dir]                        list worktrees as JSON (branch, path, head)
   worktree remove <branch> [--cwd dir] [--force]   tear down a --worktree split
   worktree prune [--cwd dir]                       drop stale worktree entries
+  verify [--pane pane] [--wait]                    run this repository's checks ([verify] commands, or its
+                                                   allowed .cortland/verify.toml) as after an agent's turn;
+                                                   --wait prints the results as JSON and exits 1 if any failed
   approval list [--pane pane]                      pending edit approvals as JSON
   approval accept <id> [--remember file|folder|session]
   approval reject <id>                             accept or reject a pending edit approval
@@ -694,6 +714,9 @@ int main(int argc, char** argv) {
     } else if (a0 == "worktree" && a1 == "prune") {
         const QString text = result.value("text").toString();
         if (!text.isEmpty()) printLine(text);
+    } else if (a0 == "verify") {
+        printJson(result);
+        if (result.value("failed").toInt() > 0) return 1;
     } else if (a0 == "approval" && a1 == "list") {
         printJson(result.value("approvals").isArray() ? result.value("approvals") : QJsonValue(QJsonArray()));
     } else if (a0 == "extension" && a1 == "validate") {

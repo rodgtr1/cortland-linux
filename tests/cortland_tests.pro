@@ -35,6 +35,7 @@ HEADERS += \
     ../src/streamscanner.h \
     ../src/shellintegration.h \
     ../src/config.h \
+    ../src/verify.h \
     ../src/handoff.h \
     ../src/panelayout.h \
     ../src/panelaunch.h \
@@ -91,6 +92,7 @@ SOURCES += \
     ../src/streamscanner.cpp \
     ../src/shellintegration.cpp \
     ../src/config.cpp \
+    ../src/verify.cpp \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \
     ../src/panelaunch.cpp \

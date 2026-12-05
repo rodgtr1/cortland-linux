@@ -429,11 +429,110 @@ Item {
 
     PullRequestDialog { id: prDialog }
 
+    // --- the project's checks (verify.h) ---------------------------------------------------
+    // The same results as the changes pane's Checks row, and Run checks.
+    // Hidden when the repository has nothing to run.
+    Item {
+        id: checksSection
+        readonly property string root: panel.hasRepository ? gitModel.repositoryRoot : ""
+        readonly property var vs: { verifyModel.revision; return verifyModel.stateFor(root) }
+        readonly property string status: vs.status || "off"
+        readonly property var checks: vs.checks || []
+        readonly property bool shown: root.length > 0 && status !== "off"
+        onRootChanged: if (root.length > 0) verifyModel.refresh(root)
+        Connections {
+            target: gitModel
+            // A verify.toml added, edited or committed changes what runs.
+            function onChanged() { if (checksSection.root.length > 0) verifyModel.refresh(checksSection.root) }
+        }
+        visible: shown
+        anchors.top: prSection.bottom
+        anchors.topMargin: shown ? (prSection.shown ? 6 : 10) : 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: shown ? checksColumn.implicitHeight + 8 : 0
+
+        Rectangle { width: parent.width; height: 1; color: appTheme.surface0 }
+        Column {
+            id: checksColumn
+            x: 12
+            y: 8
+            width: parent.width - 24
+            spacing: 4
+            Text {
+                text: qsTr("Checks").toLocaleUpperCase(Qt.locale())
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                font.weight: Font.DemiBold
+            }
+            // "1 of 3 failed · 12s ago" and a pill per check, or why
+            // there's nothing to show.
+            CheckSummary {
+                id: checksSummary
+                vs: checksSection.vs
+                width: parent.width
+                elide: Text.ElideRight
+                fontSize: Math.round(11 * config.sidebarTextScale)
+            }
+            Flow {
+                visible: checksSummary.hasResults
+                width: parent.width
+                spacing: 4
+                Repeater {
+                    model: checksSummary.hasResults ? checksSection.checks : []
+                    delegate: CheckPill {
+                        required property var modelData
+                        check: modelData
+                        interactive: false
+                        fontSize: Math.round(11 * config.sidebarTextScale)
+                        opacity: checksSection.vs.stale ? 0.7 : 1
+                        tip: modelData.command + "\n" + qsTr("The changes pane shows its output.")
+                    }
+                }
+            }
+            Text {
+                visible: !checksSummary.hasResults && text.length > 0
+                width: parent.width
+                elide: Text.ElideRight
+                text: checksSection.status === "idle" ? qsTr("Not run yet")
+                      : checksSection.status === "checking" ? qsTr("Checking where .cortland/verify.toml came from…")
+                      : checksSection.status === "untrusted" ? qsTr("Waiting for your OK to run .cortland/verify.toml")
+                      : checksSection.status === "declined" ? qsTr("Checks off for this repo")
+                      : (checksSection.vs.reason || "")
+                color: checksSection.status === "error" || checksSection.status === "unavailable" ? appTheme.error
+                                                                                                    : appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+            }
+            Text {
+                visible: (checksSection.vs.note || "").length > 0
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: checksSection.vs.note || ""
+                color: appTheme.overlay0
+                font.pixelSize: Math.round(11 * config.sidebarTextScale)
+            }
+            SmallButton {
+                visible: checksSection.status === "untrusted" || checksSection.status === "declined"
+                width: parent.width
+                label: checksSection.status === "declined" ? qsTr("Change…") : qsTr("Review…")
+                onClicked: verifyModel.review(checksSection.root)
+            }
+            SmallButton {
+                visible: checksSection.status === "idle" || checksSection.status === "done"
+                         || checksSection.status === "running" || checksSection.status === "unavailable"
+                width: parent.width
+                label: checksSection.status === "running" ? qsTr("Running…") : qsTr("Run checks")
+                enabled: checksSection.status !== "running"
+                onClicked: verifyModel.run(checksSection.root)
+            }
+        }
+    }
+
     // --- uncommitted files ---------------------------------------------------------------
     ListView {
         id: fileList
         visible: panel.hasRepository
-        anchors.top: prSection.bottom
+        anchors.top: checksSection.bottom
         anchors.topMargin: 8
         anchors.left: parent.left
         anchors.right: parent.right

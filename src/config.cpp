@@ -250,6 +250,25 @@ markdown_read_mode = false
 #   finishes a turn that changed files.
 show_on_agent_done = "split"
 
+[verify]
+# Checks Cortland runs after an agent's turn that changed files, shown at the
+# top of the changes pane: each command runs through `sh -c` in the repository
+# (or worktree) root, one after another. Entries are a shell string, named
+# after its first word, or a table naming it:
+#   commands = ["cargo test", { name = "lint", run = "cargo clippy -- -D warnings" }]
+# A repository can set the same keys in .cortland/verify.toml (at the top
+# level or under [verify]); its commands replace these for that repository.
+# A file made on this machine runs as it is; one that came from the
+# repository's remote (a clone or pull) runs only after you allow it, and
+# Cortland asks again whenever it changes.
+commands = []
+# timeout_seconds: how long one command may run before it's stopped.
+timeout_seconds = 600
+# auto_send: hand failures to the agent whose turn it was without asking, at
+# most max_auto_rounds times in a row (reset when the checks pass).
+auto_send = false
+max_auto_rounds = 2
+
 [approval]
 # mode: "ask" | "auto" | "review" | "bypass". See the Mac README; applies to
 #   the next agent started in a pane.

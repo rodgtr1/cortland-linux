@@ -29,6 +29,9 @@
         <file alias="ThemedDialog.qml">ThemedDialog.qml</file>
         <file alias="ThemedTextField.qml">ThemedTextField.qml</file>
         <file alias="ThemedTextArea.qml">ThemedTextArea.qml</file>
+        <file alias="VerifyDialog.qml">VerifyDialog.qml</file>
+        <file alias="CheckPill.qml">CheckPill.qml</file>
+        <file alias="CheckSummary.qml">CheckSummary.qml</file>
         <file alias="VectorIcon.qml">VectorIcon.qml</file>
         <file alias="editor/queries/swift.scm">editor/queries/swift.scm</file>
         <file alias="editor/queries/go.scm">editor/queries/go.scm</file>

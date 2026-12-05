@@ -30,6 +30,9 @@ HEADERS += \
     ../src/reviewcomments.h \
     ../src/turnsnapshots.h \
     ../src/turncoordinator.h \
+    ../src/config.h \
+    ../src/verify.h \
+    ../src/sandbox.h \
     ../src/worktrees.h
 
 SOURCES += \
@@ -54,4 +57,7 @@ SOURCES += \
     ../src/reviewcomments.cpp \
     ../src/turnsnapshots.cpp \
     ../src/turncoordinator.cpp \
+    ../src/config.cpp \
+    ../src/verify.cpp \
+    ../src/sandbox.cpp \
     ../src/worktrees.cpp

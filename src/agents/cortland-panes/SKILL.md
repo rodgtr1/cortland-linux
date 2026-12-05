@@ -226,7 +226,7 @@ cortland-ctl pane read "$WORKER_PANE" --source recent --lines 200
 
 If the wait times out, read the pane to check progress and wait again; end the turn early only if the worker is stuck or waiting on input only the user can provide, and say so explicitly.
 
-Review the work yourself before calling it done: read the actual diff and run the checks rather than trusting the report, send specific feedback with `cortland-ctl send` and wait again until it passes, then check that the pieces fit together and answer the user's original request point by point.
+Review the work yourself before calling it done: read the actual diff and run the checks rather than trusting the report, (when the project has checks set up for Cortland, `cortland-ctl verify --pane "$WORKER_PANE" --wait` runs them in the worker's checkout, prints the results as JSON, and exits 1 if any failed), send specific feedback with `cortland-ctl send` and wait again until it passes, then check that the pieces fit together and answer the user's original request point by point.
 
 ## Manage layout
 

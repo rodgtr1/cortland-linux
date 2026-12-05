@@ -2138,3 +2138,64 @@ targeting a pane the caller may not see are refused.
 
 **CLI.** `cortland-ctl agent-summary [pane]` sends `agent_summary` and prints
 the `agents` array as formatted JSON.
+
+### 13.7 Project checks (`verify_run`)
+
+Runs a repository's checks, the same ones Cortland runs after an agent turn
+that changed files: `[verify] commands` in config.toml, or the repository's
+`.cortland/verify.toml` (its commands replace the global list). A
+verify.toml made on that machine (untracked, edited and not committed, or
+last committed there and on no remote-tracking ref) runs without asking; one
+that came from a remote runs only once the person has answered Cortland's
+dialog with Allow once (until the next turn) or Always allow (for that
+content: any change asks again). Each command
+runs through `sh -c` in the pane's repository or worktree root, one after
+another, all of them; a sandboxed agent's checks run in its sandbox.
+
+**Request:**
+
+```json
+{"action":"verify_run"}
+{"action":"verify_run","pane_id":"<pane>","wait":true}
+```
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `pane_id` | string | no | Whose repository: a pane id, short id, name, or tab title (§13.1). Without it, the calling pane; from outside a pane it fails with `"verify needs a pane: run it inside one, or name one with --pane"`. |
+| `wait` | bool | no | Default `false`: reply as soon as the run starts. `true`: reply when every command has finished. |
+
+A run already in progress for that root is joined rather than restarted. An
+agent turn that finishes while it runs restarts it; a waiting request then
+gets the restarted run's results.
+
+**Reply without `wait`:** `{"ok":true,"result":{"root":"/repo","status":"running"}}`.
+
+**Reply with `wait`:**
+
+```json
+{"ok":true,"result":{"root":"/repo","status":"done","passed":1,"failed":1,
+ "checks":[{"name":"test","command":"cargo test","state":"passed","exit_code":0,
+            "duration_ms":5120,"output_tail":"…"},
+           {"name":"lint","command":"cargo clippy","state":"failed","exit_code":1,
+            "duration_ms":2300,"output_tail":"…"}]}}
+```
+
+`state` is `passed`, `failed` or `timed_out` (`[verify] timeout_seconds`,
+600 by default; `exit_code` is then -1). `output_tail` is the command's last
+200 lines of output, stdout and stderr together, ANSI escapes removed.
+
+**Errors:** `"Terminal pane not found"`; `"That pane isn't in a git
+repository"`; `"No checks for this repository: …"` when no commands are
+configured; `"This repository's .cortland/verify.toml came from its remote
+and hasn't been allowed: …"` when it waits for the person's answer (the
+request also brings up the dialog in that window); `"Checks are off for this
+repository …"` after Don't run; a parse error
+in verify.toml; why a sandboxed agent's checks can't run (no bubblewrap, or
+the repository isn't its sandbox's workspace); `"Checks don't run in a remote
+window"`.
+
+**Sandbox socket.** Only for a pane the caller may drive (`mayDrive`).
+
+**CLI.** `cortland-ctl verify [--pane pane] [--wait]` sends `verify_run` for
+`$CORTLAND_PANE_ID` unless `--pane` names one, prints the result as JSON, and
+with `--wait` exits 1 when any check failed.

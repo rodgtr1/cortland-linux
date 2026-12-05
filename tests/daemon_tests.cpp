@@ -9445,6 +9445,57 @@ private slots:
         QVERIFY(toB.result().value(QStringLiteral("ok")).toBool());
     }
 
+    // cortland-ctl verify: verify_run goes to the window holding the pane,
+    // named by id or name, with `wait` as given; without a pane it's refused.
+    void verifyRunForwardsToThePanesWindow() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-vr-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient win;
+        QVERIFY2(win.attach(sock, ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        QList<QJsonObject> got;
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &win,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             got << req;
+                             win.sendForwardResponse(
+                                 reqId, {{QStringLiteral("ok"), true},
+                                         {QStringLiteral("result"),
+                                          QJsonObject{{QStringLiteral("status"), QStringLiteral("done")},
+                                                      {QStringLiteral("failed"), 1}}}});
+                         });
+
+        const QString paneId = QStringLiteral("abababab-1111-4222-8333-444444444444");
+        DaemonPty pty;
+        pty.setWindowToken(win.windowToken());
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), paneId}});
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 30")},
+                          dir.path(), {}, 80, 24, 0, 0));
+        auto close = qScopeGuard([&] { pty.closeSession(); });
+
+        const QJsonObject r = callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                                        {QStringLiteral("pane_id"), paneId.toUpper()},
+                                                        {QStringLiteral("wait"), true}});
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(r).toJson()));
+        QCOMPARE(r.value(QStringLiteral("result")).toObject().value(QStringLiteral("failed")).toInt(), 1);
+        QCOMPARE(got.size(), 1);
+        QCOMPARE(got[0].value(QStringLiteral("action")).toString(), QStringLiteral("verify_run"));
+        QCOMPARE(got[0].value(QStringLiteral("pane_id")).toString(), paneId);
+        QVERIFY(got[0].value(QStringLiteral("wait")).toBool());
+
+        // From outside any pane, with none named.
+        const QJsonObject none = callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("verify_run")}});
+        QVERIFY(!none.value(QStringLiteral("ok")).toBool(true));
+        QVERIFY(none.value(QStringLiteral("error")).toString().contains(QStringLiteral("needs a pane")));
+        QCOMPARE(got.size(), 1);
+    }
+
     // 13. Live upgrade with two attached windows: A and B attached
     //     side by side -> --takeover upgrade -> both reconnect without
     //     already_attached, keeping the remote approval mode and the size owner.

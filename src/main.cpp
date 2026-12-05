@@ -48,6 +48,8 @@
 #include "integrations.h"
 #include "gitpanelmodel.h"
 #include "github.h"
+#include "verify.h"
+#include "sandbox.h"
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
 #include "sshhosts.h"
@@ -790,13 +792,52 @@ int main(int argc, char* argv[]) {
         },
         [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
     });
-    auto applyChanges = [&] {
-        turnCoordinator.setShowsFinishedTurns(
-            changes::showOnAgentDone(config.value("changes", "show_on_agent_done", "split").toString()) !=
-            changes::ShowOnAgentDone::Off);
-    };
-    QObject::connect(&config, &Config::changed, &turnCoordinator, applyChanges);
-    applyChanges();
+    // Finished turns are always checked for changes: [changes]
+    // show_on_agent_done = "off" only keeps the changes pane from opening
+    // (Main.qml), and the project's checks (below) still run.
+    turnCoordinator.setShowsFinishedTurns(true);
+
+    // Per-project checks after a turn that changed files (verify.h).
+    VerifyModel verifyModel;
+    verifyModel.setEnvironment({
+        [&config] { return config.section("verify"); },
+        [&automation] {
+            QHash<QString, QString> labels;
+            for (const QVariant& v : automation.reviewAgentPanes()) {
+                const QVariantMap m = v.toMap();
+                labels.insert(m.value("id").toString(), m.value("label").toString());
+            }
+            QList<VerifyModel::PaneInfo> out;
+            for (TerminalView* v : automation.panes()) {
+                VerifyModel::PaneInfo p;
+                p.id = v->paneId();
+                p.directory = v->workingDirectory();
+                p.root = v->repoRoot();
+                p.sandboxed = v->sandboxed();
+                p.sandboxRoot = v->sandboxRoot();
+                p.sandboxArgs = v->sandboxArgs();
+                p.runsAgent = v->running() && v->agentState() != "idle";
+                p.label = labels.value(p.id);
+                out << p;
+            }
+            return out;
+        },
+        [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+        [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
+        [isRemote] { return isRemote; },
+        [] { return Sandbox::bwrapPath(); },
+    });
+    QObject::connect(&config, &Config::changed, &verifyModel, &VerifyModel::reloadAll);
+    if (!isRemote) {
+        QObject::connect(&turnCoordinator, &TurnCoordinator::turnFinishedWithChanges, &verifyModel,
+                         [&verifyModel](const QString& paneId, const QString& root, const QStringList&) {
+                             verifyModel.turnFinished(paneId, root);
+                         });
+    }
+    automation.setVerifyHandler([&verifyModel](const QString& paneId, bool wait,
+                                               std::function<void(const QVariantMap&)> done) {
+        verifyModel.runForPane(paneId, wait, std::move(done));
+    });
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
@@ -952,6 +993,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("gitModel", &gitModel);
     engine.rootContext()->setContextProperty("prModel", &prModel);
+    engine.rootContext()->setContextProperty("verifyModel", &verifyModel);
     engine.rootContext()->setContextProperty("fileTree", &fileTree);
     engine.rootContext()->setContextProperty("searchModel", &searchModel);
     engine.rootContext()->setContextProperty("desktop", &desktop);

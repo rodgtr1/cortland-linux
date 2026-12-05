@@ -42,6 +42,7 @@
 #include "streamscanner.h"
 #include "shellintegration.h"
 #include "config.h"
+#include "verify.h"
 #include "handoff.h"
 #include "panelayout.h"
 #include "panelaunch.h"
@@ -2137,6 +2138,33 @@ private slots:
         QCOMPARE(ApprovalDesk::effectiveMode("ask", false, false), QString("ask"));
         QCOMPARE(ApprovalDesk::effectiveMode("review", false, true), QString("review"));
         QCOMPARE(ApprovalDesk::effectiveMode("bypass", true, true), QString("bypass"));
+    }
+
+    // --- verify -------------------------------------------------------------------------
+
+    void configVerifyDefaults() {
+        QVERIFY(Config::defaultText().contains("\n[verify]\n"));
+        QVariantMap parsed;
+        QString error;
+        QVERIFY(Config::parse(Config::defaultText().toUtf8(), parsed, error));
+        const verify::Settings s = verify::settingsFrom(parsed.value("verify").toMap());
+        QVERIFY(s.hasCommands);
+        QVERIFY(s.commands.isEmpty());
+        QCOMPARE(s.timeoutSeconds, 600);
+        QVERIFY(!s.autoSend);
+        QCOMPARE(s.maxAutoRounds, 2);
+        // The documented example parses into the two shapes.
+        const QVariantMap example = [] {
+            QVariantMap m;
+            QString e;
+            Config::parse("commands = [\"cargo test\", { name = \"lint\", run = \"cargo clippy -- -D warnings\" }]\n", m, e);
+            return m;
+        }();
+        const verify::Settings ex = verify::settingsFrom(example);
+        QCOMPARE(ex.commands.size(), 2);
+        QCOMPARE(ex.commands[0].name, QString("cargo"));
+        QCOMPARE(ex.commands[1].name, QString("lint"));
+        QVERIFY(Config::defaultText().contains("commands = [\"cargo test\", { name = \"lint\", run = \"cargo clippy -- -D warnings\" }]"));
     }
 
     // --- sandbox --------------------------------------------------------------------------
