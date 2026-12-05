@@ -5499,6 +5499,144 @@ private slots:
         QCOMPARE(mReset.count() + mInserted.count() + mRemoved.count(), 0);
     }
 
+    // A task's workers group under their lead: the lead first, even when its
+    // workers have waited longer; the group ranks by its most urgent member;
+    // a worker whose lead isn't listed, or a loop of leads, stands alone.
+    void inboxGroupsWorkersUnderTheirLead() {
+        using namespace agentinbox;
+        auto row = [](const QString& id, Bucket b, qint64 since, const QString& parent = {}) {
+            QVariantMap m{{"paneId", id}, {"bucket", int(b)}, {"sinceSeconds", since}};
+            if (!parent.isEmpty()) m["parentPane"] = parent;
+            return QVariant(m);
+        };
+        auto order = [](const QVariantList& rows) {
+            QStringList out;
+            for (const QVariant& v : rows) out << v.toMap().value("paneId").toString();
+            return out;
+        };
+        auto field = [](const QVariantList& rows, const QString& id, const char* key) {
+            for (const QVariant& v : rows)
+                if (v.toMap().value("paneId") == id) return v.toMap().value(key);
+            return QVariant();
+        };
+
+        // All done: the lead heads its group though its workers finished earlier.
+        QVariantList rows{row("w1", Done, 300, "lead"), row("w2", Done, 200, "lead"), row("lead", Done, 10),
+                          row("w3", Done, 100, "lead")};
+        sort(rows);
+        QCOMPARE(order(rows), (QStringList{"lead", "w1", "w2", "w3"}));
+        QCOMPARE(field(rows, "lead", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "lead", "children").toInt(), 3);
+        QCOMPARE(field(rows, "w1", "depth").toInt(), 1);
+        QVERIFY(!field(rows, "w2", "groupLast").toBool());
+        QVERIFY(field(rows, "w3", "groupLast").toBool());
+
+        // A worker asking lifts its group above a working agent on its own,
+        // and comes first in its group; the group stays together.
+        rows = {row("solo", Working, 900),        row("lead", Working, 5),          row("w1", Working, 50, "lead"),
+                row("w2", Asking, 3, "lead"),     row("w3", Done, 40, "lead"),      row("other", Done, 1000),
+                row("orphan", Asking, 1, "gone"), row("loop-a", Failed, 2, "loop-b"), row("loop-b", Working, 2, "loop-a")};
+        sort(rows);
+        QCOMPARE(order(rows), (QStringList{"lead", "w2", "w3", "w1", "orphan", "loop-a", "other", "solo", "loop-b"}));
+        QCOMPARE(field(rows, "orphan", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "loop-a", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "loop-b", "depth").toInt(), 0);
+        QCOMPARE(field(rows, "solo", "children").toInt(), 0);
+        // Every member that needs you still counts.
+        QCOMPARE(needsYou(rows), 3);
+
+        // A worker's lead that is itself a worker: both under the top lead.
+        rows = {row("sub", Working, 1, "mid"), row("mid", Working, 2, "top"), row("top", Done, 3)};
+        sort(rows);
+        QCOMPARE(order(rows), (QStringList{"top", "mid", "sub"}));
+        QCOMPARE(field(rows, "sub", "depth").toInt(), 1);
+
+        // Regrouping in the model is moves and data changes, never a reset.
+        AgentInboxModel model;
+        QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        rows = {row("solo", Working, 900), row("lead", Working, 5), row("w1", Working, 50, "lead"),
+                row("w2", Working, 3, "lead")};
+        sort(rows);
+        model.setRows(rows);
+        QCOMPARE(model.get(0).value("paneId").toString(), QStringLiteral("solo"));
+        QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
+        QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
+        QSignalSpy removed(&model, &QAbstractItemModel::rowsRemoved);
+        QSignalSpy moved(&model, &QAbstractItemModel::rowsMoved);
+        rows = {row("solo", Working, 900), row("lead", Working, 5), row("w1", Working, 50, "lead"),
+                row("w2", Asking, 3, "lead")};
+        sort(rows);
+        model.setRows(rows);
+        QCOMPARE(order(model.rows()), (QStringList{"lead", "w2", "w1", "solo"}));
+        // The lead's pane goes: its workers stand alone, still in place.
+        rows = {row("solo", Working, 900), row("w1", Working, 50, "lead"), row("w2", Asking, 3, "lead")};
+        sort(rows);
+        model.setRows(rows);
+        QCOMPARE(order(model.rows()), (QStringList{"w2", "solo", "w1"}));
+        QCOMPARE(model.get(0).value("depth").toInt(), 0);
+        QCOMPARE(reset.count(), 0);
+        QCOMPARE(inserted.count(), 0);
+        QCOMPARE(removed.count(), 1);
+        QVERIFY(moved.count() > 0);
+    }
+
+    // Through Automation: a lead pane and three headless workers. Each worker
+    // is titled by its name (else its role, else its id) and listed under its
+    // lead, which carries the task; done, the lead still comes first.
+    void inboxListsWorkersByNameUnderTheirLead() {
+        Automation automation;
+        taskboard::Task task;
+        task.id = "tgrp1";
+        task.title = "group";
+        task.leadPane = "lead-pane";
+        task.created = QDateTime::currentDateTimeUtc();
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        QJsonObject sessions;
+        const QStringList names{"count", "", ""};
+        const QStringList roles{"impl", "files", ""};
+        for (int i = 0; i < 3; ++i) {
+            const QString pane = QStringLiteral("grp-%1").arg(i);
+            task.workers << taskboard::Worker{QStringLiteral("tgrp1.%1").arg(i + 1), pane, roles[i], "part", {},
+                                              "claude", "working"};
+            QJsonObject meta{{"paneId", pane}, {"headless", true}, {"cwd", "/tmp/repo"}};
+            if (!names[i].isEmpty()) meta["name"] = names[i];
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs - (i + 1) * 60000}, {"headless", true},
+                {"meta", meta}};
+        }
+        task.nextWorker = 4;
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}});
+
+        TerminalView lead;
+        lead.setPaneId("lead-pane");
+        lead.setTabId("lead-tab");
+        lead.agent()->restoreState(AgentStateDetector::Done, QDateTime::currentDateTimeUtc(), true);
+
+        auto check = [&] {
+            const QVariantList rows = automation.agentInbox();
+            QStringList order, titles;
+            for (const QVariant& v : rows) {
+                order << v.toMap().value("paneId").toString();
+                titles << v.toMap().value("title").toString();
+            }
+            QCOMPARE(order, (QStringList{"lead-pane", "grp-2", "grp-1", "grp-0"}));
+            QCOMPARE(titles.mid(1), (QStringList{"tgrp1.3", "files", "count"}));
+            QCOMPARE(rows[0].toMap().value("task").toString(), QStringLiteral("tgrp1 · group"));
+            QCOMPARE(rows[0].toMap().value("children").toInt(), 3);
+            for (int i = 1; i < 4; ++i) {
+                QCOMPARE(rows[i].toMap().value("parentPane").toString(), QStringLiteral("lead-pane"));
+                QCOMPARE(rows[i].toMap().value("depth").toInt(), 1);
+            }
+        };
+        check();
+        // The task done: its lead still heads the workers still listed.
+        task.done = true;
+        automation.applyDaemonStateEvent({{"kind", "tasks"},
+                                          {"tasks", QJsonArray{taskboard::toJson(task)}},
+                                          {"parentOf", QJsonObject{}}});
+        check();
+    }
+
     // The agent view shows a headless worker in a pane of the window without
     // making it a pane: it stays one headless row, its worker stays open when
     // the view closes, and only keeping it in a tab makes it a pane. The lead's

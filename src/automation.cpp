@@ -653,6 +653,18 @@ QVariantList Automation::agentInbox() const {
             if (!t.done && t.leadPane == paneId) return &t;
         return nullptr;
     };
+    auto ledWithWorkers = [this](const QString& paneId) -> const taskboard::Task* {
+        const taskboard::Task* found = nullptr;
+        for (const taskboard::Task& t : m_tasks) {
+            if (t.leadPane != paneId || (found && found->created > t.created)) continue;
+            for (const taskboard::Worker& w : t.workers)
+                if (pane(w.paneId) || m_headless.contains(w.paneId)) {
+                    found = &t;
+                    break;
+                }
+        }
+        return found;
+    };
     auto oneLine = [](const QString& text) {
         QString line = text.simplified();
         return line.size() > 200 ? line.left(199) + QStringLiteral("…") : line;
@@ -668,6 +680,8 @@ QVariantList Automation::agentInbox() const {
         const taskboard::Task* task = nullptr;
         const taskboard::Worker* w = workerOf(f.paneId, &task);
         if (!task) task = ledTask(f.paneId);
+        // A lead whose task is done still heads the workers of it still listed.
+        if (!task) task = ledWithWorkers(f.paneId);
         const agentinbox::Bucket bucket =
             agentinbox::bucketFor(f.state, held.contains(f.paneId), f.failed, f.exited, f.exitCode);
         QDateTime since = f.changedAt;
@@ -676,7 +690,9 @@ QVariantList Automation::agentInbox() const {
         const QString clock = elapsed(sinceSeconds);
 
         const QString logTitle = m_sessionTitles.value(m_paneLog.value(f.paneId));
-        QString title = w ? taskboard::label(*w) : f.name;
+        // A worker goes by its name (--name), else its role, else its id.
+        QString title = f.name;
+        if (title.isEmpty() && w) title = w->role.isEmpty() ? w->id : w->role;
         if (title.isEmpty()) title = logTitle;
         if (title.isEmpty()) title = m_tabTitles.value(f.tabId);
         if (title.isEmpty()) title = QFileInfo(f.cwd).fileName();
@@ -728,7 +744,11 @@ QVariantList Automation::agentInbox() const {
                         {"branch", f.branch},
                         {"lastReply", lastReply}};
         if (task) row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
-        if (w) row["worker"] = w->id;
+        if (w) {
+            row["worker"] = w->id;
+            // Listed under its lead (agentinbox::sort), when the lead is listed.
+            row["parentPane"] = task->leadPane;
+        }
         if (f.startedAt.isValid()) row["running"] = elapsed(std::max<qint64>(0, f.startedAt.secsTo(now)));
         if (const auto u = usageFrom(m_telemetry.value(f.paneId)); u && u->assistantResponses > 0) {
             QStringList parts;

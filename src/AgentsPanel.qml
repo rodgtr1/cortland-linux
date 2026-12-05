@@ -3,9 +3,12 @@ import QtQuick.Controls
 
 // The Agents panel: edits waiting for review on top, then the inbox, one row
 // per agent session (in a pane, or headless in cortlandd), sorted by what
-// needs you: asking, approval waiting, failed, done, working. Each row shows
-// its task or role, repo and branch, a live one-line status, what it last
-// said, cost and time running. A click or Enter brings the agent into the
+// needs you: asking, approval waiting, failed, done, working. A task's
+// workers sit under their lead, indented on a thin tree line in compact rows
+// named for the worker; a group ranks by its most urgent member. A row shows
+// its name, a live one-line status, the task (on the lead), repo and branch,
+// what it last said, cost and time running; a hollow dot marks a worker with
+// no pane. A click or Enter brings the agent into the
 // main area at full size: its pane, or for a headless worker the agent view
 // (Main.qml), which detaches again when you leave it; Ctrl+Enter keeps a
 // headless worker in a tab of its own. A session total sits at the bottom.
@@ -210,8 +213,15 @@ Rectangle {
                                            || (!row.headless && win.currentGrid !== null
                                                && win.currentGrid.tabId === row.tabId)
             readonly property color tone: panel.bucketColor(row.bucketName)
+            // A worker under its lead: indented, compact.
+            readonly property bool nested: (row.depth || 0) > 0
+            readonly property real indent: nested ? 16 : 0
+            // The tree line runs down from the lead's dot, at its centre.
+            readonly property real treeX: 10 + dot.implicitWidth / 2
+            readonly property color treeColor: Qt.rgba(appTheme.overlay0.r, appTheme.overlay0.g,
+                                                       appTheme.overlay0.b, 0.45)
             width: list.width
-            height: column.y + column.implicitHeight + 8
+            height: column.y + column.implicitHeight + (nested ? 5 : 8)
 
             Rectangle {
                 anchors.fill: parent
@@ -228,6 +238,34 @@ Rectangle {
                 color: Qt.rgba(rowItem.tone.r, rowItem.tone.g, rowItem.tone.b, 0.8)
             }
 
+            // The tree: down from a lead's dot to its first worker, through
+            // each worker (spanning the gap between rows), and ending at the
+            // last one's dot with a short tick into each.
+            Rectangle {
+                visible: !rowItem.nested && (rowItem.row.children || 0) > 0
+                x: rowItem.treeX
+                y: dot.y + dot.implicitHeight
+                width: 1
+                height: rowItem.height - y
+                color: rowItem.treeColor
+            }
+            Rectangle {
+                visible: rowItem.nested
+                x: rowItem.treeX
+                y: -list.spacing
+                width: 1
+                height: (rowItem.row.groupLast ? dot.y + dot.implicitHeight / 2 : rowItem.height) - y
+                color: rowItem.treeColor
+            }
+            Rectangle {
+                visible: rowItem.nested
+                x: rowItem.treeX
+                y: dot.y + Math.round(dot.implicitHeight / 2)
+                width: dot.x - x - 2
+                height: 1
+                color: rowItem.treeColor
+            }
+
             HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
             TapHandler {
                 acceptedButtons: Qt.LeftButton
@@ -237,11 +275,12 @@ Rectangle {
 
             Text {
                 id: dot
-                x: 10
-                y: 7
-                text: "●"
+                x: 10 + rowItem.indent
+                y: rowItem.nested ? 5 : 7
+                // Hollow for a worker with no pane.
+                text: rowItem.row.headless ? "○" : "●"
                 color: rowItem.tone
-                font.pixelSize: Math.round(10 * config.sidebarTextScale)
+                font.pixelSize: Math.round((rowItem.nested ? 9 : 10) * config.sidebarTextScale)
             }
 
             Column {
@@ -250,10 +289,10 @@ Rectangle {
                 anchors.leftMargin: 7
                 anchors.right: parent.right
                 anchors.rightMargin: 8
-                y: 5
-                spacing: 2
+                y: rowItem.nested ? 3 : 5
+                spacing: rowItem.nested ? 1 : 2
 
-                // Task or role, with the time it has been running.
+                // Its name, with the time it has been running.
                 Item {
                     width: parent.width
                     height: titleText.implicitHeight
@@ -262,7 +301,7 @@ Rectangle {
                         width: parent.width - runningText.implicitWidth - pills.width - 10
                         text: rowItem.row.title
                         color: appTheme.foreground
-                        font.pixelSize: Math.round(13 * config.sidebarTextScale)
+                        font.pixelSize: Math.round((rowItem.nested ? 12 : 13) * config.sidebarTextScale)
                         font.weight: Font.Medium
                         elide: Text.ElideRight
                     }
@@ -273,8 +312,7 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 4
                         Repeater {
-                            model: [rowItem.row.headless ? qsTr("No pane") : "",
-                                    rowItem.row.sandboxed ? qsTr("Sandboxed") : ""].filter(t => t.length > 0)
+                            model: rowItem.row.sandboxed ? [qsTr("Sandboxed")] : []
                             delegate: Rectangle {
                                 required property string modelData
                                 width: pillLabel.implicitWidth + 10
@@ -304,23 +342,27 @@ Rectangle {
                         font.features: { "tnum": 1 }
                     }
                 }
-                // The live one-line status, then the task it works on.
+                // The live one-line status, then the task: once, on its lead
+                // (or on a worker whose lead isn't listed).
                 Text {
                     width: parent.width
-                    text: rowItem.row.status + (rowItem.row.task ? "  ·  " + rowItem.row.task : "")
+                    text: rowItem.row.status
+                          + (rowItem.row.task && !rowItem.nested ? "  ·  " + rowItem.row.task : "")
                     color: rowItem.tone
-                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     elide: Text.ElideRight
                 }
-                // Repo and branch, and what it has cost.
+                // Repo and branch, and what it has cost; a worker keeps only
+                // its branch and cost.
                 Text {
                     readonly property string where: [rowItem.row.repo || "", rowItem.row.branch || ""]
                                                     .filter(t => t.length > 0).join(" ⎇ ")
                     visible: text.length > 0
                     width: parent.width
-                    text: [where, rowItem.row.cost || ""].filter(t => t.length > 0).join("  ·  ")
+                    text: [rowItem.nested ? (rowItem.row.branch ? "⎇ " + rowItem.row.branch : "") : where,
+                           rowItem.row.cost || ""].filter(t => t.length > 0).join("  ·  ")
                     color: appTheme.subtext0
-                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.features: { "tnum": 1 }
                     elide: Text.ElideRight
                 }
@@ -330,7 +372,7 @@ Rectangle {
                     width: parent.width
                     text: "“" + (rowItem.row.lastReply || "") + "”"
                     color: appTheme.overlay0
-                    font.pixelSize: Math.round(11 * config.sidebarTextScale)
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.italic: true
                     elide: Text.ElideRight
                 }

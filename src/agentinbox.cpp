@@ -1,5 +1,6 @@
 #include "agentinbox.h"
 
+#include <QHash>
 #include <QSet>
 #include <QVariantMap>
 
@@ -29,13 +30,79 @@ QString bucketName(Bucket b) {
     return QStringLiteral("quiet");
 }
 
+namespace {
+// Most urgent first, then the longest waiting.
+bool before(const QVariantMap& x, const QVariantMap& y) {
+    const int bx = x.value(QStringLiteral("bucket")).toInt(), by = y.value(QStringLiteral("bucket")).toInt();
+    if (bx != by) return bx < by;
+    return x.value(QStringLiteral("sinceSeconds")).toLongLong() > y.value(QStringLiteral("sinceSeconds")).toLongLong();
+}
+}  // namespace
+
 void sort(QVariantList& rows) {
-    std::stable_sort(rows.begin(), rows.end(), [](const QVariant& a, const QVariant& b) {
-        const QVariantMap x = a.toMap(), y = b.toMap();
-        const int bx = x.value(QStringLiteral("bucket")).toInt(), by = y.value(QStringLiteral("bucket")).toInt();
-        if (bx != by) return bx < by;
-        return x.value(QStringLiteral("sinceSeconds")).toLongLong() > y.value(QStringLiteral("sinceSeconds")).toLongLong();
-    });
+    const int n = int(rows.size());
+    QList<QVariantMap> maps;
+    maps.reserve(n);
+    QHash<QString, int> at;
+    for (int i = 0; i < n; ++i) {
+        maps << rows[i].toMap();
+        at.insert(maps[i].value(QStringLiteral("paneId")).toString(), i);
+    }
+    // Each row's group: the top of its chain of leads that are listed.
+    QList<int> rootOf(n);
+    for (int i = 0; i < n; ++i) {
+        QSet<int> seen{i};
+        int r = i;
+        for (;;) {
+            const auto p = at.constFind(maps[r].value(QStringLiteral("parentPane")).toString());
+            if (p == at.cend()) break;
+            // A loop of leads has no top: each of its rows stands alone.
+            if (seen.contains(*p)) {
+                r = i;
+                break;
+            }
+            seen << *p;
+            r = *p;
+        }
+        rootOf[i] = r;
+    }
+    struct Group {
+        int root;
+        QList<int> members;  // not the root
+        int best;            // its most urgent row
+    };
+    QList<Group> groups;
+    QHash<int, int> groupAt;
+    for (int i = 0; i < n; ++i) {
+        const int r = rootOf[i];
+        if (!groupAt.contains(r)) {
+            groupAt.insert(r, int(groups.size()));
+            groups.append({r, {}, r});
+        }
+        Group& g = groups[groupAt[r]];
+        if (i != r) g.members << i;
+        if (before(maps[i], maps[g.best])) g.best = i;
+    }
+    std::stable_sort(groups.begin(), groups.end(),
+                     [&](const Group& a, const Group& b) { return before(maps[a.best], maps[b.best]); });
+    QVariantList out;
+    out.reserve(n);
+    for (Group& g : groups) {
+        std::stable_sort(g.members.begin(), g.members.end(), [&](int a, int b) { return before(maps[a], maps[b]); });
+        QVariantMap root = maps[g.root];
+        root.insert(QStringLiteral("depth"), 0);
+        root.insert(QStringLiteral("children"), int(g.members.size()));
+        root.insert(QStringLiteral("groupLast"), false);
+        out << root;
+        for (int k = 0; k < g.members.size(); ++k) {
+            QVariantMap m = maps[g.members[k]];
+            m.insert(QStringLiteral("depth"), 1);
+            m.insert(QStringLiteral("children"), 0);
+            m.insert(QStringLiteral("groupLast"), k == g.members.size() - 1);
+            out << m;
+        }
+    }
+    rows = out;
 }
 
 int needsYou(const QVariantList& rows) {

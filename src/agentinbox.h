@@ -23,8 +23,13 @@ enum Bucket {
 Bucket bucketFor(const QString& state, bool approvalWaiting, bool commandFailed, bool exited, int exitCode);
 QString bucketName(Bucket b);
 
-// Sorts rows (maps with "bucket" and "sinceSeconds") by bucket, then the
-// longest waiting first; rows that tie keep their order.
+// Sorts rows (maps with "paneId", "bucket" and "sinceSeconds") by bucket,
+// then the longest waiting first; rows that tie keep their order. A row with
+// "parentPane" naming a listed row (a task's worker, under its lead) joins
+// that row's group, under the top of the chain: a group ranks by its most
+// urgent row and keeps together, its top row first, then its members sorted.
+// Sets "depth" (0 for a group's top, 1 under it), "children" (members under
+// a top row) and "groupLast" (the group's last member) on every row.
 void sort(QVariantList& rows);
 
 // How many rows need the person: asking or failed, except rows with
