@@ -314,6 +314,16 @@ struct VerifyRig {
         repo.git({"push", "-q", "-u", "origin", "main"});
     }
     QVariantMap prompt() { return model->prompt(); }
+    // Waits for the provenance lookups (off the GUI thread) to end.
+    bool settle(const QString& root = {}) {
+        const QString r = root.isEmpty() ? repo.path : root;
+        return QTest::qWaitFor([&] { return model->stateFor(r).value("status").toString() != "checking"; }, 10000);
+    }
+    // A turn that changed files, once its settings are known.
+    void turn(const QString& pane = "p1", const QString& root = {}) {
+        model->turnFinished(pane, root.isEmpty() ? repo.path : root);
+        QVERIFY(settle(root));
+    }
 };
 
 
@@ -4568,7 +4578,7 @@ max_auto_rounds = 3
         rig.setCommands({"echo ok; echo \"\x1b[32mgreen\x1b[0m\"", "echo broken >&2; exit 3", "sleep 30"}, 1);
         QCOMPARE(rig.state_().value("status").toString(), QString("idle"));
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(rig.model->isRunning(rig.repo.path));
         QCOMPARE(rig.state_().value("status").toString(), QString("running"));
         QVERIFY(finished.wait(10000));
@@ -4617,10 +4627,10 @@ max_auto_rounds = 3
         const QString log = scratch.filePath("log");
         rig.setCommands({QString("echo start >> %1; sleep 1; echo end >> %1").arg(log)});
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(log), 3000);
         // Another turn finishes while it runs: it starts over.
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(finished.wait(10000));
         QCOMPARE(finished.count(), 1);
         QFile f(log);
@@ -4631,10 +4641,47 @@ max_auto_rounds = 3
         // A later turn that can't run its checks leaves the results stale:
         // here a fetched verify.toml appears and isn't allowed yet.
         rig.writeFetched("commands = [\"true\"]\n");
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
         QVERIFY(rig.state_().value("stale").toBool());
         QVERIFY(!rig.model->isRunning(rig.repo.path));
+    }
+
+    // Where the file came from is looked up off the GUI thread: meanwhile the
+    // status is "checking", nothing runs or asks, and what waits for it (a
+    // turn, cortland-ctl verify) goes on once it's known.
+    void verifyProvenanceIsLookedUpAsynchronously() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString ran = scratch.filePath("ran");
+        rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("checking"));
+        QVERIFY(rig.prompt().isEmpty());
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QVariantMap reply;
+        rig.model->runForPane("p1", true, [&](const QVariantMap& r) { reply = r; });
+        QVERIFY(reply.isEmpty());  // waits for the lookup
+        QVERIFY(rig.settle());
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+        QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);  // the waiting turn asks
+        QTRY_VERIFY_WITH_TIMEOUT(!reply.isEmpty(), 5000);
+        QVERIFY(!reply.value("ok").toBool());
+        QVERIFY(reply.value("error").toString().contains("allowed"));
+        // Looked up once per content: a second turn has the answer at once.
+        rig.model->dismiss(rig.repo.path);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
+
+        // A local file: checking, then the waiting turn's checks run.
+        rig.writeFile(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.model->turnFinished("p1", rig.repo.path);
+        QCOMPARE(rig.state_().value("status").toString(), QString("checking"));
+        QVERIFY(finished.wait(10000));
+        QVERIFY(QFile::exists(ran));
+        QVERIFY(rig.prompt().isEmpty());
+        QCOMPARE(rig.state_().value("trigger").toString(), QString("turn"));
     }
 
     // A verify.toml made here runs without a question, and its content is
@@ -4645,7 +4692,7 @@ max_auto_rounds = 3
         const QString ran = scratch.filePath("ran");
         rig.writeFile(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(rig.prompt().isEmpty());
         QVERIFY(finished.wait(5000));
         QVERIFY(QFile::exists(ran));
@@ -4654,7 +4701,7 @@ max_auto_rounds = 3
         // Committed and pushed: the same content, already known.
         QFile::remove(ran);
         rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(rig.prompt().isEmpty());
         QVERIFY(finished.wait(5000));
         QVERIFY(QFile::exists(ran));
@@ -4670,7 +4717,7 @@ max_auto_rounds = 3
         rig.writeFetched(QString("[verify]\ncommands = [\"touch %1\"]\n").arg(ran).toUtf8());
         QVERIFY(rig.prompt().isEmpty());  // nothing asks before a turn needs it
 
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVariantMap s = rig.state_();
         QCOMPARE(s.value("status").toString(), QString("untrusted"));
         QVERIFY(s.value("asked").toBool());
@@ -4704,7 +4751,7 @@ max_auto_rounds = 3
         QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         rig.model->dismiss(rig.repo.path);
         // So does the next turn.
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         QTest::qWait(200);
         QVERIFY(!QFile::exists(ran));
@@ -4716,7 +4763,7 @@ max_auto_rounds = 3
         const QString log = scratch.filePath("log");
         rig.writeFetched(QString("commands = [\"echo run >> %1\"]\n").arg(log).toUtf8());
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         const QString hash = rig.prompt().value("hash").toString();
         rig.model->allowOnce(rig.repo.path, hash);
         QVERIFY(rig.prompt().isEmpty());
@@ -4726,7 +4773,7 @@ max_auto_rounds = 3
         QVERIFY(rig.model->run(rig.repo.path));
         QVERIFY(finished.wait(5000));
         // The next turn asks again and runs nothing.
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
         QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         QTest::qWait(200);
@@ -4743,13 +4790,15 @@ max_auto_rounds = 3
         const QString ran = scratch.filePath("ran");
         rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         const QString shown = rig.prompt().value("hash").toString();
 
         // The file changes (a pull) while the dialog is open: the answer is for
         // what it showed, so nothing is decided and it shows the new content.
         rig.writeFetched(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
         rig.model->allowAlways(rig.repo.path, shown);
+        QCOMPARE(rig.state_().value("status").toString(), QString("checking"));  // the new content is looked up
+        QVERIFY(rig.settle());
         QVariantMap q = rig.prompt();
         QCOMPARE(q.value("commands").toStringList().size(), 2);
         QVERIFY(q.value("hash").toString() != shown);
@@ -4763,7 +4812,7 @@ max_auto_rounds = 3
         QVERIFY(finished.wait(5000));
         QVERIFY(QFile::exists(ran));
         QFile::remove(ran);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(rig.prompt().isEmpty());
         QVERIFY(finished.wait(5000));
         QVERIFY(QFile::exists(ran));
@@ -4776,7 +4825,7 @@ max_auto_rounds = 3
         // A pull that changes the file asks again and doesn't run.
         QFile::remove(ran);
         rig.writeFetched(QString("commands = [\"touch %1\", \"echo changed\"]\n").arg(ran).toUtf8());
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
         QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         QTest::qWait(200);
@@ -4788,12 +4837,12 @@ max_auto_rounds = 3
         QTemporaryDir scratch;
         const QString ran = scratch.filePath("ran");
         rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         rig.model->deny(rig.repo.path, rig.prompt().value("hash").toString());
         QVERIFY(rig.prompt().isEmpty());
         QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
         // Turns don't ask, and nothing runs.
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(rig.prompt().isEmpty());
         QCOMPARE(rig.state_().value("status").toString(), QString("declined"));
         QVariantMap reply;
@@ -4815,7 +4864,7 @@ max_auto_rounds = 3
         QVERIFY(rig.prompt().isEmpty());
         // A changed file is a new question.
         rig.writeFetched(QString("commands = [\"touch %1\", \"true\"]\n").arg(ran).toUtf8());
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
         QVERIFY(!rig.prompt().value("declined").toBool());
     }
@@ -4833,7 +4882,7 @@ max_auto_rounds = 3
         rig.writeFetched(QString("commands = [\"touch %1\"]\n").arg(ran).toUtf8());
         QSignalSpy failed(rig.model.get(), &VerifyModel::trustSaveFailed);
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         rig.model->allowAlways(rig.repo.path, rig.prompt().value("hash").toString());
         QCOMPARE(failed.count(), 1);
         QVERIFY(failed.first().value(1).toString().contains("blocker"));
@@ -4841,7 +4890,7 @@ max_auto_rounds = 3
         // It runs this turn anyway, and asks again at the next.
         QVERIFY(finished.wait(5000));
         QVERIFY(QFile::exists(ran));
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.state_().value("status").toString(), QString("untrusted"));
         QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         // Don't run that can't be saved: nothing runs, and that's said too.
@@ -4859,9 +4908,9 @@ max_auto_rounds = 3
         // The second repository's file reaches the same model.
         other.writeFetched("commands = [\"false\"]\n");
         rig.panes << VerifyModel::PaneInfo{"p2", other.repo.path, other.repo.path, false, {}, {}, true, "other"};
-        rig.model->turnFinished("p1", rig.repo.path);
-        rig.model->turnFinished("p2", other.repo.path);
-        rig.model->turnFinished("p1", rig.repo.path);  // already waiting: not twice
+        rig.turn();
+        rig.turn("p2", other.repo.path);
+        rig.turn();  // already waiting: not twice
         QCOMPARE(rig.prompt().value("root").toString(), rig.repo.path);
         rig.model->dismiss(rig.repo.path);
         QCOMPARE(rig.prompt().value("root").toString(), other.repo.path);
@@ -4873,12 +4922,12 @@ max_auto_rounds = 3
         VerifyRig rig;
         rig.setCommands({"sleep 0.3"});
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.model->paneChecks().value("p1").toString(), QString("running"));
         QVERIFY(finished.wait(5000));
         QCOMPARE(rig.model->paneChecks().value("p1").toString(), QString("passed"));
         rig.setCommands({"exit 1"});
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(finished.wait(5000));
         QCOMPARE(rig.model->paneChecks().value("p1").toString(), QString("failed"));
         QVERIFY(rig.model->failedPanes().contains("p1"));
@@ -4891,7 +4940,7 @@ max_auto_rounds = 3
         rig.global["max_auto_rounds"] = 2;
         QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
         for (int round = 1; round <= 3; ++round) {
-            rig.model->turnFinished("p1", rig.repo.path);
+            rig.turn();
             QVERIFY(finished.wait(5000));
         }
         QCOMPARE(rig.sent.size(), 2);
@@ -4903,12 +4952,12 @@ max_auto_rounds = 3
         QCOMPARE(rig.sent.size(), 2);
         // Passing resets the count.
         rig.global["commands"] = QVariantList{"true"};
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(finished.wait(5000));
         QCOMPARE(rig.model->autoRounds("p1"), 0);
         QVERIFY(!rig.model->failedPanes().contains("p1"));
         rig.global["commands"] = QVariantList{"exit 1"};
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(finished.wait(5000));
         QCOMPARE(rig.sent.size(), 3);
     }
@@ -4936,7 +4985,7 @@ max_auto_rounds = 3
         rig.panes[0].sandboxed = true;
         rig.panes[0].sandboxRoot = rig.repo.path;
         rig.panes[0].sandboxArgs = {"--chdir", rig.repo.path, "--", "claude"};
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QCOMPARE(rig.state_().value("status").toString(), QString("unavailable"));
         QVERIFY(rig.state_().value("reason").toString().contains("bubblewrap"));
         QVERIFY(!rig.model->isRunning(rig.repo.path));
@@ -4951,7 +5000,7 @@ max_auto_rounds = 3
         // A pull brings a verify.toml that isn't allowed: nothing restarts,
         // and the waiting caller is told rather than left hanging.
         rig.writeFetched("commands = [\"true\"]\n");
-        rig.model->turnFinished("p1", rig.repo.path);
+        rig.turn();
         QVERIFY(!rig.model->isRunning(rig.repo.path));
         QVERIFY(!reply.isEmpty());
         QVERIFY(!reply.value("ok").toBool());

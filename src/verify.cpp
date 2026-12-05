@@ -6,6 +6,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
@@ -518,23 +520,30 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
             for (const Command& c : file.settings.commands) r.fileCommands << c.command;
             const TrustStore::Answer answer = m_trust->answer(r.repository, file.hash);
             bool trusted = answer == TrustStore::Answer::Allowed || r.onceHash == file.hash;
+            bool checking = false;
             if (!trusted && answer == TrustStore::Answer::None) {
-                // Made here or fetched (verify::provenance)? Looked up once per content.
+                // Made here or fetched (verify::provenance)? Looked up once per
+                // content, off the GUI thread: git can take seconds to answer
+                // in a big repository. Nothing runs until it has.
                 if (r.checkedHash != file.hash) {
-                    const Provenance p = provenance(root);
-                    r.checkedHash = file.hash;
-                    r.localHash = p.fetched ? QString() : file.hash;
-                    r.remote = p.remote;
-                    // Remembered, so pushing it later doesn't make it ask. A
-                    // failed save only means looking again next session.
-                    if (!p.fetched) m_trust->allow(r.repository, file.hash);
+                    checking = true;
+                    if (r.checkingHash != file.hash) {
+                        r.checkingHash = file.hash;
+                        const QString hash = file.hash;
+                        auto* watcher = new QFutureWatcher<Provenance>(this);
+                        connect(watcher, &QFutureWatcher<Provenance>::finished, this, [this, watcher, root, hash] {
+                            watcher->deleteLater();
+                            checked(root, hash, watcher->result());
+                        });
+                        watcher->setFuture(QtConcurrent::run([root] { return provenance(root); }));
+                    }
                 }
-                trusted = r.localHash == file.hash;
+                trusted = !checking && r.localHash == file.hash;
             }
             if (trusted) {
                 r.settings = merge(global, file.settings, file.table);
             } else {
-                status = answer == TrustStore::Answer::Denied ? "declined" : "untrusted";
+                status = checking ? "checking" : answer == TrustStore::Answer::Denied ? "declined" : "untrusted";
                 r.settings = {};
             }
         } else {
@@ -629,6 +638,48 @@ void VerifyModel::ask(Root& r) {
     if (!m_askQueue.contains(r.root)) m_askQueue << r.root;
 }
 
+void VerifyModel::checked(const QString& root, const QString& hash, const Provenance& p) {
+    Root* r = m_roots.value(root);
+    if (!r || r->checkingHash != hash) return;
+    r->checkingHash.clear();
+    r->checkedHash = hash;
+    r->localHash = p.fetched ? QString() : hash;
+    r->remote = p.remote;
+    // Remembered, so pushing it later doesn't make it ask. A failed save only
+    // means looking again next session.
+    if (!p.fetched) m_trust->allow(r->repository, hash);
+    if (r->run) {  // a run of other content started meanwhile; it reloads later
+        bump();
+        return;
+    }
+    Root& now = load(root);
+    // If the file changed meanwhile, load() started another lookup: what
+    // waits keeps waiting for that one.
+    if (now.status != "checking") {
+        const bool turn = std::exchange(now.pendingTurn, false);
+        const QString turnPane = std::exchange(now.pendingTurnPane, {});
+        const bool runNow = std::exchange(now.pendingRun, false);
+        const bool review = std::exchange(now.pendingReview, false);
+        const auto control = std::exchange(now.pendingControl, {});
+        if (turn) afterTurn(now, turnPane);
+        else if (runNow) run(root);
+        if (review && (now.status == "untrusted" || now.status == "declined")) ask(now);
+        for (const auto& c : control) c();
+    }
+    bump();
+}
+
+// What a finished turn does once the root's settings are known.
+void VerifyModel::afterTurn(Root& r, const QString& paneId) {
+    if (r.status == "idle" || r.status == "done") start(r, paneId, Trigger::Turn);
+    else if (r.status == "untrusted") ask(r);
+    else if (r.status == "checking") {
+        r.pendingTurn = true;
+        r.pendingTurnPane = paneId;
+    }
+    if (!r.run && r.status != "checking") failWaiters(r);
+}
+
 void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
     if (rootIn.isEmpty()) return;
     if (m_env.isRemote && m_env.isRemote()) return;
@@ -643,9 +694,7 @@ void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
     Root& r = load(root);
     ++r.changeSeq;
     r.pane = paneId;
-    if (r.status == "idle" || r.status == "done") start(r, paneId, Trigger::Turn);
-    else if (r.status == "untrusted") ask(r);
-    if (!r.run) failWaiters(r);
+    afterTurn(r, paneId);
     bump();
 }
 
@@ -664,7 +713,8 @@ bool VerifyModel::run(const QString& rootIn) {
     bool started = false;
     if (r.status == "idle" || r.status == "done") started = start(r, r.pane, Trigger::Manual);
     else if (r.status == "untrusted") ask(r);  // asked for: the question comes back
-    if (!r.run) failWaiters(r);
+    else if (r.status == "checking") r.pendingRun = true;
+    if (!r.run && r.status != "checking") failWaiters(r);
     bump();
     return started;
 }
@@ -677,7 +727,10 @@ VerifyModel::Root* VerifyModel::answering(const QString& rootIn, const QString& 
     const RepoFile now = readRepoFile(r->root);
     if (hash.isEmpty() || now.hash != hash || r->fileHash != hash) {
         load(r->root);
-        if (r->status == "untrusted" || r->status == "declined") {
+        if (r->status == "checking") {
+            r->pendingReview = true;
+            r->promptNote = tr("The file changed while this was open. This is its new content.");
+        } else if (r->status == "untrusted" || r->status == "declined") {
             ask(*r);
             r->promptNote = tr("The file changed while this was open. This is its new content.");
         }
@@ -748,6 +801,7 @@ void VerifyModel::review(const QString& rootIn) {
     if (Root* existing = m_roots.value(root); existing && existing->run) return;
     Root& r = load(root);
     if (r.status == "untrusted" || r.status == "declined") ask(r);
+    else if (r.status == "checking") r.pendingReview = true;
     bump();
 }
 
@@ -994,6 +1048,13 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
     Root* existing = m_roots.value(root);
     if (!existing || !existing->run) {
         Root& r = load(root);
+        if (r.status == "checking") {
+            // Answered once the lookup ends, as if asked then.
+            r.pendingControl << [this, paneId, wait, done = std::move(done)]() mutable {
+                runForPane(paneId, wait, std::move(done));
+            };
+            return;
+        }
         if (r.status == "untrusted") {
             ask(r);
             bump();

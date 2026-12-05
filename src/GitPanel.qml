@@ -497,6 +497,7 @@ Item {
                                                  + c.name.replace(/&/g, "&amp;").replace(/</g, "&lt;")).join("&nbsp;&nbsp;&nbsp;")
                         + (checksSection.vs.stale ? "&nbsp;&nbsp;&nbsp;<font color='" + appTheme.overlay0 + "'>" + qsTr("(stale)") + "</font>" : "")
                       : checksSection.status === "idle" ? qsTr("Not run yet")
+                      : checksSection.status === "checking" ? qsTr("Checking where .cortland/verify.toml came from…")
                       : checksSection.status === "untrusted" ? qsTr("Waiting for your OK to run .cortland/verify.toml")
                       : checksSection.status === "declined" ? qsTr("Checks off for this repo")
                       : (checksSection.vs.reason || "")

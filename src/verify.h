@@ -238,7 +238,10 @@ public:
 
     // A root's checks: {root, status, reason, commands, file, checks, running,
     // stale, passed, failed, pane, note, trigger}. status is "off" (nothing
-    // to run), "untrusted" (the repository's verify.toml waits for an answer:
+    // to run), "checking" (looking up, off the GUI thread, whether the
+    // repository's verify.toml was made here or fetched: nothing runs yet, and
+    // a turn, Run checks or cortland-ctl verify meanwhile waits for it),
+    // "untrusted" (the repository's verify.toml waits for an answer:
     // `commands` lists what would run, `asked` whether the dialog is up or
     // queued), "declined" (Don't run), "error" (verify.toml doesn't parse),
     // "unavailable" (`reason` says why), "idle" (never ran), "running" or "done".
@@ -300,6 +303,14 @@ private:
         QString dismissedHash;  // dismissed: until the next turn finishes
         QString localHash;      // content found to be made here (provenance)
         QString checkedHash;    // content whose provenance was looked up
+        QString checkingHash;   // content whose provenance is being looked up
+        // What waits for the lookup: a finished turn (its pane), Run checks,
+        // Review…, cortland-ctl verify calls.
+        bool pendingTurn = false;
+        QString pendingTurnPane;
+        bool pendingRun = false;
+        bool pendingReview = false;
+        QList<std::function<void()>> pendingControl;
         QString promptNote;     // shown in the dialog (the file changed)
         QList<verify::CheckResult> checks;
         int checksTimeout = verify::kDefaultTimeoutSeconds;
@@ -322,6 +333,9 @@ private:
     void failWaiters(Root& r);
     QVariantMap stateOf(const Root& r) const;
     void ask(Root& r);
+    // The provenance lookup for `hash` ended: record it and do what waited.
+    void checked(const QString& root, const QString& hash, const verify::Provenance& p);
+    void afterTurn(Root& r, const QString& paneId);
     // The root the dialog answered, still showing `hash`; null (and the
     // dialog updated) when the file changed since.
     Root* answering(const QString& root, const QString& hash);

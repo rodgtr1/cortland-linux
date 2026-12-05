@@ -460,6 +460,7 @@ FocusScope {
                         anchors.verticalCenter: parent.verticalCenter
                         visible: text.length > 0
                         text: checksBar.status === "idle" ? qsTr("not run yet")
+                              : checksBar.status === "checking" ? qsTr("checking where .cortland/verify.toml came from…")
                               : checksBar.status === "untrusted" ? (checksBar.vs.asked ? qsTr("waiting for your answer about .cortland/verify.toml")
                                                                                        : qsTr("not run: .cortland/verify.toml needs your OK"))
                               : checksBar.status === "declined" ? qsTr("Checks off for this repo")
