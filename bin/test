@@ -1,55 +1,90 @@
 #!/bin/sh
+# Builds and runs the test suites, offscreen.
+#
+#   bin/test                     every suite
+#   bin/test git app             only these (app, telemetry, sessionrecall,
+#                                git, editor, api, daemon)
+#   bin/test --changed-only git  skip a suite whose test binary (and the test
+#                                fixtures) haven't changed since it last passed,
+#                                as after a turn that only edited docs
+#
+# .cortland/verify.toml runs it after agent turns; see the README's Checks.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+changed_only=0
+if [ "${1:-}" = "--changed-only" ]; then
+    changed_only=1
+    shift
+fi
+all="app telemetry sessionrecall git editor api daemon"
+suites="${*:-$all}"
+for s in $suites; do
+    case " $all " in
+        *" $s "*) ;;
+        *) echo "bin/test: unknown suite '$s' (one of: $all)" >&2; exit 2 ;;
+    esac
+done
+
+# Run from a Cortland pane, these would point the tests at the real running
+# Cortland and its cortlandd.
+unset CORTLAND_SOCKET_PATH CORTLAND_DAEMON_SOCKET CORTLAND_PANE_ID CORTLAND_ENV
 # QtTest's crash handler can deadlock after a heap corruption abort and hang
 # the run; without it a crash fails at once.
 export QTEST_DISABLE_STACK_DUMP=1
+export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=
+
 if [ ! -f "$ROOT/third_party/ghostty-vt/lib/libghostty-vt.a" ]; then
     "$ROOT/bin/fetch-ghostty-vt"
 fi
 if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
     "$ROOT/bin/fetch-tree-sitter-grammars"
 fi
-mkdir -p "$ROOT/build/tests"
-cd "$ROOT/build/tests"
 
-qmake6 "$ROOT/tests/cortland_tests.pro"
-make -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= ./cortland_tests
+# One build at a time per checkout: bin/build and bin/test share this lock, so
+# checks after a turn never run make in the same tree as an agent's own build.
+mkdir -p "$ROOT/build"
+exec 9>"$ROOT/build/.lock"
+if ! flock -n 9; then
+    echo "Waiting for another build in this checkout…"
+    flock 9
+fi
 
-mkdir -p "$ROOT/build/telemetry-tests"
-cd "$ROOT/build/telemetry-tests"
-qmake6 "$ROOT/tests/telemetry_tests.pro"
-make -j"$(nproc)"
-./telemetry_tests
+# What a suite's result depends on besides its own binary.
+inputs() {
+    find "$ROOT/tests/fixtures" -type f 2>/dev/null | sort | xargs cat 2>/dev/null
+    if [ "$1" = daemon ]; then
+        for f in "$ROOT"/build/tools/cortlandd "$ROOT"/build/tools/cortland-ctl; do
+            [ -f "$f" ] && cat "$f"
+        done
+    fi
+}
 
-mkdir -p "$ROOT/build/sessionrecall-tests"
-cd "$ROOT/build/sessionrecall-tests"
-qmake6 "$ROOT/tests/sessionrecall_tests.pro"
-make -j"$(nproc)"
-./sessionrecall_tests
+run() {  # suite dir pro binary
+    suite=$1 dir="$ROOT/build/$2" pro=$3 bin=$4
+    mkdir -p "$dir"
+    cd "$dir"
+    qmake6 "$ROOT/tests/$pro"
+    make -j"$(nproc)"
+    stamp="$( (cat "./$bin"; inputs "$suite") | sha256sum | cut -d' ' -f1)"
+    if [ "$changed_only" = 1 ] && [ -f .last-pass ] && [ "$(cat .last-pass)" = "$stamp" ]; then
+        echo "$suite tests: unchanged since they last passed, skipped"
+        return
+    fi
+    rm -f .last-pass
+    "./$bin"
+    echo "$stamp" > .last-pass
+}
 
-mkdir -p "$ROOT/build/git-tests"
-cd "$ROOT/build/git-tests"
-qmake6 "$ROOT/tests/git_tests.pro"
-make -j"$(nproc)"
-./git_tests
-
-mkdir -p "$ROOT/build/editor-tests"
-cd "$ROOT/build/editor-tests"
-qmake6 "$ROOT/tests/editor_tests.pro"
-make -j"$(nproc)"
-QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME= ./editor_tests
-
-mkdir -p "$ROOT/build/api-tests"
-cd "$ROOT/build/api-tests"
-qmake6 "$ROOT/tests/api_tests.pro"
-make -j"$(nproc)"
-./api_tests
-
-mkdir -p "$ROOT/build/daemon-tests"
-cd "$ROOT/build/daemon-tests"
-qmake6 "$ROOT/tests/daemon_tests.pro"
-make -j"$(nproc)"
-./daemon_tests
+for s in $suites; do
+    case $s in
+        app) run app tests cortland_tests.pro cortland_tests ;;
+        telemetry) run telemetry telemetry-tests telemetry_tests.pro telemetry_tests ;;
+        sessionrecall) run sessionrecall sessionrecall-tests sessionrecall_tests.pro sessionrecall_tests ;;
+        git) run git git-tests git_tests.pro git_tests ;;
+        editor) run editor editor-tests editor_tests.pro editor_tests ;;
+        api) run api api-tests api_tests.pro api_tests ;;
+        daemon) run daemon daemon-tests daemon_tests.pro daemon_tests ;;
+    esac
+done

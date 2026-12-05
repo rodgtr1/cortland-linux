@@ -9,6 +9,13 @@ if [ ! -f "$ROOT/third_party/tree-sitter-grammars/libgrammars.a" ]; then
     "$ROOT/bin/fetch-tree-sitter-grammars"
 fi
 mkdir -p "$ROOT/build"
+# One build at a time per checkout (shared with bin/test): checks after an
+# agent's turn and the agent's own build never run make in the same tree.
+exec 9>"$ROOT/build/.lock"
+if ! flock -n 9; then
+    echo "Waiting for another build in this checkout…"
+    flock 9
+fi
 cd "$ROOT/build"
 
 qmake6 "$ROOT/cortland.pro"

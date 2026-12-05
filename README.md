@@ -327,7 +327,8 @@ gofmt, or rustfmt for Format Document.
 ```sh
 bin/build          # fetches libghostty-vt and the tree-sitter grammars on first run
 build/cortland
-bin/test           # the test suites, offscreen
+bin/test           # the test suites, offscreen (bin/test git app for some;
+                   # --changed-only skips a suite unchanged since it passed)
 ```
 
 A build started while the installed Cortland is running hands its tab to that
