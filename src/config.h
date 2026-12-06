@@ -150,7 +150,7 @@ public:
     Q_INVOKABLE bool remoteHostAlwaysUpdate(const QString& hostName) const;
     Q_INVOKABLE bool setRemoteHostAlwaysUpdate(const QString& hostName, bool enabled);
     // [skills]: optional skills Cortland can install alongside cortland-panes.
-    bool skillsDelegate() const { return flag("skills", "delegate", false); }
+    bool skillsDelegate() const { return flag("skills", "delegate", true); }
     QString error() const { return m_error; }
     QString path() const { return m_path; }
 

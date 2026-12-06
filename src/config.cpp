@@ -357,9 +357,11 @@ allowed_origins = []
 
 [skills]
 # Optional skills Cortland installs alongside cortland-panes for each
-# integrated agent. Off by default.
-# delegate: hand a task to a worker agent in a split pane and review it.
-delegate = false
+# integrated agent.
+# delegate: hand a task to a worker agent in a split pane and review it. On by
+# default; it costs nothing until you ask for it. Set false to remove the
+# copies Cortland installed.
+delegate = true
 
 [tasks]
 # headless_workers: start `cortland-ctl task spawn` workers with no pane. They

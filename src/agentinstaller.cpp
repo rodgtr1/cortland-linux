@@ -106,7 +106,7 @@ QStringList AgentInstaller::userDelegateAgents() const {
 
 void AgentInstaller::setDelegateSkillEnabled(bool enabled) {
     m_delegateSkillEnabled = enabled;
-    for (const QString& agent : agentIds()) syncDelegateSkill(agent, false);
+    for (const QString& agent : agentIds()) syncDelegateSkill(agent);
     emit changed();
 }
 
@@ -339,7 +339,7 @@ void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
     if (QFileInfo(legacy).isDir() && !QFileInfo(legacy).isSymLink()) QDir(legacy).removeRecursively();
 }
 
-void AgentInstaller::syncDelegateSkill(const QString& agent, bool refreshOnly) {
+void AgentInstaller::syncDelegateSkill(const QString& agent) {
     const QString dir = skillRoot(agent) + "/delegate";
     const QFileInfo info(dir);
     // Never overwrite or remove a symlinked or unmarked user skill directory.
@@ -351,8 +351,10 @@ void AgentInstaller::syncDelegateSkill(const QString& agent, bool refreshOnly) {
         if (managed) QDir(dir).removeRecursively();
         return;
     }
-    if (!installed(agent)) return;
-    if (refreshOnly && !managed) return;
+    // It goes with the integration: only beside cortland-panes, so an agent
+    // that isn't set up gets nothing. A launch installs it there too, so an
+    // integration made before it shipped picks it up.
+    if (!installed(agent) || !QFileInfo::exists(skillRoot(agent) + "/cortland-panes")) return;
     // Write the marker first so a directory Cortland created is never left
     // unmarked (and mistaken for a user copy) if a later file copy fails.
     if (!writeIfChanged(dir + "/" + kManagedMarker, kManagedMarkerContent)) {
@@ -377,7 +379,7 @@ bool AgentInstaller::install(const QString& agent) {
         }
         if (ok) {
             installSkill(agent, false);
-            syncDelegateSkill(agent, false);
+            syncDelegateSkill(agent);
         }
     }
     if (ok) m_lastError.clear();  // a skill copy failure is only logged
@@ -402,7 +404,7 @@ void AgentInstaller::refresh() {
     for (const QString& agent : agentIds()) {
         if (installed(agent)) {
             installSkill(agent, true);
-            syncDelegateSkill(agent, true);
+            syncDelegateSkill(agent);
         }
     }
     emit changed();

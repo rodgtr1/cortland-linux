@@ -66,10 +66,11 @@ private:
     // through cortland-ctl and the MCP tools. A refresh only updates a copy
     // that is already there.
     void installSkill(const QString& agent, bool refreshOnly);
-    // The opt-in delegate skill. Only installs/updates/removes directories
-    // created by Cortland (marked with .cortland-installed); symlinks and
-    // unmarked user directories are never modified.
-    void syncDelegateSkill(const QString& agent, bool refreshOnly);
+    // The delegate skill ([skills] delegate, on by default), installed beside
+    // cortland-panes. Only installs/updates/removes directories created by
+    // Cortland (marked with .cortland-installed); symlinks and unmarked user
+    // directories are never modified.
+    void syncDelegateSkill(const QString& agent);
     bool copySkillFiles(const QString& skillName, const QString& dir);
     bool isUserDelegateSkill(const QString& agent) const;
     QString skillRoot(const QString& agent) const;
@@ -80,5 +81,5 @@ private:
     QString m_home;
     QString m_helperSource;
     QString m_lastError;
-    bool m_delegateSkillEnabled = false;
+    bool m_delegateSkillEnabled = true;
 };

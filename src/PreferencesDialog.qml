@@ -562,10 +562,10 @@ Dialog {
 
                         Heading { text: qsTr("Optional skills") }
                         Check {
-                            section: "skills"; key: "delegate"; fallback: false
+                            section: "skills"; key: "delegate"; fallback: true
                             text: qsTr("Delegate skill: hand a task to a worker agent and review it")
                         }
-                        Help { text: qsTr("Installs the delegate skill for each integrated agent. Only runs when you ask; each delegation starts a second agent session and uses tokens.") }
+                        Help { text: qsTr("Installs the delegate skill beside cortland-panes for each integrated agent. Only runs when you ask; each delegation starts a second agent session and uses tokens. Unchecking removes the copies Cortland installed.") }
                         Help {
                             visible: agentInstaller.userDelegateAgents.length > 0
                             text: qsTr("Your own copy is installed (%1); Cortland leaves it alone.").arg(agentInstaller.userDelegateAgents.join(", "))

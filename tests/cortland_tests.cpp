@@ -1748,22 +1748,45 @@ private slots:
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
             write(helpers + "/" + h, "#!/bin/sh\n");
 
-        // Config defaults to off.
+        // Config defaults to on.
         Config cfg(dir.path() + "/config.toml");
-        QVERIFY(!cfg.skillsDelegate());
+        QVERIFY(cfg.skillsDelegate());
 
-        // Off by default: installing all four agents installs cortland-panes, never delegate.
-        AgentInstaller installer(home, helpers);
-        QVERIFY(!installer.delegateSkillEnabled());
-        for (const QString& agent : AgentInstaller::agentIds()) QVERIFY(installer.install(agent));
         const QString claudeDir = home + "/.claude/skills/delegate";
         const QString codexDir = home + "/.codex/skills/delegate";
         const QString piDir = home + "/.pi/agent/skills/delegate";
         const QString agyDir = home + "/.gemini/config/skills/delegate";
+
+        // Opted out: installing all four agents installs cortland-panes, never delegate.
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.delegateSkillEnabled());
+        installer.setDelegateSkillEnabled(false);
+        for (const QString& agent : AgentInstaller::agentIds()) QVERIFY(installer.install(agent));
         for (const QString& d : {claudeDir, codexDir, piDir, agyDir})
             QVERIFY(!QFileInfo::exists(d));
 
+        // On by default: a fresh install puts it beside cortland-panes.
+        {
+            AgentInstaller fresh(home, helpers);
+            QVERIFY(fresh.install("claude"));
+            QVERIFY(QFileInfo::exists(claudeDir + "/.cortland-installed"));
+            installer.setDelegateSkillEnabled(false);
+            QVERIFY(!QFileInfo::exists(claudeDir));
+        }
+
+        // A launch's refresh installs it into an existing integration, but
+        // not where cortland-panes isn't (an agent that isn't set up).
+        QDir(home + "/.pi/agent/skills/cortland-panes").removeRecursively();
+        {
+            AgentInstaller launch(home, helpers);
+            launch.refresh();
+            QVERIFY(QFileInfo::exists(claudeDir + "/SKILL.md"));
+            QVERIFY(QFileInfo::exists(agyDir + "/SKILL.md"));
+            QVERIFY(!QFileInfo::exists(piDir));
+        }
+
         // Turning it on installs delegate for every installed agent root.
+        QVERIFY(installer.install("pi"));
         installer.setDelegateSkillEnabled(true);
         for (const QString& d : {claudeDir, codexDir, piDir, agyDir}) {
             QFile skill(d + "/SKILL.md");

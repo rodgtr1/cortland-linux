@@ -339,8 +339,8 @@ time Cortland starts.
 - **`cortland-panes`** (always installed with an agent integration): teaches
   the agent to open and read panes, run workers, and coordinate tasks through
   `cortland-ctl`.
-- **`delegate`** (opt-in, off by default; turn on in Preferences → Agents or
-  `[skills] delegate = true`): hands a task to one worker agent in a split pane
+- **`delegate`** (on by default, installed beside `cortland-panes`; turn off in
+  Preferences → Agents or with `[skills] delegate = false`): hands a task to one worker agent in a split pane
   as a Cortland task, then independently reviews the diff and checks before
   accepting. The worker runs the lead's own model unless you say "cheap" or
   name another Claude, Codex or Gemini model (looked up in each CLI's model
