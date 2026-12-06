@@ -66,11 +66,11 @@ Source source(Scope scope) {
 }
 
 std::optional<turns::Snapshot> snapshot(Scope scope, const QList<turns::Snapshot>& snapshots, const QString& followedPane,
-                                        const QSet<QString>& tabPanes) {
+                                        const QSet<QString>& tabPanes, const QSet<QString>& workingPanes) {
     switch (scope) {
     case Scope::Uncommitted: return std::nullopt;
-    case Scope::ThisTurn: return turns::turnSnapshot(snapshots, followedPane, tabPanes);
-    case Scope::ThisSession: return turns::sessionSnapshot(snapshots, followedPane, tabPanes);
+    case Scope::ThisTurn: return turns::turnSnapshot(snapshots, followedPane, tabPanes, workingPanes);
+    case Scope::ThisSession: return turns::sessionSnapshot(snapshots, followedPane, tabPanes, workingPanes);
     }
     return std::nullopt;
 }
@@ -174,7 +174,8 @@ QList<Section> snapshotSections(const QString& root, const QList<turns::Change>&
 }
 
 git::Result<Load> load(const QString& root, const Source& created, Scope scope, const QString& followedPane,
-                       const QSet<QString>& tabPanes, const turns::SnapshotService& snapshots, const git::Service& service) {
+                       const QSet<QString>& tabPanes, const QSet<QString>& workingPanes,
+                       const turns::SnapshotService& snapshots, const git::Service& service) {
     using R = git::Result<Load>;
     Load result;
     const Source shown = shownSource(created, scope);
@@ -189,7 +190,7 @@ git::Result<Load> load(const QString& root, const Source& created, Scope scope, 
     } else {
         const auto listed = snapshots.list(root);
         if (!listed.ok()) return R::failure(listed.error);
-        result.snapshot = snapshot(scope, *listed, followedPane, tabPanes);
+        result.snapshot = snapshot(scope, *listed, followedPane, tabPanes, workingPanes);
         if (!result.snapshot) {
             result.noSnapshot = true;
         } else {

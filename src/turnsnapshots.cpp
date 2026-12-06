@@ -95,7 +95,19 @@ bool startsTurn(AgentState previous, AgentState next, bool hookAuthoritative) {
 bool isSessionStart(AgentState previous) { return previous == AgentState::Idle; }
 
 std::optional<Snapshot> turnSnapshot(const QList<Snapshot>& snapshots, const QString& followedPane,
-                                     const QSet<QString>& tabPanes) {
+                                     const QSet<QString>& tabPanes, const QSet<QString>& workingPanes) {
+    if (!workingPanes.contains(followedPane)) {
+        // Each working pane's current turn (its newest snapshot), then the
+        // one that began first.
+        QSet<QString> seen;
+        std::optional<Snapshot> first;
+        for (auto it = snapshots.rbegin(); it != snapshots.rend(); ++it) {
+            if (!workingPanes.contains(it->paneId) || seen.contains(it->paneId)) continue;
+            seen.insert(it->paneId);
+            if (!first || it->createdAt < first->createdAt) first = *it;
+        }
+        if (first) return first;
+    }
     if (!followedPane.isEmpty())
         for (auto it = snapshots.rbegin(); it != snapshots.rend(); ++it)
             if (it->paneId == followedPane) return *it;
@@ -106,8 +118,8 @@ std::optional<Snapshot> turnSnapshot(const QList<Snapshot>& snapshots, const QSt
 }
 
 std::optional<Snapshot> sessionSnapshot(const QList<Snapshot>& snapshots, const QString& followedPane,
-                                        const QSet<QString>& tabPanes) {
-    const auto turn = turnSnapshot(snapshots, followedPane, tabPanes);
+                                        const QSet<QString>& tabPanes, const QSet<QString>& workingPanes) {
+    const auto turn = turnSnapshot(snapshots, followedPane, tabPanes, workingPanes);
     if (!turn) return std::nullopt;
     std::optional<Snapshot> first, lastStart;
     for (const Snapshot& s : snapshots) {

@@ -49,7 +49,8 @@ Source source(Scope scope);
 // The snapshot a scope compares with (see turns::turnSnapshot); nullopt for
 // Uncommitted or when there is none.
 std::optional<turns::Snapshot> snapshot(Scope scope, const QList<turns::Snapshot>& snapshots,
-                                        const QString& followedPane = {}, const QSet<QString>& tabPanes = {});
+                                        const QString& followedPane = {}, const QSet<QString>& tabPanes = {},
+                                        const QSet<QString>& workingPanes = {});
 // What a pane created on `created` shows with `scope` picked.
 Source shownSource(const Source& created, Scope scope);
 
@@ -107,9 +108,11 @@ struct Load {
 
 // Everything one load of a changes pane needs, blocking on git: run it on a
 // worker thread. `created` is the source the pane was opened with;
-// `followedPane` and `tabPanes` pick the snapshot (see turns::turnSnapshot).
+// `followedPane`, `tabPanes` and `workingPanes` (the tab's panes whose agents
+// are working) pick the snapshot (see turns::turnSnapshot).
 git::Result<Load> load(const QString& root, const Source& created, Scope scope, const QString& followedPane,
-                       const QSet<QString>& tabPanes, const turns::SnapshotService& snapshots,
+                       const QSet<QString>& tabPanes, const QSet<QString>& workingPanes,
+                       const turns::SnapshotService& snapshots,
                        const git::Service& service = git::Service());
 git::Result<QList<Section>> uncommittedSections(const QString& root, const git::Service& service = git::Service());
 // The branch's committed files against the default branch; none when it

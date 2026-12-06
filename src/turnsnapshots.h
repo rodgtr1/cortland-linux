@@ -79,17 +79,21 @@ bool startsTurn(AgentState previous, AgentState next, bool hookAuthoritative);
 // Whether that turn is also a session start (the pane came from idle).
 bool isSessionStart(AgentState previous);
 
-// The snapshot "This turn" compares with: the newest `followedPane` took;
-// when none is followed or it took none here, the newest taken by a pane in
-// `tabPanes` (the changes pane's own tab); otherwise the newest in the
-// checkout. `snapshots` is oldest first, as list() returns.
+// The snapshot "This turn" compares with. While panes in `workingPanes` (the
+// tab's agents mid-turn) are working and the followed pane isn't one of
+// them, the turn that began first among them, so the pane shows what the
+// running agents are doing live (a lead's short turn while its worker edits
+// doesn't hide the worker's changes). Otherwise the newest `followedPane`
+// took; when none is followed or it took none here, the newest taken by a
+// pane in `tabPanes` (the changes pane's own tab); otherwise the newest in
+// the checkout. `snapshots` is oldest first, as list() returns.
 std::optional<Snapshot> turnSnapshot(const QList<Snapshot>& snapshots, const QString& followedPane = {},
-                                     const QSet<QString>& tabPanes = {});
+                                     const QSet<QString>& tabPanes = {}, const QSet<QString>& workingPanes = {});
 // The snapshot "This session" compares with: the newest session start of the
 // pane turnSnapshot picks, or that pane's oldest retained snapshot when its
 // session start was pruned.
 std::optional<Snapshot> sessionSnapshot(const QList<Snapshot>& snapshots, const QString& followedPane = {},
-                                        const QSet<QString>& tabPanes = {});
+                                        const QSet<QString>& tabPanes = {}, const QSet<QString>& workingPanes = {});
 // The snapshot a pane's current turn took: its newest, when the turn asked
 // for one at `turnStartedAt` (invalid = it did not) and that snapshot is no
 // older, so never an earlier turn's.

@@ -2597,6 +2597,30 @@ private slots:
         QVERIFY(!changes::snapshot(changes::Scope::Uncommitted, s, agent));
     }
 
+    void leadsShortTurnDoesNotHideItsWorkingWorker() {
+        // The worker's turn started at 2; the lead, followed after its own
+        // edits, started newer turns at 3 and 4 while the worker kept editing.
+        const QString lead = newPane(), worker = newPane();
+        const QList<turns::Snapshot> s{snap(lead, 1, 1, true), snap(worker, 1, 2, true), snap(lead, 2, 3), snap(lead, 3, 4)};
+        const QSet<QString> tab{lead, worker};
+        // The lead's turn ended: the worker's live turn shows.
+        QCOMPARE(*turns::turnSnapshot(s, lead, tab, {worker}), s[1]);
+        QCOMPARE(*changes::snapshot(changes::Scope::ThisTurn, s, lead, tab, {worker}), s[1]);
+        QCOMPARE(*changes::snapshot(changes::Scope::ThisSession, s, lead, tab, {worker}), s[1]);
+        // Both working: the turn that began first, so nothing either did is hidden.
+        QCOMPARE(*turns::turnSnapshot(s, {}, tab, {lead, worker}), s[1]);
+        // Nobody working: the followed pane's newest, as before.
+        QCOMPARE(*turns::turnSnapshot(s, lead, tab), s[3]);
+        // A working pane with no snapshot here changes nothing.
+        QCOMPARE(*turns::turnSnapshot(s, lead, tab, {newPane()}), s[3]);
+    }
+
+    void followedPaneThatIsWorkingKeepsItsOwnTurn() {
+        const QString followed = newPane(), other = newPane();
+        const QList<turns::Snapshot> s{snap(other, 1, 1, true), snap(followed, 1, 2, true)};
+        QCOMPARE(*turns::turnSnapshot(s, followed, {followed, other}, {followed, other}), s[1]);
+    }
+
     void finishedTurnToShow() {
         const QString agent = newPane();
         const QList<turns::Snapshot> s{snap(agent, 1, 50), snap(agent, 2, 100.2)};
@@ -3206,7 +3230,7 @@ private slots:
         turns::SnapshotService service;
         const QString pane = newPane();
         // No snapshot yet: the snapshot scopes say so rather than show nothing.
-        auto turn = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisTurn, pane, {}, service);
+        auto turn = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisTurn, pane, {}, {}, service);
         QVERIFY(turn.ok());
         QVERIFY(turn->noSnapshot);
         const auto s = *service.takeSnapshot(pane, r.path, true);
@@ -3214,24 +3238,24 @@ private slots:
         r.write("keep.txt", "staged\n");
         r.git({"add", "keep.txt"});
 
-        const auto uncommitted = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::Uncommitted, pane, {}, service);
+        const auto uncommitted = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::Uncommitted, pane, {}, {}, service);
         QStringList p;
         for (const auto& sec : uncommitted->sections) p << sec.path;
         QCOMPARE(p, (QStringList{"a.txt", "b.txt", "keep.txt", "new/dir/created.txt"}));
         QVERIFY(uncommitted->sections[2].isFullyStaged);
         QCOMPARE(uncommitted->sections[3].status, FileStatus::Untracked);
 
-        turn = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisTurn, pane, {}, service);
+        turn = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisTurn, pane, {}, {}, service);
         QCOMPARE(turn->snapshot->commit, s.commit);
         QCOMPARE(changes::rewind::counts(turn->sections), (changes::rewind::Counts{3, 1}));
         QVERIFY(!turn->hasRewindUndo);
         QVERIFY(service.rewind(s.commit, r.path).ok());
-        const auto session = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisSession, pane, {}, service);
+        const auto session = changes::load(r.path, changes::Source::uncommitted(), changes::Scope::ThisSession, pane, {}, {}, service);
         QVERIFY(session->sections.isEmpty());
         QVERIFY(session->hasRewindUndo);
         // A failed status is an error, never an empty list.
         Repo plain(false);
-        QVERIFY(!changes::load(plain.path, changes::Source::uncommitted(), changes::Scope::Uncommitted, {}, {}, service).ok());
+        QVERIFY(!changes::load(plain.path, changes::Source::uncommitted(), changes::Scope::Uncommitted, {}, {}, {}, service).ok());
     }
 
     void branchScopeLoad() {
@@ -3242,7 +3266,7 @@ private slots:
         r.write("feature.txt", "hello\n");
         r.commitAll("work");
         turns::SnapshotService service;
-        const auto loaded = changes::load(r.path, changes::Source::branch("main"), changes::Scope::ThisTurn, {}, {}, service);
+        const auto loaded = changes::load(r.path, changes::Source::branch("main"), changes::Scope::ThisTurn, {}, {}, {}, service);
         QCOMPARE(loaded->sections.size(), 1);
         QCOMPARE(loaded->sections[0].status, FileStatus::Added);
         QVERIFY(loaded->sections[0].diff.contains("+hello"));

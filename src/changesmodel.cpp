@@ -62,7 +62,14 @@ void ChangesModel::setEnvironment(const Environment& environment) {
 }
 
 void ChangesModel::agentStatesChanged() {
-    for (ChangesModel* m : std::as_const(g_models)) emit m->rewindChanged();
+    for (ChangesModel* m : std::as_const(g_models)) {
+        emit m->rewindChanged();
+        // An agent in the tab started or stopped working: This turn's
+        // baseline may move to or from its live turn.
+        if (m->m_scope == changes::Scope::Uncommitted || m->workingTabPanes() == m->m_workingPanes) continue;
+        if (m->m_active) m->requestLoad();
+        else m->m_stale = true;
+    }
 }
 
 ChangesModel::ChangesModel(QObject* parent) : QAbstractListModel(parent), m_watcher(this) {
@@ -263,6 +270,8 @@ void ChangesModel::requestLoad() {
     const changes::Scope scope = m_scope;
     const QString followed = m_followedPane;
     const QSet<QString> tabPanes(m_tabPanes.begin(), m_tabPanes.end());
+    m_workingPanes = workingTabPanes();
+    const QSet<QString> workingPanes = m_workingPanes;
     QSet<QString> fullyShown;
     for (const changes::Section& s : m_sections)
         if (m_states.isFullyShown(s.path)) fullyShown.insert(s.path);
@@ -281,7 +290,7 @@ void ChangesModel::requestLoad() {
         emit contentChanged();
     });
     watcher->setFuture(QtConcurrent::run([=] {
-        Loaded out{changes::load(root, created, scope, followed, tabPanes, *snapshots), {}, {}};
+        Loaded out{changes::load(root, created, scope, followed, tabPanes, workingPanes, *snapshots), {}, {}};
         if (out.load.ok())
             for (const changes::Section& s : out.load->sections) {
                 out.rows.insert(s.path, computeRows(s, fullyShown.contains(s.path)));
@@ -655,6 +664,13 @@ void ChangesModel::stageResolved(const QString& path) {
 std::optional<turns::AgentState> ChangesModel::agentState(const QString& paneId) const {
     if (!g_env.paneExists || !g_env.paneExists(paneId)) return std::nullopt;
     return g_turns ? g_turns->state(paneId) : turns::AgentState::Idle;
+}
+
+QSet<QString> ChangesModel::workingTabPanes() const {
+    QSet<QString> out;
+    for (const QString& pane : m_tabPanes)
+        if (agentState(pane) == turns::AgentState::Working) out.insert(pane);
+    return out;
 }
 
 bool ChangesModel::showsRewind() const {

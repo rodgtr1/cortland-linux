@@ -266,6 +266,9 @@ private:
     std::pair<int, int> lineAt(int row) const;
     void reanchorComments();
     std::optional<turns::AgentState> agentState(const QString& paneId) const;
+    // The panes in this pane's tab whose agents are working: This turn
+    // follows their live turn (see turns::turnSnapshot).
+    QSet<QString> workingTabPanes() const;
     void setNote(const QString& note);
 
     changes::Source m_created = changes::Source::uncommitted();
@@ -273,6 +276,7 @@ private:
     QString m_root;
     QString m_followedPane;
     QStringList m_tabPanes;
+    QSet<QString> m_workingPanes;  // workingTabPanes() as the last load read it
     bool m_active = false;
     bool m_stale = false;
     QString m_focusPath;
