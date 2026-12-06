@@ -5,6 +5,11 @@
 #   curl -fsSL https://cortland.app/install.sh | sh -s -- --version v0.1.2
 #   curl -fsSL https://cortland.app/install.sh | sh -s -- --uninstall
 #
+# macOS (Apple silicon): downloads the release's Cortland.dmg from
+# rodgtr1/cortland, checks its SHA-256, mounts it without opening Finder,
+# checks the app's code signature (Developer ID, team 2UWZ923R8C), and copies
+# Cortland.app into /Applications. No sudo. Running it again upgrades.
+#
 # Arch and Arch-based distros: builds the release with makepkg from the
 # PKGBUILD in aur/cortland/ (makepkg asks for your password to install).
 # Everything else: downloads the release's AppImage, checks its SHA-256, and
@@ -15,9 +20,14 @@
 #   --version vX.Y.Z  install this release instead of the latest
 #   --uninstall       remove Cortland (your settings in ~/.config/cortland stay)
 #   --appimage        use the AppImage on Arch too
-#   --yes             don't ask (Arch: makepkg/pacman --noconfirm)
-#   --url URL         install the AppImage at URL (its checksum at URL.sha256)
+#   --yes             don't ask (Arch: makepkg/pacman --noconfirm; macOS:
+#                     quit a running Cortland without asking)
+#   --url URL         install the AppImage (macOS: the DMG) at URL (its
+#                     checksum at URL.sha256)
 #   -h, --help        this help
+#
+# CORTLAND_MAC_APPDIR (macOS, for testing): install into this folder instead
+# of /Applications.
 set -eu
 
 # Everything is inside main(), called on the last line: if a curl | sh
@@ -51,8 +61,10 @@ Installs Cortland, a terminal built for AI agents.
   --version vX.Y.Z  install this release instead of the latest
   --uninstall       remove Cortland (your settings in ~/.config/cortland stay)
   --appimage        use the AppImage on Arch too
-  --yes             don't ask (Arch: makepkg/pacman --noconfirm)
-  --url URL         install the AppImage at URL (its checksum at URL.sha256)
+  --yes             don't ask (Arch: makepkg/pacman --noconfirm;
+                    macOS: quit a running Cortland without asking)
+  --url URL         install the AppImage (macOS: the DMG) at URL
+                    (its checksum at URL.sha256)
   -h, --help        this help
 EOF
 }
@@ -80,6 +92,9 @@ if [ -n "$version" ]; then
     printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$' ||
         die "--version wants a release tag like v0.1.2, not '$version'"
 fi
+is_mac=0
+[ "$(uname -s)" != Darwin ] || is_mac=1
+[ "$is_mac" = 0 ] || [ "$(id -u)" != 0 ] || die "run this as yourself, not root: Cortland installs into /Applications as you"
 [ "$(id -u)" != 0 ] || die "run this as yourself, not root: it installs into your home folder (Arch asks for sudo itself)"
 [ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME isn't set to a folder"
 
@@ -279,6 +294,159 @@ uninstall_appimage() {
     step "Removed. Settings and sessions stay in ~/.config/cortland and $ROOT."
     say "Agent hooks Cortland added (Preferences → Agents) stay too; remove them there first if you want them gone."
 }
+
+# --------------------------------------------------------------- macOS ---
+MAC_REPO="rodgtr1/cortland"
+MAC_BUNDLE_ID="app.cortland.terminal"
+MAC_TEAM="2UWZ923R8C"
+MAC_APPDIR="${CORTLAND_MAC_APPDIR:-/Applications}"
+MAC_APP="$MAC_APPDIR/Cortland.app"
+CTL_LINK="$BIN/cortland-ctl"
+
+mac_checks() {
+    [ "$force_appimage" = 0 ] || [ -n "$url" ] || die "--appimage is for Linux"
+    # uname -m says x86_64 under Rosetta too; ask the hardware.
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] ||
+        die "Cortland for Mac needs Apple silicon (M1 or later); there's no Intel build yet"
+    major="$(sw_vers -productVersion | cut -d. -f1)"
+    [ "$major" -ge 13 ] 2>/dev/null || die "Cortland needs macOS 13 or later (this is $(sw_vers -productVersion))"
+    # A Homebrew install is brew's to upgrade and remove.
+    if command -v brew >/dev/null 2>&1 && [ -d "$(brew --prefix)/Caskroom/cortland" ]; then
+        if [ "$action" = uninstall ]; then
+            die "Cortland was installed with Homebrew; remove it with: brew uninstall --cask cortland"
+        fi
+        die "Cortland was installed with Homebrew; upgrade it with: brew upgrade --cask cortland"
+    fi
+}
+
+# Whether $1 is a Cortland.app signed by our Developer ID team.
+mac_check_app() {
+    [ "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null)" = "$MAC_BUNDLE_ID" ] ||
+        die "$1 isn't Cortland (bundle id isn't $MAC_BUNDLE_ID)"
+    codesign --verify --deep --strict "$1" 2>/dev/null || die "$1 failed its code signature check"
+    team="$(codesign -dv "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    [ "$team" = "$MAC_TEAM" ] || die "$1 is signed by team '$team', not Cortland's ($MAC_TEAM)"
+}
+
+# The pid of a Cortland running from $MAC_APP, if any.
+mac_running_pid() {
+    ps -axo pid=,comm= | awk -v exe="$MAC_APP/Contents/MacOS/Cortland" '{ pid = $1; sub(/^ *[0-9]+ +/, "") } $0 == exe { print pid; exit }'
+}
+
+# Quits a running Cortland, asking first. Quitting closes every pane.
+mac_quit() {
+    pid="$(mac_running_pid)"
+    [ -n "$pid" ] || return 0
+    if [ -z "$noconfirm" ]; then
+        (: </dev/tty) 2>/dev/null || die "Cortland is running; quit it first (or pass --yes to quit it)"
+        printf 'Cortland is running. Quitting it closes every pane and the agents in them. Quit now? [y/N] ' >/dev/tty
+        read -r answer </dev/tty || answer=""
+        case "$answer" in y|Y|yes|YES) ;; *) die "quit Cortland, then run this again" ;; esac
+    fi
+    step "Quitting Cortland"
+    osascript -e "tell application id \"$MAC_BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
+    # Cortland may ask to confirm closing running agents; give that time.
+    i=0
+    while kill -0 "$pid" 2>/dev/null; do
+        i=$((i + 1))
+        [ "$i" -le 60 ] || die "Cortland is still running; quit it, then run this again"
+        sleep 1
+    done
+}
+
+install_mac() {
+    if [ -z "$url" ]; then
+        [ -n "$version" ] || version="$(GITHUB="https://github.com/$MAC_REPO" latest_version)"
+        url="https://github.com/$MAC_REPO/releases/download/$version/Cortland.dmg"
+    fi
+    [ -d "$MAC_APPDIR" ] || die "$MAC_APPDIR doesn't exist"
+    [ -w "$MAC_APPDIR" ] ||
+        die "can't write to $MAC_APPDIR (an admin account can); or open the DMG and drag Cortland into Applications: $url"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/cortland-install.XXXXXX")"
+    stage=""
+    mnt="$tmp/mnt"
+    trap 'hdiutil detach -quiet "$mnt" >/dev/null 2>&1 || true; rm -rf "$tmp"; [ -z "$stage" ] || rm -rf "$stage"' EXIT
+    step "Downloading $url"
+    fetch "$url" "$tmp/Cortland.dmg" || die "download failed: $url"
+    fetch "$url.sha256" "$tmp/sum" || die "download failed: $url.sha256"
+    want="$(cut -d' ' -f1 "$tmp/sum" | head -n1)"
+    have="$(sha256 "$tmp/Cortland.dmg")"
+    [ -n "$want" ] && [ "$want" = "$have" ] || die "checksum mismatch: expected $want, got $have"
+    say "    SHA-256 ok ($have)"
+
+    step "Checking the DMG and the app's signatures"
+    codesign --verify "$tmp/Cortland.dmg" 2>/dev/null || die "the DMG failed its code signature check"
+    team="$(codesign -dv "$tmp/Cortland.dmg" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    [ "$team" = "$MAC_TEAM" ] || die "the DMG is signed by team '$team', not Cortland's ($MAC_TEAM)"
+    mkdir "$mnt"
+    hdiutil attach -quiet -nobrowse -noautoopen -readonly -mountpoint "$mnt" "$tmp/Cortland.dmg" ||
+        die "couldn't mount the DMG"
+    [ -d "$mnt/Cortland.app" ] || die "the DMG has no Cortland.app"
+    # Copied next to the destination first, so the swap below is a rename.
+    stage="$(mktemp -d "$MAC_APPDIR/.cortland-install.XXXXXX")"
+    ditto "$mnt/Cortland.app" "$stage/Cortland.app" || die "couldn't copy Cortland.app into $MAC_APPDIR"
+    hdiutil detach -quiet "$mnt" || true
+    mac_check_app "$stage/Cortland.app"
+    new="$(plutil -extract CFBundleShortVersionString raw "$stage/Cortland.app/Contents/Info.plist")"
+    say "    signed by Developer ID team $MAC_TEAM, version $new"
+
+    if [ -e "$MAC_APP" ]; then
+        [ "$(plutil -extract CFBundleIdentifier raw "$MAC_APP/Contents/Info.plist" 2>/dev/null)" = "$MAC_BUNDLE_ID" ] ||
+            die "$MAC_APP is there but isn't Cortland; move it away first"
+        old="$(plutil -extract CFBundleShortVersionString raw "$MAC_APP/Contents/Info.plist" 2>/dev/null || echo '?')"
+        mac_quit
+        step "Replacing Cortland $old in $MAC_APPDIR"
+        mv "$MAC_APP" "$stage/Cortland.app.old" || die "couldn't move the old $MAC_APP aside"
+    else
+        step "Copying Cortland.app into $MAC_APPDIR"
+    fi
+    mv "$stage/Cortland.app" "$MAC_APP" || die "couldn't move Cortland.app into $MAC_APPDIR"
+
+    # cortland-ctl on the PATH, unless one already is (the source install
+    # links it into /usr/local/bin).
+    if ! command -v cortland-ctl >/dev/null 2>&1 && [ ! -e "$CTL_LINK" ] && [ ! -L "$CTL_LINK" ]; then
+        mkdir -p "$BIN"
+        ln -s "$MAC_APP/Contents/MacOS/cortland-ctl" "$CTL_LINK"
+        say "    linked $CTL_LINK"
+        case ":$PATH:" in
+            *":$BIN:"*) ;;
+            *) say "    ($BIN isn't on your PATH; add it: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zprofile)" ;;
+        esac
+    fi
+
+    step "Installed Cortland $new in $MAC_APPDIR"
+    say "Open it from Launchpad or Spotlight, or run: open -a Cortland"
+}
+
+uninstall_mac() {
+    if [ ! -e "$MAC_APP" ]; then
+        say "No Cortland in $MAC_APPDIR."
+    else
+        [ "$(plutil -extract CFBundleIdentifier raw "$MAC_APP/Contents/Info.plist" 2>/dev/null)" = "$MAC_BUNDLE_ID" ] ||
+            die "$MAC_APP isn't Cortland (bundle id isn't $MAC_BUNDLE_ID); not removing it"
+        mac_quit
+        step "Removing $MAC_APP"
+        rm -rf "$MAC_APP" || die "couldn't remove $MAC_APP"
+    fi
+    # Only the link this script made.
+    if [ -L "$CTL_LINK" ] && [ "$(readlink "$CTL_LINK")" = "$MAC_APP/Contents/MacOS/cortland-ctl" ]; then
+        rm -f "$CTL_LINK"
+        say "    removed $CTL_LINK"
+    fi
+    for f in /usr/local/bin/cortland-ctl /usr/local/bin/cortland-agent-status; do
+        case "$(readlink "$f" 2>/dev/null)" in
+            "$MAC_APP"/*) say "    $f still points into the removed app; remove it with: sudo rm $f" ;;
+        esac
+    done
+    step "Removed. Settings and sessions stay in ~/.config/cortland and ~/Library/Application Support/Cortland."
+    say "Agent hooks Cortland added (Preferences → Agents) stay too; remove them there first if you want them gone."
+}
+
+if [ "$is_mac" = 1 ]; then
+    mac_checks
+    if [ "$action" = uninstall ]; then uninstall_mac; else install_mac; fi
+    return 0
+fi
 
 if [ "$action" = uninstall ]; then
     if is_arch && pacman -Qq cortland >/dev/null 2>&1; then
