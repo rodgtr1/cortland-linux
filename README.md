@@ -16,6 +16,15 @@ every Omarchy integration is optional and only offered where it applies. Other
 Wayland desktops and distros should work, but expect rough edges, and please
 open an issue when you hit one.
 
+Install it on any distro with one line:
+
+```sh
+curl -fsSL https://cortland.app/install.sh | sh
+```
+
+Run it again to upgrade. [Install](#install) has the details, Omarchy notes,
+and building from source.
+
 ## What it does
 
 - **Agents at a glance.** The Agents panel is an inbox sorted by what needs
