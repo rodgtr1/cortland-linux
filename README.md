@@ -229,11 +229,7 @@ the section, since `gh` runs on this machine.
 
 ### One line, any distro
 
-```sh
-curl -fsSL https://cortland.app/install.sh | sh
-```
-
-On Arch and Arch-based distros it builds the latest release with `makepkg`
+The command [at the top](#cortland-for-linux) works on any distro. On Arch and Arch-based distros it builds the latest release with `makepkg`
 from [`aur/cortland`](aur/cortland/PKGBUILD) (makepkg asks for your password
 to install the package). Everywhere else (Ubuntu 22.04+, Debian 12+, Fedora,
 ...) it downloads the release's AppImage, checks its SHA-256, and unpacks it
