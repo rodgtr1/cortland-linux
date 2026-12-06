@@ -32,7 +32,7 @@ cortland-ctl ping          # fails: a Cortland pane, but the control socket is
 cortland-ctl task 2>&1 | grep -q 'new | spawn'   # fails: this Cortland predates tasks; ask the user to update it
 ```
 
-Check room: `cortland-ctl pane list`. A tab holds at most 4 panes; if yours is
+Check room: `cortland-ctl pane list`. A tab holds at most 16 panes; if yours is
 full, ask before closing anything.
 
 ## 1. Pick the worker

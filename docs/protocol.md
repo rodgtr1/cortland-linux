@@ -553,7 +553,7 @@ Errors:
 | Message | When |
 |---|---|
 | `"Pane not found"` | The target pane doesn't exist, either when the request arrives or when it is looked up again after the worktree step. |
-| `"Unable to split pane (the tab may be at its pane limit)"` | The tab already has 4 panes (`Limits.maxPanesPerTab = 4`), or the split failed internally. |
+| `"Unable to split pane (the tab may be at its pane limit)"` | The tab already has 16 panes (`Limits.maxPanesPerTab = 16`; Linux: `PaneLayout::kMaxPanes`), or the split failed internally. |
 | `"Window closed before split completed"` | The window closed during the worktree step. |
 | `"Not a git repository — worktree commands need a directory inside one"` | Worktree step (the dash is U+2014). |
 | `"git worktree failed: <git stderr, trimmed, or 'git worktree add failed'>"` | Worktree step. The service's own branch check (§3.21) also reports through this message, as `invalid branch name: <b>`. |
@@ -1595,7 +1595,7 @@ A `D` without a numeric parameter means exit code 0.
 {"pane_id":"0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b","tab_id":"7d2e4f60-1a3b-4c5d-8e9f-0a1b2c3d4e5f","type":"terminal","cwd":"/home/u/proj","focused":true,"agent_status":"ready","process_id":48213}
 ```
 
-Limits: at most **20 tabs** and **4 panes per tab**.
+Limits: at most **20 tabs** and **16 panes per tab**.
 
 ---
 
