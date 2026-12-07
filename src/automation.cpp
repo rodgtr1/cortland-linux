@@ -1048,7 +1048,8 @@ QVariantList Automation::reviewAgentPanes() const {
         out << QVariantMap{{"id", v->paneId()},
                            {"label", name + QStringLiteral(" \u00b7 ") + place},
                            {"directory", v->workingDirectory()},
-                           {"runsAgent", v->agentState() != "idle"}};
+                           {"runsAgent", v->agentState() != "idle"},
+                           {"worktree", v->inWorktree() ? v->repoRoot() : QString()}};
     }
     return out;
 }

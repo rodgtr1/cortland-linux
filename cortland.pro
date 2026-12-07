@@ -30,6 +30,7 @@ HEADERS += \
     src/boxdrawing.h \
     src/gitbranch.h \
     src/gitwatch.h \
+    src/changesselection.h \
     src/gitpanelmodel.h \
     src/filetreemodel.h \
     src/searchcore.h \
@@ -113,6 +114,7 @@ SOURCES += \
     src/boxdrawing.cpp \
     src/gitbranch.cpp \
     src/gitwatch.cpp \
+    src/changesselection.cpp \
     src/gitpanelmodel.cpp \
     src/filetreemodel.cpp \
     src/searchcore.cpp \

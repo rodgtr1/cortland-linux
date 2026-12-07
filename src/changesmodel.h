@@ -167,6 +167,9 @@ public:
     QString note() const { return m_note; }
 
     Q_INVOKABLE void refresh();
+    // Shows another worktree: the row clicked in the Changes panel. False, and
+    // nothing changes, while review comments wait to be sent.
+    Q_INVOKABLE bool retarget(const QString& root, const QString& followedPane);
     // Switches to This turn following `paneId`, scrolled to `path` when given.
     Q_INVOKABLE void showTurn(const QString& paneId, const QString& path = {});
     // Expands `path` and scrolls to it, now or when the next load lands.

@@ -42,7 +42,7 @@ Popup {
         [qsTr("Sidebar"), [
             ["Ctrl+Shift+B", qsTr("Toggle the sidebar")],
             ["Ctrl+Shift+E", qsTr("Files panel")],
-            ["Ctrl+Shift+G", qsTr("Git panel")],
+            ["Ctrl+Shift+G", qsTr("Changes panel")],
             ["Ctrl+Shift+Alt+F", qsTr("Search in files")],
             ["Ctrl+Shift+A", qsTr("Agents panel")],
             ["Ctrl+Shift+.", qsTr("Show or hide hidden files in the Files panel")]]],
@@ -74,7 +74,7 @@ Popup {
             ["Ctrl+/", qsTr("Comment or uncomment the selected lines")],
             ["Ctrl+]  ·  Ctrl+[", qsTr("Indent / outdent the selected lines")],
             ["Tab  ·  Shift+Tab", qsTr("Indent, or outdent the selected lines")]]],
-        [qsTr("Git panel"), [
+        [qsTr("Changes panel"), [
             ["Up  ·  Down", qsTr("Select a changed file")],
             ["Enter", qsTr("Show the selected file's changes")],
             ["Space", qsTr("Stage or unstage the selected file")],

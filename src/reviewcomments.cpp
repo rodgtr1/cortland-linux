@@ -88,8 +88,11 @@ bool isWithin(const QString& directory, const QString& root) {
 
 QList<Agent> candidates(const QList<AgentPane>& panes, const QString& repositoryPath) {
     QList<Agent> out;
-    for (const AgentPane& p : panes)
-        if (p.runsAgent && !p.directory.isEmpty() && isWithin(p.directory, repositoryPath)) out << Agent{p.id, p.label};
+    for (const AgentPane& p : panes) {
+        if (!p.runsAgent || p.directory.isEmpty() || !isWithin(p.directory, repositoryPath)) continue;
+        if (!p.worktree.isEmpty() && !isWithin(repositoryPath, p.worktree)) continue;
+        out << Agent{p.id, p.label};
+    }
     return out;
 }
 

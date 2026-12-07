@@ -30,6 +30,17 @@ FocusScope {
     function foregroundProcess() { return "" }
     function openFind() {}
 
+    // Shows another worktree; false, staying on this one, with review comments
+    // unsent or one being written.
+    function retarget(root, followedPane) {
+        if (commentEditor.visible || rewindDialog.visible) return false
+        if (!changes.retarget(root, followedPane)) return false
+        cursor = -1
+        commentAnchor = -1
+        clearSelection()
+        return true
+    }
+
     signal openFile(string path)
     // The bar's close button: the grid removes this pane.
     signal closeRequested()
@@ -294,7 +305,7 @@ FocusScope {
             anchors.rightMargin: 12
             anchors.verticalCenter: parent.verticalCenter
             spacing: 8
-            // Open PR / PR #N, from the Git panel's model when it follows this
+            // Open PR / PR #N, from the Changes panel's model when it follows this
             // repository (focusing this pane makes it do so).
             BarButton {
                 readonly property bool ours: prModel.repositoryRoot.length > 0

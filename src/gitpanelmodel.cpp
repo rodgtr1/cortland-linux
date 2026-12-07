@@ -80,6 +80,7 @@ void GitPanelModel::connectToBackend() {
                 m_fallback.stop();
                 setLoading(false);
                 emit changed();
+                emit operationChanged();
             } else {
                 m_rootCache.clear();
                 emit changed();
@@ -163,10 +164,11 @@ void GitPanelModel::setLoading(bool loading) {
     emit loadingChanged();
 }
 
-void GitPanelModel::setOperation(const QString& op) {
-    if (op == m_operation) return;
-    m_operation = op;
-    emit operationChanged();
+void GitPanelModel::setOperation(const QString& root, const QString& op) {
+    if (op == m_operations.value(root)) return;
+    if (op.isEmpty()) m_operations.remove(root);
+    else m_operations.insert(root, op);
+    if (root == m_root) emit operationChanged();
 }
 
 void GitPanelModel::setPanelVisible(bool visible) {
@@ -182,7 +184,7 @@ void GitPanelModel::setPanelVisible(bool visible) {
     }
 }
 
-// --- following the focused pane ------------------------------------------------------------
+// --- following the selected worktree ---------------------------------------------------------
 
 void GitPanelModel::resolveDirectory(const QString& directory, bool bypassCache) {
     if (directory.isEmpty()) return;
@@ -221,6 +223,15 @@ void GitPanelModel::setDirectory(const QString& directory) {
     resolveDirectory(directory, /*bypassCache=*/false);
 }
 
+void GitPanelModel::showRepository(const QString& root) {
+    if (root.isEmpty()) return;
+    if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) return;
+    m_directory = root;
+    m_rootCache.insert(root, root);
+    ++m_resolveGeneration;  // a lookup still running must not move it away again
+    rootResolved(root, root);
+}
+
 void GitPanelModel::onPromptReturned(const QString& directory) {
     const QString target = directory.isEmpty() ? m_directory : directory;
     if (!target.isEmpty() && target != m_directory) m_directory = target;
@@ -242,6 +253,8 @@ void GitPanelModel::rootResolved(const QString& directory, const QString& root) 
     m_stale = false;
     m_watcher.stop();
     m_fallback.stop();
+    m_unsuppress.stop();
+    m_watcherSuppressed = m_pendingMutations.value(root) > 0;
     if (!root.isEmpty()) {
         m_watcher.watchStatus(root);
         m_fallback.start();
@@ -250,6 +263,7 @@ void GitPanelModel::rootResolved(const QString& directory, const QString& root) 
         setLoading(false);
     }
     emit changed();
+    emit operationChanged();
 }
 
 // --- refreshing ----------------------------------------------------------------------------
@@ -319,6 +333,7 @@ void GitPanelModel::applyState(const git::Result<git::RepositoryState>& result) 
         m_error.clear();
         m_watcher.stop();
         m_fallback.stop();
+        emit operationChanged();
     } else if (result.error.kind == git::Error::GitFailed) {
         // git ran and refused (the repository was just deleted): show it as
         // empty, as the Mac app does, rather than an error.
@@ -335,17 +350,20 @@ void GitPanelModel::applyState(const git::Result<git::RepositoryState>& result) 
 
 // --- changing the repository ---------------------------------------------------------------
 
-void GitPanelModel::beginMutation() {
-    ++m_pendingMutations;
+void GitPanelModel::beginMutation(const QString& root) {
+    ++m_pendingMutations[root];
+    if (root != m_root) return;
     m_watcherSuppressed = true;
     m_unsuppress.stop();
 }
 
-void GitPanelModel::endMutation() {
-    m_pendingMutations = std::max(0, m_pendingMutations - 1);
+void GitPanelModel::endMutation(const QString& root) {
+    const int left = std::max(0, m_pendingMutations.value(root) - 1);
+    if (left > 0) m_pendingMutations.insert(root, left);
+    else m_pendingMutations.remove(root);
     // The mutation's own trailing inotify events are swallowed for a moment;
     // the explicit refresh after it covers the change.
-    if (m_pendingMutations == 0) m_unsuppress.start();
+    if (left == 0 && root == m_root) m_unsuppress.start();
 }
 
 const git::StatusEntry* GitPanelModel::entry(const QString& path) const {
@@ -354,31 +372,28 @@ const git::StatusEntry* GitPanelModel::entry(const QString& path) const {
     return nullptr;
 }
 
-void GitPanelModel::runMutation(const QString& title, std::function<git::VoidResult()> work,
+void GitPanelModel::runMutation(const QString& root, const QString& title, std::function<git::VoidResult()> work,
                                 std::function<void()> onSuccess) {
-    if (m_root.isEmpty()) return;
+    if (root.isEmpty()) return;
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && !b->isConnected()) {
-        emit operationFinished(title, false, b->disconnectedMessage(title.toLower()));
+        emit operationFinished(title, false, b->disconnectedMessage(title.toLower()), root);
         return;
     }
-    beginMutation();
-    const QString root = m_root;
+    beginMutation(root);
     inBackground(this, std::move(work), [this, title, root, onSuccess](const git::VoidResult& r) {
-        endMutation();
+        endMutation(root);
+        // A failure is reported wherever the panel is by now.
+        if (!r.ok()) emit operationFinished(title, false, r.error.message(), root);
         if (root != m_root) return;
-        if (r.ok()) {
-            if (onSuccess) onSuccess();
-        } else {
-            emit operationFinished(title, false, r.error.message());
-        }
+        if (r.ok() && onSuccess) onSuccess();
         requestRefresh();
     });
 }
 
-void GitPanelModel::stage(const QString& path) {
+void GitPanelModel::stage(const QString& path, const QString& in) {
     const git::Service service = m_service;
-    const QString root = m_root;
-    runMutation(tr("Stage"), [service, root, path] { return service.stage(root, path); },
+    const QString root = in.isEmpty() ? m_root : in;
+    runMutation(root, tr("Stage"), [service, root, path] { return service.stage(root, path); },
                 [this, path] {
                     // Flip the row now; the confirming refresh may queue behind
                     // another and is the source of truth when it lands.
@@ -394,10 +409,10 @@ void GitPanelModel::stage(const QString& path) {
                 });
 }
 
-void GitPanelModel::unstage(const QString& path) {
+void GitPanelModel::unstage(const QString& path, const QString& in) {
     const git::Service service = m_service;
-    const QString root = m_root;
-    runMutation(tr("Unstage"), [service, root, path] { return service.unstage(root, path); },
+    const QString root = in.isEmpty() ? m_root : in;
+    runMutation(root, tr("Unstage"), [service, root, path] { return service.unstage(root, path); },
                 [this, path] {
                     for (git::StatusEntry& e : m_state.files) {
                         if (e.path != path) continue;
@@ -414,39 +429,51 @@ void GitPanelModel::unstage(const QString& path) {
 void GitPanelModel::stageAll() {
     const git::Service service = m_service;
     const QString root = m_root;
-    runMutation(tr("Stage"), [service, root] { return service.stageAll(root); });
+    runMutation(root, tr("Stage"), [service, root] { return service.stageAll(root); });
 }
 
 void GitPanelModel::unstageAll() {
     const git::Service service = m_service;
     const QString root = m_root;
-    runMutation(tr("Unstage"), [service, root] { return service.unstageAll(root); });
+    runMutation(root, tr("Unstage"), [service, root] { return service.unstageAll(root); });
 }
 
-void GitPanelModel::discard(const QString& path) {
-    const git::StatusEntry* e = entry(path);
-    if (!e) return;
+void GitPanelModel::discard(const QString& path, const QString& in) {
     const git::Service service = m_service;
-    const QString root = m_root;
-    const git::StatusEntry copy = *e;
-    runMutation(tr("Discard"), [service, root, copy] { return service.discard(root, copy); });
+    const QString root = in.isEmpty() ? m_root : in;
+    if (root == m_root) {
+        const git::StatusEntry* e = entry(path);
+        if (!e) return;
+        const git::StatusEntry copy = *e;
+        runMutation(root, tr("Discard"), [service, root, copy] { return service.discard(root, copy); });
+        return;
+    }
+    // Confirmed after the panel moved to another worktree: the entry is read
+    // from the one the question was about.
+    runMutation(root, tr("Discard"), [service, root, path] {
+        const git::Result<git::RepositoryState> state = service.repositoryState(root);
+        if (!state.ok()) return git::VoidResult::failure(state.error);
+        for (const git::StatusEntry& e : state->files)
+            if (e.path == path) return service.discard(root, e);
+        return git::succeeded();  // nothing left to discard
+    });
 }
 
 void GitPanelModel::runUserOperation(const QString& name, const QString& title,
                                      std::function<git::Result<QString>()> work, std::function<void()> onSuccess) {
-    if (m_root.isEmpty() || !m_operation.isEmpty()) return;
+    if (m_root.isEmpty() || !operation().isEmpty()) return;
+    const QString root = m_root;
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && !b->isConnected()) {
-        emit operationFinished(title, false, b->disconnectedMessage(title.toLower()));
+        emit operationFinished(title, false, b->disconnectedMessage(title.toLower()), root);
         return;
     }
-    setOperation(name);
-    beginMutation();
-    const QString root = m_root;
+    setOperation(root, name);
+    beginMutation(root);
     inBackground(this, std::move(work), [this, title, root, onSuccess](const git::Result<QString>& r) {
-        endMutation();
-        setOperation({});
+        endMutation(root);
+        setOperation(root, {});
         if (r.ok() && onSuccess) onSuccess();
-        emit operationFinished(title, r.ok(), displayOutput(r.ok() ? *r : r.error.message()));
+        emit operationFinished(title, r.ok(), displayOutput(r.ok() ? *r : r.error.message()), root);
         if (root == m_root) requestRefresh();
     });
 }
@@ -457,19 +484,19 @@ void GitPanelModel::commit(const QString& message) {
     const git::Service service = m_service;
     const QString root = m_root;
     runUserOperation("commit", tr("Commit"), [service, root, trimmed] { return service.commit(root, trimmed); },
-                     [this] { emit committed(); });
+                     [this, root] { emit committed(root); });
 }
 
 void GitPanelModel::generateCommitMessage() {
-    if (m_root.isEmpty() || !m_operation.isEmpty()) return;
-    setOperation("generate");
+    if (m_root.isEmpty() || !operation().isEmpty()) return;
     const QString root = m_root;
+    setOperation(root, "generate");
     const bool staged = stagedCount() > 0;
     inBackground(
         this, [root, staged] { return worktree::generateCommitMessage(root, staged); },
-        [this](const worktree::Result<QString>& r) {
-            setOperation({});
-            emit commitMessageGenerated(r.value.value_or(QString()), r.error);
+        [this, root](const worktree::Result<QString>& r) {
+            setOperation(root, {});
+            emit commitMessageGenerated(r.value.value_or(QString()), r.error, root);
         });
 }
 

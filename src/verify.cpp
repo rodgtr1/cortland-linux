@@ -120,6 +120,13 @@ QString mainRepository(const QString& root) {
     return gitdir.left(at);
 }
 
+QString repoFileRoot(const QString& root, const QString& repository) {
+    const QFileInfo own(repoFilePath(root));
+    // A dangling link is still the worktree's own.
+    if (own.exists() || own.isSymLink() || !QFileInfo::exists(repoFilePath(repository))) return root;
+    return repository;
+}
+
 // --- trust ---------------------------------------------------------------------------
 
 // --- provenance ----------------------------------------------------------------------
@@ -499,6 +506,7 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
 
     r.reason.clear();
     r.fromFile = false;
+    r.fileRoot = root;
     r.fileHash.clear();
     r.fileCommands.clear();
     if (m_env.isRemote && m_env.isRemote()) {
@@ -507,7 +515,8 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
         return r;
     }
     const Settings global = settingsFrom(m_env.globalTable ? m_env.globalTable() : QVariantMap{});
-    const RepoFile file = readRepoFile(root);
+    r.fileRoot = repoFileRoot(root, r.repository);
+    const RepoFile file = readRepoFile(r.fileRoot);
     r.settings = global;
     QString status;
     if (file.exists) {
@@ -536,7 +545,7 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
                             watcher->deleteLater();
                             checked(root, hash, watcher->result());
                         });
-                        watcher->setFuture(QtConcurrent::run([root] { return provenance(root); }));
+                        watcher->setFuture(QtConcurrent::run([from = r.fileRoot] { return provenance(from); }));
                     }
                 }
                 trusted = !checking && r.localHash == file.hash;
@@ -589,12 +598,20 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
         if (c.state == State::Passed) ++passed;
         if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
     }
+    QStringList runs;
+    for (const Command& c : r.settings.commands) runs << c.name;
+    const QString source = r.fromFile || r.status == "error" ? QStringLiteral("file")
+                           : runs.isEmpty()                  ? QString()
+                                                             : QStringLiteral("config");
     QString trigger = r.trigger == Trigger::Turn ? "turn" : r.trigger == Trigger::Control ? "control" : "manual";
     return {{QStringLiteral("root"), r.root},
             {QStringLiteral("status"), r.run ? QStringLiteral("running") : r.status},
             {QStringLiteral("reason"), r.reason},
             {QStringLiteral("commands"), r.fileCommands},
-            {QStringLiteral("file"), repoFilePath(r.root)},
+            {QStringLiteral("file"), repoFilePath(r.fileRoot)},
+            {QStringLiteral("runs"), runs},
+            {QStringLiteral("source"), source},
+            {QStringLiteral("inherited"), source == QLatin1String("file") && r.fileRoot != r.root},
             {QStringLiteral("checks"), checks},
             {QStringLiteral("running"), bool(r.run)},
             {QStringLiteral("stale"), !r.run && r.ranSeq >= 0 && r.ranSeq < r.changeSeq},
@@ -626,7 +643,7 @@ QVariantMap VerifyModel::prompt() {
         if (name.isEmpty()) name = r->repository;
         return {{QStringLiteral("root"), r->root},
                 {QStringLiteral("repoName"), name},
-                {QStringLiteral("file"), repoFilePath(r->root)},
+                {QStringLiteral("file"), repoFilePath(r->fileRoot)},
                 {QStringLiteral("commands"), r->fileCommands},
                 {QStringLiteral("remote"), r->remote},
                 {QStringLiteral("hash"), r->fileHash},
@@ -726,7 +743,7 @@ VerifyModel::Root* VerifyModel::answering(const QString& rootIn, const QString& 
     if (!r || r->run) return nullptr;
     // Decide only about what the dialog showed: if the file changed since,
     // show the new content instead.
-    const RepoFile now = readRepoFile(r->root);
+    const RepoFile now = readRepoFile(repoFileRoot(r->root, r->repository));
     if (hash.isEmpty() || now.hash != hash || r->fileHash != hash) {
         load(r->root);
         if (r->status == "checking") {

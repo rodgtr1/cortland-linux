@@ -16,7 +16,7 @@
 class QSocketNotifier;
 class WorkspaceBackend;
 
-// Which file events can change what the Git panel, the changes pane, or a
+// Which file events can change what the Changes panel, the changes pane, or a
 // pane's branch label read from git, and an inotify watcher that applies
 // those rules. Ported from the Mac app's GitWatchFilter and
 // RepositoryWatcher. The decisions are pure so they can be tested without a
@@ -76,7 +76,7 @@ public:
     explicit RepositoryWatcher(QObject* parent = nullptr, int debounceMs = 300, int minimumIntervalMs = 1000);
     ~RepositoryWatcher() override;
 
-    // For the Git panel and the changes pane: the whole working tree, minus
+    // For the Changes panel and the changes pane: the whole working tree, minus
     // ignored directories and git's object writes, plus a linked worktree's
     // git directory. Watching starts once the ignore list has loaded and the
     // tree has been walked, both off the GUI thread (`ready`), so a large

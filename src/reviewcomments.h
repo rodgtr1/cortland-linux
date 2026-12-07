@@ -71,6 +71,9 @@ struct AgentPane {
     QString label;
     QString directory;  // empty when unknown
     bool runsAgent = false;
+    // The linked worktree the pane is in, empty when it isn't in one: a
+    // worktree kept inside its repository's folder isn't part of that checkout.
+    QString worktree = {};
 };
 
 constexpr int kMaxQuotedLines = 8;

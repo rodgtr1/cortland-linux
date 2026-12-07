@@ -347,7 +347,7 @@ Dialog {
                             section: "sidebar"; key: "font_size"; fallback: 13
                             from: 10; to: 24; suffix: " pt"
                         }
-                        Help { text: qsTr("The text in the Files, Search, Git, Agents, and Worktrees panels, on top of the interface size. Rows grow to fit.") }
+                        Help { text: qsTr("The text in the Files, Search, Agents, and Changes panels, on top of the interface size. Rows grow to fit.") }
 
                         Heading { text: qsTr("Window opacity") }
                         SliderRow {
@@ -453,7 +453,7 @@ Dialog {
                             section: "shell"; key: "integration"; fallback: true
                             text: qsTr("Load Cortland's shell integration into bash and zsh")
                         }
-                        Help { text: qsTr("Reports each command, its exit status, and the directory, for failed-command marks, notifications, and the Files and Git panels. Applies to new panes.") }
+                        Help { text: qsTr("Reports each command, its exit status, and the directory, for failed-command marks, notifications, and the Files and Changes panels. Applies to new panes.") }
                     }
 
                     // --- Editor ---------------------------------------------------------------
@@ -466,7 +466,7 @@ Dialog {
                                       { value: "builtin", text: qsTr("Built-in editor") }]
                         }
                         Help { text: config.editorBuiltin
-                            ? qsTr("Files from the Files, Search, and Git panels, quick open, and Ctrl+click open in Cortland's editor, in a split beside the current pane.")
+                            ? qsTr("Files from the Files, Search, and Changes panels, quick open, and Ctrl+click open in Cortland's editor, in a split beside the current pane.")
                             : qsTr("Files open in $EDITOR (nvim when unset) in a new tab.") }
 
                         Heading { text: qsTr("Font family") }
@@ -593,7 +593,7 @@ Dialog {
                                       { value: "codex", text: qsTr("Codex CLI") },
                                       { value: "off", text: qsTr("Off") }]
                         }
-                        Help { text: qsTr("The Generate button in the Git panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The Claude and Codex CLIs run with their tools turned off; Gemini's file-reading tools can't be, so Automatic skips it.") }
+                        Help { text: qsTr("The Generate button in the Changes panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The Claude and Codex CLIs run with their tools turned off; Gemini's file-reading tools can't be, so Automatic skips it.") }
                         ModelChoice {
                             visible: ollama.available && (commitProvider.currentValue === "auto" || commitProvider.currentValue === "ollama")
                             Layout.topMargin: 6
@@ -704,7 +704,7 @@ Dialog {
                         Heading { Layout.topMargin: 12; text: qsTr("Sandbox (Linux)") }
                         Help {
                             visible: automation.sandboxAvailable
-                            text: qsTr("bwrap is installed. A sandboxed pane sees the system read-only, its repository or worktree read-write, and an empty home with only shell startup files and agent state: never ~/.ssh, ~/.aws, ~/.gnupg, or the rest of your home. Open one from the command palette (New Sandboxed Pane, New Sandboxed Tab) or the Worktrees panel.")
+                            text: qsTr("bwrap is installed. A sandboxed pane sees the system read-only, its repository or worktree read-write, and an empty home with only shell startup files and agent state: never ~/.ssh, ~/.aws, ~/.gnupg, or the rest of your home. Open one from the command palette (New Sandboxed Pane, New Sandboxed Tab) or a worktree's menu in the Changes panel.")
                         }
                         Help {
                             visible: !automation.sandboxAvailable

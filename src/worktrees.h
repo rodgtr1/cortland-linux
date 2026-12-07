@@ -9,7 +9,7 @@
 
 // Git worktrees for parallel agents (docs/protocol.md §3.12, §3.21–3.23).
 // The functions in `worktree` block on git and are meant to run off the main
-// thread; WorktreeModel runs them in the background for the Worktrees panel.
+// thread; WorktreeModel runs them in the background for the Changes panel.
 namespace worktree {
 
 struct Info {
@@ -93,7 +93,9 @@ QString removeMessage(const QString& name, const std::optional<StatusSummary>& s
 
 } // namespace worktree
 
-// The Worktrees panel's model.
+// The Changes panel's list of worktrees. Which of them is selected is
+// ChangesSelection's business; the operations here name the worktree and
+// repository they are for, since either may no longer be the one shown.
 class WorktreeModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString repositoryRoot READ repositoryRoot NOTIFY changed)
@@ -129,9 +131,13 @@ public:
     // `sandbox`: open it in a sandboxed tab; `network`: whether that keeps the
     // network.
     Q_INVOKABLE void create(const QString& branch, const QString& agent, bool sandbox = false, bool network = true);
-    Q_INVOKABLE void remove(const QString& branch, bool force);
-    Q_INVOKABLE void merge(const QString& branch);
-    Q_INVOKABLE void commitAndMerge(const QString& path, const QString& branch, const QString& message);
+    // `path` and `primary`: the worktree and its main checkout, as the list
+    // gave them when the question was asked.
+    Q_INVOKABLE void remove(const QString& path, const QString& branch, bool force, const QString& primary);
+    // Merges into `target`, the branch of the checkout at `primary`.
+    Q_INVOKABLE void merge(const QString& path, const QString& branch, const QString& primary, const QString& target);
+    Q_INVOKABLE void commitAndMerge(const QString& path, const QString& branch, const QString& message,
+                                    const QString& primary, const QString& target);
     Q_INVOKABLE void generateCommitMessage(const QString& path);
     Q_INVOKABLE void prune();
     // A fresh status read for the Remove dialog (the row's is from the
@@ -155,6 +161,8 @@ signals:
     void mergeChecked(const QVariantMap& check);
     void removeChecked(const QVariantMap& check);
     // A merge landed; the panel offers to remove the worktree.
+    // The worktree at `path` is gone.
+    void removed(const QString& path, const QString& primary);
     void mergeSucceeded(const QString& branch, const QString& path);
     // A worktree to open in a tab, running `command` when it isn't empty.
     void openRequested(const QString& path, const QString& command, bool sandbox, bool network);
@@ -165,15 +173,16 @@ private:
     // `root` is the repository the message is about; the message is
     // dropped once the panel shows a different repository.
     void setMessage(const QString& m, const QString& root, const QString& kind = {}, const QString& detail = {});
-    // The primary checkout's branch from the last refresh, for messages.
-    QString targetName() const;
-    QString pathOf(const QString& branch) const;
+    // The primary checkout's path: what a message's repository is known by,
+    // so it stays up while the panel moves between worktrees.
+    QString primaryPath() const;
     void connectToBackend();
 
     QString m_directory;
     QString m_root;
     QVariantList m_items;
     int m_busy = 0;
+    int m_refreshGeneration = 0;
     QString m_message;
     QString m_messageRoot;
     QString m_messageDetail;

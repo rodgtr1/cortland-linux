@@ -64,16 +64,19 @@ and building from source.
   Cortland runs them after each agent turn that changes files, shows the
   results with the diff, and can hand failures back to the agent. See
   [Checks](#checks).
-- **Pull requests.** Open a PR from the Git panel or the changes pane, watch
+- **Pull requests.** Open a PR from the Changes panel or the changes pane, watch
   its CI checks, and send failing logs or review comments back to the agent.
   Uses your `gh` login; see [Pull requests](#pull-requests).
 - **Continue in Fresh Session** (right-click a tab): the agent writes a
   handoff file, and a new tab starts a fresh session of the same CLI that
   picks up from it. The original tab is left alone.
-- **Worktrees.** Open a branch as a worktree in a new pane, see each one's
-  agent and changes, then merge and remove it from the Worktrees panel. A
-  commit message can be drafted locally with Ollama, or by the Claude or Codex
-  CLI.
+- **Worktrees and git in one panel.** The Changes panel (Ctrl+Shift+G) lists
+  the repository's worktrees with each one's agent, changed files, checks and
+  PR. It shows the focused pane's; click another to see its files, stage,
+  commit, push and pull there, and double-click to go to its pane. **+** opens
+  a branch as a new worktree, and **Finish** opens its PR, merges it, or
+  removes it. A commit message can be drafted locally with Ollama, or by the
+  Claude or Codex CLI.
 - **Sandboxed panes.** A pane can run in a bubblewrap sandbox: read-write in
   its repository or worktree, read-only system, and an empty home without
   `~/.ssh`, `~/.aws`, or the rest of your files. It can also run offline.
@@ -181,9 +184,11 @@ commands = [
 ]
 ```
 
+- **Worktrees** without a `verify.toml` of their own use the main checkout's,
+  so a git-ignored one covers them all. The commands run in the worktree.
 - **After every turn that changes files**, Cortland runs them one after
   another in the repository (or worktree) root and shows each result: in the
-  changes pane, under Checks in the Git panel, and on the agent's row in the
+  changes pane, under Checks in the Changes panel, and on the agent's row in the
   Agents panel. Click a check to read its output. When everything passes it
   folds to one green line.
 - **Send failures to agent** sends each failed command with its exit code and
@@ -203,11 +208,12 @@ don't run checks.
 ## Pull requests
 
 Cortland works with GitHub through the GitHub CLI, so there's nothing to log
-in to: install `gh` and run `gh auth login` once. Without it, the Git panel
+in to: install `gh` and run `gh auth login` once. Without it, the Changes panel
 says so and nothing else changes.
 
-- **Open a PR.** On a branch other than the default, the Git panel's Pull
-  request section (and the changes pane's header) has **Open PR…**. The title
+- **Open a PR.** On a branch other than the default, the Changes panel's Pull
+  request section (and a worktree's **Finish** menu, and the changes pane's
+  header) has **Open PR…**. The title
   comes from your last commit and the description lists the branch's commits;
   tick **Draft** if it isn't ready. A branch that hasn't been pushed is pushed
   first. A PR opened anywhere else shows up too.
@@ -444,7 +450,7 @@ includes starting programs, so keep those devices locked. `docs/protocol.md`
   core (MIT).
 - [tree-sitter](https://tree-sitter.github.io) and the grammars for Swift, Go,
   Rust, Python, TypeScript, and Markdown, at the revisions the Mac app pins.
-- The Git icon in the rail is "source-control" from
+- The Changes icon in the rail is "source-control" from
   [VS Code's Codicons](https://github.com/microsoft/vscode-codicons), by
   Microsoft, licensed under
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

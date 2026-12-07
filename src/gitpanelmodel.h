@@ -9,8 +9,8 @@
 #include <QTimer>
 #include <QVariantList>
 
-// The Git panel's model, ported from the Mac app's GitStatusModel: the
-// repository of the focused pane, refreshed on a worker thread when the
+// The model behind the Changes panel's files and commit box, ported from the
+// Mac app's GitStatusModel: the selected worktree (ChangesSelection), refreshed on a worker thread when the
 // repository watcher fires (and every 30 seconds as a fallback), and the
 // panel's stage, unstage, discard, commit, pull, push, and fetch.
 //
@@ -19,6 +19,10 @@
 // watcher tick only marks the model stale, and showing the panel refreshes
 // once. The panel's own git writes refresh explicitly when they finish, so the
 // watcher events they cause are ignored until a short settle time after.
+//
+// The selected worktree can change while an operation runs or a dialog is
+// open. Every operation therefore keeps the root it was started for: it runs
+// there, its `operation` shows only there, and its signals carry that root.
 class GitPanelModel : public QObject {
     Q_OBJECT
     // Empty when the focused pane is not in a repository.
@@ -40,7 +44,7 @@ class GitPanelModel : public QObject {
     Q_PROPERTY(bool clean READ clean NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     // The long-running operation in progress ("commit", "pull", "push",
-    // "fetch"), or empty.
+    // "fetch", "generate") in the shown repository, or empty.
     Q_PROPERTY(QString operation READ operation NOTIFY operationChanged)
     // A failed refresh, as a sentence; the last good file list stays shown.
     Q_PROPERTY(QString error READ error NOTIFY changed)
@@ -61,7 +65,7 @@ public:
     int stagedCount() const;
     bool clean() const { return m_state.files.isEmpty(); }
     bool loading() const { return m_loading; }
-    QString operation() const { return m_operation; }
+    QString operation() const { return m_operations.value(m_root); }
     QString error() const { return m_error; }
     QString gitMissingMessage() const;
     bool panelVisible() const { return m_panelVisible; }
@@ -71,6 +75,10 @@ public:
     // Follows the repository containing `directory` (the focused pane's
     // working directory). Moving within the same repository does nothing.
     Q_INVOKABLE void setDirectory(const QString& directory);
+    // Shows the checkout whose top folder is `root` (a worktree's path, as git
+    // lists it) at once: nothing is left showing, or acting on, the last one
+    // while a lookup runs.
+    Q_INVOKABLE void showRepository(const QString& root);
     // Called when the focused pane returns to its shell prompt (OSC 133;A/D).
     // Re-checks remote git availability when missing, and re-resolves the
     // repository root without cache so `git init` or `cd` into a different
@@ -78,11 +86,13 @@ public:
     Q_INVOKABLE void onPromptReturned(const QString& directory = {});
     Q_INVOKABLE void refresh();
 
-    Q_INVOKABLE void stage(const QString& path);
-    Q_INVOKABLE void unstage(const QString& path);
+    // `root`: the checkout a menu or dialog was opened for, when that may no
+    // longer be the one shown; empty for the one shown.
+    Q_INVOKABLE void stage(const QString& path, const QString& root = {});
+    Q_INVOKABLE void unstage(const QString& path, const QString& root = {});
     Q_INVOKABLE void stageAll();
     Q_INVOKABLE void unstageAll();
-    Q_INVOKABLE void discard(const QString& path);
+    Q_INVOKABLE void discard(const QString& path, const QString& root = {});
     // Trimmed; one that is then empty fails with the service's message.
     Q_INVOKABLE void commit(const QString& message);
     Q_INVOKABLE void generateCommitMessage();
@@ -110,11 +120,12 @@ signals:
     // A user operation (or a failed stage, unstage, or discard) finished.
     // `title` is "Commit", "Pull", "Push", "Fetch", "Stage", "Unstage", or
     // "Discard"; `output` is git's output on success, its error otherwise.
-    void operationFinished(const QString& title, bool success, const QString& output);
+    // `root` is the checkout it ran in, here and below.
+    void operationFinished(const QString& title, bool success, const QString& output, const QString& root);
     // A commit succeeded, so the panel can clear its message box.
-    void committed();
+    void committed(const QString& root);
     // Commit message generation finished (`message` empty on failure).
-    void commitMessageGenerated(const QString& message, const QString& error);
+    void commitMessageGenerated(const QString& message, const QString& error, const QString& root);
 
 private:
     void resolveDirectory(const QString& directory, bool bypassCache);
@@ -122,15 +133,15 @@ private:
     void watcherFired();
     void requestRefresh();
     void applyState(const git::Result<git::RepositoryState>& result);
-    void beginMutation();
-    void endMutation();
-    void runMutation(const QString& title, std::function<git::VoidResult()> work,
+    void beginMutation(const QString& root);
+    void endMutation(const QString& root);
+    void runMutation(const QString& root, const QString& title, std::function<git::VoidResult()> work,
                      std::function<void()> onSuccess = {});
     void runUserOperation(const QString& name, const QString& title,
                           std::function<git::Result<QString>()> work, std::function<void()> onSuccess = {});
     const git::StatusEntry* entry(const QString& path) const;
     void setLoading(bool loading);
-    void setOperation(const QString& op);
+    void setOperation(const QString& root, const QString& op);
     void connectToBackend();
 
     git::Service m_service;
@@ -142,7 +153,7 @@ private:
     git::RepositoryState m_state;
     QString m_error;
     bool m_loading = false;
-    QString m_operation;
+    QHash<QString, QString> m_operations;  // by root
 
     int m_generation = 0;
     bool m_inFlight = false;
@@ -150,7 +161,7 @@ private:
     bool m_panelVisible = false;
     bool m_stale = false;
 
-    int m_pendingMutations = 0;
+    QHash<QString, int> m_pendingMutations;  // by root
     bool m_watcherSuppressed = false;
     QTimer m_unsuppress;
     QTimer m_fallback;

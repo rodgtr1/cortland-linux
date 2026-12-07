@@ -230,7 +230,7 @@ font_size = 13
 #   in the Files panel.
 show_hidden_files = false
 # file_open_mode: "terminal" | "builtin". Where files from the Files, Search,
-#   and Git panels, quick open, and Ctrl+click open: $EDITOR in a new tab, or
+#   and Changes panels, quick open, and Ctrl+click open: $EDITOR in a new tab, or
 #   Cortland's own editor in a split beside the current pane.
 file_open_mode = "terminal"
 # font_family: the built-in editor's font. Empty uses the terminal's font.
@@ -310,7 +310,7 @@ env = []
 #   allow_network = true
 
 [commit_message]
-# The Generate button in the Git panel and the Merge dialog. provider:
+# The Generate button in the Changes panel and the Merge dialog. provider:
 #   "auto" (Ollama if it has a model, then the Claude and Codex CLIs)
 #   | "ollama" | "claude" | "gemini" | "codex" | "off". Everything but Ollama
 #   sends the diff (up to 10,000 characters) to that provider. Gemini only

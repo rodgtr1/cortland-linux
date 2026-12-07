@@ -567,10 +567,28 @@ void PullRequestModel::setFocusedPane(const QString& paneId) {
     emit changed();
 }
 
-void PullRequestModel::setOperation(const QString& op) {
-    if (op == m_operation) return;
-    m_operation = op;
+void PullRequestModel::setOperation(const QString& root, const QString& op) {
+    if (op == m_operations.value(root)) return;
+    if (op.isEmpty()) m_operations.remove(root);
+    else m_operations.insert(root, op);
     emit changed();
+}
+
+QVariantMap PullRequestModel::known() const {
+    QVariantMap out;
+    for (auto it = m_known.cbegin(); it != m_known.cend(); ++it)
+        if (it->snapshot.pr)
+            out.insert(it.key(), QVariantMap{{"number", it->snapshot.pr->number}, {"branch", it->branch}});
+    return out;
+}
+
+void PullRequestModel::remember() {
+    if (!m_root.isEmpty()) m_known.insert(m_root, Known{m_branch, m_snapshot, m_repo, m_lastRefresh});
+}
+
+void PullRequestModel::invalidate(const QString& root) {
+    if (const auto it = m_known.find(root); it != m_known.end()) it->fetched.invalidate();
+    if (root == m_root) refresh();
 }
 
 void PullRequestModel::setRepository(const QString& root, const QString& branch) {
@@ -590,8 +608,19 @@ void PullRequestModel::setRepository(const QString& root, const QString& branch)
     m_pollMs = kPollMs;
     m_lastRefresh.invalidate();
     m_stale = true;
+    // A worktree seen before shows what it showed then, and fetches again
+    // only when that is old.
+    const auto known = m_known.constFind(root);
+    if (known != m_known.constEnd() && known->branch == branch && !branch.isEmpty()) {
+        m_snapshot = known->snapshot;
+        m_repo = known->repo;
+        m_repoRoot = known->repo ? root : QString();
+        m_lastRefresh = known->fetched;
+        m_stale = !m_lastRefresh.isValid();
+        schedulePoll(pending());
+    }
     emit changed();
-    if (m_panelVisible) refresh();
+    if (m_panelVisible) ensureFresh();
 }
 
 void PullRequestModel::ensureFresh() {
@@ -642,6 +671,7 @@ void PullRequestModel::applySnapshot(const gh::Snapshot& s) {
     }
     m_snapshot = s;
     m_lastRefresh.start();
+    if (s.availability == gh::Availability::Ready && s.error.isEmpty()) remember();
     schedulePoll(previousPending);
     emit changed();
 }
@@ -667,69 +697,76 @@ void PullRequestModel::openInBrowser() {
 }
 
 void PullRequestModel::prepareCreate() {
-    if (m_root.isEmpty() || !m_operation.isEmpty()) return;
-    setOperation("prepare");
+    if (m_root.isEmpty() || !operation().isEmpty()) return;
+    setOperation(m_root, "prepare");
     const QString root = m_root, base = defaultBranch(), branch = m_branch;
     inBackground(
         this, [root, base, branch] { return gh::draftFor(root, base, branch); },
-        [this](const gh::Draft& d) {
-            setOperation({});
-            emit createDraftReady(d.title, d.body);
+        [this, root](const gh::Draft& d) {
+            setOperation(root, {});
+            emit createDraftReady(d.title, d.body, root);
         });
 }
 
-void PullRequestModel::create(const QString& title, const QString& body, bool draft) {
-    if (m_root.isEmpty() || !m_operation.isEmpty()) return;
-    if (title.trimmed().isEmpty()) {
-        emit createFailed(tr("A pull request needs a title."));
+void PullRequestModel::create(const QString& title, const QString& body, bool draft, const QString& in,
+                              const QString& into) {
+    const QString root = in.isEmpty() ? m_root : in;
+    const QString base = in.isEmpty() ? defaultBranch() : into;
+    if (root.isEmpty()) return;
+    if (const QString op = m_operations.value(root); !op.isEmpty()) {
+        // The dialog waits for an answer.
+        if (op != QLatin1String("create")) emit createFailed(tr("Still busy with this branch. Try again in a moment."), root);
         return;
     }
-    setOperation("create");
-    const QString root = m_root, base = defaultBranch();
+    if (title.trimmed().isEmpty()) {
+        emit createFailed(tr("A pull request needs a title."), root);
+        return;
+    }
+    setOperation(root, "create");
     const QString t = title.trimmed();
     inBackground(
         this, [root, base, t, body, draft] { return gh::createPullRequest(root, base, t, body, draft); },
         [this, root](const gh::CreateResult& r) {
-            setOperation({});
-            if (r.error.isEmpty()) emit created(r.url);
-            else emit createFailed(r.error);
-            if (root == m_root) {
-                m_stale = true;
-                refresh();
-            }
+            setOperation(root, {});
+            if (r.error.isEmpty()) emit created(r.url, root);
+            else emit createFailed(r.error, root);
+            if (root == m_root) m_stale = true;
+            invalidate(root);
         });
 }
 
-void PullRequestModel::deliver(const QString& text, const QString& what) {
+// To an agent in `root`, the worktree the prompt is about, even when another
+// is shown by now.
+void PullRequestModel::deliver(const QString& root, const QString& text, const QString& what) {
     const QList<reviewcomments::AgentPane> panes = m_env.agentPanes ? m_env.agentPanes() : QList<reviewcomments::AgentPane>{};
-    const QString target = gh::pickAgentPane(panes, m_root, m_focusedPane);
+    const QString target = gh::pickAgentPane(panes, root, m_focusedPane);
     if (!target.isEmpty() && m_env.sendToAgent && m_env.sendToAgent(target, text)) {
         QString label;
         for (const auto& p : panes)
             if (p.id == target) label = p.label;
-        emit handedOff(tr("Sent %1 to %2.").arg(what, label.isEmpty() ? tr("the agent") : label));
+        emit handedOff(tr("Sent %1 to %2.").arg(what, label.isEmpty() ? tr("the agent") : label), root);
         return;
     }
     if (m_env.copyToClipboard) m_env.copyToClipboard(text);
-    emit handedOff(tr("No agent is running in this repository, so %1 were copied to the clipboard.").arg(what));
+    emit handedOff(tr("No agent is running in this repository, so %1 were copied to the clipboard.").arg(what), root);
 }
 
 void PullRequestModel::sendFailuresToAgent() {
-    if (!m_snapshot.pr || failed() == 0 || !m_operation.isEmpty()) return;
-    setOperation("failures");
+    if (!m_snapshot.pr || failed() == 0 || !operation().isEmpty()) return;
+    setOperation(m_root, "failures");
     const QString root = m_root;
     const gh::PullRequest pr = *m_snapshot.pr;
     inBackground(
         this, [root, pr] { return gh::fetchFailurePrompt(root, pr); },
         [this, root](const QString& prompt) {
-            setOperation({});
-            if (root == m_root) deliver(prompt, tr("the CI failures"));
+            setOperation(root, {});
+            deliver(root, prompt, tr("the CI failures"));
         });
 }
 
 void PullRequestModel::sendReviewCommentsToAgent() {
-    if (!m_snapshot.pr || !m_operation.isEmpty()) return;
-    setOperation("reviews");
+    if (!m_snapshot.pr || !operation().isEmpty()) return;
+    setOperation(m_root, "reviews");
     const QString root = m_root;
     const gh::PullRequest pr = *m_snapshot.pr;
     inBackground(
@@ -740,10 +777,9 @@ void PullRequestModel::sendReviewCommentsToAgent() {
             return std::pair{prompt, error};
         },
         [this, root](const std::pair<QString, QString>& r) {
-            setOperation({});
-            if (root != m_root) return;
-            if (!r.second.isEmpty()) emit handedOff(r.second);
-            else if (r.first.isEmpty()) emit handedOff(tr("This pull request has no review comments yet."));
-            else deliver(r.first, tr("the review comments"));
+            setOperation(root, {});
+            if (!r.second.isEmpty()) emit handedOff(r.second, root);
+            else if (r.first.isEmpty()) emit handedOff(tr("This pull request has no review comments yet."), root);
+            else deliver(root, r.first, tr("the review comments"));
         });
 }

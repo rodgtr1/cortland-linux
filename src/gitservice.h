@@ -10,7 +10,7 @@
 #include <functional>
 #include <optional>
 
-// The git engine behind the Git panel and the changes pane, ported from the
+// The git engine behind the Changes panel and the changes pane, ported from the
 // Mac app's GitService and GitStatusModel. Everything here blocks on git and is
 // meant to run on a worker thread: each call takes the repository root
 // explicitly and nothing is shared between calls, so two threads can use the
@@ -115,7 +115,7 @@ QChar statusChar(FileStatus s);
 // "Modified", "Added", ..., "Conflict" for Unmerged, "" for Unmodified.
 QString displayName(FileStatus s);
 
-// One row of `git status --porcelain`, with the Git panel's derived state.
+// One row of `git status --porcelain`, with the Changes panel's derived state.
 struct StatusEntry {
     QString path;          // destination of a rename or copy; untracked dirs end in '/'
     QChar staged = ' ';    // X: index vs HEAD
@@ -174,7 +174,7 @@ struct Upstream {
     int behind = 0;
 };
 
-// Everything the Git panel shows for one refresh.
+// Everything the Changes panel shows for one refresh.
 struct RepositoryState {
     QString repositoryRoot;
     QString branch;                  // "(abc1234)" when detached
@@ -231,7 +231,7 @@ public:
     Result<std::optional<QString>> defaultBranch(const QString& root) const;
     // `git diff --name-status <base>...HEAD`.
     Result<QList<BranchDiffEntry>> changedFilesAgainstDefaultBranch(const QString& root, const QString& base) const;
-    // One Git panel refresh: status, branch, upstream, and the branch diff.
+    // One Changes panel refresh: status, branch, upstream, and the branch diff.
     Result<RepositoryState> repositoryState(const QString& root) const;
 
     // Diffs. Every patch is pinned to the format the parsers read (no color,

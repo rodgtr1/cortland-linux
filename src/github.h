@@ -6,12 +6,14 @@
 #include <QByteArray>
 #include <QDateTime>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
+#include <QVariantMap>
 #include <functional>
 #include <optional>
 
@@ -177,14 +179,17 @@ QString fetchReviewPrompt(const QString& root, const PullRequest& pr, QString* e
 
 } // namespace gh
 
-// The Git panel's Pull request section (and the changes pane's PR button):
-// the PR for the focused repository's branch, its checks, and handing CI
+// The Changes panel's PR section (and the changes pane's PR button): the PR
+// for the selected worktree's branch, its checks, and handing CI
 // failures or review comments to an agent.
 //
 // One `gh pr view --json` per refresh. It refreshes when the repository or
 // branch changes while the panel shows, when the panel is shown, after a
 // push or commit, and when the window regains focus; it polls only while
 // checks are pending and the panel is visible (30 s, backing off to 2 min).
+// What it learned about a worktree is kept, so going back to one shows its PR
+// at once. An operation keeps the worktree it was started for, whatever is
+// shown when it finishes; its signals carry that root.
 class PullRequestModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString repositoryRoot READ repositoryRoot NOTIFY changed)
@@ -210,6 +215,8 @@ class PullRequestModel : public QObject {
     Q_PROPERTY(int pending READ pending NOTIFY changed)
     // [{name, state ("passed"/"failed"/"pending"/"skipped"), url}]
     Q_PROPERTY(QVariantList checks READ checks NOTIFY changed)
+    // {worktree root: {number, branch}} for the pull requests seen so far.
+    Q_PROPERTY(QVariantMap known READ known NOTIFY changed)
     Q_PROPERTY(bool panelVisible READ panelVisible WRITE setPanelVisible NOTIFY changed)
     // The window's active pane, preferred when handing a prompt to an agent.
     Q_PROPERTY(QString focusedPane READ focusedPane WRITE setFocusedPane NOTIFY changed)
@@ -230,7 +237,7 @@ public:
     QString hint() const;
     QString error() const { return m_snapshot.error; }
     bool loading() const { return m_inFlight; }
-    QString operation() const { return m_operation; }
+    QString operation() const { return m_operations.value(m_root); }
     QString defaultBranch() const { return m_repo ? m_repo->defaultBranch : QString(); }
     int number() const { return m_snapshot.pr ? m_snapshot.pr->number : 0; }
     QString title() const { return m_snapshot.pr ? m_snapshot.pr->title : QString(); }
@@ -241,6 +248,7 @@ public:
     int failed() const { return m_snapshot.pr ? m_snapshot.pr->count(gh::CheckState::Failed) : 0; }
     int pending() const { return m_snapshot.pr ? m_snapshot.pr->count(gh::CheckState::Pending) : 0; }
     QVariantList checks() const;
+    QVariantMap known() const;
     bool panelVisible() const { return m_panelVisible; }
     void setPanelVisible(bool visible);
     QString focusedPane() const { return m_focusedPane; }
@@ -248,9 +256,12 @@ public:
     int pollIntervalMs() const { return m_pollMs; }
     bool polling() const { return m_poll.isActive(); }
 
-    // Follows the Git panel's repository and branch. A change refreshes when
+    // Follows the Changes panel's repository and branch. A change refreshes when
     // the panel shows, else marks the model stale.
     Q_INVOKABLE void setRepository(const QString& root, const QString& branch);
+    // `root`'s pull request may have changed (a push there): fetched again now
+    // if it is the one shown, else when it next is.
+    void invalidate(const QString& root);
     // Refreshes now; also re-checks gh's install and login.
     Q_INVOKABLE void refresh();
     // Refreshes when stale or older than a minute (the changes pane calls
@@ -259,7 +270,10 @@ public:
     Q_INVOKABLE void openInBrowser();
     // Builds the Open PR dialog's title and body; createDraftReady answers.
     Q_INVOKABLE void prepareCreate();
-    Q_INVOKABLE void create(const QString& title, const QString& body, bool draft);
+    // `root` and `base`: the worktree and default branch the dialog was opened
+    // for; empty for the ones shown.
+    Q_INVOKABLE void create(const QString& title, const QString& body, bool draft, const QString& root = {},
+                            const QString& base = {});
     Q_INVOKABLE void sendFailuresToAgent();
     Q_INVOKABLE void sendReviewCommentsToAgent();
 
@@ -271,17 +285,18 @@ signals:
     void changed();
     // A refresh landed (tests wait on it).
     void refreshed();
-    void createDraftReady(const QString& title, const QString& body);
-    void created(const QString& url);
-    void createFailed(const QString& error);
+    void createDraftReady(const QString& title, const QString& body, const QString& root);
+    void created(const QString& url, const QString& root);
+    void createFailed(const QString& error, const QString& root);
     // A prompt went to an agent or the clipboard; `note` says which.
-    void handedOff(const QString& note);
+    void handedOff(const QString& note, const QString& root);
 
 private:
     void applySnapshot(const gh::Snapshot& s);
     void schedulePoll(int previousPending);
-    void deliver(const QString& text, const QString& what);
-    void setOperation(const QString& op);
+    void deliver(const QString& root, const QString& text, const QString& what);
+    void setOperation(const QString& root, const QString& op);
+    void remember();
     bool hiddenByBackend() const;
 
     Environment m_env;
@@ -294,7 +309,14 @@ private:
     bool m_againWhenDone = false;
     bool m_recheckAvailability = true;
     int m_generation = 0;
-    QString m_operation;
+    QHash<QString, QString> m_operations;  // by root
+    struct Known {
+        QString branch;
+        gh::Snapshot snapshot;
+        std::optional<gh::RepoInfo> repo;
+        QElapsedTimer fetched;
+    };
+    QHash<QString, Known> m_known;  // by root
     gh::Availability m_availability = gh::Availability::Unknown;
     std::optional<gh::RepoInfo> m_repo;
     QString m_repoRoot;  // the root m_repo belongs to

@@ -5,7 +5,7 @@ import QtQuick.Controls
 // chip with a glyph, the name and how long it took, so a row of them reads as
 // results rather than as choices. Green passed, red failed or timed out, amber
 // running (its dot pulses), neutral waiting or stopped. Used by the changes
-// pane's Checks row and the Git panel's Checks section.
+// pane's Checks row and the Changes panel's Checks section.
 Rectangle {
     id: pill
 

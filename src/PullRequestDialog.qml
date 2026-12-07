@@ -4,23 +4,31 @@ import QtQuick.Controls.Material
 
 // Open PR: title and body prefilled from the branch's commits, a Draft box,
 // and Create, which pushes the branch when needed and runs `gh pr create`
-// (prModel). Shared by the Git panel and the changes pane.
+// (prModel). Shared by the Changes panel and the changes pane. It stays on the
+// worktree it was opened for, whichever is selected since.
 ThemedDialog {
     id: dialog
     parent: Overlay.overlay
     anchors.centerIn: parent
     modal: true
     implicitWidth: Math.min(560, (parent ? parent.width : 600) - 80)
-    title: prModel.defaultBranch.length > 0
-           ? qsTr("Open pull request into %1").arg(prModel.defaultBranch)
+    title: base.length > 0
+           ? qsTr("Open pull request into %1").arg(base)
            : qsTr("Open pull request")
 
+    property string root: ""
+    property string branch: ""
+    property string base: ""
     property string failure: ""
     property bool waitingForDraft: false
-    readonly property bool busy: prModel.operation === "create"
+    property bool busy: false
 
     function ask() {
+        root = prModel.repositoryRoot
+        branch = prModel.branch
+        base = prModel.defaultBranch
         failure = ""
+        busy = false
         titleField.text = ""
         bodyField.text = ""
         draftBox.checked = false
@@ -32,21 +40,29 @@ ThemedDialog {
 
     Connections {
         target: prModel
-        function onCreateDraftReady(title, body) {
-            if (!dialog.waitingForDraft) return
+        function onCreateDraftReady(title, body, root) {
+            if (!dialog.waitingForDraft || root !== dialog.root) return
             dialog.waitingForDraft = false
             if (titleField.text.length === 0) titleField.text = title
             if (bodyField.text.length === 0) bodyField.text = body
         }
-        function onCreated(url) { dialog.close() }
-        function onCreateFailed(error) { dialog.failure = error }
+        function onCreated(url, root) {
+            if (root !== dialog.root || !dialog.busy) return
+            dialog.busy = false
+            dialog.close()
+        }
+        function onCreateFailed(error, root) {
+            if (root !== dialog.root || !dialog.busy) return
+            dialog.busy = false
+            dialog.failure = error
+        }
     }
 
     Column {
         width: dialog.availableWidth
         spacing: 8
         Label {
-            text: qsTr("Branch %1").arg(prModel.branch)
+            text: qsTr("Branch %1").arg(dialog.branch)
             color: appTheme.overlay0
             font.pixelSize: 12
         }
@@ -100,7 +116,11 @@ ThemedDialog {
             flat: true
             enabled: !dialog.busy && titleField.text.trim().length > 0
             // Not AcceptRole: the dialog stays open until gh answers.
-            onClicked: { dialog.failure = ""; prModel.create(titleField.text, bodyField.text, draftBox.checked) }
+            onClicked: {
+                dialog.failure = ""
+                dialog.busy = true
+                prModel.create(titleField.text, bodyField.text, draftBox.checked, dialog.root, dialog.base)
+            }
         }
     }
 }

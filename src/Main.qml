@@ -642,7 +642,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+,"; context: Qt.ApplicationShortcut; onActivated: preferences.open() }
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
-    Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("git") }
+    Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("changes") }
     Shortcut { sequence: "Ctrl+Shift+E"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("files"); if (win.sidebarVisible) sidebar.focusPanel() } }
     // Search always shows and focuses its field: the shortcut is how you search again.
     Shortcut {
@@ -906,6 +906,7 @@ ApplicationWindow {
                 Layout.preferredWidth: win.sidebarWidth
                 Layout.fillHeight: true
                 panel: win.sidebarPanel
+                paneId: win.currentGrid ? win.currentGrid.activePane : ""
                 directory: win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView.workingDirectory : ""
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
                 onOpenFile: (path, line, term) => win.openInEditor(path, line, 0, term)
@@ -1099,7 +1100,6 @@ ApplicationWindow {
             folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
             git: '<circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="9" r="2.2"/><path d="M6 8.2v7.6M18 11.2c0 3.5-3 4.3-9.8 5.6"/>',
             sparkle: '<path d="M10 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z"/>',
-            tree: '<circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/><path d="M6 7.2V9a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7.2M12 12v4.8"/>',
             refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
             diff: '<path d="M12 4v8M8 8h8M8 18h8"/>',
             zoomIn: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2M11 8v6M8 11h6"/>',
@@ -1146,10 +1146,9 @@ ApplicationWindow {
             { title: qsTr("Preferences"), shortcut: "Ctrl+,", icon: icon.gear, run: () => preferences.open() },
             { title: qsTr("Keyboard Shortcuts"), shortcut: "Ctrl+Shift+K", icon: icon.config, run: () => shortcutsOverlay.open() },
             { title: qsTr("Show Files Panel"), shortcut: "Ctrl+Shift+E", icon: icon.folder, run: () => win.showPanel("files") },
-            { title: qsTr("Show Git Panel"), shortcut: "Ctrl+Shift+G", icon: icon.git, run: () => win.showPanel("git") },
+            { title: qsTr("Show Changes Panel"), shortcut: "Ctrl+Shift+G", icon: icon.git, run: () => win.showPanel("changes") },
             { title: qsTr("Show Search Panel"), shortcut: "Ctrl+Shift+Alt+F", icon: icon.find, run: () => win.showPanel("search") },
             { title: qsTr("Show Agents Panel"), shortcut: "Ctrl+Shift+A", icon: icon.sparkle, run: () => win.showPanel("agents") },
-            { title: qsTr("Show Worktrees Panel"), shortcut: "", icon: icon.tree, run: () => win.showPanel("worktrees") },
             { title: qsTr("Refresh File Tree"), shortcut: "", icon: icon.refresh, run: () => fileTree.refresh() },
             { title: qsTr("Show Uncommitted Changes"), shortcut: "", icon: icon.diff,
               run: () => { if (gitModel.repositoryRoot.length > 0) win.openChanges(gitModel.repositoryRoot, {}) } },
@@ -1278,6 +1277,22 @@ ApplicationWindow {
         const panes = {}
         panes[paneId] = { changes: Object.assign({ root: root }, opts) }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
+    }
+
+    // A worktree picked in the Changes panel: this tab's changes pane shows it
+    // too. One with review comments not yet sent stays where it is.
+    function retargetChanges(root) {
+        const g = currentGrid
+        if (!g) return
+        const open = g.changesPanes()
+        if (open.some(v => v.model.repositoryRoot === root)) return
+        let agent = ""
+        for (const id of paneLayout.panes(g.tree)) {
+            const v = g.views[id]
+            if (v && v.isTerminal && v.agentState !== "idle" && isInWorktree(v.workingDirectory, root)) agent = id
+        }
+        for (const v of open)
+            if (v.retarget(root, agent)) return
     }
 
     // An agent finished a turn that changed files: show it per
@@ -2246,8 +2261,12 @@ ApplicationWindow {
         grids.itemAt(i).focusPane(paneId)
     }
 
-    // A worktree in a tab: the pane already in it if there is one, else a new
-    // tab there, running `command` (an agent) when given.
+    // Whether `directory` is in the worktree at `path`, and not in another kept
+    // inside its folder (Claude Code's are in .claude/worktrees).
+    function isInWorktree(directory, path) {
+        const inside = p => directory === p || directory.startsWith(p + "/")
+        return inside(path) && !worktreeModel.worktrees.some(w => w.path.startsWith(path + "/") && inside(w.path))
+    }
     // The agent states of the panes working in `path` or a folder inside it.
     function paneStatesInside(path) {
         const out = []
@@ -2256,13 +2275,14 @@ ApplicationWindow {
             if (!g) continue
             for (const id of paneLayout.panes(g.tree)) {
                 const v = g.views[id]
-                if (v && v.isTerminal && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/")))
-                    out.push(v.agentState)
+                if (v && v.isTerminal && isInWorktree(v.workingDirectory, path)) out.push(v.agentState)
             }
         }
         return out
     }
 
+    // A worktree in a tab: the pane already in it if there is one, else a new
+    // tab there, running `command` (an agent) when given.
     // `sandbox`: open it in a new sandboxed pane, even when one is already
     // there; `network` (default true): whether that pane keeps the network.
     function openWorktree(path, command, sandbox, network) {
@@ -2277,7 +2297,7 @@ ApplicationWindow {
                 // A pane anywhere inside the worktree counts, as on the Mac,
                 // except worker panes (don't hijack an agent worker tab/split).
                 if (v && v.isTerminal && !v.isWorkerPane && command.length === 0
-                        && (v.workingDirectory === path || v.workingDirectory.startsWith(path + "/"))) {
+                        && isInWorktree(v.workingDirectory, path)) {
                     win.focusPaneAnywhere(id)
                     return
                 }
@@ -2291,7 +2311,7 @@ ApplicationWindow {
                 ? win.currentGrid.activeView : null
         function onPromptReturned() {
             const v = win.currentGrid ? win.currentGrid.activeView : null
-            if (v && v.isTerminal) gitModel.onPromptReturned(v.workingDirectory)
+            if (v && v.isTerminal) changesSelection.promptReturned(win.currentGrid.activePane, v.workingDirectory)
         }
     }
 

@@ -13,6 +13,7 @@ HEADERS += \
     ../src/changes.h \
     ../src/changesmodel.h \
     ../src/gitdiff.h \
+    ../src/changesselection.h \
     ../src/gitpanelmodel.h \
     ../src/filetreemodel.h \
     ../src/searchcore.h \
@@ -40,6 +41,7 @@ SOURCES += \
     ../src/changes.cpp \
     ../src/changesmodel.cpp \
     ../src/gitdiff.cpp \
+    ../src/changesselection.cpp \
     ../src/gitpanelmodel.cpp \
     ../src/filetreemodel.cpp \
     ../src/searchcore.cpp \

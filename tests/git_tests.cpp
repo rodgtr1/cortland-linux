@@ -27,6 +27,7 @@
 
 #include "changes.h"
 #include "changesmodel.h"
+#include "changesselection.h"
 #include "filetreemodel.h"
 #include "gitdiff.h"
 #include "gitpanelmodel.h"
@@ -45,6 +46,7 @@
 #include "config.h"
 #include "verify.h"
 #include "sandbox.h"
+#include "worktrees.h"
 #include <QProcess>
 
 using git::FileStatus;
@@ -134,6 +136,34 @@ struct Repo {
             out.insert(rel, f.readAll());
         }
         return out;
+    }
+};
+
+// A repository with a commit of a.txt and worktrees for the branches.
+struct WorktreeRig {
+    Repo repo;
+    QTemporaryDir parent;
+    explicit WorktreeRig(const QStringList& branches) {
+        repo.git({"config", "user.name", "Test"});
+        repo.git({"config", "user.email", "t@example.com"});
+        repo.write("src/a.txt", "1\n");
+        repo.commitAll("first");
+        for (const QString& b : branches) repo.git({"worktree", "add", "-q", "-b", b, at(b)});
+    }
+    QString at(const QString& branch) const { return QFileInfo(parent.path()).canonicalFilePath() + '/' + branch; }
+    static void write(const QString& path, const QByteArray& content) {
+        QFile f(path);
+        (void)f.open(QIODevice::WriteOnly | QIODevice::Truncate);
+        f.write(content);
+    }
+    static QByteArray read(const QString& path) {
+        QFile f(path);
+        (void)f.open(QIODevice::ReadOnly);
+        return f.readAll();
+    }
+    // Without taking the index lock from the model under test.
+    static QString status(const QString& path) {
+        return Repo::gitIn(path, {"--no-optional-locks", "status", "--porcelain"});
     }
 };
 
@@ -1147,6 +1177,317 @@ private slots:
         m.setPanelVisible(true);
         QTRY_COMPARE_WITH_TIMEOUT(m.files().size(), 1, 5000);
         QVERIFY(!m.isStale());
+    }
+
+    // MARK: - The Changes panel's selected worktree
+
+    void selectionMovesEveryModelToTheClickedWorktree() {
+        WorktreeRig rig({"one", "two"});
+        rig.write(rig.at("one") + "/src/a.txt", "one\n");
+        GitPanelModel git;
+        WorktreeModel worktrees;
+        ChangesSelection selection(&git, &worktrees);
+        PullRequestModel pr;
+        connect(&git, &GitPanelModel::changed, &pr, [&] { pr.setRepository(git.repositoryRoot(), git.branch()); });
+        git.setPanelVisible(true);
+
+        // The focused pane's, until a row is clicked.
+        selection.follow("pane", rig.repo.file("src"));
+        worktrees.refresh(rig.repo.file("src"));
+        QTRY_COMPARE_WITH_TIMEOUT(git.branch(), QString("main"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(worktrees.worktrees().size(), 3, 5000);
+        QVERIFY(!selection.picked());
+
+        // At once, so there's no moment when the row and the files disagree.
+        selection.select(rig.at("one"));
+        QVERIFY(selection.picked());
+        QCOMPARE(git.repositoryRoot(), rig.at("one"));
+        QCOMPARE(pr.repositoryRoot(), rig.at("one"));
+        QCOMPARE(git.files().size(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(git.files().size(), 1, 5000);
+        QCOMPARE(git.branch(), QString("one"));
+        QCOMPARE(pr.branch(), QString("one"));
+
+        // The focused pane's prompts, and a cd inside its worktree, leave it.
+        selection.promptReturned("pane", rig.repo.file("src"));
+        selection.follow("pane", rig.repo.path);
+        selection.promptReturned("pane", rig.repo.path);
+        QTest::qWait(300);
+        QCOMPARE(git.repositoryRoot(), rig.at("one"));
+
+        // Another pane, or a cd to another worktree, ends it.
+        selection.follow("other", rig.repo.path);
+        QVERIFY(!selection.picked());
+        QTRY_COMPARE_WITH_TIMEOUT(git.repositoryRoot(), rig.repo.path, 5000);
+        selection.select(rig.at("one"));
+        selection.follow("other", rig.at("two"));
+        QVERIFY(!selection.picked());
+        QTRY_COMPARE_WITH_TIMEOUT(git.repositoryRoot(), rig.at("two"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(pr.branch(), QString("two"), 5000);
+    }
+
+    // A lookup of the focused pane's directory that lands after the click.
+    void selectionOutlastsALookupInProgress() {
+        WorktreeRig rig({"one"});
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        git::Service slow([done](const QString& root, const QStringList& args, const git::RunOptions& o) {
+            const bool lookup = args.contains(QStringLiteral("--show-toplevel"));
+            if (lookup) QThread::msleep(300);
+            const auto r = git::runGit(root, args, o);
+            if (lookup) done->store(true);
+            return r;
+        });
+        GitPanelModel git(nullptr, slow);
+        WorktreeModel worktrees;
+        ChangesSelection selection(&git, &worktrees);
+        selection.follow("pane", rig.repo.path);
+        selection.select(rig.at("one"));
+        QTRY_VERIFY_WITH_TIMEOUT(done->load(), 5000);
+        QTest::qWait(100);
+        QCOMPARE(git.repositoryRoot(), rig.at("one"));
+    }
+
+    void panelActionsStayInTheWorktreeTheyWereStartedFor() {
+        WorktreeRig rig({"one", "two"});
+        for (const QString& b : {QString("one"), QString("two")}) {
+            rig.write(rig.at(b) + "/src/a.txt", "edited\n");
+            rig.write(rig.at(b) + "/new.txt", "new\n");
+        }
+        const QString two = rig.status(rig.at("two"));
+        // Slow enough that the selection moves while each one runs.
+        git::Service slow([](const QString& root, const QStringList& args, const git::RunOptions& o) {
+            if (args.contains("add") || args.contains("commit") || args.contains("push")) QThread::msleep(300);
+            return git::runGit(root, args, o);
+        });
+        GitPanelModel m(nullptr, slow);
+        m.setPanelVisible(true);
+        QSignalSpy committed(&m, &GitPanelModel::committed);
+        QSignalSpy finished(&m, &GitPanelModel::operationFinished);
+        const auto show = [&](const QString& branch) {
+            m.showRepository(rig.at(branch));
+            QTRY_COMPARE_WITH_TIMEOUT(m.branch(), branch, 5000);
+        };
+
+        show("one");
+        m.stage("src/a.txt");
+        show("two");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.status(rig.at("one")).startsWith("M  src/a.txt"), 5000);
+        QCOMPARE(m.stagedCount(), 0);
+
+        show("one");
+        QTRY_COMPARE_WITH_TIMEOUT(m.stagedCount(), 1, 5000);
+        m.commit("in one");
+        QCOMPARE(m.operation(), QString("commit"));
+        m.showRepository(rig.at("two"));
+        QCOMPARE(m.operation(), QString());  // it's one's
+        QTRY_COMPARE_WITH_TIMEOUT(committed.size(), 1, 5000);
+        QCOMPARE(committed.at(0).at(0).toString(), rig.at("one"));
+        QCOMPARE(finished.last().at(3).toString(), rig.at("one"));
+        QCOMPARE(Repo::gitIn(rig.at("one"), {"log", "-1", "--format=%s"}).trimmed(), QString("in one"));
+        QCOMPARE(Repo::gitIn(rig.at("two"), {"log", "-1", "--format=%s"}).trimmed(), QString("first"));
+
+        // A failure is reported, with where it was, after moving away.
+        show("one");
+        m.push();
+        show("two");
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 5000);
+        QCOMPARE(finished.last().at(1).toBool(), false);
+        QCOMPARE(finished.last().at(3).toString(), rig.at("one"));
+
+        // A menu or dialog opened on one and answered once two shows.
+        rig.write(rig.at("one") + "/src/a.txt", "again\n");
+        m.discard("src/a.txt", rig.at("one"));
+        m.discard("new.txt", rig.at("one"));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.status(rig.at("one")), QString(), 5000);
+        QCOMPARE(rig.read(rig.at("one") + "/src/a.txt"), QByteArray("edited\n"));
+        rig.write(rig.at("one") + "/more.txt", "x\n");
+        m.stage("more.txt", rig.at("one"));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.status(rig.at("one")), QString("A  more.txt\n"), 5000);
+        m.unstage("more.txt", rig.at("one"));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.status(rig.at("one")), QString("?? more.txt\n"), 5000);
+
+        QCOMPARE(rig.status(rig.at("two")), two);
+        QCOMPARE(rig.read(rig.at("two") + "/src/a.txt"), QByteArray("edited\n"));
+    }
+
+    // The Merge and Remove dialogs, confirmed after the panel moved to another
+    // repository that has a worktree of the same branch.
+    void mergeAndRemoveStayInTheRepositoryTheyWereAskedAbout() {
+        WorktreeRig asked({"work"});
+        WorktreeRig other({"work"});
+        for (WorktreeRig* rig : {&asked, &other}) {
+            rig->write(rig->at("work") + "/done.txt", "x\n");
+            Repo::gitIn(rig->at("work"), {"add", "-A"});
+            Repo::gitIn(rig->at("work"), {"commit", "-q", "-m", "done"});
+        }
+        GitPanelModel git;
+        WorktreeModel worktrees;
+        ChangesSelection selection(&git, &worktrees);
+        selection.follow("pane", other.repo.path);
+        worktrees.refresh(other.repo.path);
+        QTRY_COMPARE_WITH_TIMEOUT(worktrees.worktrees().size(), 2, 5000);
+
+        QSignalSpy merged(&worktrees, &WorktreeModel::mergeSucceeded);
+        worktrees.merge(asked.at("work"), "work", asked.repo.path, "main");
+        QTRY_COMPARE_WITH_TIMEOUT(merged.size(), 1, 10000);
+        QCOMPARE(merged.at(0).at(1).toString(), asked.at("work"));
+        QVERIFY(asked.repo.exists("done.txt"));
+        QVERIFY(!other.repo.exists("done.txt"));
+
+        // Uncommitted files: committed in that worktree, then merged.
+        asked.write(asked.at("work") + "/late.txt", "x\n");
+        other.write(other.at("work") + "/late.txt", "x\n");
+        worktrees.commitAndMerge(asked.at("work"), "work", "late", asked.repo.path, "main");
+        QTRY_COMPARE_WITH_TIMEOUT(merged.size(), 2, 10000);
+        QVERIFY(asked.repo.exists("late.txt"));
+        QCOMPARE(other.status(other.at("work")), QString("?? late.txt\n"));
+
+        QSignalSpy removed(&worktrees, &WorktreeModel::removed);
+        worktrees.remove(asked.at("work"), "work", false, asked.repo.path);
+        QTRY_COMPARE_WITH_TIMEOUT(removed.size(), 1, 10000);
+        QVERIFY(!QFileInfo::exists(asked.at("work")));
+        QVERIFY(QFileInfo::exists(other.at("work")));
+        QTRY_VERIFY_WITH_TIMEOUT(!worktrees.busy(), 5000);
+        QCOMPARE(worktrees.worktrees().size(), 2);
+        QCOMPARE(git.repositoryRoot(), other.repo.path);
+
+        // A worktree that has since switched branches isn't the one asked about.
+        Repo::gitIn(other.at("work"), {"switch", "-q", "-c", "elsewhere"});
+        worktrees.remove(other.at("work"), "work", true, other.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(worktrees.message().contains("no longer checked out"), 10000);
+        QVERIFY(QFileInfo::exists(other.at("work") + "/late.txt"));
+    }
+
+    // Removing the selected worktree, where the focused pane also is.
+    void removingTheSelectedWorktreeShowsTheMainCheckout() {
+        WorktreeRig rig({"one"});
+        GitPanelModel git;
+        WorktreeModel worktrees;
+        ChangesSelection selection(&git, &worktrees);
+        git.setPanelVisible(true);
+        selection.follow("pane", rig.at("one"));
+        worktrees.refresh(rig.at("one"));
+        QTRY_COMPARE_WITH_TIMEOUT(git.branch(), QString("one"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(worktrees.worktrees().size(), 2, 5000);
+        worktrees.remove(rig.at("one"), "one", false, rig.repo.path);
+        QTRY_COMPARE_WITH_TIMEOUT(git.repositoryRoot(), rig.repo.path, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(worktrees.worktrees().size(), 1, 5000);
+        // Its pane's prompt, in the folder that's gone, doesn't empty the panel.
+        selection.promptReturned("pane", rig.at("one"));
+        QTest::qWait(300);
+        QCOMPARE(git.repositoryRoot(), rig.repo.path);
+    }
+
+    void pullRequestActionsStayInTheWorktreeTheyWereStartedFor() {
+        QTemporaryDir fakes;
+        const QString fdir = QFileInfo(fakes.path()).canonicalFilePath();
+        for (const QString& name : QDir(GH_FIXTURES).entryList(QDir::Files))
+            QVERIFY(QFile::copy(QString(GH_FIXTURES) + '/' + name, fdir + '/' + name));
+        QFile::setPermissions(fdir + "/gh", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", (fdir + ":/usr/bin:/bin").toUtf8());
+        qputenv("FAKE_GH_DIR", fdir.toUtf8());
+        const auto restore = qScopeGuard([oldPath] {
+            qputenv("PATH", oldPath);
+            qunsetenv("FAKE_GH_DIR");
+        });
+        WorktreeRig rig({"one", "two"});
+        Repo origin(false);
+        Repo::gitIn(origin.path, {"init", "-q", "--bare", "-b", "main"});
+        rig.repo.git({"remote", "add", "origin", origin.path});
+        rig.repo.git({"push", "-q", "origin", "main"});
+
+        QString sentTo;
+        PullRequestModel model;
+        model.setEnvironment({
+            [&] {
+                return QList<reviewcomments::AgentPane>{{"two-agent", "two", rig.at("two"), true},
+                                                        {"one-agent", "one", rig.at("one"), true}};
+            },
+            [&](const QString& pane, const QString&) {
+                sentTo = pane;
+                return true;
+            },
+            [](const QString&) {},
+            [](const QString&) {},
+        });
+        QSignalSpy refreshed(&model, &PullRequestModel::refreshed);
+        QSignalSpy handed(&model, &PullRequestModel::handedOff);
+        model.setPanelVisible(true);
+        model.setRepository(rig.at("one"), "one");
+        QVERIFY(refreshed.wait(10000));
+        QCOMPARE(model.state(), QString("pullRequest"));
+
+        // Another worktree is selected, and its pane focused, while the logs are
+        // fetched: they go to one's agent.
+        model.sendFailuresToAgent();
+        model.setRepository(rig.at("two"), "two");
+        model.setFocusedPane("two-agent");
+        QCOMPARE(model.operation(), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(handed.size(), 1, 10000);
+        QCOMPARE(sentTo, QString("one-agent"));
+        QCOMPARE(handed.at(0).at(1).toString(), rig.at("one"));
+
+        // What's known of one shows at once on the way back.
+        QTRY_COMPARE_WITH_TIMEOUT(model.state(), QString("pullRequest"), 10000);
+        QCOMPARE(model.known().value(rig.at("one")).toMap().value("number").toInt(), 7);
+        model.setRepository(rig.at("one"), "one");
+        QCOMPARE(model.state(), QString("pullRequest"));
+        QCOMPARE(model.number(), 7);
+
+        // Open PR, confirmed after two was selected.
+        model.setRepository(rig.at("two"), "two");
+        QSignalSpy created(&model, &PullRequestModel::created);
+        model.create("Title", "Body", false, rig.at("one"), "main");
+        QTRY_COMPARE_WITH_TIMEOUT(created.size(), 1, 20000);
+        QCOMPARE(created.at(0).at(1).toString(), rig.at("one"));
+        QFile log(fdir + "/log");
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QVERIFY(log.readAll().contains((rig.at("one") + "|pr create --head one").toUtf8()));
+        QVERIFY(Repo::gitIn(origin.path, {"branch", "--list", "one"}).contains("one"));
+        QVERIFY(Repo::gitIn(origin.path, {"branch", "--list", "two"}).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!model.loading(), 10000);
+    }
+
+    // A worktree kept inside its repository's folder has its own agent.
+    void agentsInANestedWorktreeBelongToIt() {
+        const QString nested = "/repo/.claude/worktrees/x";
+        const QList<reviewcomments::AgentPane> panes{{"nested", "", nested + "/src", true, nested}};
+        QCOMPARE(gh::pickAgentPane(panes, "/repo", "nested"), QString());
+        QCOMPARE(gh::pickAgentPane(panes, nested, ""), QString("nested"));
+    }
+
+    void changesPaneMovesToAnotherWorktreeUnlessItHasComments() {
+        WorktreeRig rig({"one", "two"});
+        rig.write(rig.at("one") + "/src/a.txt", "one\n");
+        rig.write(rig.at("two") + "/src/a.txt", "two\n");
+        rig.write(rig.at("two") + "/b.txt", "two\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(rig.at("one"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+
+        const int line = m.fileRow("src/a.txt") + 1;
+        m.addComment(line, line, "hm");
+        QCOMPARE(m.commentCount(), 1);
+        QVERIFY(!m.retarget(rig.at("two"), {}));
+        QCOMPARE(m.repositoryRoot(), rig.at("one"));
+        QCOMPARE(m.fileCount(), 1);
+        m.discardComments();
+
+        // Nothing of one is left to act on while two loads, even when a load of
+        // one was still running.
+        m.refresh();
+        QVERIFY(m.retarget(rig.at("two"), {}));
+        QCOMPARE(m.repositoryRoot(), rig.at("two"));
+        QCOMPARE(m.fileCount(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 5000);
+        m.stageToggle("src/a.txt");
+        QSignalSpy failed(&m, &ChangesModel::failed);
+        QTRY_COMPARE_WITH_TIMEOUT(Repo::gitIn(rig.at("two"), {"diff", "--cached", "--name-only"}),
+                                  QString("src/a.txt\n"), 5000);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(rig.status(rig.at("one")), QString(" M src/a.txt\n"));
     }
 
     // MARK: - Turn coordinator
@@ -4595,6 +4936,52 @@ max_auto_rounds = 3
         repo.git({"worktree", "add", "-q", "-b", "side", wtPath});
         QCOMPARE(verify::mainRepository(wtPath), repo.path);
         QCOMPARE(verify::mainRepository(repo.path), repo.path);
+    }
+
+    // A worktree without a verify.toml (an ignored .cortland isn't checked
+    // out) uses the main checkout's, run in the worktree; its own wins.
+    void verifyWorktreeUsesTheMainCheckoutsFile() {
+        VerifyRig rig;
+        QTemporaryDir parent;
+        const QString wt = QFileInfo(parent.path()).canonicalFilePath() + "/wt";
+        rig.repo.git({"worktree", "add", "-q", "-b", "side", wt});
+        rig.setCommands({"true"});
+        QCOMPARE(rig.model->stateFor(wt).value("source").toString(), QString("config"));
+
+        rig.writeFile("commands = [{ name = \"here\", run = \"pwd\" }]\n");
+        rig.model->refresh(wt);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.model->stateFor(wt).value("status").toString(), QString("idle"), 5000);
+        QVariantMap s = rig.model->stateFor(wt);
+        QCOMPARE(s.value("source").toString(), QString("file"));
+        QCOMPARE(s.value("inherited").toBool(), true);
+        QCOMPARE(s.value("file").toString(), rig.repo.file(".cortland/verify.toml"));
+        QCOMPARE(s.value("runs").toStringList(), QStringList{"here"});
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        QVERIFY(rig.model->run(wt));
+        QVERIFY(finished.wait(5000));
+        s = rig.model->stateFor(wt);
+        QCOMPARE(s.value("checks").toList().at(0).toMap().value("outputTail").toString(), wt);
+
+        QDir().mkpath(wt + "/.cortland");
+        WorktreeRig::write(wt + "/.cortland/verify.toml", "commands = [{ name = \"own\", run = \"true\" }]\n");
+        rig.model->refresh(wt);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.model->stateFor(wt).value("runs").toStringList(), QStringList{"own"}, 5000);
+        QCOMPARE(rig.model->stateFor(wt).value("inherited").toBool(), false);
+    }
+
+    // The main checkout's file is asked about by where *it* came from: not
+    // being tracked in the worktree's branch doesn't make it local.
+    void verifyWorktreeAsksAboutTheMainCheckoutsFetchedFile() {
+        VerifyRig rig;
+        QTemporaryDir parent;
+        const QString wt = QFileInfo(parent.path()).canonicalFilePath() + "/wt";
+        rig.repo.git({"worktree", "add", "-q", "-b", "side", wt});
+        rig.writeFetched("commands = [\"touch ran\"]\n");
+        rig.model->refresh(wt);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.model->stateFor(wt).value("status").toString(), QString("untrusted"), 5000);
+        rig.model->run(wt);
+        QCOMPARE(rig.model->prompt().value("file").toString(), rig.repo.file(".cortland/verify.toml"));
+        QVERIFY(!QFileInfo::exists(wt + "/ran"));
     }
 
     void verifyRunsRealCommands() {

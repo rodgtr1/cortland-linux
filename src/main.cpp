@@ -47,6 +47,7 @@
 #include "filetreemodel.h"
 #include "integrations.h"
 #include "gitpanelmodel.h"
+#include "changesselection.h"
 #include "github.h"
 #include "verify.h"
 #include "sandbox.h"
@@ -780,7 +781,8 @@ int main(int argc, char* argv[]) {
             for (const QVariant& v : automation.reviewAgentPanes()) {
                 const QVariantMap m = v.toMap();
                 out << reviewcomments::AgentPane{m.value("id").toString(), m.value("label").toString(),
-                                                 m.value("directory").toString(), m.value("runsAgent").toBool()};
+                                                 m.value("directory").toString(), m.value("runsAgent").toBool(),
+                                                 m.value("worktree").toString()};
             }
             return out;
         },
@@ -797,7 +799,8 @@ int main(int argc, char* argv[]) {
             for (const QVariant& v : automation.reviewAgentPanes()) {
                 const QVariantMap m = v.toMap();
                 out << reviewcomments::AgentPane{m.value("id").toString(), m.value("label").toString(),
-                                                 m.value("directory").toString(), m.value("runsAgent").toBool()};
+                                                 m.value("directory").toString(), m.value("runsAgent").toBool(),
+                                                 m.value("worktree").toString()};
             }
             return out;
         },
@@ -882,8 +885,10 @@ int main(int argc, char* argv[]) {
 
     WorktreeModel worktreeModel;
     GitPanelModel gitModel;
-    // The Git panel's Pull request section follows the panel's repository
-    // and branch, and refreshes after the panel's own push or commit.
+    // Which worktree the Changes panel shows, and these models follow.
+    ChangesSelection changesSelection(&gitModel, &worktreeModel);
+    // The Changes panel's PR section follows the panel's repository and
+    // branch, and refreshes after the panel's own push or commit.
     PullRequestModel prModel;
     prModel.setEnvironment({
         [&automation] {
@@ -891,7 +896,8 @@ int main(int argc, char* argv[]) {
             for (const QVariant& v : automation.reviewAgentPanes()) {
                 const QVariantMap m = v.toMap();
                 out << reviewcomments::AgentPane{m.value("id").toString(), m.value("label").toString(),
-                                                 m.value("directory").toString(), m.value("runsAgent").toBool()};
+                                                 m.value("directory").toString(), m.value("runsAgent").toBool(),
+                                                 m.value("worktree").toString()};
             }
             return out;
         },
@@ -902,8 +908,8 @@ int main(int argc, char* argv[]) {
     QObject::connect(&gitModel, &GitPanelModel::changed, &prModel,
                      [&] { prModel.setRepository(gitModel.repositoryRoot(), gitModel.branch()); });
     QObject::connect(&gitModel, &GitPanelModel::operationFinished, &prModel,
-                     [&](const QString&, bool success, const QString&) {
-                         if (success) prModel.refresh();
+                     [&](const QString&, bool success, const QString&, const QString& root) {
+                         if (success) prModel.invalidate(root);
                      });
     FileTreeModel fileTree;
     SearchModel searchModel;
@@ -1002,6 +1008,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("recall", &recall);
     engine.rootContext()->setContextProperty("worktreeModel", &worktreeModel);
     engine.rootContext()->setContextProperty("gitModel", &gitModel);
+    engine.rootContext()->setContextProperty("changesSelection", &changesSelection);
     engine.rootContext()->setContextProperty("prModel", &prModel);
     engine.rootContext()->setContextProperty("verifyModel", &verifyModel);
     engine.rootContext()->setContextProperty("fileTree", &fileTree);

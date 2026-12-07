@@ -33,7 +33,8 @@ class QTimer;
 //     nothing until the person answers a dialog: Allow once, Always allow
 //     (for that exact content: any change asks again) or Don't run. Answers
 //     live in $XDG_STATE_HOME/cortland/verify-trust.json, keyed by the main
-//     repository (its worktrees share the answer).
+//     repository (its worktrees share the answer). A worktree without the
+//     file uses the main checkout's; the commands still run in the worktree.
 //
 // `commands` is a list whose entries are either a shell string, named after
 // its first word ("cargo test" is "cargo"), or an inline table naming it:
@@ -88,6 +89,9 @@ RepoFile readRepoFile(const QString& root);
 // The main repository a worktree belongs to (its .git file's gitdir, up to
 // the `.git` directory's parent); the root itself otherwise.
 QString mainRepository(const QString& root);
+// The checkout whose verify.toml a root uses: its own, or the main checkout's
+// for a worktree without one (an ignored .cortland isn't in a new worktree).
+QString repoFileRoot(const QString& root, const QString& repository);
 
 // Where a repository's verify.toml content came from.
 //
@@ -237,7 +241,10 @@ public:
     QVariantMap prompt();
 
     // A root's checks: {root, status, reason, commands, file, checks, running,
-    // stale, passed, failed, pane, note, trigger}. status is "off" (nothing
+    // stale, passed, failed, pane, note, trigger, runs, source, inherited}.
+    // `runs` names the commands Run checks runs; `source` is where they're
+    // defined: "file" (`file`, which is the main checkout's when `inherited`)
+    // or "config" (config.toml); empty with none. status is "off" (nothing
     // to run), "checking" (looking up, off the GUI thread, whether the
     // repository's verify.toml was made here or fetched: nothing runs yet, and
     // a turn, Run checks or cortland-ctl verify meanwhile waits for it),
@@ -298,6 +305,7 @@ private:
         QString fileHash;       // the verify.toml content the status is for
         QStringList fileCommands;  // for the prompt
         bool fromFile = false;
+        QString fileRoot;       // the checkout the verify.toml is in (repoFileRoot)
         QString remote;         // where a fetched file came from
         QString onceHash;       // Allow once: until the next turn finishes
         QString dismissedHash;  // dismissed: until the next turn finishes

@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
 
@@ -9,7 +10,9 @@ Rectangle {
     color: appTheme.mantle
     property string panel: "agents"
     property string directory: ""
-    // Whether the sidebar is on screen, so a hidden Git or Files panel stops
+    // The focused pane, which the Changes panel's selection follows.
+    property string paneId: ""
+    // Whether the sidebar is on screen, so a hidden Changes or Files panel stops
     // refreshing: not while the window is minimized or hidden either. (The
     // Mac also checks occlusion; Wayland doesn't tell a window that.)
     property bool shown: visible && Window.window !== null && Window.visibility !== Window.Minimized
@@ -21,8 +24,8 @@ Rectangle {
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
 
     readonly property var titles: ({ files: qsTr("Files"), agents: qsTr("Agents"), search: qsTr("Search"),
-                                     git: qsTr("Git"), worktrees: qsTr("Worktrees") })
-    readonly property var order: ["agents", "git", "worktrees", "files", "search"]
+                                     changes: qsTr("Changes") })
+    readonly property var order: ["agents", "changes", "files", "search"]
 
     // Puts the cursor in the search field, or the tree, once its panel shows.
     function focusPanel() {
@@ -37,6 +40,7 @@ Rectangle {
         height: Math.round(32 * config.sidebarTextScale)
         color: appTheme.crust
         Text {
+            id: headerTitle
             anchors.left: parent.left
             anchors.leftMargin: 12
             anchors.verticalCenter: parent.verticalCenter
@@ -44,6 +48,67 @@ Rectangle {
             color: appTheme.foreground
             font.pixelSize: Math.round(11 * config.sidebarTextScale)
             font.weight: Font.DemiBold
+        }
+
+        // The Changes panel's repository, New worktree and Refresh.
+        Text {
+            visible: changesTools.visible
+            anchors.left: headerTitle.right
+            anchors.leftMargin: 8
+            anchors.right: changesTools.left
+            anchors.rightMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideMiddle
+            text: (changesPanel.mainRow ? changesPanel.mainRow.path : changesPanel.root).split("/").pop()
+            color: appTheme.overlay0
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
+        }
+        component HeaderIcon: Item {
+            id: headerIcon
+            property alias svg: glyph.svg
+            property string tip
+            property bool spinning: false
+            property bool on: false
+            signal clicked()
+            width: 26
+            height: parent.height
+            VectorIcon {
+                id: glyph
+                anchors.centerIn: parent
+                width: 16
+                height: 16
+                color: iconHover.hovered || headerIcon.on ? appTheme.foreground : appTheme.overlay0
+                strokeWidth: 2
+                RotationAnimation on rotation {
+                    running: headerIcon.spinning
+                    from: 0; to: 360; duration: 900; loops: Animation.Infinite
+                    onRunningChanged: if (!running) glyph.rotation = 0
+                }
+            }
+            HoverHandler { id: iconHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler { onTapped: headerIcon.clicked() }
+            ToolTip.visible: iconHover.hovered
+            ToolTip.delay: 600
+            ToolTip.text: tip
+        }
+        Row {
+            id: changesTools
+            visible: sidebar.panel === "changes" && changesPanel.hasRepository && !remoteNotice.visible
+            anchors.right: parent.right
+            anchors.rightMargin: 6
+            height: parent.height
+            HeaderIcon {
+                svg: '<path d="M12 5v14"/><path d="M5 12h14"/>'
+                tip: qsTr("New worktree")
+                on: changesPanel.formOpen
+                onClicked: changesPanel.toggleForm()
+            }
+            HeaderIcon {
+                svg: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'
+                tip: qsTr("Refresh")
+                spinning: gitModel.loading
+                onClicked: changesPanel.refresh()
+            }
         }
     }
 
@@ -58,15 +123,14 @@ Rectangle {
             id: agentsPanel
             onActivated: (paneId) => sidebar.activated(paneId)
         }
-        GitPanel {
+        ChangesPanel {
+            id: changesPanel
+            paneId: sidebar.paneId
             directory: (!remoteHelper.isRemote || remoteHelper.fsSupported) ? sidebar.directory : ""
-            shown: (!remoteHelper.isRemote || remoteHelper.fsSupported) && sidebar.shown && sidebar.panel === "git"
+            shown: (!remoteHelper.isRemote || remoteHelper.fsSupported) && sidebar.shown && sidebar.panel === "changes"
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onShowChanges: (root, sourceKind, defaultBranch, path) =>
                 sidebar.showChanges(root, sourceKind, defaultBranch, path)
-        }
-        WorktreesPanel {
-            directory: (!remoteHelper.isRemote || remoteHelper.fsSupported) ? sidebar.directory : ""
         }
         FilesPanel {
             id: filesPanel
@@ -82,9 +146,9 @@ Rectangle {
     }
 
     Rectangle {
+        id: remoteNotice
         visible: remoteHelper.isRemote && !remoteHelper.fsSupported
-                 && (sidebar.panel === "git" || sidebar.panel === "worktrees"
-                     || sidebar.panel === "files" || sidebar.panel === "search")
+                 && (sidebar.panel === "changes" || sidebar.panel === "files" || sidebar.panel === "search")
         anchors.top: header.bottom
         anchors.left: parent.left
         anchors.right: parent.right

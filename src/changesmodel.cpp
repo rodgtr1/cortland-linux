@@ -129,6 +129,27 @@ ChangesModel::~ChangesModel() { g_models.remove(this); }
 
 void ChangesModel::setRepositoryRoot(const QString& root) {
     if (root == m_root) return;
+    if (!m_root.isEmpty()) {
+        // Moved to another checkout: nothing of the last one stays to be acted
+        // on here, and a load of it still running is dropped.
+        ++m_generation;
+        m_sections.clear();
+        m_rows.clear();
+        m_images.clear();
+        m_states = {};
+        m_snapshot.reset();
+        m_noSnapshot = false;
+        m_hasRewindUndo = false;
+        m_lastRewind.reset();
+        m_error.clear();
+        m_focusPath.clear();
+        m_comments.clear();
+        m_loadedOnce = false;
+        m_scrollToTop = true;
+        rebuildItems();
+        emit commentsChanged();
+        clearNote();
+    }
     m_root = root;
     m_watcher.stop();
     if (!root.isEmpty()) m_watcher.watchStatus(root);
@@ -229,6 +250,14 @@ void ChangesModel::refresh() {
         b->recheckToolsAsync();
     }
     requestLoad();
+}
+
+bool ChangesModel::retarget(const QString& root, const QString& followedPane) {
+    if (!m_comments.isEmpty() || m_rewinding || root.isEmpty()) return false;
+    if (root == m_root) return true;
+    m_followedPane = followedPane;
+    setRepositoryRoot(root);
+    return true;
 }
 
 void ChangesModel::showTurn(const QString& paneId, const QString& path) {
@@ -752,7 +781,7 @@ void ChangesModel::rewind(bool notifyAgent) {
                     setNote(tr("Rewound. The agent could not be told."));
                 }
             }
-            m_lastRewind = changes::rewind::Record{snapshot.paneId, updated};
+            if (root == m_root) m_lastRewind = changes::rewind::Record{snapshot.paneId, updated};
         }
         emit rewindChanged();
         requestLoad();
@@ -776,7 +805,7 @@ void ChangesModel::undoRewind() {
         if (!r.ok()) {
             emit failed(tr("Undo Rewind Failed"), r.error.message());
         } else {
-            m_lastRewind.reset();
+            if (root == m_root) m_lastRewind.reset();
             if (!promptPane.isEmpty() &&
                 !(g_env.sendToAgent && g_env.sendToAgent(promptPane, changes::rewind::undoAgentPrompt())))
                 setNote(tr("Rewind undone. The agent could not be told."));

@@ -605,6 +605,7 @@ void WorktreeModel::refresh(const QString& directory) {
     }
 #endif
     const QString dir = m_directory;
+    const int generation = ++m_refreshGeneration;
     struct Listing {
         QString root;
         QVariantList items;
@@ -639,74 +640,75 @@ void WorktreeModel::refresh(const QString& directory) {
             }
             return l;
         },
-        [this](const Listing& l) {
+        [this, generation](const Listing& l) {
+            if (generation != m_refreshGeneration) return;  // a newer one is on its way
             m_root = l.root;
             m_items = l.items;
-            if (!m_message.isEmpty() && m_root != m_messageRoot) clearMessage();
+            if (!m_message.isEmpty() && primaryPath() != m_messageRoot) clearMessage();
             emit changed();
         });
 }
 
 void WorktreeModel::create(const QString& branch, const QString& agent, bool sandbox, bool network) {
     const QString dir = m_root.isEmpty() ? m_directory : m_root;
-    const QString root = m_root;
+    const QString root = primaryPath();
     runInBackground([branch, dir] { return worktree::ensure(branch.trimmed(), dir); },
                     [this, agent, sandbox, network, root](const worktree::Result<QString>& r) {
                         if (!r.value) return setMessage(r.error, root);
                         setMessage({}, root);
                         emit openRequested(*r.value, agent, sandbox, network);
                         refresh({});
-                    });
+                    },
+                    tr("Creating '%1'…").arg(branch.trimmed()));
 }
 
-void WorktreeModel::remove(const QString& branch, bool force) {
-    const QString dir = m_root.isEmpty() ? m_directory : m_root;
-    const QString root = m_root;
-    runInBackground([branch, dir, force] { return worktree::remove(branch, dir, force); },
-                    [this, root](const worktree::Result<QString>& r) {
-                        setMessage(r.value ? QString() : r.error, root);
-                        refresh({});
-                    });
+void WorktreeModel::remove(const QString& path, const QString& branch, bool force, const QString& primary) {
+    runInBackground(
+        [path, branch, force, primary] {
+            // Run from the main checkout: the worktree's own folder goes away.
+            const auto listed = worktree::list(primary);
+            if (!listed.value) return worktree::Result<QString>::fail(listed.error);
+            for (const worktree::Info& i : *listed.value)
+                if (i.path == path && i.branch == branch) return worktree::remove(branch, primary, force);
+            return worktree::Result<QString>::fail(tr("'%1' is no longer checked out in %2.").arg(branch, path));
+        },
+        [this, path, primary](const worktree::Result<QString>& r) {
+            const bool ok = r.value.has_value();
+            // The folder the list was read from may have gone with it.
+            if (ok && (m_directory == path || m_directory.startsWith(path + '/'))) m_directory = primary;
+            setMessage(ok ? QString() : r.error, primary);
+            if (ok) emit removed(path, primary);
+            refresh({});
+        },
+        tr("Removing '%1'…").arg(branch));
 }
 
-QString WorktreeModel::targetName() const {
-    for (const QVariant& v : std::as_const(m_items)) {
-        const QVariantMap w = v.toMap();
-        if (w.value("primary").toBool() && !w.value("branch").toString().isEmpty()) return w.value("branch").toString();
-    }
-    return tr("the main checkout");
-}
-
-QString WorktreeModel::pathOf(const QString& branch) const {
+QString WorktreeModel::primaryPath() const {
     for (const QVariant& v : std::as_const(m_items))
-        if (v.toMap().value("branch").toString() == branch) return v.toMap().value("path").toString();
-    return {};
+        if (v.toMap().value("primary").toBool()) return v.toMap().value("path").toString();
+    return m_root;
 }
 
-void WorktreeModel::merge(const QString& branch) {
-    const QString dir = m_root.isEmpty() ? m_directory : m_root;
-    const QString root = m_root;
-    const QString target = targetName();
-    const QString path = pathOf(branch);
-    setMessage({}, root);
-    runInBackground([branch, dir] { return worktree::merge(branch, dir); },
-                    [this, branch, target, root, path](const worktree::Result<QString>& r) {
+void WorktreeModel::merge(const QString& path, const QString& branch, const QString& primary, const QString& target) {
+    setMessage({}, primary);
+    runInBackground([branch, primary] { return worktree::merge(branch, primary); },
+                    [this, branch, target, primary, path](const worktree::Result<QString>& r) {
                         if (r.value) {
-                            setMessage(tr("✓ Merged '%1' into '%2'").arg(branch, target), root, QStringLiteral("ok"),
+                            setMessage(tr("✓ Merged '%1' into '%2'").arg(branch, target), primary, QStringLiteral("ok"),
                                        *r.value);
                             emit mergeSucceeded(branch, path);
                         } else
-                            setMessage(tr("✗ Merge of '%1' into '%2' failed").arg(branch, target), root,
+                            setMessage(tr("✗ Merge of '%1' into '%2' failed").arg(branch, target), primary,
                                        QStringLiteral("error"), r.error);
                         refresh({});
                     },
                     tr("Merging '%1' into '%2'…").arg(branch, target));
 }
 
-void WorktreeModel::commitAndMerge(const QString& path, const QString& branch, const QString& message) {
-    const QString dir = m_root.isEmpty() ? m_directory : m_root;
-    const QString root = m_root;
-    const QString target = targetName();
+void WorktreeModel::commitAndMerge(const QString& path, const QString& branch, const QString& message,
+                                   const QString& primary, const QString& target) {
+    const QString dir = primary;
+    const QString root = primary;
     setMessage({}, root);
     struct Outcome {
         bool committed = false;
@@ -764,12 +766,13 @@ void WorktreeModel::generateCommitMessage(const QString& path) {
 
 void WorktreeModel::prune() {
     const QString dir = m_root.isEmpty() ? m_directory : m_root;
-    const QString root = m_root;
+    const QString root = primaryPath();
     runInBackground([dir] { return worktree::prune(dir); },
                     [this, root](const worktree::Result<QString>& r) {
                         setMessage(r.value ? (r.value->isEmpty() ? tr("Nothing to prune.") : *r.value) : r.error, root);
                         refresh({});
-                    });
+                    },
+                    tr("Pruning…"));
 }
 
 void WorktreeModel::removeCheck(const QString& path, const QString& name, bool hasPane, const QString& target) {

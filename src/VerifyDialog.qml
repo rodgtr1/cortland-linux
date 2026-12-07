@@ -10,7 +10,7 @@ import QtQuick.Controls.Material
 //
 // Escape (or Open file) answers nothing: no checks run, and the question
 // comes back when the next turn in that repository finishes, or from Review…
-// in the changes pane or the Git panel.
+// in the changes pane or the Changes panel.
 ThemedDialog {
     id: dialog
     parent: Overlay.overlay
@@ -104,7 +104,7 @@ ThemedDialog {
             }
             ToolTip.visible: openHover.hovered
             ToolTip.delay: 500
-            ToolTip.text: qsTr("Opens %1 in the editor. Nothing runs until you answer: Review… in the changes pane or the Git panel asks again.")
+            ToolTip.text: qsTr("Opens %1 in the editor. Nothing runs until you answer: Review… in the changes pane or the Changes panel asks again.")
                           .arg(dialog.shown.file || "")
         }
     }
