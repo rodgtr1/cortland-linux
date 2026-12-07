@@ -50,6 +50,9 @@ bool isWrapper(const QString& text) {
         QStringLiteral("Caveat:"),
         QStringLiteral("[Request interrupted"),
         QStringLiteral("This session is being continued from a previous"),
+        QStringLiteral("# AGENTS.md instructions for "),
+        QStringLiteral("Another language model started to solve this problem"),
+        QStringLiteral("Stop hook feedback:"),
     };
     if (text.isEmpty() || text.startsWith(QLatin1Char('<'))) return true;
     return std::any_of(prefixes.begin(), prefixes.end(), [&](const QString& p) { return text.startsWith(p); });
@@ -70,6 +73,76 @@ QString agyUserText(const QString& content) {
     const qsizetype start = open + 14;
     const qsizetype close = content.indexOf(QLatin1String("</USER_REQUEST>"), start);
     return content.mid(start, close < 0 ? -1 : close - start);
+}
+
+QDateTime lineTime(const QJsonObject& object) {
+    QString raw = object.value(QLatin1String("timestamp")).toString();
+    if (raw.isEmpty()) raw = object.value(QLatin1String("created_at")).toString();  // agy
+    return scanner::parseTimestamp(raw);
+}
+
+QString typedPrompt(const QJsonObject& object, Agent agent) {
+    QStringList pieces;
+    auto add = [&pieces](const QString& text) {
+        // Part by part: an injected reminder beside the prompt doesn't hide it.
+        if (!isWrapper(collapse(text))) pieces << text.trimmed();
+    };
+    auto addContent = [&add](const QJsonValue& content) {
+        if (content.isString()) add(content.toString());
+        for (const QJsonValue& v : content.toArray()) {
+            const QJsonObject part = v.toObject();
+            const QString type = part.value(QLatin1String("type")).toString();
+            if (type == QLatin1String("text") || type == QLatin1String("input_text"))
+                add(part.value(QLatin1String("text")).toString());
+        }
+    };
+    const QString type = object.value(QLatin1String("type")).toString();
+    switch (agent) {
+    case Agent::Claude: {
+        for (const char* flag : {"isMeta", "isSidechain", "isCompactSummary"})
+            if (object.value(QLatin1String(flag)).toBool()) return {};
+        // Where Claude says where a message came from, only a person's counts.
+        auto fromElsewhere = [](const QJsonObject& o) {
+            const QString kind = o.value(QLatin1String("origin")).toObject().value(QLatin1String("kind")).toString();
+            return !kind.isEmpty() && kind != QLatin1String("human");
+        };
+        if (type == QLatin1String("user")) {
+            const QJsonObject message = object.value(QLatin1String("message")).toObject();
+            if (fromElsewhere(object) || message.value(QLatin1String("role")).toString() != QLatin1String("user"))
+                return {};
+            addContent(message.value(QLatin1String("content")));
+        } else if (type == QLatin1String("attachment")) {
+            // A prompt typed while Claude was working.
+            const QJsonObject a = object.value(QLatin1String("attachment")).toObject();
+            if (a.value(QLatin1String("type")).toString() != QLatin1String("queued_command") || fromElsewhere(a) ||
+                a.value(QLatin1String("isMeta")).toBool() ||
+                a.value(QLatin1String("commandMode")).toString() != QLatin1String("prompt"))
+                return {};
+            addContent(a.value(QLatin1String("prompt")));
+        }
+        break;
+    }
+    case Agent::Codex: {
+        if (type != QLatin1String("response_item") && type != QLatin1String("event_msg")) return {};
+        const QJsonObject payload = object.value(QLatin1String("payload")).toObject();
+        const QString payloadType = payload.value(QLatin1String("type")).toString();
+        if (payloadType == QLatin1String("user_message"))
+            add(payload.value(QLatin1String("message")).toString());
+        else if (payloadType == QLatin1String("message") &&
+                 payload.value(QLatin1String("role")).toString() == QLatin1String("user"))
+            addContent(payload.value(QLatin1String("content")));
+        break;
+    }
+    case Agent::Agy:
+        if (type == QLatin1String("USER_INPUT") &&
+            object.value(QLatin1String("source")).toString() == QLatin1String("USER_EXPLICIT"))
+            add(agyUserText(object.value(QLatin1String("content")).toString()));
+        break;
+    }
+    const QString text = pieces.join(QLatin1Char('\n'));
+    // "/compact", "/model opus"; not "/home/me/shot.png what is this?".
+    static const QRegularExpression slashCommand(QStringLiteral("^/[A-Za-z][\\w:.-]*(\\s|$)"));
+    return slashCommand.match(text).hasMatch() ? QString() : text;
 }
 
 } // namespace detail
@@ -99,6 +172,14 @@ QString Record::displayTitle() const {
     if (!aiTitle.isEmpty()) return aiTitle;
     if (!generatedTitle.isEmpty()) return generatedTitle;
     return title;
+}
+
+QString Record::lastMessage() const {
+    // A title made from the prompt is cut at 100 characters, so compare as much.
+    const QString shown = displayTitle();
+    const bool repeats = lastPrompt.compare(shown, Qt::CaseInsensitive) == 0 ||
+                         (shown == title && detail::leftGraphemes(lastPrompt, 100) == title);
+    return repeats ? QString() : lastPrompt;
 }
 
 QStringList Record::resumeArgv() const {
@@ -147,6 +228,8 @@ QVariantMap Record::toVariantMap() const {
         {QStringLiteral("isRootThread"), isRootThread},
     };
     if (timestamp.isValid()) m.insert(QStringLiteral("timestamp"), timestamp);
+    m.insert(QStringLiteral("lastPrompt"), lastPrompt);
+    if (lastActivity.isValid()) m.insert(QStringLiteral("lastActivity"), lastActivity);
     return m;
 }
 
@@ -243,6 +326,63 @@ bool forEachLine(const QString& path, qint64 maxLineBytes,
     return true;
 }
 
+bool forEachLineFromEnd(const QString& path, qint64 maxLineBytes, qint64 byteBudget,
+                        const std::function<bool(const QByteArray&)>& handle) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Unbuffered)) return false;
+    const qint64 size = file.size();
+    qint64 pos = size;
+    qint64 chunkSize = 1 << 16;
+    QByteArray chunk;
+    // The line whose start is still to be found, as the pieces read so far,
+    // its end first. Split only at newlines, so no character is ever cut.
+    QList<QByteArray> pieces;
+    qint64 held = 0;
+    bool tooLong = false;
+
+    auto keep = [&](const char* data, qint64 n) {
+        held += n;
+        if (held > maxLineBytes) {
+            tooLong = true;
+            pieces.clear();
+        }
+        if (!tooLong && n > 0) pieces.append(QByteArray(data, n));
+    };
+    auto finishLine = [&] {
+        QByteArray line;
+        if (!tooLong) {
+            line.reserve(held);
+            for (auto it = pieces.crbegin(); it != pieces.crend(); ++it) line += *it;
+        }
+        pieces.clear();
+        held = 0;
+        tooLong = false;
+        return line.isEmpty() || handle(line);
+    };
+
+    while (pos > 0) {
+        const qint64 want = std::min({chunkSize, pos, byteBudget - (size - pos)});
+        if (want <= 0) return true;
+        chunk.resize(want);
+        // A short read means the file changed underneath; stop with what's known.
+        if (!file.seek(pos - want) || file.read(chunk.data(), want) != want) return true;
+        pos -= want;
+        const char* data = chunk.constData();
+        qint64 end = want;
+        while (const char* nl = static_cast<const char*>(memrchr(data, '\n', size_t(end)))) {
+            const qint64 at = nl - data;
+            keep(nl + 1, end - at - 1);
+            if (!finishLine()) return true;
+            end = at;
+        }
+        keep(data, end);
+        // Most searches end in the first chunk; the rest want bigger reads.
+        chunkSize = std::min<qint64>(chunkSize * 2, 1 << 20);
+    }
+    finishLine();
+    return true;
+}
+
 // MARK: - Scanner
 
 namespace scanner {
@@ -286,6 +426,54 @@ bool forEachRecord(const QString& path, const std::function<bool(const QJsonObje
             if (const auto object = detail::jsonObject(line); object && !handle(*object)) return false;
         }
         return seen < kMaxLinesPerFile;
+    });
+}
+
+// True for more than a few words, so for a prompt that says what it's about.
+bool isSubstantial(const QString& collapsed) {
+    qsizetype words = collapsed.count(QLatin1Char(' ')) + 1;
+    // Chinese and Japanese don't space their words; two characters make about one.
+    qsizetype ideographs = 0;
+    for (const QChar c : collapsed) {
+        const QChar::Script s = c.script();
+        if (s == QChar::Script_Han || s == QChar::Script_Hiragana || s == QChar::Script_Katakana) ++ideographs;
+    }
+    return words + ideographs / 2 > 3;
+}
+
+// Whether a raw line could hold a prompt, told without parsing it: nearly all
+// of a log is replies and tool output. Text inside a JSON string has its quotes
+// escaped, so a quoted word is always a key or a whole value.
+bool mayHoldPrompt(const QByteArray& line, Agent agent) {
+    switch (agent) {
+    case Agent::Claude:
+        return (line.contains("\"user\"") && !line.contains("\"tool_result\"")) || line.contains("\"queued_command\"");
+    case Agent::Codex: return line.contains("\"user_message\"") || line.contains("\"user\"");
+    case Agent::Agy: return line.contains("\"USER_EXPLICIT\"");
+    }
+    return true;
+}
+
+// Fills in lastPrompt and lastActivity, reading back from the end of the log.
+void findLastPrompt(Record& r) {
+    bool found = false;
+    forEachLineFromEnd(r.logPath, kMaxBytesPerLine, kMaxLastPromptBytes, [&](const QByteArray& line) {
+        // A prompt that doesn't say when it was sent takes the time of the
+        // closest line before it that does.
+        const bool needsTime = found && !r.lastActivity.isValid();
+        if (!needsTime && !mayHoldPrompt(line, r.agent)) return true;
+        const auto object = detail::jsonObject(line);
+        if (!object) return true;
+        if (needsTime) r.lastActivity = detail::lineTime(*object);
+        const QString prompt = collapse(detail::typedPrompt(*object, r.agent));
+        if (!prompt.isEmpty()) {
+            if (!found) r.lastActivity = detail::lineTime(*object);
+            // The last one stands unless it is short and an earlier one isn't.
+            if (!found || (!isSubstantial(r.lastPrompt) && isSubstantial(prompt)))
+                r.lastPrompt = detail::leftGraphemes(prompt, 200);
+            found = true;
+        }
+        return !(r.lastActivity.isValid() && isSubstantial(r.lastPrompt));
     });
 }
 
@@ -460,8 +648,10 @@ std::optional<Record> parseClaudeSession(const QString& path) {
 
     // The cwd comes from the record field alone; see Record::cwd.
     if (!timestamp.isValid()) timestamp = fileModificationDate(path);
-    return makeRecord(Agent::Claude, cwd.value_or(QString()), sessionId, sessionId, timestamp, title, aiTitle,
-                      path);
+    Record r = makeRecord(Agent::Claude, cwd.value_or(QString()), sessionId, sessionId, timestamp, title, aiTitle,
+                          path);
+    findLastPrompt(r);
+    return r;
 }
 
 std::optional<Record> parseCodexRollout(const QString& path) {
@@ -525,8 +715,12 @@ std::optional<Record> parseCodexRollout(const QString& path) {
     const QString resumeId = *rolloutId;
     if (!timestamp.isValid()) timestamp = fileModificationDate(path);
 
-    return makeRecord(Agent::Codex, cwd.value_or(QString()), sessionId.value_or(resumeId), resumeId, timestamp,
-                      title, QString(), path, isRootThread);
+    Record r = makeRecord(Agent::Codex, cwd.value_or(QString()), sessionId.value_or(resumeId), resumeId, timestamp,
+                          title, QString(), path, isRootThread);
+    // A subagent's prompts are the agent's. Not !isRootThread: a log from
+    // before Codex recorded threads isn't known to be a root, but is a person's.
+    if (!threadSource || *threadSource == QLatin1String("user")) findLastPrompt(r);
+    return r;
 }
 
 std::optional<Record> parseAgyTranscript(const QString& path) {
@@ -554,8 +748,10 @@ std::optional<Record> parseAgyTranscript(const QString& path) {
     // A subagent's conversation joins its parent's session, so dedupeSessions
     // keeps the parent's row.
     const bool isRoot = summary.parent.isEmpty();
-    return makeRecord(Agent::Agy, summary.cwd, isRoot ? conversationId : summary.parent, conversationId, timestamp,
-                      title, summary.title, path, isRoot);
+    Record r = makeRecord(Agent::Agy, summary.cwd, isRoot ? conversationId : summary.parent, conversationId, timestamp,
+                          title, summary.title, path, isRoot);
+    if (isRoot) findLastPrompt(r);  // a subagent's prompts are the agent's
+    return r;
 }
 
 std::optional<Record> parse(const DiscoveredLog& log) {
@@ -612,6 +808,10 @@ QMutex& cacheLock() {
     return m;
 }
 
+// What a record holds. Bump it when records gain something only a re-parse can
+// fill in. 2: lastPrompt and lastActivity.
+constexpr int kVersion = 2;
+
 QString isoMs(const QDateTime& dt) { return dt.toUTC().toString(Qt::ISODateWithMs); }
 
 QJsonObject recordToJson(const Record& r) {
@@ -627,6 +827,8 @@ QJsonObject recordToJson(const Record& r) {
     if (!r.cwd.isEmpty()) o.insert(QStringLiteral("cwd"), r.cwd);
     if (!r.repo.isEmpty()) o.insert(QStringLiteral("repo"), r.repo);
     if (r.timestamp.isValid()) o.insert(QStringLiteral("timestamp"), isoMs(r.timestamp));
+    if (!r.lastPrompt.isEmpty()) o.insert(QStringLiteral("lastPrompt"), r.lastPrompt);
+    if (r.lastActivity.isValid()) o.insert(QStringLiteral("lastActivity"), isoMs(r.lastActivity));
     if (!r.aiTitle.isEmpty()) o.insert(QStringLiteral("aiTitle"), r.aiTitle);
     if (!r.generatedTitle.isEmpty()) o.insert(QStringLiteral("generatedTitle"), r.generatedTitle);
     return o;
@@ -647,6 +849,9 @@ std::optional<Record> recordFromJson(const QJsonObject& o) {
     r.resumeId = o.value(QLatin1String("resumeID")).toString();
     if (const QJsonValue ts = o.value(QLatin1String("timestamp")); ts.isString())
         r.timestamp = QDateTime::fromString(ts.toString(), Qt::ISODateWithMs).toUTC();
+    if (const QJsonValue ts = o.value(QLatin1String("lastActivity")); ts.isString())
+        r.lastActivity = QDateTime::fromString(ts.toString(), Qt::ISODateWithMs).toUTC();
+    r.lastPrompt = o.value(QLatin1String("lastPrompt")).toString();
     r.title = o.value(QLatin1String("title")).toString();
     r.aiTitle = o.value(QLatin1String("aiTitle")).toString();
     r.generatedTitle = o.value(QLatin1String("generatedTitle")).toString();
@@ -660,6 +865,7 @@ QList<Entry> loadUnlocked(const QString& cachePath) {
     QFile f(cachePath);
     if (!f.open(QIODevice::ReadOnly)) return {};
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    const bool current = doc.object().value(QLatin1String("version")).toInt() == kVersion;
     QList<Entry> entries;
     for (const QJsonValue& v : doc.object().value(QLatin1String("entries")).toArray()) {
         const QJsonObject o = v.toObject();
@@ -671,7 +877,9 @@ QList<Entry> loadUnlocked(const QString& cachePath) {
         e.path = path.toString();
         // Nanoseconds as a string: a JSON number is a double to most readers,
         // and a double can't hold a nanosecond timestamp exactly.
-        e.mtimeNs = o.value(QLatin1String("mtimeNs")).toString().toLongLong();
+        // Another version's entry keeps its generated title but matches no
+        // file's mtime, so its log is parsed again.
+        e.mtimeNs = current ? o.value(QLatin1String("mtimeNs")).toString().toLongLong() : 0;
         e.record = *record;
         e.generatedTitle = o.value(QLatin1String("generatedTitle")).toString();
         entries.append(std::move(e));
@@ -693,7 +901,7 @@ bool saveUnlocked(const QList<Entry>& entries, const QString& cachePath) {
     QDir().mkpath(QFileInfo(cachePath).absolutePath());
     QSaveFile f(cachePath);
     if (!f.open(QIODevice::WriteOnly)) return false;
-    f.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), 1}, {QStringLiteral("entries"), array}})
+    f.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), kVersion}, {QStringLiteral("entries"), array}})
                 .toJson(QJsonDocument::Compact));
     return f.commit();
 }

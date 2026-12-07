@@ -1463,7 +1463,9 @@ An argument of the caller's own `--mode`, `--settings`, or
 **Session Recall.** Each conversation is one row, read from
 `<root>/brain/<id>/.system_generated/logs/transcript_full.jsonl`: the first
 `USER_EXPLICIT` input (unwrapped from `<USER_REQUEST>`) is the title and the
-first `created_at` the time. The cwd (the first `file://` in
+first `created_at` the start. The last such input is the row's last message,
+and its `created_at` (or else the closest one before it) the last activity the
+list sorts by. The cwd (the first `file://` in
 `workspace_uris`), agy's own title, and `parent_conversation_id` come from
 `<root>/conversation_summaries.db`, opened read-only through Qt's SQLite
 driver; without it the row still lists, cwd unknown. A subagent conversation

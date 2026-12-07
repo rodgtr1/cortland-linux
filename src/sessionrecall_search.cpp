@@ -69,14 +69,16 @@ QList<Record> run(const QList<Record>& records, std::optional<Agent> agent, cons
             !r.cwd.contains(repo, Qt::CaseInsensitive))
             continue;
         if (!search.isEmpty() && !r.title.contains(search, Qt::CaseInsensitive) &&
-            !r.aiTitle.contains(search, Qt::CaseInsensitive) && !r.cwd.contains(search, Qt::CaseInsensitive))
+            !r.aiTitle.contains(search, Qt::CaseInsensitive) &&
+            !r.lastPrompt.contains(search, Qt::CaseInsensitive) && !r.cwd.contains(search, Qt::CaseInsensitive))
             continue;
         results.append(r);
     }
-    // Newest first; sessions with no timestamp sink to the bottom.
+    // Most recently active first; sessions with no time at all sink to the bottom.
     std::stable_sort(results.begin(), results.end(), [](const Record& a, const Record& b) {
-        if (a.timestamp.isValid() != b.timestamp.isValid()) return a.timestamp.isValid();
-        return a.timestamp.isValid() && a.timestamp > b.timestamp;
+        const QDateTime x = a.activity(), y = b.activity();
+        if (x.isValid() != y.isValid()) return x.isValid();
+        return x.isValid() && x > y;
     });
     if (limit >= 0 && results.size() > limit) results.resize(limit);
     return results;
@@ -98,19 +100,22 @@ QList<Record> dedupeSessions(const QList<Record>& records) {
     out.reserve(order.size());
     for (const QString& key : order) {
         const QList<qsizetype>& group = groups[key];
-        const auto root = std::find_if(group.begin(), group.end(), [&](qsizetype i) { return records[i].isRootThread; });
-        if (group.size() == 1 || root != group.end()) {
-            out.append(records[group.size() == 1 ? group.first() : *root]);
+        if (group.size() == 1) {
+            out.append(records[group.first()]);
             continue;
         }
-        // No root among them: the newest wins, the first of equals.
-        qsizetype best = group.first();
+        const auto root = std::find_if(group.begin(), group.end(), [&](qsizetype i) { return records[i].isRootThread; });
+        qsizetype newest = group.first();
         for (qsizetype i : group) {
-            const QDateTime& b = records[best].timestamp;
-            const QDateTime& c = records[i].timestamp;
-            if (c.isValid() && (!b.isValid() || c > b)) best = i;
+            const QDateTime b = records[newest].activity();
+            const QDateTime c = records[i].activity();
+            if (c.isValid() && (!b.isValid() || c > b)) newest = i;
         }
-        out.append(records[best]);
+        // No root among them: the newest wins, the first of equals. Either way
+        // the row is as recent as the session's latest activity.
+        Record kept = records[root != group.end() ? *root : newest];
+        kept.lastActivity = records[newest].activity();
+        out.append(std::move(kept));
     }
     return out;
 }
@@ -474,6 +479,47 @@ Opening opening(const QString& logPath, qsizetype maxChars) {
         return true;
     });
     return out;
+}
+
+QList<Turn> tail(const QString& logPath, Agent agent, int exchanges, qsizetype maxChars) {
+    auto capped = [maxChars](const QString& text) {
+        const QString cut = detail::leftGraphemes(text, maxChars);
+        return cut.size() < text.size() ? cut.trimmed() + QChar(0x2026) : text;
+    };
+    QList<Turn> newestFirst;
+    QSet<qint64> agySteps;
+    int prompts = 0;
+    forEachLineFromEnd(logPath, scanner::kMaxBytesPerLine, kMaxTailBytes, [&](const QByteArray& line) {
+        // Tool output is most of a log, and none of it is shown.
+        if (line.contains("\"tool_result\"") || line.contains("\"function_call_output\"")) return true;
+        auto object = detail::jsonObject(line);
+        if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
+        if (!object || (detail::isAgyStep(*object) && !firstSighting(*object, agySteps))) return true;
+
+        if (const QString prompt = detail::typedPrompt(*object, agent); !prompt.isEmpty()) {
+            const QString text = capped(prompt);
+            // Codex logs each prompt twice over, on two channels.
+            if (!newestFirst.isEmpty() && newestFirst.last().role == Role::User && newestFirst.last().text == text &&
+                agent == Agent::Codex)
+                return true;
+            newestFirst.append({Role::User, text, detail::lineTime(*object)});
+            return ++prompts < exchanges;
+        }
+        // Between one prompt and the next an agent says many things on its way
+        // to an answer; the last is the one to show.
+        if (!newestFirst.isEmpty() && newestFirst.last().role == Role::Assistant) return true;
+        if (object->value(QLatin1String("isSidechain")).toBool()) return true;
+        QList<Turn> found;
+        appendTurns(*object, found);
+        QStringList said;
+        for (const Turn& t : found)
+            if (t.role == Role::Assistant) said << t.text;
+        if (!said.isEmpty())
+            newestFirst.append({Role::Assistant, capped(said.join(QStringLiteral("\n\n"))), detail::lineTime(*object)});
+        return true;
+    });
+    std::reverse(newestFirst.begin(), newestFirst.end());
+    return newestFirst;
 }
 
 QString roleLabel(Role role, Agent agent) {

@@ -80,7 +80,7 @@ Popup {
             ["Space", qsTr("Stage or unstage the selected file")],
             ["Ctrl+Enter", qsTr("Commit the staged changes")]]],
         [qsTr("Session Recall"), [
-            ["Enter  ·  Ctrl+Enter", qsTr("Resume / preview the selected session")],
+            ["Enter  ·  Ctrl+Enter", qsTr("Resume the selected session / show its transcript")],
             ["Ctrl+1  ·  Ctrl+2  ·  Ctrl+3  ·  Ctrl+4", qsTr("Show all sessions / Claude / Codex / Antigravity")]]],
         [qsTr("Changes pane"), [
             ["j  ·  k", qsTr("Next / previous change")],

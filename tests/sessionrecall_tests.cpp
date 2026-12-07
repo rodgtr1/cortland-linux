@@ -4,6 +4,7 @@
 
 #include "sessionrecall.h"
 #include "ollamamodels.h"
+#include "sessionrecallmodel.h"
 
 #include <QDir>
 #include <QFile>
@@ -371,6 +372,398 @@ private slots:
     void unreadableLogParsesToNothing() {
         QVERIFY(!scanner::parseClaudeSession(tmp("definitely-not-here.jsonl")));
         QVERIFY(!scanner::parseCodexRollout(tmp("definitely-not-here.jsonl")));
+    }
+
+    // MARK: - The last prompt and last activity
+
+    // A Claude prompt at `ts`; `extra` adds top-level fields.
+    static QJsonObject claudePrompt(const QJsonValue& content, const QString& ts = {}, const QJsonObject& extra = {}) {
+        QJsonObject o{{"type", "user"}, {"message", QJsonObject{{"role", "user"}, {"content", content}}}};
+        if (!ts.isEmpty()) o.insert("timestamp", ts);
+        for (auto it = extra.begin(); it != extra.end(); ++it) o.insert(it.key(), it.value());
+        return o;
+    }
+    static QJsonObject claudeReply(const QString& text, const QString& ts = {}) {
+        return {{"type", "assistant"}, {"timestamp", ts},
+                {"message", QJsonObject{{"role", "assistant"},
+                                        {"content", QJsonArray{QJsonObject{{"type", "text"}, {"text", text}}}}}}};
+    }
+    static QJsonObject claudeToolResult(const QString& output) {
+        return claudePrompt(QJsonArray{QJsonObject{{"type", "tool_result"}, {"content", output}}}, "2026-07-09T00:00:00Z");
+    }
+    static QJsonObject codexLine(const QString& type, const QJsonObject& payload, const QString& ts = {}) {
+        QJsonObject o{{"type", type}, {"payload", payload}};
+        if (!ts.isEmpty()) o.insert("timestamp", ts);
+        return o;
+    }
+    static QJsonObject codexUser(const QString& text, const QString& ts = {}) {
+        return codexLine("event_msg", {{"type", "user_message"}, {"message", text}}, ts);
+    }
+    static QJsonObject agyPrompt(int step, const QString& text, const QString& ts = {},
+                                 const QString& source = "USER_EXPLICIT") {
+        QJsonObject o{{"step_index", step}, {"source", source}, {"type", "USER_INPUT"},
+                      {"content", "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"}};
+        if (!ts.isEmpty()) o.insert("created_at", ts);
+        return o;
+    }
+    static QJsonObject agyReply(int step, const QString& text, const QString& ts = {}) {
+        QJsonObject o{{"step_index", step}, {"source", "MODEL"}, {"type", "PLANNER_RESPONSE"}, {"content", text}};
+        if (!ts.isEmpty()) o.insert("created_at", ts);
+        return o;
+    }
+
+    void claudeLastPromptSkipsShortAndInjectedOnes() {
+        const auto r = scanner::parseClaudeSession(writeLog(jsonl({
+            claudePrompt("Build the login page", "2026-07-01T10:00:00Z"),
+            claudePrompt("now add a test\nfor expiry", "2026-07-02T10:00:00Z"),
+            claudePrompt("yes fix it", "2026-07-03T10:00:00Z"),
+            // None of these is the person asking for something.
+            claudeToolResult("some tool output that is quite long"),
+            claudePrompt("<command-name>/model</command-name> and more words", "2026-07-04T10:00:00Z"),
+            claudePrompt("/compact keep all of the details", "2026-07-04T10:00:00Z"),
+            claudePrompt("[Request interrupted by user for tool use]", "2026-07-04T10:00:00Z"),
+            claudePrompt("This session is being continued from a previous conversation", "2026-07-04T10:00:00Z"),
+            claudePrompt("Stop hook feedback: the checks are failing", "2026-07-04T10:00:00Z"),
+            claudePrompt("Base directory for this skill is here", "2026-07-04T10:00:00Z", {{"isMeta", true}}),
+            claudePrompt("Explore the whole repository for me", "2026-07-04T10:00:00Z", {{"isSidechain", true}}),
+            claudePrompt("A summary of everything so far", "2026-07-04T10:00:00Z", {{"isCompactSummary", true}}),
+            claudePrompt("a background task has now finished", "2026-07-04T10:00:00Z",
+                         {{"origin", QJsonObject{{"kind", "task-notification"}}}}),
+            claudeReply("All done with that now.", "2026-07-05T10:00:00Z"),
+        })));
+        QVERIFY(r);
+        QCOMPARE(r->lastPrompt, QStringLiteral("now add a test for expiry"));
+        QCOMPARE(r->lastActivity, scanner::parseTimestamp("2026-07-03T10:00:00Z"));  // the short one's
+        QCOMPARE(r->timestamp, scanner::parseTimestamp("2026-07-01T10:00:00Z"));
+        QCOMPARE(r->lastMessage(), r->lastPrompt);
+    }
+
+    void claudeLastPromptTakesQueuedOnesAndIgnoresRemindersBesideIt() {
+        auto queued = [](const QString& text, const QString& mode) {
+            return QJsonObject{{"type", "attachment"}, {"timestamp", "2026-07-02T10:00:00Z"},
+                               {"attachment", QJsonObject{{"type", "queued_command"}, {"prompt", text},
+                                                          {"commandMode", mode}}}};
+        };
+        const QJsonObject first = claudePrompt("Build the login page", "2026-07-01T10:00:00Z");
+        auto r = scanner::parseClaudeSession(writeLog(jsonl({first, queued("also cover the logout page", "prompt"),
+                                                             queued("a task finished just now", "task-notification")})));
+        QCOMPARE(r->lastPrompt, QStringLiteral("also cover the logout page"));
+        QCOMPARE(r->lastActivity, scanner::parseTimestamp("2026-07-02T10:00:00Z"));
+
+        const QJsonArray parts{QJsonObject{{"type", "text"}, {"text", "<system-reminder>x</system-reminder>"}},
+                               QJsonObject{{"type", "text"}, {"text", "what does /etc/hosts say"}}};
+        r = scanner::parseClaudeSession(writeLog(jsonl({first, claudePrompt(parts, "2026-07-03T10:00:00Z")})));
+        QCOMPARE(r->lastPrompt, QStringLiteral("what does /etc/hosts say"));
+        // A path is not a slash command.
+        r = scanner::parseClaudeSession(writeLog(jsonl({first, claudePrompt("/tmp/a.png what is this")})));
+        QCOMPARE(r->lastPrompt, QStringLiteral("/tmp/a.png what is this"));
+    }
+
+    void lastPromptFallsBackToTheLastShortOneAndTheStart() {
+        auto r = scanner::parseClaudeSession(writeLog(jsonl({claudePrompt("hello there", "2026-07-01T10:00:00Z"),
+                                                             claudePrompt("yes", "2026-07-02T10:00:00Z")})));
+        QCOMPARE(r->lastPrompt, QStringLiteral("yes"));
+        QCOMPARE(r->lastActivity, scanner::parseTimestamp("2026-07-02T10:00:00Z"));
+        // Nothing typed at all.
+        r = scanner::parseClaudeSession(writeLog(jsonl({claudeReply("hello", "2026-07-01T10:00:00Z")})));
+        QVERIFY(r->lastPrompt.isEmpty());
+        QVERIFY(!r->lastActivity.isValid());
+        QCOMPARE(r->activity(), scanner::parseTimestamp("2026-07-01T10:00:00Z"));
+    }
+
+    void codexLastPrompt() {
+        const QString ts = "2026-07-0%1T10:00:00Z";
+        const QJsonObject meta{{"cwd", "/repo"}, {"id", "r"}, {"session_id", "r"}, {"timestamp", ts.arg(1)}};
+        auto lines = [&](const QJsonObject& m) {
+            return jsonl({
+                codexLine("session_meta", m),
+                codexUser("Write the billing webhook tests", ts.arg(1)),
+                codexLine("response_item", {{"type", "message"}, {"role", "user"},
+                                            {"content", QJsonArray{QJsonObject{{"type", "input_text"},
+                                                                               {"text", "now check the retry path"}}}}},
+                          ts.arg(2)),
+                codexUser("ok go", ts.arg(3)),
+                codexUser("# AGENTS.md instructions for /repo", ts.arg(4)),
+                codexUser("<environment_context>the cwd is here</environment_context>", ts.arg(4)),
+                codexLine("event_msg", {{"type", "agent_message"}, {"message", "Done."}}, ts.arg(5)),
+                codexLine("response_item", {{"type", "function_call_output"}, {"output", "the \"user_message\" words"}}),
+            });
+        };
+        auto r = scanner::parseCodexRollout(writeLog(lines(meta), "rollout-a.jsonl"));
+        QCOMPARE(r->title, QStringLiteral("Write the billing webhook tests"));
+        QCOMPARE(r->lastPrompt, QStringLiteral("now check the retry path"));
+        QCOMPARE(r->lastActivity, scanner::parseTimestamp(ts.arg(3)));
+
+        // A log from before Codex recorded threads is a person's...
+        r = scanner::parseCodexRollout(writeLog(lines({{"cwd", "/repo"}, {"id", "r"}}), "rollout-b.jsonl"));
+        QVERIFY(!r->isRootThread);
+        QCOMPARE(r->lastPrompt, QStringLiteral("now check the retry path"));
+        // ...a subagent's prompts are not.
+        QJsonObject sub = meta;
+        sub["id"] = "other";
+        sub["thread_source"] = "subagent";
+        r = scanner::parseCodexRollout(writeLog(lines(sub), "rollout-c.jsonl"));
+        QVERIFY(r->lastPrompt.isEmpty());
+        QVERIFY(!r->lastActivity.isValid());
+    }
+
+    void agyLastPrompt() {
+        const QString start = "2026-11-27T18:00:00Z", later = "2026-11-28T18:00:00Z", last = "2026-11-29T18:00:00Z";
+        auto parse = [&](const QString& id, const QByteArray& data) {
+            return scanner::parseAgyTranscript(writeAgyConversation(id, data));
+        };
+        auto r = parse("a", jsonl({agyPrompt(0, "Tidy up the parser code", start), agyReply(1, "Done."),
+                                   agyPrompt(2, "split it into two files", later), agyReply(3, "Split."),
+                                   agyPrompt(4, "thanks", last),
+                                   agyPrompt(5, "injected by agy and not typed", last, "SYSTEM")}));
+        QCOMPARE(r->lastPrompt, QStringLiteral("split it into two files"));
+        QCOMPARE(r->lastActivity, scanner::parseTimestamp(last));
+        // A prompt with no time takes the closest one before it.
+        r = parse("b", jsonl({agyPrompt(0, "Tidy up the parser code", start), agyReply(1, "Done.", later),
+                              agyPrompt(2, "split it into two files"), agyReply(3, "Split.", last)}));
+        QCOMPARE(r->lastPrompt, QStringLiteral("split it into two files"));
+        QCOMPARE(r->lastActivity, scanner::parseTimestamp(later));
+        // A subagent's prompt is the agent's.
+        r = scanner::parseAgyTranscript(writeAgyConversation(
+            "c", jsonl({agyPrompt(0, "look into this for me", last)}), "/repo", {}, "a"));
+        QVERIFY(r->lastPrompt.isEmpty());
+    }
+
+    void lastMessageIsLeftOutWhenItRepeatsTheTitle() {
+        const QString longPrompt = "word " + QString(150, 'z') + " and then some more";
+        auto r = scanner::parseClaudeSession(writeLog(userLine(longPrompt)));
+        QVERIFY(r->lastPrompt.size() > r->title.size());
+        QVERIFY(r->lastMessage().isEmpty());
+        // A title of Claude's own says something else.
+        r->aiTitle = "Sorting out the words";
+        QCOMPARE(r->lastMessage(), r->lastPrompt);
+        r->aiTitle = r->lastPrompt.toUpper();
+        QVERIFY(r->lastMessage().isEmpty());
+        QVERIFY(scanner::parseClaudeSession(writeLog(userLine(QString(300, 'z'))))->lastPrompt.size() == 200);
+    }
+
+    void listSortsByLastActivityAndSearchesTheLastPrompt() {
+        Record longOpen = makeRecord(Agent::Claude, "/r/a", "Old start", epoch(1000), "open");
+        longOpen.lastActivity = epoch(9000);
+        longOpen.lastPrompt = "now add a test for expiry";
+        const Record recent = makeRecord(Agent::Claude, "/r/expiry", "New start", epoch(5000), "recent");
+        const Record none = makeRecord(Agent::Claude, "/r/c", "No time", {}, "none");
+        const QList<Record> all{none, recent, longOpen};
+        QCOMPARE(resumeIds(query::run(all)), QStringList({"open", "recent", "none"}));
+        QCOMPARE(resumeIds(query::run(all, std::nullopt, {}, "TEST FOR")), QStringList({"open"}));
+        // A hit in the prompt ranks with the titles, above a path.
+        QStringList ids;
+        longOpen.lastActivity = epoch(2000);
+        for (const auto& row : SessionIndex::filter({recent, longOpen}, "expiry", false).rows) ids << row.record.resumeId;
+        QCOMPARE(ids, QStringList({"open", "recent"}));
+    }
+
+    void collapsedGroupUsesItsLatestActivity() {
+        Record root = codex("S1", "root", true, epoch(1000));
+        root.lastActivity = epoch(2000);
+        root.lastPrompt = "the person's words";
+        const Record sub = codex("S1", "sub", false, epoch(3000));
+        for (const auto& input : {QList<Record>{root, sub}, QList<Record>{sub, root}}) {
+            const QList<Record> d = query::dedupeSessions(input);
+            QCOMPARE(resumeIds(d), QStringList({"root"}));
+            QCOMPARE(d[0].lastPrompt, root.lastPrompt);
+            QCOMPARE(d[0].activity(), epoch(3000));
+            QCOMPARE(d[0].timestamp, epoch(1000));  // the ledger matches on the start
+        }
+    }
+
+    void cacheFromAnOlderVersionIsReparsedAndKeepsItsTitles() {
+        const QString log = writeCodexLog("11111111-2222-3333-4444-555555555555", "/repo", "Fix the beta bug");
+        QFile f(log);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(jsonl({codexUser("now add a changelog entry", "2026-07-06T12:00:00Z")}));
+        f.close();
+        refresh();
+        cache::storeGeneratedTitle("Beta Bug Fix", log, cachePath());
+
+        // As v0.1.4 wrote it: version 1, without the new fields.
+        auto edit = [&](const std::function<void(QJsonObject&)>& change) {
+            QFile c(cachePath());
+            QVERIFY(c.open(QIODevice::ReadOnly));
+            QJsonObject root = QJsonDocument::fromJson(c.readAll()).object();
+            c.close();
+            change(root);
+            QVERIFY(writeFile(cachePath(), QJsonDocument(root).toJson()));
+        };
+        edit([](QJsonObject& root) {
+            QJsonObject entry = root["entries"].toArray().first().toObject();
+            QJsonObject record = entry["record"].toObject();
+            QVERIFY(record.contains("lastPrompt") && record.contains("lastActivity"));
+            record.remove("lastPrompt");
+            record.remove("lastActivity");
+            entry["record"] = record;
+            root["entries"] = QJsonArray{entry};
+            root["version"] = 1;
+        });
+        // Storing a title rewrites the file, which mustn't pass the old entry off as new.
+        cache::storeGeneratedTitle("Beta Bug Fixed", log, cachePath());
+        const Record r = refresh().value(0);
+        QCOMPARE(r.lastPrompt, QStringLiteral("now add a changelog entry"));
+        QCOMPARE(r.lastActivity, scanner::parseTimestamp("2026-07-06T12:00:00Z"));
+        QCOMPARE(r.generatedTitle, QStringLiteral("Beta Bug Fixed"));
+        // And from then on it is cached like any other, the new fields included.
+        edit([](QJsonObject& root) { QCOMPARE(root["version"].toInt(), 2); });
+        QCOMPARE(refresh().value(0), r);
+        QCOMPARE(cache::load(cachePath()).value(0).mtimeNs, cache::modificationTimeNs(log).value());
+    }
+
+    // MARK: - Reading from the end
+
+    static QList<QByteArray> linesFromEnd(const QString& path, qint64 maxLine = 1 << 20, qint64 budget = 1 << 30) {
+        QList<QByteArray> out;
+        forEachLineFromEnd(path, maxLine, budget, [&](const QByteArray& l) {
+            out.prepend(l);
+            return true;
+        });
+        return out;
+    }
+
+    void linesFromTheEndMatchTheFile() {
+        // Lines of every length around the 64 KiB read, in two-, three- and
+        // four-byte characters, so reads end inside both lines and characters.
+        QList<QByteArray> want;
+        for (int i = 0; i < 400; ++i) want << QByteArray::number(i) + QString(u"é漢😀").repeated(i * 3 % 1000).toUtf8();
+        want << QString(u"漢").repeated(200'000).toUtf8();  // longer than several reads
+        want << "last";
+        QCOMPARE(linesFromEnd(writeLog(want.join('\n') + '\n', "a")), want);
+        QCOMPARE(linesFromEnd(writeLog(want.join('\n'), "b")), want);  // no final newline
+        QCOMPARE(linesFromEnd(writeLog("\n\none\n\ntwo\n\n", "c")), QList<QByteArray>({"one", "two"}));
+        QVERIFY(linesFromEnd(writeLog("", "d")).isEmpty());
+        QVERIFY(!forEachLineFromEnd(tmp("nope"), 1, 1, [](const QByteArray&) { return true; }));
+    }
+
+    void linesFromTheEndKeepToTheirLimits() {
+        const QByteArray giant(300'000, 'x');
+        const QString path = writeLog("first\n" + giant + "\nlast\n");
+        QCOMPARE(linesFromEnd(path, 100'000), QList<QByteArray>({"first", "last"}));
+        // The line the budget cuts off is not passed on in part.
+        QCOMPARE(linesFromEnd(path, 1 << 20, 200'000), QList<QByteArray>({"last"}));
+        int calls = 0;
+        forEachLineFromEnd(path, 1 << 20, 1 << 30, [&](const QByteArray&) { return ++calls < 2; });
+        QCOMPARE(calls, 2);
+    }
+
+    static QStringList spoken(const QList<transcript::Turn>& turns) {
+        QStringList out;
+        for (const transcript::Turn& t : turns) out << transcript::roleLabel(t.role, Agent::Claude) + ": " + t.text;
+        return out;
+    }
+
+    void claudeTailShowsTheLastExchanges() {
+        QList<QJsonObject> lines;
+        for (int i = 1; i <= 9; ++i) {
+            lines << claudePrompt(QString("question %1\nsecond line").arg(i), QString("2026-07-0%1T10:00:00Z").arg(i))
+                  << claudeReply("looking into it") << claudeToolResult("TOOL OUTPUT")
+                  << QJsonObject{{"type", "assistant"},
+                                 {"message", QJsonObject{{"role", "assistant"},
+                                                         {"content", QJsonArray{QJsonObject{
+                                                             {"type", "tool_use"},
+                                                             {"input", QJsonObject{{"command", "make"}}}}}}}}}
+                  << claudeReply(QString("answer %1 <b>é漢😀</b>").arg(i), QString("2026-07-0%1T10:05:00Z").arg(i))
+                  << claudePrompt("a skill's own words go here", {}, {{"isMeta", true}});
+        }
+        const QList<transcript::Turn> turns = transcript::tail(writeLog(jsonl(lines)), Agent::Claude, 2);
+        QCOMPARE(spoken(turns), QStringList({"You: question 8\nsecond line", "Claude: answer 8 <b>é漢😀</b>",
+                                             "You: question 9\nsecond line", "Claude: answer 9 <b>é漢😀</b>"}));
+        QCOMPARE(turns[0].when, scanner::parseTimestamp("2026-07-08T10:00:00Z"));
+        QCOMPARE(turns[1].when, scanner::parseTimestamp("2026-07-08T10:05:00Z"));
+        QCOMPARE(transcript::tail(tmp("nope.jsonl"), Agent::Claude), QList<transcript::Turn>());
+    }
+
+    void codexTailShowsEachPromptOnce() {
+        auto message = [](const QString& text) {
+            return codexLine("response_item", {{"type", "message"}, {"role", "user"},
+                                               {"content", QJsonArray{QJsonObject{{"type", "input_text"}, {"text", text}}}}});
+        };
+        const QString path = writeLog(jsonl({
+            codexLine("session_meta", {{"id", "x"}}), message("# AGENTS.md instructions for /repo"),
+            message("fix it"), codexUser("fix it", "2026-07-01T10:00:00Z"),
+            codexLine("event_msg", {{"type", "agent_message"}, {"message", "Looking."}}),
+            codexLine("response_item", {{"type", "function_call"}, {"name", "shell"}, {"arguments", "{}"}}),
+            codexLine("response_item", {{"type", "function_call_output"}, {"output", "TOOL OUTPUT"}}),
+            codexLine("event_msg", {{"type", "agent_message"}, {"message", "Fixed."}}),
+            message("ship it"), codexUser("ship it"),
+        }));
+        const QList<transcript::Turn> turns = transcript::tail(path, Agent::Codex);
+        QCOMPARE(spoken(turns), QStringList({"You: fix it", "Claude: Fixed.", "You: ship it"}));
+    }
+
+    void agyTailUnwrapsPromptsAndCountsAStepOnce() {
+        const QString path = writeLog(jsonl({
+            agyPrompt(0, "fix it", "2026-11-27T18:00:00Z"), agyReply(1, "Looking."),
+            QJsonObject{{"step_index", 2}, {"source", "MODEL"}, {"type", "GENERIC"}, {"content", "TOOL OUTPUT"}},
+            agyReply(3, "Fixed."), agyReply(3, "Fixed."),
+            agyPrompt(4, "ship it"), agyPrompt(4, "ship it"),
+        }));
+        const QList<transcript::Turn> turns = transcript::tail(path, Agent::Agy);
+        QCOMPARE(spoken(turns), QStringList({"You: fix it", "Claude: Fixed.", "You: ship it"}));
+        QCOMPARE(turns[0].when, scanner::parseTimestamp("2026-11-27T18:00:00Z"));
+    }
+
+    void tailWidensPastToolOutputAndCapsText() {
+        // Far more tool output than one read after the only exchange, and a
+        // last line still being written.
+        QByteArray data = jsonl({claudePrompt("question"), claudeReply(QString(u"漢").repeated(5000))});
+        for (int i = 0; i < 40; ++i) data += jsonl({claudeToolResult(QString(50'000, 'x'))});
+        data += "{\"type\":\"assistant\",\"mess";
+        const QList<transcript::Turn> turns = transcript::tail(writeLog(data), Agent::Claude);
+        QCOMPARE(turns.size(), 2);
+        QCOMPARE(turns[0].text, QStringLiteral("question"));
+        QCOMPARE(turns[1].text, QString(u"漢").repeated(1000) + QChar(0x2026));
+    }
+
+    // MARK: - The model's preview beside the list
+
+    void previewLoadsOnlyWhereTheSelectionRests() {
+        for (int i = 1; i <= 3; ++i)
+            writeClaudeLog("p", QString("s%1").arg(i), "/repo", QString("session number %1 here").arg(i),
+                           QString("2026-07-0%1T10:00:00.000Z").arg(i));
+        SessionRecallModel model(tmp("home"));
+        model.reload();
+        QTRY_COMPARE(model.rows().size(), 3);
+        auto shown = [&] { return model.tailTurns().value(0).toMap()["text"].toString(); };
+
+        QSignalSpy changed(&model, &SessionRecallModel::tailChanged);
+        for (int row : {0, 1, 2, 1}) model.select(row);
+        QVERIFY(model.tailLoading());
+        QVERIFY(model.tailTurns().isEmpty());
+        QTRY_COMPARE(shown(), QStringLiteral("session number 2 here"));
+        QVERIFY(!model.tailLoading());
+        QTest::qWait(200);
+        QCOMPARE(changed.size(), 5);  // four selections and one load
+        // The same row again changes nothing.
+        model.select(1);
+        QVERIFY(!model.tailTurns().isEmpty());
+
+        // A load still running when the selection moves on is dropped.
+        model.select(0);
+        QTest::qSleep(150);  // the pause is over...
+        QCoreApplication::processEvents(QEventLoop::AllEvents);  // ...so the load starts
+        model.select(2);
+        QVERIFY(model.tailTurns().isEmpty());
+        QTRY_VERIFY(!model.tailTurns().isEmpty());
+        QCOMPARE(shown(), QStringLiteral("session number 1 here"));
+
+        // A rescan reads the session on show again, in place.
+        QFile f(tmp("home/.claude/projects/p/s1.jsonl"));
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(jsonl({claudeReply("and its answer")}));
+        f.close();
+        QSignalSpy rows(&model, &SessionRecallModel::rowsChanged);
+        model.reload();
+        QTRY_COMPARE(rows.size(), 1);
+        model.select(2);
+        QVERIFY(!model.tailTurns().isEmpty());
+        QTRY_COMPARE(model.tailTurns().size(), 2);
+
+        model.select(-1);
+        QVERIFY(model.tailTurns().isEmpty());
+        QVERIFY(!model.tailLoading());
     }
 
     // MARK: - Cache

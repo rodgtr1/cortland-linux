@@ -59,6 +59,13 @@ struct Record {
     QString aiTitle;
     // A title made locally by Ollama for a Codex session; empty until titled.
     QString generatedTitle;
+    // The last thing the person asked: their last typed prompt of more than a
+    // few words ("yes, fix it" says nothing in a list), or else their last one.
+    // Whitespace collapsed and cut to 200 characters; empty when none was found.
+    QString lastPrompt;
+    // When they last typed anything, short prompts included. Invalid when the
+    // log doesn't say; see activity().
+    QDateTime lastActivity;
     // A shell line that resumes the session, with `cd <cwd> && ` only when the
     // cwd is known. For the clipboard; launching uses resumeArgv().
     QString resumeCommand;
@@ -71,6 +78,11 @@ struct Record {
 
     // What a row shows: Claude's title, then the local one, then the prompt.
     QString displayTitle() const;
+    // What the list sorts by and shows the age of: lastActivity, or else the
+    // start. Never the log's mtime, which moves without the person.
+    QDateTime activity() const { return lastActivity.isValid() ? lastActivity : timestamp; }
+    // lastPrompt, or empty when it would only repeat displayTitle().
+    QString lastMessage() const;
     // The bare argv that resumes the session, with no `cd`: the working
     // directory goes to the new tab separately.
     QStringList resumeArgv() const;
@@ -111,7 +123,17 @@ QString defaultLedgerPath(const QString& home = {});  // .../session-launch-ledg
 bool forEachLine(const QString& path, qint64 maxLineBytes,
                  const std::function<bool(const QByteArray& line, qint64 bytesConsumed, bool truncated)>& handle);
 
+// The same, from the end of the file: the last line first. Reads only as much
+// as `handle` asks for, and at most `byteBudget` bytes; a line the budget cuts
+// off, or one longer than `maxLineBytes`, is left out.
+bool forEachLineFromEnd(const QString& path, qint64 maxLineBytes, qint64 byteBudget,
+                        const std::function<bool(const QByteArray& line)>& handle);
+
 namespace scanner {
+
+// How far back from a log's end to look for the last prompt: an agent can work
+// for a long time, and log a lot, on one.
+inline constexpr qint64 kMaxLastPromptBytes = qint64(64) << 20;
 
 // Lines read per file while hunting for cwd, timestamp and the first prompt.
 inline constexpr int kMaxLinesPerFile = 2000;
@@ -163,8 +185,9 @@ struct Entry {
 };
 
 // Re-parses only what changed since the last call: files whose mtime matches
-// the cache reuse their record, new or modified files are parsed, and files
-// that are gone drop out. Writes the cache back and returns every record.
+// the cache reuse their record, new or modified files are parsed (every file,
+// when the cache was written by a version that recorded less), and files that
+// are gone drop out. Writes the cache back and returns every record.
 QList<Record> refresh(const Roots& roots, const QString& cachePath);
 // Sets the local title for the entry at `logPath` and saves. A log the cache
 // doesn't hold yet (a live session Session Recall hasn't scanned) is parsed as
@@ -234,14 +257,15 @@ void waitForPendingWrites();
 
 namespace query {
 
-// Filters, sorts newest first (no timestamp sinks), then caps. `repo` matches
-// repo or cwd; `search` matches title, aiTitle or cwd; both case-insensitive
+// Filters, sorts by last activity, newest first (no time sinks), then caps.
+// `repo` matches repo or cwd; `search` matches title, aiTitle, lastPrompt or cwd; both case-insensitive
 // substrings. A negative limit means none.
 QList<Record> run(const QList<Record>& records, std::optional<Agent> agent = std::nullopt,
                   const QString& repo = {}, const QString& search = {}, int limit = -1);
 
 // One row per logical session: Codex's root and subagent rollouts share a
-// sessionId, so each group keeps its root thread, or else its newest record.
+// sessionId, so each group keeps its root thread, or else its newest record,
+// dated by the group's latest activity.
 // First-seen order is kept.
 QList<Record> dedupeSessions(const QList<Record>& records);
 
@@ -324,6 +348,7 @@ enum class Role { User, Assistant, Tool };
 struct Turn {
     Role role = Role::User;
     QString text;
+    QDateTime when;  // set by tail() only
     bool operator==(const Turn&) const = default;
 };
 
@@ -337,6 +362,13 @@ struct Opening {
     QString reply;
 };
 Opening opening(const QString& logPath, qsizetype maxChars = 800);
+// How far back from a log's end tail() reads before settling for what it has.
+inline constexpr qint64 kMaxTailBytes = qint64(64) << 20;
+
+// A session's last few exchanges, oldest first: each thing the person asked and
+// the last thing the agent said to it, with no tool calls. Reads back from the
+// end of the log until it has them. Text past `maxChars` is cut with an ellipsis.
+QList<Turn> tail(const QString& logPath, Agent agent, int exchanges = 4, qsizetype maxChars = 1000);
 // "You", "Claude"/"Codex"/"Antigravity", "› tool": the header the Mac preview
 // puts on a turn.
 QString roleLabel(Role role, Agent agent);
@@ -424,11 +456,11 @@ public:
 
     // Blocking; call it on a worker thread. Refreshes the cache, fills missing
     // cwds from the launch ledger, collapses Codex subagent rollouts, and sorts
-    // newest first.
+    // most recently active first.
     QList<Record> scan() const;
 
-    // What the panel shows for a query. Shallow: title/aiTitle/cwd substring
-    // matches, title hits ranked above path-only hits, newest first within each.
+    // What the panel shows for a query. Shallow: title/aiTitle/lastPrompt/cwd
+    // substring matches, title and prompt hits ranked above path-only hits, newest first within each.
     // Deep: phrase matches inside transcript bodies, with snippets, which needs
     // `index`; without one it falls back to shallow rows and says
     // "loading deep search…". Pure and fast in shallow mode; a deep search walks

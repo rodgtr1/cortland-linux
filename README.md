@@ -92,7 +92,9 @@ and building from source.
   them, Format Document, Send Selection to Agent (`Ctrl+Shift+L`), and a
   Markdown reader.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
-  Antigravity sessions, preview them, and resume one in the right directory.
+  Antigravity sessions, most recently used first. Each shows the last thing
+  you asked; arrow through them to read their last few exchanges beside the
+  list, and resume one in the right directory.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the

@@ -246,7 +246,8 @@ QList<Record> SessionIndex::scan() const {
     QList<Record> records = cache::refresh(m_roots, m_cachePath);
     // Logs that never recorded a cwd get it from the launch Cortland made.
     records = ledger::backfillCwds(records, ledger::entries(m_ledgerPath));
-    // One row per session before anything else sees them, then newest first.
+    // One row per session before anything else sees them, then most recently
+    // active first.
     return query::run(query::dedupeSessions(records));
 }
 
@@ -272,13 +273,14 @@ SessionIndex::Filtered SessionIndex::filter(const QList<Record>& records, const 
         if (queryText.isEmpty()) {
             take(matches);
         } else {
-            // Title hits rank above path-only hits: typing "mac" matches every
+            // Title and last-prompt hits rank above path-only hits: typing "mac" matches every
             // session under a repo with "mac" in its path, and those shouldn't
             // bury the sessions actually about it.
             QList<Record> titleHits, pathOnly;
             for (const Record& r : matches) {
                 const bool hit = r.title.contains(queryText, Qt::CaseInsensitive) ||
-                                 r.aiTitle.contains(queryText, Qt::CaseInsensitive);
+                                 r.aiTitle.contains(queryText, Qt::CaseInsensitive) ||
+                                 r.lastPrompt.contains(queryText, Qt::CaseInsensitive);
                 (hit ? titleHits : pathOnly).append(r);
             }
             take(titleHits + pathOnly);

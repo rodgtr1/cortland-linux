@@ -4,9 +4,10 @@ import QtQuick.Controls.Material
 import QtQuick.Layouts
 
 // Session Recall: every past Claude Code, Codex, and agy session on this machine,
-// newest first. Type to filter, Enter resumes the selected one in a new tab,
-// Ctrl+Enter previews its transcript, Esc closes. Deep searches inside the
-// transcripts too.
+// most recently used first, with the selected one's last few exchanges beside
+// the list when the window has room. Type to filter, Enter resumes the selected
+// one in a new tab, Ctrl+Enter shows its whole transcript, Esc closes. Deep
+// searches inside the transcripts too.
 Popup {
     id: panel
     // Where a session that never recorded its directory resumes.
@@ -15,8 +16,10 @@ Popup {
     modal: true
     focus: true
     anchors.centerIn: Overlay.overlay
-    width: Math.min(720, (parent ? parent.width : 720) - 80)
-    height: Math.min(520, (parent ? parent.height : 520) - 80)
+    // Room for the list and the preview side by side.
+    readonly property bool wide: parent !== null && parent.width - 80 >= 860
+    width: Math.min(wide ? 1160 : 720, (parent ? parent.width : 720) - 80)
+    height: Math.min(wide ? 640 : 520, (parent ? parent.height : 520) - 80)
     padding: 0
     Material.roundedScale: appTheme.radius
     Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.45) }
@@ -31,6 +34,18 @@ Popup {
         list.currentIndex = 0
         field.forceActiveFocus()
         field.selectAll()
+        selectCurrent()
+    }
+    onWideChanged: selectCurrent()
+
+    // Has the preview beside the list follow the selection.
+    function selectCurrent() {
+        if (opened && wide) recall.select(list.count > 0 ? list.currentIndex : -1)
+    }
+    Connections {
+        target: recall
+        // After the list has taken the new rows in.
+        function onRowsChanged() { Qt.callLater(panel.selectCurrent) }
     }
 
     function resumeCurrent() {
@@ -57,7 +72,7 @@ Popup {
             TextField {
                 id: field
                 Layout.fillWidth: true
-                placeholderText: qsTr("Search past sessions…    Ctrl+Enter to preview")
+                placeholderText: qsTr("Search past sessions…    Ctrl+Enter: transcript")
                 text: recall.query
                 onTextEdited: { recall.query = text; list.currentIndex = 0 }
                 Keys.onPressed: (event) => {
@@ -119,64 +134,151 @@ Popup {
             }
         }
 
-        ListView {
-            id: list
+        RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            clip: true
-            model: recall.rows
-            currentIndex: 0
-            highlightMoveDuration: 0
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar {}
+            spacing: 12
 
-            delegate: Rectangle {
-                id: row
-                required property var modelData
-                required property int index
-                width: ListView.view.width
-                height: 48
-                radius: Math.min(4, appTheme.radius)
-                color: ListView.isCurrentItem ? Qt.alpha(Qt.color(appTheme.accent), 0.18)
-                                              : rowHover.hovered ? Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.05)
-                                                                 : "transparent"
-                Column {
-                    anchors.verticalCenter: parent.verticalCenter
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    spacing: 2
-                    Label {
-                        width: parent.width
-                        text: row.modelData.title
-                        color: appTheme.foreground
-                        font.pixelSize: 13
-                        elide: Text.ElideRight
+            ListView {
+                id: list
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: recall.rows
+                currentIndex: 0
+                onCurrentIndexChanged: panel.selectCurrent()
+                highlightMoveDuration: 0
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+
+                delegate: Rectangle {
+                    id: row
+                    required property var modelData
+                    required property int index
+                    width: ListView.view.width
+                    height: modelData.lastMessage.length > 0 ? 66 : 48
+                    radius: Math.min(4, appTheme.radius)
+                    color: ListView.isCurrentItem ? Qt.alpha(Qt.color(appTheme.accent), 0.18)
+                                                  : rowHover.hovered ? Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.05)
+                                                                     : "transparent"
+                    Column {
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        spacing: 2
+                        Label {
+                            width: parent.width
+                            text: row.modelData.title
+                            textFormat: Text.PlainText
+                            color: appTheme.foreground
+                            font.pixelSize: 13
+                            elide: Text.ElideRight
+                        }
+                        // The last thing the person asked.
+                        Label {
+                            id: lastMessage
+                            width: parent.width
+                            visible: row.modelData.lastMessage.length > 0
+                            text: "\u203a " + row.modelData.lastMessage
+                            textFormat: Text.PlainText
+                            color: appTheme.foreground
+                            opacity: 0.8
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            width: parent.width
+                            text: row.modelData.subtitle
+                            textFormat: Text.PlainText
+                            color: appTheme.foreground
+                            opacity: 0.55
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                        }
                     }
-                    Label {
-                        width: parent.width
-                        text: row.modelData.subtitle
-                        color: appTheme.foreground
-                        opacity: 0.55
-                        font.pixelSize: 11
-                        elide: Text.ElideRight
+                    HoverHandler { id: rowHover }
+                    TapHandler {
+                        onTapped: list.currentIndex = row.index
+                        onDoubleTapped: { list.currentIndex = row.index; panel.resumeCurrent() }
                     }
                 }
-                HoverHandler { id: rowHover }
-                TapHandler {
-                    onTapped: list.currentIndex = row.index
-                    onDoubleTapped: { list.currentIndex = row.index; panel.resumeCurrent() }
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: list.count === 0
+                    text: recall.loading ? qsTr("Reading sessions…")
+                                         : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, or agy sessions on this machine yet.")
+                    color: appTheme.foreground
+                    opacity: 0.55
                 }
             }
 
-            Label {
-                anchors.centerIn: parent
-                visible: list.count === 0
-                text: recall.loading ? qsTr("Reading sessions…")
-                                     : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, or agy sessions on this machine yet.")
-                color: appTheme.foreground
-                opacity: 0.55
+            // The selected session's last few exchanges, the newest at the bottom.
+            // Only ever shown: the keyboard stays with the search field.
+            Rectangle {
+                visible: panel.wide
+                Layout.fillHeight: true
+                Layout.preferredWidth: Math.round(panel.width * 0.44)
+                color: appTheme.background
+                radius: Math.min(4, appTheme.radius)
+
+                Flickable {
+                    id: tail
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    clip: true
+                    contentWidth: width
+                    contentHeight: exchanges.height
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar {}
+                    function toEnd() { contentY = Math.max(0, contentHeight - height) }
+                    onContentHeightChanged: toEnd()
+                    onHeightChanged: toEnd()
+
+                    Column {
+                        id: exchanges
+                        width: tail.width - 12
+                        spacing: 12
+                        Repeater {
+                            model: recall.tailTurns
+                            delegate: Column {
+                                id: turn
+                                required property var modelData
+                                width: exchanges.width
+                                spacing: 3
+                                Label {
+                                    width: parent.width
+                                    text: turn.modelData.age.length > 0 ? turn.modelData.label + " \u00b7 " + turn.modelData.age
+                                                                        : turn.modelData.label
+                                    textFormat: Text.PlainText
+                                    color: turn.modelData.user ? appTheme.accent : appTheme.foreground
+                                    opacity: 0.85
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+                                Label {
+                                    width: parent.width
+                                    text: turn.modelData.text
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: appTheme.foreground
+                                    font.pixelSize: 12
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: list.count > 0 && recall.tailTurns.length === 0
+                    text: recall.tailLoading ? qsTr("Loading…") : qsTr("Nothing in this session to show.")
+                    color: appTheme.foreground
+                    opacity: 0.55
+                }
             }
         }
 
@@ -220,6 +322,7 @@ Popup {
                 Label {
                     Layout.fillWidth: true
                     text: recall.previewTitle
+                    textFormat: Text.PlainText
                     color: appTheme.foreground
                     font.pixelSize: 15
                     font.bold: true

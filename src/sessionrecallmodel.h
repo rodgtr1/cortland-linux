@@ -23,6 +23,9 @@ class SessionRecallModel : public QObject {
     Q_PROPERTY(QString previewTitle READ previewTitle NOTIFY previewChanged)
     Q_PROPERTY(QVariantList previewTurns READ previewTurns NOTIFY previewChanged)
     Q_PROPERTY(bool previewLoading READ previewLoading NOTIFY previewChanged)
+    // The selected row's last few exchanges, shown beside the list.
+    Q_PROPERTY(QVariantList tailTurns READ tailTurns NOTIFY tailChanged)
+    Q_PROPERTY(bool tailLoading READ tailLoading NOTIFY tailChanged)
 
 public:
     explicit SessionRecallModel(const QString& home = {}, QObject* parent = nullptr);
@@ -40,6 +43,8 @@ public:
     QString previewTitle() const { return m_previewTitle; }
     QVariantList previewTurns() const { return m_previewTurns; }
     bool previewLoading() const { return m_previewLoading; }
+    QVariantList tailTurns() const { return m_tailTurns; }
+    bool tailLoading() const { return m_tailLoading; }
 
     // Re-reads the logs (cheap when the cache is warm); call when the panel opens.
     Q_INVOKABLE void reload();
@@ -47,6 +52,9 @@ public:
     // log never recorded one, in `fallbackCwd`.
     Q_INVOKABLE void resume(int row, const QString& fallbackCwd);
     Q_INVOKABLE void preview(int row);
+    // Loads tailTurns for row `row` once the selection has rested there a
+    // moment; -1 for no row. Selecting the session already shown does nothing.
+    Q_INVOKABLE void select(int row);
     // "5 minutes ago", for a row's age.
     static QString relativeAge(const QDateTime& when, const QDateTime& now);
 
@@ -57,6 +65,7 @@ signals:
     void rowsChanged();
     void loadingChanged();
     void previewChanged();
+    void tailChanged();
     void resumeRequested(const QString& cwd, const QStringList& argv, const QString& title);
 
 private:
@@ -65,6 +74,7 @@ private:
     void runDeepSearch();
     void buildDeepIndex();
     void setLoading(bool loading);
+    void loadTail();
 
     sessionrecall::SessionIndex m_index;
     sessionrecall::SessionTitleQueue* m_titles;
@@ -81,11 +91,22 @@ private:
     QString m_previewTitle;
     QVariantList m_previewTurns;
     bool m_previewLoading = false;
+    // The session select() was last given; a load that finishes for another is
+    // stale.
+    QString m_tailPath;
+    sessionrecall::Agent m_tailAgent = sessionrecall::Agent::Claude;
+    QVariantList m_tailTurns;
+    bool m_tailLoading = false;
+    // The logs were read again since, so the session on show may have more.
+    bool m_tailStale = false;
     // Bumped by every new scan, search, and preview; work that finishes
     // under an older number is stale and dropped.
     int m_scanGeneration = 0;
     int m_searchGeneration = 0;
     int m_previewGeneration = 0;
+    int m_tailGeneration = 0;
     // Deep search walks whole transcripts, so it waits for typing to pause.
     QTimer m_deepDelay;
+    // Holding an arrow key passes rows faster than this and loads none of them.
+    QTimer m_tailDelay;
 };

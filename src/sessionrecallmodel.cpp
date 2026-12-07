@@ -11,6 +11,9 @@ SessionRecallModel::SessionRecallModel(const QString& home, QObject* parent)
     m_deepDelay.setSingleShot(true);
     m_deepDelay.setInterval(200);
     connect(&m_deepDelay, &QTimer::timeout, this, &SessionRecallModel::runDeepSearch);
+    m_tailDelay.setSingleShot(true);
+    m_tailDelay.setInterval(120);
+    connect(&m_tailDelay, &QTimer::timeout, this, &SessionRecallModel::loadTail);
     // A Codex session titled by Ollama: show the new title in place.
     connect(m_titles, &SessionTitleQueue::titled, this, [this](const QString& logPath, const QString& title) {
         for (Record& r : m_records)
@@ -59,6 +62,7 @@ void SessionRecallModel::reload() {
             // Logs changed, so an index built from the old ones is stale.
             if (records != self->m_records) self->m_deepIndex.reset();
             self->m_records = records;
+            self->m_tailStale = true;
             self->setLoading(false);
             self->refilter();
         });
@@ -86,9 +90,10 @@ void SessionRecallModel::apply(const SessionIndex::Filtered& f) {
         const Record& r = row.record;
         QStringList parts{agentName(r.agent)};
         if (!r.repo.isEmpty()) parts << r.repo;
-        if (const QString age = relativeAge(r.timestamp, now); !age.isEmpty()) parts << age;
+        if (const QString age = relativeAge(r.activity(), now); !age.isEmpty()) parts << age;
         // A deep hit shows the matching line in place of agent, repo, and age.
         rows << QVariantMap{{"title", r.displayTitle()},
+                            {"lastMessage", r.lastMessage()},
                             {"subtitle", row.snippet.isEmpty() ? parts.join(QStringLiteral(" \u00b7 ")) : row.snippet},
                             {"agent", agentName(r.agent)}};
         visible << r;
@@ -209,5 +214,45 @@ void SessionRecallModel::preview(int row) {
             self->m_previewTurns = out;
             self->m_previewLoading = false;
             emit self->previewChanged();
+        });
+}
+
+void SessionRecallModel::select(int row) {
+    const bool any = row >= 0 && row < m_shown.size();
+    const QString path = any ? m_shown[row].record.logPath : QString();
+    if (path == m_tailPath && !(any && m_tailStale)) return;
+    m_tailStale = false;
+    ++m_tailGeneration;  // a load still running is now out of date
+    if (path != m_tailPath) {
+        m_tailPath = path;
+        if (any) m_tailAgent = m_shown[row].record.agent;
+        // Nothing rather than another session's words while it loads.
+        m_tailTurns.clear();
+        m_tailLoading = any;
+        emit tailChanged();
+    }
+    if (any) m_tailDelay.start();
+    else m_tailDelay.stop();
+}
+
+void SessionRecallModel::loadTail() {
+    const int generation = m_tailGeneration;
+    const QString path = m_tailPath;
+    const Agent agent = m_tailAgent;
+    if (path.isEmpty()) return;
+    QPointer<SessionRecallModel> self(this);
+    QtConcurrent::run([path, agent] { return transcript::tail(path, agent); })
+        .then(this, [self, generation, agent](const QList<transcript::Turn>& turns) {
+            if (!self || generation != self->m_tailGeneration) return;
+            const QDateTime now = QDateTime::currentDateTimeUtc();
+            QVariantList out;
+            for (const transcript::Turn& t : turns)
+                out << QVariantMap{{"label", transcript::roleLabel(t.role, agent)},
+                                   {"user", t.role == transcript::Role::User},
+                                   {"age", relativeAge(t.when, now)},
+                                   {"text", t.text}};
+            self->m_tailTurns = out;
+            self->m_tailLoading = false;
+            emit self->tailChanged();
         });
 }
