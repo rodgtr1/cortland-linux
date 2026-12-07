@@ -333,13 +333,19 @@ mac_running_pid() {
     ps -axo pid=,comm= | awk -v exe="$MAC_APP/Contents/MacOS/Cortland" '{ pid = $1; sub(/^ *[0-9]+ +/, "") } $0 == exe { print pid; exit }'
 }
 
-# Quits a running Cortland, asking first. Quitting closes every pane.
+# Quits a running Cortland, asking first. From 0.12.0, which ships cortlandd,
+# agents keep running; before that, quitting ends them.
 mac_quit() {
     pid="$(mac_running_pid)"
     [ -n "$pid" ] || return 0
     if [ -z "$noconfirm" ]; then
         (: </dev/tty) 2>/dev/null || die "Cortland is running; quit it first (or pass --yes to quit it)"
-        printf 'Cortland is running. Quitting it closes every pane and the agents in them. Quit now? [y/N] ' >/dev/tty
+        if [ -x "$MAC_APP/Contents/MacOS/cortlandd" ]; then
+            effect="Quitting it closes idle shells; agents keep running unless you turned that off."
+        else
+            effect="Quitting it closes every pane and the agents in them."
+        fi
+        printf 'Cortland is running. %s Quit now? [y/N] ' "$effect" >/dev/tty
         read -r answer </dev/tty || answer=""
         case "$answer" in y|Y|yes|YES) ;; *) die "quit Cortland, then run this again" ;; esac
     fi
