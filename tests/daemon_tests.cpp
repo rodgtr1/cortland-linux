@@ -1374,20 +1374,62 @@ private slots:
         newDaemon.waitForFinished(3000);
     }
 
+    // Closing a pane ends the program in front of its shell, even one that
+    // ignores the hangup; cortlandd ignoring hangups itself isn't inherited.
+    void endingASessionEndsItsForegroundProgram_data() {
+        QTest::addColumn<QString>("trap");
+        QTest::newRow("plain") << QString();
+        QTest::newRow("ignores hangup") << QStringLiteral("trap '' HUP; ");
+    }
+    void endingASessionEndsItsForegroundProgram() {
+        QFETCH(QString, trap);
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-end-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString bin = findBuiltCortlanddBin();
+        if (bin.isEmpty()) QSKIP("cortlandd not built");
+        QProcess daemon;
+        daemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--control-socket"),
+                           dir.filePath(QStringLiteral("c.sock"))});
+        QVERIFY(daemon.waitForStarted(3000));
+        const auto done = qScopeGuard([&] {
+            DaemonPty::setSocketPathOverride({});
+            daemon.terminate();
+            daemon.waitForFinished(3000);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 5000);
+        DaemonPty::setSocketPathOverride(sock);
+        // An interactive shell gives the program a process group of its own.
+        DaemonPty client;
+        QVERIFY(client.start(QStringLiteral("/bin/bash"), {QStringLiteral("--norc"), QStringLiteral("-i")}, dir.path(), {},
+                             80, 24, 0, 0));
+        const QString pidFile = dir.filePath(QStringLiteral("pid"));
+        client.write(QStringLiteral("sh -c \"%1echo \\$\\$ > %2; while :; do sleep 0.1; done\"\n").arg(trap, pidFile).toUtf8());
+        pid_t pid = 0;
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            QFile f(pidFile);
+            if (f.open(QIODevice::ReadOnly)) pid = f.readAll().trimmed().toInt();
+            return pid > 0;
+        }(), 5000);
+        QVERIFY(QFileInfo::exists(QStringLiteral("/proc/%1").arg(pid)));
+        QVERIFY(DaemonPty::killAllSessions(sock));
+        QTRY_VERIFY_WITH_TIMEOUT(::kill(pid, 0) != 0, 6000);
+    }
+
     void quitPromptTextFormatting() {
-        QCOMPARE(SessionStore::quitPromptText(1, {}, true, {}),
-                 QStringLiteral("1 agent will keep running in the background. Quit Cortland?"));
-        QCOMPARE(SessionStore::quitPromptText(3, {}, true, {}),
-                 QStringLiteral("3 agents will keep running in the background. Quit Cortland?"));
-        QCOMPARE(SessionStore::quitPromptText(1, {}, false, {}),
-                 QStringLiteral("1 agent will be stopped. Quit Cortland?"));
-        QCOMPARE(SessionStore::quitPromptText(2, {}, false, {}),
-                 QStringLiteral("2 agents will be stopped. Quit Cortland?"));
-        QCOMPARE(SessionStore::quitPromptText(0, {QStringLiteral("vim")}, true, {}),
-                 QStringLiteral("Quit Cortland? It is still running vim."));
-        const QString mixed = SessionStore::quitPromptText(1, {}, true, {QStringLiteral("notes.md")});
-        QVERIFY(mixed.contains(QStringLiteral("1 agent will keep running in the background.")));
-        QVERIFY(mixed.contains(QStringLiteral("Unsaved changes to notes.md will be lost.")));
+        const auto text = [](const QVariantMap& m) { return SessionStore::quitPromptText(m); };
+        QCOMPARE(text({}), QString());
+        QCOMPARE(text({{"working", 1}}), QStringLiteral("1 agent is working."));
+        QCOMPARE(text({{"idle", 3}}), QStringLiteral("3 agents are idle."));
+        QCOMPARE(text({{"working", 2}, {"idle", 1}}), QStringLiteral("2 agents are working, and 1 is idle."));
+        QCOMPARE(text({{"working", 1}, {"idle", 2}, {"headless", 1}}),
+                 QStringLiteral("1 agent is working, and 2 are idle. 1 runs in the background, with no pane."));
+        QCOMPARE(text({{"programs", QStringList{"npm", "vim"}}}), QStringLiteral("Still running: npm, vim."));
+        QCOMPARE(text({{"idle", 1}, {"programs", QStringList{"npm"}}, {"otherWindows", true}}),
+                 QStringLiteral("1 agent is idle. Also running: npm. Ending sessions ends them in your other windows too."));
+        QCOMPARE(text({{"local", QStringList{"vim"}}, {"otherWindows", true}}), QStringLiteral("Quitting will stop vim."));
+        QCOMPARE(text({{"working", 1}, {"unsaved", QStringList{"notes.md"}}}),
+                 QStringLiteral("1 agent is working. Unsaved changes to notes.md will be lost."));
     }
 
     // --- Milestone 2 (Step 2a) tests -----------------------------------------

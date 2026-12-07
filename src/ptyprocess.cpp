@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <chrono>
 #include <thread>
 #include <poll.h>
 #include <fcntl.h>
@@ -248,6 +249,9 @@ bool Pty::start(const QString& program, const QStringList& args, const QString& 
         // Children start with default signal handling, whatever Qt set up.
         signal(SIGPIPE, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        // cortlandd ignores hangups, and a program would inherit that: closing
+        // its pane would then leave it running with no terminal.
+        signal(SIGHUP, SIG_DFL);
         closeInheritedFds();
         if (m_scoped) scopeToSelf();
         execvpe(exe.constData(), argv.data(), envp.data());
@@ -418,6 +422,19 @@ void Pty::terminate() {
         reaped = checkExited(150);
     }
     if (reaped) m_exited = true;
+    // The shell is gone, but what ran in front of it may have ignored the
+    // hangup. Off this thread, with time to clean up first.
+    if (pgid > 0 && pgid != m_pid && kill(-pgid, 0) == 0) {
+        std::thread([pgid] {
+            for (const int sig : {SIGTERM, SIGKILL}) {
+                for (int i = 0; i < 10; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    if (kill(-pgid, 0) != 0) return;
+                }
+                kill(-pgid, sig);
+            }
+        }).detach();
+    }
 }
 
 pid_t Pty::foregroundPgrp() const {

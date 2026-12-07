@@ -245,14 +245,16 @@ Item {
         return out
     }
 
-    function runningDaemonCount() {
-        let count = 0
+    // The sessions quitting would leave running: {agents: [state], programs: [name]}.
+    function runningSessions() {
+        const out = { agents: [], programs: [] }
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
-            if (v && v.isTerminal && v.daemonBacked && v.isBusySession())
-                ++count
+            if (!v || !v.isTerminal || !v.daemonBacked || !v.isBusySession()) continue
+            if (v.agentState !== "idle") out.agents.push(v.agentState)
+            else out.programs.push(v.foregroundProcess() || v.paneName || qsTr("a session"))
         }
-        return count
+        return out
     }
 
     // Changes panes are not restored: they are left out of the saved tree.

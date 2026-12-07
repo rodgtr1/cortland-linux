@@ -16,7 +16,7 @@ In scope:
   session (`DaemonPty`) or an in-process `Pty` fallback through the same API.
 - Session ID persistence in `session.json` so restored panes reattach with the
   same `CORTLAND_PANE_ID` and replay buffered output.
-- `[sessions] keep_running_on_quit = true` setting and **Stop All Sessions**
+- `[sessions] keep_running_on_quit = true` setting and **End All Sessions**
   command-palette action.
 - Sandboxed panes blocked from reaching the daemon socket.
 
@@ -172,13 +172,14 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
 - **Closing a pane or tab:** Sends `Kill` to `cortlandd`, terminating the
   session's child process and removing the session.
 - **Quitting or crashing the window:** With `[behavior] confirm_close = true`
-  and daemon-backed agents/processes running, quitting prompts the user (stating
-  whether they will keep running in the background when `keep_running_on_quit =
-  true`, or be stopped when `keep_running_on_quit = false`). By default
+  and daemon-backed or headless sessions running, quitting says what is running
+  and offers **Quit and keep sessions** or **Quit and end sessions** (which
+  sends `KillAll`, so headless workers and other windows' sessions end too);
+  `keep_running_on_quit` picks the default button, and what happens unasked. By default
   (`keep_running_on_quit = true`), closing the window kills idle bare shells at
   their prompt while leaving busy panes (anything running in the foreground, or
   a command pane started with `argv`/`command`) alive in `cortlandd`. With
-  `keep_running_on_quit = false`, quitting kills all sessions. **Stop All
+  `keep_running_on_quit = false`, quitting kills all sessions. **End All
   Sessions** in the command palette sends `KillAll` to `cortlandd`.
 - **Reopening unattached sessions on launch (never auto-kill):** On every
   launch, regardless of `restore_session`, Cortland first probes `cortlandd`

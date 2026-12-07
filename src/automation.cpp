@@ -729,6 +729,7 @@ QVariantList Automation::agentInbox() const {
         QVariantMap row{{"paneId", f.paneId},
                         {"sessionId", f.sessionId},
                         {"headless", f.headless},
+                        {"exited", f.exited},
                         // Shown in the window's agent view right now.
                         {"viewing", f.headless && f.paneId == m_agentViewPane},
                         {"tabId", f.tabId},

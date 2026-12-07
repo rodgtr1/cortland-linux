@@ -566,26 +566,43 @@ ApplicationWindow {
         openInitialSessions()
     }
 
-    function quitPromptForCurrentState() {
-        if (remoteHelper.isRemote || daemonControl.displaced || daemonControl.pendingTakeover) return ""
-        let daemonCount = 0
-        let localRunning = []
-        let unsaved = []
+    // What's running, for SessionStore.quitPromptText, with `sessions`: how
+    // many sessions the quit dialog can keep or end.
+    function runningForQuit() {
+        const r = { working: 0, idle: 0, headless: 0, programs: [], local: [], unsaved: [],
+                    otherWindows: multiWindow.otherWindowCount > 0, sessions: 0 }
+        if (remoteHelper.isRemote || daemonControl.displaced || daemonControl.pendingTakeover) return r
+        const addAgent = state => { if (state === "working") ++r.working; else ++r.idle }
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
-            // The agent view's worker runs on headless whatever quitting does
-            // to it, as the other headless workers do: no reason to ask.
+            // The agent view's worker is counted with the headless ones.
             if (!g || g.agentView) continue
-            daemonCount += g.runningDaemonCount()
-            localRunning = localRunning.concat(g.runningProcesses(true))
-            unsaved = unsaved.concat(g.unsavedFiles())
+            r.unsaved = r.unsaved.concat(g.unsavedFiles())
+            if (!config.confirmClose) continue
+            const s = g.runningSessions()
+            s.agents.forEach(addAgent)
+            r.programs = r.programs.concat(s.programs)
+            r.local = r.local.concat(g.runningProcesses(true))
         }
-        const askRunning = config.confirmClose && (daemonCount > 0 || localRunning.length > 0)
-        if (!askRunning && unsaved.length === 0) return ""
-        return session.quitPromptText(askRunning ? daemonCount : 0,
-                                      askRunning ? localRunning : [],
-                                      config.keepRunningOnQuit,
-                                      unsaved)
+        if (config.confirmClose) {
+            for (const row of automation.agentInbox) {
+                if (!row.headless || row.exited) continue
+                addAgent(row.state)
+                ++r.headless
+            }
+        }
+        r.sessions = r.working + r.idle + r.programs.length
+        return r
+    }
+
+    // Set by the quit dialog, over keep_running_on_quit: "keep", "end" or "".
+    property string quitChoice: ""
+    readonly property bool endsSessionsOnQuit: quitChoice.length > 0 ? quitChoice === "end" : !config.keepRunningOnQuit
+
+    function quitWith(choice) {
+        quitChoice = choice
+        closingConfirmed = true
+        close()
     }
 
     onClosing: (close) => {
@@ -593,17 +610,13 @@ ApplicationWindow {
             saveSession()
             return
         }
-        const prompt = quitPromptForCurrentState()
+        const running = runningForQuit()
+        const prompt = session.quitPromptText(running)
         if (prompt.length > 0) {
             close.accepted = false
-            let hasUnsaved = false
-            for (let i = 0; i < grids.count; ++i) {
-                const g = grids.itemAt(i)
-                if (g && g.unsavedFiles().length > 0) { hasUnsaved = true; break }
-            }
-            askThen(hasUnsaved ? qsTr("Unsaved changes") : qsTr("Quit Cortland"),
-                    prompt,
-                    () => { win.closingConfirmed = true; win.close() })
+            quitDialog.message = prompt
+            quitDialog.hasSessions = running.sessions > 0
+            quitDialog.open()
             return
         }
         saveSession()
@@ -1158,7 +1171,7 @@ ApplicationWindow {
               shortcut: "", icon: icon.eye, run: () => { approvals.sessionAutoApprove = !approvals.sessionAutoApprove } },
             { title: qsTr("Continue in Fresh Session"), shortcut: "", icon: icon.handoff,
               run: () => win.continueInFreshSession(stack.currentIndex) },
-            { title: qsTr("Stop All Sessions"), shortcut: "", icon: icon.close,
+            { title: qsTr("End All Sessions"), shortcut: "", icon: icon.close,
               run: () => win.stopAllSessions() }
         ]
         if (remoteHelper.isRemote) {
@@ -2225,13 +2238,95 @@ ApplicationWindow {
         onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
     }
 
+    ThemedDialog {
+        id: quitDialog
+        objectName: "quitDialog"
+        property string message: ""
+        // Sessions that can be kept or ended, not only unsaved files or
+        // programs that end with the window.
+        property bool hasSessions: false
+        readonly property Item defaultButton: !hasSessions ? quitButton : config.keepRunningOnQuit ? keepButton : endButton
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Quit Cortland?")
+        implicitWidth: Math.min(580, win.width - 80)
+        onOpened: defaultButton.forceActiveFocus()
+        onClosed: if (win.currentGrid) win.currentGrid.focusPane(win.currentGrid.activePane)
+
+        component QuitButton: Button {
+            id: qb
+            property color textColor: appTheme.foreground
+            readonly property bool isDefault: quitDialog.defaultButton === qb
+            flat: true
+            leftPadding: 14
+            rightPadding: 14
+            contentItem: Text {
+                text: qb.text
+                font: qb.font
+                color: qb.isDefault ? appTheme.accentForeground : qb.textColor
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle {
+                implicitHeight: 36
+                radius: Math.min(6, appTheme.radius)
+                color: qb.isDefault ? appTheme.accent : qb.hovered ? appTheme.surface0 : "transparent"
+                border.width: qb.activeFocus ? 2 : 0
+                border.color: qb.isDefault ? appTheme.foreground : appTheme.accent
+            }
+            Keys.onReturnPressed: clicked()
+            Keys.onEnterPressed: clicked()
+        }
+
+        Label {
+            text: quitDialog.message
+            wrapMode: Text.WordWrap
+            width: quitDialog.availableWidth
+        }
+        footer: Item {
+            implicitHeight: quitButtons.implicitHeight + 24
+            Flow {
+                id: quitButtons
+                anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 16; rightMargin: 16 }
+                layoutDirection: Qt.RightToLeft
+                spacing: 8
+                // Right to left, the default first in the corner; Tab goes on
+                // from it.
+                QuitButton {
+                    id: keepButton
+                    visible: quitDialog.hasSessions
+                    text: qsTr("Quit and keep sessions")
+                    onClicked: win.quitWith("keep")
+                }
+                QuitButton {
+                    id: endButton
+                    visible: quitDialog.hasSessions
+                    text: qsTr("Quit and end sessions")
+                    textColor: appTheme.error
+                    onClicked: win.quitWith("end")
+                }
+                QuitButton {
+                    id: quitButton
+                    visible: !quitDialog.hasSessions
+                    text: qsTr("Quit")
+                    onClicked: win.quitWith("")
+                }
+                QuitButton {
+                    text: qsTr("Cancel")
+                    onClicked: quitDialog.close()
+                }
+            }
+        }
+    }
+
     // Test runs keep their hands off the real cost history.
     readonly property bool recordsCosts: !launch.scripted || launch.sessionTest
     Connections {
         target: Qt.application
         function onAboutToQuit() {
             if (!remoteHelper.isRemote && !daemonControl.displaced && !daemonControl.pendingTakeover) {
-                if (!config.keepRunningOnQuit) {
+                if (win.endsSessionsOnQuit) {
                     for (let i = 0; i < grids.count; ++i) {
                         const g = grids.itemAt(i)
                         if (g) g.closeAllSessions()

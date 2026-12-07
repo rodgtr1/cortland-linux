@@ -87,35 +87,29 @@ QString SessionStore::legacyDaemonNoticeText(int sessionCount) {
               "Quit Cortland and run 'pkill -x cortlandd' to switch.");
 }
 
-QString SessionStore::quitPromptText(int daemonCount, const QStringList& localProcesses,
-                                     bool keepRunningOnQuit, const QStringList& unsavedFiles) {
+QString SessionStore::quitPromptText(const QVariantMap& running) {
+    const auto list = [&](const char* key) { return running.value(QLatin1String(key)).toStringList().join(QStringLiteral(", ")); };
+    const int working = running.value(QStringLiteral("working")).toInt();
+    const int idle = running.value(QStringLiteral("idle")).toInt();
+    const int headless = running.value(QStringLiteral("headless")).toInt();
+    const QString programs = list("programs"), local = list("local"), unsaved = list("unsaved");
     QStringList parts;
-    if (daemonCount > 0) {
-        if (keepRunningOnQuit) {
-            parts << (daemonCount == 1
-                          ? tr("1 agent will keep running in the background. Quit Cortland?")
-                          : tr("%1 agents will keep running in the background. Quit Cortland?").arg(daemonCount));
-        } else {
-            parts << (daemonCount == 1
-                          ? tr("1 agent will be stopped. Quit Cortland?")
-                          : tr("%1 agents will be stopped. Quit Cortland?").arg(daemonCount));
-        }
+    if (working > 0) {
+        const QString w = working == 1 ? tr("1 agent is working") : tr("%1 agents are working").arg(working);
+        if (idle == 0) parts << w + QLatin1Char('.');
+        else parts << (idle == 1 ? tr("%1, and 1 is idle.").arg(w) : tr("%1, and %2 are idle.").arg(w).arg(idle));
+    } else if (idle > 0) {
+        parts << (idle == 1 ? tr("1 agent is idle.") : tr("%1 agents are idle.").arg(idle));
     }
-    if (!localProcesses.isEmpty()) {
-        if (daemonCount > 0) {
-            parts << tr("Still running locally: %1.").arg(localProcesses.join(QStringLiteral(", ")));
-        } else {
-            parts << tr("Quit Cortland? It is still running %1.").arg(localProcesses.join(QStringLiteral(", ")));
-        }
-    }
-    if (!unsavedFiles.isEmpty()) {
-        const QString files = unsavedFiles.join(QStringLiteral(", "));
-        if (parts.isEmpty()) {
-            parts << tr("Quit Cortland? Unsaved changes to %1 will be lost.").arg(files);
-        } else {
-            parts << tr("Unsaved changes to %1 will be lost.").arg(files);
-        }
-    }
+    if (headless > 0)
+        parts << (headless == 1 ? tr("1 runs in the background, with no pane.")
+                                : tr("%1 run in the background, with no pane.").arg(headless));
+    if (!programs.isEmpty())
+        parts << (parts.isEmpty() ? tr("Still running: %1.") : tr("Also running: %1.")).arg(programs);
+    if (!parts.isEmpty() && running.value(QStringLiteral("otherWindows")).toBool())
+        parts << tr("Ending sessions ends them in your other windows too.");
+    if (!local.isEmpty()) parts << tr("Quitting will stop %1.").arg(local);
+    if (!unsaved.isEmpty()) parts << tr("Unsaved changes to %1 will be lost.").arg(unsaved);
     return parts.join(QLatin1Char(' '));
 }
 

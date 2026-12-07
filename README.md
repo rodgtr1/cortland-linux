@@ -140,7 +140,9 @@ host = "me@10.0.0.12"
 always_update = false
 ```
 
-**Stop All Sessions** in the command palette ends every session at once. The
+Quitting with something running asks whether to **keep** the sessions or **end**
+them, background workers included. **End All Sessions** in the command palette
+ends them without quitting. The
 service's socket is `$XDG_RUNTIME_DIR/cortland/cortlandd.sock` (mode `0600`)
 and its log is `~/.local/state/cortland/cortlandd.log`. The macOS app doesn't
 have this yet. [`docs/cortlandd.md`](docs/cortlandd.md) has the design and
