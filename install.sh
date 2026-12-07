@@ -411,9 +411,10 @@ install_mac() {
 
     # cortland-ctl on the PATH, unless one already is (the source install
     # links it into /usr/local/bin).
-    if ! command -v cortland-ctl >/dev/null 2>&1 && [ ! -e "$CTL_LINK" ] && [ ! -L "$CTL_LINK" ]; then
+    if ! command -v cortland-ctl >/dev/null 2>&1 && [ ! -e "$CTL_LINK" ]; then
         mkdir -p "$BIN"
-        ln -s "$MAC_APP/Contents/MacOS/cortland-ctl" "$CTL_LINK"
+        # -f: a dangling link, left by a removed install, is replaced.
+        ln -sf "$MAC_APP/Contents/MacOS/cortland-ctl" "$CTL_LINK"
         say "    linked $CTL_LINK"
         case ":$PATH:" in
             *":$BIN:"*) ;;
