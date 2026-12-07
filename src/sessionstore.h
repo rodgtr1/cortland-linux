@@ -53,8 +53,8 @@ public:
                                           QStringList taken = {});
     static QString reopenedNoticeText(int count);
     static QString legacyDaemonNoticeText(int sessionCount);
-    // What the quit dialog says is running: `working` and `idle` agents
-    // (`headless` of them with no pane), `programs` in other sessions, `local`
+    // What the quit dialog says is running: `needsYou`, `working` and
+    // `idle` agents (`headless` of them with no pane), `programs` in other sessions, `local`
     // programs outside cortlandd (which can't be kept), `unsaved` files, and
     // whether `otherWindows` share the sessions. Empty when there's nothing.
     Q_INVOKABLE static QString quitPromptText(const QVariantMap& running);

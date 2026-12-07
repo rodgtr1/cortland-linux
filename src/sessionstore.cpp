@@ -89,18 +89,24 @@ QString SessionStore::legacyDaemonNoticeText(int sessionCount) {
 
 QString SessionStore::quitPromptText(const QVariantMap& running) {
     const auto list = [&](const char* key) { return running.value(QLatin1String(key)).toStringList().join(QStringLiteral(", ")); };
+    const int needsYou = running.value(QStringLiteral("needsYou")).toInt();
     const int working = running.value(QStringLiteral("working")).toInt();
     const int idle = running.value(QStringLiteral("idle")).toInt();
     const int headless = running.value(QStringLiteral("headless")).toInt();
     const QString programs = list("programs"), local = list("local"), unsaved = list("unsaved");
     QStringList parts;
-    if (working > 0) {
-        const QString w = working == 1 ? tr("1 agent is working") : tr("%1 agents are working").arg(working);
-        if (idle == 0) parts << w + QLatin1Char('.');
-        else parts << (idle == 1 ? tr("%1, and 1 is idle.").arg(w) : tr("%1, and %2 are idle.").arg(w).arg(idle));
-    } else if (idle > 0) {
-        parts << (idle == 1 ? tr("1 agent is idle.") : tr("%1 agents are idle.").arg(idle));
-    }
+    // "1 agent needs you, 2 are working, and 1 is idle."
+    QStringList agents;
+    const auto add = [&](int n, const QString& firstOne, const QString& firstMany, const QString& one, const QString& many) {
+        if (n <= 0) return;
+        const QString phrase = agents.isEmpty() ? (n == 1 ? firstOne : firstMany) : (n == 1 ? one : many);
+        agents << (n == 1 ? phrase : phrase.arg(n));
+    };
+    add(needsYou, tr("1 agent needs you"), tr("%1 agents need you"), tr("1 needs you"), tr("%1 need you"));
+    add(working, tr("1 agent is working"), tr("%1 agents are working"), tr("1 is working"), tr("%1 are working"));
+    add(idle, tr("1 agent is idle"), tr("%1 agents are idle"), tr("1 is idle"), tr("%1 are idle"));
+    if (agents.size() > 1) agents.last().prepend(tr("and "));
+    if (!agents.isEmpty()) parts << agents.join(QStringLiteral(", ")) + QLatin1Char('.');
     if (headless > 0)
         parts << (headless == 1 ? tr("1 runs in the background, with no pane.")
                                 : tr("%1 run in the background, with no pane.").arg(headless));

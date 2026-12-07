@@ -1424,6 +1424,10 @@ private slots:
         QCOMPARE(text({{"working", 2}, {"idle", 1}}), QStringLiteral("2 agents are working, and 1 is idle."));
         QCOMPARE(text({{"working", 1}, {"idle", 2}, {"headless", 1}}),
                  QStringLiteral("1 agent is working, and 2 are idle. 1 runs in the background, with no pane."));
+        QCOMPARE(text({{"needsYou", 1}}), QStringLiteral("1 agent needs you."));
+        QCOMPARE(text({{"needsYou", 2}, {"idle", 1}}), QStringLiteral("2 agents need you, and 1 is idle."));
+        QCOMPARE(text({{"needsYou", 1}, {"working", 2}, {"idle", 1}}),
+                 QStringLiteral("1 agent needs you, 2 are working, and 1 is idle."));
         QCOMPARE(text({{"programs", QStringList{"npm", "vim"}}}), QStringLiteral("Still running: npm, vim."));
         QCOMPARE(text({{"idle", 1}, {"programs", QStringList{"npm"}}, {"otherWindows", true}}),
                  QStringLiteral("1 agent is idle. Also running: npm. Ending sessions ends them in your other windows too."));

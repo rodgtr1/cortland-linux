@@ -245,13 +245,13 @@ Item {
         return out
     }
 
-    // The sessions quitting would leave running: {agents: [state], programs: [name]}.
+    // The sessions quitting would leave running: {agents: [{paneId, state}], programs: [name]}.
     function runningSessions() {
         const out = { agents: [], programs: [] }
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
             if (!v || !v.isTerminal || !v.daemonBacked || !v.isBusySession()) continue
-            if (v.agentState !== "idle") out.agents.push(v.agentState)
+            if (v.agentState !== "idle") out.agents.push({ paneId: id, state: v.agentState })
             else out.programs.push(v.foregroundProcess() || v.paneName || qsTr("a session"))
         }
         return out

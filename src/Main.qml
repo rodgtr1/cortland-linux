@@ -569,10 +569,18 @@ ApplicationWindow {
     // What's running, for SessionStore.quitPromptText, with `sessions`: how
     // many sessions the quit dialog can keep or end.
     function runningForQuit() {
-        const r = { working: 0, idle: 0, headless: 0, programs: [], local: [], unsaved: [],
+        const r = { needsYou: 0, working: 0, idle: 0, headless: 0, programs: [], local: [], unsaved: [],
                     otherWindows: multiWindow.otherWindowCount > 0, sessions: 0 }
         if (remoteHelper.isRemote || daemonControl.displaced || daemonControl.pendingTakeover) return r
-        const addAgent = state => { if (state === "working") ++r.working; else ++r.idle }
+        const inbox = automation.agentInbox
+        const waiting = {}  // an edit of its waits for review
+        for (const row of inbox) if (row.approvalWaiting) waiting[row.paneId] = true
+        // "ready" is stopped for input, as the Agents inbox has it.
+        const addAgent = a => {
+            if (a.state === "ready" || waiting[a.paneId]) ++r.needsYou
+            else if (a.state === "working") ++r.working
+            else ++r.idle
+        }
         for (let i = 0; i < grids.count; ++i) {
             const g = grids.itemAt(i)
             // The agent view's worker is counted with the headless ones.
@@ -585,13 +593,13 @@ ApplicationWindow {
             r.local = r.local.concat(g.runningProcesses(true))
         }
         if (config.confirmClose) {
-            for (const row of automation.agentInbox) {
+            for (const row of inbox) {
                 if (!row.headless || row.exited) continue
-                addAgent(row.state)
+                addAgent(row)
                 ++r.headless
             }
         }
-        r.sessions = r.working + r.idle + r.programs.length
+        r.sessions = r.needsYou + r.working + r.idle + r.programs.length
         return r
     }
 
