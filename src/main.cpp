@@ -829,7 +829,7 @@ int main(int argc, char* argv[]) {
                 p.root = v->repoRoot();
                 p.sandboxed = v->sandboxed();
                 p.sandboxRoot = v->sandboxRoot();
-                p.sandboxArgs = v->sandboxArgs();
+                p.sandboxArgs = v->checkSandboxArgs();
                 p.runsAgent = v->running() && v->agentState() != "idle";
                 p.label = labels.value(p.id);
                 out << p;

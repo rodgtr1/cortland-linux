@@ -5,6 +5,7 @@
 #include <QPointer>
 #include <QQuickItem>
 
+#include "panelaunch.h"
 #include "links.h"
 
 #include <optional>
@@ -223,6 +224,9 @@ public:
     void setSandboxConfine(const QVariantMap& confine) { if (!m_started) m_sandboxConfine = confine; }
     // bwrap's arguments once a sandboxed pane has started (pane_sandbox_info).
     QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
+    // What a check run for this pane's agent is sandboxed with: the pane's own
+    // arguments or, for one reattached to, the same sandbox built again.
+    QStringList checkSandboxArgs() const;
     bool isWorker() const { return !m_argv.isEmpty(); }
     // Milliseconds since the person last pressed a key in this pane; -1 if
     // never. Messages from other agents wait while someone is typing.
@@ -352,6 +356,8 @@ private:
     void onDaemonStarted(class DaemonPty* daemon);
     void onDaemonStartFailed(class DaemonPty* daemon, QString err);
     void onDaemonAttached(class DaemonPty* daemon);
+    void rebuildSandboxArgs();
+    panelaunch::ConfigFields launchConfig() const;
     void onDaemonAttachFailed(class DaemonPty* daemon, const QString& targetSid, QString err);
     void startAtFallbackSize();
     void handleOutput(const QByteArray& data);
@@ -498,6 +504,7 @@ private:
     QStringList m_sandboxEnv;
     QVariantList m_sandboxProfiles;
     QStringList m_sandboxArgs;
+    QStringList m_rebuiltSandboxArgs;  // checkSandboxArgs, after reattaching
     QString m_claudeStateCopy;
     mutable pid_t m_shellPid = 0;
     AgentStateDetector* m_agent = nullptr;

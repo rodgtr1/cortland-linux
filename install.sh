@@ -229,7 +229,8 @@ EOF
     # cortland-ctl and the hook helpers: Cortland itself copies them here on
     # every start; until the first start, point at this build's.
     for h in $HELPERS; do
-        [ -e "$BIN/$h" ] || ln -s "$APPS/current/usr/bin/$h" "$BIN/$h"
+        # -f: a dangling link, left by a removed install, is replaced.
+        [ -e "$BIN/$h" ] || ln -sf "$APPS/current/usr/bin/$h" "$BIN/$h"
     done
 
     # Older builds nothing runs from any more.
@@ -457,7 +458,7 @@ fi
 if [ "$action" = uninstall ]; then
     if is_arch && pacman -Qq cortland >/dev/null 2>&1; then
         uninstall_arch
-        [ -d "$APPS" ] && uninstall_appimage
+        if [ -d "$APPS" ]; then uninstall_appimage; fi
     else
         uninstall_appimage
     fi

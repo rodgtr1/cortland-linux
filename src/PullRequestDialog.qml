@@ -11,6 +11,8 @@ ThemedDialog {
     parent: Overlay.overlay
     anchors.centerIn: parent
     modal: true
+    // Open until gh answers, or a failure would never be seen.
+    closePolicy: busy ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
     implicitWidth: Math.min(560, (parent ? parent.width : 600) - 80)
     title: base.length > 0
            ? qsTr("Open pull request into %1").arg(base)

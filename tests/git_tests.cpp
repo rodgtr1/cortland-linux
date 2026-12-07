@@ -4638,6 +4638,34 @@ private slots:
         QVERIFY(log().contains(wt + "|pr create --head feature --title My PR --body Body text --base main --draft"));
         QVERIFY(Repo::gitIn(origin.path, {"branch", "--list", "feature"}).contains("feature"));
 
+        // A branch that tracks the base (git checkout -b fix origin/main) is
+        // pushed to its own name, even when push.default would send it to main.
+        for (const char* mode : {"simple", "upstream", "matching"}) {
+            const QString fix = QStringLiteral("fix-") + mode;
+            Repo::gitIn(wt, {"config", "push.default", mode});
+            Repo::gitIn(wt, {"checkout", "-q", "-b", fix, "--track", "origin/main"});
+            Repo::gitIn(wt, {"commit", "-q", "--allow-empty", "-m", fix});
+            const QString mainBefore = Repo::gitIn(origin.path, {"rev-parse", "main"});
+            auto made = gh::createPullRequest(wt, "main", "T", "B", false);
+            QVERIFY2(made.error.isEmpty(), qPrintable(made.error));
+            QVERIFY(log().contains(wt + "|pr create --head " + fix + " --title T --body B --base main"));
+            QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", fix}), Repo::gitIn(wt, {"rev-parse", "HEAD"}));
+            QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", "main"}), mainBefore);
+            // Pushed once, it tracks its own branch; new commits go there too.
+            Repo::gitIn(wt, {"commit", "-q", "--allow-empty", "-m", "more"});
+            made = gh::createPullRequest(wt, "main", "T", "B", false);
+            QVERIFY2(made.error.isEmpty(), qPrintable(made.error));
+            QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", fix}), Repo::gitIn(wt, {"rev-parse", "HEAD"}));
+            QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", "main"}), mainBefore);
+        }
+        // From the base itself: refused, with nothing pushed.
+        Repo::gitIn(repo.path, {"commit", "-q", "--allow-empty", "-m", "on main"});
+        const QString originMain = Repo::gitIn(origin.path, {"rev-parse", "main"});
+        QVERIFY(!gh::createPullRequest(repo.path, "main", "T", "B", false).error.isEmpty());
+        QCOMPARE(Repo::gitIn(origin.path, {"rev-parse", "main"}), originMain);
+        Repo::gitIn(wt, {"config", "--unset", "push.default"});
+        Repo::gitIn(wt, {"checkout", "-q", "feature"});
+
         // No PR for the branch: Open PR, no error, and no polling.
         QFile mode(fdir + "/mode");
         QVERIFY(mode.open(QIODevice::WriteOnly));

@@ -83,9 +83,8 @@ and building from source.
   Agent and git settings that could run code later on your machine are
   read-only inside it. Needs `bwrap` (the `bubblewrap` package).
 - **The rest of an editor's sidebar.** Files (with git status), Search
-  (ripgrep), Git (stage, commit, push, pull, pull requests), quick open
-  (`Ctrl+Shift+O`), and a command palette (`Ctrl+Shift+P`) that also runs your
-  tagged skills.
+  (ripgrep), quick open (`Ctrl+Shift+O`), and a command palette
+  (`Ctrl+Shift+P`) that also runs your tagged skills.
 - **A built-in editor, if you want one.** Off by default: files open in
   `$EDITOR` in a new tab. With `[editor] file_open_mode = "builtin"` they open
   in a pane with tree-sitter highlighting, live reload while an agent edits
@@ -121,7 +120,7 @@ taking your work with it:
   `cortlandd` on another machine over SSH, so agents run there and keep going
   with your laptop shut. The first connect asks before installing `cortlandd`
   under `~/.local/share/cortland/remote/` on the host (no root, nothing else
-  touched; updates ask too). Files, Search, the editor, Git, and the changes
+  touched; updates ask too). Files, Search, the editor, and the changes panel and
   pane work against the host, and agents there report to your window with
   their approvals. Remove it with **Remove cortlandd from <host>** in the
   palette, or `cortland --remote <host> --uninstall`. Every install, update,

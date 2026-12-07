@@ -59,6 +59,7 @@ struct Spec {
     bool sandboxed = false;
     bool sandboxAllowNetwork = true;
     QVariantMap sandboxConfine;
+    bool sandboxClaudeState = true;  // give the sandbox its own copy of ~/.claude.json
     QVariantList sandboxProfiles;
     QStringList sandboxExtraRw;
     QStringList sandboxExtraRo;

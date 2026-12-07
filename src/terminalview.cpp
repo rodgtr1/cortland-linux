@@ -647,6 +647,47 @@ void TerminalView::resumeFromDisplacement() {
     }
 }
 
+panelaunch::ConfigFields TerminalView::launchConfig() const {
+    panelaunch::ConfigFields launchCfg;
+    launchCfg.shellProgram = m_shellProgram;
+    launchCfg.shellArgs = m_shellArgs;
+    launchCfg.shellIntegration = m_shellIntegration;
+    launchCfg.sandboxEnabled = m_sandboxed;
+    launchCfg.sandboxAllowNetwork = m_sandboxAllowNetwork;
+    launchCfg.sandboxProfiles = m_sandboxProfiles;
+    launchCfg.sandboxExtraRw = m_sandboxExtraRw;
+    launchCfg.sandboxExtraRo = m_sandboxExtraRo;
+    launchCfg.sandboxEnv = m_sandboxEnv;
+    return launchCfg;
+}
+
+// Not the arguments the pane started with, kept somewhere: those name a copy of
+// ~/.claude.json that is gone with the old window, and hide the variables of
+// the environment it had, not of this one.
+void TerminalView::rebuildSandboxArgs() {
+    m_rebuiltSandboxArgs.clear();
+    if (DaemonPty::isRemoteMode() || !Sandbox::mountsWorkspace(m_sandboxRoot)) return;
+    panelaunch::Request req;
+    req.paneId = m_paneId;
+    req.argv = {QStringLiteral("true")};  // checks put their own command here
+    req.startDirectory = m_sandboxRoot;
+    req.controlSocketPath = Automation::socketPath();
+    req.sandboxSocketPath = Automation::sandboxSocketPath();
+    req.daemonSocketPath = DaemonPty::socketPath();
+    req.sandboxed = true;
+    req.sandboxAllowNetwork = m_sandboxAllowNetwork;
+    req.sandboxConfine = m_sandboxConfine;
+    panelaunch::Spec spec = panelaunch::buildSpec(launchConfig(), req);
+    spec.sandboxClaudeState = false;  // the running agent has it
+    const panelaunch::Result built = panelaunch::prepare(spec);
+    if (built.ok && built.sandboxRoot == m_sandboxRoot) m_rebuiltSandboxArgs = built.sandboxArgs;
+}
+
+QStringList TerminalView::checkSandboxArgs() const {
+    if (!m_sandboxed) return {};
+    return m_sandboxArgs.isEmpty() ? m_rebuiltSandboxArgs : m_sandboxArgs;
+}
+
 void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     if (m_pty != daemon) return;
     m_connecting = false;
@@ -666,6 +707,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
         m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
         m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
+        rebuildSandboxArgs();
         emit sandboxedChanged();
     }
     refreshBranch();
@@ -831,17 +873,7 @@ void TerminalView::start() {
         return;
     }
 
-    panelaunch::ConfigFields launchCfg;
-    launchCfg.shellProgram = m_shellProgram;
-    launchCfg.shellArgs = m_shellArgs;
-    launchCfg.shellIntegration = m_shellIntegration;
-    launchCfg.sandboxEnabled = m_sandboxed;
-    launchCfg.sandboxAllowNetwork = m_sandboxAllowNetwork;
-    launchCfg.sandboxProfiles = m_sandboxProfiles;
-    launchCfg.sandboxExtraRw = m_sandboxExtraRw;
-    launchCfg.sandboxExtraRo = m_sandboxExtraRo;
-    launchCfg.sandboxEnv = m_sandboxEnv;
-
+    const panelaunch::ConfigFields launchCfg = launchConfig();
     panelaunch::Request launchReq;
     launchReq.paneId = m_paneId;
     launchReq.argv = m_argv;

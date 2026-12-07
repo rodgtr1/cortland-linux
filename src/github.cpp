@@ -387,26 +387,42 @@ CreateResult createPullRequest(const QString& root, const QString& base, const Q
         out.error = QStringLiteral("Check out a branch before opening a pull request.");
         return out;
     }
+    QString into = base;
+    if (into.isEmpty()) {
+        const auto found = git.defaultBranch(root);
+        if (found.ok()) into = found->value_or(QString());
+    }
+    if (*branch == into) {
+        out.error = QStringLiteral("Make a branch first: a pull request can't go from %1 into itself.").arg(into);
+        return out;
+    }
+    // Where the branch is pushed: to the branch it tracks on a remote, or else
+    // to one of its own name on origin. Tracking the base (as after `git
+    // checkout -b fix origin/main`) only says where it started: pushing there
+    // would put the commits on the base itself.
     const auto upstream = git.upstream(root);
-    QString head = *branch;
-    git::RunOptions push;
-    push.timeoutMs = git::kUserOperationTimeoutMs;
-    if (!upstream.ok() || !upstream->has_value()) {
-        const git::ProcessResult r = git.run(root, {"push", "-u", "origin", "HEAD"}, push);
+    const bool tracks = upstream.ok() && upstream->has_value();
+    const auto branchConfig = [&](const QString& key) {
+        return git.run(root, {"config", "--get", "branch." + *branch + '.' + key}, {}).out().trimmed();
+    };
+    const QString refs = QStringLiteral("refs/heads/");
+    QString remote = tracks ? branchConfig("remote") : QString();
+    const QString merge = tracks ? branchConfig("merge") : QString();
+    const QString tracked = merge.startsWith(refs) ? merge.mid(refs.size()) : QString();
+    const bool own = !remote.isEmpty() && remote != "." && !tracked.isEmpty() && tracked != into;
+    const QString head = own ? tracked : *branch;
+    if (!own) remote = QStringLiteral("origin");
+    if (!own || (*upstream)->ahead > 0) {
+        // Both ends named, so the user's push.default can't send it elsewhere.
+        QStringList args{"push"};
+        if (!own) args << "-u";
+        args << remote << "HEAD:" + refs + head;
+        git::RunOptions push;
+        push.timeoutMs = git::kUserOperationTimeoutMs;
+        const git::ProcessResult r = git.run(root, args, push);
         if (!r.succeeded()) {
             out.error = git::failureOf({"push"}, r).message();
             return out;
-        }
-    } else {
-        const QString name = (*upstream)->name;
-        const int slash = name.indexOf('/');
-        if (slash > 0) head = name.mid(slash + 1);
-        if ((*upstream)->ahead > 0) {
-            const git::ProcessResult r = git.run(root, {"push"}, push);
-            if (!r.succeeded()) {
-                out.error = git::failureOf({"push"}, r).message();
-                return out;
-            }
         }
     }
     QStringList args{"pr", "create", "--head", head, "--title", title, "--body", body};

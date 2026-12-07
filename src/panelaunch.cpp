@@ -172,7 +172,7 @@ Result prepare(const Spec& spec) {
                              QStringList{droppaths::pasteDirectory()};
 
         const QString state = home + QStringLiteral("/.claude.json");
-        if (QFileInfo(state).isFile()) {
+        if (spec.sandboxClaudeState && QFileInfo(state).isFile()) {
             const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
             const QString folder =
                 (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
