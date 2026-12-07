@@ -58,6 +58,17 @@ bool processAlive(pid_t pid) {
     return ::kill(pid, 0) == 0 || errno == EPERM;
 }
 
+// True once the process has exited, even if nothing has reaped it: PID 1 in a
+// CI container may leave orphans as zombies, which kill(pid, 0) still finds.
+bool processEnded(pid_t pid) {
+    if (!processAlive(pid)) return true;
+    QFile f(QStringLiteral("/proc/%1/stat").arg(pid));
+    if (!f.open(QIODevice::ReadOnly)) return !processAlive(pid);
+    const QByteArray stat = f.readAll();
+    // The state follows the command name, which is in parentheses.
+    return stat.mid(stat.lastIndexOf(')') + 2, 1) == "Z";
+}
+
 // Runs DaemonServer on its own QThread so synchronous client handshakes on the
 // test thread never deadlock against the server's QSocketNotifier event loop.
 struct TestDaemon {
@@ -1413,7 +1424,7 @@ private slots:
         }(), 5000);
         QVERIFY(QFileInfo::exists(QStringLiteral("/proc/%1").arg(pid)));
         QVERIFY(DaemonPty::killAllSessions(sock));
-        QTRY_VERIFY_WITH_TIMEOUT(::kill(pid, 0) != 0, 6000);
+        QTRY_VERIFY_WITH_TIMEOUT(processEnded(pid), 6000);
     }
 
     void quitPromptTextFormatting() {
