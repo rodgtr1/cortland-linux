@@ -189,7 +189,8 @@ commands = [
 - **After every turn that changes files**, Cortland runs them one after
   another in the repository (or worktree) root and shows each result: in the
   changes pane, under Checks in the Changes panel, and on the agent's row in the
-  Agents panel. Click a check to read its output. When everything passes it
+  Agents panel. Click a check to read its output, or **Checks** in the changes
+  pane to open the file they're defined in. When everything passes it
   folds to one green line.
 - **Send failures to agent** sends each failed command with its exit code and
   the end of its output. Set `auto_send = true` to send them without asking,

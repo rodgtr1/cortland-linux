@@ -429,9 +429,26 @@ FocusScope {
                         verticalAlignment: Text.AlignVCenter
                         rightPadding: 4
                         text: qsTr("Checks")
-                        color: appTheme.foreground
+                        color: checksLabelHover.hovered ? appTheme.accent : appTheme.foreground
                         font.pixelSize: 11
                         font.weight: Font.DemiBold
+                        font.underline: checksLabelHover.hovered
+                        // Where the checks are defined, to read or change them.
+                        readonly property string source: checksBar.vs.source === "config" ? config.path
+                                                         : checksBar.vs.source === "file" ? checksBar.vs.file : ""
+                        HoverHandler {
+                            id: checksLabelHover
+                            enabled: checksLabel.source.length > 0
+                            cursorShape: Qt.PointingHandCursor
+                        }
+                        TapHandler {
+                            enabled: checksLabel.source.length > 0
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onTapped: pane.openFile(checksLabel.source)
+                        }
+                        ToolTip.visible: checksLabelHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Open %1").arg(source)
                     }
                     // Every check passed: one green pill, which opens the row.
                     CheckPill {
