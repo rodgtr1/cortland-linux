@@ -2,7 +2,7 @@
 # AUR package for Cortland, built from a release tag. Lives in
 # cortland-linux/aur/cortland; the in-repo pkgbuild/ builds the working tree.
 pkgname=cortland
-pkgver=0.1.3
+pkgver=0.1.4
 pkgrel=1
 pkgdesc='A terminal built for AI coding agents'
 arch=('x86_64' 'aarch64')
@@ -16,7 +16,7 @@ optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'ripgrep: faster Search panel (falls back to grep)'
             'fd: faster quick open'
             'bubblewrap: sandboxed panes'
-            'github-cli: pull requests from the Git panel'
+            'github-cli: pull requests from the Changes panel'
             'ollama: local commit messages and Session Recall titles')
 makedepends=('gcc' 'make' 'git' 'tomlplusplus' 'zig' 'minisign')
 install=cortland.install
@@ -59,11 +59,11 @@ noextract=(
 )
 sha256sums=(
   'SKIP'
-  '3b85d22baa81f61daea3af67266eca7c383d15c5a220ef390cd929bca3275419'
-  'a8d7ccbf95677f3f7f36db31f0d15432bc58aa1dee77a82ff42c34fb7198d484'
-  '22940ff8389a67f4b2e6310316e8395abdd193f41cf4440924f9e0cd4b2d15a1'
-  '4719930a59ed48ddfcf630dfa6ecf9f61ba9d494f0978192697cab3ba20002e0'
-  'c2f2537a4dbdd961f476902047ae2eb4f7ec68c68dabb81bfc3023d2cc0484ca'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
   '1dcafa8a3357f3a6bbf4f2696e61de611400c5469518716793dfffd35f008b3e'
   '9bc3b5a10ee0f76da2b0b96a22a0f3d20799e89534d4d1e9b6ebea35a61ce391'
   'c56156dbea82fdf71f13bf0d704cdf4393b6a04208d7f9691e0d7f60c7f9ca4d'

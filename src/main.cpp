@@ -116,7 +116,7 @@ int main(int argc, char* argv[]) {
     // nothing depends on it, so the warning is just noise.
     QLoggingCategory::setFilterRules(QStringLiteral("qt.qpa.services.warning=false"));
     app.setApplicationName("cortland");
-    app.setApplicationVersion("0.1.3");
+    app.setApplicationVersion("0.1.4");
 
     // Matches the window to cortland.desktop, so the compositor (Wayland
     // app_id) and the launcher pick up the installed icon.
