@@ -52,7 +52,6 @@
 #include "sandbox.h"
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
-#include "sshhosts.h"
 #include "sessionrecall.h"
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
@@ -910,7 +909,6 @@ int main(int argc, char* argv[]) {
     SearchModel searchModel;
     Desktop desktop;
     Palette paletteHelper;
-    SshHosts sshHosts;
     QuickOpenModel quickOpenModel;
     RemoteHelper remoteHelper(remoteTransport.get(), &config);
     QObject::connect(&daemonControl, &DaemonControlClient::displaced, &automation,
@@ -1010,7 +1008,6 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("searchModel", &searchModel);
     engine.rootContext()->setContextProperty("desktop", &desktop);
     engine.rootContext()->setContextProperty("paletteHelper", &paletteHelper);
-    engine.rootContext()->setContextProperty("sshHosts", &sshHosts);
     engine.rootContext()->setContextProperty("quickOpenModel", &quickOpenModel);
     engine.rootContext()->setContextProperty("remoteHelper", &remoteHelper);
     engine.rootContext()->setContextProperty("daemonControl", &daemonControl);

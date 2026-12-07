@@ -643,7 +643,6 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+B"; context: Qt.ApplicationShortcut; onActivated: win.sidebarVisible = !win.sidebarVisible }
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("git") }
-    Shortcut { sequence: "Ctrl+Shift+H"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("hosts"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+E"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("files"); if (win.sidebarVisible) sidebar.focusPanel() } }
     // Search always shows and focuses its field: the shortcut is how you search again.
     Shortcut {
@@ -911,7 +910,6 @@ ApplicationWindow {
                 onActivated: (paneId) => win.focusPaneAnywhere(paneId)
                 onOpenFile: (path, line, term) => win.openInEditor(path, line, 0, term)
                 onOpenTerminal: (directory) => win.openTab(null, directory, "")
-                onConnectHost: (command, title) => win.openTab(null, "", command)
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
 
@@ -1152,7 +1150,6 @@ ApplicationWindow {
             { title: qsTr("Show Search Panel"), shortcut: "Ctrl+Shift+Alt+F", icon: icon.find, run: () => win.showPanel("search") },
             { title: qsTr("Show Agents Panel"), shortcut: "Ctrl+Shift+A", icon: icon.sparkle, run: () => win.showPanel("agents") },
             { title: qsTr("Show Worktrees Panel"), shortcut: "", icon: icon.tree, run: () => win.showPanel("worktrees") },
-            { title: qsTr("Show Hosts Panel"), shortcut: "Ctrl+Shift+H", icon: icon.sidebar, run: () => win.showPanel("hosts") },
             { title: qsTr("Refresh File Tree"), shortcut: "", icon: icon.refresh, run: () => fileTree.refresh() },
             { title: qsTr("Show Uncommitted Changes"), shortcut: "", icon: icon.diff,
               run: () => { if (gitModel.repositoryRoot.length > 0) win.openChanges(gitModel.repositoryRoot, {}) } },

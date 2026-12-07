@@ -1124,8 +1124,8 @@ bool RemoteHelper::connectWithoutDaemon() {
         emit consentChanged();
         return false;
     }
-    // Open a plain ssh session as a tab in the LOCAL Cortland window (like the
-    // SSH hosts panel), never a remote window, leaving the host untouched.
+    // Open a plain ssh session as a tab in the LOCAL Cortland window, never a
+    // remote window, leaving the host untouched.
     const QString localSock = qEnvironmentVariableIsSet("CORTLAND_SOCKET_PATH")
                                   ? qEnvironmentVariable("CORTLAND_SOCKET_PATH")
                                   : (QDir::homePath() + QStringLiteral("/.config/cortland/cortland.sock"));

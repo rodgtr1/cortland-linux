@@ -764,8 +764,7 @@ explicit `command = [...]` argv list speaking the same stdio mux protocol.
      ```
   3. **Command palette:** **Connect to Remote Host…** lists configured
      `[[remote.hosts]]` and `~/.ssh/config` hosts and spawns a new
-     `cortland --remote <name>` window. (The existing SSH hosts sidebar is left
-     untouched in this step; removing it is MASTER-PLAN item 11.)
+     `cortland --remote <name>` window.
 
 ## (c) Window-Only Features & Graceful Degradation
 
@@ -916,7 +915,6 @@ Remote panes are spawned on the remote host using `Spawn` with
   - Remote filesystem/git RPCs for File Tree, Search, Git Panel, Changes/Diffs,
     and built-in Editor.
   - E2E-encrypted relay transport (for Cortland Remote).
-  - Removing the legacy SSH hosts sidebar (MASTER-PLAN item 11).
 - **Step 3c (below):**
   - Visible, consent-gated remote install, update (with remote-side takeover),
     and one-step uninstall of a self-contained `cortlandd` tarball.
@@ -1033,8 +1031,7 @@ Shown in the remote window before any bytes are uploaded:
   (*Uploading…*, *Verifying checksum…*, *Starting cortlandd…*) are shown
   visibly in the window.
 - **`Connect without it`:** opens a plain interactive `ssh -- <host>` session
-  as a tab in the **local** Cortland window (matching the SSH hosts panel, not
-  a remote window; ends when disconnected) and leaves the remote host
+  as a tab in the **local** Cortland window (not a remote window; ends when disconnected) and leaves the remote host
   completely untouched.
 - **`Cancel`:** leaves the remote host completely untouched and displays the
   manual install steps (tarball path/URL, pinned SHA-256, and extraction

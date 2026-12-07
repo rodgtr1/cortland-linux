@@ -1,16 +1,13 @@
 #pragma once
 
-#include <QObject>
 #include <QString>
-#include <QVariantList>
 #include <QVector>
 
 #include <functional>
 
-// The Hosts sidebar, as on the Mac (HostsPanelViewController): the
-// connectable hosts in ~/.ssh/config, each opening `ssh <alias>` in a new
-// tab. Linux additions: `Include` lines are followed (a config.d folder is
-// common), and each host shows the user@hostname it reaches.
+// The connectable hosts in ~/.ssh/config, for `cortland --remote` and the
+// palette's Connect to Remote Host. `Include` lines are followed (a config.d
+// folder is common).
 namespace sshhosts {
 
 struct Host {
@@ -32,11 +29,3 @@ bool isPlausibleHost(const QString& alias);
 QVector<Host> load(const QString& home);
 
 }  // namespace sshhosts
-
-class SshHosts : public QObject {
-    Q_OBJECT
-public:
-    using QObject::QObject;
-    // [{alias, detail, command}] for the panel.
-    Q_INVOKABLE QVariantList list() const;
-};

@@ -80,14 +80,3 @@ QVector<Host> load(const QString& home) {
 }
 
 }  // namespace sshhosts
-
-QVariantList SshHosts::list() const {
-    QVariantList out;
-    for (const auto& h : sshhosts::load(QDir::homePath())) {
-        if (!sshhosts::isPlausibleHost(h.alias)) continue;
-        QString detail = h.hostName;
-        if (!h.user.isEmpty()) detail = h.user + '@' + (detail.isEmpty() ? h.alias : detail);
-        out << QVariantMap{{"alias", h.alias}, {"detail", detail}, {"command", "ssh " + h.alias}};
-    }
-    return out;
-}

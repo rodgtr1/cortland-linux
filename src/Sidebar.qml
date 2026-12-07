@@ -18,12 +18,11 @@ Rectangle {
     // `term`: a search result's query, highlighted in the built-in editor.
     signal openFile(string path, int line, string term)
     signal openTerminal(string directory)
-    signal connectHost(string command, string title)
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
 
     readonly property var titles: ({ files: qsTr("Files"), agents: qsTr("Agents"), search: qsTr("Search"),
-                                     git: qsTr("Git"), worktrees: qsTr("Worktrees"), hosts: qsTr("Hosts") })
-    readonly property var order: ["agents", "git", "worktrees", "files", "search", "hosts"]
+                                     git: qsTr("Git"), worktrees: qsTr("Worktrees") })
+    readonly property var order: ["agents", "git", "worktrees", "files", "search"]
 
     // Puts the cursor in the search field, or the tree, once its panel shows.
     function focusPanel() {
@@ -79,10 +78,6 @@ Rectangle {
         SearchPanel {
             id: searchPanel
             onOpenFile: (path, line, term) => sidebar.openFile(path, line, term)
-        }
-        HostsPanel {
-            shown: sidebar.shown && sidebar.panel === "hosts"
-            onConnect: (command, title) => sidebar.connectHost(command, title)
         }
     }
 

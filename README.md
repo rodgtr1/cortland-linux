@@ -80,7 +80,7 @@ and building from source.
   Agent and git settings that could run code later on your machine are
   read-only inside it. Needs `bwrap` (the `bubblewrap` package).
 - **The rest of an editor's sidebar.** Files (with git status), Search
-  (ripgrep), Git (stage, commit, push, pull, pull requests), SSH hosts, quick open
+  (ripgrep), Git (stage, commit, push, pull, pull requests), quick open
   (`Ctrl+Shift+O`), and a command palette (`Ctrl+Shift+P`) that also runs your
   tagged skills.
 - **A built-in editor, if you want one.** Off by default: files open in

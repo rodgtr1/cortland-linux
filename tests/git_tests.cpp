@@ -3872,7 +3872,7 @@ private slots:
         QVERIFY(!links::isRegularFile(QDir::tempPath()));
     }
 
-    // --- the Hosts panel -------------------------------------------------------------------
+    // --- hosts in ~/.ssh/config ------------------------------------------------------------
 
     void sshHostsParseConfigBlocks() {
         const QString text =
