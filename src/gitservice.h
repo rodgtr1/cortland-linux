@@ -265,6 +265,8 @@ public:
     // gets its source back), and restores anything else from HEAD (when
     // staged) or the index.
     VoidResult discard(const QString& root, const StatusEntry& entry) const;
+    // What commit fails with when there are changes but none are staged.
+    static QString nothingStagedMessage();
     // These four return git's output (stdout, then stderr) for the result
     // sheet, and time out after 30 minutes.
     Result<QString> commit(const QString& root, const QString& message) const;
@@ -280,6 +282,7 @@ private:
     ProcessResult exec(const QString& root, const QStringList& args, int timeoutMs = kDefaultTimeoutMs,
                        bool optionalLocks = true) const;
     Result<QString> userOperation(const QString& root, const QStringList& args) const;
+    static Result<QString> userOperationResult(const QStringList& args, const ProcessResult& r);
     Result<QString> patch(const QString& root, QStringList args, const QStringList& paths) const;
     Runner m_runner;
 };

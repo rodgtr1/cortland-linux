@@ -943,6 +943,11 @@ private slots:
         QCOMPARE(empty.error.message(), QString("Commit message cannot be empty"));
         QVERIFY(s.commit(r.path, "first").ok());
         QCOMPARE(r.git({"log", "--format=%s"}).trimmed(), QString("first"));
+        // Changes that aren't staged: git words untracked and modified differently.
+        r.write("b", "1");
+        QCOMPARE(s.commit(r.path, "untracked").error.message(), git::Service::nothingStagedMessage());
+        r.write("a", "2");
+        QCOMPARE(s.commit(r.path, "modified").error.message(), git::Service::nothingStagedMessage());
         // No remote: push fails with git's reason, not an empty success.
         const auto push = s.push(r.path);
         QVERIFY(!push.ok());

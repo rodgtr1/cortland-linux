@@ -1491,6 +1491,8 @@ Item {
             // A worktree no longer shown is named.
             if (root !== panel.root) title = qsTr("%1 in %2").arg(title).arg(panel.nameOf(root))
             resultDialog.title = success ? qsTr("%1 succeeded").arg(title) : qsTr("%1 failed").arg(title)
+            if (!success && trimmed === gitModel.nothingStagedMessage())
+                resultDialog.title = qsTr("Nothing was committed")
             output = trimmed
             long = lines.length > 4
             if (lines.length === 0) {

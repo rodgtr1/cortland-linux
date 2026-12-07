@@ -95,6 +95,7 @@ public:
     Q_INVOKABLE void discard(const QString& path, const QString& root = {});
     // Trimmed; one that is then empty fails with the service's message.
     Q_INVOKABLE void commit(const QString& message);
+    Q_INVOKABLE QString nothingStagedMessage() const { return git::Service::nothingStagedMessage(); }
     Q_INVOKABLE void generateCommitMessage();
     Q_INVOKABLE void pull();
     Q_INVOKABLE void push();

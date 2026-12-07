@@ -818,7 +818,10 @@ VoidResult Service::discard(const QString& root, const StatusEntry& entry) const
 }
 
 Result<QString> Service::userOperation(const QString& root, const QStringList& args) const {
-    const ProcessResult r = exec(root, args, kUserOperationTimeoutMs);
+    return userOperationResult(args, exec(root, args, kUserOperationTimeoutMs));
+}
+
+Result<QString> Service::userOperationResult(const QStringList& args, const ProcessResult& r) {
     if (!r.succeeded()) return Result<QString>::failure(failureOf(args, r));
     // Pull and push report progress and summaries on stderr.
     QString text = r.out().trimmed();
@@ -827,9 +830,19 @@ Result<QString> Service::userOperation(const QString& root, const QStringList& a
     return Result<QString>::success(text);
 }
 
+QString Service::nothingStagedMessage() {
+    return QStringLiteral("No files are staged. Stage the files you want to include, then commit again.");
+}
+
 Result<QString> Service::commit(const QString& root, const QString& message) const {
     if (message.trimmed().isEmpty()) return Result<QString>::failure(Error::invalid(QStringLiteral("Commit message cannot be empty")));
-    return userOperation(root, {"commit", "-m", message});
+    const QStringList args{"commit", "-m", message};
+    const ProcessResult r = exec(root, args, kUserOperationTimeoutMs);
+    // git's two wordings for changes that exist but aren't staged.
+    if (!r.succeeded() && (r.out().contains(QLatin1String("no changes added to commit"))
+                           || r.out().contains(QLatin1String("nothing added to commit"))))
+        return Result<QString>::failure(Error::invalid(nothingStagedMessage()));
+    return userOperationResult(args, r);
 }
 
 Result<QString> Service::push(const QString& root) const { return userOperation(root, {"push"}); }
