@@ -50,6 +50,8 @@ if ! flock -n 9; then
     echo "Waiting for another build in this checkout…"
     flock 9
 fi
+# A build killed outright leaves empty object files, which make takes for done.
+find "$ROOT/build" -name '*.o' -empty -delete
 
 # What a suite's result depends on besides its own binary.
 inputs() {
