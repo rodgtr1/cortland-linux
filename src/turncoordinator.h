@@ -68,6 +68,9 @@ signals:
     // diff is the whole story.
     void turnFinishedWithChanges(const QString& paneId, const QString& repositoryRoot,
                                  const QStringList& agentPanes);
+    // An agent's finished turn was looked at for changes: after
+    // turnFinishedWithChanges, or with no such signal when there were none.
+    void turnChecked(const QString& paneId);
     // rowFiles may answer differently.
     void changedFilesChanged();
 

@@ -793,7 +793,7 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         const QString who =
             fromWorker ? taskboard::label(*fromWorker) : (sender == task->leadPane ? QStringLiteral("lead") : label);
         if (toWorker && toTask == task && sender == task->leadPane &&
-            toWorker->status == QLatin1String("waiting on lead")) {
+            (toWorker->status == QLatin1String("waiting on lead") || toWorker->status == QLatin1String("reported"))) {
             toWorker->status = QStringLiteral("working");
         }
         logToTask(*task, who, to, QStringLiteral("message"), text);

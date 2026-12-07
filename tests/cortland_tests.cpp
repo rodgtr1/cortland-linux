@@ -781,6 +781,15 @@ private slots:
         QVERIFY(b.contains("Done when: no leftovers"));
         QVERIFY(b.contains(t.file));
         QVERIFY(b.contains("cortland-ctl ask"));
+        QVERIFY(b.contains("cortland-ctl verify --wait"));
+        for (const char* st : {"starting", "working", "waiting on lead"}) {
+            t.workers.first().status = st;
+            QVERIFY2(taskboard::atWork(t.workers.first()), st);
+        }
+        for (const char* st : {"reported", "accepted", "closed", "accepted, closed", "exited 0", "exited 1"}) {
+            t.workers.first().status = st;
+            QVERIFY2(!taskboard::atWork(t.workers.first()), st);
+        }
         QVERIFY(b.contains("cortland-ctl report"));
         // A huge request is cut in the brief (an argument has a size limit),
         // and stays whole in the file.

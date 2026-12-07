@@ -305,6 +305,7 @@ struct VerifyRig {
     QString clipboard;
     std::unique_ptr<VerifyModel> model;
     QString bwrap;  // empty: no bubblewrap
+    bool holds = false;  // p1 is a worker that hasn't reported
     VerifyRig() {
         repo.write("a.txt", "a\n");
         repo.commitAll("init");
@@ -320,6 +321,7 @@ struct VerifyRig {
             [this](const QString& text) { clipboard = text; },
             [] { return false; },
             [this] { return bwrap; },
+            [this](const QString& id) { return holds && id == "p1"; },
         });
     }
     QVariantMap state_() { return model->stateFor(repo.path); }
@@ -5513,6 +5515,61 @@ max_auto_rounds = 3
         QVERIFY(check(3).value("outputTail").toString().contains("No such file"));
         // The pane's own arguments were used, with the root as the directory.
         QVERIFY(paneArgs.contains("--tmpfs"));
+    }
+
+    void verifyHoldsAWorkersChecksUntilItReports() {
+        VerifyRig rig;
+        rig.setCommands({"echo x >> " + rig.state.filePath("ran")});
+        const auto runs = [&] {
+            QFile f(rig.state.filePath("ran"));
+            return f.open(QIODevice::ReadOnly) ? int(f.readAll().count('x')) : 0;
+        };
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.holds = true;
+        rig.turn();
+        rig.model->releaseHeld("p1");  // the turn ended, not yet reported
+        rig.turn();
+        rig.model->releaseHeld("p1");
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        // Reported: they run once, though the last turn changed nothing.
+        rig.holds = false;
+        rig.model->releaseHeld("p1");
+        QVERIFY(finished.wait(10000));
+        QVERIFY(!rig.state_().value("stale").toBool());
+        rig.model->releaseHeld("p1");
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QCOMPARE(runs(), 1);
+
+        // Held again, then run by cortland-ctl verify: nothing left to run.
+        rig.holds = true;
+        rig.turn();
+        QVERIFY(rig.state_().value("stale").toBool());
+        rig.model->runForPane("p1", false, [](const QVariantMap&) {});
+        QVERIFY(finished.wait(10000));
+        rig.holds = false;
+        rig.model->releaseHeld("p1");
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QCOMPARE(runs(), 2);
+
+        // A reporting turn that changed files runs them once too.
+        rig.holds = true;
+        rig.turn();
+        rig.holds = false;
+        rig.turn();
+        rig.model->releaseHeld("p1");
+        QVERIFY(finished.wait(10000));
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QCOMPARE(runs(), 3);
+
+        // A held turn leaves a run in progress alone; its results are stale.
+        rig.setCommands({"sleep 0.5; echo x >> " + rig.state.filePath("ran")});
+        rig.model->run(rig.repo.path);
+        rig.holds = true;
+        rig.turn();
+        QVERIFY(rig.model->isRunning(rig.repo.path));
+        QVERIFY(finished.wait(10000));
+        QCOMPARE(runs(), 4);
+        QVERIFY(rig.state_().value("stale").toBool());
     }
 
     void verifyRemoteWindowsDontRun() {

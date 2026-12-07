@@ -195,6 +195,8 @@ commands = [
   Agents panel. Click a check to read its output, or **Checks** in the changes
   pane to open the file they're defined in. When everything passes it
   folds to one green line.
+- **A task's worker** is checked once it reports to its lead, not after every
+  turn, so the checks and its own builds don't run at once.
 - **Send failures to agent** sends each failed command with its exit code and
   the end of its output. Set `auto_send = true` to send them without asking,
   at most `max_auto_rounds` times in a row (2 by default).

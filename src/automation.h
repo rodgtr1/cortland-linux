@@ -118,6 +118,8 @@ public:
     // Per-pane telemetry from report_telemetry, for the Agents panel.
     Q_INVOKABLE QVariantMap telemetry(const QString& paneId) const { return m_telemetry.value(paneId); }
 
+    // The pane is a task's worker that hasn't reported (taskboard::atWork).
+    bool workerAtWork(const QString& paneId) const;
     QVariantList agentRows() const;
     QVariantList agentTabs() const;
     QVariantList agentInbox() const;

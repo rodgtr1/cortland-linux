@@ -229,6 +229,8 @@ public:
         std::function<bool()> isRemote;
         // bwrap's path; empty when it isn't installed.
         std::function<QString()> bwrapPath;
+        // The pane's checks wait: it's a task's worker that hasn't reported.
+        std::function<bool(const QString& paneId)> holds;
     };
 
     explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
@@ -273,7 +275,13 @@ public:
     Q_INVOKABLE void clearNote(const QString& root);
 
     // TurnCoordinator::turnFinishedWithChanges.
+    // A worker that hasn't reported yet (Environment::holds) is still building
+    // and testing in this checkout: its turn marks the results stale, and the
+    // checks wait for releaseHeld.
     void turnFinished(const QString& paneId, const QString& root);
+    // A turn ended, with changes or not (TurnCoordinator::turnChecked): starts
+    // the pane's held checks once it has reported, unless a run since covers them.
+    void releaseHeld(const QString& paneId);
 
     // cortland-ctl verify: runs the checks for the pane's root. `done` gets
     // {ok, error} at once without `wait`, or the results when the run ends.
@@ -345,6 +353,7 @@ private:
     // The provenance lookup for `hash` ended: record it and do what waited.
     void checked(const QString& root, const QString& hash, const verify::Provenance& p);
     void afterTurn(Root& r, const QString& paneId);
+    void checkTurn(const QString& paneId, const QString& root, bool changed);
     // The root the dialog answered, still showing `hash`; null (and the
     // dialog updated) when the file changed since.
     Root* answering(const QString& root, const QString& hash);
@@ -355,6 +364,7 @@ private:
     Environment m_env;
     std::unique_ptr<verify::TrustStore> m_trust;
     QHash<QString, Root*> m_roots;
+    QHash<QString, QString> m_held;    // roots with checks to run, by the pane they wait for
     QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
     QSet<QString> m_failedPanes;
     QHash<QString, QString> m_paneResults;  // "passed" / "failed" by pane

@@ -77,6 +77,10 @@ QString render(const Task& task);
 // when it's done, where the task file is, and how to ask and report.
 QString brief(const Task& task, const Worker& worker);
 
+// The worker is at work: it hasn't reported, or got feedback since. Its checks
+// wait meanwhile, as it builds and tests in the same checkout (VerifyModel).
+bool atWork(const Worker& worker);
+
 // How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
 QString label(const Worker& worker);
 

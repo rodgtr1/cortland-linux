@@ -121,11 +121,16 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, paneId] {
         const Finished finished = watcher->result();
         watcher->deleteLater();
-        if (finished.root.isEmpty() || !m_state.contains(paneId)) return;
+        if (!m_state.contains(paneId)) return;
+        if (finished.root.isEmpty()) {
+            emit turnChecked(paneId);
+            return;
+        }
         QStringList agents;
         for (const QString& p : finished.agentPanes)
             if (m_state.contains(p)) agents << p;  // closed while this ran
         emit turnFinishedWithChanges(paneId, finished.root, agents);
+        emit turnChecked(paneId);
     });
     watcher->setFuture(QtConcurrent::run(&m_pool, [=]() -> Finished {
         const QString root = git::Service().repositoryRoot(cwd);

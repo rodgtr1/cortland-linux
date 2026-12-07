@@ -156,6 +156,11 @@ QString render(const Task& t) {
     return out;
 }
 
+bool atWork(const Worker& w) {
+    return w.status == QLatin1String("starting") || w.status == QLatin1String("working") ||
+           w.status == QLatin1String("waiting on lead");
+}
+
 QString brief(const Task& t, const Worker& w) {
     QString out;
     out += QStringLiteral("You are worker %1%2 on task %3, started by its lead agent in Cortland.\n\n")
@@ -170,6 +175,8 @@ QString brief(const Task& t, const Worker& w) {
     out += QStringLiteral(
                "\nThe task file %1 has the plan, the decisions, and every worker's part. Read it before you start.\n"
                "Stay within your part; the other parts belong to other workers.\n"
+               "To build and test, run the project's checks with cortland-ctl verify --wait, and don't also run the same "
+               "commands yourself. If it has none, they can't run, or they don't cover what you need, run your own.\n"
                "If something is unclear, ask instead of guessing: cortland-ctl ask \"<question>\" (the answer "
                "arrives in your input).\n"
                "When you finish, report against \"done when\", each point met or not with evidence, plus anything you "

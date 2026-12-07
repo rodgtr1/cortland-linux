@@ -703,6 +703,29 @@ void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
     if (rootIn.isEmpty()) return;
     if (m_env.isRemote && m_env.isRemote()) return;
     const QString root = QDir::cleanPath(rootIn);
+    if (m_env.holds && m_env.holds(paneId)) {
+        m_held.insert(paneId, root);
+        Root& r = load(root);
+        ++r.changeSeq;
+        if (!r.run) r.pane = paneId;
+        bump();
+        return;
+    }
+    m_held.remove(paneId);
+    checkTurn(paneId, root, true);
+}
+
+void VerifyModel::releaseHeld(const QString& paneId) {
+    const auto held = m_held.constFind(paneId);
+    if (held == m_held.cend() || (m_env.holds && m_env.holds(paneId))) return;
+    const QString root = *held;
+    m_held.erase(held);
+    const Root* r = m_roots.value(root);
+    if (!r || (r->run ? r->run->seq : r->ranSeq) >= r->changeSeq) return;
+    checkTurn(paneId, root, false);
+}
+
+void VerifyModel::checkTurn(const QString& paneId, const QString& root, bool changed) {
     // A run in progress tests code this turn has changed: start over.
     if (Root* existing = m_roots.value(root); existing && existing->run) cancel(*existing);
     // Allow once and a dismissed question last until the next turn.
@@ -711,7 +734,7 @@ void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
         existing->dismissedHash.clear();
     }
     Root& r = load(root);
-    ++r.changeSeq;
+    if (changed) ++r.changeSeq;
     r.pane = paneId;
     afterTurn(r, paneId);
     bump();

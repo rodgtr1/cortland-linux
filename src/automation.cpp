@@ -1247,6 +1247,14 @@ taskboard::Task* Automation::taskOfWorker(const QString& paneId, taskboard::Work
     return nullptr;
 }
 
+bool Automation::workerAtWork(const QString& paneId) const {
+    if (paneId.isEmpty()) return false;
+    for (const taskboard::Task& t : m_tasks)
+        for (const taskboard::Worker& w : t.workers)
+            if (w.paneId == paneId && !t.done && taskboard::atWork(w)) return true;
+    return false;
+}
+
 QString Automation::senderLabel(const QString& paneId) const {
     for (const taskboard::Task& t : m_tasks)
         if (const taskboard::Worker* w = t.workerForPane(paneId)) return taskboard::label(*w);
@@ -2081,8 +2089,10 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                : paneId == task->leadPane ? QStringLiteral("lead")
                                                           : senderLabel(paneId);
             const QString who = fromWorker ? taskboard::label(*fromWorker) : sender == task->leadPane ? QStringLiteral("lead") : label;
-            // The lead answering a worker's question lets it go on.
-            if (toWorker && toTask == task && sender == task->leadPane && toWorker->status == "waiting on lead")
+            // The lead's answer to a question, or feedback on a report, sets
+            // the worker going again.
+            if (toWorker && toTask == task && sender == task->leadPane &&
+                (toWorker->status == "waiting on lead" || toWorker->status == "reported"))
                 toWorker->status = "working";
             logToTask(*task, who, to, "message", text);
         }

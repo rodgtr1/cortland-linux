@@ -840,6 +840,7 @@ int main(int argc, char* argv[]) {
         [](const QString& text) { QGuiApplication::clipboard()->setText(text); },
         [isRemote] { return isRemote; },
         [] { return Sandbox::bwrapPath(); },
+        [&automation](const QString& paneId) { return automation.workerAtWork(paneId); },
     });
     QObject::connect(&config, &Config::changed, &verifyModel, &VerifyModel::reloadAll);
     if (!isRemote) {
@@ -847,6 +848,7 @@ int main(int argc, char* argv[]) {
                          [&verifyModel](const QString& paneId, const QString& root, const QStringList&) {
                              verifyModel.turnFinished(paneId, root);
                          });
+        QObject::connect(&turnCoordinator, &TurnCoordinator::turnChecked, &verifyModel, &VerifyModel::releaseHeld);
     }
     automation.setVerifyHandler([&verifyModel](const QString& paneId, bool wait,
                                                std::function<void(const QVariantMap&)> done) {
