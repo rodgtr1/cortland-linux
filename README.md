@@ -241,7 +241,10 @@ for:
 
 It only warns. Nothing is blocked, the agent isn't told, and an ordinary turn
 shows nothing. The rules are fixed and run on your machine, with no AI. Files
-the turn only pulled don't count.
+the turn only pulled are checked just for keys, so pulling someone else's key
+warns too. Telling what was pulled relies on git's own history, which an agent
+could fake to hide the other kinds of change: this catches mistakes, not an
+agent set on getting around it.
 
 - **Click the line** (or press `W` in the inbox) to list the warnings, with
   **Show change** and **Ignore**.
@@ -440,8 +443,8 @@ are installed until you press their button (Cortland also asks once, on first
 launch):
 
 - **Bar widget.** An omarchy-shell plugin showing how many agents need you
-  and how many are working. Click it to jump to the next one needing you. It
-  hides while nothing is going on.
+  and how many are working. Click it to jump to the next one needing you, or
+  else one that's working. It hides while nothing is going on.
 - **A global shortcut** to the agent needing you, as a line to add to your
   Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
 - **Default terminal.** Makes Super+Return open Cortland, through

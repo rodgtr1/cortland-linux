@@ -168,8 +168,10 @@ public:
     Q_INVOKABLE bool lastCommandFailed(const QString& paneId) const { return m_lastExit.value(paneId, 0) != 0; }
     // The next pane needing attention after `fromPaneId`: waiting for input
     // first, then a failed command, then finished, then working. Empty when
-    // there is none.
-    Q_INVOKABLE QString nextAttentionPane(const QString& fromPaneId) const;
+    // there is none. `fromBar`: the order of the bar widget, which counts those
+    // waiting and those working, headless ones too: working comes second, and
+    // `fromPaneId` itself is the answer when it's the only one working.
+    Q_INVOKABLE QString nextAttentionPane(const QString& fromPaneId, bool fromBar = false) const;
     // A tab's aggregate state for its badge: ready > working > done > idle.
     Q_INVOKABLE QString tabState(const QString& tabId) const;
 
@@ -213,7 +215,8 @@ signals:
     void openFileRequested(const QString& path);
     void telemetryChanged(const QString& paneId);
     // A headless session became a pane here: its checks, as
-    // VerifyModel::savePane gives them, are this window's now.
+    // VerifyModel::savePane gives them, are this window's now that the pane
+    // has attached.
     void checksReleased(const QString& paneId, const QVariantMap& checks);
     // A headless session became a pane here with a turn under way: what that
     // turn is scanned against (TurnCoordinator::saveBaseline).
@@ -359,6 +362,8 @@ private:
     std::function<bool()> m_daemonRunsChecks;
     std::function<QVariantMap(const QString&)> m_riskSummary;
     QHash<QString, Headless> m_headless;
+    QHash<QString, QVariantMap> m_releasedChecks;  // whose pane hasn't attached yet
+    void passOnReleasedChecks(const QString& paneId);
     QStringList m_headlessOrder;
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);
     // When each pane here joined, for its row's running time.

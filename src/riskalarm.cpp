@@ -382,7 +382,7 @@ void RiskAlarm::startRecheck(const QString& key, const QString& exceptCommit) {
     QList<Group> groups;
     for (const Warning& w : s.warnings) {
         // One that's ignored stays as it was ignored, in case that's undone.
-        if (w.ignored || w.commit == exceptCommit) continue;
+        if (w.ignored || w.commit == exceptCommit || (m_rechecks && !m_rechecks(key, w.root))) continue;
         auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& g) {
             return g.warnings.first().commit == w.commit && g.warnings.first().root == w.root;
         });

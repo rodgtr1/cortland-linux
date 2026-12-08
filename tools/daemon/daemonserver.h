@@ -421,6 +421,9 @@ private:
     void initRisk();
     // A pane no window has open, so cortlandd scans its turns.
     bool scansAlone(const DaemonSession* s) const;
+    // A headless session whose program ended, kept though a window has shown
+    // its end: it has warnings, or its last turn is still being scanned.
+    bool keptForRisk(const DaemonSession* s) const;
     // A window is opening the pane: cortlandd stops following its turns.
     void leaveTurn(const DaemonSession* s);
     // A pane's turn under way, as TurnCoordinator::savePane has it; empty for none.
@@ -546,6 +549,7 @@ private:
     VerifyModel* m_verify = nullptr;
     RiskAlarm* m_risk = nullptr;  // by session id
     int m_riskScans = 0;
+    QHash<QString, QSet<QString>> m_riskRoots;  // by session id, the checkouts it was scanned in here
     QSet<QString> m_aloneTurns;  // panes m_turns follows because no window has them
     // By pane: where its turns were when cortlandd last left them to a window.
     QHash<QString, QJsonObject> m_windowTurns;

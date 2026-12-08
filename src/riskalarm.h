@@ -34,6 +34,8 @@ Baseline captureBaseline(const QString& root, const git::Runner& runner = git::r
 // a remote-tracking tip that a fetch brought (or that was there when the turn
 // began) and that HEAD came to contain during the turn, and still as they are
 // there. Not what the turn committed or pushed itself. When unsure, not pulled.
+// It goes by git's reflogs, which an agent can write, so it's no proof: keys are
+// looked for in these files too.
 QSet<QString> pulledFiles(const QString& root, const QString& headBefore, const Baseline& before,
                           const QStringList& changed, const git::Runner& runner = git::runGit);
 
@@ -82,6 +84,9 @@ public:
     void turnEnded(const QString& key, const risk::TurnScan& scan);
     // Looks again at a session's warnings: ones that were undone go.
     void recheck(const QString& key);
+    // Which checkouts sessions' warnings may be looked at again in (it runs
+    // git there). Unset: all.
+    void setRechecks(std::function<bool(const QString& key, const QString& root)> rechecks) { m_rechecks = std::move(rechecks); }
     // Nothing is being looked at.
     bool idle() const { return m_rechecking.isEmpty(); }
 
@@ -130,6 +135,7 @@ private:
     QThreadPool m_pool;
     QHash<QString, Session> m_sessions;
     QHash<QString, int> m_rechecking;
+    std::function<bool(const QString&, const QString&)> m_rechecks;
     bool m_enabled = true;
     bool m_usesStore = true;
 };

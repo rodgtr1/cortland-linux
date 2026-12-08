@@ -174,6 +174,7 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
     const bool wasRunning = previous == turns::AgentState::Working || previous == turns::AgentState::Ready;
     const bool scans = wasRunning && m_scans && m_scans(paneId);
     m_checking.insert(paneId, previous);
+    if (scans) ++m_scanning[paneId];
     struct Finished {
         QString root;
         QStringList agentPanes;
@@ -184,7 +185,10 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
         const Finished finished = watcher->result();
         watcher->deleteLater();
         if (m_state.contains(paneId)) m_checking.remove(paneId);
-        if (scans) emit turnScanned(paneId, finished.scan);
+        if (scans) {
+            if (--m_scanning[paneId] <= 0) m_scanning.remove(paneId);
+            emit turnScanned(paneId, finished.scan);
+        }
         if (!m_state.contains(paneId) || !done) return;
         if (finished.root.isEmpty()) {
             emit turnChecked(paneId);

@@ -72,6 +72,9 @@ public:
     // A finished turn is still being looked at for changes.
     bool checking() const { return !m_checking.isEmpty(); }
 
+    // A turn that ended is still being scanned, though the pane may have closed.
+    bool scanning(const QString& paneId) const { return m_scanning.contains(paneId); }
+
     // The app's one snapshot service, shared with the changes pane.
     turns::SnapshotService& service() { return m_service; }
 
@@ -114,6 +117,7 @@ private:
     QHash<QString, QDateTime> m_changedAt;  // when each pane's state last changed
     turns::ChangedFilesStore m_files;
     QHash<QString, turns::AgentState> m_checking;  // finished turns being looked at, with the state before
+    QHash<QString, int> m_scanning;  // turns being scanned
     std::function<bool(const QString&)> m_scans;
     // By pane, the newest. Written on the snapshot thread.
     QHash<QString, risk::Baseline> m_baselines;

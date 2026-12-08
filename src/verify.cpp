@@ -1343,8 +1343,14 @@ void VerifyModel::stopAll(const QString& why) {
 
 void VerifyModel::recheckAnswers() {
     for (Root* known : std::as_const(m_roots)) {
-        if (known->due.isEmpty() || known->run || known->pendingTurn) continue;
+        if (known->run || known->pendingTurn) continue;
+        if (known->due.isEmpty() && m_held.key(known->root).isEmpty()) continue;
         Root& r = load(known->root);
+        if (r.status == "declined") {  // nothing will run, and it's been answered
+            r.due.clear();
+            m_askQueue.removeAll(r.root);
+        }
+        if (r.due.isEmpty()) continue;
         if (r.status != "idle" && r.status != "done" && r.status != "checking") continue;
         const QStringList due = std::exchange(r.due, {});
         for (const QString& pane : due) {
@@ -1367,6 +1373,8 @@ bool VerifyModel::busy() const {
 QVariantMap VerifyModel::savePane(const QString& paneId) const {
     QVariantMap out;
     QString root = m_held.value(paneId);
+    // Held for a file that was declined, it comes to nothing.
+    if (const Root* r = m_roots.value(root); r && r->status == "declined") root.clear();
     if (!root.isEmpty()) {
         out.insert(QStringLiteral("due"), true);
         out.insert(QStringLiteral("held"), true);
@@ -1396,6 +1404,7 @@ QVariantMap VerifyModel::savePane(const QString& paneId) const {
 void VerifyModel::restorePane(const QString& paneId, const QVariantMap& saved) {
     const QString root = saved.value(QStringLiteral("root")).toString();
     if (paneId.isEmpty() || saved.isEmpty()) return;
+    if (!savePane(paneId).isEmpty()) return;  // what's known here is from a newer turn
     if (const int n = saved.value(QStringLiteral("rounds")).toInt(); n > 0) m_autoRounds.insert(paneId, n);
     if (const int n = saved.value(QStringLiteral("tries")).toInt(); n > 0) m_tries.insert(paneId, n);
     if (saved.contains(QStringLiteral("passed"))) {

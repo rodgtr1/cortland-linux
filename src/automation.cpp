@@ -171,6 +171,7 @@ void Automation::registerPane(TerminalView* view) {
     // (Qt::UniqueConnection can't be used with a lambda; the check above
     // keeps a view from being connected twice.)
     connect(view, &TerminalView::agentStateChanged, this, [this, view] { onAgentState(view); });
+    connect(view, &TerminalView::runningChanged, this, [this, id] { passOnReleasedChecks(id); });
     connect(view, &TerminalView::commandCompleted, this,
             [this, view](const QString& command, int exitCode, double duration, bool recorded) {
                 QJsonObject e{{"type", "command"}, {"pane_id", view->paneId()}, {"exit_code", exitCode},
@@ -227,6 +228,7 @@ void Automation::registerPane(TerminalView* view) {
         }
         m_panes.remove(id);
         m_order.removeAll(id);
+        m_releasedChecks.remove(id);
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
         m_lastExit.remove(id);
@@ -422,23 +424,32 @@ QVariantList Automation::agentRows() const {
     return rows;
 }
 
-QString Automation::nextAttentionPane(const QString& fromPaneId) const {
-    const QList<TerminalView*> all = panes();
-    if (all.isEmpty()) return {};
-    const int start = int(m_order.indexOf(fromPaneId));
-    auto wants = [this](TerminalView* v, int bucket) {
-        switch (bucket) {
-        case 0: return v->agentState() == "ready";
-        case 1: return m_failedAt.contains(v->paneId());
-        case 2: return v->agentState() == "done";
-        default: return v->agentState() == "working";
+QString Automation::nextAttentionPane(const QString& fromPaneId, bool fromBar) const {
+    QStringList ids;
+    QHash<QString, QString> states;
+    for (TerminalView* v : panes()) {
+        ids << v->paneId();
+        states.insert(v->paneId(), v->agentState());
+    }
+    if (fromBar) {
+        for (const QString& id : m_headlessOrder) {
+            const auto h = m_headless.constFind(id);
+            if (h == m_headless.cend() || h->exited || states.contains(id)) continue;
+            ids << id;
+            states.insert(id, h->state);
         }
+    }
+    const int start = std::max(0, int(ids.indexOf(fromPaneId)));
+    auto wants = [&](const QString& id, const QString& what) {
+        return what == "failed" ? m_failedAt.contains(id) : states.value(id) == what;
     };
-    for (int bucket = 0; bucket < 4; ++bucket) {
-        for (int i = 1; i <= all.size(); ++i) {
-            TerminalView* v = all[(std::max(start, 0) + i) % all.size()];
-            if (v->paneId() != fromPaneId && wants(v, bucket)) return v->paneId();
+    for (const QString& what : fromBar ? QStringList{"ready", "working", "failed", "done"}
+                                       : QStringList{"ready", "failed", "done", "working"}) {
+        for (int i = 1; i <= ids.size(); ++i) {
+            const QString& id = ids[(start + i) % ids.size()];
+            if (id != fromPaneId && wants(id, what)) return id;
         }
+        if (fromBar && what == "working" && wants(fromPaneId, what)) return fromPaneId;
     }
     return {};
 }
@@ -1894,7 +1905,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         // one waiting for input.
         const TerminalView* current = pane(m_currentPaneId);
         const QString next = current && current->agentState() == "ready" ? m_currentPaneId
-                                                                         : nextAttentionPane(m_currentPaneId);
+                                                                         : nextAttentionPane(m_currentPaneId, true);
         emit attentionRequested(next, approvals > 0);
         return c->reply(ok({{"pane_id", next}}));
     }
@@ -2516,15 +2527,7 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         if (const QString lp = st.value(QStringLiteral("logPath")).toString(); !lp.isEmpty()) {
             m_paneLog.insert(paneId, lp);
         }
-        if (TerminalView* v = pane(paneId); v && v->agent()) {
-            AgentStateDetector::State s = AgentStateDetector::Idle;
-            if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
-                const qint64 ms = qint64(st.value(QStringLiteral("changedAtMs")).toInteger(0));
-                const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
-                                            : QDateTime::currentDateTimeUtc();
-                v->agent()->restoreState(s, at, st.value(QStringLiteral("hookAuthoritative")).toBool(false));
-            }
-        }
+        if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
     }
     m_headless.clear();
     m_headlessOrder.clear();
@@ -2571,6 +2574,12 @@ QJsonObject Automation::exportTasksState() const {
     return {{QStringLiteral("tasks"), tasks}, {QStringLiteral("parentOf"), parentOf}};
 }
 
+void Automation::passOnReleasedChecks(const QString& paneId) {
+    const TerminalView* v = pane(paneId);
+    if (!m_releasedChecks.contains(paneId) || !v || !v->running() || isHeadless(paneId)) return;
+    emit checksReleased(paneId, m_releasedChecks.take(paneId));
+}
+
 void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     const QString kind = event.value(QStringLiteral("kind")).toString();
     if (kind == QLatin1String("session_opened")) {
@@ -2610,15 +2619,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
         const QJsonObject st = event.value(QStringLiteral("agentState")).toObject();
         if (auto it = m_headless.find(paneId); it != m_headless.end()) applyHeadlessAgentState(*it, st);
-        if (TerminalView* v = pane(paneId); v && v->agent()) {
-            AgentStateDetector::State s = AgentStateDetector::Idle;
-            if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
-                const qint64 ms = qint64(st.value(QStringLiteral("changedAtMs")).toInteger(0));
-                const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
-                                            : QDateTime::currentDateTimeUtc();
-                v->agent()->restoreState(s, at, st.value(QStringLiteral("hookAuthoritative")).toBool(false));
-            }
-        }
+        if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
         emit agentStatesChanged();
         emit agentRowsChanged();
         return;
@@ -2632,8 +2633,9 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         return;
     }
     if (kind == QLatin1String("checks_released")) {
-        emit checksReleased(event.value(QStringLiteral("paneId")).toString(),
-                            event.value(QStringLiteral("checks")).toObject().toVariantMap());
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        m_releasedChecks.insert(paneId, event.value(QStringLiteral("checks")).toObject().toVariantMap());
+        passOnReleasedChecks(paneId);
         return;
     }
     if (kind == QLatin1String("turn_released")) {

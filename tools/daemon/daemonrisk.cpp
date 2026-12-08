@@ -20,13 +20,25 @@ void DaemonServer::initRisk() {
         const DaemonSession* s = findSessionByPaneId(paneId);
         if (!s) return;
         ++m_riskScans;
+        if (!scan.root.isEmpty()) m_riskRoots[s->id].insert(scan.root);
         m_risk->turnEnded(s->id, scan);
+    });
+    // Git is run only in a checkout this daemon scanned itself: not in one that
+    // only a window's risk_warnings name. A headless session's are all its own.
+    m_risk->setRechecks([this](const QString& sessionId, const QString& root) {
+        const DaemonSession* s = m_sessions.value(sessionId, nullptr);
+        return s && (s->paneless || s->meta.value(QStringLiteral("headless")).toBool() || m_riskRoots.value(sessionId).contains(root));
     });
     connect(m_risk, &RiskAlarm::changed, this, [this](const QString& sessionId) { pushRisk(sessionId); });
 }
 
 bool DaemonServer::scansAlone(const DaemonSession* s) const {
     return m_risk && m_risk->enabled() && s && !s->paneless && !s->exited && !s->paneId().isEmpty() && s->attachments.isEmpty();
+}
+
+bool DaemonServer::keptForRisk(const DaemonSession* s) const {
+    return m_risk && s->meta.value(QStringLiteral("headless")).toBool()
+           && (m_turns->scanning(s->paneId()) || !m_risk->shown(s->id).isEmpty());
 }
 
 void DaemonServer::leaveTurn(const DaemonSession* s) {
@@ -85,7 +97,7 @@ bool DaemonServer::handleRiskUpdate(DaemonClient* client, const QString& kind, c
     if (kind == QLatin1String("risk_warnings")) {
         // What a window found in one of its panes. A session that's ours to
         // scan is ours to know about.
-        if (!s || s->paneless) return true;
+        if (!s || s->paneless || s->meta.value(QStringLiteral("headless")).toBool()) return true;
         m_risk->restore(sid, obj.value(QStringLiteral("risk")).toObject());
         pushRisk(sid, client);
     } else if (kind == QLatin1String("risk_turn")) {
@@ -118,8 +130,7 @@ bool DaemonServer::handleRiskUpdate(DaemonClient* client, const QString& kind, c
         m_risk->refilter();
         pushRiskIgnores();
     } else if (kind == QLatin1String("risk_recheck")) {
-        // Runs git on it: only in a checkout this daemon scanned itself.
-        if (s && (s->paneless || s->exited)) m_risk->recheck(sid);
+        if (s) m_risk->recheck(sid);
     }
     return true;
 }
@@ -128,13 +139,22 @@ QJsonObject DaemonServer::serializeRisk() const {
     QJsonObject out;
     if (!m_risk) return out;
     for (const QString& sid : m_risk->keys())
-        if (m_sessions.contains(sid)) out[sid] = m_risk->save(sid);
+        if (m_sessions.contains(sid)) {
+            QJsonObject o = m_risk->save(sid);
+            if (const QSet<QString> roots = m_riskRoots.value(sid); !roots.isEmpty())
+                o[QStringLiteral("scanned")] = QJsonArray::fromStringList(QStringList(roots.begin(), roots.end()));
+            out[sid] = o;
+        }
     return out;
 }
 
 void DaemonServer::restoreRisk(const QJsonObject& saved) {
     for (auto it = saved.begin(); it != saved.end(); ++it)
-        if (m_risk && m_sessions.contains(it.key())) m_risk->restore(it.key(), it->toObject());
+        if (m_risk && m_sessions.contains(it.key())) {
+            const QJsonObject o = it->toObject();
+            m_risk->restore(it.key(), o);
+            for (const QJsonValue& v : o.value(QStringLiteral("scanned")).toArray()) m_riskRoots[it.key()].insert(v.toString());
+        }
 }
 
 } // namespace cortlandd

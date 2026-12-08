@@ -48,8 +48,9 @@ QJsonObject toJson(const Finding& f);
 bool fromJson(const QJsonObject& o, Finding& f);
 
 struct Options {
-    // Whether a file's current content was pulled (it's already on a
-    // remote-tracking branch), so the agent didn't write it: it's skipped.
+    // Whether a file's current content looks pulled (it's already on a
+    // remote-tracking branch), so the agent didn't write it: it's searched
+    // only for keys, since an agent could make its own work look pulled.
     std::function<bool(const QString& path)> isPulled;
 };
 

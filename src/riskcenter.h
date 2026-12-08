@@ -83,11 +83,13 @@ private:
     void bump();
     void setIgnored(const QJsonObject& list, const QString& error = {});
     void answered(int request, const QString& error);
+    void ignoreHere(const QString& paneId, const QString& id, const QString& scope);
 
     RiskAlarm m_alarm;
     Environment m_env;
     struct Pending {
         QString paneId;  // empty for one from Preferences
+        QString id, scope;
     };
     QHash<int, Pending> m_pending;
     int m_nextRequest = 1;

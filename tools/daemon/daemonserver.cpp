@@ -1330,7 +1330,8 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     }
     if (session->exited) {
         // Detached session already exited: deliver its replay and final exit
-        // code, then discard it when no attachments remain.
+        // code, then discard it when no attachments remain (unless the risky
+        // change alarm still needs it).
         client->sendJson(FrameType::Attached, {
             {QStringLiteral("ok"), true},
             {QStringLiteral("sessionId"), session->id},
@@ -1348,7 +1349,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         client->sendRaw(encodeExited(session->exitCode));
         session->removeAttachment(client);
         client->setAttachedSessionId({});
-        if (session->attachments.isEmpty()) destroySession(session->id, false);
+        if (session->attachments.isEmpty() && !keptForRisk(session)) destroySession(session->id, false);
         return;
     }
 
@@ -1722,11 +1723,13 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
             }
         }
     }
-    if (notifiedAny) {
+    if (notifiedAny && !keptForRisk(s)) {
         destroySession(sessionId, false);
         return;
     }
-    // No client attached: retain the replay buffer and exit code (bounded by
+    s->attachments.clear();
+    s->sizeOwnerWindowToken.clear();
+    // No client attached (any more): retain the replay buffer and exit code (bounded by
     // TTL and cap) so a relaunched window can inspect the final output and
     // exit status instead of spawning a fresh shell.
     if (m_exitedRetentionMs <= 0 || m_maxRetainedExited <= 0) {
@@ -1794,6 +1797,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     m_checks.remove(pid);
     m_windowTurns.remove(pid);
     if (m_risk) m_risk->forget(sid);
+    m_riskRoots.remove(sid);
     resolveStatusWaiters(sid, {}, true);
     resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);

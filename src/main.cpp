@@ -903,15 +903,8 @@ int main(int argc, char* argv[]) {
                              if (!automation.checksElsewhere(paneId)) verifyModel.turnFinished(paneId, root);
                          });
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnChecked, &verifyModel, &VerifyModel::releaseHeld);
-        // Kept as a tab: what cortlandd knew and hadn't run yet is ours, once
-        // the pane has attached.
-        QObject::connect(&automation, &Automation::checksReleased, &verifyModel,
-                         [&verifyModel, &automation](const QString& paneId, const QVariantMap& checks) {
-                             QTimer::singleShot(1000, &verifyModel, [&verifyModel, &automation, paneId, checks] {
-                                 if (automation.pane(paneId) && !automation.isHeadless(paneId))
-                                     verifyModel.restorePane(paneId, checks);
-                             });
-                         });
+        // Kept as a tab: what cortlandd knew and hadn't run yet is ours.
+        QObject::connect(&automation, &Automation::checksReleased, &verifyModel, &VerifyModel::restorePane);
         // cortlandd may have checks waiting for this answer.
         QObject::connect(&verifyModel, &VerifyModel::trustAnswered, &daemonControl, [&daemonControl] {
             daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
