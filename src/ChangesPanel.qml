@@ -822,7 +822,7 @@ Item {
         anchors.top: header.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.bottom: commitArea.top
+        anchors.bottom: committedArea.top
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -835,11 +835,6 @@ Item {
             if (panel.uncommittedOpen) {
                 for (const f of gitModel.files) out.push({ kind: "file", file: f })
                 if (gitModel.clean) out.push({ kind: "clean" })
-            }
-            if (gitModel.branchDiffBase.length > 0 && gitModel.branchDiffFiles.length > 0) {
-                out.push({ kind: "committed" })
-                if (panel.committedOpen)
-                    for (const f of gitModel.branchDiffFiles) out.push({ kind: "branchFile", file: f })
             }
             return out
         }
@@ -898,9 +893,8 @@ Item {
             required property var modelData
             readonly property var file: modelData.file || null
             width: ListView.view.width
-            sourceComponent: modelData.kind === "file" ? fileCell : modelData.kind === "branchFile" ? branchFileCell
-                             : modelData.kind === "uncommitted" ? uncommittedCell
-                             : modelData.kind === "committed" ? committedCell : cleanCell
+            sourceComponent: modelData.kind === "file" ? fileCell
+                             : modelData.kind === "uncommitted" ? uncommittedCell : cleanCell
 
             Component {
                 id: uncommittedCell
@@ -916,14 +910,6 @@ Item {
                         label: unstage ? qsTr("Unstage all") : qsTr("Stage all")
                         onClicked: unstage ? gitModel.unstageAll() : gitModel.stageAll()
                     }
-                }
-            }
-            Component {
-                id: committedCell
-                SectionHeader {
-                    title: qsTr("Committed vs %1  %2").arg(gitModel.branchDiffBase).arg(gitModel.branchDiffFiles.length)
-                    open: panel.committedOpen
-                    onToggled: panel.committedOpen = !panel.committedOpen
                 }
             }
             Component {
@@ -960,13 +946,6 @@ Item {
                         tip: fileRow.file.staged ? qsTr("Unstage") : qsTr("Stage")
                         onClicked: fileRow.file.staged ? gitModel.unstage(fileRow.file.path) : gitModel.stage(fileRow.file.path)
                     }
-                }
-            }
-            Component {
-                id: branchFileCell
-                FileRow {
-                    file: cell.file
-                    onClicked: panel.showChanges(gitModel.repositoryRoot, "branch", gitModel.branchDiffBase, file.path)
                 }
             }
         }
@@ -1292,6 +1271,62 @@ Item {
         PanelMenuItem {
             text: fileMenu.file && fileMenu.file.untracked ? qsTr("Delete…") : qsTr("Discard Changes…")
             onTriggered: discardDialog.ask(fileMenu.file, fileMenu.root)
+        }
+    }
+
+    // --- committed vs the default branch ---------------------------------------------------
+    // Pinned above the commit box. Open, its files take up to half the room
+    // and scroll on their own.
+    Item {
+        id: committedArea
+        visible: panel.hasRepository && gitModel.branchDiffBase.length > 0 && gitModel.branchDiffFiles.length > 0
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: commitArea.top
+        height: visible ? committedHeader.height + committedList.height : 0
+
+        SectionHeader {
+            id: committedHeader
+            width: parent.width
+            title: qsTr("Committed vs %1  %2").arg(gitModel.branchDiffBase).arg(gitModel.branchDiffFiles.length)
+            open: panel.committedOpen
+            onToggled: panel.committedOpen = !panel.committedOpen
+        }
+        ListView {
+            id: committedList
+            readonly property real room: commitArea.y - header.y - header.height
+            readonly property int rowHeight: Math.round(24 * config.sidebarTextScale)
+            visible: panel.committedOpen
+            anchors.top: committedHeader.bottom
+            width: parent.width
+            height: visible ? Math.max(0, Math.min(count * rowHeight, room / 2 - committedHeader.height)) : 0
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            // As for the list above: a refresh keeps the scroll position.
+            readonly property var files: gitModel.branchDiffFiles
+            property string filesKey: ""
+            property string filesRoot: ""
+            function load() {
+                const key = JSON.stringify(files)
+                if (key === filesKey && filesRoot === panel.root) return
+                const y = filesRoot === panel.root ? contentY - originY : 0
+                filesKey = key
+                filesRoot = panel.root
+                model = files
+                forceLayout()
+                contentY = originY + Math.max(0, Math.min(y, contentHeight - height))
+            }
+            onFilesChanged: load()
+            Component.onCompleted: load()
+
+            delegate: FileRow {
+                required property var modelData
+                file: modelData
+                width: ListView.view.width
+                onClicked: panel.showChanges(gitModel.repositoryRoot, "branch", gitModel.branchDiffBase, file.path)
+            }
         }
     }
 
