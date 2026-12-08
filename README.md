@@ -464,4 +464,5 @@ includes starting programs, so keep those devices locked. `docs/protocol.md`
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Copyright 2026 Travis Rodgers. [Apache License 2.0](LICENSE). Parts from other
+projects are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

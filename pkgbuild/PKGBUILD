@@ -4,7 +4,7 @@ pkgrel=1
 pkgdesc='A terminal built for AI agents'
 arch=('x86_64' 'aarch64')
 url='https://github.com/rodgtr1/cortland-linux'
-license=('MIT')
+license=('Apache-2.0' 'MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'tree-sitter' 'git' 'ttf-jetbrains-mono-nerd' 'noto-fonts-emoji')
 optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'qt6-imageformats: preview changed WebP, HEIC, TIFF, and ICNS images'
@@ -75,6 +75,7 @@ prepare() {
         "$startdir/../cortland_build_id.pri" \
         "$startdir/../mise.toml" \
         "$startdir/../LICENSE" \
+        "$startdir/../THIRD_PARTY_NOTICES.md" \
         "$startdir/../bin" \
         "$startdir/../src" \
         "$startdir/../tools" \
@@ -109,6 +110,7 @@ package() {
   install -Dm755 build/tools/cortlandd "$pkgdir/usr/bin/cortlandd"
   install -Dm644 "$srcdir/cortland-api.service" "$pkgdir/usr/lib/systemd/user/cortland-api.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
   install -Dm644 "$srcdir/cortland.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
   install -Dm644 "$srcdir/cortland.desktop" "$pkgdir/usr/share/applications/cortland.desktop"
   # The self-contained cortlandd for remote hosts (bin/package-cortlandd puts

@@ -4,7 +4,7 @@
   "name": "Cortland",
   "version": "1.0.0",
   "author": "Cortland",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "description": "Cortland's agents in the bar: how many need you and how many are working. Click to jump to the next one needing you.",
   "kinds": [
     "bar-widget"

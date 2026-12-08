@@ -102,6 +102,7 @@ if [ -f /work/remote/manifest.json ]; then
         "$APPDIR/usr/share/cortland/remote/"
 fi
 install -Dm644 "$SRC/LICENSE" "$APPDIR/usr/share/licenses/cortland/LICENSE"
+install -Dm644 "$SRC/THIRD_PARTY_NOTICES.md" "$APPDIR/usr/share/licenses/cortland/THIRD_PARTY_NOTICES.md"
 
 # Sanity: the GUI's build id matches the daemon's, and nothing needs a newer
 # glibc than this base's.
