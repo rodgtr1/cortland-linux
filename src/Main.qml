@@ -2511,7 +2511,8 @@ ApplicationWindow {
         // cortland-ctl attention, from the bar widget or a global keybinding.
         function onAttentionRequested(paneId, approvals) {
             desktop.raise(win)
-            if (paneId.length > 0) win.focusPaneAnywhere(paneId)
+            if (win.gridIndexFor(paneId) >= 0) win.focusPaneAnywhere(paneId)
+            else if (paneId.length > 0) win.showAgentView(paneId)  // a worker with no pane
             if (approvals) win.showPanel("agents")
         }
         function onCloseRequested(paneId) {

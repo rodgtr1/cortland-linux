@@ -424,23 +424,32 @@ QVariantList Automation::agentRows() const {
     return rows;
 }
 
-QString Automation::nextAttentionPane(const QString& fromPaneId) const {
-    const QList<TerminalView*> all = panes();
-    if (all.isEmpty()) return {};
-    const int start = int(m_order.indexOf(fromPaneId));
-    auto wants = [this](TerminalView* v, int bucket) {
-        switch (bucket) {
-        case 0: return v->agentState() == "ready";
-        case 1: return m_failedAt.contains(v->paneId());
-        case 2: return v->agentState() == "done";
-        default: return v->agentState() == "working";
+QString Automation::nextAttentionPane(const QString& fromPaneId, bool fromBar) const {
+    QStringList ids;
+    QHash<QString, QString> states;
+    for (TerminalView* v : panes()) {
+        ids << v->paneId();
+        states.insert(v->paneId(), v->agentState());
+    }
+    if (fromBar) {
+        for (const QString& id : m_headlessOrder) {
+            const auto h = m_headless.constFind(id);
+            if (h == m_headless.cend() || h->exited || states.contains(id)) continue;
+            ids << id;
+            states.insert(id, h->state);
         }
+    }
+    const int start = std::max(0, int(ids.indexOf(fromPaneId)));
+    auto wants = [&](const QString& id, const QString& what) {
+        return what == "failed" ? m_failedAt.contains(id) : states.value(id) == what;
     };
-    for (int bucket = 0; bucket < 4; ++bucket) {
-        for (int i = 1; i <= all.size(); ++i) {
-            TerminalView* v = all[(std::max(start, 0) + i) % all.size()];
-            if (v->paneId() != fromPaneId && wants(v, bucket)) return v->paneId();
+    for (const QString& what : fromBar ? QStringList{"ready", "working", "failed", "done"}
+                                       : QStringList{"ready", "failed", "done", "working"}) {
+        for (int i = 1; i <= ids.size(); ++i) {
+            const QString& id = ids[(start + i) % ids.size()];
+            if (id != fromPaneId && wants(id, what)) return id;
         }
+        if (fromBar && what == "working" && wants(fromPaneId, what)) return fromPaneId;
     }
     return {};
 }
@@ -1896,7 +1905,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         // one waiting for input.
         const TerminalView* current = pane(m_currentPaneId);
         const QString next = current && current->agentState() == "ready" ? m_currentPaneId
-                                                                         : nextAttentionPane(m_currentPaneId);
+                                                                         : nextAttentionPane(m_currentPaneId, true);
         emit attentionRequested(next, approvals > 0);
         return c->reply(ok({{"pane_id", next}}));
     }

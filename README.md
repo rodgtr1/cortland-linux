@@ -443,8 +443,8 @@ are installed until you press their button (Cortland also asks once, on first
 launch):
 
 - **Bar widget.** An omarchy-shell plugin showing how many agents need you
-  and how many are working. Click it to jump to the next one needing you. It
-  hides while nothing is going on.
+  and how many are working. Click it to jump to the next one needing you, or
+  else one that's working. It hides while nothing is going on.
 - **A global shortcut** to the agent needing you, as a line to add to your
   Hyprland bindings (Super+Shift+J, say). Cortland doesn't edit your config.
 - **Default terminal.** Makes Super+Return open Cortland, through

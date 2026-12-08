@@ -5679,6 +5679,38 @@ private slots:
         QCOMPARE(withChecks(Asking, "failed", false), Asking);
     }
 
+    // The bar's number counts agents waiting, else working: its click goes to
+    // those, though finished ones are nearer.
+    void barClickGoesToTheAgentItCounts() {
+        Automation automation;
+        TerminalView done1, busy, done2;
+        int n = 0;
+        for (TerminalView* v : {&done1, &busy, &done2}) {
+            v->setPaneId(QStringLiteral("33333333-3333-4333-8333-33333333300%1").arg(++n));
+            v->reportAgentStatus(v == &busy ? "busy" : "done", 2);
+            automation.registerPane(v);
+        }
+        QCOMPARE(busy.agentState(), QString("working"));
+        QCOMPARE(done1.agentState(), QString("done"));
+        for (TerminalView* from : {&done1, &busy, &done2})
+            QCOMPARE(automation.nextAttentionPane(from->paneId(), true), busy.paneId());
+        QCOMPARE(automation.nextAttentionPane(done1.paneId()), done2.paneId());  // Ctrl+Shift+J, as before
+
+        // A headless one is counted too.
+        auto headless = [&](const QString& state) {
+            automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", QJsonObject{
+                {"paneId", "worker"}, {"state", state}, {"headless", true},
+                {"meta", QJsonObject{{"paneId", "worker"}, {"headless", true}}}}}}}});
+        };
+        headless("working");
+        QCOMPARE(automation.nextAttentionPane(busy.paneId(), true), QString("worker"));
+        QCOMPARE(automation.nextAttentionPane("worker", true), busy.paneId());
+        headless("ready");
+        QCOMPARE(automation.nextAttentionPane(busy.paneId(), true), QString("worker"));
+        busy.reportAgentStatus("ready", 2);
+        QCOMPARE(automation.nextAttentionPane("worker", true), busy.paneId());
+    }
+
     // A stopped agent with a risky change needs you, unless it's only a
     // weakened test; one at work keeps its place. All of them say so.
     void inboxSortsByRiskyChanges() {
