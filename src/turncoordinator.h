@@ -4,6 +4,7 @@
 
 #include <QDateTime>
 #include <QHash>
+#include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QThreadPool>
@@ -25,10 +26,18 @@ public:
     ~TurnCoordinator() override;
 
     // A pane's agent changed state. `workingDirectory` is where the pane is
-    // now; the snapshot covers the repository containing it.
+    // now; the snapshot covers the repository containing it. With
+    // `observedStart`, cortlandd takes this session's snapshots (it's
+    // headless, or was when the turn began): a turn starting here began then,
+    // and none is written.
     void agentStateChanged(const QString& paneId, turns::AgentState state, bool hookAuthoritative,
-                           const QString& workingDirectory);
+                           const QString& workingDirectory, const QDateTime& observedStart = {});
     void paneClosed(const QString& paneId);
+    // A pane's turn, to carry on with in another process (cortlandd's
+    // --takeover): its state, when the turn began, and a finished turn whose
+    // changes weren't looked at yet.
+    QJsonObject savePane(const QString& paneId) const;
+    void restorePane(const QString& paneId, const QJsonObject& saved);
 
     // When the pane's current turn asked for its snapshot; invalid when the
     // current turn took none (or the pane never started one).
@@ -46,6 +55,11 @@ public:
     // Whether a finished turn is checked for changes to show
     // (`[changes] show_on_agent_done` is not "off").
     void setShowsFinishedTurns(bool shows) { m_showsFinishedTurns = shows; }
+
+    // Whether rowFiles is kept up to date (cortlandd shows no rows).
+    void setTracksRowFiles(bool tracks) { m_tracksRowFiles = tracks; }
+    // A finished turn is still being looked at for changes.
+    bool checking() const { return !m_checking.isEmpty(); }
 
     // The app's one snapshot service, shared with the changes pane.
     turns::SnapshotService& service() { return m_service; }
@@ -85,6 +99,8 @@ private:
     QHash<QString, QString> m_directory;     // each pane's last working directory
     QHash<QString, QDateTime> m_changedAt;  // when each pane's state last changed
     turns::ChangedFilesStore m_files;
+    QHash<QString, turns::AgentState> m_checking;  // finished turns being looked at, with the state before
     bool m_showsFinishedTurns = true;
+    bool m_tracksRowFiles = true;
     int m_changedFilesTick = 0;
 };

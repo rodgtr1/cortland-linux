@@ -198,8 +198,18 @@ commands = [
   folds to one green line.
 - **A task's worker** is checked once it reports to its lead, not after every
   turn, so the checks and its own builds don't run at once.
+- **A worker with no pane** is checked too, in the background by `cortlandd`,
+  with or without a window open and on a remote host as well. Failures go back
+  to it by themselves, at most `max_auto_rounds` times in a row; set
+  `headless_auto_send = false` to turn that off (`auto_send` is for panes
+  only). Its row in the Agents panel says where the checks stand: running,
+  passed, still failing after 3 tries, or need approval. Workers sharing a
+  checkout are checked together: each row shows the same run, and a failure
+  goes to the one whose turn started it. Start them with `--worktree` for
+  separate results. Click **checks need
+  approval** to answer. How they ended is also in the task's log.
 - **Send failures to agent** sends each failed command with its exit code and
-  the end of its output. Set `auto_send = true` to send them without asking,
+  the end of its output. Set `auto_send = true` to send a pane's without asking,
   at most `max_auto_rounds` times in a row (2 by default).
 - **Only your own file runs unasked.** A `verify.toml` you made on this
   machine runs as it is. One that came with a clone or pull opens a dialog
@@ -210,7 +220,7 @@ commands = [
   as JSON and exits 1 when a check fails.
 
 Each command has `timeout_seconds` (600 by default). Panes on a remote host
-don't run checks.
+don't run checks; workers there with no pane do.
 
 ## Pull requests
 

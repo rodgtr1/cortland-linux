@@ -32,6 +32,12 @@ QString bucketName(Bucket b);
 // a top row) and "groupLast" (the group's last member) on every row.
 void sort(QVariantList& rows);
 
+// A headless worker's checks on its row, from cortlandd's `checks`
+// (VerifyModel::paneStatus, or "stopped"): "checks running", "checks
+// passed", "still failing after 3 tries", "checks need approval"...; empty
+// for nothing to show.
+QString checksText(const QVariantMap& checks);
+
 // How many rows need the person: asking or failed, except rows with
 // "approvalWaiting" (the approval itself is counted).
 int needsYou(const QVariantList& rows);

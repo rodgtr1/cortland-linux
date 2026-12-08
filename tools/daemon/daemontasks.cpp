@@ -4,6 +4,7 @@
 #include "agentstate.h"
 #include "config.h"
 #include "headlessvt.h"
+#include "verify.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
 #include "ptyprocess.h"
@@ -611,6 +612,12 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         logToTask(*t, taskboard::label(*w), QStringLiteral("lead"), kind, text);
         workerEvent(caller, {{QStringLiteral("type"), kind}});
+        // Reported after its turn ended (from a background process): nothing
+        // else starts the checks that waited for it.
+        if (DaemonSession* s = findSessionByPaneId(caller);
+            !ask && ownsChecks(s) && s->agent && s->agent->stateName() == QLatin1String("done")) {
+            m_verify->releaseHeld(caller);
+        }
         QJsonObject result{{QStringLiteral("task"), t->id}, {QStringLiteral("delivered"), delivered}};
         if (queued) {
             result[QStringLiteral("queued")] = true;
@@ -893,6 +900,7 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
     auto* session = new DaemonSession(m_defaultReplayCapacity);
     session->id = sessionId;
     session->spawnCwd = launch.workingDirectory;
+    session->sandboxArgs = launch.sandboxArgs;
     session->createdAtMs = QDateTime::currentMSecsSinceEpoch();
     session->lastCols = 80;
     session->lastRows = 24;
@@ -1127,6 +1135,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
             return;
         }
         if (!parent.isEmpty()) m_parentOf.insert(newPaneId, parent);
+        created->paneless = true;
         if (headless) {
             // Asked for no pane: windows list it in the Agents inbox (not as
             // a session to reopen as a tab) until one opens it.
@@ -1500,6 +1509,7 @@ QJsonObject DaemonServer::serializeHandoffState() const {
         outbox[it.key()] = QJsonArray::fromStringList(it.value());
     }
     obj[QStringLiteral("outbox")] = outbox;
+    if (const QJsonObject checks = serializeChecks(); !checks.isEmpty()) obj[QStringLiteral("checks")] = checks;
     if (!m_windowEnv.isEmpty()) obj[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(m_windowEnv);
     // Step 4b: daemon-owned window state that must survive --takeover.
     if (!m_remoteApprovalMode.isEmpty()) obj[QStringLiteral("remoteApprovalMode")] = m_remoteApprovalMode;

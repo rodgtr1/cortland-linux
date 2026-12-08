@@ -31,6 +31,8 @@ class IpcConnection;
 class IpcServer;
 class Pty;
 class QSocketNotifier;
+class TurnCoordinator;
+class VerifyModel;
 namespace gitwatch { class RepositoryWatcher; }
 
 namespace cortlandd {
@@ -105,6 +107,8 @@ struct WindowAttachment {
     qint64 lastActiveMs = 0;
     QString focusedPaneId;
     QStringList capabilities;
+    // Leaves headless sessions' checks to cortlandd while it shows one.
+    bool headlessChecks = false;
     // False between WindowAttach and its WindowAttachAck: the window reads the
     // ack as its first frame, so no StateEvent may reach it before then.
     bool acked = true;
@@ -128,6 +132,11 @@ struct DaemonSession {
     QVariantMap telemetry;
     QString logPath;
     bool staleHelper = false;
+    // Started with no pane and none has opened it since (meta.headless says
+    // so only when it was asked for): cortlandd runs its checks.
+    bool paneless = false;
+    // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
+    QStringList sandboxArgs;
     qint64 createdAtMs = 0;
     int lastCols = 80;
     int lastRows = 24;
@@ -209,6 +218,7 @@ public:
     void setRejectWindowAttachForTest(bool on) { m_rejectWindowAttach = on; }
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
+    QJsonObject checksForTest(const QString& paneId) const { return m_checks.value(paneId); }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
@@ -382,6 +392,26 @@ private:
     void forgetSessionInTabLayouts(const QString& sessionId);
     QJsonArray tabLayoutsJson() const;
 
+    // Checks for sessions with no pane (daemonchecks.cpp): the project's
+    // commands after a turn that changed files, as a window runs them for its
+    // panes, with the same VerifyModel and TurnCoordinator.
+    void initChecks();
+    // Whether cortlandd, not a window, runs this session's checks.
+    bool ownsChecks(const DaemonSession* s) const;
+    void feedTurn(DaemonSession* s);
+    // The session is no longer cortlandd's to check: a window has it now, or
+    // (`ended`) its program ended. Stops its run and forgets what waited.
+    void dropChecks(DaemonSession* s, bool ended);
+    // Tells windows, and the task's log, what changed about a session's checks.
+    void updateChecks();
+    QStringList checkSandboxArgs(DaemonSession* s);
+    void runChecksFor(IpcConnection* conn, const DaemonSession* s, bool wait);
+    // Nothing is running or waiting to run. (A failure waiting to be delivered
+    // has a session, which keeps the daemon by itself.)
+    bool checksIdle() const;
+    QJsonObject serializeChecks() const;
+    void restoreChecks(const QJsonObject& saved);
+
     // Step 3b: remote filesystem, search, git, and watch RPCs (daemonfs.cpp).
     QStringList allowedProjectRoots() const;
     void handleFsRequest(DaemonClient* client, const QByteArray& payload);
@@ -491,6 +521,9 @@ private:
     QHash<QString, QList<QJsonObject>> m_childEvents;
     QList<ChildWaiter> m_childWaiters;
     QStringList m_windowEnv;
+    TurnCoordinator* m_turns = nullptr;
+    VerifyModel* m_verify = nullptr;
+    QHash<QString, QJsonObject> m_checks;  // VerifyModel::paneStatus as last told to windows, by pane
     QHash<int, PendingForward> m_pendingForwards;
     int m_nextForwardReqId = 1;
     QTimer m_idleTimer;

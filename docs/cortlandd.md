@@ -263,7 +263,8 @@ from the daemon.
 | `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `pane_read`, `wait_output`, non-hook text heuristics & `gated` screen polling | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
-| `TurnCoordinator`, `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
+| `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane | Run for headless workers ([below](#checks-for-headless-workers)) |
+| `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
 
 ## Control Socket Path, Ownership & Single-Instance Launch
 
@@ -328,12 +329,62 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 
 | Type | Code | Direction | Payload |
 |---|---|---|---|
-| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?}` |
+| `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?}` |
 | `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
-| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited", ...}`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
-| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload", ...}` |
+| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released", ...}`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
+| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered", ...}` |
 | `ForwardRequest` | `0x24` | S → W | UTF-8 JSON: `{reqId, restricted, peerPid, callerPane?, request: <IPC JSON object>}` |
 | `ForwardResponse` | `0x25` | W → S | UTF-8 JSON: `{reqId, response: <IPC JSON object>}` |
+
+## Checks for Headless Workers
+
+`cortlandd` runs the project's checks (README, "Checks") for a session that no
+window has as a pane, using the window's own `VerifyModel` and
+`TurnCoordinator` (`tools/daemon/daemonchecks.cpp`).
+
+- **One owner.** A session started with no pane belongs to `cortlandd`, window
+  attached or not, until an `Attach` without `keepHeadless` (Keep as tab)
+  makes it that window's. The agent view (`keepHeadless`) leaves it with
+  `cortlandd`: the window neither snapshots nor checks it when the
+  `WindowAttachAck` `capabilities` include `headless_checks`. A window that
+  doesn't send `headlessChecks: true` in `WindowAttach` is older and checks
+  what it shows, so `cortlandd` stands back while such a window has the
+  session attached.
+- **When.** After a turn that changed files; a task's worker's wait until it
+  reports, and again after feedback from its lead.
+- **Sharing a checkout.** One run per root. Every worker whose reported turn it
+  covers gets the result; a failure goes to the one whose turn started it, or
+  another if that one has ended. A `verify_run` that covers a reported turn
+  counts as that turn's run.
+- **Sending back.** `[verify] headless_auto_send` (default true; `verify.toml`
+  beats `config.toml`) types a failure into the worker as mail, at most
+  `max_auto_rounds` times in a row. `auto_send` is for panes only.
+- **Trust.** As in a window: a fetched `verify.toml` runs only with a saved
+  "Always allow". Until then the state is `approval`. A window that saves an
+  answer sends `WindowUpdate` `{kind: "verify_answered"}`; `cortlandd` reads
+  the trust file again and runs what waited. The message itself grants
+  nothing. A remote window can't answer for a file on the remote host.
+- **Sandbox.** A sandboxed worker's checks run in its sandbox or not at all.
+- **Result.** `StateEvent` `{kind: "headless_checks", sessionId, paneId,
+  checks}` on each change, and `checks` in the snapshot's session entries:
+  `{state, tries, root, trigger, reason}`, empty for nothing to show. `state`
+  is `running`, `passed`, `fixing` (failed and sent back), `failed` (nothing
+  more is sent), `approval`, `error` (`reason` says why they can't run) or
+  `stopped` (the worker ended first). `tries` counts the runs after turns
+  since they last passed. The task's log gets the outcome.
+- **Keep as tab.** `StateEvent` `{kind: "checks_released", sessionId, paneId,
+  checks}` goes to the attaching window with the counts so far and, if a run
+  was due, `due: true` and its `root`; the window runs it.
+- **`verify_run`** for such a session is answered by `cortlandd`.
+- **Lifetime.** Checks run off the event loop in their own process groups,
+  killed when the session or daemon ends. The daemon doesn't idle-exit while
+  one runs.
+- **Takeover.** `HandoffSession` adds `paneless`, and `HandoffState` adds
+  `checks`: by pane, `{turn, verify, status}`. The old daemon kills its runs at
+  `HandoffCommit` and the new one starts them again; results and counts carry
+  over. A `verify_run` waiting on the old daemon fails with `cortlandd
+  upgrading`. From a daemon without these fields, `meta.headless` decides who
+  owns a session and a turn under way counts from the takeover.
 
 ## Window Sync on Attach & Detach
 

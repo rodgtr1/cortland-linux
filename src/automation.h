@@ -133,6 +133,17 @@ public:
     Q_INVOKABLE QVariantMap headlessDescriptor(const QString& paneId) const;
     // Whether `paneId` is a headless session (no pane here, or only the
     // agent view's).
+    // Whether the attached cortlandd runs headless sessions' checks (an older
+    // one doesn't: the window then does for the one in the agent view).
+    void setDaemonRunsChecks(std::function<bool()> answer) { m_daemonRunsChecks = std::move(answer); }
+    // cortlandd, not this window, snapshots and checks this pane's turns: a
+    // headless session shown in the agent view.
+    bool checksElsewhere(const QString& paneId) const {
+        return m_headless.contains(paneId) && m_daemonRunsChecks && m_daemonRunsChecks();
+    }
+    // Whether cortlandd snapshotted the turn that began at `startedAt`: the
+    // pane is checked elsewhere, or was when that turn began (Keep as tab).
+    bool turnBeganElsewhere(const QString& paneId, const QDateTime& startedAt) const;
     Q_INVOKABLE bool isHeadless(const QString& paneId) const { return m_headless.contains(paneId); }
     QString agentViewPane() const { return m_agentViewPane; }
     void setAgentViewPane(const QString& paneId);
@@ -197,6 +208,9 @@ signals:
     // show_diff with empty old and new: open the file for reading.
     void openFileRequested(const QString& path);
     void telemetryChanged(const QString& paneId);
+    // A headless session became a pane here: its checks, as
+    // VerifyModel::savePane gives them, are this window's now.
+    void checksReleased(const QString& paneId, const QVariantMap& checks);
     void agentViewPaneChanged();
     void agentStatesChanged();
     void agentRowsChanged();
@@ -331,7 +345,11 @@ private:
         QDateTime startedAt;
         bool exited = false;
         int exitCode = 0;
+        QVariantMap checks;  // cortlandd's (agentinbox::checksText)
     };
+    // Headless sessions opened in a pane here, and when.
+    QHash<QString, QDateTime> m_fromHeadless;
+    std::function<bool()> m_daemonRunsChecks;
     QHash<QString, Headless> m_headless;
     QStringList m_headlessOrder;
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);

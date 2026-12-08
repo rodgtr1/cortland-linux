@@ -2,6 +2,7 @@
 
 #include <QFutureWatcher>
 #include <QtConcurrent>
+#include <algorithm>
 
 TurnCoordinator::TurnCoordinator(QObject* parent, git::Runner runner)
     : QObject(parent), m_service(std::move(runner)) {
@@ -15,7 +16,7 @@ TurnCoordinator::~TurnCoordinator() { m_pool.waitForDone(); }
 void TurnCoordinator::waitForSnapshots() { m_pool.waitForDone(); }
 
 void TurnCoordinator::agentStateChanged(const QString& paneId, turns::AgentState state, bool hookAuthoritative,
-                                        const QString& workingDirectory) {
+                                        const QString& workingDirectory, const QDateTime& observedStart) {
     using turns::AgentState;
     const AgentState previous = m_state.value(paneId, AgentState::Idle);
     m_state.insert(paneId, state);
@@ -26,7 +27,7 @@ void TurnCoordinator::agentStateChanged(const QString& paneId, turns::AgentState
     // inherits an earlier turn's.
     if (state == AgentState::Working && (previous == AgentState::Done || previous == AgentState::Idle)) {
         if (starts)
-            m_turnStartedAt.insert(paneId, QDateTime::currentDateTimeUtc());
+            m_turnStartedAt.insert(paneId, observedStart.isValid() ? observedStart : QDateTime::currentDateTimeUtc());
         else
             m_turnStartedAt.remove(paneId);
     }
@@ -39,14 +40,14 @@ void TurnCoordinator::agentStateChanged(const QString& paneId, turns::AgentState
         emit changedFilesChanged();
         break;
     case turns::ChangedFilesStore::Update::Recompute:
-        recomputeFiles(paneId);
+        if (m_tracksRowFiles) recomputeFiles(paneId);
         break;
     case turns::ChangedFilesStore::Update::None:
         break;
     }
     if (state == AgentState::Done && m_showsFinishedTurns) checkFinishedTurn(paneId, previous);
 
-    if (!starts || workingDirectory.isEmpty()) return;
+    if (!starts || observedStart.isValid() || workingDirectory.isEmpty()) return;
 
     const bool sessionStart = turns::isSessionStart(previous);
     turns::SnapshotService* service = &m_service;
@@ -72,8 +73,27 @@ void TurnCoordinator::paneClosed(const QString& paneId) {
     m_turnStartedAt.remove(paneId);
     m_directory.remove(paneId);
     m_changedAt.remove(paneId);
+    m_checking.remove(paneId);
     m_files.remove(paneId);
     emit changedFilesChanged();
+}
+
+QJsonObject TurnCoordinator::savePane(const QString& paneId) const {
+    if (!m_state.contains(paneId)) return {};
+    QJsonObject out{{"state", int(m_state.value(paneId))}, {"directory", m_directory.value(paneId)}};
+    if (const QDateTime at = m_turnStartedAt.value(paneId); at.isValid()) out["startedAtMs"] = at.toMSecsSinceEpoch();
+    if (m_checking.contains(paneId)) out["finishedFrom"] = int(m_checking.value(paneId));
+    return out;
+}
+
+void TurnCoordinator::restorePane(const QString& paneId, const QJsonObject& saved) {
+    auto state = [&](const char* key) { return turns::AgentState(std::clamp(saved.value(QLatin1String(key)).toInt(), 0, 3)); };
+    m_state.insert(paneId, state("state"));
+    m_directory.insert(paneId, saved.value("directory").toString());
+    m_changedAt.insert(paneId, QDateTime::currentDateTimeUtc());
+    if (const qint64 ms = saved.value("startedAtMs").toInteger(); ms > 0)
+        m_turnStartedAt.insert(paneId, QDateTime::fromMSecsSinceEpoch(ms).toUTC());
+    if (saved.contains("finishedFrom")) checkFinishedTurn(paneId, state("finishedFrom"));
 }
 
 void TurnCoordinator::recomputeFiles(const QString& paneId) {
@@ -113,6 +133,7 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
     const QDateTime started = m_turnStartedAt.value(paneId);
     const turns::SnapshotService* service = &m_service;
     const QSet<QString> openPanes(m_state.keyBegin(), m_state.keyEnd());
+    m_checking.insert(paneId, previous);
     struct Finished {
         QString root;
         QStringList agentPanes;
@@ -122,6 +143,7 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
         const Finished finished = watcher->result();
         watcher->deleteLater();
         if (!m_state.contains(paneId)) return;
+        m_checking.remove(paneId);
         if (finished.root.isEmpty()) {
             emit turnChecked(paneId);
             return;

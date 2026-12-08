@@ -164,6 +164,7 @@ void Automation::registerPane(TerminalView* view) {
         m_registeredAt.insert(id, h->startedAt);
     // The agent view's pane only shows a headless session: it stays one.
     if (id != m_agentViewPane && m_headless.remove(id)) {
+        if (m_daemonRunsChecks && m_daemonRunsChecks()) m_fromHeadless.insert(id, QDateTime::currentDateTimeUtc());
         m_headlessOrder.removeAll(id);
         emit agentRowsChanged();
     }
@@ -675,6 +676,7 @@ QVariantList Automation::agentInbox() const {
         bool headless = false, sandboxed = false, failed = false, exited = false;
         int exitCode = 0;
         QDateTime changedAt, startedAt, failedAt;
+        QVariantMap checks;
     };
     auto rowFor = [&](const Facts& f) {
         const taskboard::Task* task = nullptr;
@@ -744,6 +746,12 @@ QVariantList Automation::agentInbox() const {
                         {"repo", QFileInfo(f.repoRoot.isEmpty() ? f.cwd : f.repoRoot).fileName()},
                         {"branch", f.branch},
                         {"lastReply", lastReply}};
+        if (const QString text = agentinbox::checksText(f.checks); !text.isEmpty()) {
+            row["checks"] = f.checks.value("state");
+            row["checksText"] = text;
+            row["checksRoot"] = f.checks.value("root");
+            row["checksReason"] = f.checks.value("reason");
+        }
         if (task) row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
         if (w) {
             row["worker"] = w->id;
@@ -814,6 +822,7 @@ QVariantList Automation::agentInbox() const {
         f.exitCode = h.exitCode;
         f.changedAt = h.changedAt;
         f.startedAt = h.startedAt;
+        f.checks = h.checks;
         rows << rowFor(f);
     }
     agentinbox::sort(rows);
@@ -827,6 +836,12 @@ void Automation::applyHeadlessAgentState(Headless& h, const QJsonObject& st) {
     if (!state.isEmpty()) h.state = state;
     const qint64 ms = qint64(st.value("changedAtMs").toInteger(0));
     h.changedAt = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC() : QDateTime::currentDateTimeUtc();
+}
+
+bool Automation::turnBeganElsewhere(const QString& paneId, const QDateTime& startedAt) const {
+    if (checksElsewhere(paneId)) return true;
+    const QDateTime opened = m_fromHeadless.value(paneId);
+    return opened.isValid() && startedAt.isValid() && startedAt < opened;
 }
 
 QVariantMap Automation::headlessDescriptor(const QString& paneId) const {
@@ -2507,6 +2522,7 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         if (started > 0) h.startedAt = QDateTime::fromMSecsSinceEpoch(started).toUTC();
         h.exited = st.value(QStringLiteral("exited")).toBool();
         h.exitCode = st.value(QStringLiteral("exitCode")).toInt();
+        h.checks = st.value(QStringLiteral("checks")).toObject().toVariantMap();
         applyHeadlessAgentState(h, st);
         m_headless.insert(paneId, h);
         m_headlessOrder << paneId;
@@ -2587,6 +2603,19 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         }
         emit agentStatesChanged();
         emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("headless_checks")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        if (auto it = m_headless.find(paneId); it != m_headless.end()) {
+            it->checks = event.value(QStringLiteral("checks")).toObject().toVariantMap();
+            emit agentRowsChanged();
+        }
+        return;
+    }
+    if (kind == QLatin1String("checks_released")) {
+        emit checksReleased(event.value(QStringLiteral("paneId")).toString(),
+                            event.value(QStringLiteral("checks")).toObject().toVariantMap());
         return;
     }
     if (kind == QLatin1String("telemetry")) {

@@ -267,6 +267,9 @@ timeout_seconds = 600
 # auto_send: hand failures to the agent whose turn it was without asking, at
 # most max_auto_rounds times in a row (reset when the checks pass).
 auto_send = false
+# headless_auto_send: the same for a task's worker with no pane, whose checks
+# run in the background (auto_send doesn't apply to it).
+headless_auto_send = true
 max_auto_rounds = 2
 
 [approval]

@@ -251,7 +251,9 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
         return fail(hsErr.isEmpty() ? QStringLiteral("incompatible cortlandd version") : hsErr);
 
     // 2. WindowAttach with bounded timeout.
-    QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove}};
+    QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove},
+                    // Leaves a headless session's checks to cortlandd, even while showing it.
+                    {QStringLiteral("headlessChecks"), true}};
     if (remote) {
         req[QStringLiteral("remote")] = true;
         if (!approvalMode.isEmpty()) req[QStringLiteral("approvalMode")] = approvalMode;

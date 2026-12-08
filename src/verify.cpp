@@ -59,6 +59,8 @@ Settings settingsFrom(const QVariantMap& table) {
     const int t = table.value(QStringLiteral("timeout_seconds")).toInt(&ok);
     if (ok && t > 0) s.timeoutSeconds = std::min(t, 24 * 3600);
     if (table.contains(QStringLiteral("auto_send"))) s.autoSend = table.value(QStringLiteral("auto_send")).toBool();
+    if (table.contains(QStringLiteral("headless_auto_send")))
+        s.headlessAutoSend = table.value(QStringLiteral("headless_auto_send")).toBool();
     const int rounds = table.value(QStringLiteral("max_auto_rounds")).toInt(&ok);
     if (ok && rounds >= 0) s.maxAutoRounds = std::min(rounds, 20);
     return s;
@@ -72,6 +74,7 @@ Settings merge(const Settings& global, const Settings& repo, const QVariantMap& 
     }
     if (repoTable.contains(QStringLiteral("timeout_seconds"))) s.timeoutSeconds = repo.timeoutSeconds;
     if (repoTable.contains(QStringLiteral("auto_send"))) s.autoSend = repo.autoSend;
+    if (repoTable.contains(QStringLiteral("headless_auto_send"))) s.headlessAutoSend = repo.headlessAutoSend;
     if (repoTable.contains(QStringLiteral("max_auto_rounds"))) s.maxAutoRounds = repo.maxAutoRounds;
     return s;
 }
@@ -562,6 +565,7 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
             r.settings = merge(global, file.settings, file.table);
         }
     }
+    if (m_env.headless) r.settings.autoSend = r.settings.headlessAutoSend;
     if (status.isEmpty()) status = r.settings.commands.isEmpty() ? "off" : r.checks.isEmpty() ? "idle" : "done";
     r.status = status;
     // Answered (here, in another window, or the file changed): no question.
@@ -629,7 +633,7 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
 
 QVariantMap VerifyModel::paneChecks() const {
     QVariantMap out;
-    for (auto it = m_paneResults.cbegin(); it != m_paneResults.cend(); ++it) out.insert(it.key(), it.value());
+    for (auto it = m_paneResults.cbegin(); it != m_paneResults.cend(); ++it) out.insert(it.key(), it->passed ? QStringLiteral("passed") : QStringLiteral("failed"));
     for (const Root* r : std::as_const(m_roots))
         if (r->run && !r->pane.isEmpty()) out.insert(r->pane, QStringLiteral("running"));
     return out;
@@ -648,6 +652,7 @@ QVariantMap VerifyModel::prompt() {
                 {QStringLiteral("remote"), r->remote},
                 {QStringLiteral("hash"), r->fileHash},
                 {QStringLiteral("declined"), r->status == "declined"},
+                {QStringLiteral("answerOnly"), r->answerOnly},
                 {QStringLiteral("note"), r->promptNote}};
     }
     return {};
@@ -690,6 +695,7 @@ void VerifyModel::checked(const QString& root, const QString& hash, const Proven
 
 // What a finished turn does once the root's settings are known.
 void VerifyModel::afterTurn(Root& r, const QString& paneId) {
+    r.answerOnly = false;
     if (r.status == "idle" || r.status == "done") start(r, paneId, Trigger::Turn);
     else if (r.status == "untrusted") ask(r);
     else if (r.status == "checking") {
@@ -697,17 +703,20 @@ void VerifyModel::afterTurn(Root& r, const QString& paneId) {
         r.pendingTurnPane = paneId;
     }
     if (!r.run && r.status != "checking") failWaiters(r);
+    if (r.status == "off" || r.status == "declined") r.due.clear();  // nothing will run
 }
+
+bool VerifyModel::holding(const QString& paneId) const { return m_env.holds && m_env.holds(paneId); }
 
 void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
     if (rootIn.isEmpty()) return;
     if (m_env.isRemote && m_env.isRemote()) return;
     const QString root = QDir::cleanPath(rootIn);
-    if (m_env.holds && m_env.holds(paneId)) {
+    if (holding(paneId)) {
         m_held.insert(paneId, root);
         Root& r = load(root);
         ++r.changeSeq;
-        if (!r.run) r.pane = paneId;
+        if (!r.run && !m_env.headless) r.pane = paneId;
         bump();
         return;
     }
@@ -716,13 +725,54 @@ void VerifyModel::turnFinished(const QString& paneId, const QString& rootIn) {
 }
 
 void VerifyModel::releaseHeld(const QString& paneId) {
+    // A headless worker told about failures ended its turn without changing
+    // anything: that's where they stand.
+    if (const auto result = m_paneResults.find(paneId);
+        m_env.headless && result != m_paneResults.end() && result->sent && !m_held.contains(paneId)) {
+        const Root* r = m_roots.value(result->root);
+        if (!r || !r->due.contains(paneId)) {
+            result->sent = false;
+            bump();
+        }
+    }
     const auto held = m_held.constFind(paneId);
-    if (held == m_held.cend() || (m_env.holds && m_env.holds(paneId))) return;
+    if (held == m_held.cend() || holding(paneId)) return;
     const QString root = *held;
     m_held.erase(held);
-    const Root* r = m_roots.value(root);
-    if (!r || (r->run ? r->run->seq : r->ranSeq) >= r->changeSeq) return;
-    checkTurn(paneId, root, false);
+    Root* r = m_roots.value(root);
+    if (!r) return;
+    if ((r->run ? r->run->seq : r->ranSeq) < r->changeSeq) return checkTurn(paneId, root, false);
+    if (!m_env.headless) return;
+    // A run covers the change already: another worker's, or one that was
+    // asked for, which becomes this turn's. The result is its result too.
+    if (r->run) {
+        if (r->due.isEmpty()) {
+            r->pane = paneId;
+            r->trigger = Trigger::Turn;
+        }
+        if (!r->due.contains(paneId)) r->due << paneId;
+        return bump();
+    }
+    bool failed = false;
+    for (const CheckResult& c : std::as_const(r->checks)) {
+        // Cancelled since: those aren't the results of that run.
+        if (c.state != State::Passed && c.state != State::Failed && c.state != State::TimedOut)
+            return checkTurn(paneId, root, false);
+        if (c.state != State::Passed) failed = true;
+    }
+    // Its failures went to whoever's turn started it, unless they're gone.
+    const bool send = r->trigger != Trigger::Turn || r->pane.isEmpty();
+    if (send) {
+        // It was recorded as asked for: the count goes on from before it.
+        if (const auto it = m_paneResults.constFind(paneId);
+            it != m_paneResults.cend() && it->root == root && it->trigger != QLatin1String("turn") && it->triesBefore > 0) {
+            m_tries.insert(paneId, it->triesBefore);
+        }
+        r->pane = paneId;
+        r->trigger = Trigger::Turn;
+    }
+    settle(*r, {paneId}, failed, send);
+    bump();
 }
 
 void VerifyModel::checkTurn(const QString& paneId, const QString& root, bool changed) {
@@ -736,6 +786,10 @@ void VerifyModel::checkTurn(const QString& paneId, const QString& root, bool cha
     Root& r = load(root);
     if (changed) ++r.changeSeq;
     r.pane = paneId;
+    if (m_env.headless) {
+        r.due.removeAll(paneId);
+        r.due << paneId;
+    }
     afterTurn(r, paneId);
     bump();
 }
@@ -752,6 +806,7 @@ bool VerifyModel::run(const QString& rootIn) {
     const QString root = QDir::cleanPath(rootIn);
     if (Root* existing = m_roots.value(root); existing && existing->run) cancel(*existing);
     Root& r = load(root);
+    r.answerOnly = false;
     bool started = false;
     if (r.status == "idle" || r.status == "done") started = start(r, r.pane, Trigger::Manual);
     else if (r.status == "untrusted") ask(r);  // asked for: the question comes back
@@ -787,6 +842,7 @@ VerifyModel::Root* VerifyModel::answering(const QString& rootIn, const QString& 
 void VerifyModel::allowOnce(const QString& root, const QString& hash) {
     Root* r = answering(root, hash);
     if (!r) return;
+    if (r->answerOnly) return bump();  // nothing here to run once
     r->onceHash = hash;
     r->dismissedHash.clear();
     load(r->root);
@@ -799,12 +855,24 @@ void VerifyModel::allowAlways(const QString& root, const QString& hash) {
     Root* r = answering(root, hash);
     if (!r) return;
     QString error;
+    if (r->answerOnly) {
+        r->answerOnly = false;
+        if (m_trust->allow(r->repository, hash, &error)) {
+            emit trustAnswered();
+        } else {
+            emit trustSaveFailed(r->root, tr("Couldn't save “Always allow” (%1), so the checks still wait.").arg(error));
+        }
+        load(r->root);
+        return bump();
+    }
     if (!m_trust->allow(r->repository, hash, &error)) {
         // Runs now anyway, as Allow once, and says so where it's seen.
         r->onceHash = hash;
         r->note = tr("Couldn't save “Always allow” (%1), so it applies until the next turn and Cortland will ask "
                      "again.").arg(error);
         emit trustSaveFailed(r->root, r->note);
+    } else {
+        emit trustAnswered();
     }
     r->dismissedHash.clear();
     load(r->root);
@@ -822,6 +890,8 @@ void VerifyModel::deny(const QString& root, const QString& hash) {
         r->note = tr("Couldn't save “Don't run” (%1): nothing runs, but Cortland will ask again after the next turn.")
                       .arg(error);
         emit trustSaveFailed(r->root, r->note);
+    } else {
+        emit trustAnswered();
     }
     load(r->root);
     failWaiters(*r);
@@ -837,13 +907,15 @@ void VerifyModel::dismiss(const QString& rootIn) {
     bump();
 }
 
-void VerifyModel::review(const QString& rootIn) {
+void VerifyModel::review(const QString& rootIn, bool answerOnly) {
     if (rootIn.isEmpty()) return;
     const QString root = QDir::cleanPath(rootIn);
     if (Root* existing = m_roots.value(root); existing && existing->run) return;
     Root& r = load(root);
     if (r.status == "untrusted" || r.status == "declined") ask(r);
     else if (r.status == "checking") r.pendingReview = true;
+    else if (answerOnly) emit trustAnswered();  // it has its answer
+    r.answerOnly = answerOnly;
     bump();
 }
 
@@ -933,7 +1005,11 @@ void VerifyModel::startNext(const QString& root) {
     p->setWorkingDirectory(root);
     p->setProcessChannelMode(QProcess::MergedChannels);
     p->setStandardInputFile(QProcess::nullDevice());
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment env;
+    const QStringList given = m_env.commandEnvironment ? m_env.commandEnvironment() : QStringList{};
+    for (const QString& entry : given)
+        if (const qsizetype at = entry.indexOf('='); at > 0) env.insert(entry.left(at), entry.mid(at + 1));
+    if (given.isEmpty()) env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("NO_COLOR"), QStringLiteral("1"));
     env.insert(QStringLiteral("CORTLAND_VERIFY"), QStringLiteral("1"));
     p->setProcessEnvironment(env);
@@ -1013,22 +1089,17 @@ void VerifyModel::complete(Root& r) {
     int failed = 0;
     for (const CheckResult& c : r.checks)
         if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
-    if (!r.pane.isEmpty()) {
-        if (failed > 0) m_failedPanes.insert(r.pane);
-        else m_failedPanes.remove(r.pane);
-        m_paneResults.insert(r.pane, failed > 0 ? QStringLiteral("failed") : QStringLiteral("passed"));
-    }
-    if (failed == 0) {
-        if (!r.pane.isEmpty()) m_autoRounds.remove(r.pane);
-        r.note.clear();
-    } else if (r.trigger == Trigger::Turn && !r.pane.isEmpty() && r.settings.autoSend) {
-        const int rounds = m_autoRounds.value(r.pane);
-        if (shouldAutoSend(r.settings, rounds)) {
-            m_autoRounds[r.pane] = rounds + 1;
-            deliver(r, true);
-        } else {
-            r.note = tr("Checks failed again after %n automatic round(s); send them yourself when you're ready.", "",
-                        r.settings.maxAutoRounds);
+    if (m_env.headless) {
+        completeHeadless(r, failed > 0);
+    } else {
+        if (!r.pane.isEmpty()) {
+            if (r.trigger == Trigger::Turn) ++m_tries[r.pane];
+            record(r, r.pane, failed > 0);
+        }
+        if (failed == 0) {
+            r.note.clear();
+        } else if (r.trigger == Trigger::Turn && !r.pane.isEmpty()) {
+            autoSend(r);
         }
     }
     const QVariantMap state = stateOf(r);
@@ -1042,6 +1113,79 @@ void VerifyModel::complete(Root& r) {
     emit finished(r.root, state);
 }
 
+void VerifyModel::record(Root& r, const QString& pane, bool failed) {
+    m_paneResults.insert(pane, {!failed, false, std::max(1, m_tries.value(pane)), r.root,
+                                stateOf(r).value(QStringLiteral("trigger")).toString(), m_tries.value(pane)});
+    if (failed) {
+        m_failedPanes.insert(pane);
+        return;
+    }
+    m_failedPanes.remove(pane);
+    m_autoRounds.remove(pane);
+    m_tries.remove(pane);
+}
+
+void VerifyModel::autoSend(Root& r) {
+    if (!r.settings.autoSend) return;
+    const int rounds = m_autoRounds.value(r.pane);
+    if (shouldAutoSend(r.settings, rounds)) {
+        m_autoRounds[r.pane] = rounds + 1;
+        m_paneResults[r.pane].sent = !deliver(r, true).isEmpty();
+    } else {
+        r.note = tr("Checks failed again after %n automatic round(s); send them yourself when you're ready.", "",
+                    r.settings.maxAutoRounds);
+    }
+}
+
+void VerifyModel::completeHeadless(Root& r, bool failed) {
+    const QStringList due = std::exchange(r.due, {});
+    if (!r.pane.isEmpty() && !due.contains(r.pane)) {
+        // Asked for, by or for a worker no turn of which waits for it.
+        r.trigger = Trigger::Control;
+        record(r, r.pane, failed);
+    }
+    if (due.isEmpty()) return;
+    r.trigger = Trigger::Turn;
+    QStringList panes;
+    for (const QString& pane : due) {
+        if (failed && holding(pane)) {
+            // It got feedback while this ran, so it's at work again: a failure
+            // now says nothing about what it will report.
+            m_held.insert(pane, r.root);
+            m_paneResults.remove(pane);
+        } else {
+            panes << pane;
+        }
+    }
+    if (panes.size() < due.size()) ++r.changeSeq;
+    if (panes.isEmpty()) return;
+    if (!panes.contains(r.pane)) r.pane = panes.last();
+    settle(r, panes, failed, true);
+}
+
+void VerifyModel::settle(Root& r, const QStringList& panes, bool failed, bool send) {
+    for (const QString& pane : panes) {
+        ++m_tries[pane];
+        record(r, pane, failed);
+    }
+    if (failed) {
+        if (send) autoSend(r);
+        return;
+    }
+    r.note.clear();
+    // The checkout passes, with the earlier work in it of those whose own
+    // checks failed (and who haven't gone back to work).
+    for (const QString& pane : m_paneResults.keys()) {
+        const PaneResult was = m_paneResults.value(pane);
+        if (was.passed || was.root != r.root || was.trigger != QLatin1String("turn") || m_held.contains(pane) ||
+            holding(pane)) {
+            continue;
+        }
+        ++m_tries[pane];
+        record(r, pane, false);
+    }
+}
+
 QString VerifyModel::deliver(Root& r, bool automatic) {
     const QString text = failurePrompt(r.checks, r.checksTimeout);
     if (text.isEmpty()) return {};
@@ -1051,7 +1195,7 @@ QString VerifyModel::deliver(Root& r, bool automatic) {
     for (const PaneInfo& p : panes)
         if (p.id == r.pane && p.runsAgent) targets << p;
     for (const PaneInfo& p : panes)
-        if (p.id != r.pane && p.runsAgent && QDir::cleanPath(p.root) == r.root) targets << p;
+        if (!m_env.headless && p.id != r.pane && p.runsAgent && QDir::cleanPath(p.root) == r.root) targets << p;
     for (const PaneInfo& p : targets) {
         if (m_env.sendToAgent && m_env.sendToAgent(p.id, text)) {
             const QString who = p.label.isEmpty() ? tr("the agent") : p.label;
@@ -1099,6 +1243,7 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
             return;
         }
         if (r.status == "untrusted") {
+            r.answerOnly = false;
             ask(r);
             bump();
             return fail(tr("This repository's .cortland/verify.toml came from its remote and hasn't been allowed: "
@@ -1124,4 +1269,155 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
         return;
     }
     r.waiters << std::move(done);
+}
+
+// --- headless sessions (cortlandd) -------------------------------------------------------
+
+QVariantMap VerifyModel::paneStatus(const QString& paneId) const {
+    auto status = [](const char* state, const QString& root, int tries, const QString& trigger,
+                     const QString& reason = {}) -> QVariantMap {
+        return {{QStringLiteral("state"), QString::fromLatin1(state)},
+                {QStringLiteral("root"), root},
+                {QStringLiteral("tries"), tries},
+                {QStringLiteral("trigger"), trigger},
+                {QStringLiteral("reason"), reason}};
+    };
+    if (paneId.isEmpty()) return {};
+    const int tries = m_tries.value(paneId);
+    for (const Root* r : std::as_const(m_roots)) {
+        const bool due = r->due.contains(paneId);
+        if (r->run && (due || r->pane == paneId)) {
+            const bool turn = m_env.headless ? due : r->trigger == Trigger::Turn;
+            return status("running", r->root, tries + 1, turn ? QStringLiteral("turn") : QStringLiteral("control"));
+        }
+        if (!due || r->run) continue;
+        if (r->status == "untrusted" && m_askQueue.contains(r->root))
+            return status("approval", r->root, tries, QStringLiteral("turn"));
+        if (r->status == "error" || r->status == "unavailable")
+            return status("error", r->root, tries, QStringLiteral("turn"), r->reason);
+    }
+    const auto it = m_paneResults.constFind(paneId);
+    if (it == m_paneResults.cend()) return {};
+    return status(it->passed ? "passed" : it->sent ? "fixing" : "failed", it->root, it->tries, it->trigger);
+}
+
+void VerifyModel::paneClosed(const QString& paneId) {
+    if (paneId.isEmpty()) return;
+    m_held.remove(paneId);
+    m_autoRounds.remove(paneId);
+    m_tries.remove(paneId);
+    m_failedPanes.remove(paneId);
+    m_paneResults.remove(paneId);
+    for (Root* r : std::as_const(m_roots)) {
+        // Others' checks go on without it.
+        r->due.removeAll(paneId);
+        const QString heir = r->due.isEmpty() ? QString() : r->due.last();
+        if (r->pendingTurnPane == paneId) {
+            r->pendingTurn = !heir.isEmpty();
+            r->pendingTurnPane = heir;
+        }
+        if (r->pane != paneId) continue;
+        r->pane = heir;
+        if (!heir.isEmpty()) continue;
+        m_askQueue.removeAll(r->root);
+        if (!r->run) continue;
+        cancel(*r);
+        failWaiters(*r);
+    }
+    bump();
+}
+
+void VerifyModel::stopAll(const QString& why) {
+    for (Root* r : std::as_const(m_roots)) {
+        cancel(*r);
+        r->pendingTurn = false;
+        r->pendingRun = false;
+        r->pendingControl.clear();
+        r->due.clear();
+        r->reason = why;
+        failWaiters(*r);
+    }
+    m_held.clear();
+    m_askQueue.clear();
+}
+
+void VerifyModel::recheckAnswers() {
+    for (Root* known : std::as_const(m_roots)) {
+        if (known->due.isEmpty() || known->run || known->pendingTurn) continue;
+        Root& r = load(known->root);
+        if (r.status != "idle" && r.status != "done" && r.status != "checking") continue;
+        const QStringList due = std::exchange(r.due, {});
+        for (const QString& pane : due) {
+            if (holding(pane)) m_held.insert(pane, r.root);
+            else r.due << pane;
+        }
+        if (r.due.isEmpty()) continue;
+        if (!r.due.contains(r.pane)) r.pane = r.due.last();
+        afterTurn(r, r.pane);
+    }
+    bump();
+}
+
+bool VerifyModel::busy() const {
+    for (const Root* r : std::as_const(m_roots))
+        if (r->run || r->pendingTurn || !r->pendingControl.isEmpty()) return true;
+    return false;
+}
+
+QVariantMap VerifyModel::savePane(const QString& paneId) const {
+    QVariantMap out;
+    QString root = m_held.value(paneId);
+    if (!root.isEmpty()) {
+        out.insert(QStringLiteral("due"), true);
+        out.insert(QStringLiteral("held"), true);
+    }
+    for (const Root* r : std::as_const(m_roots)) {
+        const bool turns = m_env.headless ? r->due.contains(paneId) : r->pane == paneId && r->trigger == Trigger::Turn;
+        if (!turns || out.contains(QStringLiteral("held"))) continue;
+        if (!r->run && !r->pendingTurn && !m_askQueue.contains(r->root) && r->status != "error" && r->status != "unavailable")
+            continue;
+        root = r->root;
+        out.insert(QStringLiteral("due"), true);
+        if (r->pane == paneId) out.insert(QStringLiteral("starter"), true);
+    }
+    if (const auto it = m_paneResults.constFind(paneId); it != m_paneResults.cend()) {
+        out.insert(QStringLiteral("passed"), it->passed);
+        out.insert(QStringLiteral("sent"), it->sent);
+        out.insert(QStringLiteral("resultTries"), it->tries);
+        out.insert(QStringLiteral("trigger"), it->trigger);
+        if (root.isEmpty()) root = it->root;
+    }
+    if (const int n = m_autoRounds.value(paneId)) out.insert(QStringLiteral("rounds"), n);
+    if (const int n = m_tries.value(paneId)) out.insert(QStringLiteral("tries"), n);
+    if (!out.isEmpty()) out.insert(QStringLiteral("root"), root);
+    return out;
+}
+
+void VerifyModel::restorePane(const QString& paneId, const QVariantMap& saved) {
+    const QString root = saved.value(QStringLiteral("root")).toString();
+    if (paneId.isEmpty() || saved.isEmpty()) return;
+    if (const int n = saved.value(QStringLiteral("rounds")).toInt(); n > 0) m_autoRounds.insert(paneId, n);
+    if (const int n = saved.value(QStringLiteral("tries")).toInt(); n > 0) m_tries.insert(paneId, n);
+    if (saved.contains(QStringLiteral("passed"))) {
+        const bool passed = saved.value(QStringLiteral("passed")).toBool();
+        m_paneResults.insert(paneId, {passed, saved.value(QStringLiteral("sent")).toBool(),
+                                      std::max(1, saved.value(QStringLiteral("resultTries")).toInt()), root,
+                                      saved.value(QStringLiteral("trigger")).toString()});
+        if (!passed) m_failedPanes.insert(paneId);
+    }
+    bump();
+    if (!saved.value(QStringLiteral("due")).toBool() || root.isEmpty()) return;
+    if (saved.value(QStringLiteral("held")).toBool()) {
+        // Until it reports and the turn it does that in ends.
+        m_held.insert(paneId, QDir::cleanPath(root));
+        ++load(root).changeSeq;
+        return;
+    }
+    Root* r = m_roots.value(QDir::cleanPath(root));
+    if (m_env.headless && r && !r->due.isEmpty() && !saved.value(QStringLiteral("starter")).toBool() && !holding(paneId)) {
+        // Shares the run of the worker whose turn started it.
+        if (!r->due.contains(paneId)) r->due.prepend(paneId);
+        return bump();
+    }
+    turnFinished(paneId, root);
 }

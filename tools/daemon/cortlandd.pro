@@ -39,6 +39,9 @@ HEADERS += \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
     ../../src/textdiff.h \
+    ../../src/turncoordinator.h \
+    ../../src/turnsnapshots.h \
+    ../../src/verify.h \
     ../../src/worktrees.h \
     ../telemetrycore.h
 
@@ -49,6 +52,7 @@ SOURCES += \
     daemonserver.cpp \
     daemoncontrol.cpp \
     daemontasks.cpp \
+    daemonchecks.cpp \
     daemonfs.cpp \
     headlessvt.cpp \
     ../../src/agenthooks.cpp \
@@ -70,5 +74,8 @@ SOURCES += \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
     ../../src/textdiff.cpp \
+    ../../src/turncoordinator.cpp \
+    ../../src/turnsnapshots.cpp \
+    ../../src/verify.cpp \
     ../../src/worktrees.cpp \
     ../telemetrycore.cpp

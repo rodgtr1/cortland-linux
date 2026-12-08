@@ -24,7 +24,8 @@ class QTimer;
 // agent.
 //
 // Where the commands come from:
-//   - config.toml `[verify]`: commands, timeout_seconds, auto_send,
+//   - config.toml `[verify]`: commands, timeout_seconds, auto_send (panes),
+//     headless_auto_send (headless workers, whose checks cortlandd runs),
 //     max_auto_rounds. These are the person's own and run without asking.
 //   - `.cortland/verify.toml` in the repository, with the same keys at the
 //     top level or under `[verify]`. Its `commands` replace the global list
@@ -53,7 +54,8 @@ struct Command {
 struct Settings {
     QList<Command> commands;
     int timeoutSeconds = 600;
-    bool autoSend = false;
+    bool autoSend = false;         // panes
+    bool headlessAutoSend = true;  // headless workers
     int maxAutoRounds = 2;
     bool hasCommands = false;  // the source set `commands` (possibly empty)
 };
@@ -231,6 +233,12 @@ public:
         std::function<QString()> bwrapPath;
         // The pane's checks wait: it's a task's worker that hasn't reported.
         std::function<bool(const QString& paneId)> holds;
+        // cortlandd's model, for sessions with no pane: headless_auto_send
+        // decides about sending, and only to the agent whose turn it was.
+        bool headless = false;
+        // The environment commands run in ("KEY=VALUE"); this process's when
+        // unset or empty.
+        std::function<QStringList()> commandEnvironment;
     };
 
     explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
@@ -241,6 +249,14 @@ public:
     QVariantMap failedPanes() const;
     QVariantMap paneChecks() const;
     QVariantMap prompt();
+    // A pane's checks in full, for a headless worker's inbox row: {state,
+    // tries, root, trigger, reason}, or empty when there's nothing to say.
+    // state: "running"; "passed"; "fixing" (failed, and sent back to the
+    // agent); "failed" (and nothing more is sent); "approval" (the
+    // verify.toml came from a remote and hasn't been allowed); "error" (they
+    // can't run: `reason`). `tries` counts the runs after turns, up to the
+    // one shown, since the checks last passed.
+    QVariantMap paneStatus(const QString& paneId) const;
 
     // A root's checks: {root, status, reason, commands, file, checks, running,
     // stale, passed, failed, pane, note, trigger, runs, source, inherited}.
@@ -270,7 +286,9 @@ public:
     // Escape: nothing runs; asked again when the next turn finishes.
     Q_INVOKABLE void dismiss(const QString& root);
     // Shows the question again (Review… / Change…).
-    Q_INVOKABLE void review(const QString& root);
+    // `answerOnly`: for checks that run elsewhere (a headless worker's, in
+    // cortlandd), so an answer is saved and nothing runs here.
+    Q_INVOKABLE void review(const QString& root, bool answerOnly = false);
     Q_INVOKABLE void sendFailures(const QString& root);
     Q_INVOKABLE void clearNote(const QString& root);
 
@@ -287,6 +305,22 @@ public:
     // {ok, error} at once without `wait`, or the results when the run ends.
     void runForPane(const QString& paneId, bool wait, std::function<void(const QVariantMap& result)> done);
 
+    // The pane is gone: its run is stopped, its process group killed (unless
+    // it's for other headless workers too), and everything kept about it dropped.
+    void paneClosed(const QString& paneId);
+    // Stops every run (the process is ending); `why` answers whoever waits.
+    void stopAll(const QString& why);
+    // Tries again what waits for an answer about a verify.toml, after one was
+    // saved by another process.
+    void recheckAnswers();
+    // A run, or a finished turn still to be checked.
+    bool busy() const;
+    // What's known about a pane's checks, to move them to another process
+    // (cortlandd's --takeover, or to a window that keeps the session as a
+    // tab): its result, its counts, and whether a run is due there.
+    QVariantMap savePane(const QString& paneId) const;
+    void restorePane(const QString& paneId, const QVariantMap& saved);
+
     // For tests.
     bool isRunning(const QString& root) const;
     int autoRounds(const QString& paneId) const { return m_autoRounds.value(paneId); }
@@ -301,6 +335,9 @@ signals:
     void handedOff(const QString& root, const QString& note);
     // An answer couldn't be saved to the trust file; `message` says why.
     void trustSaveFailed(const QString& root, const QString& message);
+    // An answer about a verify.toml is in the trust file: cortlandd may have
+    // checks waiting for it.
+    void trustAnswered();
 
 private:
     struct Run;
@@ -327,10 +364,14 @@ private:
         bool pendingRun = false;
         bool pendingReview = false;
         QList<std::function<void()>> pendingControl;
+        bool answerOnly = false;  // the answer is for checks run elsewhere
         QString promptNote;     // shown in the dialog (the file changed)
         QList<verify::CheckResult> checks;
         int checksTimeout = verify::kDefaultTimeoutSeconds;
         QString pane;           // whose turn it was
+        // Headless: workers whose reported turns the run (or what keeps it from
+        // starting) is for. Those in one checkout share it, `pane` among them.
+        QStringList due;
         Trigger trigger = Trigger::Manual;
         int changeSeq = 0;      // turns that changed files
         int ranSeq = -1;        // the changeSeq the shown checks are for
@@ -346,6 +387,14 @@ private:
     void startNext(const QString& root);
     void finishCommand(const QString& root, int index, verify::State state, int exitCode);
     void complete(Root& r);
+    void completeHeadless(Root& r, bool failed);
+    // The finished run's result, for one pane.
+    void record(Root& r, const QString& pane, bool failed);
+    // A turn's result for these headless workers; with `send`, r.pane is told.
+    void settle(Root& r, const QStringList& panes, bool failed, bool send);
+    // Hands a turn's failures to r.pane, within the round limit.
+    void autoSend(Root& r);
+    bool holding(const QString& paneId) const;
     // Answers waiting cortland-ctl verify --wait calls when no run follows.
     void failWaiters(Root& r);
     QVariantMap stateOf(const Root& r) const;
@@ -367,7 +416,16 @@ private:
     QHash<QString, QString> m_held;    // roots with checks to run, by the pane they wait for
     QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
     QSet<QString> m_failedPanes;
-    QHash<QString, QString> m_paneResults;  // "passed" / "failed" by pane
+    struct PaneResult {
+        bool passed = false;
+        bool sent = false;  // failed, and the agent was told
+        int tries = 1;
+        QString root;
+        QString trigger;
+        int triesBefore = 0;  // m_tries, which passing resets
+    };
+    QHash<QString, PaneResult> m_paneResults;
+    QHash<QString, int> m_tries;  // runs after turns since the pane's checks passed
     QStringList m_askQueue;                 // roots waiting for an answer
     int m_revision = 0;
 };

@@ -47,6 +47,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "taskboard.h"
+#include "verify.h"
 #include "panelayout.h"
 #include "workspacebackend.h"
 #include "worktrees.h"
@@ -65,8 +66,10 @@ bool processEnded(pid_t pid) {
     QFile f(QStringLiteral("/proc/%1/stat").arg(pid));
     if (!f.open(QIODevice::ReadOnly)) return !processAlive(pid);
     const QByteArray stat = f.readAll();
+    if (stat.isEmpty()) return !processAlive(pid);  // reaped since it was opened
     // The state follows the command name, which is in parentheses.
-    return stat.mid(stat.lastIndexOf(')') + 2, 1) == "Z";
+    const QByteArray state = stat.mid(stat.lastIndexOf(')') + 2, 1);
+    return state == "Z" || state == "X";
 }
 
 // Runs DaemonServer on its own QThread so synchronous client handshakes on the
@@ -218,6 +221,129 @@ struct TakeoverFixture {
     pid_t childPid = 0;
 };
 
+
+// A cortlandd with one headless worker in a git repository whose check is
+// check.sh: it passes when code.txt says "good". The worker's agent is `cat`
+// into inbox.log; the test plays its turns through the control socket.
+struct HeadlessChecksRig {
+    QTemporaryDir dir{QStringLiteral("/tmp/cd-hc-XXXXXX")};
+    QByteArray oldState = qgetenv("XDG_STATE_HOME"), oldGit = qgetenv("GIT_CONFIG_GLOBAL");
+    bool hadState = qEnvironmentVariableIsSet("XDG_STATE_HOME"), hadGit = qEnvironmentVariableIsSet("GIT_CONFIG_GLOBAL");
+    QString sock = dir.filePath(QStringLiteral("d.sock")), ctrl = dir.filePath(QStringLiteral("c.sock"));
+    QString repo = dir.filePath(QStringLiteral("repo")), leadPane = QStringLiteral("71717171-7171-4717-8717-717171717001");
+    QString pane, session;
+    std::unique_ptr<TestDaemon> daemon;
+    std::function<QJsonObject(const QJsonObject&)> ipc;
+
+    HeadlessChecksRig() {
+        qputenv("XDG_STATE_HOME", dir.filePath(QStringLiteral("state")).toUtf8());
+        write(QStringLiteral("gitconfig"), "[user]\nname = t\nemail = t@t\n");
+        qputenv("GIT_CONFIG_GLOBAL", dir.filePath(QStringLiteral("gitconfig")).toUtf8());
+        QDir().mkpath(repo);
+        git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")});
+        write(QStringLiteral("repo/code.txt"), "start\n");
+        // Waits while `slow` exists, having left its own pid and a child's.
+        write(QStringLiteral("check.sh"), "cd \"$(dirname \"$0\")\"\n"
+                                          "echo run >> runs\n"
+                                          "if [ -e slow ]; then sleep 60 & echo \"$$ $!\" > pids.tmp; mv pids.tmp pids; fi\n"
+                                          "while [ -e slow ]; do sleep 0.05; done\n"
+                                          "grep -q good repo/code.txt || { echo not-good-yet; exit 1; }\n");
+        git({QStringLiteral("add"), QStringLiteral("-A")});
+        git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("init")});
+        write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n");
+        write(QStringLiteral("config.toml"), "");
+    }
+    ~HeadlessChecksRig() {
+        daemon.reset();
+        if (hadState) qputenv("XDG_STATE_HOME", oldState); else qunsetenv("XDG_STATE_HOME");
+        if (hadGit) qputenv("GIT_CONFIG_GLOBAL", oldGit); else qunsetenv("GIT_CONFIG_GLOBAL");
+    }
+    void write(const QString& name, const QByteArray& text) {
+        const QString path = dir.filePath(name);
+        QDir().mkpath(QFileInfo(path).path());
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly)) f.write(text);
+    }
+    QByteArray read(const QString& name) {
+        QFile f(dir.filePath(name));
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+    void remove(const QString& name) { QFile::remove(dir.filePath(name)); }
+    QByteArray git(const QStringList& args) {
+        QProcess p;
+        p.setWorkingDirectory(repo);
+        p.start(QStringLiteral("git"), args);
+        p.waitForFinished(10000);
+        return p.readAllStandardOutput();
+    }
+    void useChecks(const QByteArray& more = {}) {
+        write(QStringLiteral("repo/.cortland/verify.toml"),
+              "commands = [{ name = \"good\", run = \"sh " + dir.filePath(QStringLiteral("check.sh")).toUtf8() + "\" }]\n" + more);
+    }
+    int runs() { return int(read(QStringLiteral("runs")).count("run")); }
+    int sent() { return int(read(QStringLiteral("inbox.log")).count("kind=\"checks\"")); }
+    QJsonObject status() {
+        QJsonObject o;
+        QMetaObject::invokeMethod(daemon->server, [&] { o = daemon->server->checksForTest(pane); }, Qt::BlockingQueuedConnection);
+        return o;
+    }
+    QString state() { return status().value(QStringLiteral("state")).toString(); }
+    int tries() { return status().value(QStringLiteral("tries")).toInt(); }
+    QList<pid_t> pids() {
+        QList<pid_t> out;
+        for (const QByteArray& p : read(QStringLiteral("pids")).simplified().split(' '))
+            if (p.toInt() > 0) out << pid_t(p.toInt());
+        return out;
+    }
+    bool listen(int idleMs = 30000) {
+        daemon = std::make_unique<TestDaemon>(sock, idleMs, cortlandd::kDefaultExitedRetentionMs,
+                                              cortlandd::kMaxRetainedExitedSessions, ctrl,
+                                              dir.filePath(QStringLiteral("config.toml")));
+        DaemonPty::setSocketPathOverride(sock);
+        return daemon->listen();
+    }
+    // A lead session, and a worker with no pane beside it.
+    bool spawn(const QJsonObject& more = {}) {
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadPane}, {QStringLiteral("cwd"), repo}});
+            if (!lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, repo, {}, 80, 24, 0, 0))
+                return false;
+        }
+        QJsonObject req{{QStringLiteral("action"), QStringLiteral("pane_split")},
+                        {QStringLiteral("pane_id"), leadPane},
+                        {QStringLiteral("direction"), QStringLiteral("right")},
+                        {QStringLiteral("headless"), true},
+                        {QStringLiteral("cwd"), repo},
+                        {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/sh"), QStringLiteral("-c"),
+                             QStringLiteral("stty -echo; exec cat >> ") + dir.filePath(QStringLiteral("inbox.log"))}}};
+        for (auto it = more.begin(); it != more.end(); ++it) req[it.key()] = it.value();
+        const QJsonObject made = ipc(req).value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
+        pane = made.value(QStringLiteral("pane_id")).toString();
+        session = made.value(QStringLiteral("session_id")).toString();
+        return !pane.isEmpty();
+    }
+    void report(const char* status) {
+        ipc({{QStringLiteral("action"), QStringLiteral("agent_status")}, {QStringLiteral("pane_id"), pane},
+             {QStringLiteral("status"), QString::fromLatin1(status)}, {QStringLiteral("protocol_version"), 2}});
+    }
+    int snapshots() {
+        return int(git({QStringLiteral("for-each-ref"), QStringLiteral("--format=x"),
+                        QStringLiteral("refs/worktree/cortland/turns/")}).count('x'));
+    }
+    // One turn that writes `text` to code.txt (nothing when empty).
+    bool turn(const QByteArray& text) {
+        const int before = snapshots();
+        report("busy");
+        if (!QTest::qWaitFor([&] { return snapshots() > before; }, 10000)) return false;
+        if (!text.isEmpty()) write(QStringLiteral("repo/code.txt"), text);
+        report("done");
+        return true;
+    }
+    bool waitState(const char* want, int wantTries = -1) {
+        return QTest::qWaitFor([&] { return state() == QLatin1String(want) && (wantTries < 0 || tries() == wantTries); }, 10000);
+    }
+};
 
 class DaemonTests : public QObject {
     Q_OBJECT
@@ -1478,6 +1604,7 @@ private slots:
             if (left <= 0) break;
             pollfd p{fd, POLLIN, 0};
             const int rc = ::poll(&p, 1, left);
+            if (rc < 0 && errno == EINTR) continue;  // a SIGCHLD: the daemon shares this process
             if (rc <= 0) break;
             char tmp[4096];
             const ssize_t n = ::recv(fd, tmp, sizeof tmp, 0);
@@ -3791,6 +3918,596 @@ private slots:
         }
         QVERIFY(!isHeadless());
         leadPty.closeSession();
+    }
+
+    // --- checks for headless workers -----------------------------------------------
+
+    static void wire(HeadlessChecksRig& rig) {
+        rig.ipc = [&rig](const QJsonObject& r) { return sendIpcSync(rig.ctrl, r, 15000); };
+    }
+
+    // No window at any point: a task's worker breaks the check, reports, is
+    // told, fixes it, and the checks pass. They wait for its report.
+    void headlessWorkerFixesItsFailingCheck() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        // The agent: a turn that breaks the check without reporting, one that
+        // reports, then one that fixes it once the failure arrives.
+        rig.write(QStringLiteral("agent.sh"),
+                  "stty -echo\n"
+                  "say() { printf '\\033]666;vte.ext.cortland.agent=%s\\033\\\\' \"$1\"; }\n"
+                  "say busy; sleep 1; echo worse > code.txt; say done\n"
+                  "while [ ! -e ../go ]; do sleep 0.1; done\n"
+                  "say busy; sleep 1; echo bad > code.txt; \"$CTL\" report 'all done' >/dev/null; say done\n"
+                  "while read -r line; do echo \"$line\" >> ../inbox.log; case $line in *'</cortland>'*) break;; esac; done\n"
+                  "say busy; sleep 1; echo good > code.txt; say done\n"
+                  "exec sleep 60\n");
+        rig.write(QStringLiteral("lead.sh"),
+                  "ID=$(\"$CTL\" task new 'make it good' | sed -n 's/.*\"task\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                  "\"$CTL\" task spawn \"$ID\" --headless --role impl --part p --no-brief -- /bin/sh ../agent.sh > ../w.tmp\n"
+                  "mv ../w.tmp ../worker.json\nexec sleep 60\n");
+        rig.daemon = nullptr;
+        qputenv("CTL", ctl.toUtf8());
+        auto unset = qScopeGuard([] { qunsetenv("CTL"); });
+        QVERIFY(rig.listen());
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                               {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl, QStringLiteral("CTL=") + ctl,
+                                QStringLiteral("CORTLAND_PANE_ID=") + rig.leadPane}, 80, 24, 0, 0));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.read(QStringLiteral("worker.json")).isEmpty(), 10000);
+        const QJsonObject worker = QJsonDocument::fromJson(rig.read(QStringLiteral("worker.json"))).object();
+        rig.pane = worker.value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!rig.pane.isEmpty());
+
+        // The first turn changed a file, but it hasn't reported.
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(QStringLiteral("repo/code.txt")).trimmed(), QByteArray("worse"), 10000);
+        QTest::qWait(1500);
+        QCOMPARE(rig.runs(), 0);
+        rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 15000);
+        QVERIFY(rig.read(QStringLiteral("inbox.log")).contains("not-good-yet"));
+        QVERIFY(rig.waitState("passed", 2));
+        QCOMPARE(rig.runs(), 2);
+        QCOMPARE(rig.sent(), 1);
+        // The task's log has the outcome.
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(worker.value(QStringLiteral("worker")).toString().section(QLatin1Char('.'), 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("Checks passed after 2 tries."), 3000);
+        QVERIFY(!rig.read(file).contains("still failing"));
+        QVERIFY(!rig.daemon->hasAttachedWindow());
+    }
+
+    // Two sends (max_auto_rounds), three tries, then it stays failed. The
+    // config is the one Cortland writes, whose auto_send = false is for panes.
+    void headlessChecksStopAtTheRetryLimit() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        rig.write(QStringLiteral("config.toml"), Config::defaultText().toUtf8());
+        QVERIFY(Config::defaultText().contains(QStringLiteral("\nauto_send = false\n")));
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("bad 1\n"));
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        QVERIFY(rig.turn("bad 2\n"));
+        QVERIFY(rig.waitState("fixing", 2));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 2, 5000);
+        QVERIFY(rig.turn("bad 3\n"));
+        QVERIFY(rig.waitState("failed", 3));
+        QCOMPARE(rig.runs(), 3);
+        QTest::qWait(1200);
+        QCOMPARE(rig.sent(), 2);
+        // Passing resets the count.
+        QVERIFY(rig.turn("good\n"));
+        QVERIFY(rig.waitState("passed"));
+        QVERIFY(rig.turn("bad 4\n"));
+        QVERIFY(rig.waitState("fixing", 1));
+        // Told, and it ended its turn without changing anything: failed.
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 3, 5000);
+        QVERIFY(rig.turn({}));
+        QVERIFY(rig.waitState("failed", 1));
+    }
+
+    // headless_auto_send = false, in either file, sends nothing; auto_send
+    // has no say, and verify.toml beats config.toml.
+    void headlessAutoSendSetting_data() {
+        QTest::addColumn<QByteArray>("config");
+        QTest::addColumn<QByteArray>("repoFile");
+        QTest::addColumn<bool>("sends");
+        QTest::newRow("auto_send false in both") << QByteArray("[verify]\nauto_send = false\n") << QByteArray("auto_send = false\n") << true;
+        QTest::newRow("off in verify.toml") << QByteArray() << QByteArray("headless_auto_send = false\n") << false;
+        QTest::newRow("off in config.toml, auto_send on") << QByteArray("[verify]\nheadless_auto_send = false\nauto_send = true\n") << QByteArray() << false;
+        QTest::newRow("verify.toml wins") << QByteArray("[verify]\nheadless_auto_send = false\n") << QByteArray("headless_auto_send = true\n") << true;
+    }
+    void headlessAutoSendSetting() {
+        QFETCH(QByteArray, config);
+        QFETCH(QByteArray, repoFile);
+        QFETCH(bool, sends);
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), config);
+        rig.useChecks(repoFile);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("bad\n"));
+        QVERIFY(rig.waitState(sends ? "fixing" : "failed", 1));
+        if (sends) QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        else QTest::qWait(1000);
+        QCOMPARE(rig.sent(), sends ? 1 : 0);
+    }
+
+    void headlessChecksNeedCommandsAndChanges() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("bad\n"));  // no commands anywhere
+        QTest::qWait(1200);
+        QVERIFY(rig.status().isEmpty());
+        rig.useChecks();
+        QVERIFY(rig.turn({}));  // nothing changed
+        QTest::qWait(1200);
+        QVERIFY(rig.status().isEmpty());
+        QCOMPARE(rig.runs(), 0);
+        QVERIFY(rig.turn("good\n"));
+        QVERIFY(rig.waitState("passed", 1));
+        QCOMPARE(rig.runs(), 1);
+    }
+
+    // A verify.toml from the remote runs only once allowed; a window that
+    // saves the answer sets it going.
+    void headlessChecksAskAboutAFetchedFile() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        rig.write(QStringLiteral("repo/.git/info/exclude"), "");
+        rig.git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), rig.dir.filePath(QStringLiteral("o.git"))});
+        rig.git({QStringLiteral("add"), QStringLiteral("-A")});
+        rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("verify")});
+        rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), rig.dir.filePath(QStringLiteral("o.git"))});
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        QVERIFY(verify::provenance(rig.repo).fetched);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("good\n"));
+        QVERIFY(rig.waitState("approval"));
+        const QJsonObject asked = rig.ipc({{QStringLiteral("action"), QStringLiteral("verify_run")},
+                                           {QStringLiteral("pane_id"), rig.pane}, {QStringLiteral("wait"), true}});
+        QVERIFY(!asked.value(QStringLiteral("ok")).toBool());
+        QVERIFY(asked.value(QStringLiteral("error")).toString().contains(QStringLiteral("hasn't been allowed")));
+        QCOMPARE(rig.runs(), 0);
+
+        DaemonControlClient window;
+        QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+        // Saying so without a saved answer changes nothing.
+        window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
+        QTest::qWait(500);
+        QCOMPARE(rig.runs(), 0);
+        verify::TrustStore trust;
+        QVERIFY(trust.path().startsWith(rig.dir.path()));
+        QVERIFY(trust.allow(rig.repo, verify::readRepoFile(rig.repo).hash));
+        window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
+        QVERIFY(rig.waitState("passed", 1));
+        QCOMPARE(rig.runs(), 1);
+        window.detach();
+    }
+
+    // A window attached, showing the worker in its agent view or not: one
+    // run, by cortlandd, which the window hears about. Kept as a tab, the
+    // checks are the window's.
+    void headlessChecksRunOnceWithAWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        DaemonControlClient window;
+        QList<QJsonObject> events;
+        int forwards = 0;
+        connect(&window, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& e) { events << e; });
+        connect(&window, &DaemonControlClient::forwardRequest, this, [&](int, bool, qint64, const QString&, const QJsonObject&) { ++forwards; });
+        QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+        QVERIFY(window.hasCapability(QStringLiteral("headless_checks")));
+        DaemonPty::setDefaultWindowToken(window.windowToken());
+        QVERIFY(rig.spawn());
+        auto heard = [&](const QString& kind) {
+            QList<QJsonObject> out;
+            for (const QJsonObject& e : std::as_const(events))
+                if (e.value(QStringLiteral("kind")).toString() == kind && e.value(QStringLiteral("paneId")).toString() == rig.pane)
+                    out << e.value(QStringLiteral("checks")).toObject();
+            return out;
+        };
+        QVERIFY(rig.turn("bad\n"));
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        {
+            DaemonPty view;
+            view.setKeepHeadless(true);
+            QVERIFY(view.attach(rig.session, 80, 24, 0, 0));
+            QVERIFY(rig.turn("good\n"));
+            QVERIFY(rig.waitState("passed", 2));
+        }
+        QTest::qWait(500);
+        QCOMPARE(rig.runs(), 2);
+        QCOMPARE(rig.sent(), 1);
+        QStringList states;
+        for (const QJsonObject& c : heard(QStringLiteral("headless_checks"))) states << c.value(QStringLiteral("state")).toString();
+        QCOMPARE(states, (QStringList{"running", "fixing", "running", "passed"}));
+        // Attaching later, a window finds the current result.
+        DaemonControlClient later;
+        later.setMultiAttach(true);
+        QVERIFY(later.attach(rig.sock, rig.ctrl, false, 2000));
+        QCOMPARE(later.snapshot().value(QStringLiteral("sessions")).toObject().value(rig.session).toObject()
+                     .value(QStringLiteral("checks")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("passed"));
+        later.detach();
+
+        // Kept as a tab mid-run: stopped here, and due in the window.
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(rig.turn("bad again\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.pids().isEmpty(), 10000);
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        for (pid_t p : rig.pids()) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(heard(QStringLiteral("checks_released")).size(), 1, 3000);
+        const QJsonObject released = heard(QStringLiteral("checks_released")).first();
+        QVERIFY(released.value(QStringLiteral("due")).toBool());
+        QCOMPARE(released.value(QStringLiteral("root")).toString(), rig.repo);
+        rig.remove(QStringLiteral("slow"));
+        rig.report("busy");
+        rig.write(QStringLiteral("repo/code.txt"), "bad once more\n");
+        rig.report("done");
+        QTest::qWait(1500);
+        QCOMPARE(rig.runs(), 3);
+        QVERIFY(rig.status().isEmpty());
+        QCOMPARE(forwards, 0);
+        // cortland-ctl verify goes to the window now.
+        sendIpcSync(rig.ctrl, {{QStringLiteral("action"), QStringLiteral("verify_run")}, {QStringLiteral("pane_id"), rig.pane}}, 300);
+        QTRY_COMPARE_WITH_TIMEOUT(forwards, 1, 3000);
+        tab.closeSession();
+        window.detach();
+    }
+
+    // A window from before headless checks checks the worker its agent view
+    // shows, so cortlandd doesn't until it stops showing it.
+    void headlessChecksYieldToAnOlderWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        QJsonObject ack;
+        const int fd = rawWindowAttach(rig.sock, {{QStringLiteral("windowToken"), QStringLiteral("old-window")}}, ack);
+        QVERIFY(fd >= 0);
+        QVERIFY(rig.spawn());
+        {
+            DaemonPty::setDefaultWindowToken(QStringLiteral("old-window"));
+            DaemonPty view;
+            view.setKeepHeadless(true);
+            QVERIFY(view.attach(rig.session, 80, 24, 0, 0));
+            rig.report("busy");
+            QTest::qWait(500);
+            rig.write(QStringLiteral("repo/code.txt"), "bad\n");
+            rig.report("done");
+            QTest::qWait(1200);
+            QCOMPARE(rig.runs(), 0);
+        }
+        QTest::qWait(300);
+        QVERIFY(rig.turn("good\n"));
+        QVERIFY(rig.waitState("passed", 1));
+        ::close(fd);
+    }
+
+    // A lead with two workers on a task, all in one checkout. Each runs what's
+    // put in its <name>.cmd, so it's the caller; the test plays the agents.
+    static bool startTask(HeadlessChecksRig& rig, const QString& ctl, QString* task, QStringList* workers) {
+        const QByteArray serve = "serve() { while :; do if [ -e $1.cmd ]; then mv $1.cmd $1.now; sh $1.now > $1.tmp 2>&1; "
+                                 "rm $1.now; mv $1.tmp $1.out; fi; sleep 0.05; done; }\n";
+        rig.write(QStringLiteral("lead.sh"), "stty -echo\n" + serve + "serve ../lead\n");
+        rig.write(QStringLiteral("worker.sh"), "stty -echo\n" + serve + "serve ../$1 &\nexec cat >> ../inbox.log\n");
+        if (!rig.listen()) return false;
+        DaemonPty lead;
+        lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+        if (!lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("../lead.sh")}, rig.repo,
+                        {QStringLiteral("CORTLAND_SOCKET_PATH=") + rig.ctrl}, 80, 24, 0, 0))
+            return false;
+        auto json = [](const QByteArray& out) { return QJsonDocument::fromJson(out).object(); };
+        *task = json(tell(rig, "lead", ctl + QStringLiteral(" task new work"))).value(QStringLiteral("task")).toString();
+        for (const char* w : {"w1", "w2"}) {
+            const QJsonObject o = json(tell(rig, "lead", QStringLiteral("%1 task spawn %2 --headless --role %3 --part p --no-brief -- "
+                                                                        "/bin/sh ../worker.sh %3").arg(ctl, *task, QString::fromLatin1(w))));
+            *workers << o.value(QStringLiteral("pane_id")).toString();
+        }
+        return !workers->contains(QString());
+    }
+    static QByteArray tell(HeadlessChecksRig& rig, const char* who, const QString& command) {
+        const QString name = QString::fromLatin1(who);
+        rig.remove(name + QStringLiteral(".out"));
+        rig.write(name + QStringLiteral(".new"), "export CORTLAND_SOCKET_PATH=" + rig.ctrl.toUtf8() + "\n" + command.toUtf8() + "\n");
+        QFile::rename(rig.dir.filePath(name + QStringLiteral(".new")), rig.dir.filePath(name + QStringLiteral(".cmd")));
+        (void)QTest::qWaitFor([&] { return QFileInfo::exists(rig.dir.filePath(name + QStringLiteral(".out"))); }, 20000);
+        return rig.read(name + QStringLiteral(".out"));
+    }
+
+    // Two workers in one checkout: both rows and the log get the one run's
+    // result, across a takeover too, and one of them the failure.
+    void headlessWorkersShareACheckout() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        rig.write(QStringLiteral("slow"), "");
+        auto reportingTurn = [&](int i, const QByteArray& text) {
+            rig.pane = w[i];
+            const int before = rig.snapshots();
+            rig.report("busy");
+            QVERIFY(QTest::qWaitFor([&] { return rig.snapshots() > before; }, 10000));
+            rig.write(QStringLiteral("repo/code.txt"), text);
+            tell(rig, i == 0 ? "w1" : "w2", ctl + QStringLiteral(" report done"));
+            rig.report("done");
+        };
+        reportingTurn(0, "bad 1\n");
+        QVERIFY(rig.waitState("running", 1));
+        reportingTurn(1, "bad 2\n");
+        QVERIFY(rig.waitState("running", 1));
+        rig.pane = w[0];
+        QVERIFY(rig.waitState("running", 1));
+
+        auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
+                                                 rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("new-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        rig.daemon = std::move(next);
+        QVERIFY(ok);
+        rig.remove(QStringLiteral("slow"));
+        QVERIFY(rig.waitState("failed", 1));
+        rig.pane = w[1];
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        reportingTurn(1, "good\n");
+        QVERIFY(rig.waitState("passed", 2));
+        rig.pane = w[0];
+        QVERIFY(rig.waitState("passed", 2));
+        QCOMPARE(rig.sent(), 1);
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.read(file).split('<').first().count("Checks passed after 2 tries."), 2, 3000);
+    }
+
+    // The lead runs the worker's checks before its reporting turn ends: the
+    // failure still goes back, and a pass is logged. Feedback after a report
+    // holds them again, before a run and during one.
+    void headlessLeadVerifiesAndSendsFeedback() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        rig.pane = w[0];
+        const QString verify = QStringLiteral("%1 verify --pane %2 --wait").arg(ctl, rig.pane);
+        const QString feedback = QStringLiteral("%1 send %2 'more please'").arg(ctl, rig.pane);
+        const QString report = ctl + QStringLiteral(" report done");
+
+        QVERIFY(rig.turn("bad\n"));  // hasn't reported
+        int before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        tell(rig, "w1", report);
+        QVERIFY(tell(rig, "lead", verify).contains("not-good-yet"));
+        rig.report("done");
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        QCOMPARE(rig.runs(), 1);
+
+        // Feedback before the turn ends: nothing runs.
+        before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/code.txt"), "bad 2\n");
+        tell(rig, "w1", report);
+        tell(rig, "lead", feedback);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(QStringLiteral("inbox.log")).contains("more please"), 5000);
+        rig.report("done");
+        QTest::qWait(1200);
+        QCOMPARE(rig.runs(), 1);
+        // Reports again, and feedback comes during the run: not sent back.
+        rig.write(QStringLiteral("slow"), "");
+        tell(rig, "w1", report);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.runs(), 2, 10000);
+        tell(rig, "lead", feedback);
+        rig.remove(QStringLiteral("slow"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.status().isEmpty(), 10000);
+        QTest::qWait(800);
+        QCOMPARE(rig.sent(), 1);
+        // Fixed, and checked by the lead before the reporting turn ends.
+        QVERIFY(rig.turn("good\n"));
+        before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        tell(rig, "w1", report);
+        tell(rig, "lead", verify);
+        rig.report("done");
+        QVERIFY(QTest::qWaitFor([&] { return rig.status().value(QStringLiteral("trigger")).toString() == QLatin1String("turn"); }, 5000));
+        QCOMPARE(rig.state(), QStringLiteral("passed"));
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("Checks passed after 2 tries."), 3000);
+    }
+
+    void headlessVerifyWaitWithoutAWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QJsonObject req{{QStringLiteral("action"), QStringLiteral("verify_run")}, {QStringLiteral("pane_id"), rig.pane},
+                              {QStringLiteral("wait"), true}};
+        QJsonObject r = rig.ipc(req);
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), QJsonDocument(r).toJson().constData());
+        r = r.value(QStringLiteral("result")).toObject();
+        QCOMPARE(r.value(QStringLiteral("failed")).toInt(), 1);
+        QCOMPARE(r.value(QStringLiteral("root")).toString(), rig.repo);
+        const QJsonObject check = r.value(QStringLiteral("checks")).toArray().first().toObject();
+        QCOMPARE(check.value(QStringLiteral("name")).toString(), QStringLiteral("good"));
+        QCOMPARE(check.value(QStringLiteral("state")).toString(), QStringLiteral("failed"));
+        QVERIFY(check.value(QStringLiteral("output_tail")).toString().contains(QStringLiteral("not-good-yet")));
+        // Asked for, so not sent back.
+        QTest::qWait(600);
+        QCOMPARE(rig.sent(), 0);
+        rig.write(QStringLiteral("repo/code.txt"), "good\n");
+        QCOMPARE(rig.ipc(req).value(QStringLiteral("result")).toObject().value(QStringLiteral("passed")).toInt(), 1);
+        // Through the CLI, which exits 1 when a check fails.
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) return;
+        auto cli = [&] {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), rig.ctrl);
+            p.setProcessEnvironment(env);
+            p.start(ctl, {QStringLiteral("verify"), QStringLiteral("--pane"), rig.pane, QStringLiteral("--wait")});
+            return p.waitForFinished(15000) ? p.exitCode() : -1;
+        };
+        QCOMPARE(cli(), 0);
+        rig.write(QStringLiteral("repo/code.txt"), "bad\n");
+        QCOMPARE(cli(), 1);
+    }
+
+    // No idle exit while a check runs; the worker's end kills what the check
+    // started, and then the daemon may go.
+    void headlessChecksKeepTheDaemonAndEndWithTheSession() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(rig.listen(300));
+        std::atomic<int> idle{0};
+        connect(rig.daemon->server, &cortlandd::DaemonServer::idleTimeout, rig.daemon->server, [&] { ++idle; });
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("good\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
+        QCOMPARE(rig.state(), QStringLiteral("running"));
+        QTest::qWait(1200);
+        QCOMPARE(idle.load(), 0);
+        for (pid_t p : rig.pids()) QVERIFY(!processEnded(p));
+        const QJsonObject closed = rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_close")}, {QStringLiteral("pane_id"), rig.pane}});
+        QVERIFY2(closed.value(QStringLiteral("ok")).toBool(), QJsonDocument(closed).toJson().constData());
+        for (pid_t p : rig.pids()) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
+        QCOMPARE(rig.runs(), 1);
+        DaemonPty::killAllSessions(rig.sock);
+        QTRY_VERIFY_WITH_TIMEOUT(idle.load() > 0, 5000);
+    }
+
+    // Its program ending by itself: the row keeps "stopped". The daemon
+    // ending: nothing is left running either.
+    void headlessChecksEndWithTheProgramAndTheDaemon() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("good\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
+        rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_send_key")}, {QStringLiteral("pane_id"), rig.pane},
+                 {QStringLiteral("key"), QStringLiteral("ctrl-d")}});
+        for (pid_t p : rig.pids()) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
+        QVERIFY(rig.waitState("stopped"));
+
+        rig.remove(QStringLiteral("pids"));
+        DaemonPty::killAllSessions(rig.sock);
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("good 2\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
+        rig.daemon.reset();
+        for (pid_t p : rig.pids()) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
+    }
+
+    // --takeover mid-check: the old daemon's processes end, the new one runs
+    // the check again, and the counts go on from where they were.
+    void headlessChecksSurviveTakeover() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.useChecks();
+        QVERIFY(rig.listen());
+        rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("bad 1\n"));
+        QVERIFY(rig.waitState("fixing", 1));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 1, 5000);
+        QTest::qWait(500);
+
+        auto takeOver = [&](const QString& build) {
+            auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                     cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
+                                                     rig.dir.filePath(QStringLiteral("config.toml")));
+            next->setBuildIdForTest(build);
+            bool ok = false;
+            QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+            rig.daemon = std::move(next);
+            return ok;
+        };
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(rig.turn("bad 2\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.pids().size() == 2, 10000);
+        const QList<pid_t> old = rig.pids();
+        rig.remove(QStringLiteral("slow"));
+        rig.write(QStringLiteral("slow"), "");
+        QVERIFY(takeOver(QStringLiteral("mid-build")));
+        for (pid_t p : old) QTRY_VERIFY_WITH_TIMEOUT(processEnded(p), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.runs(), 3, 10000);  // again, in the new daemon
+        rig.remove(QStringLiteral("slow"));
+        QVERIFY(rig.waitState("fixing", 2));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.sent(), 2, 5000);
+
+        // Mid-turn: the turn that began before it is still checked after.
+        const int before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/code.txt"), "bad 3\n");
+        QVERIFY(takeOver(QStringLiteral("new-build")));
+        QCOMPARE(rig.state(), QStringLiteral("fixing"));
+        rig.report("done");
+        QVERIFY(rig.waitState("failed", 3));
+        QTest::qWait(1000);
+        QCOMPARE(rig.sent(), 2);
+        QVERIFY(takeOver(QStringLiteral("newest-build")));
+        QCOMPARE(rig.state(), QStringLiteral("failed"));
+        QCOMPARE(rig.tries(), 3);
+        QCOMPARE(rig.runs(), 4);
+    }
+
+    // A sandboxed worker's checks see what it sees, not the host.
+    void headlessChecksStayInTheSandbox() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap isn't installed");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("secret"), "host\n");
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  "commands = [\"echo ran > ran.txt; if [ -e " + rig.dir.filePath(QStringLiteral("secret")).toUtf8() +
+                      " ]; then echo leak > leak.txt; fi\"]\n");
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn({{QStringLiteral("sandbox"), true},
+                           {QStringLiteral("command"), QJsonArray{QStringLiteral("/bin/cat")}}}));
+        QTest::qWait(500);
+        if (rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}}).value(QStringLiteral("result")).toObject()
+                .value(QStringLiteral("panes")).toArray().size() < 2)
+            QSKIP("bubblewrap can't run here");
+        QVERIFY(rig.turn("x\n"));
+        QVERIFY(rig.waitState("passed", 1));
+        QVERIFY(QFileInfo::exists(rig.repo + QStringLiteral("/ran.txt")));
+        QVERIFY(!QFileInfo::exists(rig.repo + QStringLiteral("/leak.txt")));
     }
 
     void takeoverPreservesTasksAndWaitChildrenRetriesOnUpgrade() {
