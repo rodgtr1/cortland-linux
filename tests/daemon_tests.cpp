@@ -4275,6 +4275,15 @@ private slots:
         }, Qt::BlockingQueuedConnection);
         return out;
     }
+    static bool killProgram(HeadlessChecksRig& rig, const QString& session) {
+        QJsonArray listed;
+        if (!DaemonPty::listSessions(listed, rig.sock)) return false;
+        for (const QJsonValue& v : std::as_const(listed)) {
+            const pid_t pid = pid_t(v.toObject().value(QStringLiteral("pid")).toInt());
+            if (v.toObject().value(QStringLiteral("sessionId")).toString() == session && pid > 1) return ::kill(pid, SIGKILL) == 0;
+        }
+        return false;
+    }
     static int riskScans(HeadlessChecksRig& rig) {
         int n = 0;
         QMetaObject::invokeMethod(rig.daemon->server, [&] { n = rig.daemon->server->riskScansForTest(); }, Qt::BlockingQueuedConnection);
@@ -4669,6 +4678,159 @@ private slots:
             QVERIFY(!r.value(QStringLiteral("ok")).toBool());
         }
         QCOMPARE(riskShown(rig, rig.session).size(), 1);
+    }
+
+    // A pane's program ends and the pane stays open: cortlandd has let go of its
+    // session, and its warning can still be ignored, for good.
+    void riskIgnoredOnAnExitedPane() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pane = rig.leadPane;
+        RiskWindow window, other;
+        QVERIFY(window.attach(rig));
+        QVERIFY(other.attach(rig));
+        DaemonPty::setDefaultWindowToken(window.client.windowToken());
+        const QString sid = window.sessions.value(pane);
+        window.panes << pane;
+        DaemonPty tab;
+        QVERIFY(tab.attach(sid, 80, 24, 0, 0));
+        window.turn(pane, rig.repo, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); });
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, sid).size(), 1, 3000);
+        QVERIFY(killProgram(rig, sid));
+        QTRY_VERIFY_WITH_TIMEOUT(window.heard.contains("session_closed"), 5000);
+
+        QCOMPARE(window.messages(pane), QStringList{QStringLiteral("CI file added: Jenkinsfile")});
+        window.ignoreFirst(pane, "warning");
+        QTRY_COMPARE_WITH_TIMEOUT(window.errors, QStringList{QString()}, 3000);
+        QCOMPARE(window.messages(pane), QStringList());
+        QTRY_COMPARE_WITH_TIMEOUT(other.center.ignored().size(), 1, 3000);
+        QCOMPARE(risk::IgnoreStore().all().size(), 1);
+        // One that fails says so.
+        window.center.ignore(pane, QStringLiteral("gone"), QStringLiteral("warning"));
+        QTRY_COMPARE_WITH_TIMEOUT(window.errors.size(), 2, 3000);
+        QVERIFY(!window.errors.last().isEmpty());
+        window.client.detach();
+        other.client.detach();
+    }
+
+    // A headless worker's warnings outlive its program, in the agent view or
+    // not, and looking at it after that, its last turn's included.
+    void riskOutlivesAWorkerThatWasShown_data() {
+        QTest::addColumn<bool>("shown");
+        QTest::newRow("ends in the agent view") << true;
+        QTest::newRow("shown once it ended") << false;
+    }
+    void riskOutlivesAWorkerThatWasShown() {
+        QFETCH(bool, shown);
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        DaemonPty::setDefaultWindowToken(window.client.windowToken());
+        auto look = [&] {
+            DaemonPty view;
+            view.setKeepHeadless(true);
+            return view.attach(rig.session, 80, 24, 0, 0) && view.attachedExited();
+        };
+        auto ended = [&] {
+            QJsonArray listed;
+            (void)DaemonPty::listSessions(listed, rig.sock);
+            for (const QJsonValue& v : std::as_const(listed))
+                if (v.toObject().value(QStringLiteral("sessionId")).toString() == rig.session) return v.toObject().value(QStringLiteral("exited")).toBool();
+            return false;
+        };
+        {
+            DaemonPty view;
+            view.setKeepHeadless(true);
+            if (shown) QVERIFY(view.attach(rig.session, 80, 24, 0, 0));
+            const int snapshots = rig.snapshots();
+            rig.report("busy");
+            QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > snapshots, 10000);
+            rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n");
+            // Its turn ends with it, and is scanned from then on.
+            QVERIFY(killProgram(rig, rig.session));
+            QTRY_VERIFY_WITH_TIMEOUT(ended(), 5000);
+            if (!shown) QVERIFY(look());
+        }
+        const QStringList warning{QStringLiteral("CI file added: Jenkinsfile")};
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(rig.pane), warning, 10000);
+        QVERIFY(look());
+        QVERIFY(look());
+        QTest::qWait(300);
+        QCOMPARE(window.messages(rig.pane), warning);
+        QCOMPARE(riskShown(rig, rig.session), warning);
+        QVERIFY(!window.heard.contains("session_closed"));  // its row stays
+        // Nor does a window speak for it.
+        window.client.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("risk_warnings")}, {QStringLiteral("sessionId"), rig.session},
+                                        {QStringLiteral("risk"), QJsonObject{}}});
+        window.ignoreFirst(rig.pane, "warning");
+        QTRY_COMPARE_WITH_TIMEOUT(window.errors, QStringList{QString()}, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(rig.pane), QStringList(), 3000);
+        // With nothing left to see to, looking at it is the end of it.
+        QVERIFY(look());
+        QTRY_VERIFY_WITH_TIMEOUT(window.heard.contains("session_closed"), 3000);
+        window.client.detach();
+    }
+
+    // With no warning, a worker that ends in the agent view goes as it did.
+    void riskKeepsNoWorkerWithoutWarnings() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        DaemonPty view;
+        view.setKeepHeadless(true);
+        QVERIFY(view.attach(rig.session, 80, 24, 0, 0));
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/code.txt"), "ordinary\n"); }));
+        QVERIFY(killProgram(rig, rig.session));
+        QTRY_VERIFY_WITH_TIMEOUT(window.heard.contains("session_closed"), 5000);
+        window.client.detach();
+    }
+
+    // cortlandd looks again at what it scanned itself, with the pane open in a
+    // window (on another host, say), but not at what only a window told it of.
+    void riskRecheckedWhereCortlanddScanned() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pane = rig.leadPane;
+        rig.pane = pane;
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        rig.session = window.sessions.value(pane);
+
+        window.panes << pane;
+        window.turn(pane, rig.repo, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); });
+        const QStringList warning{QStringLiteral("CI file added: Jenkinsfile")};
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, rig.session), warning, 3000);
+        window.panes.clear();
+        rig.remove(QStringLiteral("repo/Jenkinsfile"));
+        window.center.recheck(pane);
+        QTest::qWait(1000);
+        QCOMPARE(riskShown(rig, rig.session), warning);
+
+        // Scanned here, with nothing attached; that clears the other too.
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/.gitlab-ci.yml"), "x\n"); }));
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(pane), QStringList{QStringLiteral("CI file added: .gitlab-ci.yml")}, 5000);
+        window.client.detach();
+        QVERIFY(takeOver(rig));
+        RiskWindow again;
+        QVERIFY(again.attach(rig));
+        DaemonPty::setDefaultWindowToken(again.client.windowToken());
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        rig.remove(QStringLiteral("repo/.gitlab-ci.yml"));
+        again.center.recheck(pane);
+        QTRY_COMPARE_WITH_TIMEOUT(again.messages(pane), QStringList(), 5000);
+        QCOMPARE(riskShown(rig, rig.session), QStringList());
+        again.client.detach();
     }
 
     // A lead with two workers on a task, all in one checkout. Each runs what's

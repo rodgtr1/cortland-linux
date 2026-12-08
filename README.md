@@ -241,7 +241,10 @@ for:
 
 It only warns. Nothing is blocked, the agent isn't told, and an ordinary turn
 shows nothing. The rules are fixed and run on your machine, with no AI. Files
-the turn only pulled don't count.
+the turn only pulled are checked just for keys, so pulling someone else's key
+warns too. Telling what was pulled relies on git's own history, which an agent
+could fake to hide the other kinds of change: this catches mistakes, not an
+agent set on getting around it.
 
 - **Click the line** (or press `W` in the inbox) to list the warnings, with
   **Show change** and **Ignore**.

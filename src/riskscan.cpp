@@ -568,21 +568,28 @@ QList<RuleInfo> rules() {
 
 QList<Finding> scan(const QList<turns::Change>& changes, const Options& options, bool* complete) {
     Findings found;
-    QList<File> files;
+    QList<File> files, pulled;
     qsizetype total = 0;
-    for (const turns::Change& c : changes) {
-        if (options.isPulled && options.isPulled(c.path)) continue;
+    auto read = [&](const turns::Change& c, QList<File>& into) {
         // Cut off what's too big, but still see that the file changed.
         const qsizetype room = std::max<qsizetype>(0, std::min(kMaxFilePatch, kMaxTotalPatch - total));
         if (c.diff.size() > room) found.complete = false;
         const QStringView patch = QStringView(c.diff).left(room);
         total += patch.size();
-        files << File{&c, parsePatch(patch), isTestFile(c.path)};
+        into << File{&c, parsePatch(patch), isTestFile(c.path)};
+    };
+    // What was pulled comes last, so that it uses up none of the limits.
+    QList<const turns::Change*> pulledChanges;
+    for (const turns::Change& c : changes) {
+        if (options.isPulled && options.isPulled(c.path)) pulledChanges << &c;
+        else read(c, files);
     }
+    for (const turns::Change* c : std::as_const(pulledChanges)) read(*c, pulled);
 
-    for (const File& f : files) {
+    auto apply = [&](const File& f, bool onlySecrets) {
         const QString& path = f.change->path;
         for (const Rule& r : kRules) {
+            if (onlySecrets && r.category != Category::Secret) continue;
             if (*r.files && !matches(r.files, path)) continue;
             switch (r.match) {
             case Match::Added: scanAdded(f, r, found); break;
@@ -599,7 +606,9 @@ QList<Finding> scan(const QList<turns::Change>& changes, const Options& options,
                 break;
             }
         }
-    }
+    };
+    for (const File& f : std::as_const(files)) apply(f, false);
+    for (const File& f : std::as_const(pulled)) apply(f, true);
     scanSkips(files, found);
     scanDeletedTestsAndAsserts(files, found);
 

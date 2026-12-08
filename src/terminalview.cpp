@@ -688,6 +688,20 @@ QStringList TerminalView::checkSandboxArgs() const {
     return m_sandboxArgs.isEmpty() ? m_rebuiltSandboxArgs : m_sandboxArgs;
 }
 
+void TerminalView::restoreAgentState(const QJsonObject& state) {
+    AgentStateDetector::State s = AgentStateDetector::Idle;
+    if (!m_agent || !AgentStateDetector::stateFromName(state.value(QStringLiteral("state")).toString(), s)) return;
+    const qint64 ms = qint64(state.value(QStringLiteral("changedAtMs")).toInteger(0));
+    const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC() : QDateTime::currentDateTimeUtc();
+    m_agent->restoreState(s, at, state.value(QStringLiteral("hookAuthoritative")).toBool(false));
+}
+
+void TerminalView::applyDaemonAgentState(const QJsonObject& state) {
+    // One being spawned has no session id yet, and no turn to wait for.
+    if (!m_daemonSessionId.isEmpty() && (m_connecting || !m_started)) m_waitingStates << state;
+    else restoreAgentState(state);
+}
+
 void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     if (m_pty != daemon) return;
     m_connecting = false;
@@ -695,17 +709,13 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     m_attachFailed = false;
     m_running = true;
     const QJsonObject agentObj = daemon->attachedAgentState();
-    if (!agentObj.isEmpty() && m_agent) {
-        AgentStateDetector::State st = AgentStateDetector::Idle;
-        if (AgentStateDetector::stateFromName(agentObj.value(QStringLiteral("state")).toString(), st)) {
-            const qint64 ms = qint64(agentObj.value(QStringLiteral("changedAtMs")).toInteger(0));
-            const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
-                                        : QDateTime::currentDateTimeUtc();
-            m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
-            m_agent->restoreState(st, at, agentObj.value(QStringLiteral("hookAuthoritative")).toBool(false));
-            m_attachedTurn = {};
-        }
-    }
+    m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
+    restoreAgentState(agentObj);
+    m_attachedTurn = {};
+    // What changed since that reply, such as the turn's end.
+    for (const QJsonObject& st : std::exchange(m_waitingStates, {}))
+        if (st.value(QStringLiteral("changedAtMs")).toInteger() >= agentObj.value(QStringLiteral("changedAtMs")).toInteger())
+            restoreAgentState(st);
     if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {
         m_sandboxRoot = m_sandboxConfine.value(QStringLiteral("root")).toString();
         m_sandboxGitCommonDir = m_sandboxConfine.value(QStringLiteral("gitCommonDir")).toString();
@@ -728,6 +738,7 @@ void TerminalView::onDaemonAttachFailed(DaemonPty* daemon, const QString& target
     qWarning("cortlandd: %s", qPrintable(reason));
     cortlandd::logMessage(QStringLiteral("terminalview"), reason);
     attachBackend(nullptr);
+    m_waitingStates.clear();
     m_daemonSessionId.clear();
     emit daemonSessionIdChanged();
     m_attachFailed = true;

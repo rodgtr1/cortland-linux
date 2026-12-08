@@ -227,10 +227,14 @@ public:
     QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
     // What a check run for this pane's agent is sandboxed with: the pane's own
     // arguments or, for one reattached to, the same sandbox built again.
+    QStringList checkSandboxArgs() const;
+    // The agent's state, from cortlandd ({state, changedAtMs, hookAuthoritative}).
+    // While the pane is still attaching it waits: the Attached reply, which has
+    // the turn under way, goes first.
+    void applyDaemonAgentState(const QJsonObject& state);
     // While the state cortlandd gave on attaching is taken on: the turn it's in
     // (TurnCoordinator::savePane), if it began before.
     QJsonObject attachedTurn() const { return m_attachedTurn; }
-    QStringList checkSandboxArgs() const;
     bool isWorker() const { return !m_argv.isEmpty(); }
     // Milliseconds since the person last pressed a key in this pane; -1 if
     // never. Messages from other agents wait while someone is typing.
@@ -492,6 +496,8 @@ private:
     bool m_keepHeadless = false;
     bool m_reattachedExited = false;
     QJsonObject m_attachedTurn;
+    QList<QJsonObject> m_waitingStates;  // came while attaching
+    void restoreAgentState(const QJsonObject& state);
     bool m_attachFailed = false;
     bool m_scopedToSelf = false;
     QElapsedTimer m_lastKey;

@@ -5508,11 +5508,119 @@ private slots:
         QVERIFY(automation.checksElsewhere("w1"));
         QVERIFY(!automation.checksElsewhere("some-pane"));
 
+    }
+
+    // What cortlandd says about a pane before it has attached waits until it
+    // has: the turn under way, then the agent's later states, and the checks of
+    // a headless session kept as a tab.
+    void daemonEventsWaitForTheAttach_data() {
+        QTest::addColumn<QStringList>("events");  // "state@changedAtMs", while attaching
+        QTest::addColumn<QStringList>("seen");    // with "+turn" when it's the one under way
+        QTest::newRow("none") << QStringList{} << QStringList{"working+turn"};
+        QTest::newRow("the same state") << QStringList{"working@2000"} << QStringList{"working+turn"};
+        QTest::newRow("an older one") << QStringList{"done@1000", "working@2000"} << QStringList{"working+turn"};
+        QTest::newRow("the turn's end") << QStringList{"done@3000"} << QStringList{"working+turn", "done"};
+        QTest::newRow("a later turn") << QStringList{"working@2000", "done@3000", "working@4000"}
+                                      << QStringList{"working+turn", "done", "working"};
+    }
+    void daemonEventsWaitForTheAttach() {
+        QFETCH(QStringList, events);
+        QFETCH(QStringList, seen);
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir(QStringLiteral("/tmp/ct-wait-XXXXXX"));
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(listenFd >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray path = QFile::encodeName(sock);
+        std::memcpy(addr.sun_path, path.constData(), size_t(path.size()));
+        QCOMPARE(::bind(listenFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+        QCOMPARE(::listen(listenFd, 4), 0);
+        // A cortlandd that answers Attach when told to.
+        std::atomic<bool> stop{false}, answer{false};
+        std::thread server([&] {
+            int fd = -1;
+            while (!stop && fd < 0) {
+                pollfd p{listenFd, POLLIN, 0};
+                if (::poll(&p, 1, 50) > 0) fd = ::accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+            }
+            QByteArray in;
+            bool asked = false;
+            while (!stop && fd >= 0) {
+                if (asked && answer.exchange(false)) {
+                    const QJsonObject state{{"state", "working"}, {"changedAtMs", 2000}, {"hookAuthoritative", true},
+                                            {"turn", QJsonObject{{"state", 1}, {"startedAtMs", 2000}}}};
+                    const QByteArray out = cortlandd::encodeJsonFrame(cortlandd::FrameType::Attached,
+                        {{"ok", true}, {"sessionId", "s1"}, {"pid", qint64(getpid())}, {"exited", false},
+                         {"replayBytes", 0}, {"agentState", state}});
+                    cortlandd::writeAllFd(fd, out.constData(), out.size(), 1000);
+                }
+                pollfd p{fd, POLLIN, 0};
+                if (::poll(&p, 1, 20) <= 0) continue;
+                char buf[4096];
+                const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+                if (n <= 0) break;
+                in.append(buf, n);
+                cortlandd::Frame frame;
+                while (cortlandd::decodeFrame(in, frame) == cortlandd::DecodeResult::Ok) {
+                    if (frame.type == cortlandd::FrameType::Hello) {
+                        const QByteArray out = cortlandd::encodeJsonFrame(cortlandd::FrameType::HelloAck,
+                            {{"ok", true}, {"protocolVersion", int(cortlandd::kProtocolVersion)}, {"buildId", cortlandd::buildId()}});
+                        cortlandd::writeAllFd(fd, out.constData(), out.size(), 1000);
+                    }
+                    if (frame.type == cortlandd::FrameType::Attach) asked = true;
+                }
+            }
+            if (fd >= 0) ::close(fd);
+        });
+        DaemonPty::setSocketPathOverride(sock);
+        const auto cleanup = qScopeGuard([&] {
+            stop = true;
+            server.join();
+            ::close(listenFd);
+            DaemonPty::setSocketPathOverride(QStringLiteral("/tmp/cortland-unit-test-no-daemon.sock"));
+        });
+
+        Automation automation;
+        TestTerminalView view;
+        view.classBegin();
+        view.setSize(QSizeF(400, 300));
+        view.setPaneId(QStringLiteral("pane-waits"));
+        view.setDaemonSessionId(QStringLiteral("s1"));
+        QStringList got;
+        connect(view.agent(), &AgentStateDetector::stateChanged, &view, [&](AgentStateDetector::State s) {
+            got << AgentStateDetector::name(s) + (view.attachedTurn().isEmpty() ? "" : "+turn");
+        });
         QSignalSpy released(&automation, &Automation::checksReleased);
-        automation.applyDaemonStateEvent({{"kind", "checks_released"}, {"paneId", "w1"},
+        automation.applyDaemonStateEvent({{"kind", "checks_released"}, {"paneId", "pane-waits"},
                                           {"checks", QJsonObject{{"due", true}, {"root", "/tmp/repo"}}}});
+        view.componentComplete();
+        QVERIFY(view.connecting());
+        for (const QString& e : std::as_const(events))
+            automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"paneId", "pane-waits"},
+                                              {"agentState", QJsonObject{{"state", e.section('@', 0, 0)}, {"hookAuthoritative", true},
+                                                                         {"changedAtMs", e.section('@', 1).toInt()}}}});
+        // However long it takes.
+        QTest::qWait(events.isEmpty() ? 1200 : 100);
+        QVERIFY(view.connecting());
+        QCOMPARE(got, QStringList());
+        QCOMPARE(released.count(), 0);
+
+        answer = true;
+        QTRY_VERIFY_WITH_TIMEOUT(view.running(), 3000);
+        QCOMPARE(got, seen);
         QCOMPARE(released.count(), 1);
         QVERIFY(released.first().at(1).toMap().value("due").toBool());
+        // From here on, at once.
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"paneId", "pane-waits"},
+                                          {"agentState", QJsonObject{{"state", "ready"}, {"changedAtMs", 5000}}}});
+        QCOMPARE(got.last(), QStringLiteral("ready"));
+        automation.applyDaemonStateEvent({{"kind", "checks_released"}, {"paneId", "pane-waits"}, {"checks", QJsonObject{{"tries", 1}}}});
+        QCOMPARE(released.count(), 2);
     }
 
     // Checks nobody is fixing put a stopped worker among those that need you.

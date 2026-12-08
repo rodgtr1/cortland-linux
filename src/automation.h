@@ -213,7 +213,8 @@ signals:
     void openFileRequested(const QString& path);
     void telemetryChanged(const QString& paneId);
     // A headless session became a pane here: its checks, as
-    // VerifyModel::savePane gives them, are this window's now.
+    // VerifyModel::savePane gives them, are this window's now that the pane
+    // has attached.
     void checksReleased(const QString& paneId, const QVariantMap& checks);
     // A headless session became a pane here with a turn under way: what that
     // turn is scanned against (TurnCoordinator::saveBaseline).
@@ -359,6 +360,8 @@ private:
     std::function<bool()> m_daemonRunsChecks;
     std::function<QVariantMap(const QString&)> m_riskSummary;
     QHash<QString, Headless> m_headless;
+    QHash<QString, QVariantMap> m_releasedChecks;  // whose pane hasn't attached yet
+    void passOnReleasedChecks(const QString& paneId);
     QStringList m_headlessOrder;
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);
     // When each pane here joined, for its row's running time.

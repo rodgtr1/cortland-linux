@@ -171,6 +171,7 @@ void Automation::registerPane(TerminalView* view) {
     // (Qt::UniqueConnection can't be used with a lambda; the check above
     // keeps a view from being connected twice.)
     connect(view, &TerminalView::agentStateChanged, this, [this, view] { onAgentState(view); });
+    connect(view, &TerminalView::runningChanged, this, [this, id] { passOnReleasedChecks(id); });
     connect(view, &TerminalView::commandCompleted, this,
             [this, view](const QString& command, int exitCode, double duration, bool recorded) {
                 QJsonObject e{{"type", "command"}, {"pane_id", view->paneId()}, {"exit_code", exitCode},
@@ -227,6 +228,7 @@ void Automation::registerPane(TerminalView* view) {
         }
         m_panes.remove(id);
         m_order.removeAll(id);
+        m_releasedChecks.remove(id);
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
         m_lastExit.remove(id);
@@ -2516,15 +2518,7 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         if (const QString lp = st.value(QStringLiteral("logPath")).toString(); !lp.isEmpty()) {
             m_paneLog.insert(paneId, lp);
         }
-        if (TerminalView* v = pane(paneId); v && v->agent()) {
-            AgentStateDetector::State s = AgentStateDetector::Idle;
-            if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
-                const qint64 ms = qint64(st.value(QStringLiteral("changedAtMs")).toInteger(0));
-                const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
-                                            : QDateTime::currentDateTimeUtc();
-                v->agent()->restoreState(s, at, st.value(QStringLiteral("hookAuthoritative")).toBool(false));
-            }
-        }
+        if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
     }
     m_headless.clear();
     m_headlessOrder.clear();
@@ -2571,6 +2565,12 @@ QJsonObject Automation::exportTasksState() const {
     return {{QStringLiteral("tasks"), tasks}, {QStringLiteral("parentOf"), parentOf}};
 }
 
+void Automation::passOnReleasedChecks(const QString& paneId) {
+    const TerminalView* v = pane(paneId);
+    if (!m_releasedChecks.contains(paneId) || !v || !v->running() || isHeadless(paneId)) return;
+    emit checksReleased(paneId, m_releasedChecks.take(paneId));
+}
+
 void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     const QString kind = event.value(QStringLiteral("kind")).toString();
     if (kind == QLatin1String("session_opened")) {
@@ -2610,15 +2610,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
         const QJsonObject st = event.value(QStringLiteral("agentState")).toObject();
         if (auto it = m_headless.find(paneId); it != m_headless.end()) applyHeadlessAgentState(*it, st);
-        if (TerminalView* v = pane(paneId); v && v->agent()) {
-            AgentStateDetector::State s = AgentStateDetector::Idle;
-            if (AgentStateDetector::stateFromName(st.value(QStringLiteral("state")).toString(), s)) {
-                const qint64 ms = qint64(st.value(QStringLiteral("changedAtMs")).toInteger(0));
-                const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
-                                            : QDateTime::currentDateTimeUtc();
-                v->agent()->restoreState(s, at, st.value(QStringLiteral("hookAuthoritative")).toBool(false));
-            }
-        }
+        if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
         emit agentStatesChanged();
         emit agentRowsChanged();
         return;
@@ -2632,8 +2624,9 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         return;
     }
     if (kind == QLatin1String("checks_released")) {
-        emit checksReleased(event.value(QStringLiteral("paneId")).toString(),
-                            event.value(QStringLiteral("checks")).toObject().toVariantMap());
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        m_releasedChecks.insert(paneId, event.value(QStringLiteral("checks")).toObject().toVariantMap());
+        passOnReleasedChecks(paneId);
         return;
     }
     if (kind == QLatin1String("turn_released")) {

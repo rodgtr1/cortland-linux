@@ -84,7 +84,17 @@ bool RiskCenter::applyStateEvent(const QJsonObject& event) {
         return true;
     }
     if (kind == QLatin1String("risk_answer")) {
-        answered(event.value("request").toInt(), event.value("error").toString());
+        const int request = event.value("request").toInt();
+        const QString error = event.value("error").toString();
+        // A pane whose program ended: cortlandd has let go of its session, and
+        // only this window still knows the warning.
+        if (const Pending p = m_pending.value(request);
+            !error.isEmpty() && !p.paneId.isEmpty() && m_env.scansHere && m_env.scansHere(p.paneId)) {
+            m_pending.remove(request);
+            ignoreHere(p.paneId, p.id, p.scope);
+        } else {
+            answered(request, error);
+        }
         return true;
     }
     if (kind == QLatin1String("session_closed")) {
@@ -131,10 +141,14 @@ void RiskCenter::ignore(const QString& paneId, const QString& id, const QString&
     const int request = m_nextRequest++;
     if (!session.isEmpty()
         && send({{"kind", "risk_ignore"}, {"request", request}, {"sessionId", session}, {"id", id}, {"scope", scope}})) {
-        m_pending.insert(request, {paneId});
+        m_pending.insert(request, {paneId, id, scope});
         QTimer::singleShot(kAnswerTimeoutMs, this, [this, request] { answered(request, tr("cortlandd didn't answer, so it may not have been saved.")); });
         return;
     }
+    ignoreHere(paneId, id, scope);
+}
+
+void RiskCenter::ignoreHere(const QString& paneId, const QString& id, const QString& scope) {
     risk::Scope s = risk::Scope::Warning;
     QString error;
     if (m_env.remote) error = tr("The remote host isn't connected.");

@@ -4988,6 +4988,59 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(looks.at("p1"), QString("passed/1/turn"), 10000);
     }
 
+    // "Don't run": nothing is due any more, for a worker that hasn't reported
+    // either, until the file changes.
+    void verifyDecliningClearsWhatWasDue() {
+        HeadlessRig rig(false);
+        rig.writeFetched("commands = [\"true\"]\n");
+        rig.heldTurn("p2");
+        rig.turn("p1");
+        QCOMPARE(rig.at("p1"), QString("approval/0/turn"));
+        QVERIFY(rig.model->savePane("p1").value("due").toBool());
+        QVERIFY(rig.model->savePane("p2").value("due").toBool());
+        auto decline = [&] {
+            QVERIFY(verify::TrustStore(rig.state.filePath("trust.json")).deny(rig.repo.path, verify::readRepoFile(rig.repo.path).hash));
+            rig.model->recheckAnswers();
+        };
+        decline();
+        auto nothingDue = [&] {
+            return rig.at("p1").isEmpty() && !rig.model->savePane("p1").value("due").toBool()
+                   && !rig.model->savePane("p2").value("due").toBool() && rig.prompt().isEmpty();
+        };
+        QVERIFY(nothingDue());
+        rig.model->reloadAll();
+        QVERIFY(nothingDue());
+        // Another turn asks nothing.
+        rig.turn("p1");
+        rig.heldTurn("p2");
+        QVERIFY(nothingDue());
+        // A changed file does.
+        rig.writeFetched("commands = [\"true\", \"true\"]\n");
+        rig.turn("p1");
+        QTRY_COMPARE(rig.at("p1"), QString("approval/0/turn"));
+        decline();
+        QVERIFY(nothingDue());
+    }
+
+    // A headless session kept as a tab: what cortlandd knew doesn't replace
+    // the results of a turn that ended here since.
+    void verifyKeepsANewerTurnsResults() {
+        HeadlessRig rig;
+        rig.flag("good", true);
+        rig.turn("p1");
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("passed/1/turn"));
+        const QVariantMap older{{"root", rig.repo.path}, {"passed", false}, {"resultTries", 3}, {"trigger", "turn"},
+                                {"rounds", 2}, {"tries", 3}, {"due", true}};
+        rig.model->restorePane("p1", older);
+        QCOMPARE(rig.at("p1"), QString("passed/1/turn"));
+        QVERIFY(!rig.model->busy());
+        QCOMPARE(rig.model->autoRounds("p1"), 0);
+        rig.model->restorePane("p2", older);
+        QVERIFY(rig.model->busy());
+        QCOMPARE(rig.model->autoRounds("p2"), 2);
+    }
+
     // To another process, in either order: one run, sent to the one whose
     // turn had started it.
     void verifySharedRunMovesBetweenModels() {
@@ -6205,6 +6258,7 @@ max_auto_rounds = 3
             QVERIFY2(riskRules({riskChange(path, {"-" + line})}) == QStringList{"test-asserts"}, qPrintable(line));
     }
 
+    // But for keys.
     void riskSkipsWhatWasPulled() {
         const QString key = fakeKey("sk_live_", 24);
         const QList<turns::Change> changes{riskChange("a.ts", {"+" + key}), riskChange("b.ts", {"+" + key}),
@@ -6212,8 +6266,13 @@ max_auto_rounds = 3
         QStringList paths;
         for (const auto& f : risk::scan(changes, {[](const QString& path) { return path.startsWith("b"); }})) paths << f.path;
         // A pulled file's assertions don't make up for the agent's either.
-        QCOMPARE(paths, QStringList({"a.test.ts", "a.ts"}));
-        QCOMPARE(risk::scan(changes, {[](const QString&) { return true; }}).size(), 0);
+        QCOMPARE(paths, QStringList({"a.test.ts", "a.ts", "b.ts"}));
+        QCOMPARE(risk::scan(changes, {[](const QString&) { return true; }}).size(), 2);
+        // Too much to read in what was pulled leaves room for what wasn't.
+        QList<turns::Change> big;
+        for (int i = 0; i < 5; ++i) big << riskChange(QString("a%1.txt").arg(i), {"+" + QString(risk::kMaxFilePatch, 'x')});
+        big << riskChange("mine.ts", {"+" + key});
+        QCOMPARE(risk::scan(big, {[](const QString& path) { return path != "mine.ts"; }}).size(), 1);
     }
 
     void riskStaysCheapOnBigDiffs() {
@@ -6713,6 +6772,11 @@ max_auto_rounds = 3
             pull();
         });
         QCOMPARE(rig.messages(), QStringList());
+        // Someone else's key counts all the same.
+        upstream("theirs.txt", fakeKey("ghp_", 36).toUtf8());
+        rig.turn(pull);
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in theirs.txt:1"});
+        rig.alarmForget();
         // Fetched before the turn and merged in it.
         upstream("Jenkinsfile", "theirs 2\n");
         rig.repo.git({"fetch", "-q"});
@@ -6837,6 +6901,20 @@ max_auto_rounds = 3
         // A warning that isn't there any more.
         rig.center.ignore(rig.pane, "gone", "warning");
         QVERIFY(!done.takeLast().at(1).toString().isEmpty());
+    }
+
+    // An agent can make its own work look pulled, which doesn't hide a key.
+    void alarmFindsAKeyInAForgedPull() {
+        RiskRig rig;
+        rig.turn([&] {
+            rig.repo.write("leak.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.git({"add", "leak.txt"});
+            const QString tree = rig.repo.git({"write-tree"}).trimmed();
+            const QString commit = rig.repo.git({"commit-tree", "-p", "HEAD", "-m", "x", tree}).trimmed();
+            rig.repo.git({"fetch", "-q", ".", commit + ":refs/remotes/origin/forged"});
+            rig.repo.git({"reset", "-q", "--hard", commit});
+        });
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in leak.txt:1"});
     }
 };
 

@@ -203,7 +203,7 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
   `CORTLAND_DAEMON_EXITED_TTL_MS`, capped at 64 retained exited sessions,
   oldest evicted FIFO). When a window reattaches, `cortlandd` replies with
   `exited: true`, streams the replay buffer, sends `Exited`, and discards the
-  session so the pane displays its final output and exited state rather than
+  session (but see [Risky Change Alarm](#risky-change-alarm)) so the pane displays its final output and exited state rather than
   starting a fresh shell. When `cortlandd` has zero sessions (active or
   retained) and zero connected clients, it starts an idle timer (default 30 s,
   overridable with `--idle-timeout` or `CORTLAND_DAEMON_IDLE_MS`) and exits
@@ -363,8 +363,8 @@ window has as a pane, using the window's own `VerifyModel` and
 - **Trust.** As in a window: a fetched `verify.toml` runs only with a saved
   "Always allow". Until then the state is `approval`. A window that saves an
   answer sends `WindowUpdate` `{kind: "verify_answered"}`; `cortlandd` reads
-  the trust file again and runs what waited. The message itself grants
-  nothing. A remote window can't answer for a file on the remote host.
+  the trust file again and runs what waited, or after "Don't run" drops it.
+  The message itself grants nothing. A remote window can't answer for a file on the remote host.
 - **Sandbox.** A sandboxed worker's checks run in its sandbox or not at all.
 - **Result.** `StateEvent` `{kind: "headless_checks", sessionId, paneId,
   checks}` on each change, and `checks` in the snapshot's session entries:
@@ -375,7 +375,8 @@ window has as a pane, using the window's own `VerifyModel` and
   since they last passed. The task's log gets the outcome.
 - **Keep as tab.** `StateEvent` `{kind: "checks_released", sessionId, paneId,
   checks}` goes to the attaching window with the counts so far and, if a run
-  was due, `due: true` and its `root`; the window runs it.
+  was due, `due: true` and its `root`; the window runs it once the pane has
+  attached, unless a newer turn's checks got there first.
 - **`verify_run`** for such a session is answered by `cortlandd`.
 - **Lifetime.** Checks run off the event loop in their own process groups,
   killed when the session or daemon ends. The daemon doesn't idle-exit while
@@ -400,19 +401,30 @@ After each turn its changes are scanned (README, "Risky changes";
 - **With no window.** `cortlandd` scans a pane's turns while nothing is attached
   to it. A window tells it of each turn that begins (`risk_turn`), so it can
   finish one the window started; on `Attach` during a turn, `turn` in the
-  reply's `agentState` lets the window go on with it from its real start.
+  reply's `agentState` lets the window go on with it from its real start. An
+  `agent_state` event that arrives before that reply is applied after it.
 - **Against what.** The turn's snapshot, plus a baseline taken with it: HEAD's
   reflog length, the remote-tracking tips and hashes of the hooks. A file is
-  passed over as pulled only when it's identical at a fetched tip that HEAD came
-  to contain during the turn, and the turn neither committed nor pushed it.
+  taken as pulled only when it's identical at a fetched tip that HEAD came to
+  contain during the turn, and the turn neither committed nor pushed it. Pulled
+  files are scanned for keys only. This goes by git's reflogs, which the agent
+  can write, so a forged pull can still hide the other kinds of change.
 - **Who keeps them.** `cortlandd`, by session, until the session is destroyed:
   past its program's exit and, as `risk` in `HandoffState`, a takeover. A window
-  sends its panes' along and gets them back when it attaches.
+  sends its panes' along and gets them back when it attaches. A headless session
+  that ends in the agent view, or is shown there after it ended, is retained
+  like one nobody was watching while it has warnings or its last turn is still
+  being scanned. A pane's session that ends while attached is destroyed as
+  usual, and the window keeps that pane's warnings while it stays open.
 - **Rechecked** against their own snapshots after each turn and when a window
   shows them: undone ones go. A key goes only if HEAD hasn't moved since.
+  `cortlandd` runs git only in checkouts where it scanned the session's turns
+  itself (`scanned` in `HandoffState`'s `risk`), never in one that only a
+  window's `risk_warnings` name.
 - **Ignoring** is for windows only: no control-socket action, so no agent, can.
   `cortlandd` writes `$XDG_STATE_HOME/cortland/risk-ignores.json` on its host
-  and tells every window.
+  and tells every window. When it no longer has the warning (the pane's program
+  ended), the window that does writes the file and sends `risk_ignores_changed`.
 - **No secrets.** Messages, logs and files hold rules, paths, line numbers and
   hashes, never the text that matched.
 
@@ -427,14 +439,14 @@ itself. Older windows ignore the new `StateEvent`s.
 | `StateEvent` | `risk_ignores` | `ignores`: `[{id, repository, label, scope, at}]`, `error?` when the list can't be read |
 | `StateEvent` | `risk_answer` | `request`, `error?`: to the window that asked |
 | `StateEvent` | `turn_released` | `sessionId`, `paneId`, `baseline`: Keep as tab during a turn, so the window can scan it |
-| `WindowUpdate` | `risk_warnings` | `sessionId`, `paneId`, `risk`: a window's pane's. Not taken for a session `cortlandd` scans |
+| `WindowUpdate` | `risk_warnings` | `sessionId`, `paneId`, `risk`: a window's pane's. Not taken for a headless session |
 | `WindowUpdate` | `risk_turn` | `sessionId`, `turn`: `{state, startedAtMs, baseline?}`, a pane's turn that began |
 | `Attached` | | `agentState.turn`: the same, for a turn under way |
 | `WindowUpdate` | `risk_ignore` | `request`, `sessionId`, `id` (the fingerprint), `scope` (`warning`, `file`, `project`) |
 | `WindowUpdate` | `risk_unignore` | `request`, `repository`, `id` (the ignore's) |
 | `WindowUpdate` | `risk_ignores` | Asks for the list |
 | `WindowUpdate` | `risk_ignores_changed` | The window changed the list itself: read it again |
-| `WindowUpdate` | `risk_recheck` | `sessionId` |
+| `WindowUpdate` | `risk_recheck` | `sessionId`: look again, where `cortlandd` scanned it |
 
 ## Window Sync on Attach & Detach
 
@@ -1848,7 +1860,8 @@ entries (`windowToken`, `windowId`, `DaemonClient*`, `label`, `remote`,
 - `DaemonServer::onSessionExited` (`tools/daemon/daemonserver.cpp`) sends
   `Exited` to every `DaemonClient*` in `session->attachments` before destroying
   the session; an exited session is retained in the 24-hour exited list only
-  when `session->attachments` is empty.
+  when `session->attachments` is empty (or it's a headless one with risky change
+  warnings).
 - `SessionStore::reconcileOrphanSessions`
   (`src/sessionstore.cpp:SessionStore::reconcileOrphanSessions`) currently skips
   any session where `attached == true`. When attaching to a daemon that
