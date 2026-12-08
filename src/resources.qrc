@@ -27,6 +27,7 @@
         <file alias="ThemedDialog.qml">ThemedDialog.qml</file>
         <file alias="ThemedTextField.qml">ThemedTextField.qml</file>
         <file alias="ThemedTextArea.qml">ThemedTextArea.qml</file>
+        <file alias="RiskDialog.qml">RiskDialog.qml</file>
         <file alias="VerifyDialog.qml">VerifyDialog.qml</file>
         <file alias="CheckPill.qml">CheckPill.qml</file>
         <file alias="CheckSummary.qml">CheckSummary.qml</file>

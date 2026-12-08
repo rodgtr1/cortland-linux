@@ -699,9 +699,43 @@ QList<Finding> merged(const QList<Finding>& scanned, const QList<Finding>& hooks
     return out;
 }
 
-// MARK: - Ignoring
+// MARK: - JSON
 
-namespace {
+QJsonObject toJson(const Finding& f) {
+    return {{"rule", f.rule}, {"path", f.path}, {"line", f.line}, {"message", f.message}, {"fingerprint", f.fingerprint}};
+}
+
+bool fromJson(const QJsonObject& o, Finding& f) {
+    f = {o.value("rule").toString(), Category::Secret, o.value("path").toString(), o.value("line").toInt(),
+         o.value("message").toString(), o.value("fingerprint").toString()};
+    for (const Rule& r : kRules) {
+        if (f.rule != QLatin1String(r.id)) continue;
+        f.category = r.category;
+        return !f.path.isEmpty() && !f.fingerprint.isEmpty();
+    }
+    return false;
+}
+
+QJsonObject toJson(const HooksState& s) {
+    if (!s.ok) return {};
+    QJsonObject files;
+    for (auto it = s.files.begin(); it != s.files.end(); ++it) files.insert(it.key(), QString::fromLatin1(it->toHex()));
+    return {{"files", files}, {"hooksPath", QString::fromLatin1(s.hooksPath.toHex())},
+            {"configHooks", QString::fromLatin1(s.configHooks.toHex())}};
+}
+
+HooksState hooksFromJson(const QJsonObject& o) {
+    HooksState s;
+    auto bytes = [](const QJsonValue& v) { return QByteArray::fromHex(v.toString().toLatin1()); };
+    s.ok = o.value("files").isObject();
+    const QJsonObject files = o.value("files").toObject();
+    for (auto it = files.begin(); it != files.end(); ++it) s.files.insert(it.key(), bytes(it.value()));
+    s.hooksPath = bytes(o.value("hooksPath"));
+    s.configHooks = bytes(o.value("configHooks"));
+    return s;
+}
+
+// MARK: - Ignoring
 
 QString scopeName(Scope s) {
     switch (s) {
@@ -712,6 +746,17 @@ QString scopeName(Scope s) {
     Q_UNREACHABLE();
 }
 
+bool scopeFromName(const QString& name, Scope& s) {
+    for (Scope each : {Scope::Warning, Scope::File, Scope::Project}) {
+        if (scopeName(each) != name) continue;
+        s = each;
+        return true;
+    }
+    return false;
+}
+
+namespace {
+
 QJsonObject toJson(const Ignore& i) {
     QJsonObject o{{"id", i.id}, {"scope", scopeName(i.scope)}, {"rule", i.rule}, {"label", i.label}, {"at", i.at.toString(Qt::ISODate)}};
     if (i.scope != Scope::Project) o.insert("path", i.path);
@@ -721,13 +766,10 @@ QJsonObject toJson(const Ignore& i) {
 
 bool fromJson(const QJsonValue& v, Ignore& i) {
     const QJsonObject o = v.toObject();
-    const QString scope = o.value("scope").toString();
     i = {o.value("id").toString(), Scope::Warning, o.value("rule").toString(), o.value("path").toString(),
          o.value("fingerprint").toString(), o.value("label").toString(),
          QDateTime::fromString(o.value("at").toString(), Qt::ISODate)};
-    if (scope == QLatin1String("file")) i.scope = Scope::File;
-    else if (scope == QLatin1String("project")) i.scope = Scope::Project;
-    else if (scope != QLatin1String("warning")) return false;
+    if (!scopeFromName(o.value("scope").toString(), i.scope)) return false;
     return !i.id.isEmpty() && !i.rule.isEmpty() && (i.scope == Scope::Project || !i.path.isEmpty())
            && (i.scope != Scope::Warning || !i.fingerprint.isEmpty());
 }
@@ -805,6 +847,18 @@ QList<Ignore> IgnoreStore::list(const QString& repository, QString* error) const
     Ignore i;
     for (const QJsonValue& e : all.value(QDir::cleanPath(repository)).toArray())
         if (fromJson(e, i)) out << i;
+    return out;
+}
+
+QList<std::pair<QString, Ignore>> IgnoreStore::all(QString* error) const {
+    QJsonObject repositories;
+    QList<std::pair<QString, Ignore>> out;
+    if (!load(repositories, error)) return out;
+    Ignore i;
+    for (auto it = repositories.begin(); it != repositories.end(); ++it)
+        for (const QJsonValue& e : it->toArray())
+            if (fromJson(e, i)) out.append({it.key(), i});
+    std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second.at > b.second.at; });
     return out;
 }
 

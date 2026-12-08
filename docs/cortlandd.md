@@ -264,6 +264,7 @@ from the daemon.
 | `pane_read`, `wait_output`, non-hook text heuristics & `gated` screen polling | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
 | `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane | Run for headless workers ([below](#checks-for-headless-workers)) |
+| Risky change alarm (`RiskAlarm`) | Scanning: as for checks. Warnings and the ignore list: `cortlandd` | Headless turns are scanned; every session's warnings are kept ([below](#risky-change-alarm)) |
 | `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
 
 ## Control Socket Path, Ownership & Single-Instance Launch
@@ -331,8 +332,8 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 |---|---|---|---|
 | `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?}` |
 | `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
-| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released", ...}`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
-| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered", ...}` |
+| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released", ...}`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
+| `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered"\|"risk_warnings"\|"risk_ignore"\|"risk_unignore"\|"risk_ignores"\|"risk_ignores_changed"\|"risk_recheck", ...}` |
 | `ForwardRequest` | `0x24` | S → W | UTF-8 JSON: `{reqId, restricted, peerPid, callerPane?, request: <IPC JSON object>}` |
 | `ForwardResponse` | `0x25` | W → S | UTF-8 JSON: `{reqId, response: <IPC JSON object>}` |
 
@@ -385,6 +386,49 @@ window has as a pane, using the window's own `VerifyModel` and
   over. A `verify_run` waiting on the old daemon fails with `cortlandd
   upgrading`. From a daemon without these fields, `meta.headless` decides who
   owns a session and a turn under way counts from the takeover.
+
+## Risky Change Alarm
+
+After each turn its changes are scanned (README, "Risky changes";
+`src/riskscan.h` has the rules, `src/riskalarm.h` the rest, and
+`tools/daemon/daemonrisk.cpp` is `cortlandd`'s side).
+
+- **Who scans.** Whoever runs the session's checks, by the same rules, so a turn
+  is scanned once. Every turn is, a task worker's before its report too, and one
+  that changed only git hooks. `[alarm] enabled` in the `config.toml` of the
+  machine that scans turns it off.
+- **Against what.** The turn's snapshot, plus a baseline taken with it: HEAD's
+  reflog length, the remote-tracking tips and hashes of the hooks. A file is
+  passed over as pulled only when it's identical at a fetched tip that HEAD came
+  to contain during the turn, and the turn neither committed nor pushed it.
+- **Who keeps them.** `cortlandd`, by session, until the session is destroyed:
+  past its program's exit and, as `risk` in `HandoffState`, a takeover. A window
+  sends its panes' along and gets them back when it attaches.
+- **Rechecked** against their own snapshots after each turn and when a window
+  shows them: undone ones go. A key goes only if HEAD hasn't moved since.
+- **Ignoring** is for windows only: no control-socket action, so no agent, can.
+  `cortlandd` writes `$XDG_STATE_HOME/cortland/risk-ignores.json` on its host
+  and tells every window.
+- **No secrets.** Messages, logs and files hold rules, paths, line numbers and
+  hashes, never the text that matched.
+
+A window uses all this only when the `WindowAttachAck` `capabilities` include
+`risk_alarm`; otherwise it scans its own panes and keeps their warnings to
+itself. Older windows ignore the new `StateEvent`s.
+
+| Message | Kind | Fields |
+|---|---|---|
+| Snapshot session entry | | `risk`: `{warnings, turn, hooks?, off?}` (absent: nothing known). A warning is `{rule, path, line, message, fingerprint, root, repository, commit, head, headMoves, ignored?}`; `turn` is the last turn's snapshot; `off`: the alarm is off on this host |
+| `StateEvent` | `risk_warnings` | `sessionId`, `paneId`, `risk`: replaces what was known |
+| `StateEvent` | `risk_ignores` | `ignores`: `[{id, repository, label, scope, at}]`, `error?` when the list can't be read |
+| `StateEvent` | `risk_answer` | `request`, `error?`: to the window that asked |
+| `StateEvent` | `turn_released` | `sessionId`, `paneId`, `baseline`: Keep as tab during a turn, so the window can scan it |
+| `WindowUpdate` | `risk_warnings` | `sessionId`, `paneId`, `risk`: a window's pane's. Not taken for a session `cortlandd` scans |
+| `WindowUpdate` | `risk_ignore` | `request`, `sessionId`, `id` (the fingerprint), `scope` (`warning`, `file`, `project`) |
+| `WindowUpdate` | `risk_unignore` | `request`, `repository`, `id` (the ignore's) |
+| `WindowUpdate` | `risk_ignores` | Asks for the list |
+| `WindowUpdate` | `risk_ignores_changed` | The window changed the list itself: read it again |
+| `WindowUpdate` | `risk_recheck` | `sessionId` |
 
 ## Window Sync on Attach & Detach
 

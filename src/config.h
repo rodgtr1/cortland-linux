@@ -117,6 +117,8 @@ public:
     // sandboxed pane's workspace need no review. allow_network: sandboxed
     // panes keep the network. extra_rw / extra_ro: more paths to mount.
     bool sandboxEnabled() const { return flag("sandbox", "enabled", false); }
+    // [alarm] enabled: warn about risky changes in an agent's turn (riskalarm.h).
+    bool alarmEnabled() const { return flag("alarm", "enabled", true); }
     // [tasks] headless_workers: task workers start with no pane (Agents inbox).
     bool headlessWorkers() const { return flag("tasks", "headless_workers", false); }
     bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }

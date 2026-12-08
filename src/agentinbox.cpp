@@ -27,6 +27,8 @@ Bucket withChecks(Bucket b, const QString& checksState, bool beingFixed) {
     return b;
 }
 
+Bucket withRisk(Bucket b, bool counts) { return counts && (b == Done || b == Quiet) ? Failed : b; }
+
 QString bucketName(Bucket b) {
     switch (b) {
     case Asking: return QStringLiteral("asking");

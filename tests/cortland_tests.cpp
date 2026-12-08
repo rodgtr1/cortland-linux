@@ -5571,6 +5571,59 @@ private slots:
         QCOMPARE(withChecks(Asking, "failed", false), Asking);
     }
 
+    // A stopped agent with a risky change needs you, unless it's only a
+    // weakened test; one at work keeps its place. All of them say so.
+    void inboxSortsByRiskyChanges() {
+        Automation automation;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        auto session = [&](const QString& pane, const QString& state, int secondsAgo) {
+            return QJsonObject{{"paneId", pane}, {"state", state}, {"changedAtMs", nowMs - secondsAgo * 1000},
+                               {"headless", true}, {"meta", QJsonObject{{"paneId", pane}, {"headless", true}}}};
+        };
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", session("plain", "done", 90)},
+                                                                 {"s2", session("risky", "done", 30)},
+                                                                 {"s3", session("busy", "working", 60)}}}});
+        auto order = [&] {
+            QStringList out;
+            for (const QVariant& v : automation.agentInbox()) out << v.toMap().value("paneId").toString();
+            return out;
+        };
+        auto row = [&](const QString& pane) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId") == pane) return v.toMap();
+            return QVariantMap();
+        };
+        const QStringList before = order();
+        QVERIFY(before.indexOf("plain") < before.indexOf("risky"));
+        QVERIFY(!row("risky").contains("risk"));
+
+        QHash<QString, QVariantMap> risks;
+        automation.setRiskSummary([&](const QString& pane) { return risks.value(pane); });
+        // Only a weakened test.
+        risks["risky"] = {{"text", "test deleted: a.test.ts"}, {"more", 0}, {"counts", false}};
+        QCOMPARE(order(), before);
+        QCOMPARE(automation.inboxNeedsYou(), 0);
+        QCOMPARE(row("risky").value("risk").toString(), QString("test deleted: a.test.ts"));
+        QCOMPARE(row("risky").value("riskMore").toString(), QString());
+        // Anything else.
+        risks["risky"] = {{"text", "possible Stripe key in pay.ts:14"}, {"more", 2}, {"counts", true}};
+        QCOMPARE(order().first(), QString("risky"));
+        QCOMPARE(automation.inboxNeedsYou(), 1);
+        QCOMPARE(row("risky").value("bucketName").toString(), QString("failed"));
+        QVERIFY(row("risky").value("status").toString().startsWith("Done"));
+        QCOMPARE(row("risky").value("riskMore").toString(), QString("+2 more"));
+        // At work: the line, in its place.
+        risks = {{"busy", {{"text", "git hook added: pre-commit"}, {"more", 0}, {"counts", true}}}};
+        QCOMPARE(order(), before);
+        QCOMPARE(automation.inboxNeedsYou(), 0);
+        QVERIFY(row("busy").contains("risk"));
+        using namespace agentinbox;
+        QCOMPARE(withRisk(Asking, true), Asking);
+        QCOMPARE(withRisk(Approval, true), Approval);
+        QCOMPARE(withRisk(Quiet, true), Failed);
+        QCOMPARE(withRisk(Done, false), Done);
+    }
+
     // A row carries its agent's usage for the panel: model and cost, turns,
     // and how full its context window is (the bar and its tooltip), from the
     // snapshot's telemetry and from live telemetry events, by pane id.

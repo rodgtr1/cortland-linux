@@ -39,6 +39,7 @@
 #include "workspacebackend.h"
 #include "palette.h"
 #include "reviewcomments.h"
+#include "riskcenter.h"
 #include "riskscan.h"
 #include "searchmodel.h"
 #include "sshhosts.h"
@@ -430,6 +431,49 @@ QStringList riskRules(const QList<turns::Change>& changes) {
 // Keys put together here, so this file holds nothing that looks like one.
 QString fakeKey(const char* prefix, int length, char fill = 'a') { return QLatin1String(prefix) + QString(length, QLatin1Char(fill)); }
 QString pemHeader(const char* type) { return QString(5, '-') + "BEGIN " + type + "PRIVATE " + "KEY" + QString(5, '-'); }
+
+// A window's risky change alarm, with no cortlandd, and an agent in one pane.
+struct RiskRig {
+    Repo repo;
+    QTemporaryDir state;
+    QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    bool scans = true;
+    QList<QJsonObject> sent;  // what it would tell cortlandd
+    TurnCoordinator turns;
+    RiskCenter center{nullptr, state.filePath("ignores.json")};
+
+    RiskRig() {
+        repo.write("a.txt", "one\n");
+        repo.commitAll("init");
+        center.setEnvironment({[this](const QJsonObject& o) {
+                                   sent << o;
+                                   return o.value("kind").toString() == QLatin1String("risk_warnings");
+                               },
+                               [](const QString&) { return QStringLiteral("s1"); },
+                               [this](const QString&) { return scans; }, false});
+        turns.setScans([this](const QString&) { return scans && center.enabled(); });
+        QObject::connect(&turns, &TurnCoordinator::turnScanned, &center, &RiskCenter::turnScanned);
+    }
+    void turn(const std::function<void()>& work, turns::AgentState end = turns::AgentState::Done) {
+        turns.agentStateChanged(pane, turns::AgentState::Working, true, repo.path);
+        turns.waitForSnapshots();
+        work();
+        QSignalSpy scanned(&turns, &TurnCoordinator::turnScanned);
+        turns.agentStateChanged(pane, end, true, repo.path);
+        QVERIFY(QTest::qWaitFor([&] { return scanned.size() == 1; }, 15000));
+    }
+    // Long enough for the older warnings to be looked at again.
+    void settle() { QTest::qWait(700); }
+    void alarmForget() {
+        settle();
+        center.paneClosed(pane);
+    }
+    QStringList messages() const {
+        QStringList out;
+        for (const QVariant& v : center.warnings(pane)) out << v.toMap().value("message").toString();
+        return out;
+    }
+};
 
 }  // namespace
 
@@ -6499,6 +6543,300 @@ max_auto_rounds = 3
         QCOMPARE(risk::IgnoreStore().path(), state.filePath("cortland/risk-ignores.json"));
         qputenv("XDG_STATE_HOME", "relative");
         QVERIFY(risk::IgnoreStore::defaultPath().startsWith(QDir::homePath() + '/'));
+    }
+
+    // MARK: - The risky change alarm
+
+    void alarmWarnsUntilUndone() {
+        RiskRig rig;
+        // An ordinary turn shows nothing.
+        rig.turn([&] { rig.repo.write("a.txt", "two\n"); });
+        QCOMPARE(rig.messages(), QStringList());
+        QVERIFY(rig.center.summary(rig.pane).isEmpty());
+
+        const QString key = fakeKey("sk_live_", 24);
+        rig.turn([&] { rig.repo.write("src/pay.ts", "a\nconst k = \"" + key.toUtf8() + "\"\n"); });
+        QCOMPARE(rig.messages(), QStringList{"possible Stripe key in pay.ts:2"});
+        const QVariantMap w = rig.center.warnings(rig.pane).first().toMap();
+        QCOMPARE(w.value("path").toString(), rig.repo.file("src/pay.ts"));
+        QVERIFY(w.value("showsChange").toBool() && w.value("lastTurn").toBool() && w.value("counts").toBool());
+        // Nothing sent to cortlandd holds it.
+        QVERIFY(!rig.sent.isEmpty());
+        for (const QJsonObject& o : std::as_const(rig.sent)) QVERIFY(!QJsonDocument(o).toJson().contains(key.mid(8).toUtf8()));
+
+        // Later turns, and the user's own edits between turns, which aren't blamed.
+        rig.repo.write(".github/workflows/ci.yml", "on: push\n");
+        rig.turn([&] { rig.repo.write("a.txt", "three\n"); });
+        rig.turn([] {});
+        QCOMPARE(rig.messages(), QStringList{"possible Stripe key in pay.ts:2"});
+        QVERIFY(!rig.center.warnings(rig.pane).first().toMap().value("lastTurn").toBool());
+        // Moved: the same warning, at its new line.
+        rig.turn([&] { rig.repo.write("src/pay.ts", "a\nb\nconst k = \"" + key.toUtf8() + "\"\n"); });
+        QTRY_COMPARE(rig.messages(), QStringList{"possible Stripe key in pay.ts:3"});
+        // Undone without ever being committed.
+        rig.turn([&] { rig.repo.remove("src/pay.ts"); });
+        QTRY_COMPARE(rig.messages(), QStringList());
+    }
+
+    void alarmKeepsAKeyThatMayBeCommitted_data() {
+        QTest::addColumn<bool>("putBack");
+        QTest::newRow("committed") << false;
+        QTest::newRow("committed, and HEAD put back") << true;
+    }
+    void alarmKeepsAKeyThatMayBeCommitted() {
+        QFETCH(bool, putBack);
+        RiskRig rig;
+        const QString before = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        rig.turn([&] { rig.repo.write("k.txt", fakeKey("xoxb-", 20).toUtf8()); });
+        QCOMPARE(rig.messages().size(), 1);
+        rig.repo.commitAll("oops");
+        if (putBack) rig.repo.git({"reset", "-q", "--hard", before});
+        rig.turn([&] { rig.repo.remove("k.txt"); });
+        rig.settle();
+        QCOMPARE(rig.messages(), QStringList{"possible Slack token in k.txt:1"});
+        // Other warnings do clear once HEAD has moved.
+        rig.turn([&] { rig.repo.write("Jenkinsfile", "x\n"); });
+        QCOMPARE(rig.messages().size(), 2);
+        rig.repo.commitAll("ci");
+        rig.turn([&] { rig.repo.remove("Jenkinsfile"); });
+        QTRY_COMPARE(rig.messages().size(), 1);
+    }
+
+    void alarmFollowsAFileThatKeepsChanging() {
+        RiskRig rig;
+        auto fingerprint = [&] { return rig.center.warnings(rig.pane).first().toMap().value("id").toString(); };
+        rig.turn([&] { rig.repo.write(".gitlab-ci.yml", "one\n"); });
+        const QString first = fingerprint();
+        rig.turn([&] { rig.repo.write(".gitlab-ci.yml", "two\n"); });
+        rig.settle();
+        QCOMPARE(rig.messages(), QStringList{"CI file added: .gitlab-ci.yml"});  // one, as the first turn's
+        QVERIFY(fingerprint() != first);
+        // The snapshot is gone: kept, though the file is as it was.
+        for (const QString& ref : rig.repo.snapshotRefs()) rig.repo.git({"update-ref", "-d", ref});
+        rig.repo.git({"reflog", "expire", "--expire=now", "--all"});
+        rig.repo.git({"gc", "-q", "--prune=now"});
+        rig.repo.remove(".gitlab-ci.yml");
+        rig.center.recheck(rig.pane);
+        rig.settle();
+        QCOMPARE(rig.messages().size(), 1);
+    }
+
+    // A turn that changed hooks but no files is scanned, and starts nothing else.
+    void alarmScansHooksOnlyTurns() {
+        RiskRig rig;
+        QSignalSpy shown(&rig.turns, &TurnCoordinator::turnFinishedWithChanges);
+        rig.turn([&] { rig.repo.write(".git/hooks/pre-commit", "#!/bin/sh\n"); });
+        QCOMPARE(rig.messages(), QStringList{"git hook added: pre-commit"});
+        QVERIFY(!rig.center.warnings(rig.pane).first().toMap().value("showsChange").toBool());
+        rig.turn([&] { rig.repo.git({"config", "core.hooksPath", "elsewhere"}); });
+        QCOMPARE(rig.messages().size(), 2);
+        QCOMPARE(shown.size(), 0);
+        rig.turn([&] {
+            rig.repo.remove(".git/hooks/pre-commit");
+            rig.repo.git({"config", "--unset", "core.hooksPath"});
+        });
+        QTRY_COMPARE(rig.messages(), QStringList());
+        QCOMPARE(shown.size(), 0);
+    }
+
+    // One that ends with its program, not with done.
+    void alarmScansATurnItsProgramEnded() {
+        RiskRig rig;
+        QSignalSpy shown(&rig.turns, &TurnCoordinator::turnFinishedWithChanges);
+        rig.turn([&] { rig.repo.write("Jenkinsfile", "x\n"); }, AgentState::Idle);
+        QCOMPARE(rig.messages().size(), 1);
+        QCOMPARE(shown.size(), 0);
+    }
+
+    void alarmScansOnlyWhatsItsOwn() {
+        RiskRig rig;
+        rig.scans = false;  // cortlandd's
+        rig.turns.agentStateChanged(rig.pane, AgentState::Working, true, rig.repo.path);
+        rig.turns.waitForSnapshots();
+        rig.repo.write("Jenkinsfile", "x\n");
+        QSignalSpy scanned(&rig.turns, &TurnCoordinator::turnScanned), checked(&rig.turns, &TurnCoordinator::turnChecked);
+        rig.turns.agentStateChanged(rig.pane, AgentState::Done, true, rig.repo.path);
+        QTRY_COMPARE(checked.size(), 1);
+        QCOMPARE(scanned.size(), 0);
+        // Switched off.
+        rig.scans = true;
+        rig.turn([&] { rig.repo.write("Jenkinsfile", "y\n"); });
+        QCOMPARE(rig.messages().size(), 1);
+        rig.center.setEnabled(false);
+        QCOMPARE(rig.messages().size(), 0);
+        QVERIFY(rig.center.summary(rig.pane).isEmpty());
+        rig.turns.agentStateChanged(rig.pane, AgentState::Working, true, rig.repo.path);
+        rig.turns.waitForSnapshots();
+        rig.repo.write(".circleci/config.yml", "x\n");
+        rig.turns.agentStateChanged(rig.pane, AgentState::Done, true, rig.repo.path);
+        QTRY_COMPARE(checked.size(), 3);
+        rig.center.setEnabled(true);
+        QCOMPARE(rig.messages().size(), 1);
+    }
+
+    // What a turn pulled isn't the agent's doing; what it pushed is.
+    void alarmTellsPulledFromPushed() {
+        RiskRig rig;
+        QTemporaryDir other;
+        const QString origin = other.filePath("o.git"), clone = other.filePath("clone");
+        rig.repo.git({"init", "-q", "--bare", "-b", "main", origin});
+        rig.repo.git({"config", "pull.rebase", "false"});
+        for (const auto& [k, v] : {std::pair{"user.name", "T"}, {"user.email", "t@e.x"}}) rig.repo.git({"config", k, v});
+        rig.repo.write("Jenkinsfile", "base\n");
+        rig.repo.write("tests/old.test.ts", "expect(1).toBe(1)\n");
+        rig.repo.commitAll("base");
+        rig.repo.git({"remote", "add", "origin", origin});
+        rig.repo.git({"push", "-q", "-u", "origin", "main"});
+        rig.repo.git({"clone", "-q", origin, clone});
+        auto upstream = [&](const QString& file, const QByteArray& text) {
+            const QString path = clone + '/' + file;
+            QDir().mkpath(QFileInfo(path).path());
+            if (text.isEmpty()) QFile::remove(path);
+            else WorktreeRig::write(path, text);
+            Repo::gitIn(clone, {"add", "-A"});
+            Repo::gitIn(clone, {"commit", "-qm", "upstream"});
+            Repo::gitIn(clone, {"pull", "-q", "--no-rebase", "--no-edit"});
+            Repo::gitIn(clone, {"push", "-q"});
+        };
+        auto pull = [&] { rig.repo.git({"pull", "-q", "--no-edit"}); };
+
+        // Fast forward, with a deleted test; then a merge.
+        upstream("Jenkinsfile", "theirs\n");
+        upstream("tests/old.test.ts", {});
+        rig.turn(pull);
+        QCOMPARE(rig.repo.read("Jenkinsfile"), QByteArray("theirs\n"));
+        QCOMPARE(rig.messages(), QStringList());
+        upstream(".circleci/config.yml", "theirs\n");
+        rig.turn([&] {
+            rig.repo.write("mine.txt", "mine\n");
+            rig.repo.commitAll("mine");
+            pull();
+        });
+        QCOMPARE(rig.messages(), QStringList());
+        // Fetched before the turn and merged in it.
+        upstream("Jenkinsfile", "theirs 2\n");
+        rig.repo.git({"fetch", "-q"});
+        rig.turn([&] { rig.repo.git({"merge", "-q", "--no-edit", "origin/main"}); });
+        QCOMPARE(rig.repo.read("Jenkinsfile"), QByteArray("theirs 2\n"));
+        QCOMPARE(rig.messages(), QStringList());
+        // Pulled, then edited.
+        upstream("Jenkinsfile", "theirs 3\n");
+        rig.turn([&] { pull(); rig.repo.write("Jenkinsfile", "edited\n"); });
+        QCOMPARE(rig.messages(), QStringList{"CI file changed: Jenkinsfile"});
+        rig.turn([&] { rig.repo.git({"checkout", "-q", "."}); });
+        rig.settle();
+        rig.alarmForget();
+
+        // An old branch with the same content, not merged here.
+        rig.repo.git({"push", "-q", "origin", "main"});
+        Repo::gitIn(clone, {"pull", "-q"});
+        Repo::gitIn(clone, {"checkout", "-qb", "side"});
+        WorktreeRig::write(clone + "/.gitlab-ci.yml", "same\n");
+        Repo::gitIn(clone, {"add", "-A"});
+        Repo::gitIn(clone, {"commit", "-qm", "side"});
+        Repo::gitIn(clone, {"push", "-q", "origin", "side"});
+        rig.repo.git({"fetch", "-q"});
+        rig.turn([&] { rig.repo.write(".gitlab-ci.yml", "same\n"); rig.repo.commitAll("mine"); });
+        QCOMPARE(rig.messages(), QStringList{"CI file added: .gitlab-ci.yml"});
+        rig.alarmForget();
+
+        // Committed and pushed by the turn itself.
+        rig.turn([&] {
+            rig.repo.write("pushed.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.commitAll("leak");
+            rig.repo.git({"push", "-q", "origin", "main"});
+        });
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in pushed.txt:1"});
+        rig.alarmForget();
+
+        // Pushed as a pull request, squashed there, and pulled back.
+        rig.turn([&] {
+            rig.repo.git({"checkout", "-qb", "pr"});
+            rig.repo.write("squashed.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.commitAll("leak");
+            rig.repo.git({"push", "-q", "origin", "pr"});
+            Repo::gitIn(clone, {"checkout", "-q", "main"});
+            Repo::gitIn(clone, {"pull", "-q"});
+            Repo::gitIn(clone, {"merge", "-q", "--squash", "origin/pr"});
+            Repo::gitIn(clone, {"commit", "-qm", "squashed"});
+            Repo::gitIn(clone, {"push", "-q", "origin", "main"});
+            rig.repo.git({"checkout", "-q", "main"});
+            pull();
+        });
+        QVERIFY(rig.repo.exists("squashed.txt"));
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in squashed.txt:1"});
+        rig.alarmForget();
+
+        // Or merged there: the pulled tip has the turn's own commit in it.
+        rig.turn([&] {
+            rig.repo.git({"checkout", "-qb", "pr2"});
+            rig.repo.write("merged.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.commitAll("leak");
+            rig.repo.git({"push", "-q", "origin", "pr2"});
+            Repo::gitIn(clone, {"pull", "-q"});
+            Repo::gitIn(clone, {"merge", "-q", "--no-ff", "--no-edit", "origin/pr2"});
+            Repo::gitIn(clone, {"push", "-q", "origin", "main"});
+            rig.repo.git({"checkout", "-q", "main"});
+            pull();
+        });
+        QVERIFY(rig.repo.exists("merged.txt"));
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in merged.txt:1"});
+    }
+
+    // With no cortlandd: the three choices, undoing one, and a store that fails.
+    void alarmIgnoresAndUndoes() {
+        RiskRig rig;
+        QSignalSpy done(&rig.center, &RiskCenter::ignoreDone);
+        const QString key = fakeKey("AKIA", 16, 'Z');
+        rig.turn([&] {
+            rig.repo.write("a/one.txt", key.toUtf8() + "\n" + fakeKey("AKIA", 16, 'Q').toUtf8() + "\n");
+            rig.repo.write("b/two.txt", key.toUtf8());
+            rig.repo.write("a.test.ts", "it.only('x', f)\n");
+        });
+        QCOMPARE(rig.messages().size(), 4);
+        // Most serious first, and weakened tests last.
+        QCOMPARE(rig.messages().last(), QString("only some tests run in a.test.ts:1"));
+        QCOMPARE(rig.center.summary(rig.pane), (QVariantMap{{"text", "possible AWS key in one.txt:1"}, {"more", 3}, {"counts", true}}));
+        auto ignoreFirst = [&](const char* scope) {
+            rig.center.ignore(rig.pane, rig.center.warnings(rig.pane).first().toMap().value("id").toString(), scope);
+            return done.takeLast().at(1).toString();
+        };
+        QCOMPARE(ignoreFirst("warning"), QString());
+        QCOMPARE(rig.messages().size(), 3);
+        QCOMPARE(rig.messages().first(), QString("possible AWS key in one.txt:2"));
+        QCOMPARE(ignoreFirst("file"), QString());
+        QCOMPARE(rig.messages(), (QStringList{"possible AWS key in two.txt:1", "only some tests run in a.test.ts:1"}));
+        QCOMPARE(ignoreFirst("project"), QString());
+        QCOMPARE(rig.messages(), QStringList{"only some tests run in a.test.ts:1"});
+        QVERIFY(!rig.center.summary(rig.pane).value("counts").toBool());
+
+        // In Preferences, newest first; removing one brings its warning back.
+        QCOMPARE(rig.center.ignored().size(), 3);
+        QCOMPARE(rig.center.ignored().first().toMap().value("project").toString(), QFileInfo(rig.repo.path).fileName());
+        for (const QVariant& v : rig.center.ignored()) {
+            const QVariantMap i = v.toMap();
+            QVERIFY(!i.value("date").toString().isEmpty());
+            if (i.value("label").toString().contains("in this project")) rig.center.removeIgnored(i.value("repository").toString(), i.value("id").toString());
+        }
+        QCOMPARE(rig.center.ignored().size(), 2);
+        QCOMPARE(rig.messages().size(), 2);
+
+        // A damaged store: everything warns, ignoring fails and says why.
+        QFile store(rig.state.filePath("ignores.json"));
+        QVERIFY(store.open(QIODevice::ReadOnly));
+        QVERIFY(!store.readAll().contains(key.toUtf8()));
+        store.close();
+        QVERIFY(store.open(QIODevice::WriteOnly));
+        store.write("{ broken");
+        store.close();
+        QVERIFY(ignoreFirst("warning").contains("couldn't read"));
+        QCOMPARE(rig.messages().size(), 2);
+        rig.center.refreshIgnored();
+        QVERIFY(rig.center.ignored().isEmpty());
+        QVERIFY(rig.center.ignoredError().contains("couldn't read"));
+        // A warning that isn't there any more.
+        rig.center.ignore(rig.pane, "gone", "warning");
+        QVERIFY(!done.takeLast().at(1).toString().isEmpty());
     }
 };
 

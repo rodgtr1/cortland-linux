@@ -136,6 +136,10 @@ public:
     // Whether the attached cortlandd runs headless sessions' checks (an older
     // one doesn't: the window then does for the one in the agent view).
     void setDaemonRunsChecks(std::function<bool()> answer) { m_daemonRunsChecks = std::move(answer); }
+    // The risky change alarm's warnings for a row (RiskCenter::summary).
+    void setRiskSummary(std::function<QVariantMap(const QString& paneId)> summary) { m_riskSummary = std::move(summary); }
+    // A headless session's id in cortlandd, or empty.
+    QString headlessSession(const QString& paneId) const { return m_headless.value(paneId).sessionId; }
     // cortlandd, not this window, snapshots and checks this pane's turns: a
     // headless session shown in the agent view.
     bool checksElsewhere(const QString& paneId) const {
@@ -211,6 +215,9 @@ signals:
     // A headless session became a pane here: its checks, as
     // VerifyModel::savePane gives them, are this window's now.
     void checksReleased(const QString& paneId, const QVariantMap& checks);
+    // A headless session became a pane here with a turn under way: what that
+    // turn is scanned against (TurnCoordinator::saveBaseline).
+    void turnReleased(const QString& paneId, const QJsonObject& baseline);
     void agentViewPaneChanged();
     void agentStatesChanged();
     void agentRowsChanged();
@@ -350,6 +357,7 @@ private:
     // Headless sessions opened in a pane here, and when.
     QHash<QString, QDateTime> m_fromHeadless;
     std::function<bool()> m_daemonRunsChecks;
+    std::function<QVariantMap(const QString&)> m_riskSummary;
     QHash<QString, Headless> m_headless;
     QStringList m_headlessOrder;
     void applyHeadlessAgentState(Headless& h, const QJsonObject& agentState);

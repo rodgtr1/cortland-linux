@@ -1510,6 +1510,7 @@ QJsonObject DaemonServer::serializeHandoffState() const {
     }
     obj[QStringLiteral("outbox")] = outbox;
     if (const QJsonObject checks = serializeChecks(); !checks.isEmpty()) obj[QStringLiteral("checks")] = checks;
+    if (const QJsonObject risk = serializeRisk(); !risk.isEmpty()) obj[QStringLiteral("risk")] = risk;
     if (!m_windowEnv.isEmpty()) obj[QStringLiteral("windowEnv")] = QJsonArray::fromStringList(m_windowEnv);
     // Step 4b: daemon-owned window state that must survive --takeover.
     if (!m_remoteApprovalMode.isEmpty()) obj[QStringLiteral("remoteApprovalMode")] = m_remoteApprovalMode;

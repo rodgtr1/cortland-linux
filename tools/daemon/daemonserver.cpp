@@ -7,6 +7,8 @@
 #include "panelaunch.h"
 #include "panenames.h"
 #include "ptyprocess.h"
+#include "riskalarm.h"
+#include "turncoordinator.h"
 #include "verify.h"
 
 #include <QDateTime>
@@ -856,6 +858,7 @@ bool DaemonServer::takeoverAndListen() {
 
     applyHandoffState(stagedHandoffState);
     reloadOpenTasksFromSessions();
+    restoreRisk(stagedHandoffState.value(QStringLiteral("risk")).toObject());
     restoreChecks(stagedHandoffState.value(QStringLiteral("checks")).toObject());
     pruneExitedSessions();
     scheduleExitedPrune();
@@ -1283,6 +1286,17 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) {
         session->meta.remove(QStringLiteral("headless"));
         if (std::exchange(session->paneless, false)) {
+            // A turn under way ends in the window, which scans it.
+            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_turns) {
+                if (const QJsonObject baseline = m_turns->saveBaseline(session->paneId()); !baseline.isEmpty()) {
+                    w->client->sendJson(FrameType::StateEvent, {
+                        {QStringLiteral("kind"), QStringLiteral("turn_released")},
+                        {QStringLiteral("sessionId"), session->id},
+                        {QStringLiteral("paneId"), session->paneId()},
+                        {QStringLiteral("baseline"), baseline},
+                    });
+                }
+            }
             // Its checks are the window's from here on.
             if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
                 const QVariantMap saved = m_verify->savePane(session->paneId());
@@ -1770,6 +1784,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     const QString pid = s->paneId();
     dropChecks(s, true);
     m_checks.remove(pid);
+    if (m_risk) m_risk->forget(sid);
     resolveStatusWaiters(sid, {}, true);
     resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);

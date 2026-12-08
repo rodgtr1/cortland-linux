@@ -42,6 +42,9 @@ HEADERS += \
     ../src/gitdiff.h \
     ../src/reviewcomments.h \
     ../src/editor/editortext.h \
+    ../src/riskalarm.h \
+    ../src/riskcenter.h \
+    ../src/riskscan.h \
     ../src/sandbox.h \
     ../src/sessionstore.h \
     ../src/agenthooks.h \
@@ -89,6 +92,9 @@ SOURCES += \
     ../src/gitdiff.cpp \
     ../src/reviewcomments.cpp \
     ../src/editor/editortext.cpp \
+    ../src/riskalarm.cpp \
+    ../src/riskcenter.cpp \
+    ../src/riskscan.cpp \
     ../src/sandbox.cpp \
     ../src/sessionstore.cpp \
     ../src/agenthooks.cpp \
@@ -106,5 +112,6 @@ SOURCES += \
     ../tools/daemon/daemoncontrol.cpp \
     ../tools/daemon/daemontasks.cpp \
     ../tools/daemon/daemonchecks.cpp \
+    ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
     ../tools/daemon/headlessvt.cpp

@@ -272,6 +272,12 @@ auto_send = false
 headless_auto_send = true
 max_auto_rounds = 2
 
+[alarm]
+# enabled: look through what each agent turn changed for leaked keys, edited git
+# hooks and CI files, new install scripts and weakened tests, and say so on the
+# agent's row in the Agents panel. It only warns. A project can't change this.
+enabled = true
+
 [approval]
 # mode: "ask" | "auto" | "review" | "bypass". See the Mac README; applies to
 #   the next agent started in a pane.

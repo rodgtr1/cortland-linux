@@ -29,6 +29,8 @@ HEADERS += \
     ../src/gitwatch.h \
     ../src/mergeconflicts.h \
     ../src/reviewcomments.h \
+    ../src/riskalarm.h \
+    ../src/riskcenter.h \
     ../src/riskscan.h \
     ../src/turnsnapshots.h \
     ../src/turncoordinator.h \
@@ -58,6 +60,8 @@ SOURCES += \
     ../src/gitwatch.cpp \
     ../src/mergeconflicts.cpp \
     ../src/reviewcomments.cpp \
+    ../src/riskalarm.cpp \
+    ../src/riskcenter.cpp \
     ../src/riskscan.cpp \
     ../src/turnsnapshots.cpp \
     ../src/turncoordinator.cpp \

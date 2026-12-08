@@ -42,6 +42,11 @@ struct RuleInfo {
 // Every rule, in the table's order.
 QList<RuleInfo> rules();
 
+// For cortlandd and the window to tell each other. False for one that isn't
+// a finding of a rule this version knows.
+QJsonObject toJson(const Finding& f);
+bool fromJson(const QJsonObject& o, Finding& f);
+
 struct Options {
     // Whether a file's current content was pulled (it's already on a
     // remote-tracking branch), so the agent didn't write it: it's skipped.
@@ -68,6 +73,8 @@ struct HooksState {
     QByteArray hooksPath;    // core.hooksPath's values, hashed
     QByteArray configHooks;  // hook.<name>.* (hooks set in git config), hashed
 };
+QJsonObject toJson(const HooksState& s);
+HooksState hooksFromJson(const QJsonObject& o);
 // Reads only. Blocks on git: call it off the GUI thread.
 HooksState captureHooks(const QString& root, const git::Runner& runner = git::runGit);
 // What changed between the start of a turn and its end.
@@ -95,6 +102,10 @@ struct Ignore {
     bool operator==(const Ignore&) const = default;
 };
 
+// Scope's name in the store and in messages ("warning", "file", "project").
+QString scopeName(Scope s);
+bool scopeFromName(const QString& name, Scope& s);
+
 // What the user chose to ignore, by main repository (verify::mainRepository),
 // so worktrees share it. Kept outside the project, where no file in it can
 // silence the alarm. A file that can't be read ignores nothing, and is left
@@ -112,6 +123,8 @@ public:
     bool add(const QString& repository, const Finding& finding, Scope scope, QString* error = nullptr, Ignore* added = nullptr);
     bool remove(const QString& repository, const QString& id, QString* error = nullptr);
     QList<Ignore> list(const QString& repository, QString* error = nullptr) const;
+    // Every repository's, newest first.
+    QList<std::pair<QString, Ignore>> all(QString* error = nullptr) const;
     // The findings that aren't ignored.
     QList<Finding> filter(const QString& repository, const QList<Finding>& findings, QString* error = nullptr) const;
 

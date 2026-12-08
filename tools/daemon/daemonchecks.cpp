@@ -74,6 +74,7 @@ void DaemonServer::initChecks() {
         updateIdleTimer();
     });
     connect(m_verify, &VerifyModel::changed, this, &DaemonServer::updateChecks);
+    initRisk();
 }
 
 bool DaemonServer::ownsChecks(const DaemonSession* s) const {
