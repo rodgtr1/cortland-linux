@@ -238,7 +238,7 @@ public:
         bool headless = false;
         // The environment commands run in ("KEY=VALUE"); this process's when
         // unset or empty.
-        std::function<QStringList()> commandEnvironment;
+        std::function<QStringList()> commandEnvironment = {};
     };
 
     explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
