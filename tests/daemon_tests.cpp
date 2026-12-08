@@ -6265,6 +6265,11 @@ while True:
         env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QString());
         env.insert(QStringLiteral("CORTLAND_CONFIG_FILE"), cfgPath);
         env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runDir);
+        // Its own home: a starting window points the installed bar widget at itself.
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(home));
+        env.insert(QStringLiteral("HOME"), home);
+        for (const char* xdg : {"XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"}) env.remove(QString::fromLatin1(xdg));
 
         // 1. Launch remote window #1 with a shell running a marker + sleep.
         QProcess win1;
