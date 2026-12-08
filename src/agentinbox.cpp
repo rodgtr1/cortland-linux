@@ -19,6 +19,14 @@ Bucket bucketFor(const QString& state, bool approvalWaiting, bool commandFailed,
     return Quiet;
 }
 
+Bucket withChecks(Bucket b, const QString& checksState, bool beingFixed) {
+    if (b != Done && b != Quiet) return b;
+    if (checksState == QLatin1String("approval")) return Approval;
+    if (checksState == QLatin1String("error")) return Failed;
+    if (checksState == QLatin1String("failed") && !beingFixed) return Failed;
+    return b;
+}
+
 QString bucketName(Bucket b) {
     switch (b) {
     case Asking: return QStringLiteral("asking");
@@ -127,7 +135,8 @@ int needsYou(const QVariantList& rows) {
         const int b = row.value(QStringLiteral("bucket")).toInt();
         // One held by an edit waiting for review counts through that edit.
         if (row.value(QStringLiteral("approvalWaiting")).toBool()) return false;
-        return b == Asking || b == Failed;
+        return b == Asking || b == Failed ||
+               (b == Approval && row.value(QStringLiteral("checks")).toString() == QLatin1String("approval"));
     }));
 }
 

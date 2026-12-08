@@ -5515,6 +5515,62 @@ private slots:
         QVERIFY(released.first().at(1).toMap().value("due").toBool());
     }
 
+    // Checks nobody is fixing put a stopped worker among those that need you.
+    void inboxSortsByHeadlessChecks() {
+        Automation automation;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        auto session = [&](const QString& pane, int secondsAgo) {
+            return QJsonObject{{"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs - secondsAgo * 1000},
+                               {"headless", true}, {"meta", QJsonObject{{"paneId", pane}, {"headless", true}}}};
+        };
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", session("passing", 90)},
+                                                                 {"s2", session("other", 60)},
+                                                                 {"s3", session("worker", 30)}}}});
+        auto checks = [&](const QString& pane, const QString& state, const QString& root) {
+            automation.applyDaemonStateEvent({{"kind", "headless_checks"}, {"paneId", pane},
+                                              {"checks", QJsonObject{{"state", state}, {"tries", 3}, {"root", root}}}});
+        };
+        auto order = [&] {
+            QStringList out;
+            for (const QVariant& v : automation.agentInbox()) out << v.toMap().value("paneId").toString();
+            return out;
+        };
+        auto bucket = [&](const QString& pane) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId") == pane) return v.toMap().value("bucketName").toString();
+            return QString();
+        };
+        const QStringList byTime{"passing", "other", "worker"};
+        checks("passing", "passed", "/a");
+        QCOMPARE(order(), byTime);
+        for (const QString& state : QStringList{"running", "fixing", "passed", "stopped"}) {
+            checks("worker", state, "/b");
+            QCOMPARE(order(), byTime);
+            QCOMPARE(automation.inboxNeedsYou(), 0);
+        }
+        for (const QString& state : QStringList{"failed", "error", "approval"}) {
+            checks("worker", state, "/b");
+            QCOMPARE(order(), (QStringList{"worker", "passing", "other"}));
+            QCOMPARE(bucket("worker"), state == "approval" ? "approval" : "failed");
+            QCOMPARE(automation.inboxNeedsYou(), 1);
+            QVERIFY(automation.agentInbox().first().toMap().value("status").toString().startsWith("Done"));
+        }
+        // Another worker in that checkout has the failure, then gives up.
+        checks("worker", "failed", "/b");
+        checks("other", "fixing", "/b");
+        QCOMPARE(order(), byTime);
+        QCOMPARE(automation.inboxNeedsYou(), 0);
+        checks("other", "fixing", "/elsewhere");
+        QCOMPARE(automation.inboxNeedsYou(), 1);
+        checks("other", "failed", "/b");
+        QCOMPARE(order(), (QStringList{"other", "worker", "passing"}));
+        QCOMPARE(automation.inboxNeedsYou(), 2);
+        // Back at work on it: not yours for now.
+        using namespace agentinbox;
+        QCOMPARE(withChecks(Working, "failed", false), Working);
+        QCOMPARE(withChecks(Asking, "failed", false), Asking);
+    }
+
     // A row carries its agent's usage for the panel: model and cost, turns,
     // and how full its context window is (the bar and its tooltip), from the
     // snapshot's telemetry and from live telemetry events, by pane id.

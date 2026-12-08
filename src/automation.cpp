@@ -678,13 +678,20 @@ QVariantList Automation::agentInbox() const {
         QDateTime changedAt, startedAt, failedAt;
         QVariantMap checks;
     };
+    // Checkouts whose failing checks a worker was sent, or that are being
+    // checked again: the others there don't need anyone yet.
+    QSet<QString> beingFixed;
+    for (const Headless& h : m_headless) {
+        const QString checks = h.checks.value("state").toString();
+        if (!h.exited && (checks == "fixing" || checks == "running")) beingFixed.insert(h.checks.value("root").toString());
+    }
     auto rowFor = [&](const Facts& f) {
         const taskboard::Task* task = nullptr;
         const taskboard::Worker* w = workerOf(f.paneId, &task);
         if (!task) task = ledTask(f.paneId);
         // A lead whose task is done still heads the workers of it still listed.
         if (!task) task = ledWithWorkers(f.paneId);
-        const agentinbox::Bucket bucket =
+        agentinbox::Bucket bucket =
             agentinbox::bucketFor(f.state, held.contains(f.paneId), f.failed, f.exited, f.exitCode);
         QDateTime since = f.changedAt;
         if (bucket == agentinbox::Failed && !f.exited && f.failedAt.isValid()) since = f.failedAt;
@@ -713,6 +720,9 @@ QVariantList Automation::agentInbox() const {
         case agentinbox::Working: status = tr("Working · %1").arg(clock); break;
         case agentinbox::Quiet: status = f.headless ? tr("Starting") : tr("Idle"); break;
         }
+        // After its status: it's still done, with checks that need someone.
+        bucket = agentinbox::withChecks(bucket, f.checks.value("state").toString(),
+                                        beingFixed.contains(f.checks.value("root").toString()));
         if (w && (w->status == "waiting on lead" || w->status == "reported"))
             status += QStringLiteral(" · ") + (w->status == "reported" ? tr("reported") : tr("asked its lead"));
 

@@ -163,8 +163,9 @@ can run with no pane, and the Agents panel tells you which ones need you.
   one worker.
 - **Sorted by what needs you.** The inbox lists every agent: asking, approval
   waiting, failed, done, then working. A task's workers sit indented under
-  its lead, by name, and the group moves up when any of them needs you. The
-  badge on the Agents icon counts what's waiting.
+  its lead, by name, and the group moves up when any of them needs you. A
+  finished worker whose checks are still failing counts as failed. The badge
+  on the Agents icon counts what's waiting.
 - **Open one at full size.** Click a row or press `Enter`. An agent in a pane
   is focused; a worker with no pane opens in a tab of its own, a real
   terminal you can type in and approve from. Leave it (another tab, **Close**,

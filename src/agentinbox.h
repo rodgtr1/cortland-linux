@@ -11,8 +11,8 @@ namespace agentinbox {
 // Most urgent first.
 enum Bucket {
     Asking = 0,    // the agent stopped for input
-    Approval = 1,  // an edit of its waits for review
-    Failed = 2,    // it exited non-zero, or a command failed unseen
+    Approval = 1,  // an edit of its waits for review, or its checks for approval
+    Failed = 2,    // it exited non-zero, a command failed unseen, or its checks did
     Done = 3,      // finished its turn, reported, or exited cleanly
     Working = 4,
     Quiet = 5,     // started, no state reported yet
@@ -21,6 +21,10 @@ enum Bucket {
 // `state`: the agent state (ready, working, done, idle); `exitCode` is only
 // read when `exited`.
 Bucket bucketFor(const QString& state, bool approvalWaiting, bool commandFailed, bool exited, int exitCode);
+// The bucket once a headless worker's checks (their `state`) are counted: one
+// that has stopped needs the person when its checks failed, can't run, or wait
+// for approval. `beingFixed`: a worker in the same checkout is on the failure.
+Bucket withChecks(Bucket b, const QString& checksState, bool beingFixed);
 QString bucketName(Bucket b);
 
 // Sorts rows (maps with "paneId", "bucket" and "sinceSeconds") by bucket,
@@ -38,8 +42,8 @@ void sort(QVariantList& rows);
 // for nothing to show.
 QString checksText(const QVariantMap& checks);
 
-// How many rows need the person: asking or failed, except rows with
-// "approvalWaiting" (the approval itself is counted).
+// How many rows need the person: asking, failed, or with checks to approve,
+// except rows with "approvalWaiting" (the approval itself is counted).
 int needsYou(const QVariantList& rows);
 
 }  // namespace agentinbox
