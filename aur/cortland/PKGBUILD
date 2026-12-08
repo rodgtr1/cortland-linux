@@ -2,13 +2,12 @@
 # AUR package for Cortland, built from a release tag. Lives in
 # cortland-linux/aur/cortland; the in-repo pkgbuild/ builds the working tree.
 pkgname=cortland
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc='A terminal built for AI coding agents'
 arch=('x86_64' 'aarch64')
 url='https://github.com/rodgtr1/cortland-linux'
-# Up to 0.1.4; change to ('Apache-2.0' 'MIT') with the next pkgver, and in .SRCINFO.
-license=('MIT')
+license=('Apache-2.0' 'MIT')
 depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'tree-sitter' 'git' 'ttf-jetbrains-mono-nerd' 'noto-fonts-emoji')
 optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'qt6-imageformats: preview changed WebP, HEIC, TIFF, and ICNS images'
@@ -60,11 +59,11 @@ noextract=(
 )
 sha256sums=(
   'SKIP'
-  'c9f73f05dd7602de9c0bb3e502f6465746bf46312ab1610ce7d6ffb7e063a298'
-  '9a4c130533477fa313d6400a64d5e587e669fcf38abddf3078bdfcc75f2aa39d'
-  'd78357cf76e118b5531648e7536107442ce07ba09fbd67f1d6b4f1dd94311371'
-  '494da7eb536c7ed6425a1d0aab559386472f558add67bbaed294b51679c38adc'
-  'b1b31e3b5258249de34ed3bc38731482760037498c5aaadd0304f44867a32a3e'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
+  'SKIP'
   '1dcafa8a3357f3a6bbf4f2696e61de611400c5469518716793dfffd35f008b3e'
   '9bc3b5a10ee0f76da2b0b96a22a0f3d20799e89534d4d1e9b6ebea35a61ce391'
   'c56156dbea82fdf71f13bf0d704cdf4393b6a04208d7f9691e0d7f60c7f9ca4d'
@@ -93,10 +92,7 @@ package() {
   done
   install -Dm644 pkgbuild/cortland-api.service "$pkgdir/usr/lib/systemd/user/cortland-api.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  # Releases up to 0.1.4 are MIT and have no notices file.
-  if [ -f THIRD_PARTY_NOTICES.md ]; then
-    install -Dm644 THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
-  fi
+  install -Dm644 THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
   install -Dm644 pkgbuild/cortland.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/cortland.png"
   install -Dm644 pkgbuild/cortland.desktop "$pkgdir/usr/share/applications/cortland.desktop"
 

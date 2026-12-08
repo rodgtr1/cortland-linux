@@ -170,7 +170,7 @@ QStringList RemoteInstaller::plainSshCommand(const QString& host, QString* error
 }
 
 QString RemoteInstaller::manualInstallInstructions(const QString& host, const ResolvedTarball& tarball) {
-    const QString ver = tarball.version.isEmpty() ? QStringLiteral("0.1.4") : tarball.version;
+    const QString ver = tarball.version.isEmpty() ? QStringLiteral("0.1.5") : tarball.version;
     const QString file = tarball.fileName.isEmpty()
                              ? QStringLiteral("cortlandd-%1-linux-x86_64.tar.gz").arg(ver)
                              : tarball.fileName;
