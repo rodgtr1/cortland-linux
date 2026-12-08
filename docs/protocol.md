@@ -2205,3 +2205,10 @@ dialog: the worker's row in the Agents panel asks instead.
 **CLI.** `cortland-ctl verify [--pane pane] [--wait]` sends `verify_run` for
 `$CORTLAND_PANE_ID` unless `--pane` names one, prints the result as JSON, and
 with `--wait` exits 1 when any check failed.
+
+### 13.8 Risky change alarm
+
+No control-socket action reads or ignores its warnings: they are for the
+person, and an agent could otherwise silence its own. Windows and `cortlandd`
+exchange them on the window control channel (`docs/cortlandd.md`, "Risky Change
+Alarm"). They're also not in `agent_list` or `agent_summary`.

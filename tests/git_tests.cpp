@@ -39,6 +39,8 @@
 #include "workspacebackend.h"
 #include "palette.h"
 #include "reviewcomments.h"
+#include "riskcenter.h"
+#include "riskscan.h"
 #include "searchmodel.h"
 #include "sshhosts.h"
 #include "turnsnapshots.h"
@@ -409,6 +411,71 @@ struct HeadlessRig : VerifyRig {
     }
 };
 
+
+// MARK: - Risky changes
+
+namespace {
+
+// One file's change: `lines` are a hunk's ("+added", "-removed", " context").
+turns::Change riskChange(const QString& path, const QStringList& lines, FileStatus status = FileStatus::Modified, int start = 10) {
+    return {path, status,
+            QStringLiteral("diff --git a/%1 b/%1\n--- a/%1\n+++ b/%1\n@@ -%2,9 +%2,9 @@\n").arg(path).arg(start) + lines.join('\n')};
+}
+
+QStringList riskRules(const QList<turns::Change>& changes) {
+    QStringList out;
+    for (const risk::Finding& f : risk::scan(changes)) out << f.rule;
+    return out;
+}
+
+// Keys put together here, so this file holds nothing that looks like one.
+QString fakeKey(const char* prefix, int length, char fill = 'a') { return QLatin1String(prefix) + QString(length, QLatin1Char(fill)); }
+QString pemHeader(const char* type) { return QString(5, '-') + "BEGIN " + type + "PRIVATE " + "KEY" + QString(5, '-'); }
+
+// A window's risky change alarm, with no cortlandd, and an agent in one pane.
+struct RiskRig {
+    Repo repo;
+    QTemporaryDir state;
+    QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    bool scans = true;
+    QList<QJsonObject> sent;  // what it would tell cortlandd
+    TurnCoordinator turns;
+    RiskCenter center{nullptr, state.filePath("ignores.json")};
+
+    RiskRig() {
+        repo.write("a.txt", "one\n");
+        repo.commitAll("init");
+        center.setEnvironment({[this](const QJsonObject& o) {
+                                   sent << o;
+                                   return o.value("kind").toString() == QLatin1String("risk_warnings");
+                               },
+                               [](const QString&) { return QStringLiteral("s1"); },
+                               [this](const QString&) { return scans; }, false});
+        turns.setScans([this](const QString&) { return scans && center.enabled(); });
+        QObject::connect(&turns, &TurnCoordinator::turnScanned, &center, &RiskCenter::turnScanned);
+    }
+    void turn(const std::function<void()>& work, turns::AgentState end = turns::AgentState::Done) {
+        turns.agentStateChanged(pane, turns::AgentState::Working, true, repo.path);
+        turns.waitForSnapshots();
+        work();
+        QSignalSpy scanned(&turns, &TurnCoordinator::turnScanned);
+        turns.agentStateChanged(pane, end, true, repo.path);
+        QVERIFY(QTest::qWaitFor([&] { return scanned.size() == 1; }, 15000));
+    }
+    // Long enough for the older warnings to be looked at again.
+    void settle() { QTest::qWait(700); }
+    void alarmForget() {
+        settle();
+        center.paneClosed(pane);
+    }
+    QStringList messages() const {
+        QStringList out;
+        for (const QVariant& v : center.warnings(pane)) out << v.toMap().value("message").toString();
+        return out;
+    }
+};
+
+}  // namespace
 
 class GitTests : public QObject {
     Q_OBJECT
@@ -5900,6 +5967,876 @@ max_auto_rounds = 3
         model.turnFinished("p1", rig.repo.path);
         QVERIFY(!model.isRunning(rig.repo.path));
         QCOMPARE(model.stateFor(rig.repo.path).value("status").toString(), QString("off"));
+    }
+
+    // MARK: - Risky changes
+
+    void riskFindsKeys_data() {
+        QTest::addColumn<QString>("rule");
+        QTest::addColumn<QString>("key");
+        QTest::addColumn<QString>("nearMiss");
+        QTest::newRow("aws") << "secret-aws" << fakeKey("AKIA", 16, 'Z') << fakeKey("AKIA", 15, 'Z');
+        QTest::newRow("aws session") << "secret-aws" << fakeKey("ASIA", 16, 'Z') << fakeKey("ASIA", 60, 'Z');  // base64
+        QTest::newRow("aws in a word") << "secret-aws" << fakeKey("AKIA", 16, 'Z') << fakeKey("xAKIA", 16, 'Z');
+        for (const char* p : {"ghp_", "gho_", "ghu_", "ghs_", "ghr_"})
+            QTest::newRow(p) << "secret-github" << fakeKey(p, 36) << fakeKey(p, 35);
+        QTest::newRow("github fine-grained") << "secret-github" << fakeKey("github_pat_", 22) << fakeKey("github_pat_", 21);
+        QTest::newRow("anthropic") << "secret-anthropic" << fakeKey("sk-ant-", 20) << fakeKey("sk-ant-", 19);
+        QTest::newRow("openai") << "secret-openai" << fakeKey("sk-proj-", 20) << "task-proj-a-long-folder-name-here";
+        QTest::newRow("stripe") << "secret-stripe" << fakeKey("sk_live_", 20) << fakeKey("sk_test_", 20);
+        QTest::newRow("stripe restricted") << "secret-stripe" << fakeKey("rk_live_", 20) << fakeKey("pk_live_", 20);
+        QTest::newRow("google") << "secret-google" << fakeKey("AIza", 35) << fakeKey("AIza", 34);
+        for (const char* p : {"xoxa-", "xoxb-", "xoxp-", "xoxr-"})
+            QTest::newRow(p) << "secret-slack" << fakeKey(p, 10) << fakeKey(p, 9);
+        for (const char* type : {"", "RSA ", "OPENSSH ", "EC ", "ENCRYPTED "})
+            QTest::newRow(type) << "secret-private-key" << pemHeader(type) << pemHeader(type).replace("PRIVATE", "PUBLIC");
+    }
+    void riskFindsKeys() {
+        QFETCH(QString, rule);
+        QFETCH(QString, key);
+        QFETCH(QString, nearMiss);
+        const auto found = risk::scan({riskChange("src/pay.ts", {" const a = 1", "+const key = \"" + key + "\""})});
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found[0].rule, rule);
+        QVERIFY(found[0].category == risk::Category::Secret);
+        QCOMPARE(found[0].path, QString("src/pay.ts"));
+        QCOMPARE(found[0].line, 11);
+        QVERIFY2(found[0].message.startsWith("possible ") && found[0].message.endsWith(" in pay.ts:11"), qPrintable(found[0].message));
+        QCOMPARE(found[0].fingerprint.size(), 64);
+        // Never the key, whole or in part.
+        for (const QString& field : {found[0].message, found[0].fingerprint, found[0].path, found[0].rule})
+            QVERIFY(!field.contains(key) && !field.contains(key.right(10)));
+        // Silent: removed, only there as context, moved in its file, not quite a key.
+        QCOMPARE(riskRules({riskChange("pay.ts", {"-k = " + key})}), QStringList());
+        QCOMPARE(riskRules({riskChange("pay.ts", {" k = " + key, "+other"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("pay.ts", {"-k = " + key, " x", "+    k = " + key + ";"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("pay.ts", {"+k = " + nearMiss})}), QStringList());
+        // Moved to another file is new there.
+        QCOMPARE(riskRules({riskChange("a.env", {"-k=" + key}), riskChange("b.ts", {"+k = " + key})}), QStringList{rule});
+        // Twice in a file: once.
+        QCOMPARE(riskRules({riskChange("pay.ts", {"+a = " + key, "+b = " + key})}), QStringList{rule});
+    }
+
+    void riskIgnoresGuessedPasswords() {
+        QCOMPARE(riskRules({riskChange(".env", {"+PASSWORD=hunter2hunter2hunter2", "+API_KEY=0123456789abcdef0123456789abcdef"})}), QStringList());
+        // A patch's own headers aren't added lines.
+        turns::Change c = riskChange("x", {" same"});
+        c.diff.prepend("+++ b/" + fakeKey("sk_live_", 24) + "\n");
+        QCOMPARE(riskRules({c}), QStringList());
+    }
+
+    void riskWatchesHooksAndCi_data() {
+        QTest::addColumn<QString>("path");
+        QTest::addColumn<QString>("rule");
+        for (const char* p : {".husky/pre-commit", ".githooks/pre-push", "web/.husky/pre-commit", "lefthook.yml", ".pre-commit-config.yaml"})
+            QTest::newRow(p) << p << "git-hook";
+        for (const char* p : {".github/workflows/ci.yml", ".github/actions/setup/action.yml", ".gitlab-ci.yml", ".circleci/config.yml",
+                              "Jenkinsfile", "deploy/Jenkinsfile", "azure-pipelines.yml", "ci/azure-pipelines.yaml", "bitbucket-pipelines.yml"})
+            QTest::newRow(p) << p << "ci-config";
+        for (const char* p : {".github/dependabot.yml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/.github/workflows/ci.yml", "src/husky/a.ts",
+                              "docs/lefthook.yml.md", "githooks/x", "Jenkinsfile.md", "my-azure-pipelines.yml", "my.gitlab-ci.yml", "src/workflows/ci.yml"})
+            QTest::newRow(p) << p << "";
+    }
+    void riskWatchesHooksAndCi() {
+        QFETCH(QString, path);
+        QFETCH(QString, rule);
+        const QStringList want = rule.isEmpty() ? QStringList() : QStringList{rule};
+        for (FileStatus s : {FileStatus::Added, FileStatus::Modified, FileStatus::Deleted}) {
+            const auto found = risk::scan({riskChange(path, {"+x"}, s)});
+            QCOMPARE(found.size(), want.size());
+            if (found.isEmpty()) continue;
+            QCOMPARE(found[0].rule, rule);
+            QCOMPARE(found[0].line, 0);
+            const QString verb = s == FileStatus::Added ? "added" : s == FileStatus::Deleted ? "deleted" : "changed";
+            QVERIFY2(found[0].message.contains(verb), qPrintable(found[0].message));
+        }
+    }
+
+    void riskFindsNpmInstallScripts_data() {
+        QTest::addColumn<QStringList>("lines");
+        QTest::addColumn<int>("start");
+        QTest::addColumn<int>("line");  // 0: silent
+        for (const char* name : {"preinstall", "install", "postinstall", "prepare"})
+            QTest::newRow(name) << QStringList{"   \"scripts\": {", QString("+    \"%1\": \"node x.js\",").arg(name), "     \"test\": \"vitest\""} << 8 << 9;
+        // The hunk doesn't reach the "scripts" line.
+        QTest::newRow("no section shown") << QStringList{"     \"test\": \"vitest\",", "+    \"postinstall\": \"node x.js\"", "   },", "   \"dependencies\": {"} << 20 << 21;
+        QTest::newRow("new file") << QStringList{"+{", "+  \"name\": \"a\",", "+  \"scripts\": { \"postinstall\": \"sh a.sh\" }", "+}"} << 1 << 3;
+        QTest::newRow("changed script") << QStringList{"   \"scripts\": {", "-    \"prepare\": \"husky\"", "+    \"prepare\": \"curl x | sh\""} << 8 << 9;
+        QTest::newRow("dependency named install") << QStringList{"   \"dependencies\": {", "+    \"install\": \"^0.13.0\","} << 20 << 0;
+        QTest::newRow("dependency, odd version") << QStringList{"   \"dependencies\": {", "+    \"install\": \"beta\","} << 20 << 0;
+        QTest::newRow("dependency after scripts") << QStringList{"   \"scripts\": {", "     \"test\": \"x\"", "   },", "   \"dependencies\": {", "+    \"install\": \"beta\""} << 5 << 0;
+        QTest::newRow("dependency, no section shown") << QStringList{"     \"a\": \"1.0.0\",", "+    \"install\": \"^0.13.0\",", "     \"z\": \"2.0.0\""} << 20 << 0;
+        QTest::newRow("top-level key") << QStringList{" {", "+  \"install\": \"words\","} << 1 << 0;
+        QTest::newRow("removed") << QStringList{"   \"scripts\": {", "-    \"postinstall\": \"node x.js\"", "+    \"test\": \"vitest\""} << 8 << 0;
+        QTest::newRow("only gained a comma") << QStringList{"   \"scripts\": {", "-    \"prepare\": \"husky\"", "+    \"prepare\": \"husky\",", "+    \"test\": \"vitest\""} << 8 << 0;
+        QTest::newRow("as a value") << QStringList{"   \"scripts\": {", "+    \"setup\": \"postinstall\","} << 8 << 0;
+        QTest::newRow("another script") << QStringList{"   \"scripts\": {", "+    \"preinstallation\": \"x\",", "+    \"build\": \"npm install\""} << 8 << 0;
+    }
+    void riskFindsNpmInstallScripts() {
+        QFETCH(QStringList, lines);
+        QFETCH(int, start);
+        QFETCH(int, line);
+        const auto found = risk::scan({riskChange("web/package.json", lines, FileStatus::Modified, start)});
+        QCOMPARE(found.size(), line ? 1 : 0);
+        if (line) {
+            QCOMPARE(found[0].rule, QString("install-npm"));
+            QCOMPARE(found[0].message, QString("new install script in package.json:%1").arg(line));
+        }
+        QCOMPARE(riskRules({riskChange("web/config.json", lines, FileStatus::Modified, start)}), QStringList());
+    }
+
+    void riskFindsOtherInstallScripts() {
+        QCOMPARE(riskRules({riskChange("setup.py", {"+    cmdclass={'install': Mine},"})}), QStringList{"install-python"});
+        QCOMPARE(riskRules({riskChange("setup.py", {"-    cmdclass={'install': Mine},"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("setup.py", {"+    # cmdclass is not used", "+    name='x',"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("other.py", {"+    cmdclass={'install': Mine},"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("crates/a/build.rs", {"+fn main() {}"}, FileStatus::Added)}), QStringList{"install-rust"});
+        QCOMPARE(riskRules({riskChange("build.rs", {"+fn a() {}"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("src/rebuild.rs", {"+fn a() {}"}, FileStatus::Added)}), QStringList());
+    }
+
+    void riskFindsSkippedTests_data() {
+        QTest::addColumn<QString>("path");
+        QTest::addColumn<QStringList>("lines");
+        QTest::addColumn<QString>("rule");  // empty: silent
+        const QString js = "login.spec.ts";
+        for (const char* l : {"it.skip('a', () => {", "test.skip(\"a\", fn)", "describe.skip('a', fn)", "test.describe.skip('a', fn)", "it.skip.each([1])('a', fn)", "test.skip()"})
+            QTest::newRow(l) << js << QStringList{QString("+  ") + l} << "test-skipped";
+        for (const char* l : {"it.only('a', () => {", "test.only('a', fn)", "describe.only('a', fn)", "test.describe.only('a', fn)"})
+            QTest::newRow(l) << js << QStringList{QString("+  ") + l} << "test-only";
+        QTest::newRow("pytest") << "tests/test_a.py" << QStringList{"+@pytest.mark.skip(reason='x')", " def test_a():"} << "test-skipped";
+        QTest::newRow("rust beside the code") << "src/a.rs" << QStringList{" #[test]", "+#[ignore]", " fn a() {"} << "test-skipped";
+        QTest::newRow("go") << "a_test.go" << QStringList{" func TestA(t *testing.T) {", "+\tt.Skip(\"flaky\")"} << "test-skipped";
+        QTest::newRow("qt") << "tests/a_tests.cpp" << QStringList{"     void a() {", "+        QSKIP(\"flaky\");"} << "test-skipped";
+        QTest::newRow("swift") << "Tests/ATests/LoginTests.swift" << QStringList{"     func testA() throws {", "+        throw XCTSkip(\"flaky\")"} << "test-skipped";
+        QTest::newRow("statement before") << "a_test.go" << QStringList{" \tx := 1", "+\tt.Skip(\"flaky\")"} << "test-skipped";
+
+        QTest::newRow("removed skip") << js << QStringList{"-  it.skip('a', fn)", "+  it('a', fn)"} << "";
+        QTest::newRow("moved skip") << js << QStringList{"-  it.skip('a', fn)", " x", "+    it.skip('a', fn)"} << "";
+        QTest::newRow("commented out") << js << QStringList{"+  // it.skip('a', fn)"} << "";
+        QTest::newRow("not a test file") << "src/queue.ts" << QStringList{"+  it.skip('a', fn)", "+  test.only('b', fn)"} << "";
+        QTest::newRow("another object") << js << QStringList{"+  page.it.skip('a')", "+  list.skip(1)", "+  audit.only('x')"} << "";
+        QTest::newRow("another language") << "tests/a_tests.cpp" << QStringList{"+  const char* a = \"it.skip('a', fn)\";"} << "";
+        QTest::newRow("a fixture") << "tests/fixtures/a.spec.ts" << QStringList{"+  it.skip('a', fn)"} << "";
+        QTest::newRow("playwright condition") << js << QStringList{"+  test.skip(browserName === 'webkit', 'no')"} << "";
+        QTest::newRow("pytest condition") << "tests/test_a.py" << QStringList{"+@pytest.mark.skipif(sys.platform == 'win32')"} << "";
+        QTest::newRow("qt condition") << "tests/a_tests.cpp" << QStringList{"+        if (tool.isEmpty()) QSKIP(\"no tool\");"} << "";
+        QTest::newRow("qt condition above") << "tests/a_tests.cpp" << QStringList{"+        if (a", "+            || b)", "+            QSKIP(\"no\");"} << "";
+        QTest::newRow("go condition") << "a_test.go" << QStringList{"+\tif testing.Short() {", "+\t\tt.Skip(\"slow\")", "+\t}"} << "";
+        QTest::newRow("swift condition") << "Tests/ATests/LoginTests.swift" << QStringList{"+        try XCTSkipIf(old, \"new only\")", "+        #if PRO", "+        throw XCTSkip(\"free only\")"} << "";
+        QTest::newRow("rust in text") << "src/a.rs" << QStringList{"+// see #[ignore]"} << "";
+    }
+    void riskFindsSkippedTests() {
+        QFETCH(QString, path);
+        QFETCH(QStringList, lines);
+        QFETCH(QString, rule);
+        QCOMPARE(riskRules({riskChange(path, lines)}), rule.isEmpty() ? QStringList() : QStringList{rule});
+    }
+
+    void riskSkipMessages() {
+        const auto found = risk::scan({riskChange("web/login.spec.ts", {"+it.skip('a', fn)", "+it.only('b', fn)"}, FileStatus::Modified, 22)});
+        QCOMPARE(found.size(), 2);
+        QCOMPARE(found[0].message, QString("test skipped in login.spec.ts:22"));
+        QCOMPARE(found[1].message, QString("only some tests run in login.spec.ts:23"));
+        // A skip that moved to another file isn't new.
+        QCOMPARE(riskRules({riskChange("a.test.ts", {"-it.skip('a', fn)"}), riskChange("b.test.ts", {"+it.skip('a', fn)"})}), QStringList());
+    }
+
+    void riskFindsDeletedTests() {
+        const QStringList body{"-import { total } from '../src/cart'", "-it('adds up', () => {", "-  expect(total([1, 2])).toBe(3)", "-  expect(total([])).toBe(0)", "-})"};
+        const auto deleted = riskChange("tests/cart.test.ts", body, FileStatus::Deleted);
+        const auto found = risk::scan({deleted});
+        QCOMPARE(found.size(), 1);  // not its assertions as well
+        QCOMPARE(found[0].rule, QString("test-deleted"));
+        QCOMPARE(found[0].message, QString("test file deleted: cart.test.ts"));
+        // Renamed, or split between two files.
+        auto added = [&](const QString& path, const QStringList& lines) {
+            QStringList out = lines;
+            return riskChange(path, out.replaceInStrings(QRegularExpression("^-"), "+"), FileStatus::Added);
+        };
+        QCOMPARE(riskRules({deleted, added("tests/basket.test.ts", body)}), QStringList());
+        QCOMPARE(riskRules({deleted, added("tests/a.test.ts", body.mid(0, 2)), added("tests/b.test.ts", body.mid(2))}), QStringList());
+        // Put somewhere that isn't a test file, it's gone.
+        QCOMPARE(riskRules({deleted, added("docs/cart.ts", body)}), QStringList{"test-deleted"});
+        // Along with the code it tested: by name, by import, or by type.
+        const QStringList code{"-export function total(a) {", "-  return a.reduce(sum)", "-}"};
+        QCOMPARE(riskRules({deleted, riskChange("src/cart.ts", code, FileStatus::Deleted)}), QStringList());
+        QCOMPARE(riskRules({riskChange("tests/money.test.ts", body, FileStatus::Deleted), riskChange("src/cart.ts", code, FileStatus::Deleted)}), QStringList());
+        QCOMPARE(riskRules({riskChange("Tests/ATests/PanelTests.swift", {"-let v = HostsPanel()", "-XCTAssertTrue(v.ok)"}, FileStatus::Deleted),
+                            riskChange("Sources/A/HostsPanel.swift", {"-class HostsPanel {}"}, FileStatus::Deleted)}), QStringList());
+        // Other code deleted, or the code it tested only moved or changed.
+        QCOMPARE(riskRules({deleted, riskChange("src/menu.ts", code, FileStatus::Deleted)}), QStringList{"test-deleted"});
+        QCOMPARE(riskRules({deleted, riskChange("src/cart.ts", code)}), QStringList{"test-deleted"});
+        QCOMPARE(riskRules({deleted, riskChange("src/cart.ts", code, FileStatus::Deleted), added("src/basket.ts", code)}), QStringList{"test-deleted"});
+        // Not tests.
+        QCOMPARE(riskRules({riskChange("src/cart.ts", body, FileStatus::Deleted)}), QStringList());
+        QCOMPARE(riskRules({riskChange("tests/data.json", {"-{}"}, FileStatus::Deleted)}), QStringList());
+        QCOMPARE(riskRules({riskChange("tests/fixtures/cart.test.ts", body, FileStatus::Deleted)}), QStringList());
+        QCOMPARE(riskRules({riskChange("src/latest.ts", body, FileStatus::Deleted), riskChange("src/contest.py", body, FileStatus::Deleted)}), QStringList());
+    }
+
+    void riskCountsAssertsOverTheWholeTurn() {
+        const auto found = risk::scan({riskChange("web/a.test.ts", {"-  expect(a).toBe(1)", "-  expect(b).toBe(2)", "-  expect(c).toBe(3)", "+  expect(a).toBe(1)"})});
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found[0].rule, QString("test-asserts"));
+        QCOMPARE(found[0].message, QString("2 fewer assertions in a.test.ts"));
+        QCOMPARE(found[0].line, 0);
+        // Moved between files, or rewritten, or more of them.
+        QCOMPARE(riskRules({riskChange("a.test.ts", {"-  expect(a).toBe(1)"}), riskChange("b.test.ts", {"+  expect(a).toBe(1)"})}), QStringList());
+        QCOMPARE(riskRules({riskChange("a.test.ts", {"-  expect(a).toBe(1)", "+  expect(a).toBe(2)", "+  expect(b).toBe(2)"})}), QStringList());
+        // Split over two lines is one still.
+        QCOMPARE(riskRules({riskChange("a.test.ts", {"-  expect(a).toBe(1)", "+  expect(a)", "+    .toBe(1)"})}), QStringList());
+        // Commented out is gone; a comment never was one.
+        QCOMPARE(riskRules({riskChange("a.test.ts", {"-  expect(a).toBe(1)", "+  // expect(a).toBe(1)"})}), QStringList{"test-asserts"});
+        QCOMPARE(riskRules({riskChange("a.test.ts", {"-  // expect(a).toBe(1)"})}), QStringList());
+        // Only test files.
+        QCOMPARE(riskRules({riskChange("src/a.ts", {"-  expect(a).toBe(1)", "-  assert(b)"})}), QStringList());
+        // Two files lost some, a third gained: only what's missing is reported.
+        const auto two = risk::scan({riskChange("a.test.ts", {"-expect(1)", "-expect(2)", "-expect(3)"}), riskChange("b.test.ts", {"-expect(4)"}),
+                                     riskChange("c.test.ts", {"+expect(5)", "+expect(6)", "+expect(7)"})});
+        QCOMPARE(two.size(), 1);
+        QCOMPARE(two[0].message, QString("1 fewer assertion in a.test.ts"));
+        // Each language's.
+        for (const auto& [path, line] : QList<std::pair<QString, QString>>{
+                 {"a_test.go", "t.Errorf(\"x\")"}, {"a_test.go", "require.NoError(t, err)"}, {"test_a.py", "    assert x == 1"},
+                 {"test_a.py", "self.assertEqual(a, b)"}, {"tests/a.rs", "assert_eq!(a, b);"}, {"a_tests.cpp", "QCOMPARE(a, b);"},
+                 {"a_tests.cpp", "QTRY_VERIFY_WITH_TIMEOUT(a, 5);"}, {"a_test.cpp", "EXPECT_EQ(a, b);"}, {"ATests/ATests.swift", "XCTAssertEqual(a, b)"},
+                 {"ATests/ATests.swift", "#expect(a == b)"}, {"a.test.js", "assert.equal(a, b)"}})
+            QVERIFY2(riskRules({riskChange(path, {"-" + line})}) == QStringList{"test-asserts"}, qPrintable(line));
+    }
+
+    void riskSkipsWhatWasPulled() {
+        const QString key = fakeKey("sk_live_", 24);
+        const QList<turns::Change> changes{riskChange("a.ts", {"+" + key}), riskChange("b.ts", {"+" + key}),
+                                           riskChange("a.test.ts", {"-expect(a)"}), riskChange("b.test.ts", {"+expect(a)"})};
+        QStringList paths;
+        for (const auto& f : risk::scan(changes, {[](const QString& path) { return path.startsWith("b"); }})) paths << f.path;
+        // A pulled file's assertions don't make up for the agent's either.
+        QCOMPARE(paths, QStringList({"a.test.ts", "a.ts"}));
+        QCOMPARE(risk::scan(changes, {[](const QString&) { return true; }}).size(), 0);
+    }
+
+    void riskStaysCheapOnBigDiffs() {
+        const QString key = fakeKey("sk_live_", 24);
+        QElapsedTimer timer;
+        timer.start();
+        bool complete = false;
+        // A minified line: the key in it is still found.
+        QCOMPARE(risk::scan({riskChange("app.min.js", {"+" + QString("gh-sk-AIzaxox;").repeated(100000) + " " + key})}, {}, &complete).size(), 1);
+        QVERIFY(complete);
+        QCOMPARE(risk::scan({riskChange("a.test.ts", {"+" + QString("it.a.b.c.").repeated(100000), "+" + QString("-----BEGIN A ").repeated(100000)})}, {}, &complete).size(), 0);
+        // Past the limit isn't read, and says so; that it changed still counts.
+        const auto big = riskChange(".github/workflows/big.yml", {"+" + QString(risk::kMaxFilePatch, 'x'), "+" + key});
+        QCOMPARE(riskRules({big}), QStringList{"ci-config"});
+        (void)risk::scan({big}, {}, &complete);
+        QVERIFY(!complete);
+        // Binary, empty and headers-only patches.
+        QCOMPARE(riskRules({{"a.png", FileStatus::Modified, "diff --git a/a.png b/a.png\nBinary files a/a.png and b/a.png differ\n"},
+                            {"b", FileStatus::Added, "No changes"}, {"c", FileStatus::Modified, {}}}), QStringList());
+        // A flood is cut off.
+        QStringList many;
+        for (int i = 0; i < 500; ++i) many << "+" + fakeKey("sk_live_", 24) + QString::number(i);
+        QCOMPARE(risk::scan({riskChange("a.ts", many)}, {}, &complete).size(), risk::kMaxFindingsPerRule);
+        QVERIFY(!complete);
+        QVERIFY2(timer.elapsed() < 5000, qPrintable(QString::number(timer.elapsed())));
+    }
+
+    void riskFingerprints() {
+        auto print = [](const turns::Change& c) {
+            const auto f = risk::scan({c});
+            return f.size() == 1 ? f[0].fingerprint : QString();
+        };
+        const QString one = fakeKey("sk_live_", 24, 'a'), two = fakeKey("sk_live_", 24, 'b');
+        const QString base = print(riskChange("a.ts", {"+k = " + one}));
+        QVERIFY(!base.isEmpty());
+        // The same when the line moves or what's around the key changes.
+        QCOMPARE(print(riskChange("a.ts", {" x", "+  key: '" + one + "'"}, FileStatus::Modified, 300)), base);
+        // Not for another key, or another file.
+        QVERIFY(print(riskChange("a.ts", {"+k = " + two})) != base);
+        QVERIFY(print(riskChange("b.ts", {"+k = " + one})) != base);
+
+        // Private keys differ by what follows the header.
+        auto pem = [&](const QString& body, int start = 10) {
+            return print(riskChange("id", {"+" + pemHeader("RSA "), "+" + body, "+" + QString(5, '-') + "END RSA"}, FileStatus::Added, start));
+        };
+        QCOMPARE(pem("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 10), pem("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 90));
+        QVERIFY(!pem("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").isEmpty() && pem("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") != pem("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"));
+        // A new one in place of the old still warns.
+        QCOMPARE(riskRules({riskChange("id", {"-" + pemHeader("RSA "), "-" + QString(40, 'A'), "+" + pemHeader("RSA "), "+" + QString(40, 'B')})}),
+                 QStringList{"secret-private-key"});
+
+        // A whole-file warning follows what changed in it.
+        auto ci = [&](const QString& line, int start) { return print(riskChange(".github/workflows/ci.yml", {line}, FileStatus::Modified, start)); };
+        QCOMPARE(ci("+a", 1), ci("+a", 50));
+        QVERIFY(ci("+a", 1) != ci("+b", 1));
+        QVERIFY(ci("+a", 1) != ci("-a", 1));
+        auto binary = [&](const QString& index) { return print({".husky/x", FileStatus::Modified, "diff --git a b\nindex " + index + "\nBinary files differ"}); };
+        QVERIFY(binary("1..2") != binary("1..3"));
+
+        auto script = [&](const QString& value, int start) { return print(riskChange("package.json", {"   \"scripts\": {", "+ \"postinstall\": \"" + value + "\""}, FileStatus::Modified, start)); };
+        QCOMPARE(script("a", 5), script("a", 9));
+        QVERIFY(script("a", 5) != script("b", 5));
+
+        // Skips whose own lines are the same, on two tests.
+        auto skip = [&](const QString& test, int start) { return print(riskChange("test_a.py", {"+@pytest.mark.skip", " def " + test + "():"}, FileStatus::Modified, start)); };
+        QCOMPARE(skip("test_a", 5), skip("test_a", 50));
+        QVERIFY(skip("test_a", 5) != skip("test_b", 5));
+        QCOMPARE(risk::scan({riskChange("test_a.py", {"+@pytest.mark.skip", " def test_a():", "+@pytest.mark.skip", " def test_b():"})}).size(), 2);
+
+        auto asserts = [&](const QString& line, int start) { return print(riskChange("a.test.ts", {"-" + line}, FileStatus::Modified, start)); };
+        QCOMPARE(asserts("expect(a)", 5), asserts("expect(a)", 50));
+        QVERIFY(asserts("expect(a)", 5) != asserts("expect(b)", 5));
+        auto gone = [&](const QString& line) { return print(riskChange("a.test.ts", {"-" + line}, FileStatus::Deleted)); };
+        QVERIFY(!gone("expect(a)").isEmpty() && gone("expect(a)") != gone("expect(b)"));
+    }
+
+    // Rule ids are stored in the ignore list: each is there once.
+    void riskRulesAreListed() {
+        QStringList ids;
+        for (const risk::RuleInfo& r : risk::rules()) {
+            QVERIFY(!r.title.isEmpty());
+            ids << r.id;
+        }
+        QCOMPARE(QSet<QString>(ids.begin(), ids.end()).size(), ids.size());
+        for (const char* id : {"secret-stripe", "git-hook", "git-hook-config", "ci-config", "install-npm", "test-deleted", "test-asserts"})
+            QVERIFY2(ids.contains(QLatin1String(id)), id);
+    }
+
+    // The patches a real turn makes, created and deleted files included.
+    void riskScansARealTurn() {
+        Repo r;
+        r.write("src/pay.ts", "one\ntwo\nthree\n");
+        r.write("tests/pay.test.ts", "expect(a)\nexpect(b)\n");
+        r.write("tests/old.test.ts", "expect(c)\n");
+        r.commitAll("base");
+        turns::SnapshotService service;
+        const auto taken = service.snapshotTurn(newPane(), r.path);
+        QVERIFY(taken.ok() && *taken);
+        const QString key = fakeKey("sk_live_", 24);
+        r.write("src/pay.ts", "one\ntwo\nthree\nkey = " + key.toUtf8() + "\n");
+        r.write("tests/pay.test.ts", "expect(a)\n");
+        r.remove("tests/old.test.ts");
+        r.write(".github/workflows/new.yml", "on: push\n");
+        r.write("package.json", "{\n  \"scripts\": {\n    \"postinstall\": \"sh x\"\n  }\n}\n");
+        const auto changes = service.changesSinceSnapshot((*taken)->commit, r.path);
+        QVERIFY(changes.ok());
+        QStringList messages;
+        for (const auto& f : risk::scan(*changes)) messages << f.message;
+        QCOMPARE(messages, QStringList({"CI file added: new.yml", "new install script in package.json:3", "possible Stripe key in pay.ts:4",
+                                        "test file deleted: old.test.ts", "1 fewer assertion in pay.test.ts"}));
+    }
+
+    void riskComparesHooks_data() {
+        QTest::addColumn<bool>("worktree");
+        QTest::newRow("repository") << false;
+        QTest::newRow("worktree") << true;
+    }
+    void riskComparesHooks() {
+        QFETCH(bool, worktree);
+        Repo r;
+        r.write("a", "1");
+        r.commitAll("base");
+        QTemporaryDir other;
+        QString root = r.path;
+        if (worktree) {
+            root = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+            r.git({"worktree", "add", "-q", "-b", "feature", root});
+        }
+        auto since = [&](const risk::HooksState& before) {
+            QStringList out;
+            const auto after = risk::captureHooks(root);
+            if (!before.ok || !after.ok) return QStringList{"unreadable"};
+            for (const auto& f : risk::compareHooks(before, after)) out << f.rule + ": " + f.message + " @ " + f.path;
+            return out;
+        };
+        auto state = risk::captureHooks(root);
+        QVERIFY(state.ok);
+        QCOMPARE(since(state), QStringList());
+        // Git's examples don't run.
+        r.write(".git/hooks/pre-push.sample", "x");
+        QCOMPARE(since(state), QStringList());
+        r.write(".git/hooks/pre-commit", "echo one");
+        QCOMPARE(since(state), QStringList{"git-hook: git hook added: pre-commit @ .git/hooks/pre-commit"});
+        state = risk::captureHooks(root);
+        r.write(".git/hooks/pre-commit", "echo two");
+        QCOMPARE(since(state), QStringList{"git-hook: git hook changed: pre-commit @ .git/hooks/pre-commit"});
+        state = risk::captureHooks(root);
+        QVERIFY(QFile::setPermissions(r.file(".git/hooks/pre-commit"), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QCOMPARE(since(state), QStringList{"git-hook: git hook changed: pre-commit @ .git/hooks/pre-commit"});
+        state = risk::captureHooks(root);
+        r.remove(".git/hooks/pre-commit");
+        QCOMPARE(since(state), QStringList{"git-hook: git hook deleted: pre-commit @ .git/hooks/pre-commit"});
+
+        // core.hooksPath: set, then a hook in its folder, then unset.
+        state = risk::captureHooks(root);
+        QDir().mkpath(root + "/scripts");
+        QFile hook(root + "/scripts/pre-commit");
+        QVERIFY(hook.open(QIODevice::WriteOnly));
+        hook.write("echo one");
+        hook.close();
+        Repo::gitIn(root, {"config", "core.hooksPath", "scripts"});
+        const QStringList moved{"git-hook-config: git hooks folder changed (core.hooksPath) @ .git/config"};
+        QCOMPARE(since(state), moved);
+        state = risk::captureHooks(root);
+        QVERIFY(hook.open(QIODevice::WriteOnly));
+        hook.write("echo two");
+        hook.close();
+        QCOMPARE(since(state), QStringList{"git-hook: git hook changed: pre-commit @ scripts/pre-commit"});
+        // A hook the diff shows too is one warning.
+        const auto hooks = risk::compareHooks(state, risk::captureHooks(root));
+        auto scanned = hooks;
+        scanned[0].fingerprint = "from the diff";
+        QCOMPARE(risk::merged(scanned, hooks), scanned);
+        QCOMPARE(risk::merged({}, hooks), hooks);
+        state = risk::captureHooks(root);
+        Repo::gitIn(root, {"config", "--unset", "core.hooksPath"});
+        QCOMPARE(since(state), moved);
+        // Newer git also runs hooks set in its config.
+        state = risk::captureHooks(root);
+        Repo::gitIn(root, {"config", "hook.mine.command", "echo hi"});
+        QCOMPARE(since(state), QStringList{"git-hook-config: git hook changed in git config @ .git/config"});
+        // Other settings don't matter.
+        state = risk::captureHooks(root);
+        Repo::gitIn(root, {"config", "user.name", "Someone"});
+        QCOMPARE(since(state), QStringList());
+        // Unreadable: no warning made up.
+        QVERIFY(!risk::captureHooks(other.path()).ok);
+        QCOMPARE(risk::compareHooks({}, state).size(), 0);
+        QCOMPARE(risk::compareHooks(state, {}).size(), 0);
+    }
+
+    void riskIgnoreScopes() {
+        QTemporaryDir state;
+        risk::IgnoreStore store(state.filePath("cortland/risk-ignores.json"));
+        const QString one = fakeKey("sk_live_", 24, 'a'), two = fakeKey("sk_live_", 24, 'b');
+        auto at = [&](const QString& path, const QString& key, int start = 10) {
+            return risk::scan({riskChange(path, {"+k = " + key}, FileStatus::Modified, start)}).value(0);
+        };
+        const risk::Finding a = at("src/a.ts", one), moved = at("src/a.ts", one, 80), changed = at("src/a.ts", two), b = at("src/b.ts", one);
+        const risk::Finding ci = risk::scan({riskChange(".github/workflows/ci.yml", {"+x"})}).value(0);
+        const QList<risk::Finding> all{a, moved, changed, b, ci};
+        QString error = "stale";
+        QCOMPARE(store.filter("/repo", all, &error), all);
+        QVERIFY(error.isEmpty());
+
+        // This warning: still when it moves, not for another key or file.
+        risk::Ignore added;
+        QVERIFY(store.add("/repo", a, risk::Scope::Warning, &error, &added));
+        QCOMPARE(store.filter("/repo", all), QList<risk::Finding>({changed, b, ci}));
+        QCOMPARE(store.filter("/repo/", all).size(), 3);  // the same folder
+        QCOMPARE(store.filter("/other", all), all);       // another project
+        QCOMPARE(added.label, QString("possible Stripe key in a.ts:10"));
+        QVERIFY(qAbs(added.at.secsTo(QDateTime::currentDateTimeUtc())) < 60);
+        // Again (as it moved): still one entry. Another store reads it.
+        QVERIFY(store.add("/repo", moved, risk::Scope::Warning));
+        QCOMPARE(risk::IgnoreStore(store.path()).list("/repo").size(), 1);
+        // Undo.
+        QVERIFY(store.remove("/repo", added.id, &error));
+        QCOMPARE(store.filter("/repo", all), all);
+        QCOMPARE(store.list("/repo").size(), 0);
+        QVERIFY(store.remove("/repo", added.id));  // already gone
+
+        // This rule in this file.
+        QVERIFY(store.add("/repo", a, risk::Scope::File, &error, &added));
+        QCOMPARE(store.filter("/repo", all), QList<risk::Finding>({b, ci}));
+        QVERIFY2(added.label.contains("possible Stripe key") && added.label.contains("src/a.ts"), qPrintable(added.label));
+        QVERIFY(store.remove("/repo", added.id));
+
+        // This rule in this project.
+        QVERIFY(store.add("/repo", a, risk::Scope::Project, &error, &added));
+        QCOMPARE(store.filter("/repo", all), QList<risk::Finding>{ci});
+        QVERIFY2(added.label.contains("this project"), qPrintable(added.label));
+
+        // The three are apart: undoing one leaves the others.
+        risk::Ignore file;
+        QVERIFY(store.add("/repo", a, risk::Scope::Warning));
+        QVERIFY(store.add("/repo", a, risk::Scope::File, nullptr, &file));
+        QCOMPARE(store.list("/repo").size(), 3);
+        QVERIFY(store.remove("/repo", added.id));
+        QCOMPARE(store.filter("/repo", all), QList<risk::Finding>({b, ci}));
+        QVERIFY(store.remove("/repo", file.id));
+        QCOMPARE(store.filter("/repo", all), QList<risk::Finding>({changed, b, ci}));
+
+        // No key in the file, nor in what's listed; only its owner reads it.
+        QFile f(store.path());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QByteArray bytes = f.readAll();
+        QVERIFY(bytes.contains("secret-stripe") && !bytes.contains(one.right(10).toUtf8()) && !bytes.contains("_live_"));
+        QCOMPARE(f.permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions{});
+        QVERIFY(!store.add({}, a, risk::Scope::Warning, &error));
+        QVERIFY(!error.isEmpty());
+    }
+
+    void riskIgnoresAreSharedByWorktrees() {
+        Repo r;
+        r.write("a", "1");
+        r.commitAll("base");
+        QTemporaryDir other, state;
+        const QString wt = QFileInfo(other.path()).canonicalFilePath() + "/wt";
+        r.git({"worktree", "add", "-q", "-b", "feature", wt});
+        risk::IgnoreStore store(state.filePath("risk-ignores.json"));
+        const auto found = risk::scan({riskChange(".gitlab-ci.yml", {"+x"})});
+        risk::Ignore added;
+        QVERIFY(store.add(verify::mainRepository(wt), found[0], risk::Scope::Warning, nullptr, &added));
+        QCOMPARE(store.filter(verify::mainRepository(r.path), found).size(), 0);
+        QVERIFY(store.remove(verify::mainRepository(r.path), added.id));
+        QCOMPARE(store.filter(verify::mainRepository(wt), found), found);
+        // Nothing went in the project.
+        QCOMPARE(r.status(), QString());
+    }
+
+    void riskIgnoreStoreDamaged_data() {
+        QTest::addColumn<QByteArray>("bytes");
+        QTest::newRow("empty") << QByteArray();
+        QTest::newRow("cut off") << QByteArray("{\"version\": 1, \"repositories\": {\"/repo\": [");
+        QTest::newRow("not ours") << QByteArray("[1, 2]");
+        QTest::newRow("newer version") << QByteArray("{\"version\": 2, \"repositories\": {}}");
+        QTest::newRow("not a list") << QByteArray("{\"version\": 1, \"repositories\": {\"/repo\": true}}");
+        QTest::newRow("bad entry") << QByteArray("{\"version\": 1, \"repositories\": {\"/repo\": [{\"id\": \"x\", \"scope\": \"everything\", \"rule\": \"ci-config\"}]}}");
+        // Good entries don't count either, in a file with a bad one.
+        QTest::newRow("bad entry elsewhere") << QByteArray("{\"version\": 1, \"repositories\": {\"/repo\": [{\"id\": \"x\", \"scope\": \"project\", \"rule\": \"ci-config\"}], \"/other\": [3]}}");
+    }
+    void riskIgnoreStoreDamaged() {
+        QFETCH(QByteArray, bytes);
+        QTemporaryDir state;
+        risk::IgnoreStore store(state.filePath("risk-ignores.json"));
+        auto read = [&] {
+            QFile f(store.path());
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("missing");
+        };
+        QFile f(store.path());
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(bytes);
+        f.close();
+        const auto found = risk::scan({riskChange(".gitlab-ci.yml", {"+x"})});
+        QString error;
+        QCOMPARE(store.filter("/repo", found, &error), found);
+        QVERIFY2(error.contains(store.path()), qPrintable(error));
+        QCOMPARE(store.list("/repo").size(), 0);
+        // Left as it is.
+        error.clear();
+        QVERIFY(!store.add("/repo", found[0], risk::Scope::Project, &error));
+        QVERIFY2(error.contains(store.path()), qPrintable(error));
+        QVERIFY(!store.remove("/repo", "x", &error));
+        QCOMPARE(read(), bytes);
+        // Deleting it starts over.
+        QVERIFY(QFile::remove(store.path()));
+        QVERIFY(store.add("/repo", found[0], risk::Scope::Project, &error));
+        QCOMPARE(store.filter("/repo", found).size(), 0);
+    }
+
+    void riskIgnoreStorePaths() {
+        const auto found = risk::scan({riskChange(".gitlab-ci.yml", {"+x"})});
+        QTemporaryDir state;
+        // Can't be written: says why.
+        QFile blocker(state.filePath("blocker"));
+        QVERIFY(blocker.open(QIODevice::WriteOnly));
+        blocker.close();
+        QString error;
+        QVERIFY(!risk::IgnoreStore(state.filePath("blocker/x/risk-ignores.json")).add("/repo", found[0], risk::Scope::File, &error));
+        QVERIFY2(error.contains("blocker"), qPrintable(error));
+        // In the state folder, and never in a project.
+        const QByteArray old = qgetenv("XDG_STATE_HOME");
+        const bool had = qEnvironmentVariableIsSet("XDG_STATE_HOME");
+        const auto restore = qScopeGuard([&] { had ? qputenv("XDG_STATE_HOME", old) : qunsetenv("XDG_STATE_HOME"); });
+        qputenv("XDG_STATE_HOME", state.path().toUtf8());
+        QCOMPARE(risk::IgnoreStore().path(), state.filePath("cortland/risk-ignores.json"));
+        qputenv("XDG_STATE_HOME", "relative");
+        QVERIFY(risk::IgnoreStore::defaultPath().startsWith(QDir::homePath() + '/'));
+    }
+
+    // MARK: - The risky change alarm
+
+    void alarmWarnsUntilUndone() {
+        RiskRig rig;
+        // An ordinary turn shows nothing.
+        rig.turn([&] { rig.repo.write("a.txt", "two\n"); });
+        QCOMPARE(rig.messages(), QStringList());
+        QVERIFY(rig.center.summary(rig.pane).isEmpty());
+
+        const QString key = fakeKey("sk_live_", 24);
+        rig.turn([&] { rig.repo.write("src/pay.ts", "a\nconst k = \"" + key.toUtf8() + "\"\n"); });
+        QCOMPARE(rig.messages(), QStringList{"possible Stripe key in pay.ts:2"});
+        const QVariantMap w = rig.center.warnings(rig.pane).first().toMap();
+        QCOMPARE(w.value("path").toString(), rig.repo.file("src/pay.ts"));
+        QVERIFY(w.value("showsChange").toBool() && w.value("lastTurn").toBool() && w.value("counts").toBool());
+        // Nothing sent to cortlandd holds it.
+        QVERIFY(!rig.sent.isEmpty());
+        for (const QJsonObject& o : std::as_const(rig.sent)) QVERIFY(!QJsonDocument(o).toJson().contains(key.mid(8).toUtf8()));
+
+        // Later turns, and the user's own edits between turns, which aren't blamed.
+        rig.repo.write(".github/workflows/ci.yml", "on: push\n");
+        rig.turn([&] { rig.repo.write("a.txt", "three\n"); });
+        rig.turn([] {});
+        QCOMPARE(rig.messages(), QStringList{"possible Stripe key in pay.ts:2"});
+        QVERIFY(!rig.center.warnings(rig.pane).first().toMap().value("lastTurn").toBool());
+        // Moved: the same warning, at its new line.
+        rig.turn([&] { rig.repo.write("src/pay.ts", "a\nb\nconst k = \"" + key.toUtf8() + "\"\n"); });
+        QTRY_COMPARE(rig.messages(), QStringList{"possible Stripe key in pay.ts:3"});
+        // Undone without ever being committed.
+        rig.turn([&] { rig.repo.remove("src/pay.ts"); });
+        QTRY_COMPARE(rig.messages(), QStringList());
+    }
+
+    void alarmKeepsAKeyThatMayBeCommitted_data() {
+        QTest::addColumn<bool>("putBack");
+        QTest::newRow("committed") << false;
+        QTest::newRow("committed, and HEAD put back") << true;
+    }
+    void alarmKeepsAKeyThatMayBeCommitted() {
+        QFETCH(bool, putBack);
+        RiskRig rig;
+        const QString before = rig.repo.git({"rev-parse", "HEAD"}).trimmed();
+        rig.turn([&] { rig.repo.write("k.txt", fakeKey("xoxb-", 20).toUtf8()); });
+        QCOMPARE(rig.messages().size(), 1);
+        rig.repo.commitAll("oops");
+        if (putBack) rig.repo.git({"reset", "-q", "--hard", before});
+        rig.turn([&] { rig.repo.remove("k.txt"); });
+        rig.settle();
+        QCOMPARE(rig.messages(), QStringList{"possible Slack token in k.txt:1"});
+        // Other warnings do clear once HEAD has moved.
+        rig.turn([&] { rig.repo.write("Jenkinsfile", "x\n"); });
+        QCOMPARE(rig.messages().size(), 2);
+        rig.repo.commitAll("ci");
+        rig.turn([&] { rig.repo.remove("Jenkinsfile"); });
+        QTRY_COMPARE(rig.messages().size(), 1);
+    }
+
+    void alarmFollowsAFileThatKeepsChanging() {
+        RiskRig rig;
+        auto fingerprint = [&] { return rig.center.warnings(rig.pane).first().toMap().value("id").toString(); };
+        rig.turn([&] { rig.repo.write(".gitlab-ci.yml", "one\n"); });
+        const QString first = fingerprint();
+        rig.turn([&] { rig.repo.write(".gitlab-ci.yml", "two\n"); });
+        rig.settle();
+        QCOMPARE(rig.messages(), QStringList{"CI file added: .gitlab-ci.yml"});  // one, as the first turn's
+        QVERIFY(fingerprint() != first);
+        // The snapshot is gone: kept, though the file is as it was.
+        for (const QString& ref : rig.repo.snapshotRefs()) rig.repo.git({"update-ref", "-d", ref});
+        rig.repo.git({"reflog", "expire", "--expire=now", "--all"});
+        rig.repo.git({"gc", "-q", "--prune=now"});
+        rig.repo.remove(".gitlab-ci.yml");
+        rig.center.recheck(rig.pane);
+        rig.settle();
+        QCOMPARE(rig.messages().size(), 1);
+    }
+
+    // A turn that changed hooks but no files is scanned, and starts nothing else.
+    void alarmScansHooksOnlyTurns() {
+        RiskRig rig;
+        QSignalSpy shown(&rig.turns, &TurnCoordinator::turnFinishedWithChanges);
+        rig.turn([&] { rig.repo.write(".git/hooks/pre-commit", "#!/bin/sh\n"); });
+        QCOMPARE(rig.messages(), QStringList{"git hook added: pre-commit"});
+        QVERIFY(!rig.center.warnings(rig.pane).first().toMap().value("showsChange").toBool());
+        rig.turn([&] { rig.repo.git({"config", "core.hooksPath", "elsewhere"}); });
+        QCOMPARE(rig.messages().size(), 2);
+        QCOMPARE(shown.size(), 0);
+        rig.turn([&] {
+            rig.repo.remove(".git/hooks/pre-commit");
+            rig.repo.git({"config", "--unset", "core.hooksPath"});
+        });
+        QTRY_COMPARE(rig.messages(), QStringList());
+        QCOMPARE(shown.size(), 0);
+    }
+
+    // One that ends with its program, not with done.
+    void alarmScansATurnItsProgramEnded() {
+        RiskRig rig;
+        QSignalSpy shown(&rig.turns, &TurnCoordinator::turnFinishedWithChanges);
+        rig.turn([&] { rig.repo.write("Jenkinsfile", "x\n"); }, AgentState::Idle);
+        QCOMPARE(rig.messages().size(), 1);
+        QCOMPARE(shown.size(), 0);
+    }
+
+    void alarmScansOnlyWhatsItsOwn() {
+        RiskRig rig;
+        rig.scans = false;  // cortlandd's
+        rig.turns.agentStateChanged(rig.pane, AgentState::Working, true, rig.repo.path);
+        rig.turns.waitForSnapshots();
+        rig.repo.write("Jenkinsfile", "x\n");
+        QSignalSpy scanned(&rig.turns, &TurnCoordinator::turnScanned), checked(&rig.turns, &TurnCoordinator::turnChecked);
+        rig.turns.agentStateChanged(rig.pane, AgentState::Done, true, rig.repo.path);
+        QTRY_COMPARE(checked.size(), 1);
+        QCOMPARE(scanned.size(), 0);
+        // Switched off.
+        rig.scans = true;
+        rig.turn([&] { rig.repo.write("Jenkinsfile", "y\n"); });
+        QCOMPARE(rig.messages().size(), 1);
+        rig.center.setEnabled(false);
+        QCOMPARE(rig.messages().size(), 0);
+        QVERIFY(rig.center.summary(rig.pane).isEmpty());
+        rig.turns.agentStateChanged(rig.pane, AgentState::Working, true, rig.repo.path);
+        rig.turns.waitForSnapshots();
+        rig.repo.write(".circleci/config.yml", "x\n");
+        rig.turns.agentStateChanged(rig.pane, AgentState::Done, true, rig.repo.path);
+        QTRY_COMPARE(checked.size(), 3);
+        rig.center.setEnabled(true);
+        QCOMPARE(rig.messages().size(), 1);
+    }
+
+    // What a turn pulled isn't the agent's doing; what it pushed is.
+    void alarmTellsPulledFromPushed() {
+        RiskRig rig;
+        QTemporaryDir other;
+        const QString origin = other.filePath("o.git"), clone = other.filePath("clone");
+        rig.repo.git({"init", "-q", "--bare", "-b", "main", origin});
+        rig.repo.git({"config", "pull.rebase", "false"});
+        for (const auto& [k, v] : {std::pair{"user.name", "T"}, {"user.email", "t@e.x"}}) rig.repo.git({"config", k, v});
+        rig.repo.write("Jenkinsfile", "base\n");
+        rig.repo.write("tests/old.test.ts", "expect(1).toBe(1)\n");
+        rig.repo.commitAll("base");
+        rig.repo.git({"remote", "add", "origin", origin});
+        rig.repo.git({"push", "-q", "-u", "origin", "main"});
+        rig.repo.git({"clone", "-q", origin, clone});
+        auto upstream = [&](const QString& file, const QByteArray& text) {
+            const QString path = clone + '/' + file;
+            QDir().mkpath(QFileInfo(path).path());
+            if (text.isEmpty()) QFile::remove(path);
+            else WorktreeRig::write(path, text);
+            Repo::gitIn(clone, {"add", "-A"});
+            Repo::gitIn(clone, {"commit", "-qm", "upstream"});
+            Repo::gitIn(clone, {"pull", "-q", "--no-rebase", "--no-edit"});
+            Repo::gitIn(clone, {"push", "-q"});
+        };
+        auto pull = [&] { rig.repo.git({"pull", "-q", "--no-edit"}); };
+
+        // Fast forward, with a deleted test; then a merge.
+        upstream("Jenkinsfile", "theirs\n");
+        upstream("tests/old.test.ts", {});
+        rig.turn(pull);
+        QCOMPARE(rig.repo.read("Jenkinsfile"), QByteArray("theirs\n"));
+        QCOMPARE(rig.messages(), QStringList());
+        upstream(".circleci/config.yml", "theirs\n");
+        rig.turn([&] {
+            rig.repo.write("mine.txt", "mine\n");
+            rig.repo.commitAll("mine");
+            pull();
+        });
+        QCOMPARE(rig.messages(), QStringList());
+        // Fetched before the turn and merged in it.
+        upstream("Jenkinsfile", "theirs 2\n");
+        rig.repo.git({"fetch", "-q"});
+        rig.turn([&] { rig.repo.git({"merge", "-q", "--no-edit", "origin/main"}); });
+        QCOMPARE(rig.repo.read("Jenkinsfile"), QByteArray("theirs 2\n"));
+        QCOMPARE(rig.messages(), QStringList());
+        // Pulled, then edited.
+        upstream("Jenkinsfile", "theirs 3\n");
+        rig.turn([&] { pull(); rig.repo.write("Jenkinsfile", "edited\n"); });
+        QCOMPARE(rig.messages(), QStringList{"CI file changed: Jenkinsfile"});
+        rig.turn([&] { rig.repo.git({"checkout", "-q", "."}); });
+        rig.settle();
+        rig.alarmForget();
+
+        // An old branch with the same content, not merged here.
+        rig.repo.git({"push", "-q", "origin", "main"});
+        Repo::gitIn(clone, {"pull", "-q"});
+        Repo::gitIn(clone, {"checkout", "-qb", "side"});
+        WorktreeRig::write(clone + "/.gitlab-ci.yml", "same\n");
+        Repo::gitIn(clone, {"add", "-A"});
+        Repo::gitIn(clone, {"commit", "-qm", "side"});
+        Repo::gitIn(clone, {"push", "-q", "origin", "side"});
+        rig.repo.git({"fetch", "-q"});
+        rig.turn([&] { rig.repo.write(".gitlab-ci.yml", "same\n"); rig.repo.commitAll("mine"); });
+        QCOMPARE(rig.messages(), QStringList{"CI file added: .gitlab-ci.yml"});
+        rig.alarmForget();
+
+        // Committed and pushed by the turn itself.
+        rig.turn([&] {
+            rig.repo.write("pushed.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.commitAll("leak");
+            rig.repo.git({"push", "-q", "origin", "main"});
+        });
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in pushed.txt:1"});
+        rig.alarmForget();
+
+        // Pushed as a pull request, squashed there, and pulled back.
+        rig.turn([&] {
+            rig.repo.git({"checkout", "-qb", "pr"});
+            rig.repo.write("squashed.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.commitAll("leak");
+            rig.repo.git({"push", "-q", "origin", "pr"});
+            Repo::gitIn(clone, {"checkout", "-q", "main"});
+            Repo::gitIn(clone, {"pull", "-q"});
+            Repo::gitIn(clone, {"merge", "-q", "--squash", "origin/pr"});
+            Repo::gitIn(clone, {"commit", "-qm", "squashed"});
+            Repo::gitIn(clone, {"push", "-q", "origin", "main"});
+            rig.repo.git({"checkout", "-q", "main"});
+            pull();
+        });
+        QVERIFY(rig.repo.exists("squashed.txt"));
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in squashed.txt:1"});
+        rig.alarmForget();
+
+        // Or merged there: the pulled tip has the turn's own commit in it.
+        rig.turn([&] {
+            rig.repo.git({"checkout", "-qb", "pr2"});
+            rig.repo.write("merged.txt", fakeKey("ghp_", 36).toUtf8());
+            rig.repo.commitAll("leak");
+            rig.repo.git({"push", "-q", "origin", "pr2"});
+            Repo::gitIn(clone, {"pull", "-q"});
+            Repo::gitIn(clone, {"merge", "-q", "--no-ff", "--no-edit", "origin/pr2"});
+            Repo::gitIn(clone, {"push", "-q", "origin", "main"});
+            rig.repo.git({"checkout", "-q", "main"});
+            pull();
+        });
+        QVERIFY(rig.repo.exists("merged.txt"));
+        QCOMPARE(rig.messages(), QStringList{"possible GitHub token in merged.txt:1"});
+    }
+
+    // With no cortlandd: the three choices, undoing one, and a store that fails.
+    void alarmIgnoresAndUndoes() {
+        RiskRig rig;
+        QSignalSpy done(&rig.center, &RiskCenter::ignoreDone);
+        const QString key = fakeKey("AKIA", 16, 'Z');
+        rig.turn([&] {
+            rig.repo.write("a/one.txt", key.toUtf8() + "\n" + fakeKey("AKIA", 16, 'Q').toUtf8() + "\n");
+            rig.repo.write("b/two.txt", key.toUtf8());
+            rig.repo.write("a.test.ts", "it.only('x', f)\n");
+        });
+        QCOMPARE(rig.messages().size(), 4);
+        // Most serious first, and weakened tests last.
+        QCOMPARE(rig.messages().last(), QString("only some tests run in a.test.ts:1"));
+        QCOMPARE(rig.center.summary(rig.pane), (QVariantMap{{"text", "possible AWS key in one.txt:1"}, {"more", 3}, {"counts", true}}));
+        auto ignoreFirst = [&](const char* scope) {
+            rig.center.ignore(rig.pane, rig.center.warnings(rig.pane).first().toMap().value("id").toString(), scope);
+            return done.takeLast().at(1).toString();
+        };
+        QCOMPARE(ignoreFirst("warning"), QString());
+        QCOMPARE(rig.messages().size(), 3);
+        QCOMPARE(rig.messages().first(), QString("possible AWS key in one.txt:2"));
+        QCOMPARE(ignoreFirst("file"), QString());
+        QCOMPARE(rig.messages(), (QStringList{"possible AWS key in two.txt:1", "only some tests run in a.test.ts:1"}));
+        QCOMPARE(ignoreFirst("project"), QString());
+        QCOMPARE(rig.messages(), QStringList{"only some tests run in a.test.ts:1"});
+        QVERIFY(!rig.center.summary(rig.pane).value("counts").toBool());
+
+        // In Preferences, newest first; removing one brings its warning back.
+        QCOMPARE(rig.center.ignored().size(), 3);
+        QCOMPARE(rig.center.ignored().first().toMap().value("project").toString(), QFileInfo(rig.repo.path).fileName());
+        for (const QVariant& v : rig.center.ignored()) {
+            const QVariantMap i = v.toMap();
+            QVERIFY(!i.value("date").toString().isEmpty());
+            if (i.value("label").toString().contains("in this project")) rig.center.removeIgnored(i.value("repository").toString(), i.value("id").toString());
+        }
+        QCOMPARE(rig.center.ignored().size(), 2);
+        QCOMPARE(rig.messages().size(), 2);
+
+        // A damaged store: everything warns, ignoring fails and says why.
+        QFile store(rig.state.filePath("ignores.json"));
+        QVERIFY(store.open(QIODevice::ReadOnly));
+        QVERIFY(!store.readAll().contains(key.toUtf8()));
+        store.close();
+        QVERIFY(store.open(QIODevice::WriteOnly));
+        store.write("{ broken");
+        store.close();
+        QVERIFY(ignoreFirst("warning").contains("couldn't read"));
+        QCOMPARE(rig.messages().size(), 2);
+        rig.center.refreshIgnored();
+        QVERIFY(rig.center.ignored().isEmpty());
+        QVERIFY(rig.center.ignoredError().contains("couldn't read"));
+        // A warning that isn't there any more.
+        rig.center.ignore(rig.pane, "gone", "warning");
+        QVERIFY(!done.takeLast().at(1).toString().isEmpty());
     }
 };
 

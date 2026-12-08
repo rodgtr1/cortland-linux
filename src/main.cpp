@@ -50,6 +50,7 @@
 #include "changesselection.h"
 #include "github.h"
 #include "verify.h"
+#include "riskcenter.h"
 #include "sandbox.h"
 #include "handoffcoordinator.h"
 #include "searchmodel.h"
@@ -550,6 +551,28 @@ int main(int argc, char* argv[]) {
         localSandboxServer->listen();
     };
 
+    // Warnings about risky changes in agents' turns (riskcenter.h).
+    RiskCenter riskCenter;
+    riskCenter.setEnvironment({
+        [&daemonControl](const QJsonObject& update) {
+            if (!daemonControl.isAttached() || !daemonControl.hasCapability(QStringLiteral("risk_alarm"))) return false;
+            daemonControl.sendWindowUpdate(update);
+            return true;
+        },
+        [&automation](const QString& paneId) {
+            TerminalView* v = automation.pane(paneId);
+            return v && !v->daemonSessionId().isEmpty() ? v->daemonSessionId() : automation.headlessSession(paneId);
+        },
+        [&automation, isRemote](const QString& paneId) {
+            return !isRemote && automation.pane(paneId) && !automation.checksElsewhere(paneId);
+        },
+        isRemote,
+    });
+    riskCenter.setEnabled(config.alarmEnabled());
+    QObject::connect(&config, &Config::changed, &riskCenter, [&] { riskCenter.setEnabled(config.alarmEnabled()); });
+    automation.setRiskSummary([&riskCenter](const QString& paneId) { return riskCenter.summary(paneId); });
+    QObject::connect(&riskCenter, &RiskCenter::changed, &automation, &Automation::agentRowsChanged);
+
     bool daemonControlUiAttached = false;
     auto attachDaemonControlUi = [&] {
         if (daemonControlUiAttached) return;
@@ -563,6 +586,7 @@ int main(int argc, char* argv[]) {
             desk.setRemotePending(approvals);
             desk.setRemoteSessionAutoApprove(snap.value(QStringLiteral("sessionAutoApprove")).toBool(false));
             automation.applyDaemonSnapshot(snap);
+            riskCenter.applySnapshot(snap);
             resetMultiWindow();
         };
         hydrateSnapshot(daemonControl.snapshot());
@@ -628,8 +652,10 @@ int main(int argc, char* argv[]) {
             // session_opened also reaches automation: a headless worker
             // (meta.headless) is listed in its Agents inbox.
             if (kind == QLatin1String("window_list") || kind == QLatin1String("session_size")) return;
+            if (riskCenter.applyStateEvent(ev)) return;
             automation.applyDaemonStateEvent(ev);
         });
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &riskCenter, &RiskCenter::disconnected);
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
                              auto* conn = new IpcConnection(
@@ -711,10 +737,17 @@ int main(int argc, char* argv[]) {
         return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("headless_checks"));
     });
     if (!isRemote) {
-        QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator, &automation](TerminalView* view) {
+        QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator, &automation, &riskCenter](TerminalView* view) {
             const QString id = view->paneId();
             QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &turnCoordinator,
                              [&turnCoordinator, &automation, view, id](AgentStateDetector::State state) {
+                                 // Reopened during a turn: go on with it.
+                                 if (QJsonObject turn = view->attachedTurn(); !turn.isEmpty() && !automation.checksElsewhere(id)) {
+                                     turn[QStringLiteral("state")] = int(state);
+                                     turn[QStringLiteral("directory")] = view->workingDirectory();
+                                     turnCoordinator.restorePane(id, turn);
+                                     return;
+                                 }
                                  const QDateTime at = view->agent()->changedAt();
                                  turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
                                                                    view->agent()->hookAuthoritative(),
@@ -723,7 +756,22 @@ int main(int argc, char* argv[]) {
                              });
             QObject::connect(view, &QObject::destroyed, &turnCoordinator,
                              [&turnCoordinator, id] { turnCoordinator.paneClosed(id); });
+            QObject::connect(view, &QObject::destroyed, &riskCenter, [&riskCenter, &automation, id] {
+                // Unless it goes on in another view (agent view, Keep as tab).
+                QTimer::singleShot(0, &riskCenter, [&riskCenter, &automation, id] {
+                    if (!automation.pane(id) && !automation.isHeadless(id)) riskCenter.paneClosed(id);
+                });
+            });
         });
+        turnCoordinator.setScans([&automation, &riskCenter](const QString& paneId) {
+            return riskCenter.enabled() && !automation.checksElsewhere(paneId);
+        });
+        QObject::connect(&turnCoordinator, &TurnCoordinator::snapshotFinished, &riskCenter,
+                         [&turnCoordinator, &riskCenter](const QString& paneId, const QString& commit) {
+                             if (!commit.isEmpty()) riskCenter.turnStarted(paneId, turnCoordinator.savePane(paneId));
+                         });
+        QObject::connect(&turnCoordinator, &TurnCoordinator::turnScanned, &riskCenter, &RiskCenter::turnScanned);
+        QObject::connect(&automation, &Automation::turnReleased, &turnCoordinator, &TurnCoordinator::restoreBaseline);
     }
 
     automation.setApprovalDesk(&desk);
@@ -1032,6 +1080,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("changesSelection", &changesSelection);
     engine.rootContext()->setContextProperty("prModel", &prModel);
     engine.rootContext()->setContextProperty("verifyModel", &verifyModel);
+    engine.rootContext()->setContextProperty("riskCenter", &riskCenter);
     engine.rootContext()->setContextProperty("fileTree", &fileTree);
     engine.rootContext()->setContextProperty("searchModel", &searchModel);
     engine.rootContext()->setContextProperty("desktop", &desktop);

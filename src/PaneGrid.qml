@@ -61,7 +61,7 @@ Item {
     signal confirmLink(string url)
 
     ListModel { id: panes }
-    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath}
+    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope}
     ListModel { id: changePanes }
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
@@ -82,12 +82,12 @@ Item {
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
-    // followedPane, focusPath}.
+    // followedPane, focusPath, scope}.
     function addChangesPane(paneId, root, opts) {
         opts = opts || {}
         changePanes.append({ entryId: paneId, root: root, sourceKind: opts.sourceKind || "uncommitted",
                              defaultBranch: opts.defaultBranch || "", followedPane: opts.followedPane || "",
-                             focusPath: opts.focusPath || "" })
+                             focusPath: opts.focusPath || "", scope: opts.scope === undefined ? -1 : opts.scope })
     }
 
     // Splits `target` with a changes pane beside it; false at the pane limit.
@@ -726,6 +726,7 @@ Item {
             required property string defaultBranch
             required property string followedPane
             required property string focusPath
+            required property int scope
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             x: rect.x
             y: rect.y
@@ -739,7 +740,10 @@ Item {
                 model.sourceKind = sourceKind
                 model.defaultBranch = defaultBranch
                 model.tabPanes = paneLayout.panes(grid.tree)
-                if (followedPane.length > 0) model.showTurn(followedPane, focusPath)
+                if (followedPane.length > 0) {
+                    model.showTurn(followedPane, focusPath)
+                    if (scope >= 0) model.scope = scope
+                }
                 else if (focusPath.length > 0) model.focusFile(focusPath)
                 model.repositoryRoot = root
                 grid.setView(entryId, changesView)

@@ -701,7 +701,9 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
             const qint64 ms = qint64(agentObj.value(QStringLiteral("changedAtMs")).toInteger(0));
             const QDateTime at = ms > 0 ? QDateTime::fromMSecsSinceEpoch(ms).toUTC()
                                         : QDateTime::currentDateTimeUtc();
+            m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
             m_agent->restoreState(st, at, agentObj.value(QStringLiteral("hookAuthoritative")).toBool(false));
+            m_attachedTurn = {};
         }
     }
     if (m_sandboxed && m_sandboxConfine.contains(QStringLiteral("root"))) {

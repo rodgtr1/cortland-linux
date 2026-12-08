@@ -1289,8 +1289,10 @@ ApplicationWindow {
                         || (kind === "branch" && m.defaultBranch !== (opts.defaultBranch || ""))) continue
                 win.selectTab(i)
                 g.focusPane(v.paneId)
-                if (opts.followedPane) m.showTurn(opts.followedPane, opts.focusPath || "")
-                else if (opts.focusPath) m.focusFile(opts.focusPath)
+                if (opts.followedPane) {
+                    m.showTurn(opts.followedPane, opts.focusPath || "")
+                    if (opts.scope !== undefined) m.scope = opts.scope
+                } else if (opts.focusPath) m.focusFile(opts.focusPath)
                 return
             }
         }
@@ -1485,6 +1487,18 @@ ApplicationWindow {
                 win.currentGrid.focusPane(win.currentGrid.activePane)
         })
     }
+    // An agent's risky changes (riskcenter.h).
+    RiskDialog {
+        id: riskDialog
+        onShowChange: (w) => {
+            close()
+            win.openChanges(w.root, { followedPane: paneId, focusPath: w.file, scope: w.lastTurn ? 1 : 2 })
+        }
+        // The keys go back to the inbox it was opened from.
+        onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
+    }
+    function showRisks(paneId, name) { riskDialog.show(paneId, name) }
+
     // An answer that couldn't be saved: said where it can't be missed.
     Connections {
         target: verifyModel

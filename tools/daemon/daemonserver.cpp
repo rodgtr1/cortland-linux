@@ -7,6 +7,8 @@
 #include "panelaunch.h"
 #include "panenames.h"
 #include "ptyprocess.h"
+#include "riskalarm.h"
+#include "turncoordinator.h"
 #include "verify.h"
 
 #include <QDateTime>
@@ -856,6 +858,7 @@ bool DaemonServer::takeoverAndListen() {
 
     applyHandoffState(stagedHandoffState);
     reloadOpenTasksFromSessions();
+    restoreRisk(stagedHandoffState.value(QStringLiteral("risk")).toObject());
     restoreChecks(stagedHandoffState.value(QStringLiteral("checks")).toObject());
     pruneExitedSessions();
     scheduleExitedPrune();
@@ -1262,6 +1265,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
             if (other && other->attachedSessionId() == sessionId) other->setAttachedSessionId({});
         }
     }
+    leaveTurn(session);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (PtyAttachment* existing = session->findAttachment(client)) {
         existing->windowToken = winToken;
@@ -1283,6 +1287,22 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) {
         session->meta.remove(QStringLiteral("headless"));
         if (std::exchange(session->paneless, false)) {
+            // A turn under way ends in the window, which scans it.
+            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_turns) {
+                if (const QJsonObject baseline = m_turns->saveBaseline(session->paneId()); !baseline.isEmpty()) {
+                    w->client->sendJson(FrameType::StateEvent, {
+                        {QStringLiteral("kind"), QStringLiteral("turn_released")},
+                        {QStringLiteral("sessionId"), session->id},
+                        {QStringLiteral("paneId"), session->paneId()},
+                        {QStringLiteral("baseline"), baseline},
+                    });
+                }
+            }
+            if (m_turns) {
+                QJsonObject turn = m_turns->savePane(session->paneId());
+                turn.remove(QStringLiteral("finishedFrom"));
+                if (!turn.isEmpty()) m_windowTurns.insert(session->paneId(), turn);
+            }
             // Its checks are the window's from here on.
             if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
                 const QVariantMap saved = m_verify->savePane(session->paneId());
@@ -1332,6 +1352,8 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         return;
     }
 
+    QJsonObject agentState = session->agentStateJson();
+    if (const QJsonObject turn = turnUnderWay(session); !turn.isEmpty()) agentState[QStringLiteral("turn")] = turn;
     client->sendJson(FrameType::Attached, {
         {QStringLiteral("ok"), true},
         {QStringLiteral("sessionId"), session->id},
@@ -1339,7 +1361,7 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
         {QStringLiteral("exited"), false},
         {QStringLiteral("exitCode"), 0},
         {QStringLiteral("replayBytes"), qint64(replay.size())},
-        {QStringLiteral("agentState"), session->agentStateJson()},
+        {QStringLiteral("agentState"), agentState},
     });
 
     // Stream retained raw PTY output in bounded chunks, then ReplayDone.
@@ -1770,6 +1792,8 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     const QString pid = s->paneId();
     dropChecks(s, true);
     m_checks.remove(pid);
+    m_windowTurns.remove(pid);
+    if (m_risk) m_risk->forget(sid);
     resolveStatusWaiters(sid, {}, true);
     resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);

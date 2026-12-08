@@ -42,11 +42,13 @@
 #include "remoteinstaller.h"
 #include "remotetransport.h"
 #include "remoteworkspacebackend.h"
+#include "riskcenter.h"
 #include "sandbox.h"
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "taskboard.h"
+#include "turncoordinator.h"
 #include "verify.h"
 #include "panelayout.h"
 #include "workspacebackend.h"
@@ -344,6 +346,68 @@ struct HeadlessChecksRig {
         return QTest::qWaitFor([&] { return state() == QLatin1String(want) && (wantTries < 0 || tries() == wantTries); }, 10000);
     }
 };
+
+// A window's risky change alarm, on a HeadlessChecksRig's cortlandd.
+struct RiskWindow {
+    DaemonControlClient client;
+    RiskCenter center;
+    TurnCoordinator turns;
+    QSet<QString> panes;               // open here
+    QHash<QString, QString> sessions;  // by pane
+    QStringList errors;                // what ignoring answered
+    QByteArray heard;                  // every event and snapshot
+
+    explicit RiskWindow(bool hasRisk = true, const QString& store = {}) : center(nullptr, store) {
+        center.setEnvironment({[this, hasRisk](const QJsonObject& o) {
+                                   if (!hasRisk || !client.isAttached() || !client.hasCapability(QStringLiteral("risk_alarm"))) return false;
+                                   client.sendWindowUpdate(o);
+                                   return true;
+                               },
+                               [this](const QString& p) { return sessions.value(p); },
+                               [this](const QString& p) { return panes.contains(p); }, false});
+        turns.setScans([this](const QString& p) { return panes.contains(p) && center.enabled(); });
+        QObject::connect(&turns, &TurnCoordinator::turnScanned, &center, &RiskCenter::turnScanned);
+        QObject::connect(&turns, &TurnCoordinator::snapshotFinished, &center, [this](const QString& p, const QString& commit) {
+            if (!commit.isEmpty()) center.turnStarted(p, turns.savePane(p));
+        });
+        QObject::connect(&client, &DaemonControlClient::stateEvent, &center, [this](const QJsonObject& e) {
+            heard += QJsonDocument(e).toJson();
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("turn_released"))
+                turns.restoreBaseline(e.value(QStringLiteral("paneId")).toString(), e.value(QStringLiteral("baseline")).toObject());
+            center.applyStateEvent(e);
+        });
+        QObject::connect(&center, &RiskCenter::ignoreDone, &center, [this](const QString&, const QString& e) { errors << e; });
+    }
+    bool attach(const HeadlessChecksRig& rig) {
+        client.setMultiAttach(true);
+        if (!client.attach(rig.sock, rig.ctrl, false, 2000)) return false;
+        heard += QJsonDocument(client.snapshot()).toJson();
+        center.applySnapshot(client.snapshot());
+        const QJsonObject all = client.snapshot().value(QStringLiteral("sessions")).toObject();
+        for (auto it = all.begin(); it != all.end(); ++it) sessions[it->toObject().value(QStringLiteral("paneId")).toString()] = it.key();
+        return true;
+    }
+    QStringList messages(const QString& pane) const {
+        QStringList out;
+        for (const QVariant& v : center.warnings(pane)) out << v.toMap().value(QStringLiteral("message")).toString();
+        return out;
+    }
+    void ignoreFirst(const QString& pane, const char* scope) {
+        center.ignore(pane, center.warnings(pane).first().toMap().value(QStringLiteral("id")).toString(), QString::fromLatin1(scope));
+    }
+    // A turn of a pane's agent here.
+    void turn(const QString& pane, const QString& dir, const std::function<void()>& work) {
+        turns.agentStateChanged(pane, turns::AgentState::Working, true, dir);
+        turns.waitForSnapshots();
+        work();
+        QSignalSpy scanned(&turns, &TurnCoordinator::turnScanned);
+        turns.agentStateChanged(pane, turns::AgentState::Done, true, dir);
+        QVERIFY(QTest::qWaitFor([&] { return scanned.size() == 1; }, 15000));
+    }
+};
+
+// Put together here, so this file holds nothing that looks like a key.
+QByteArray fakeStripeKey() { return QByteArray("sk_") + "live_" + QByteArray("a1B2c3D4").repeated(3); }
 
 class DaemonTests : public QObject {
     Q_OBJECT
@@ -4200,6 +4264,411 @@ private slots:
         QVERIFY(rig.turn("good\n"));
         QVERIFY(rig.waitState("passed", 1));
         ::close(fd);
+    }
+
+    // --- risky change alarm ---------------------------------------------------------
+
+    static QStringList riskShown(HeadlessChecksRig& rig, const QString& session) {
+        QStringList out;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] {
+            for (const QJsonValue& v : rig.daemon->server->riskForTest(session).value(QStringLiteral("shown")).toArray()) out << v.toString();
+        }, Qt::BlockingQueuedConnection);
+        return out;
+    }
+    static int riskScans(HeadlessChecksRig& rig) {
+        int n = 0;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { n = rig.daemon->server->riskScansForTest(); }, Qt::BlockingQueuedConnection);
+        return n;
+    }
+    // A headless turn, through to its scan.
+    static bool riskTurn(HeadlessChecksRig& rig, const std::function<void()>& work) {
+        const int before = riskScans(rig), snapshots = rig.snapshots();
+        rig.report("busy");
+        if (!QTest::qWaitFor([&] { return rig.snapshots() > snapshots; }, 10000)) return false;
+        work();
+        rig.report("done");
+        return QTest::qWaitFor([&] { return riskScans(rig) == before + 1; }, 10000);
+    }
+    static bool takeOver(HeadlessChecksRig& rig) {
+        auto next = std::make_unique<TestDaemon>(rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, rig.ctrl,
+                                                 rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("new-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        rig.daemon = std::move(next);
+        return ok;
+    }
+    // Every file the test's cortlandd could have written, but the checkout's own.
+    static bool holdsKey(HeadlessChecksRig& rig, const QByteArray& key) {
+        QDirIterator it(rig.dir.path(), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString path = it.next();
+            if (path.startsWith(rig.repo + QLatin1Char('/'))) continue;
+            QFile f(path);
+            if (f.open(QIODevice::ReadOnly) && f.readAll().contains(key)) return true;
+        }
+        return false;
+    }
+
+    // Start to finish with no window: a headless worker's turn adds a key, and
+    // the warning lasts through a later turn, a takeover and its program's end.
+    // A window ignores it only at the last.
+    void riskHeadlessEndToEnd() {
+        QStringList logged;
+        static QStringList* sink = nullptr;
+        static QMutex lock;
+        sink = &logged;
+        const QtMessageHandler old = qInstallMessageHandler([](QtMsgType, const QMessageLogContext&, const QString& m) {
+            const QMutexLocker l(&lock);
+            if (sink) *sink << m;
+        });
+        auto unhook = qScopeGuard([&] {
+            qInstallMessageHandler(old);
+            const QMutexLocker l(&lock);
+            sink = nullptr;
+        });
+        const QByteArray key = fakeStripeKey();
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/code.txt"), "ordinary\n"); }));
+        QCOMPARE(riskShown(rig, rig.session), QStringList());
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/pay.ts"), "x\nconst k = '" + key + "'\n"); }));
+        const QStringList warning{QStringLiteral("possible Stripe key in pay.ts:2")};
+        QCOMPARE(riskShown(rig, rig.session), warning);
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/code.txt"), "later\n"); }));
+        QTest::qWait(500);
+        QCOMPARE(riskShown(rig, rig.session), warning);
+        // Taken over mid-turn: the hooks it's compared with go along.
+        const int snapshots = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > snapshots, 10000);
+        QVERIFY(takeOver(rig));
+        QCOMPARE(riskShown(rig, rig.session), warning);
+        rig.write(QStringLiteral("repo/.git/hooks/pre-push"), "#!/bin/sh\n");
+        rig.report("done");
+        const QStringList both{warning.first(), QStringLiteral("git hook added: pre-push")};
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, rig.session), both, 10000);
+        QVERIFY(!rig.daemon->hasAttachedWindow());
+        // Its turn ends with its program, which the warnings outlive.
+        rig.report("busy");
+        QTest::qWait(1000);
+        rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n");
+        QJsonArray listed;
+        QVERIFY(DaemonPty::listSessions(listed, rig.sock));
+        pid_t agent = 0;
+        for (const QJsonValue& v : listed)
+            if (v.toObject().value(QStringLiteral("sessionId")).toString() == rig.session)
+                agent = pid_t(v.toObject().value(QStringLiteral("pid")).toInt());
+        QVERIFY(agent > 1);
+        ::kill(agent, SIGKILL);
+        const QStringList three = both + QStringList{QStringLiteral("CI file added: Jenkinsfile")};
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, rig.session), three, 10000);
+
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        QCOMPARE(window.messages(rig.pane), three);
+        window.ignoreFirst(rig.pane, "warning");
+        QTRY_COMPARE_WITH_TIMEOUT(window.errors, QStringList{QString()}, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(rig.pane), three.mid(1), 3000);
+        QCOMPARE(riskShown(rig, rig.session), three.mid(1));
+
+        // Nowhere does the key appear.
+        QVERIFY(!window.heard.isEmpty() && !window.heard.contains(key));
+        QVERIFY(!holdsKey(rig, key));
+        const QMutexLocker l(&lock);
+        QVERIFY(!logged.join(QLatin1Char('\n')).contains(QString::fromLatin1(key)));
+    }
+
+    // A pane's agent: the window scans it, and quitting and opening again
+    // brings its warning back. cortlandd scans nothing of it.
+    void riskPaneSurvivesTheWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pane = rig.leadPane;
+        const QStringList warning{QStringLiteral("possible Stripe key in pay.ts:1")};
+        {
+            RiskWindow window, other;
+            QVERIFY(window.attach(rig));
+            QVERIFY(other.attach(rig));
+            window.panes << pane;
+            window.turn(pane, rig.repo, [&] { rig.write(QStringLiteral("repo/pay.ts"), fakeStripeKey()); });
+            QCOMPARE(window.messages(pane), warning);
+            QTRY_COMPARE_WITH_TIMEOUT(other.messages(pane), warning, 3000);  // another window's row
+            window.client.detach();
+            other.client.detach();
+        }
+        QCOMPARE(riskScans(rig), 0);
+        QVERIFY(takeOver(rig));
+        RiskWindow again;
+        QVERIFY(again.attach(rig));
+        again.panes << pane;
+        QCOMPARE(again.messages(pane), warning);
+        // Still rechecked: undone, it goes, from cortlandd too.
+        again.turn(pane, rig.repo, [&] { rig.remove(QStringLiteral("repo/pay.ts")); });
+        QTRY_COMPARE_WITH_TIMEOUT(again.messages(pane), QStringList(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, again.sessions.value(pane)), QStringList(), 3000);
+        again.client.detach();
+    }
+
+    // A pane's turns with no window open are cortlandd's, whichever way the
+    // window comes and goes.
+    void riskPaneWithNoWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pane = rig.leadPane;
+        rig.pane = pane;
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        rig.session = window.sessions.value(pane);
+        DaemonPty::setDefaultWindowToken(window.client.windowToken());
+
+        // Begun and ended alone; the window hears of it.
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); }));
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(pane), QStringList{QStringLiteral("CI file added: Jenkinsfile")}, 3000);
+
+        // Begun in a window, which closes; the hook shows its baseline came along.
+        window.panes << pane;
+        {
+            DaemonPty tab;
+            QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+            const int snapshots = rig.snapshots();
+            rig.report("busy");
+            QTest::qWait(300);
+            QCOMPARE(rig.snapshots(), snapshots);  // the window takes it
+            QSignalSpy taken(&window.turns, &TurnCoordinator::snapshotFinished);
+            window.turns.agentStateChanged(pane, turns::AgentState::Working, true, rig.repo);
+            QTRY_COMPARE_WITH_TIMEOUT(taken.size(), 1, 10000);
+            QTest::qWait(300);
+            rig.write(QStringLiteral("repo/.git/hooks/pre-push"), "#!/bin/sh\n");
+        }
+        window.panes.clear();
+        QTest::qWait(300);
+        rig.report("done");
+        QTRY_COMPARE_WITH_TIMEOUT(riskScans(rig), 2, 10000);
+        QVERIFY(riskShown(rig, rig.session).contains(QStringLiteral("git hook added: pre-push")));
+
+        // Begun alone, through an upgrade, and ended in a window opened meanwhile.
+        const int snapshots = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > snapshots, 10000);
+        QTest::qWait(300);
+        rig.write(QStringLiteral("repo/.git/hooks/pre-commit"), "#!/bin/sh\n");
+        window.client.detach();
+        QVERIFY(takeOver(rig));
+        RiskWindow again;
+        QVERIFY(again.attach(rig));
+        DaemonPty::setDefaultWindowToken(again.client.windowToken());
+        again.panes << pane;
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        QJsonObject turn;
+        QTRY_VERIFY_WITH_TIMEOUT(!(turn = tab.attachedAgentState().value(QStringLiteral("turn")).toObject()).isEmpty(), 3000);
+        turn[QStringLiteral("directory")] = rig.repo;
+        again.turns.restorePane(pane, turn);
+        rig.report("done");
+        again.turns.agentStateChanged(pane, turns::AgentState::Done, true, rig.repo);
+        QTRY_VERIFY_WITH_TIMEOUT(again.messages(pane).contains(QStringLiteral("git hook added: pre-commit")), 10000);
+        QCOMPARE(again.messages(pane).size(), 3);
+        QCOMPARE(riskScans(rig), 0);  // the new cortlandd's
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, rig.session).size(), 3, 3000);
+        again.client.detach();
+    }
+
+    // One scan a turn with a window attached: cortlandd's while it's headless,
+    // the agent view included, and the window's once it's kept as a tab.
+    void riskScansOnceWithAWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        DaemonPty::setDefaultWindowToken(window.client.windowToken());
+        QVERIFY(rig.spawn());
+        window.sessions[rig.pane] = rig.session;
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); }));
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(rig.pane), QStringList{QStringLiteral("CI file added: Jenkinsfile")}, 3000);
+        {
+            DaemonPty view;
+            view.setKeepHeadless(true);
+            QVERIFY(view.attach(rig.session, 80, 24, 0, 0));
+            QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/.gitlab-ci.yml"), "x\n"); }));
+        }
+        QTest::qWait(300);
+        QCOMPARE(riskScans(rig), 2);
+        QCOMPARE(window.messages(rig.pane).size(), 2);
+
+        // Kept as a tab in the middle of a turn that has changed a hook.
+        const int snapshots = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > snapshots, 10000);
+        QTest::qWait(300);
+        rig.write(QStringLiteral("repo/.git/hooks/pre-push"), "#!/bin/sh\n");
+        const QDateTime began = QDateTime::currentDateTimeUtc().addSecs(-3);
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(window.heard.contains("turn_released"), 3000);
+        window.panes << rig.pane;
+        window.turns.agentStateChanged(rig.pane, turns::AgentState::Working, true, rig.repo, began);
+        rig.report("done");
+        window.turns.agentStateChanged(rig.pane, turns::AgentState::Done, true, rig.repo);
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(rig.pane).size(), 3, 10000);
+        QVERIFY(window.messages(rig.pane).contains(QStringLiteral("git hook added: pre-push")));
+        QTest::qWait(500);
+        QCOMPARE(riskScans(rig), 2);
+        QCOMPARE(riskShown(rig, rig.session).size(), 3);
+        tab.closeSession();
+        window.client.detach();
+    }
+
+    // Each choice takes effect at once in cortlandd and every window, headless
+    // and pane alike, and so does undoing it.
+    void riskIgnoresEverywhere_data() {
+        QTest::addColumn<QByteArray>("scope");
+        QTest::addColumn<int>("left");
+        QTest::newRow("this one") << QByteArray("warning") << 2;
+        QTest::newRow("rule in this file") << QByteArray("file") << 1;
+        QTest::newRow("rule in this project") << QByteArray("project") << 0;
+    }
+    void riskIgnoresEverywhere() {
+        QFETCH(QByteArray, scope);
+        QFETCH(int, left);
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        RiskWindow a, b;
+        QVERIFY(a.attach(rig));
+        QVERIFY(b.attach(rig));
+        b.panes << rig.leadPane;
+        const QByteArray keys = fakeStripeKey() + "\n" + fakeStripeKey() + "zz\n";
+        QVERIFY(riskTurn(rig, [&] {
+            rig.write(QStringLiteral("repo/one.txt"), keys);
+            rig.write(QStringLiteral("repo/two.txt"), fakeStripeKey());
+        }));
+        b.turn(rig.leadPane, rig.repo, [&] {
+            rig.remove(QStringLiteral("repo/one.txt"));
+            rig.remove(QStringLiteral("repo/two.txt"));
+        });
+        b.turn(rig.leadPane, rig.repo, [&] {
+            rig.write(QStringLiteral("repo/one.txt"), keys);
+            rig.write(QStringLiteral("repo/two.txt"), fakeStripeKey());
+        });
+        for (RiskWindow* w : {&a, &b})
+            for (const QString& pane : {rig.pane, rig.leadPane}) QTRY_COMPARE_WITH_TIMEOUT(w->messages(pane).size(), 3, 5000);
+        auto all = [&](int n) {
+            return QTest::qWaitFor([&] {
+                for (RiskWindow* w : {&a, &b})
+                    for (const QString& pane : {rig.pane, rig.leadPane})
+                        if (w->messages(pane).size() != n) return false;
+                return riskShown(rig, rig.session).size() == n && riskShown(rig, a.sessions.value(rig.leadPane)).size() == n;
+            }, 5000);
+        };
+        a.ignoreFirst(rig.pane, scope.constData());
+        QVERIFY(all(left));
+        QCOMPARE(a.errors, QStringList{QString()});
+        QTRY_COMPARE_WITH_TIMEOUT(b.center.ignored().size(), 1, 3000);
+        const QVariantMap i = b.center.ignored().first().toMap();
+        b.center.removeIgnored(i.value(QStringLiteral("repository")).toString(), i.value(QStringLiteral("id")).toString());
+        QVERIFY(all(3));
+        QTRY_VERIFY_WITH_TIMEOUT(a.center.ignored().isEmpty(), 3000);
+        // From the pane's side too.
+        b.ignoreFirst(rig.leadPane, scope.constData());
+        QVERIFY(all(left));
+        // A store that can't be read: it says so, and nothing goes.
+        if (left > 0) {
+            rig.write(QStringLiteral("state/cortland/risk-ignores.json"), "{ broken");
+            a.ignoreFirst(rig.pane, scope.constData());
+            QTRY_COMPARE_WITH_TIMEOUT(a.errors.size(), 2, 3000);
+            QVERIFY(a.errors.last().contains(QStringLiteral("couldn't read")));
+            QVERIFY(!a.messages(rig.pane).isEmpty());
+        }
+        a.client.detach();
+        b.client.detach();
+    }
+
+    void riskAlarmOff() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[alarm]\nenabled = false\n");
+        // A project has no say.
+        rig.write(QStringLiteral("repo/.cortland/config.toml"), "[alarm]\nenabled = true\n");
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(rig.turn("ordinary\n"));
+        rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n");
+        QVERIFY(rig.turn("ordinary 2\n"));
+        QTest::qWait(1200);
+        QCOMPARE(riskScans(rig), 0);
+        QCOMPARE(riskShown(rig, rig.session), QStringList());
+        // Switched on, it starts with the next turn.
+        rig.write(QStringLiteral("config.toml"), "[alarm]\nenabled = true\n");
+        QTest::qWait(1000);
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/.gitlab-ci.yml"), "x\n"); }));
+        QCOMPARE(riskShown(rig, rig.session), QStringList{QStringLiteral("CI file added: .gitlab-ci.yml")});
+        // And off again, it goes from the rows.
+        rig.write(QStringLiteral("config.toml"), "[alarm]\nenabled = false\n");
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, rig.session), QStringList(), 5000);
+    }
+
+    // A window from before this ignores the new events; a window on a cortlandd
+    // from before it warns about its panes on its own.
+    void riskWithAnOlderPeer() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QJsonObject ack;
+        const int fd = rawWindowAttach(rig.sock, {{QStringLiteral("windowToken"), QStringLiteral("old-window")}}, ack);
+        QVERIFY(fd >= 0);
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); }));
+        const QJsonObject event = readStateEventOfKind(fd, QStringLiteral("risk_warnings"), 5000);
+        QCOMPARE(event.value(QStringLiteral("sessionId")).toString(), rig.session);
+        // Nonsense is neither obeyed nor fatal, nor may it speak for a headless one.
+        sendRawWindowUpdate(fd, {{QStringLiteral("kind"), QStringLiteral("risk_warnings")}, {QStringLiteral("sessionId"), rig.session},
+                                 {QStringLiteral("risk"), QJsonObject{}}});
+        sendRawWindowUpdate(fd, {{QStringLiteral("kind"), QStringLiteral("risk_ignore")}, {QStringLiteral("request"), 7},
+                                 {QStringLiteral("sessionId"), rig.session}, {QStringLiteral("id"), QStringLiteral("x")},
+                                 {QStringLiteral("scope"), QStringLiteral("everything")}});
+        const QJsonObject answer = readStateEventOfKind(fd, QStringLiteral("risk_answer"), 3000);
+        QCOMPARE(answer.value(QStringLiteral("request")).toInt(), 7);
+        QVERIFY(!answer.value(QStringLiteral("error")).toString().isEmpty());
+        QCOMPARE(riskShown(rig, rig.session).size(), 1);
+        ::close(fd);
+
+        // No "risk_alarm" in its capabilities.
+        RiskWindow window(false);
+        QVERIFY(window.attach(rig));
+        window.panes << rig.leadPane;
+        window.turn(rig.leadPane, rig.repo, [&] { rig.write(QStringLiteral("repo/pay.ts"), fakeStripeKey()); });
+        QCOMPARE(window.messages(rig.leadPane).size(), 1);
+        QCOMPARE(riskShown(rig, window.sessions.value(rig.leadPane)), QStringList());
+        window.ignoreFirst(rig.leadPane, "file");
+        QCOMPARE(window.errors, QStringList{QString()});
+        QCOMPARE(window.messages(rig.leadPane), QStringList());
+        QCOMPARE(window.center.ignored().size(), 1);
+        window.client.detach();
+    }
+
+    // Agents can't ignore: nothing on the control socket does.
+    void riskNoIgnoreForAgents() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); }));
+        for (const char* action : {"risk_ignore", "risk_unignore", "risk_warnings", "risk_ignores"}) {
+            const QJsonObject r = rig.ipc({{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("pane_id"), rig.pane},
+                                           {QStringLiteral("sessionId"), rig.session}, {QStringLiteral("scope"), QStringLiteral("project")}});
+            QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        }
+        QCOMPARE(riskShown(rig, rig.session).size(), 1);
     }
 
     // A lead with two workers on a task, all in one checkout. Each runs what's

@@ -1,14 +1,17 @@
 #pragma once
 
+#include "riskalarm.h"
 #include "turnsnapshots.h"
 
 #include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
+#include <QMutex>
 #include <QObject>
 #include <QString>
 #include <QThreadPool>
 #include <QVariantMap>
+#include <functional>
 
 // Takes a turn snapshot when a pane's agent starts a turn, as the Mac app's
 // TerminalViewController does: it remembers each pane's last agent state,
@@ -39,6 +42,11 @@ public:
     QJsonObject savePane(const QString& paneId) const;
     void restorePane(const QString& paneId, const QJsonObject& saved);
 
+    // What a pane's turn under way is scanned against, to carry on with in
+    // another process (a headless session kept as a tab).
+    QJsonObject saveBaseline(const QString& paneId) const;
+    void restoreBaseline(const QString& paneId, const QJsonObject& saved);
+
     // When the pane's current turn asked for its snapshot; invalid when the
     // current turn took none (or the pane never started one).
     QDateTime turnStartedAt(const QString& paneId) const { return m_turnStartedAt.value(paneId); }
@@ -58,6 +66,9 @@ public:
 
     // Whether rowFiles is kept up to date (cortlandd shows no rows).
     void setTracksRowFiles(bool tracks) { m_tracksRowFiles = tracks; }
+    // Whether this process looks for risky changes in a pane's turns (asked as
+    // each begins and ends). Unset: none of them.
+    void setScans(std::function<bool(const QString& paneId)> scans) { m_scans = std::move(scans); }
     // A finished turn is still being looked at for changes.
     bool checking() const { return !m_checking.isEmpty(); }
 
@@ -85,6 +96,9 @@ signals:
     // An agent's finished turn was looked at for changes: after
     // turnFinishedWithChanges, or with no such signal when there were none.
     void turnChecked(const QString& paneId);
+    // A turn ended, however it did, and was looked at for risky changes. It may
+    // come after the pane was closed.
+    void turnScanned(const QString& paneId, const risk::TurnScan& scan);
     // rowFiles may answer differently.
     void changedFilesChanged();
 
@@ -100,6 +114,10 @@ private:
     QHash<QString, QDateTime> m_changedAt;  // when each pane's state last changed
     turns::ChangedFilesStore m_files;
     QHash<QString, turns::AgentState> m_checking;  // finished turns being looked at, with the state before
+    std::function<bool(const QString&)> m_scans;
+    // By pane, the newest. Written on the snapshot thread.
+    QHash<QString, risk::Baseline> m_baselines;
+    mutable QMutex m_baselinesLock;
     bool m_showsFinishedTurns = true;
     bool m_tracksRowFiles = true;
     int m_changedFilesTick = 0;

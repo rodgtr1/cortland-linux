@@ -74,6 +74,7 @@ void DaemonServer::initChecks() {
         updateIdleTimer();
     });
     connect(m_verify, &VerifyModel::changed, this, &DaemonServer::updateChecks);
+    initRisk();
 }
 
 bool DaemonServer::ownsChecks(const DaemonSession* s) const {
@@ -86,7 +87,17 @@ bool DaemonServer::ownsChecks(const DaemonSession* s) const {
 }
 
 void DaemonServer::feedTurn(DaemonSession* s) {
-    if (!ownsChecks(s) || !s->agent) return;
+    if (!s || !s->agent || s->exited) return;
+    const QString pane = s->paneId();
+    const auto state = turns::AgentState(int(s->agent->state()));
+    const bool alone = scansAlone(s);
+    if (!ownsChecks(s) && !alone) {
+        if (s->paneless || pane.isEmpty()) return;
+        // A window follows it. Keep up, in case the window goes.
+        if (state == turns::AgentState::Done || state == turns::AgentState::Idle) m_windowTurns.remove(pane);
+        m_windowTurns[pane][QStringLiteral("state")] = int(state);
+        return;
+    }
     QString dir = s->currentCwd();
     if (s->isSandboxed()) {
         // Snapshots run git out here, so only on a repository whose git config
@@ -95,8 +106,11 @@ void DaemonServer::feedTurn(DaemonSession* s) {
         if (s->sandboxRoot().isEmpty() || !s->sandboxGitConfigProtected()) return;
         dir = s->sandboxRoot();
     }
-    m_turns->agentStateChanged(s->paneId(), turns::AgentState(int(s->agent->state())), s->agent->hookAuthoritative(),
-                               dir);
+    if (alone && !m_aloneTurns.contains(pane)) {
+        m_aloneTurns.insert(pane);
+        m_turns->restorePane(pane, m_windowTurns.take(pane));
+    }
+    m_turns->agentStateChanged(pane, state, s->agent->hookAuthoritative(), dir);
 }
 
 void DaemonServer::dropChecks(DaemonSession* s, bool ended) {
@@ -105,6 +119,7 @@ void DaemonServer::dropChecks(DaemonSession* s, bool ended) {
     const bool due = m_verify->savePane(pane).value(QStringLiteral("due")).toBool();
     const QString shown = m_checks.value(pane).value(QStringLiteral("state")).toString();
     m_turns->paneClosed(pane);
+    m_aloneTurns.remove(pane);
     if (ended) s->paneless = false;  // not ours any more: updateChecks leaves its last result
     if (!ended) m_checks.remove(pane);
     else if (due || shown == QLatin1String("running")) {
@@ -255,6 +270,8 @@ QJsonObject DaemonServer::serializeChecks() const {
             o[QStringLiteral("turn")] = m_turns->savePane(pane);
             o[QStringLiteral("verify")] = QJsonObject::fromVariantMap(m_verify->savePane(pane));
         }
+        if (const QJsonObject turn = m_aloneTurns.contains(pane) ? m_turns->savePane(pane) : m_windowTurns.value(pane); !turn.isEmpty())
+            o[QStringLiteral("paneTurn")] = turn;
         if (m_checks.contains(pane)) o[QStringLiteral("status")] = m_checks.value(pane);
         if (!o.isEmpty()) out[pane] = o;
     }
@@ -268,6 +285,10 @@ void DaemonServer::restoreChecks(const QJsonObject& saved) {
         // As the old daemon left it, so nothing already logged is logged again.
         if (const QJsonObject status = o.value(QStringLiteral("status")).toObject(); !status.isEmpty())
             m_checks.insert(pane, status);
+        if (QJsonObject turn = o.value(QStringLiteral("paneTurn")).toObject(); !turn.isEmpty()) {
+            turn.remove(QStringLiteral("finishedFrom"));
+            m_windowTurns.insert(pane, turn);
+        }
         if (!ownsChecks(s)) continue;
         const QJsonObject turn = o.value(QStringLiteral("turn")).toObject();
         // From a daemon without this: a turn under way counts from now.

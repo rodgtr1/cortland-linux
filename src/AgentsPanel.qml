@@ -17,7 +17,7 @@ Rectangle {
     id: panel
     color: appTheme.mantle
     // A commit or rewind made while the panel was hidden changes the counts.
-    onVisibleChanged: if (visible) turnTracker.recomputeStopped()
+    onVisibleChanged: if (visible) { turnTracker.recomputeStopped(); riskCenter.recheckAll() }
 
     signal activated(string paneId)
 
@@ -144,7 +144,7 @@ Rectangle {
     }
 
     // The inbox. Up/Down select, Enter opens, Ctrl+Enter keeps a headless
-    // worker in a tab, Esc closes the agent view (or clears the selection).
+    // worker in a tab, W opens its warnings, Esc closes the agent view (or clears the selection).
     ListView {
         id: list
         anchors.top: elsewhere.bottom
@@ -205,6 +205,9 @@ Rectangle {
             if (!row) return
             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 panel.openAgent(row, (event.modifiers & Qt.ControlModifier) !== 0)
+                event.accepted = true
+            } else if (event.key === Qt.Key_W && event.modifiers === Qt.NoModifier && row.risk) {
+                win.showRisks(row.paneId, row.title)
                 event.accepted = true
             }
         }
@@ -450,6 +453,41 @@ Rectangle {
                         enabled: checksLine.asks
                         gesturePolicy: TapHandler.ReleaseWithinBounds
                         onTapped: verifyModel.review(rowItem.row.checksRoot, true)
+                    }
+                }
+                // The most serious risky change it made, of those not ignored
+                // (riskcenter.h): opens them all.
+                Item {
+                    visible: (rowItem.row.risk || "").length > 0
+                    width: parent.width
+                    height: riskText.implicitHeight
+                    Text {
+                        id: riskText
+                        objectName: "riskLine"
+                        width: Math.min(implicitWidth, parent.width - (riskMore.text.length > 0 ? riskMore.implicitWidth + 6 : 0))
+                        text: "⚠ " + (rowItem.row.risk || "")
+                        textFormat: Text.PlainText
+                        color: rowItem.row.riskCounts ? appTheme.error : appTheme.warning
+                        font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                        font.underline: riskHover.hovered
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        id: riskMore
+                        anchors.left: riskText.right
+                        anchors.leftMargin: 6
+                        anchors.baseline: riskText.baseline
+                        text: rowItem.row.riskMore || ""
+                        color: riskText.color
+                        font: riskText.font
+                    }
+                    HoverHandler { id: riskHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler {
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: {
+                            list.selectedPane = rowItem.paneId
+                            win.showRisks(rowItem.paneId, rowItem.row.title)
+                        }
                     }
                 }
                 // How full the context window is; a thin bar on a worker row.

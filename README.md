@@ -64,6 +64,9 @@ and building from source.
   Cortland runs them after each agent turn that changes files, shows the
   results with the diff, and can hand failures back to the agent. See
   [Checks](#checks).
+- **Risky change alarm.** After each turn Cortland looks for leaked keys,
+  edited git hooks and CI files, new install scripts, and weakened tests, and
+  says so on the agent's row. See [Risky changes](#risky-changes).
 - **Pull requests.** Open a PR from the Changes panel or the changes pane, watch
   its CI checks, and send failing logs or review comments back to the agent.
   Uses your `gh` login; see [Pull requests](#pull-requests).
@@ -164,8 +167,9 @@ can run with no pane, and the Agents panel tells you which ones need you.
 - **Sorted by what needs you.** The inbox lists every agent: asking, approval
   waiting, failed, done, then working. A task's workers sit indented under
   its lead, by name, and the group moves up when any of them needs you. A
-  finished worker whose checks are still failing counts as failed. The badge
-  on the Agents icon counts what's waiting.
+  finished worker whose checks are still failing, or an agent that made a
+  [risky change](#risky-changes), counts as failed. The badge on the Agents
+  icon counts what's waiting.
 - **Open one at full size.** Click a row or press `Enter`. An agent in a pane
   is focused; a worker with no pane opens in a tab of its own, a real
   terminal you can type in and approve from. Leave it (another tab, **Close**,
@@ -222,6 +226,42 @@ commands = [
 
 Each command has `timeout_seconds` (600 by default). Panes on a remote host
 don't run checks; workers there with no pane do.
+
+## Risky changes
+
+When an agent's turn ends, Cortland scans what it changed and puts a line on
+its row in the Agents panel, like `possible Stripe key in pay.ts:14`. It looks
+for:
+
+- keys and private keys
+- edited git hooks, including ones set in git config
+- CI files
+- install scripts
+- weakened tests: deleted, skipped, or with fewer assertions
+
+It only warns. Nothing is blocked, the agent isn't told, and an ordinary turn
+shows nothing. The rules are fixed and run on your machine, with no AI. Files
+the turn only pulled don't count.
+
+- **Click the line** (or press `W` in the inbox) to list the warnings, with
+  **Show change** and **Ignore**.
+- **Ignore** this one, the rule in this file, or the rule in this project.
+  **Preferences > Agents** lists what you ignore, and **Remove** undoes it.
+  Agents can't ignore a warning.
+- **A warning stays** until you ignore it or the change is undone, even after
+  you quit the window or the worker ends. A key that may have been committed
+  stays until you ignore it.
+- **A finished agent moves up** and counts in the badge, except when its only
+  warnings are about weakened tests.
+
+Turns that end with no window open are scanned too. Panes on a remote host
+aren't while a window has them open; workers there with no pane are. To turn it
+off:
+
+```toml
+[alarm]
+enabled = false
+```
 
 ## Pull requests
 

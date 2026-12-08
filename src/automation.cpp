@@ -723,6 +723,8 @@ QVariantList Automation::agentInbox() const {
         // After its status: it's still done, with checks that need someone.
         bucket = agentinbox::withChecks(bucket, f.checks.value("state").toString(),
                                         beingFixed.contains(f.checks.value("root").toString()));
+        const QVariantMap risk = m_riskSummary ? m_riskSummary(f.paneId) : QVariantMap();
+        bucket = agentinbox::withRisk(bucket, risk.value("counts").toBool());
         if (w && (w->status == "waiting on lead" || w->status == "reported"))
             status += QStringLiteral(" · ") + (w->status == "reported" ? tr("reported") : tr("asked its lead"));
 
@@ -761,6 +763,12 @@ QVariantList Automation::agentInbox() const {
             row["checksText"] = text;
             row["checksRoot"] = f.checks.value("root");
             row["checksReason"] = f.checks.value("reason");
+        }
+        if (!risk.isEmpty()) {
+            const int more = risk.value("more").toInt();
+            row["risk"] = risk.value("text").toString();
+            row["riskMore"] = more > 0 ? tr("+%1 more").arg(more) : QString();
+            row["riskCounts"] = risk.value("counts");
         }
         if (task) row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
         if (w) {
@@ -2626,6 +2634,11 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("checks_released")) {
         emit checksReleased(event.value(QStringLiteral("paneId")).toString(),
                             event.value(QStringLiteral("checks")).toObject().toVariantMap());
+        return;
+    }
+    if (kind == QLatin1String("turn_released")) {
+        emit turnReleased(event.value(QStringLiteral("paneId")).toString(),
+                          event.value(QStringLiteral("baseline")).toObject());
         return;
     }
     if (kind == QLatin1String("telemetry")) {

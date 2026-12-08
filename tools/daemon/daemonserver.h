@@ -30,6 +30,7 @@ class Config;
 class IpcConnection;
 class IpcServer;
 class Pty;
+class RiskAlarm;
 class QSocketNotifier;
 class TurnCoordinator;
 class VerifyModel;
@@ -219,6 +220,8 @@ public:
     void setDisableFsCapabilitiesForTest(bool on) { m_disableFsCapabilities = on; }
     void setDisableTakeoverForTest(bool on) { m_disableTakeover = on; }
     QJsonObject checksForTest(const QString& paneId) const { return m_checks.value(paneId); }
+    QJsonObject riskForTest(const QString& sessionId) const;
+    int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
@@ -398,6 +401,7 @@ private:
     void initChecks();
     // Whether cortlandd, not a window, runs this session's checks.
     bool ownsChecks(const DaemonSession* s) const;
+    // Follows a session's turns: one it checks, or a pane's with no window.
     void feedTurn(DaemonSession* s);
     // The session is no longer cortlandd's to check: a window has it now, or
     // (`ended`) its program ended. Stops its run and forgets what waited.
@@ -411,6 +415,23 @@ private:
     bool checksIdle() const;
     QJsonObject serializeChecks() const;
     void restoreChecks(const QJsonObject& saved);
+
+    // The risky change alarm (src/riskalarm.h, daemonrisk.cpp): scans the turns
+    // of the sessions it runs checks for, and keeps every session's warnings.
+    void initRisk();
+    // A pane no window has open, so cortlandd scans its turns.
+    bool scansAlone(const DaemonSession* s) const;
+    // A window is opening the pane: cortlandd stops following its turns.
+    void leaveTurn(const DaemonSession* s);
+    // A pane's turn under way, as TurnCoordinator::savePane has it; empty for none.
+    QJsonObject turnUnderWay(const DaemonSession* s) const;
+    // A WindowUpdate about it; false for any other.
+    bool handleRiskUpdate(DaemonClient* client, const QString& kind, const QJsonObject& obj);
+    void pushRisk(const QString& sessionId, DaemonClient* except = nullptr);
+    // The ignore list, to every window or only one.
+    void pushRiskIgnores(DaemonClient* only = nullptr);
+    QJsonObject serializeRisk() const;
+    void restoreRisk(const QJsonObject& saved);
 
     // Step 3b: remote filesystem, search, git, and watch RPCs (daemonfs.cpp).
     QStringList allowedProjectRoots() const;
@@ -523,6 +544,11 @@ private:
     QStringList m_windowEnv;
     TurnCoordinator* m_turns = nullptr;
     VerifyModel* m_verify = nullptr;
+    RiskAlarm* m_risk = nullptr;  // by session id
+    int m_riskScans = 0;
+    QSet<QString> m_aloneTurns;  // panes m_turns follows because no window has them
+    // By pane: where its turns were when cortlandd last left them to a window.
+    QHash<QString, QJsonObject> m_windowTurns;
     QHash<QString, QJsonObject> m_checks;  // VerifyModel::paneStatus as last told to windows, by pane
     QHash<int, PendingForward> m_pendingForwards;
     int m_nextForwardReqId = 1;

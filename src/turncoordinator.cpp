@@ -45,12 +45,17 @@ void TurnCoordinator::agentStateChanged(const QString& paneId, turns::AgentState
     case turns::ChangedFilesStore::Update::None:
         break;
     }
-    if (state == AgentState::Done && m_showsFinishedTurns) checkFinishedTurn(paneId, previous);
+    // A turn can also end with its program (idle): scanned, but not shown.
+    const bool wasRunning = previous == AgentState::Working || previous == AgentState::Ready;
+    if ((state == AgentState::Done && m_showsFinishedTurns)
+        || (wasRunning && (state == AgentState::Done || state == AgentState::Idle) && m_scans && m_scans(paneId)))
+        checkFinishedTurn(paneId, previous);
 
     if (!starts || observedStart.isValid() || workingDirectory.isEmpty()) return;
 
     const bool sessionStart = turns::isSessionStart(previous);
     turns::SnapshotService* service = &m_service;
+    const bool scans = m_scans && m_scans(paneId);
     auto* watcher = new QFutureWatcher<git::Result<std::optional<turns::Snapshot>>>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, paneId] {
         const auto r = watcher->result();
@@ -63,8 +68,19 @@ void TurnCoordinator::agentStateChanged(const QString& paneId, turns::AgentState
             emit snapshotFinished(paneId, r->has_value() ? (*r)->commit : QString(), {});
         }
     });
-    watcher->setFuture(QtConcurrent::run(&m_pool, [service, paneId, workingDirectory, sessionStart] {
-        return service->snapshotTurn(paneId, workingDirectory, sessionStart);
+    watcher->setFuture(QtConcurrent::run(&m_pool, [this, service, paneId, workingDirectory, sessionStart, scans] {
+        risk::Baseline baseline;
+        if (scans) {
+            const QString root = git::Service().repositoryRoot(workingDirectory);
+            if (!root.isEmpty()) baseline = risk::captureBaseline(root);
+        }
+        const auto r = service->snapshotTurn(paneId, workingDirectory, sessionStart);
+        if (scans && r.ok() && r->has_value()) {
+            baseline.commit = (*r)->commit;
+            const QMutexLocker lock(&m_baselinesLock);
+            m_baselines.insert(paneId, baseline);
+        }
+        return r;
     }));
 }
 
@@ -75,6 +91,13 @@ void TurnCoordinator::paneClosed(const QString& paneId) {
     m_changedAt.remove(paneId);
     m_checking.remove(paneId);
     m_files.remove(paneId);
+    // Its baseline stays: the pane may be on its way to another view, and a
+    // turn that just ended may still be read against it.
+    {
+        const QMutexLocker lock(&m_baselinesLock);
+        if (m_baselines.size() > 200)
+            m_baselines.removeIf([this](const auto& it) { return !m_state.contains(it.key()); });
+    }
     emit changedFilesChanged();
 }
 
@@ -83,7 +106,20 @@ QJsonObject TurnCoordinator::savePane(const QString& paneId) const {
     QJsonObject out{{"state", int(m_state.value(paneId))}, {"directory", m_directory.value(paneId)}};
     if (const QDateTime at = m_turnStartedAt.value(paneId); at.isValid()) out["startedAtMs"] = at.toMSecsSinceEpoch();
     if (m_checking.contains(paneId)) out["finishedFrom"] = int(m_checking.value(paneId));
+    if (const QJsonObject baseline = saveBaseline(paneId); !baseline.isEmpty()) out["baseline"] = baseline;
     return out;
+}
+
+QJsonObject TurnCoordinator::saveBaseline(const QString& paneId) const {
+    const QMutexLocker lock(&m_baselinesLock);
+    const auto it = m_baselines.constFind(paneId);
+    return it == m_baselines.cend() ? QJsonObject() : risk::toJson(*it);
+}
+
+void TurnCoordinator::restoreBaseline(const QString& paneId, const QJsonObject& saved) {
+    if (saved.isEmpty()) return;
+    const QMutexLocker lock(&m_baselinesLock);
+    m_baselines.insert(paneId, risk::baselineFromJson(saved));
 }
 
 void TurnCoordinator::restorePane(const QString& paneId, const QJsonObject& saved) {
@@ -93,6 +129,7 @@ void TurnCoordinator::restorePane(const QString& paneId, const QJsonObject& save
     m_changedAt.insert(paneId, QDateTime::currentDateTimeUtc());
     if (const qint64 ms = saved.value("startedAtMs").toInteger(); ms > 0)
         m_turnStartedAt.insert(paneId, QDateTime::fromMSecsSinceEpoch(ms).toUTC());
+    restoreBaseline(paneId, saved.value("baseline").toObject());
     if (saved.contains("finishedFrom")) checkFinishedTurn(paneId, state("finishedFrom"));
 }
 
@@ -133,17 +170,22 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
     const QDateTime started = m_turnStartedAt.value(paneId);
     const turns::SnapshotService* service = &m_service;
     const QSet<QString> openPanes(m_state.keyBegin(), m_state.keyEnd());
+    const bool done = m_state.value(paneId) != turns::AgentState::Idle;
+    const bool wasRunning = previous == turns::AgentState::Working || previous == turns::AgentState::Ready;
+    const bool scans = wasRunning && m_scans && m_scans(paneId);
     m_checking.insert(paneId, previous);
     struct Finished {
         QString root;
         QStringList agentPanes;
+        risk::TurnScan scan;
     };
     auto* watcher = new QFutureWatcher<Finished>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, paneId] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, paneId, done, scans] {
         const Finished finished = watcher->result();
         watcher->deleteLater();
-        if (!m_state.contains(paneId)) return;
-        m_checking.remove(paneId);
+        if (m_state.contains(paneId)) m_checking.remove(paneId);
+        if (scans) emit turnScanned(paneId, finished.scan);
+        if (!m_state.contains(paneId) || !done) return;
         if (finished.root.isEmpty()) {
             emit turnChecked(paneId);
             return;
@@ -154,7 +196,7 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
         emit turnFinishedWithChanges(paneId, finished.root, agents);
         emit turnChecked(paneId);
     });
-    watcher->setFuture(QtConcurrent::run(&m_pool, [=]() -> Finished {
+    watcher->setFuture(QtConcurrent::run(&m_pool, [=, this]() -> Finished {
         const QString root = git::Service().repositoryRoot(cwd);
         if (root.isEmpty()) return {};
         const auto listed = service->list(root);
@@ -165,12 +207,24 @@ void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState
             if (s.paneId == paneId) own << s;
             else if (openPanes.contains(s.paneId) && !agents.contains(s.paneId)) agents << s.paneId;
         }
-        const auto shown = turns::finishedTurnToShow(
-            previous, turns::AgentState::Done, started, own, [&](const turns::Snapshot& s) {
-                const auto changed = service->changesSinceSnapshot(s.commit, root);
-                return changed.ok() ? int(changed->size()) : 0;
-            });
-        if (!shown) return {};
-        return Finished{root, agents};
+        Finished out;
+        const auto snapshot = wasRunning ? turns::currentTurnSnapshot(started, own) : std::nullopt;
+        if (!snapshot) return out;
+        const auto changed = service->changesSinceSnapshot(snapshot->commit, root);
+        if (!changed.ok()) return out;
+        if (scans) {
+            risk::Baseline baseline;
+            {
+                const QMutexLocker lock(&m_baselinesLock);
+                baseline = m_baselines.value(paneId);
+            }
+            out.scan = risk::scanTurn(root, *snapshot, baseline, *changed);
+        }
+        const auto shown = turns::finishedTurnToShow(previous, done ? turns::AgentState::Done : turns::AgentState::Idle, started,
+                                                     own, [&](const turns::Snapshot&) { return int(changed->size()); });
+        if (!shown) return out;
+        out.root = root;
+        out.agentPanes = agents;
+        return out;
     }));
 }

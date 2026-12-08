@@ -34,6 +34,8 @@ HEADERS += \
     ../../src/pathutil.h \
     ../../src/ptybackend.h \
     ../../src/ptyprocess.h \
+    ../../src/riskalarm.h \
+    ../../src/riskscan.h \
     ../../src/sandbox.h \
     ../../src/searchcore.h \
     ../../src/shellintegration.h \
@@ -53,6 +55,7 @@ SOURCES += \
     daemoncontrol.cpp \
     daemontasks.cpp \
     daemonchecks.cpp \
+    daemonrisk.cpp \
     daemonfs.cpp \
     headlessvt.cpp \
     ../../src/agenthooks.cpp \
@@ -69,6 +72,8 @@ SOURCES += \
     ../../src/panelaunch.cpp \
     ../../src/panenames.cpp \
     ../../src/ptyprocess.cpp \
+    ../../src/riskalarm.cpp \
+    ../../src/riskscan.cpp \
     ../../src/sandbox.cpp \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \

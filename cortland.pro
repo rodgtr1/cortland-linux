@@ -44,6 +44,9 @@ HEADERS += \
     src/droppaths.h \
     src/gitservice.h \
     src/github.h \
+    src/riskalarm.h \
+    src/riskcenter.h \
+    src/riskscan.h \
     src/verify.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
@@ -128,6 +131,9 @@ SOURCES += \
     src/droppaths.cpp \
     src/gitservice.cpp \
     src/github.cpp \
+    src/riskalarm.cpp \
+    src/riskcenter.cpp \
+    src/riskscan.cpp \
     src/verify.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \

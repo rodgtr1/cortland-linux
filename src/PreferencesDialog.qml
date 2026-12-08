@@ -48,7 +48,7 @@ Dialog {
         { title: qsTr("Integrations"), icon: '<path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/>' },
         { title: qsTr("Remote"), icon: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/>' }
     ]
-    onAboutToShow: { integrations.refresh(); ollama.refresh() }
+    onAboutToShow: { integrations.refresh(); ollama.refresh(); riskCenter.refreshIgnored() }
 
     OllamaModels { id: ollama }
 
@@ -580,6 +580,64 @@ Dialog {
                                       { value: "off", text: qsTr("Don't show the changes") }]
                         }
                         Help { text: qsTr("The changes pane never takes keyboard focus. Needs an agent with Cortland's hooks installed (above). A changes pane already open for the same checkout is reused.") }
+
+                        Heading { text: qsTr("Risky changes") }
+                        Check {
+                            section: "alarm"; key: "enabled"; fallback: true
+                            text: qsTr("Warn about risky changes an agent makes")
+                        }
+                        Help { text: qsTr("After each turn, Cortland looks through what changed for leaked keys, edited git hooks and CI files, new install scripts and weakened tests, and says so on the agent's row in the Agents panel. Fixed rules on this computer, no AI. It only warns.") }
+                        Label {
+                            Layout.topMargin: 8
+                            visible: riskCenter.ignored.length > 0 || riskCenter.ignoredError.length > 0
+                            text: qsTr("Ignored warnings")
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            visible: riskCenter.ignoredError.length > 0
+                            text: riskCenter.ignoredError
+                            textFormat: Text.PlainText
+                            color: appTheme.error
+                            font.pixelSize: 12
+                            wrapMode: Text.Wrap
+                        }
+                        Repeater {
+                            model: riskCenter.ignored
+                            delegate: RowLayout {
+                                id: ignoredRow
+                                required property var modelData
+                                Layout.fillWidth: true
+                                spacing: 8
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: ignoredRow.modelData.label
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: ignoredRow.modelData.project + " · " + ignoredRow.modelData.date
+                                        textFormat: Text.PlainText
+                                        opacity: 0.6
+                                        font.pixelSize: 12
+                                        elide: Text.ElideRight
+                                        HoverHandler { id: projectHover }
+                                        ToolTip.visible: projectHover.hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: ignoredRow.modelData.repository
+                                    }
+                                }
+                                Button {
+                                    flat: true
+                                    text: qsTr("Remove")
+                                    Accessible.name: qsTr("Stop ignoring: %1").arg(ignoredRow.modelData.label)
+                                    onClicked: riskCenter.removeIgnored(ignoredRow.modelData.repository, ignoredRow.modelData.id)
+                                }
+                            }
+                        }
 
                         Heading { text: qsTr("Generated commit messages") }
                         Choice {

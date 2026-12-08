@@ -1,5 +1,7 @@
 #include "daemonserver.h"
 
+#include "riskalarm.h"
+
 #include "agentmail.h"
 #include "agentstate.h"
 #include "approvals.h"
@@ -245,6 +247,7 @@ void DaemonServer::applyConfig() {
     m_approvalDesk->setContextLines(
         m_config ? m_config->value(QStringLiteral("diff"), QStringLiteral("context_lines"), 3).toInt() : 3);
     if (!m_config) return;
+    if (m_risk) m_risk->setEnabled(m_config->alarmEnabled());
 
     m_rates = telemetry::defaultRates();
     const QVariantMap overrides = m_config->value(QStringLiteral("telemetry"), QStringLiteral("rates")).toMap();
@@ -710,6 +713,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         caps.append(QStringLiteral("multi_window"));
     }
     caps.append(QStringLiteral("headless_checks"));
+    caps.append(QStringLiteral("risk_alarm"));
     if (!caps.isEmpty()) {
         ack[QStringLiteral("capabilities")] = caps;
     }
@@ -937,6 +941,8 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         return;
     }
 
+    if (handleRiskUpdate(client, kind, obj)) return;
+
     if (kind == QLatin1String("config_reload")) {
         applyConfig();
         return;
@@ -1048,6 +1054,7 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
                 entry[QStringLiteral("exitCode")] = s->exitCode;
             }
         }
+        if (m_risk && m_risk->knows(s->id)) entry[QStringLiteral("risk")] = m_risk->save(s->id);
         sessionsObj[s->id] = entry;
     }
     const QJsonObject taskSnap = serializeTasksSnapshot();

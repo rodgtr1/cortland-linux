@@ -25,6 +25,9 @@ Bucket bucketFor(const QString& state, bool approvalWaiting, bool commandFailed,
 // that has stopped needs the person when its checks failed, can't run, or wait
 // for approval. `beingFixed`: a worker in the same checkout is on the failure.
 Bucket withChecks(Bucket b, const QString& checksState, bool beingFixed);
+// The bucket once the risky change alarm's warnings are: one that has stopped
+// with a warning that counts needs the person.
+Bucket withRisk(Bucket b, bool counts);
 QString bucketName(Bucket b);
 
 // Sorts rows (maps with "paneId", "bucket" and "sinceSeconds") by bucket,
