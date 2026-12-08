@@ -61,7 +61,8 @@ const Rule kRules[] = {
      "(?:^|/)\\.(?:husky|githooks)/|^\\.?lefthook\\.ya?ml$|^\\.pre-commit-config\\.yaml$"},
     {"git-hook-config", Category::GitHook, "git hook settings", Match::Special},
     {"ci-config", Category::Ci, "CI file", Match::Path, "",
-     "^\\.github/(?:workflows|actions)/|^\\.gitlab-ci\\.yml$|^\\.circleci/|(?:^|/)Jenkinsfile$"},
+     "^\\.github/(?:workflows|actions)/|^\\.gitlab-ci\\.yml$|^\\.circleci/|(?:^|/)Jenkinsfile$|"
+     "(?:^|/)azure-pipelines\\.ya?ml$|^bitbucket-pipelines\\.yml$"},
 
     // Install scripts: what runs on someone's machine when they install.
     {"install-npm", Category::InstallScript, "new install script", Match::Special, "", "(?:^|/)package\\.json$"},

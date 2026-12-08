@@ -6031,10 +6031,10 @@ max_auto_rounds = 3
         for (const char* p : {".husky/pre-commit", ".githooks/pre-push", "web/.husky/pre-commit", "lefthook.yml", ".pre-commit-config.yaml"})
             QTest::newRow(p) << p << "git-hook";
         for (const char* p : {".github/workflows/ci.yml", ".github/actions/setup/action.yml", ".gitlab-ci.yml", ".circleci/config.yml",
-                              "Jenkinsfile", "deploy/Jenkinsfile"})
+                              "Jenkinsfile", "deploy/Jenkinsfile", "azure-pipelines.yml", "ci/azure-pipelines.yaml", "bitbucket-pipelines.yml"})
             QTest::newRow(p) << p << "ci-config";
         for (const char* p : {".github/dependabot.yml", ".github/ISSUE_TEMPLATE/bug.yml", "docs/.github/workflows/ci.yml", "src/husky/a.ts",
-                              "docs/lefthook.yml.md", "githooks/x", "Jenkinsfile.md", "my.gitlab-ci.yml", "src/workflows/ci.yml"})
+                              "docs/lefthook.yml.md", "githooks/x", "Jenkinsfile.md", "my-azure-pipelines.yml", "my.gitlab-ci.yml", "src/workflows/ci.yml"})
             QTest::newRow(p) << p << "";
     }
     void riskWatchesHooksAndCi() {
