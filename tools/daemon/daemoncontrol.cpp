@@ -9,6 +9,7 @@
 #include "ptyprocess.h"
 #include "sandbox.h"
 #include "shellintegration.h"
+#include "verify.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -159,6 +160,7 @@ QString readManagedApprovalModeFile(const QString& fileName) {
 } // namespace
 
 void DaemonServer::initStateSubsystem() {
+    initChecks();
     m_approvalDesk = new ApprovalDesk(this);
     m_approvalDesk->setSandboxResolver([this](const QString& paneId) -> QString {
         if (DaemonSession* s = findSessionByPaneId(paneId); s && s->isSandboxed()) return s->sandboxRoot();
@@ -268,6 +270,7 @@ bool DaemonServer::startControlSockets() {
     if (!m_config) {
         m_config = new Config(m_configPath, this, /*createIfMissing=*/!m_remoteManaged);
         connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
+        connect(m_config, &Config::changed, m_verify, &VerifyModel::reloadAll);
         if (m_remoteManaged) {
             if (m_remoteApprovalMode.isEmpty()) {
                 m_remoteApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode"));
@@ -340,6 +343,8 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     m_lastAgentEvent.insert(pid, ev);
     broadcastIpcEvent(ev);
     resolveStatusWaiters(sessionId, state, false);
+
+    feedTurn(s);
 
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("agent_state")},
                     {QStringLiteral("sessionId"), sessionId},
@@ -636,6 +641,8 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     client->setWindowClient(true);
     client->setWindowToken(assignedToken);
+    if (WindowAttachment* w = findWindowByToken(assignedToken))
+        w->headlessChecks = obj.value(QStringLiteral("headlessChecks")).toBool(false);
 
     // Seed sessionAutoApprove only when no other window was already attached (or
     // on takeover), so a joining window never overwrites daemon state passively.
@@ -702,6 +709,7 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         caps.append(QStringLiteral("takeover"));
         caps.append(QStringLiteral("multi_window"));
     }
+    caps.append(QStringLiteral("headless_checks"));
     if (!caps.isEmpty()) {
         ack[QStringLiteral("capabilities")] = caps;
     }
@@ -923,6 +931,12 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         return;
     }
 
+    // A window saved an answer about a fetched verify.toml.
+    if (kind == QLatin1String("verify_answered")) {
+        if (m_verify) m_verify->recheckAnswers();
+        return;
+    }
+
     if (kind == QLatin1String("config_reload")) {
         applyConfig();
         return;
@@ -1028,6 +1042,7 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         if (s->meta.value(QStringLiteral("headless")).toBool()) {
             entry[QStringLiteral("headless")] = true;
             entry[QStringLiteral("meta")] = s->meta;
+            if (const auto c = m_checks.constFind(s->paneId()); c != m_checks.cend()) entry[QStringLiteral("checks")] = *c;
             if (s->exited) {
                 entry[QStringLiteral("exited")] = true;
                 entry[QStringLiteral("exitCode")] = s->exitCode;
@@ -1781,8 +1796,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     // --- Window-owned actions (forwarded when attached, no_window otherwise) ---
 
-    // The per-project checks run in the window that shows the pane, for the
-    // caller's pane unless one is named.
+    // The per-project checks run in the window that shows the pane (here for a
+    // session with none), for the caller's pane unless one is named.
     if (action == QLatin1String("verify_run")) {
         if (paneId.isEmpty()) paneId = callerPaneId;
         if (paneId.isEmpty()) {
@@ -1793,6 +1808,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         req[QStringLiteral("pane_id")] = paneId;
         DaemonSession* s = findSessionByPaneId(paneId);
         if (s && restricted && !mayDrive(conn, s, callerSession)) return refuse();
+        if (ownsChecks(s)) return runChecksFor(conn, s, req.value(QStringLiteral("wait")).toBool());
         DaemonClient* targetWin = s ? windowForSession(s, false) : nullptr;
         if (!targetWin) targetWin = activeWindowClient(false);
         forwardToWindow(conn, req, callerPaneId, {}, targetWin);

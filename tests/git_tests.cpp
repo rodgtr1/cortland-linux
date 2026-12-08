@@ -359,6 +359,57 @@ struct VerifyRig {
 };
 
 
+// cortlandd's model: workers p1 and p2 with no pane, in one checkout. Its
+// check waits for the file `go`, then passes when `good` exists.
+struct HeadlessRig : VerifyRig {
+    QTemporaryDir flags;
+    QSet<QString> atWork;  // haven't reported
+    explicit HeadlessRig(bool withCommands = true) {
+        panes << VerifyModel::PaneInfo{"p2", repo.path, repo.path, false, {}, {}, true, "Two"};
+        VerifyModel::Environment env;
+        env.globalTable = [this] { return global; };
+        env.panes = [this] { return panes; };
+        env.sendToAgent = [this](const QString& id, const QString&) {
+            sent << id;
+            return true;
+        };
+        env.holds = [this](const QString& id) { return atWork.contains(id); };
+        env.headless = true;
+        model->setEnvironment(env);
+        if (withCommands) setCommands({command()});
+    }
+    QString command() const {
+        return QStringLiteral("while [ ! -e %1/go ]; do sleep 0.02; done; [ -e %1/good ]").arg(flags.path());
+    }
+    void flag(const char* name, bool on) {
+        const QString path = flags.filePath(name);
+        if (on) (void)QFile(path).open(QIODevice::WriteOnly);
+        else QFile::remove(path);
+    }
+    // "state/tries/trigger"
+    QString at(const char* pane) {
+        const QVariantMap s = model->paneStatus(pane);
+        return s.isEmpty() ? QString() : QStringLiteral("%1/%2/%3").arg(s["state"].toString()).arg(s["tries"].toInt()).arg(s["trigger"].toString());
+    }
+    bool finish() {
+        flag("go", true);
+        const bool ok = QTest::qWaitFor([&] { return !model->busy(); }, 10000);
+        flag("go", false);
+        return ok;
+    }
+    // A turn that changed files, in a worker that hasn't reported.
+    void heldTurn(const char* pane) {
+        atWork << pane;
+        turn(pane);
+    }
+    // It reports, and the turn it did that in ends.
+    void reports(const char* pane) {
+        atWork.remove(pane);
+        model->releaseHeld(pane);
+    }
+};
+
+
 class GitTests : public QObject {
     Q_OBJECT
 
@@ -4726,6 +4777,270 @@ private slots:
         QVERIFY(!model.loading());
         QCOMPARE(refreshed.count(), 0);
         QVERIFY(model.hint().isEmpty());
+    }
+
+    // --- headless checks (cortlandd) -------------------------------------------------
+
+    void verifyHeadlessAutoSendIsItsOwnSetting() {
+        QVERIFY(verify::settingsFrom({}).headlessAutoSend);
+        const verify::Settings off = verify::settingsFrom({{"headless_auto_send", false}, {"auto_send", true}});
+        QVERIFY(!off.headlessAutoSend);
+        QVERIFY(off.autoSend);
+        const QVariantMap on{{"headless_auto_send", true}};
+        QVERIFY(verify::merge(off, verify::settingsFrom(on), on).headlessAutoSend);
+        QVERIFY(!verify::merge(off, verify::settingsFrom({}), {}).headlessAutoSend);
+        // A pane's model doesn't read it.
+        VerifyRig rig;
+        rig.setCommands({"false"});
+        rig.turn();
+        QTRY_VERIFY_WITH_TIMEOUT(rig.state_().value("status").toString() == "done", 10000);
+        QVERIFY(rig.sent.isEmpty());
+    }
+
+    // What one process knows about a pane's checks, carried to another.
+    void verifyPaneMovesBetweenModels() {
+        VerifyRig rig;
+        rig.setCommands({"false"});
+        rig.turn();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.model->paneStatus("p1").value("state").toString(), QString("failed"), 10000);
+        rig.turn();
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->busy(), 10000);
+        QCOMPARE(rig.model->paneStatus("p1").value("tries").toInt(), 2);
+        QVERIFY(!rig.model->savePane("p1").value("due").toBool());
+        rig.setCommands({"sleep 30"});
+        rig.turn();
+        QVERIFY(rig.model->busy());
+        const QVariantMap saved = rig.model->savePane("p1");
+        QVERIFY(saved.value("due").toBool());
+        rig.model->paneClosed("p1");
+        QVERIFY(!rig.model->busy());
+        QVERIFY(rig.model->paneStatus("p1").isEmpty());
+        QVERIFY(rig.model->savePane("p1").isEmpty());
+
+        VerifyRig other;
+        other.setCommands({"false"});
+        QVariantMap there = saved;
+        there["root"] = other.repo.path;
+        other.model->restorePane("p1", there);
+        QCOMPARE(other.model->paneStatus("p1").value("state").toString(), QString("running"));
+        QTRY_COMPARE_WITH_TIMEOUT(other.model->paneStatus("p1").value("state").toString(), QString("failed"), 10000);
+        QCOMPARE(other.model->paneStatus("p1").value("tries").toInt(), 3);
+    }
+
+    // Workers in one checkout share its run; each gets the result, and the one
+    // whose turn started it gets the failures.
+    void verifySharedRunReachesEveryWorker() {
+        HeadlessRig rig;
+        rig.turn("p1");
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("fixing/1/turn"));
+        QCOMPARE(rig.sent, QStringList{"p1"});
+        // p1's second try is restarted by p2's turn.
+        rig.turn("p1");
+        rig.turn("p2");
+        QCOMPARE(rig.at("p1"), QString("running/2/turn"));
+        QCOMPARE(rig.at("p2"), QString("running/1/turn"));
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("failed/2/turn"));
+        QCOMPARE(rig.at("p2"), QString("fixing/1/turn"));
+        QCOMPARE(rig.sent, (QStringList{"p1", "p2"}));
+        // p2 fixes the checkout: p1's work passes with it.
+        rig.flag("good", true);
+        rig.turn("p2");
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("passed/3/turn"));
+        QCOMPARE(rig.at("p2"), QString("passed/2/turn"));
+        QCOMPARE(rig.sent.size(), 2);
+    }
+
+    void verifyReportingIntoACoveringRun() {
+        // While it runs.
+        HeadlessRig rig;
+        rig.heldTurn("p2");
+        rig.turn("p1");
+        rig.reports("p2");
+        QCOMPARE(rig.at("p2"), QString("running/1/turn"));
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("fixing/1/turn"));
+        QCOMPARE(rig.at("p2"), QString("failed/1/turn"));
+        // After it ended.
+        HeadlessRig late;
+        late.heldTurn("p2");
+        late.turn("p1");
+        QVERIFY(late.finish());
+        QCOMPARE(late.at("p2"), QString());
+        late.reports("p2");
+        QVERIFY(!late.model->busy());
+        QCOMPARE(late.at("p1"), QString("fixing/1/turn"));
+        QCOMPARE(late.at("p2"), QString("failed/1/turn"));
+        QCOMPARE(late.sent, QStringList{"p1"});
+        // Passing, with p1 closed since.
+        HeadlessRig passing;
+        passing.flag("good", true);
+        passing.heldTurn("p2");
+        passing.turn("p1");
+        QVERIFY(passing.finish());
+        passing.model->paneClosed("p1");
+        passing.reports("p2");
+        QCOMPARE(passing.at("p2"), QString("passed/1/turn"));
+    }
+
+    void verifyClosingAWorkerKeepsTheOthersChecks() {
+        HeadlessRig rig;
+        rig.turn("p1");
+        rig.turn("p2");
+        rig.model->paneClosed("p2");
+        QCOMPARE(rig.at("p1"), QString("running/1/turn"));
+        QVERIFY(rig.at("p2").isEmpty());
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("fixing/1/turn"));
+        QCOMPARE(rig.sent, QStringList{"p1"});  // the one that's left
+        rig.turn("p1");
+        rig.model->paneClosed("p1");
+        QVERIFY(!rig.model->busy());  // nobody's any more
+
+        // The same while a fetched file waits for an answer.
+        HeadlessRig asks(false);
+        asks.writeFetched("commands = [\"true\"]\n");
+        asks.turn("p1");
+        asks.turn("p2");
+        QCOMPARE(asks.at("p1"), QString("approval/0/turn"));
+        QCOMPARE(asks.at("p2"), QString("approval/0/turn"));
+        asks.model->paneClosed("p2");
+        QCOMPARE(asks.at("p1"), QString("approval/0/turn"));
+        QVERIFY(verify::TrustStore(asks.state.filePath("trust.json")).allow(asks.repo.path, asks.prompt().value("hash").toString()));
+        asks.model->recheckAnswers();
+        QTRY_COMPARE_WITH_TIMEOUT(asks.at("p1"), QString("passed/1/turn"), 10000);
+
+        // And while the file is being looked up.
+        HeadlessRig looks(false);
+        looks.writeFile("commands = [\"true\"]\n");
+        looks.model->turnFinished("p1", looks.repo.path);
+        looks.model->turnFinished("p2", looks.repo.path);
+        looks.model->paneClosed("p2");
+        QTRY_COMPARE_WITH_TIMEOUT(looks.at("p1"), QString("passed/1/turn"), 10000);
+    }
+
+    // To another process, in either order: one run, sent to the one whose
+    // turn had started it.
+    void verifySharedRunMovesBetweenModels() {
+        for (const bool starterFirst : {false, true}) {
+            HeadlessRig rig;
+            rig.turn("p1");
+            rig.turn("p2");
+            QVariantMap one = rig.model->savePane("p1"), two = rig.model->savePane("p2");
+            QVERIFY(one.value("due").toBool());
+            QVERIFY(two.value("due").toBool());
+            HeadlessRig other;
+            one["root"] = two["root"] = other.repo.path;
+            if (starterFirst) other.model->restorePane("p2", two);
+            other.model->restorePane("p1", one);
+            if (!starterFirst) other.model->restorePane("p2", two);
+            QVERIFY(other.finish());
+            QCOMPARE(other.at("p1"), QString("failed/1/turn"));
+            QCOMPARE(other.at("p2"), QString("fixing/1/turn"));
+            QCOMPARE(other.sent, QStringList{"p2"});
+        }
+        // Reported, its turn not over: it still waits for that.
+        HeadlessRig rig;
+        rig.heldTurn("p1");
+        rig.atWork.clear();
+        QVariantMap saved = rig.model->savePane("p1");
+        HeadlessRig other;
+        saved["root"] = other.repo.path;
+        other.model->restorePane("p1", saved);
+        QVERIFY(!other.model->busy());
+        other.model->releaseHeld("p1");
+        QVERIFY(other.finish());
+        QCOMPARE(other.at("p1"), QString("fixing/1/turn"));
+    }
+
+    // cortland-ctl verify, run by a lead before the turn that reports ends,
+    // stands in for the run after that turn.
+    void verifyAskedRunCountsForTheTurn() {
+        for (const bool finished : {false, true}) {
+            HeadlessRig rig;
+            rig.heldTurn("p1");
+            rig.atWork.clear();  // reported; its turn goes on
+            QVariantMap answer;
+            rig.model->runForPane("p1", true, [&](const QVariantMap& r) { answer = r; });
+            if (finished) QVERIFY(rig.finish());
+            rig.reports("p1");
+            if (!finished) QVERIFY(rig.finish());
+            QCOMPARE(answer.value("failed").toInt(), 1);
+            QCOMPARE(rig.at("p1"), QString("fixing/1/turn"));
+            QCOMPARE(rig.sent, QStringList{"p1"});
+            QCOMPARE(rig.model->autoRounds("p1"), 1);
+
+            HeadlessRig good;
+            good.flag("good", true);
+            good.heldTurn("p1");
+            good.atWork.clear();
+            good.model->runForPane("p1", false, [](const QVariantMap&) {});
+            if (finished) QVERIFY(good.finish());
+            good.reports("p1");
+            if (!finished) QVERIFY(good.finish());
+            QCOMPARE(good.at("p1"), QString("passed/1/turn"));
+        }
+        // Asked for with no turn waiting, it's only an answer.
+        HeadlessRig rig;
+        rig.model->runForPane("p1", false, [](const QVariantMap&) {});
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("failed/1/control"));
+        QVERIFY(rig.sent.isEmpty());
+    }
+
+    // Feedback after a report puts a worker back to work: its checks wait for
+    // the next report.
+    void verifyFeedbackHoldsChecksAgain() {
+        // Before a run.
+        HeadlessRig rig;
+        rig.heldTurn("p1");
+        rig.atWork.remove("p1");  // reports...
+        rig.atWork << "p1";       // ...and hears back before its turn ends
+        rig.model->releaseHeld("p1");
+        QVERIFY(!rig.model->busy());
+        rig.reports("p1");
+        QVERIFY(rig.model->busy());
+        // Mid-run: the failure isn't sent, or counted; p2's, who had nothing
+        // to hear, is.
+        rig.turn("p2");
+        rig.atWork << "p1";
+        QVERIFY(rig.finish());
+        QVERIFY(rig.at("p1").isEmpty());
+        QCOMPARE(rig.sent, QStringList{"p2"});
+        rig.model->paneClosed("p2");
+        rig.model->releaseHeld("p1");
+        QVERIFY(!rig.model->busy());
+        rig.reports("p1");
+        QVERIFY(rig.finish());
+        QCOMPARE(rig.at("p1"), QString("fixing/1/turn"));
+        QCOMPARE(rig.sent, (QStringList{"p2", "p1"}));
+        // Alone, and the one that started it.
+        rig.turn("p1");
+        rig.atWork << "p1";
+        QVERIFY(rig.finish());
+        QVERIFY(rig.at("p1").isEmpty());
+        QCOMPARE(rig.sent.size(), 2);
+    }
+
+    // An answer given for checks that run in cortlandd is saved, and starts
+    // nothing here.
+    void verifyAnswerOnlyRunsNothingHere() {
+        VerifyRig rig;
+        rig.writeFetched("commands = [\"true\"]\n");
+        QSignalSpy answered(rig.model.get(), &VerifyModel::trustAnswered);
+        rig.model->review(rig.repo.path, true);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.prompt().isEmpty(), 10000);
+        QVERIFY(rig.prompt().value("answerOnly").toBool());
+        rig.model->allowAlways(rig.repo.path, rig.prompt().value("hash").toString());
+        QCOMPARE(answered.count(), 1);
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        QVERIFY(rig.prompt().isEmpty());
+        // Already allowed: clicking again only says so.
+        rig.model->review(rig.repo.path, true);
+        QCOMPARE(answered.count(), 2);
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
     }
 
     // --- verify checks -------------------------------------------------------------

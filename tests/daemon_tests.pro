@@ -50,6 +50,9 @@ HEADERS += \
     ../src/sshhosts.h \
     ../src/taskboard.h \
     ../src/textdiff.h \
+    ../src/turncoordinator.h \
+    ../src/turnsnapshots.h \
+    ../src/verify.h \
     ../src/worktrees.h \
     ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h \
@@ -94,10 +97,14 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
     ../src/textdiff.cpp \
+    ../src/turncoordinator.cpp \
+    ../src/turnsnapshots.cpp \
+    ../src/verify.cpp \
     ../src/worktrees.cpp \
     ../tools/telemetrycore.cpp \
     ../tools/daemon/daemonserver.cpp \
     ../tools/daemon/daemoncontrol.cpp \
     ../tools/daemon/daemontasks.cpp \
+    ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemonfs.cpp \
     ../tools/daemon/headlessvt.cpp

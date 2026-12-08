@@ -7,6 +7,7 @@
 #include "panelaunch.h"
 #include "panenames.h"
 #include "ptyprocess.h"
+#include "verify.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -468,7 +469,7 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
     m_idleTimer.setSingleShot(true);
     connect(&m_idleTimer, &QTimer::timeout, this, [this] {
         const bool hasApprovals = m_approvalDesk && m_approvalDesk->count() > 0;
-        if (m_sessions.isEmpty() && m_clients.isEmpty() && !hasApprovals) emit idleTimeout();
+        if (m_sessions.isEmpty() && m_clients.isEmpty() && !hasApprovals && checksIdle()) emit idleTimeout();
     });
     m_exitedPruneTimer.setSingleShot(true);
     connect(&m_exitedPruneTimer, &QTimer::timeout, this, &DaemonServer::pruneExitedSessions);
@@ -591,6 +592,7 @@ bool DaemonServer::takeoverAndListen() {
         quint64 totalOutputBytes = 0;
         pid_t initialPid = 0;
         QString sizeOwnerWindowToken;
+        bool paneless = false;
         QByteArray replayData;
     };
     QList<StagedSession> staged;
@@ -693,6 +695,8 @@ bool DaemonServer::takeoverAndListen() {
         if (sObj.value(QStringLiteral("meta")).isObject()) st.meta = sObj.value(QStringLiteral("meta")).toObject();
         if (sObj.value(QStringLiteral("agentState")).isObject())
             st.agentState = sObj.value(QStringLiteral("agentState")).toObject();
+        // An older daemon doesn't say; meta.headless is nearly the same.
+        st.paneless = sObj.value(QStringLiteral("paneless")).toBool(st.meta.value(QStringLiteral("headless")).toBool());
         st.lastCols = std::max(1, sObj.value(QStringLiteral("lastCols")).toInt(80));
         st.lastRows = std::max(1, sObj.value(QStringLiteral("lastRows")).toInt(24));
         st.lastPixelWidth = std::max(0, sObj.value(QStringLiteral("lastPixelWidth")).toInt(0));
@@ -801,6 +805,7 @@ bool DaemonServer::takeoverAndListen() {
         session->id = st.id;
         session->spawnCwd = st.spawnCwd;
         session->meta = st.meta;
+        session->paneless = st.paneless;
         session->applyAgentStateJson(st.agentState);
         session->createdAtMs = st.createdAtMs;
         session->lastCols = st.lastCols;
@@ -851,6 +856,7 @@ bool DaemonServer::takeoverAndListen() {
 
     applyHandoffState(stagedHandoffState);
     reloadOpenTasksFromSessions();
+    restoreChecks(stagedHandoffState.value(QStringLiteral("checks")).toObject());
     pruneExitedSessions();
     scheduleExitedPrune();
     updateIdleTimer();
@@ -863,6 +869,7 @@ void DaemonServer::close() {
     flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd shutting down"));
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
@@ -886,6 +893,7 @@ void DaemonServer::close() {
     }
     const QList<QString> ids = m_sessions.keys();
     for (const QString& id : ids) destroySession(id, true);
+    flushDirtyTasks();  // checks that were stopped
     if (m_listenFd >= 0) {
         ::close(m_listenFd);
         m_listenFd = -1;
@@ -1272,7 +1280,26 @@ void DaemonServer::handleAttach(DaemonClient* client, const QByteArray& payload)
     // Not when the window only shows it for a while (the Agents inbox's
     // agent view, keepHeadless): it stays headless, listed in the inbox and
     // not reopened in a tab, once that view detaches.
-    if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) session->meta.remove(QStringLiteral("headless"));
+    if (!obj.value(QStringLiteral("keepHeadless")).toBool(false)) {
+        session->meta.remove(QStringLiteral("headless"));
+        if (std::exchange(session->paneless, false)) {
+            // Its checks are the window's from here on.
+            if (const WindowAttachment* w = findWindowByTokenConst(winToken); w && w->client && m_verify) {
+                const QVariantMap saved = m_verify->savePane(session->paneId());
+                if (!saved.isEmpty() && !session->exited) {
+                    w->client->sendJson(FrameType::StateEvent, {
+                        {QStringLiteral("kind"), QStringLiteral("checks_released")},
+                        {QStringLiteral("sessionId"), session->id},
+                        {QStringLiteral("paneId"), session->paneId()},
+                        {QStringLiteral("checks"), QJsonObject::fromVariantMap(saved)},
+                    });
+                }
+            }
+            dropChecks(session, false);
+        }
+    } else if (session->paneless && !ownsChecks(session)) {
+        dropChecks(session, false);  // an older window checks what it shows
+    }
 
     const bool sendReplay = obj.value(QStringLiteral("replay")).toBool(true);
     QByteArray replay;
@@ -1531,6 +1558,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
             {QStringLiteral("hasPidFd"), pidfd >= 0},
         };
         if (!s->meta.isEmpty()) sObj[QStringLiteral("meta")] = s->meta;
+        if (s->paneless) sObj[QStringLiteral("paneless")] = true;
         if (!s->sizeOwnerWindowToken.isEmpty()) sObj[QStringLiteral("sizeOwnerWindowToken")] = s->sizeOwnerWindowToken;
         sObj[QStringLiteral("agentState")] = s->agentStateJson();
 
@@ -1577,6 +1605,8 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     // so the new daemon can immediately bind them upon receiving HandoffAck.
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
+    // Killed here; the new daemon starts them again (HandoffState.checks).
+    if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd upgrading"));
     failAllWaiters(QStringLiteral("cortlandd upgrading"));
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
@@ -1648,6 +1678,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
     DaemonSession* s = m_sessions.value(sessionId, nullptr);
     if (!s) return;
     if (s->agent) s->agent->processExited(s->isWorker());
+    dropChecks(s, true);
     onWorkerSessionExited(s, exitCode);
     resolveOutputWaitersOnClose(sessionId);
     if (s->meta.value(QStringLiteral("headless")).toBool()) {
@@ -1737,6 +1768,8 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     DaemonSession* s = m_sessions.take(sid);
     if (!s) return;
     const QString pid = s->paneId();
+    dropChecks(s, true);
+    m_checks.remove(pid);
     resolveStatusWaiters(sid, {}, true);
     resolveOutputWaitersOnClose(sid);
     m_lastAgentEvent.remove(pid);
@@ -1853,7 +1886,7 @@ void DaemonServer::pushSessionSize(const DaemonSession* session, bool force) {
 
 void DaemonServer::updateIdleTimer() {
     const bool hasApprovals = m_approvalDesk && m_approvalDesk->count() > 0;
-    if (m_sessions.isEmpty() && m_clients.isEmpty() && !hasApprovals) {
+    if (m_sessions.isEmpty() && m_clients.isEmpty() && !hasApprovals && checksIdle()) {
         if (m_idleTimeoutMs > 0 && !m_idleTimer.isActive()) m_idleTimer.start(m_idleTimeoutMs);
     } else {
         m_idleTimer.stop();

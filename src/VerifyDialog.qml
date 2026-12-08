@@ -121,6 +121,8 @@ ThemedDialog {
                 onClicked: verifyModel.deny(dialog.shownRoot, dialog.shown.hash)
             }
             Button {
+                // A headless worker's checks run in cortlandd, which reads saved answers.
+                visible: !dialog.shown.answerOnly
                 text: qsTr("Allow once")
                 flat: true
                 onClicked: verifyModel.allowOnce(dialog.shownRoot, dialog.shown.hash)

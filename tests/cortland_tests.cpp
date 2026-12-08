@@ -5469,6 +5469,52 @@ private slots:
         QVERIFY(!automation.isHeadless("headless-10"));
     }
 
+    // A headless worker's row says how its checks stand, from cortlandd's
+    // snapshot and headless_checks events; cortlandd, not the window, checks
+    // it while it shows in the agent view.
+    void inboxRowsCarryHeadlessChecks() {
+        Automation automation;
+        const QJsonObject meta{{"paneId", "w1"}, {"headless", true}, {"cwd", "/tmp/repo"}};
+        QJsonObject session{{"paneId", "w1"}, {"state", "done"}, {"headless", true}, {"meta", meta},
+                            {"checks", QJsonObject{{"state", "passed"}, {"tries", 2}, {"root", "/tmp/repo"}}}};
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", session}}}});
+        auto row = [&] { return automation.agentInbox().first().toMap(); };
+        QCOMPARE(row().value("checks").toString(), QStringLiteral("passed"));
+        QCOMPARE(row().value("checksText").toString(), QStringLiteral("checks passed"));
+        QCOMPARE(row().value("checksRoot").toString(), QStringLiteral("/tmp/repo"));
+
+        QSignalSpy changed(&automation, &Automation::agentRowsChanged);
+        auto text = [&](const QString& state, int tries) {
+            automation.applyDaemonStateEvent({{"kind", "headless_checks"}, {"sessionId", "s1"}, {"paneId", "w1"},
+                                              {"checks", QJsonObject{{"state", state}, {"tries", tries}}}});
+            return row().value("checksText").toString();
+        };
+        QCOMPARE(text("running", 1), QStringLiteral("checks running"));
+        QCOMPARE(text("fixing", 1), QStringLiteral("checks failed, sent back"));
+        QCOMPARE(text("failed", 3), QStringLiteral("still failing after 3 tries"));
+        QCOMPARE(text("failed", 4), QStringLiteral("still failing after 4 tries"));
+        QCOMPARE(text("failed", 1), QStringLiteral("checks failed"));
+        QCOMPARE(text("approval", 0), QStringLiteral("checks need approval"));
+        QCOMPARE(text("error", 0), QStringLiteral("checks can't run"));
+        QCOMPARE(text("stopped", 0), QStringLiteral("checks stopped"));
+        QCOMPARE(text("something newer", 0), QString());
+        QCOMPARE(changed.count(), 9);
+        // An older cortlandd says nothing about them, and leaves them to the window.
+        session.remove("checks");
+        automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", session}}}});
+        QVERIFY(!row().contains("checksText"));
+        QVERIFY(!automation.checksElsewhere("w1"));
+        automation.setDaemonRunsChecks([] { return true; });
+        QVERIFY(automation.checksElsewhere("w1"));
+        QVERIFY(!automation.checksElsewhere("some-pane"));
+
+        QSignalSpy released(&automation, &Automation::checksReleased);
+        automation.applyDaemonStateEvent({{"kind", "checks_released"}, {"paneId", "w1"},
+                                          {"checks", QJsonObject{{"due", true}, {"root", "/tmp/repo"}}}});
+        QCOMPARE(released.count(), 1);
+        QVERIFY(released.first().at(1).toMap().value("due").toBool());
+    }
+
     // A row carries its agent's usage for the panel: model and cost, turns,
     // and how full its context window is (the bar and its tooltip), from the
     // snapshot's telemetry and from live telemetry events, by pane id.

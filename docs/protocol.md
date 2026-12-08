@@ -2196,6 +2196,10 @@ in verify.toml; why a sandboxed agent's checks can't run (no bubblewrap, or
 the repository isn't its sandbox's workspace); `"Checks don't run in a remote
 window"`.
 
+**Headless workers.** `cortlandd` runs the checks of a session with no pane and
+answers for it, window or not, on a remote host too. It can't bring up the
+dialog: the worker's row in the Agents panel asks instead.
+
 **Sandbox socket.** Only for a pane the caller may drive (`mayDrive`).
 
 **CLI.** `cortland-ctl verify [--pane pane] [--wait]` sends `verify_run` for

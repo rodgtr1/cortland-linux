@@ -1,5 +1,6 @@
 #include "agentinbox.h"
 
+#include <QCoreApplication>
 #include <QHash>
 #include <QSet>
 #include <QVariantMap>
@@ -28,6 +29,21 @@ QString bucketName(Bucket b) {
     case Quiet: break;
     }
     return QStringLiteral("quiet");
+}
+
+QString checksText(const QVariantMap& checks) {
+    auto tr = [](const char* text) { return QCoreApplication::translate("AgentInbox", text); };
+    const QString state = checks.value(QStringLiteral("state")).toString();
+    const int tries = checks.value(QStringLiteral("tries")).toInt();
+    if (state == QLatin1String("running")) return tr("checks running");
+    if (state == QLatin1String("passed")) return tr("checks passed");
+    if (state == QLatin1String("fixing")) return tr("checks failed, sent back");
+    if (state == QLatin1String("failed"))
+        return tries > 1 ? tr("still failing after %1 tries").arg(tries) : tr("checks failed");
+    if (state == QLatin1String("approval")) return tr("checks need approval");
+    if (state == QLatin1String("error")) return tr("checks can't run");
+    if (state == QLatin1String("stopped")) return tr("checks stopped");
+    return {};
 }
 
 namespace {

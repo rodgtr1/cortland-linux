@@ -707,14 +707,19 @@ int main(int argc, char* argv[]) {
     // Turn snapshots: each pane's working tree as its agent starts a turn,
     // for the changes pane's This turn / This session scopes and Rewind.
     TurnCoordinator turnCoordinator;
+    automation.setDaemonRunsChecks([&daemonControl] {
+        return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("headless_checks"));
+    });
     if (!isRemote) {
-        QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator](TerminalView* view) {
+        QObject::connect(&automation, &Automation::paneRegistered, &turnCoordinator, [&turnCoordinator, &automation](TerminalView* view) {
             const QString id = view->paneId();
             QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &turnCoordinator,
-                             [&turnCoordinator, view, id](AgentStateDetector::State state) {
+                             [&turnCoordinator, &automation, view, id](AgentStateDetector::State state) {
+                                 const QDateTime at = view->agent()->changedAt();
                                  turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
                                                                    view->agent()->hookAuthoritative(),
-                                                                   view->workingDirectory());
+                                                                   view->workingDirectory(),
+                                                                   automation.turnBeganElsewhere(id, at) ? at : QDateTime());
                              });
             QObject::connect(view, &QObject::destroyed, &turnCoordinator,
                              [&turnCoordinator, id] { turnCoordinator.paneClosed(id); });
@@ -845,10 +850,24 @@ int main(int argc, char* argv[]) {
     QObject::connect(&config, &Config::changed, &verifyModel, &VerifyModel::reloadAll);
     if (!isRemote) {
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnFinishedWithChanges, &verifyModel,
-                         [&verifyModel](const QString& paneId, const QString& root, const QStringList&) {
-                             verifyModel.turnFinished(paneId, root);
+                         [&verifyModel, &automation](const QString& paneId, const QString& root, const QStringList&) {
+                             // cortlandd checks a headless worker, shown in the agent view or not.
+                             if (!automation.checksElsewhere(paneId)) verifyModel.turnFinished(paneId, root);
                          });
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnChecked, &verifyModel, &VerifyModel::releaseHeld);
+        // Kept as a tab: what cortlandd knew and hadn't run yet is ours, once
+        // the pane has attached.
+        QObject::connect(&automation, &Automation::checksReleased, &verifyModel,
+                         [&verifyModel, &automation](const QString& paneId, const QVariantMap& checks) {
+                             QTimer::singleShot(1000, &verifyModel, [&verifyModel, &automation, paneId, checks] {
+                                 if (automation.pane(paneId) && !automation.isHeadless(paneId))
+                                     verifyModel.restorePane(paneId, checks);
+                             });
+                         });
+        // cortlandd may have checks waiting for this answer.
+        QObject::connect(&verifyModel, &VerifyModel::trustAnswered, &daemonControl, [&daemonControl] {
+            daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("verify_answered")}});
+        });
     }
     automation.setVerifyHandler([&verifyModel](const QString& paneId, bool wait,
                                                std::function<void(const QVariantMap&)> done) {

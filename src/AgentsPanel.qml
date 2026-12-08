@@ -426,6 +426,32 @@ Rectangle {
                                                   { followedPane: filesLine.files.paneId })
                     }
                 }
+                // A headless worker's checks, which cortlandd runs: their result,
+                // or what keeps them from running.
+                Text {
+                    id: checksLine
+                    readonly property bool asks: rowItem.row.checks === "approval"
+                    visible: (rowItem.row.checksText || "").length > 0
+                    width: Math.min(implicitWidth, parent.width)
+                    text: rowItem.row.checksText || ""
+                    color: rowItem.row.checks === "failed" || rowItem.row.checks === "error" ? appTheme.error
+                           : rowItem.row.checks === "running" || rowItem.row.checks === "fixing" || asks ? appTheme.warning
+                           : appTheme.overlay0
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                    font.underline: asks && checksHover.hovered
+                    elide: Text.ElideRight
+                    HoverHandler { id: checksHover; cursorShape: checksLine.asks ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                    ToolTip.visible: checksHover.hovered && (rowItem.row.checksReason || "").length > 0
+                    ToolTip.delay: 600
+                    ToolTip.text: rowItem.row.checksReason || ""
+                    // Asks about the verify.toml; cortlandd runs the checks
+                    // once it's allowed.
+                    TapHandler {
+                        enabled: checksLine.asks
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: verifyModel.review(rowItem.row.checksRoot, true)
+                    }
+                }
                 // How full the context window is; a thin bar on a worker row.
                 Item {
                     id: contextBar

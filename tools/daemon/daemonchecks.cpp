@@ -1,0 +1,283 @@
+// Checks for sessions with no pane: what a window does for its panes
+// (src/main.cpp), here for the workers no window has. docs/cortlandd.md,
+// "Checks for Headless Workers".
+
+#include "daemonserver.h"
+
+#include "agentmail.h"
+#include "agentstate.h"
+#include "config.h"
+#include "ipcserver.h"
+#include "panelaunch.h"
+#include "ptyprocess.h"
+#include "sandbox.h"
+#include "turncoordinator.h"
+#include "verify.h"
+#include "worktrees.h"
+
+#include <QDir>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
+
+namespace cortlandd {
+
+void DaemonServer::initChecks() {
+    if (m_verify) return;
+    m_turns = new TurnCoordinator(this);
+    m_turns->setTracksRowFiles(false);
+    m_verify = new VerifyModel(this);
+
+    VerifyModel::Environment env;
+    env.headless = true;
+    env.globalTable = [this] { return m_config ? m_config->section(QStringLiteral("verify")) : QVariantMap{}; };
+    env.panes = [this] {
+        // Every session, so that code any sandboxed one wrote in a checkout
+        // is run only in its sandbox.
+        QList<VerifyModel::PaneInfo> out;
+        for (DaemonSession* s : orderedSessions()) {
+            VerifyModel::PaneInfo p;
+            p.id = s->paneId();
+            p.sandboxed = s->isSandboxed();
+            p.sandboxRoot = s->sandboxRoot();
+            if (p.sandboxed) p.sandboxArgs = checkSandboxArgs(s);
+            p.directory = s->currentCwd();
+            p.root = s->repoRoot();
+            p.runsAgent = ownsChecks(s);
+            p.label = senderLabel(p.id);
+            out << p;
+        }
+        return out;
+    };
+    // As mail: typed in once an agent is there to read it, kept until then.
+    env.sendToAgent = [this](const QString& paneId, const QString& text) {
+        if (!ownsChecks(findSessionByPaneId(paneId))) return false;
+        deliverMail(paneId, agentmail::wrap(QString(), text, {{QStringLiteral("kind"), QStringLiteral("checks")}}));
+        return true;
+    };
+    env.bwrapPath = [] { return Sandbox::bwrapPath(); };
+    env.holds = [this](const QString& paneId) {
+        const taskboard::Worker* w = nullptr;
+        const taskboard::Task* t = taskOfWorkerConst(paneId, &w);
+        return t && w && !t->done && taskboard::atWork(*w);
+    };
+    // What its sessions run in (spawnHeadlessSession): a window's, whose PATH
+    // has the person's tools, when one has attached.
+    env.commandEnvironment = [this] { return m_windowEnv; };
+    m_verify->setEnvironment(env);
+
+    connect(m_turns, &TurnCoordinator::turnFinishedWithChanges, this,
+            [this](const QString& paneId, const QString& root, const QStringList&) {
+                if (ownsChecks(findSessionByPaneId(paneId))) m_verify->turnFinished(paneId, root);
+            });
+    connect(m_turns, &TurnCoordinator::turnChecked, this, [this](const QString& paneId) {
+        if (ownsChecks(findSessionByPaneId(paneId))) m_verify->releaseHeld(paneId);
+        updateIdleTimer();
+    });
+    connect(m_verify, &VerifyModel::changed, this, &DaemonServer::updateChecks);
+}
+
+bool DaemonServer::ownsChecks(const DaemonSession* s) const {
+    if (!m_verify || !s || !s->paneless || s->exited) return false;
+    for (const PtyAttachment& a : s->attachments) {
+        // A window from before this shows the session and checks it itself.
+        if (const WindowAttachment* w = findWindowByTokenConst(a.windowToken); w && !w->headlessChecks) return false;
+    }
+    return true;
+}
+
+void DaemonServer::feedTurn(DaemonSession* s) {
+    if (!ownsChecks(s) || !s->agent) return;
+    QString dir = s->currentCwd();
+    if (s->isSandboxed()) {
+        // Snapshots run git out here, so only on a repository whose git config
+        // the sandbox can't write, and only on its own workspace: where it
+        // says it is may be a path that means something else outside.
+        if (s->sandboxRoot().isEmpty() || !s->sandboxGitConfigProtected()) return;
+        dir = s->sandboxRoot();
+    }
+    m_turns->agentStateChanged(s->paneId(), turns::AgentState(int(s->agent->state())), s->agent->hookAuthoritative(),
+                               dir);
+}
+
+void DaemonServer::dropChecks(DaemonSession* s, bool ended) {
+    if (!s || !m_verify) return;
+    const QString pane = s->paneId();
+    const bool due = m_verify->savePane(pane).value(QStringLiteral("due")).toBool();
+    const QString shown = m_checks.value(pane).value(QStringLiteral("state")).toString();
+    m_turns->paneClosed(pane);
+    if (ended) s->paneless = false;  // not ours any more: updateChecks leaves its last result
+    if (!ended) m_checks.remove(pane);
+    else if (due || shown == QLatin1String("running")) {
+        // Nobody is left to fix anything; the row and the log say it stopped.
+        const QJsonObject stopped{{QStringLiteral("state"), QStringLiteral("stopped")}};
+        m_checks.insert(pane, stopped);
+        taskboard::Worker* w = nullptr;
+        if (taskboard::Task* t = taskOfWorker(pane, &w); t && w && !t->done) {
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("checks"),
+                      QStringLiteral("Checks stopped: the worker ended before they finished."));
+        }
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("headless_checks")},
+                        {QStringLiteral("sessionId"), s->id},
+                        {QStringLiteral("paneId"), pane},
+                        {QStringLiteral("checks"), stopped}});
+    }
+    m_verify->paneClosed(pane);
+}
+
+void DaemonServer::updateChecks() {
+    for (const DaemonSession* s : orderedSessions()) {
+        if (!ownsChecks(s)) continue;  // an ended one keeps its last result
+        const QString pane = s->paneId();
+        const QVariantMap now = m_verify->paneStatus(pane);
+        const QJsonObject status = QJsonObject::fromVariantMap(now);
+        const QJsonObject before = m_checks.value(pane);
+        if (status == before) continue;
+        if (status.isEmpty()) m_checks.remove(pane);
+        else m_checks.insert(pane, status);
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("headless_checks")},
+                        {QStringLiteral("sessionId"), s->id},
+                        {QStringLiteral("paneId"), pane},
+                        {QStringLiteral("checks"), status}});
+
+        // The task's log gets where they ended up, not each step.
+        const QString state = now.value(QStringLiteral("state")).toString();
+        if (now.value(QStringLiteral("trigger")).toString() != QLatin1String("turn") ||
+            (state == before.value(QStringLiteral("state")).toString() &&
+             before.value(QStringLiteral("trigger")).toString() == QLatin1String("turn"))) {
+            continue;
+        }
+        const int tries = now.value(QStringLiteral("tries")).toInt();
+        QString text;
+        if (state == QLatin1String("passed")) {
+            text = tries > 1 ? QStringLiteral("Checks passed after %1 tries.").arg(tries) : QStringLiteral("Checks passed.");
+        } else if (state == QLatin1String("failed")) {
+            text = tries > 1 ? QStringLiteral("Checks still failing after %1 tries.").arg(tries)
+                             : QStringLiteral("Checks failed.");
+        } else if (state == QLatin1String("approval")) {
+            text = QStringLiteral("Checks need approval: .cortland/verify.toml came from the repository's remote.");
+        } else if (state == QLatin1String("error")) {
+            text = QStringLiteral("Checks can't run: %1").arg(now.value(QStringLiteral("reason")).toString());
+        }
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = text.isEmpty() ? nullptr : taskOfWorker(pane, &w);
+        if (t && w && !t->done) {
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("checks"), text);
+        }
+    }
+    updateIdleTimer();
+}
+
+QStringList DaemonServer::checkSandboxArgs(DaemonSession* s) {
+    if (!s->sandboxArgs.isEmpty() || !Sandbox::mountsWorkspace(s->sandboxRoot())) return s->sandboxArgs;
+    // Adopted in a takeover, or started by a window: built again, as a
+    // window does for a pane it reattaches (TerminalView::rebuildSandboxArgs).
+    panelaunch::Request req;
+    req.paneId = s->paneId();
+    req.argv = {QStringLiteral("true")};  // checks put their own command here
+    req.startDirectory = s->sandboxRoot();
+    req.controlSocketPath = m_controlSocketPath;
+    req.sandboxSocketPath = m_sandboxControlSocketPath;
+    req.daemonSocketPath = m_socketPath;
+    req.baseEnv = m_windowEnv;
+    req.sandboxed = true;
+    req.sandboxAllowNetwork = s->sandboxAllowNetwork();
+    req.sandboxConfine.insert(QStringLiteral("root"), s->sandboxRoot());
+    if (const QString common = s->meta.value(QStringLiteral("sandboxGitCommonDir")).toString(); !common.isEmpty())
+        req.sandboxConfine.insert(QStringLiteral("gitCommonDir"), common);
+    panelaunch::Spec spec = panelaunch::buildSpec(panelaunch::configFields(m_config), req);
+    spec.sandboxClaudeState = false;  // the running agent has it
+    const panelaunch::Result built = panelaunch::prepare(spec);
+    if (built.ok && built.sandboxRoot == s->sandboxRoot()) s->sandboxArgs = built.sandboxArgs;
+    return s->sandboxArgs;
+}
+
+// cortland-ctl verify, answered as a window answers it (Automation::handle).
+void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* s, bool wait) {
+    QPointer<IpcConnection> conn(connection);
+    const QString pane = s->paneId();
+    auto run = [this, conn, pane, wait] {
+        m_verify->runForPane(pane, wait, [conn](const QVariantMap& result) {
+            if (!conn || conn->closed()) return;
+            if (!result.value(QStringLiteral("ok")).toBool()) {
+                conn->reply({{QStringLiteral("ok"), false},
+                             {QStringLiteral("error"), result.value(QStringLiteral("error")).toString()}});
+                return;
+            }
+            QJsonObject out{{QStringLiteral("root"), result.value(QStringLiteral("root")).toString()},
+                            {QStringLiteral("status"), result.value(QStringLiteral("status")).toString()}};
+            if (result.contains(QStringLiteral("checks"))) {
+                QJsonArray checks;
+                for (const QVariant& v : result.value(QStringLiteral("checks")).toList()) {
+                    const QVariantMap m = v.toMap();
+                    const QString state = m.value(QStringLiteral("state")).toString();
+                    checks << QJsonObject{
+                        {QStringLiteral("name"), m.value(QStringLiteral("name")).toString()},
+                        {QStringLiteral("command"), m.value(QStringLiteral("command")).toString()},
+                        {QStringLiteral("state"),
+                         state == QLatin1String("timedOut") ? QStringLiteral("timed_out") : state},
+                        {QStringLiteral("exit_code"), m.value(QStringLiteral("exitCode")).toInt()},
+                        {QStringLiteral("duration_ms"), m.value(QStringLiteral("durationMs")).toLongLong()},
+                        {QStringLiteral("output_tail"), m.value(QStringLiteral("outputTail")).toString()}};
+                }
+                out[QStringLiteral("checks")] = checks;
+                out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
+                out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
+            }
+            conn->reply({{QStringLiteral("ok"), true}, {QStringLiteral("result"), out}});
+        });
+    };
+    if (!s->repoRoot().isEmpty()) return run();
+    // Just started, and the repository it's in isn't known yet.
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, pane, run] {
+        const QString root = watcher->result();
+        watcher->deleteLater();
+        if (DaemonSession* now = findSessionByPaneId(pane); now && now->repoRoot().isEmpty() && !root.isEmpty())
+            now->meta[QStringLiteral("repoRoot")] = root;
+        run();
+    });
+    const QString dir = s->isSandboxed() ? s->sandboxRoot() : s->currentCwd();
+    watcher->setFuture(QtConcurrent::run([dir] { return worktree::repositoryRoot(dir); }));
+}
+
+bool DaemonServer::checksIdle() const {
+    return (!m_verify || !m_verify->busy()) && (!m_turns || !m_turns->checking());
+}
+
+// --- takeover ----------------------------------------------------------------------
+
+QJsonObject DaemonServer::serializeChecks() const {
+    QJsonObject out;
+    for (const DaemonSession* s : m_sessions) {
+        const QString pane = s->paneId();
+        QJsonObject o;
+        if (ownsChecks(s)) {
+            o[QStringLiteral("turn")] = m_turns->savePane(pane);
+            o[QStringLiteral("verify")] = QJsonObject::fromVariantMap(m_verify->savePane(pane));
+        }
+        if (m_checks.contains(pane)) o[QStringLiteral("status")] = m_checks.value(pane);
+        if (!o.isEmpty()) out[pane] = o;
+    }
+    return out;
+}
+
+void DaemonServer::restoreChecks(const QJsonObject& saved) {
+    for (DaemonSession* s : orderedSessions()) {
+        const QString pane = s->paneId();
+        const QJsonObject o = saved.value(pane).toObject();
+        // As the old daemon left it, so nothing already logged is logged again.
+        if (const QJsonObject status = o.value(QStringLiteral("status")).toObject(); !status.isEmpty())
+            m_checks.insert(pane, status);
+        if (!ownsChecks(s)) continue;
+        const QJsonObject turn = o.value(QStringLiteral("turn")).toObject();
+        // From a daemon without this: a turn under way counts from now.
+        if (turn.isEmpty()) feedTurn(s);
+        else m_turns->restorePane(pane, turn);
+    }
+    for (auto it = saved.begin(); it != saved.end(); ++it) {
+        if (ownsChecks(findSessionByPaneId(it.key())))
+            m_verify->restorePane(it.key(), it->toObject().value(QStringLiteral("verify")).toObject().toVariantMap());
+    }
+}
+
+} // namespace cortlandd
