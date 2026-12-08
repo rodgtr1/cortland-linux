@@ -33,6 +33,12 @@ void RiskCenter::turnScanned(const QString& paneId, const risk::TurnScan& scan) 
     if (m_env.scansHere && m_env.scansHere(paneId)) m_alarm.turnEnded(paneId, scan);
 }
 
+void RiskCenter::turnStarted(const QString& paneId, const QJsonObject& turn) {
+    if (turn.isEmpty() || !m_env.scansHere || !m_env.scansHere(paneId)) return;
+    const QString session = m_env.sessionOf ? m_env.sessionOf(paneId) : QString();
+    if (!session.isEmpty()) send({{"kind", "risk_turn"}, {"sessionId", session}, {"turn", turn}});
+}
+
 void RiskCenter::paneClosed(const QString& paneId) {
     // cortlandd keeps them for as long as it keeps the session.
     if (!m_alarm.knows(paneId)) return;

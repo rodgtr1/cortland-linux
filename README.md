@@ -254,9 +254,9 @@ the turn only pulled don't count.
 - **A finished agent moves up** and counts in the badge, except when its only
   warnings are about weakened tests.
 
-Workers with no pane are scanned by `cortlandd`, on a remote host too. Panes on
-a remote host aren't scanned, nor is a pane's turn that ends with no window
-open. To turn it off:
+Turns that end with no window open are scanned too. Panes on a remote host
+aren't while a window has them open; workers there with no pane are. To turn it
+off:
 
 ```toml
 [alarm]

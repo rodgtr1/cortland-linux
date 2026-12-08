@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QElapsedTimer>
 #include <QFont>
 #include <QPointer>
@@ -226,6 +227,9 @@ public:
     QStringList sandboxArgs() const { return m_sandboxed ? m_sandboxArgs : QStringList(); }
     // What a check run for this pane's agent is sandboxed with: the pane's own
     // arguments or, for one reattached to, the same sandbox built again.
+    // While the state cortlandd gave on attaching is taken on: the turn it's in
+    // (TurnCoordinator::savePane), if it began before.
+    QJsonObject attachedTurn() const { return m_attachedTurn; }
     QStringList checkSandboxArgs() const;
     bool isWorker() const { return !m_argv.isEmpty(); }
     // Milliseconds since the person last pressed a key in this pane; -1 if
@@ -487,6 +491,7 @@ private:
     QString m_daemonSessionId;
     bool m_keepHeadless = false;
     bool m_reattachedExited = false;
+    QJsonObject m_attachedTurn;
     bool m_attachFailed = false;
     bool m_scopedToSelf = false;
     QElapsedTimer m_lastKey;

@@ -2,6 +2,7 @@
 
 #include "daemonserver.h"
 
+#include "agentstate.h"
 #include "config.h"
 #include "riskalarm.h"
 #include "turncoordinator.h"
@@ -11,7 +12,8 @@ namespace cortlandd {
 void DaemonServer::initRisk() {
     m_risk = new RiskAlarm(this);
     m_turns->setScans([this](const QString& paneId) {
-        return m_risk->enabled() && ownsChecks(findSessionByPaneId(paneId));
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return m_risk->enabled() && (ownsChecks(s) || scansAlone(s));
     });
     connect(m_turns, &TurnCoordinator::turnScanned, this, [this](const QString& paneId, const risk::TurnScan& scan) {
         // Its program may have ended, or a window taken it, since the turn did.
@@ -21,6 +23,30 @@ void DaemonServer::initRisk() {
         m_risk->turnEnded(s->id, scan);
     });
     connect(m_risk, &RiskAlarm::changed, this, [this](const QString& sessionId) { pushRisk(sessionId); });
+}
+
+bool DaemonServer::scansAlone(const DaemonSession* s) const {
+    return m_risk && m_risk->enabled() && s && !s->paneless && !s->exited && !s->paneId().isEmpty() && s->attachments.isEmpty();
+}
+
+void DaemonServer::leaveTurn(const DaemonSession* s) {
+    const QString pane = s->paneId();
+    if (!m_turns || !m_aloneTurns.remove(pane)) return;
+    QJsonObject turn = m_turns->savePane(pane);
+    turn.remove(QStringLiteral("finishedFrom"));
+    m_windowTurns.insert(pane, turn);
+    // A turn that just ended is still scanned, and the window hears of it.
+    m_turns->paneClosed(pane);
+}
+
+QJsonObject DaemonServer::turnUnderWay(const DaemonSession* s) const {
+    if (s->paneless || s->exited || !s->agent) return {};
+    const AgentStateDetector::State state = s->agent->state();
+    if (state != AgentStateDetector::Working && state != AgentStateDetector::Ready) return {};
+    QJsonObject turn = m_windowTurns.value(s->paneId());
+    if (!turn.contains(QStringLiteral("startedAtMs"))) return {};
+    turn[QStringLiteral("state")] = int(state);
+    return turn;
 }
 
 QJsonObject DaemonServer::riskForTest(const QString& sessionId) const {
@@ -62,6 +88,18 @@ bool DaemonServer::handleRiskUpdate(DaemonClient* client, const QString& kind, c
         if (!s || s->paneless) return true;
         m_risk->restore(sid, obj.value(QStringLiteral("risk")).toObject());
         pushRisk(sid, client);
+    } else if (kind == QLatin1String("risk_turn")) {
+        // A pane's turn began in a window: cortlandd goes on with it if the
+        // window goes. Unless it's over by now.
+        if (!s || s->paneless || s->exited || !s->agent || m_aloneTurns.contains(s->paneId())) return true;
+        const AgentStateDetector::State state = s->agent->state();
+        if (state != AgentStateDetector::Working && state != AgentStateDetector::Ready) return true;
+        QJsonObject turn = obj.value(QStringLiteral("turn")).toObject();
+        // Where it is, cortlandd sees for itself.
+        turn.remove(QStringLiteral("directory"));
+        turn.remove(QStringLiteral("finishedFrom"));
+        turn[QStringLiteral("state")] = int(state);
+        m_windowTurns.insert(s->paneId(), turn);
     } else if (kind == QLatin1String("risk_ignore")) {
         risk::Scope scope;
         QString error;

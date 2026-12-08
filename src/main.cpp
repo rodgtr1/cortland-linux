@@ -741,6 +741,13 @@ int main(int argc, char* argv[]) {
             const QString id = view->paneId();
             QObject::connect(view->agent(), &AgentStateDetector::stateChanged, &turnCoordinator,
                              [&turnCoordinator, &automation, view, id](AgentStateDetector::State state) {
+                                 // Reopened during a turn: go on with it.
+                                 if (QJsonObject turn = view->attachedTurn(); !turn.isEmpty() && !automation.checksElsewhere(id)) {
+                                     turn[QStringLiteral("state")] = int(state);
+                                     turn[QStringLiteral("directory")] = view->workingDirectory();
+                                     turnCoordinator.restorePane(id, turn);
+                                     return;
+                                 }
                                  const QDateTime at = view->agent()->changedAt();
                                  turnCoordinator.agentStateChanged(id, turns::AgentState(int(state)),
                                                                    view->agent()->hookAuthoritative(),
@@ -759,6 +766,10 @@ int main(int argc, char* argv[]) {
         turnCoordinator.setScans([&automation, &riskCenter](const QString& paneId) {
             return riskCenter.enabled() && !automation.checksElsewhere(paneId);
         });
+        QObject::connect(&turnCoordinator, &TurnCoordinator::snapshotFinished, &riskCenter,
+                         [&turnCoordinator, &riskCenter](const QString& paneId, const QString& commit) {
+                             if (!commit.isEmpty()) riskCenter.turnStarted(paneId, turnCoordinator.savePane(paneId));
+                         });
         QObject::connect(&turnCoordinator, &TurnCoordinator::turnScanned, &riskCenter, &RiskCenter::turnScanned);
         QObject::connect(&automation, &Automation::turnReleased, &turnCoordinator, &TurnCoordinator::restoreBaseline);
     }

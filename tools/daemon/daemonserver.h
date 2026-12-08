@@ -401,6 +401,7 @@ private:
     void initChecks();
     // Whether cortlandd, not a window, runs this session's checks.
     bool ownsChecks(const DaemonSession* s) const;
+    // Follows a session's turns: one it checks, or a pane's with no window.
     void feedTurn(DaemonSession* s);
     // The session is no longer cortlandd's to check: a window has it now, or
     // (`ended`) its program ended. Stops its run and forgets what waited.
@@ -418,6 +419,12 @@ private:
     // The risky change alarm (src/riskalarm.h, daemonrisk.cpp): scans the turns
     // of the sessions it runs checks for, and keeps every session's warnings.
     void initRisk();
+    // A pane no window has open, so cortlandd scans its turns.
+    bool scansAlone(const DaemonSession* s) const;
+    // A window is opening the pane: cortlandd stops following its turns.
+    void leaveTurn(const DaemonSession* s);
+    // A pane's turn under way, as TurnCoordinator::savePane has it; empty for none.
+    QJsonObject turnUnderWay(const DaemonSession* s) const;
     // A WindowUpdate about it; false for any other.
     bool handleRiskUpdate(DaemonClient* client, const QString& kind, const QJsonObject& obj);
     void pushRisk(const QString& sessionId, DaemonClient* except = nullptr);
@@ -539,6 +546,9 @@ private:
     VerifyModel* m_verify = nullptr;
     RiskAlarm* m_risk = nullptr;  // by session id
     int m_riskScans = 0;
+    QSet<QString> m_aloneTurns;  // panes m_turns follows because no window has them
+    // By pane: where its turns were when cortlandd last left them to a window.
+    QHash<QString, QJsonObject> m_windowTurns;
     QHash<QString, QJsonObject> m_checks;  // VerifyModel::paneStatus as last told to windows, by pane
     QHash<int, PendingForward> m_pendingForwards;
     int m_nextForwardReqId = 1;

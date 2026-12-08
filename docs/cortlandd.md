@@ -397,6 +397,10 @@ After each turn its changes are scanned (README, "Risky changes";
   is scanned once. Every turn is, a task worker's before its report too, and one
   that changed only git hooks. `[alarm] enabled` in the `config.toml` of the
   machine that scans turns it off.
+- **With no window.** `cortlandd` scans a pane's turns while nothing is attached
+  to it. A window tells it of each turn that begins (`risk_turn`), so it can
+  finish one the window started; on `Attach` during a turn, `turn` in the
+  reply's `agentState` lets the window go on with it from its real start.
 - **Against what.** The turn's snapshot, plus a baseline taken with it: HEAD's
   reflog length, the remote-tracking tips and hashes of the hooks. A file is
   passed over as pulled only when it's identical at a fetched tip that HEAD came
@@ -424,6 +428,8 @@ itself. Older windows ignore the new `StateEvent`s.
 | `StateEvent` | `risk_answer` | `request`, `error?`: to the window that asked |
 | `StateEvent` | `turn_released` | `sessionId`, `paneId`, `baseline`: Keep as tab during a turn, so the window can scan it |
 | `WindowUpdate` | `risk_warnings` | `sessionId`, `paneId`, `risk`: a window's pane's. Not taken for a session `cortlandd` scans |
+| `WindowUpdate` | `risk_turn` | `sessionId`, `turn`: `{state, startedAtMs, baseline?}`, a pane's turn that began |
+| `Attached` | | `agentState.turn`: the same, for a turn under way |
 | `WindowUpdate` | `risk_ignore` | `request`, `sessionId`, `id` (the fingerprint), `scope` (`warning`, `file`, `project`) |
 | `WindowUpdate` | `risk_unignore` | `request`, `repository`, `id` (the ignore's) |
 | `WindowUpdate` | `risk_ignores` | Asks for the list |

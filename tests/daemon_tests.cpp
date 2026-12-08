@@ -367,6 +367,9 @@ struct RiskWindow {
                                [this](const QString& p) { return panes.contains(p); }, false});
         turns.setScans([this](const QString& p) { return panes.contains(p) && center.enabled(); });
         QObject::connect(&turns, &TurnCoordinator::turnScanned, &center, &RiskCenter::turnScanned);
+        QObject::connect(&turns, &TurnCoordinator::snapshotFinished, &center, [this](const QString& p, const QString& commit) {
+            if (!commit.isEmpty()) center.turnStarted(p, turns.savePane(p));
+        });
         QObject::connect(&client, &DaemonControlClient::stateEvent, &center, [this](const QJsonObject& e) {
             heard += QJsonDocument(e).toJson();
             if (e.value(QStringLiteral("kind")).toString() == QLatin1String("turn_released"))
@@ -4409,6 +4412,72 @@ private slots:
         again.turn(pane, rig.repo, [&] { rig.remove(QStringLiteral("repo/pay.ts")); });
         QTRY_COMPARE_WITH_TIMEOUT(again.messages(pane), QStringList(), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, again.sessions.value(pane)), QStringList(), 3000);
+        again.client.detach();
+    }
+
+    // A pane's turns with no window open are cortlandd's, whichever way the
+    // window comes and goes.
+    void riskPaneWithNoWindow() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        QVERIFY(rig.spawn());
+        const QString pane = rig.leadPane;
+        rig.pane = pane;
+        RiskWindow window;
+        QVERIFY(window.attach(rig));
+        rig.session = window.sessions.value(pane);
+        DaemonPty::setDefaultWindowToken(window.client.windowToken());
+
+        // Begun and ended alone; the window hears of it.
+        QVERIFY(riskTurn(rig, [&] { rig.write(QStringLiteral("repo/Jenkinsfile"), "x\n"); }));
+        QTRY_COMPARE_WITH_TIMEOUT(window.messages(pane), QStringList{QStringLiteral("CI file added: Jenkinsfile")}, 3000);
+
+        // Begun in a window, which closes; the hook shows its baseline came along.
+        window.panes << pane;
+        {
+            DaemonPty tab;
+            QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+            const int snapshots = rig.snapshots();
+            rig.report("busy");
+            QTest::qWait(300);
+            QCOMPARE(rig.snapshots(), snapshots);  // the window takes it
+            QSignalSpy taken(&window.turns, &TurnCoordinator::snapshotFinished);
+            window.turns.agentStateChanged(pane, turns::AgentState::Working, true, rig.repo);
+            QTRY_COMPARE_WITH_TIMEOUT(taken.size(), 1, 10000);
+            QTest::qWait(300);
+            rig.write(QStringLiteral("repo/.git/hooks/pre-push"), "#!/bin/sh\n");
+        }
+        window.panes.clear();
+        QTest::qWait(300);
+        rig.report("done");
+        QTRY_COMPARE_WITH_TIMEOUT(riskScans(rig), 2, 10000);
+        QVERIFY(riskShown(rig, rig.session).contains(QStringLiteral("git hook added: pre-push")));
+
+        // Begun alone, through an upgrade, and ended in a window opened meanwhile.
+        const int snapshots = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > snapshots, 10000);
+        QTest::qWait(300);
+        rig.write(QStringLiteral("repo/.git/hooks/pre-commit"), "#!/bin/sh\n");
+        window.client.detach();
+        QVERIFY(takeOver(rig));
+        RiskWindow again;
+        QVERIFY(again.attach(rig));
+        DaemonPty::setDefaultWindowToken(again.client.windowToken());
+        again.panes << pane;
+        DaemonPty tab;
+        QVERIFY(tab.attach(rig.session, 80, 24, 0, 0));
+        QJsonObject turn;
+        QTRY_VERIFY_WITH_TIMEOUT(!(turn = tab.attachedAgentState().value(QStringLiteral("turn")).toObject()).isEmpty(), 3000);
+        turn[QStringLiteral("directory")] = rig.repo;
+        again.turns.restorePane(pane, turn);
+        rig.report("done");
+        again.turns.agentStateChanged(pane, turns::AgentState::Done, true, rig.repo);
+        QTRY_VERIFY_WITH_TIMEOUT(again.messages(pane).contains(QStringLiteral("git hook added: pre-commit")), 10000);
+        QCOMPARE(again.messages(pane).size(), 3);
+        QCOMPARE(riskScans(rig), 0);  // the new cortlandd's
+        QTRY_COMPARE_WITH_TIMEOUT(riskShown(rig, rig.session).size(), 3, 3000);
         again.client.detach();
     }
 

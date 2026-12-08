@@ -42,6 +42,9 @@ public:
 
     // TurnCoordinator::turnScanned.
     void turnScanned(const QString& paneId, const risk::TurnScan& scan);
+    // A turn began here (TurnCoordinator::savePane): cortlandd goes on with it
+    // if this window closes first.
+    void turnStarted(const QString& paneId, const QJsonObject& turn);
     void paneClosed(const QString& paneId);
 
     // cortlandd's snapshot on attach, its StateEvents (false for one that isn't
