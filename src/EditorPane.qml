@@ -136,6 +136,7 @@ FocusScope {
         }
     }
     function save(overwrite, toUtf8) {
+        if (doc.isImage) return true  // a picture has nothing to save
         pendingSaveToUtf8 = !!toUtf8
         const r = doc.save(!!overwrite, !!toUtf8)
         if (r === "pending") return true
@@ -354,7 +355,7 @@ FocusScope {
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: !pane.readMode && !doc.opening && doc.loadError.length === 0 && pane.width > 420
+                visible: !pane.readMode && !doc.opening && doc.loadError.length === 0 && !doc.isImage && pane.width > 420
                 text: {
                     const lc = doc.lineColumn(edit.cursorPosition)
                     return qsTr("Ln %1, Col %2").arg(lc.line).arg(lc.column)
@@ -419,7 +420,7 @@ FocusScope {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        visible: !pane.readMode && doc.loadError.length === 0
+        visible: !pane.readMode && doc.loadError.length === 0 && !doc.isImage
 
         LineGutter {
             id: gutter
@@ -500,6 +501,56 @@ FocusScope {
         }
         MenuItem { text: qsTr("Format Document"); enabled: !doc.readOnly && doc.canFormat && !doc.formatting; onTriggered: pane.formatDocument() }
         MenuItem { text: qsTr("Save"); enabled: !doc.readOnly && doc.modified; onTriggered: pane.save(false, false) }
+    }
+
+    // An image file: the picture, at its own size or smaller to fit the pane,
+    // centered, with its type, size and bytes below (as in Changes). Scrolls
+    // when the pane is shorter than picture and caption.
+    Flickable {
+        id: imageView
+        anchors.top: changeBar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: doc.isImage && doc.loadError.length === 0
+        clip: true
+        contentWidth: width
+        contentHeight: Math.max(height, imageColumn.implicitHeight + 48)
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar {}
+
+        readonly property real fit: Math.min(1, Math.max(1, width - 48) / Math.max(1, doc.imageWidth),
+                                             Math.max(1, height - 80) / Math.max(1, doc.imageHeight))
+
+        Column {
+            id: imageColumn
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: Math.max(24, (imageView.height - implicitHeight) / 2)
+            spacing: 10
+            Image {
+                id: picture
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.max(1, Math.round(doc.imageWidth * imageView.fit))
+                height: Math.max(1, Math.round(doc.imageHeight * imageView.fit))
+                source: doc.isImage ? doc.imageUrl : ""
+                // Decoded at the screen's pixels, not the layout's, so it
+                // stays sharp at fractional scale.
+                sourceSize.width: width * Screen.devicePixelRatio
+                sourceSize.height: height * Screen.devicePixelRatio
+                asynchronous: true
+                cache: false
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                mipmap: true
+            }
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: picture.status === Image.Error ? qsTr("Couldn't show this image.") : doc.imageCaption
+                color: appTheme.overlay0
+                font.pixelSize: 11
+                font.features: { "tnum": 1 }
+            }
+        }
     }
 
     // A file that couldn't be opened.

@@ -138,6 +138,7 @@ bool EditorDocument::open(const QString& path) {
         m_pendingPath = path;
         return true;
     }
+    m_image.reset();
     WorkspaceBackend* b = backend();
     if (b->isRemote()) {
         const QString cleanPath = QDir::cleanPath(path);
@@ -207,6 +208,7 @@ bool EditorDocument::open(const QString& path) {
         }));
         return true;
     }
+    if (openImage(path)) return true;
     const QFileInfo info(path);
     if (!info.isFile()) {
         setLoadError(tr("%1 doesn't exist or isn't a file.").arg(path));
@@ -250,7 +252,7 @@ bool EditorDocument::open(const QString& path) {
 
 QString EditorDocument::save(bool overwrite, bool toUtf8) {
     QTextDocument* doc = document();
-    if (!doc || m_path.isEmpty()) return QStringLiteral("error:") + tr("Nothing to save.");
+    if (!doc || m_path.isEmpty() || m_image) return QStringLiteral("error:") + tr("Nothing to save.");
     if (m_readOnly) {
         const QString err = QStringLiteral("error:") + (m_readOnlyReason.isEmpty() ? tr("File is read-only.") : m_readOnlyReason);
         if (backend()->isRemote()) emit saveFinished(err);
@@ -359,9 +361,49 @@ void EditorDocument::replaceAll(const QString& newText) {
     c.endEditBlock();
 }
 
+// The picture at `path`, shown in place of the text; false when it isn't an
+// image Qt can decode. SVG is text, so it opens in the editor as before.
+bool EditorDocument::openImage(const QString& path) {
+    QTextDocument* doc = document();
+    const QFileInfo info(path);
+    if (!doc || info.suffix().compare(QLatin1String("svg"), Qt::CaseInsensitive) == 0) return false;
+    const std::optional<imagepreview::Info> image = imagepreview::read(path);
+    if (!image) return false;
+    ++m_openGen;  // a remote read still in flight no longer applies
+    m_image = image;
+    ++m_imageRevision;
+    m_path = info.absoluteFilePath();
+    m_contents = {};
+    m_stamp = editorfile::stamp(m_path);
+    m_sha256.clear();
+    m_dismissed = {};
+    m_dismissedSha256.clear();
+    setLoadError({});
+    setReadOnlyState(false, {});
+    setExternalChange(false);
+    m_highlighter->setExtension(extension());
+    doc->setPlainText(QString());
+    doc->clearUndoRedoStacks();
+    doc->setModified(false);
+    emit pathChanged();
+    emit modifiedChanged();
+    watch();
+    return true;
+}
+
+QUrl EditorDocument::imageUrl() const {
+    if (!m_image) return {};
+    QUrl url = QUrl::fromLocalFile(m_path);
+    url.setQuery(QStringLiteral("r=%1").arg(m_imageRevision));
+    return url;
+}
+
+QString EditorDocument::imageCaption() const { return m_image ? imagepreview::caption(*m_image) : QString(); }
+
 bool EditorDocument::reload() {
     QTextDocument* doc = document();
     if (!doc || m_path.isEmpty()) return false;
+    if (m_image) return openImage(m_path);
     WorkspaceBackend* b = backend();
     if (b->isRemote()) {
         if (!b->isConnected()) return false;

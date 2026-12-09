@@ -42,6 +42,7 @@ HEADERS += \
     src/links.h \
     src/sshhosts.h \
     src/droppaths.h \
+    src/imagepreview.h \
     src/gitservice.h \
     src/github.h \
     src/riskalarm.h \
@@ -129,6 +130,7 @@ SOURCES += \
     src/links.cpp \
     src/sshhosts.cpp \
     src/droppaths.cpp \
+    src/imagepreview.cpp \
     src/gitservice.cpp \
     src/github.cpp \
     src/riskalarm.cpp \

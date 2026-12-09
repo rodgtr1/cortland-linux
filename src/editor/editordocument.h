@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../imagepreview.h"
 #include "editortext.h"
 #include "../reviewcomments.h"
 
@@ -9,8 +10,10 @@
 #include <QPointer>
 #include <QQuickTextDocument>
 #include <QTimer>
+#include <QUrl>
 #include <QVariantMap>
 #include <functional>
+#include <optional>
 
 class SyntaxHighlighter;
 class QTextDocument;
@@ -44,6 +47,12 @@ class EditorDocument : public QObject {
     Q_PROPERTY(bool readOnly READ readOnly NOTIFY readOnlyChanged)
     Q_PROPERTY(QString readOnlyReason READ readOnlyReason NOTIFY readOnlyChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY lineCountChanged)
+    // An image file is shown as its picture instead of text (local files).
+    Q_PROPERTY(bool isImage READ isImage NOTIFY pathChanged)
+    Q_PROPERTY(QUrl imageUrl READ imageUrl NOTIFY pathChanged)
+    Q_PROPERTY(int imageWidth READ imageWidth NOTIFY pathChanged)
+    Q_PROPERTY(int imageHeight READ imageHeight NOTIFY pathChanged)
+    Q_PROPERTY(QString imageCaption READ imageCaption NOTIFY pathChanged)
 
 public:
     // What the window provides: delivering a prompt to an agent pane, the
@@ -80,11 +89,17 @@ public:
     bool readOnly() const { return m_readOnly; }
     QString readOnlyReason() const { return m_readOnlyReason; }
     int lineCount() const;
+    bool isImage() const { return m_image.has_value(); }
+    QUrl imageUrl() const;
+    int imageWidth() const { return m_image ? m_image->width : 0; }
+    int imageHeight() const { return m_image ? m_image->height : 0; }
+    QString imageCaption() const;
 
     static QString computeReadOnlyReason(bool writable, bool ownedByCurrentUser, const QString& owner);
 
     // Opens `path`; false (with loadError set) for a missing, binary, or
-    // too-large file.
+    // too-large file. An image Qt can decode (not SVG, which stays text to
+    // edit) opens as a picture instead, at any size.
     Q_INVOKABLE bool open(const QString& path);
     // Saves. Returns "" when saved; "external" when the file changed on disk
     // since it was read (call again with overwrite); "encoding" when the
@@ -180,10 +195,13 @@ private:
     void checkExternal();
     void setExternalChange(bool on);
     void replaceAll(const QString& text);
+    bool openImage(const QString& path);
 
     QPointer<QQuickTextDocument> m_quickDocument;
     SyntaxHighlighter* m_highlighter = nullptr;
     QString m_path;
+    std::optional<imagepreview::Info> m_image;
+    int m_imageRevision = 0;  // in imageUrl, so a rewritten file is read again
     editorfile::Contents m_contents;
     editorfile::Stamp m_stamp;
     editorfile::Stamp m_dismissed;
