@@ -764,6 +764,9 @@ private slots:
         QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));  // the fake worker reads the id from here
         QVERIFY(part.contains(QStringLiteral("branch queue/q7k2m-x, started from main")));
         QVERIFY(part.contains(QStringLiteral("never merge")));
+        // Never an invented identity; fix items for bugs that don't block.
+        QVERIFY(part.contains(QStringLiteral("never set an identity yourself")));
+        QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of")));
         QVERIFY(workerDoneWhen(it).contains(QStringLiteral("checks pass")));
         it.doneWhen = QStringLiteral("The README says how to run it.");
         QCOMPARE(workerDoneWhen(it), it.doneWhen);
@@ -986,6 +989,110 @@ private slots:
         QCOMPARE(elapsedText(QStringLiteral("2026-12-09T12:00:00Z"), now), QStringLiteral("1h 05m"));
         QCOMPARE(elapsedText(QStringLiteral("2026-12-09T13:05:00.120Z"), now), QStringLiteral("0m"));
         QCOMPARE(elapsedText(QStringLiteral("nonsense"), now), QString());
+    }
+
+    // ---- Phase 4: blocked flow and limits ----
+
+    void blockedKind_fromTheReason() {
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        QCOMPARE(blockedKind(it), QString());
+        QVERIFY(apply(it, Event::Ask, nullptr, QStringLiteral("waiting on a prompt in pane 3")));
+        QCOMPARE(blockedKind(it), QStringLiteral("prompt"));
+        it.reason = QStringLiteral("Sandbox denied: /usr/x: Read-only file system");
+        QCOMPARE(blockedKind(it), QStringLiteral("sandbox"));
+        it.reason = QStringLiteral("usage limit: You've hit your limit");
+        QCOMPARE(blockedKind(it), QStringLiteral("limit"));
+        it.reason = QStringLiteral("Should I touch the README?");
+        QCOMPARE(blockedKind(it), QStringLiteral("question"));
+        QCOMPARE(toJson(it)["blocked_kind"].toString(), QStringLiteral("question"));
+    }
+
+    void durationsAndBudgets() {
+        QCOMPARE(durationSeconds(QStringLiteral("2h")), std::optional<qint64>(7200));
+        QCOMPARE(durationSeconds(QStringLiteral("90m")), std::optional<qint64>(5400));
+        QCOMPARE(durationSeconds(QStringLiteral("1h 30m")), std::optional<qint64>(5400));
+        QCOMPARE(durationSeconds(QStringLiteral("45s")), std::optional<qint64>(45));
+        QCOMPARE(durationSeconds(QStringLiteral("10min")), std::optional<qint64>(600));
+        for (const char* bad : {"", "2", "soon", "0m", "h"}) QVERIFY2(!durationSeconds(QString::fromLatin1(bad)), bad);
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        QVERIFY(!budgetUsd(it));
+        it.budgetUsd = QStringLiteral("$7.50");
+        QCOMPARE(budgetUsd(it), std::optional<double>(7.5));
+        it.budgetUsd = QStringLiteral("-1");
+        QVERIFY(!budgetUsd(it));
+    }
+
+    void timeoutAndBudget_stopOnlyWhenCrossed() {
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        it.started = QStringLiteral("2026-12-09T12:00:00Z");
+        const QDateTime at = QDateTime::fromString(QStringLiteral("2026-12-09T12:59:59Z"), Qt::ISODate);
+        QCOMPARE(timeoutReason(it, at), QString());  // no timeout set
+        it.timeout = QStringLiteral("1h");
+        QCOMPARE(timeoutReason(it, at), QString());
+        QVERIFY(timeoutReason(it, at.addSecs(1)).startsWith(QStringLiteral("timed out after 1h")));
+        Item blocked = it;
+        blocked.state = State::Blocked;  // waiting on you doesn't time out
+        QCOMPARE(timeoutReason(blocked, at.addSecs(3600)), QString());
+        // Timeout goes running → review with the reason.
+        QVERIFY(apply(it, Event::Timeout, nullptr, timeoutReason(it, at.addSecs(1))));
+        QCOMPARE(it.state, State::Review);
+        QVERIFY(it.reason.contains(QStringLiteral("stopped")));
+
+        Item b = make(QStringLiteral("q7k2n"), State::Running);
+        b.budgetUsd = QStringLiteral("10");
+        QCOMPARE(overBudgetReason(b, 9.99), QString());
+        QCOMPARE(overBudgetReason(b, 10.0), QStringLiteral("over budget: $10.00 of $10.00: the worker was stopped"));
+        b.state = State::Review;
+        QCOMPARE(overBudgetReason(b, 50), QString());
+    }
+
+    void limitAndDenialLines_fromTheScreen() {
+        const QString limit = QStringLiteral("  ⎿  Working…\n\n  You've hit your limit · resets 3pm (Europe/London)\n\n> ");
+        QCOMPARE(rateLimitLine(limit), QStringLiteral("You've hit your limit · resets 3pm (Europe/London)"));
+        QVERIFY(!rateLimitLine(QStringLiteral("Claude usage limit reached. Your limit will reset at 5pm.")).isEmpty());
+        QVERIFY(!rateLimitLine(QStringLiteral("API Error: 429 rate_limit_error")).isEmpty());
+        QCOMPARE(rateLimitLine(QStringLiteral("All done.\n> ")), QString());
+        QCOMPARE(sandboxDenialLine(QStringLiteral("touch: cannot touch '/usr/x': Read-only file system\n> ")),
+                 QStringLiteral("touch: cannot touch '/usr/x': Read-only file system"));
+        QVERIFY(!sandboxDenialLine(QStringLiteral("bwrap: Can't mount proc")).isEmpty());
+        // Wrapped across the rows of a narrow pane.
+        QCOMPARE(sandboxDenialLine(QStringLiteral("touch: cannot touch '/usr/que\nue-x': Read-only f\nile system\n")),
+                 QStringLiteral("touch: cannot touch '/usr/queue-x': Read-only file system"));
+        QCOMPARE(sandboxDenialLine(QStringLiteral("Wrote 3 files.")), QString());
+    }
+
+    void sandboxAllow_roundTrips() {
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        it.sandboxAllow = {QStringLiteral("/home/me/.cache/x"), QStringLiteral("/srv/data")};
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->sandboxAllow, it.sandboxAllow);
+        QCOMPARE(toJson(*back)["sandbox_allow"].toArray().size(), 2);
+        it.timeout = QStringLiteral("2h");
+        it.budgetUsd = QStringLiteral("5");
+        QCOMPARE(toJson(it)["timeout"].toString(), QStringLiteral("2h"));
+        QCOMPARE(toJson(it)["budget_usd"].toString(), QStringLiteral("5"));
+    }
+
+    void panelView_pausedRunnerSaysSo() {
+        const QJsonArray items{
+            QJsonObject{{"id", "qaaaa"}, {"title", "Free"}, {"state", "ready"}},
+            QJsonObject{{"id", "qbbbb"}, {"title", "Waits"}, {"state", "ready"}, {"waiting", "waits for qaaaa to be accepted"}},
+            QJsonObject{{"id", "qcccc"}, {"title", "Prompt"}, {"state", "blocked"}, {"blocked_kind", "prompt"},
+                        {"reason", "waiting on a prompt in pane 4"}},
+        };
+        auto statusOf = [](const QJsonObject& v, const QString& id) {
+            for (const QJsonValue& l : v["loose"].toArray())
+                if (l.toObject()["id"].toString() == id) return l.toObject()["status"].toString();
+            return QString();
+        };
+        const QJsonObject on = panelView(items, {}, 0, {}, true);
+        QCOMPARE(statusOf(on, "qaaaa"), QStringLiteral("Ready"));
+        QCOMPARE(on["counts"].toObject()["startable"].toInt(), 1);
+        const QJsonObject off = panelView(items, {}, 0, {}, false);
+        QCOMPARE(statusOf(off, "qaaaa"), QStringLiteral("Waiting for the runner"));
+        QCOMPARE(statusOf(off, "qbbbb"), QStringLiteral("Waits for Free to be accepted"));
+        QCOMPARE(statusOf(off, "qcccc"), QStringLiteral("Blocked · at a prompt"));
     }
 };
 

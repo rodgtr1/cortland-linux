@@ -37,6 +37,7 @@ const QStringList kItemKeys = {
     QStringLiteral("worktree"), QStringLiteral("started"),   QStringLiteral("reported"),   QStringLiteral("checks"),
     QStringLiteral("reason"),   QStringLiteral("auto_rounds"), QStringLiteral("fixes"),    QStringLiteral("fix_of"),
     QStringLiteral("checked"),  QStringLiteral("checks_detail"), QStringLiteral("finished"), QStringLiteral("worktree_note"),
+    QStringLiteral("sandbox_allow"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items")};
 // What a phase of a stack plan may set under its heading.
@@ -244,6 +245,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("checks_detail")) it.checksDetail = v;
     else if (key == QLatin1String("finished")) it.finished = v;
     else if (key == QLatin1String("worktree_note")) it.worktreeNote = v;
+    else if (key == QLatin1String("sandbox_allow")) it.sandboxAllow = listOf(value);
     return true;
 }
 
@@ -277,6 +279,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("checks_detail")) return formatString(it.checksDetail);
     if (key == QLatin1String("finished")) return formatString(it.finished);
     if (key == QLatin1String("worktree_note")) return formatString(it.worktreeNote);
+    if (key == QLatin1String("sandbox_allow")) return formatList(it.sandboxAllow);
     return {};
 }
 
@@ -851,8 +854,14 @@ QString workerPart(const Item& it) {
     if (!it.base.isEmpty()) part += QStringLiteral(", started from %1").arg(it.base);
     if (!it.branch.isEmpty()) part += QLatin1Char(')');
     part += QStringLiteral(". Commit your work on this branch; never merge, rebase or push. Cortland runs the "
-                           "repository's checks when you report, and a person reviews the result. A bug outside "
-                           "your item that doesn't block you: note it in your report.");
+                           "repository's checks when you report, and a person reviews the result.\n"
+                           "Commits are the person's: Cortland gives git their name and email. If a commit fails "
+                           "because git doesn't know who you are, ask (cortland-ctl ask); never set an identity "
+                           "yourself (no git config user.*, no --author, no -c user.*).\n"
+                           "A bug outside your item that blocks you: ask. One that doesn't: add a fix item for the "
+                           "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one "
+                           "in the handoff> \"<what's wrong, where, how to tell it's fixed>\" (it waits as a "
+                           "draft), say so in your report, and carry on with your own item.");
     return part;
 }
 
@@ -883,6 +892,9 @@ QJsonObject toJson(const Item& it, bool body) {
     if (it.doneWhen != QLatin1String("verify")) o[QStringLiteral("done_when")] = it.doneWhen;
     if (it.order) o[QStringLiteral("order")] = *it.order;
     if (!it.sandbox) o[QStringLiteral("sandbox")] = false;
+    if (!it.sandboxAllow.isEmpty()) o[QStringLiteral("sandbox_allow")] = QJsonArray::fromStringList(it.sandboxAllow);
+    put("timeout", it.timeout);
+    put("budget_usd", it.budgetUsd);
     put("created", it.created);
     put("task", it.task);
     put("worker_id", it.workerId);
@@ -900,6 +912,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (it.autoRounds) o[QStringLiteral("auto_rounds")] = it.autoRounds;
     if (!it.fixes.isEmpty()) o[QStringLiteral("fixes")] = QJsonArray::fromStringList(it.fixes);
     put("fix_of", it.fixOf);
+    if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     if (body) o[QStringLiteral("spec")] = it.body;
     return o;
 }
@@ -1014,7 +1027,8 @@ QString withoutPhase(const QString& title) {
 
 }  // namespace
 
-QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker) {
+QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
+                      bool runnerOn) {
     QHash<QString, QJsonObject> byId;
     QStringList order;
     for (const QJsonValue& v : items) {
@@ -1100,7 +1114,13 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             const QString reason = str(o, "reason");
             return reason.isEmpty() ? QStringLiteral("Review") : QStringLiteral("Review · %1").arg(reason);
         }
-        if (st == QLatin1String("blocked")) return QStringLiteral("Blocked");
+        if (st == QLatin1String("blocked")) {
+            const QString kind = str(o, "blocked_kind");
+            if (kind == QLatin1String("prompt")) return QStringLiteral("Blocked · at a prompt");
+            if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
+            if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
+            return QStringLiteral("Blocked · asks you");
+        }
         if (st == QLatin1String("stale")) return QStringLiteral("Stale · base changed");
         if (st == QLatin1String("done")) return QStringLiteral("Done");
         if (st == QLatin1String("dropped")) return QStringLiteral("Dropped");
@@ -1110,7 +1130,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         // Ready: why it waits, naming items as the panel does.
         QString waiting = str(o, "waiting");
-        if (waiting.isEmpty()) return QStringLiteral("Ready");
+        if (waiting.isEmpty()) return runnerOn ? QStringLiteral("Ready") : QStringLiteral("Waiting for the runner");
         static const QRegularExpression ids(QStringLiteral("\\bq[a-z0-9]{4}\\b"));
         QString out;
         qsizetype last = 0;
@@ -1138,7 +1158,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     };
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
-                       {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0}};
+                       {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
+                       {QStringLiteral("startable"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
@@ -1149,6 +1170,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             counts[st] = counts.value(st).toInt() + 1;
         if (r != QLatin1String("done") && str(o, "state") != QLatin1String("dropped"))
             counts[QStringLiteral("open")] = counts.value(QStringLiteral("open")).toInt() + 1;
+        // Ready with nothing to wait for: what a paused runner holds back.
+        if (st == QLatin1String("ready") && str(o, "waiting").isEmpty())
+            counts[QStringLiteral("startable")] = counts.value(QStringLiteral("startable")).toInt() + 1;
         if (r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) continue;
         counts[r] = counts.value(r).toInt() + 1;
         QJsonObject card = station(id);
@@ -1227,6 +1251,95 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     }
     return {{QStringLiteral("needs"), sortedNeeds}, {QStringLiteral("tracks"), tracks}, {QStringLiteral("loose"), loose},
             {QStringLiteral("units"), units},       {QStringLiteral("counts"), counts}};
+}
+
+// ---- Blocked flow and limits (phase 4) ----
+
+QString blockedKind(const Item& it) {
+    if (it.state != State::Blocked) return {};
+    if (it.reason.startsWith(QLatin1String(kPromptReason))) return QStringLiteral("prompt");
+    if (it.reason.startsWith(QLatin1String(kSandboxReason), Qt::CaseInsensitive)) return QStringLiteral("sandbox");
+    if (it.reason.startsWith(QLatin1String(kLimitReason))) return QStringLiteral("limit");
+    return QStringLiteral("question");
+}
+
+std::optional<qint64> durationSeconds(const QString& text) {
+    const QString t = text.trimmed().toLower().remove(QLatin1Char(' '));
+    if (t.isEmpty()) return std::nullopt;
+    static const QRegularExpression whole(QStringLiteral("^(?:(\\d+)h)?(?:(\\d+)m(?:in)?)?(?:(\\d+)s)?$"));
+    const auto m = whole.match(t);
+    if (!m.hasMatch() || m.capturedLength(0) == 0) return std::nullopt;
+    const qint64 secs = m.captured(1).toLongLong() * 3600 + m.captured(2).toLongLong() * 60 + m.captured(3).toLongLong();
+    if (secs <= 0) return std::nullopt;
+    return secs;
+}
+
+std::optional<double> budgetUsd(const Item& it) {
+    QString t = it.budgetUsd.trimmed();
+    if (t.startsWith(QLatin1Char('$'))) t = t.mid(1).trimmed();
+    bool ok = false;
+    const double v = t.toDouble(&ok);
+    if (!ok || !(v > 0)) return std::nullopt;
+    return v;
+}
+
+QString timeoutReason(const Item& it, const QDateTime& now) {
+    if (it.state != State::Running) return {};
+    const auto limit = durationSeconds(it.timeout);
+    if (!limit) return {};
+    const QDateTime started = QDateTime::fromString(it.started, Qt::ISODate);
+    if (!started.isValid() || started.secsTo(now) < *limit) return {};
+    return QStringLiteral("timed out after %1: the worker was stopped").arg(it.timeout.trimmed());
+}
+
+QString overBudgetReason(const Item& it, double costUsd) {
+    if (it.state != State::Running && it.state != State::Blocked) return {};
+    const auto budget = budgetUsd(it);
+    if (!budget || costUsd < *budget) return {};
+    return QStringLiteral("over budget: $%1 of $%2: the worker was stopped")
+        .arg(QString::number(costUsd, 'f', 2), QString::number(*budget, 'f', 2));
+}
+
+namespace {
+// The last line of `screen` matching `re`, simplified; empty when none does.
+// A narrow pane wraps a message across rows, so the rows are also read run
+// together, and the text around the last match is returned.
+QString lastMatchingLine(const QString& screen, const QRegularExpression& re) {
+    const QStringList lines = screen.split(QLatin1Char('\n'));
+    for (auto it = lines.crbegin(); it != lines.crend(); ++it) {
+        const QString line = it->simplified();
+        if (!line.isEmpty() && re.match(line).hasMatch()) return line.left(300);
+    }
+    QStringList rows;
+    for (const QString& l : lines) rows << l.trimmed();
+    const QString joined = rows.join(QString());
+    qsizetype at = -1, len = 0;
+    for (auto m = re.globalMatch(joined); m.hasNext();) {
+        const auto hit = m.next();
+        at = hit.capturedStart();
+        len = hit.capturedLength();
+    }
+    if (at < 0) return {};
+    const qsizetype from = qMax<qsizetype>(0, at - 120);
+    return joined.mid(from, at + len - from).simplified().left(300);
+}
+}  // namespace
+
+QString rateLimitLine(const QString& screen) {
+    // Claude Code, Codex and the API's own wording for a usage or rate limit.
+    static const QRegularExpression re(
+        QStringLiteral("(usage limit|hit your (usage )?limit|(5-hour|weekly|session|daily) limit|limit reached|"
+                       "rate[ _-]?limit(ed)?\\b|too many requests|api error: 429|overloaded_error)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return lastMatchingLine(screen, re);
+}
+
+QString sandboxDenialLine(const QString& screen) {
+    static const QRegularExpression re(
+        QStringLiteral("(read-only file system|operation not permitted|permission denied|EROFS|EACCES|EPERM|"
+                       "^bwrap: )"),
+        QRegularExpression::CaseInsensitiveOption);
+    return lastMatchingLine(screen, re);
 }
 
 bool agentMay(const QString& action) {

@@ -59,26 +59,27 @@ Build to the approved tracks mock: https://claude.ai/artifact/33Mqj3RX37fQ9bdjgn
 
 ## 4. Blocked flow and limits
 
-- [ ] Worker questions → `blocked`, shown inline in the panel and in the agent inbox, plus a desktop notification; answer field sends it.
-- [ ] Stuck at an approval prompt → `blocked` with "waiting on a prompt in pane N".
-- [ ] `queue add --fix-of` from worker panes (draft only), in the worker brief.
-- [ ] Stale detection wired to retry/drop of dependencies.
-- [ ] `timeout`: stop the worker, then review with the reason.
-- [ ] `budget_usd`: price from the telemetry rate card, stop on crossing, then review with the reason.
-- [ ] Sandbox denials → `blocked` with "sandbox denied: <what>"; allow for this item or re-run unsandboxed. Never silent.
-- [ ] Rate-limit detection pauses the runner, with the reason in the panel header; you resume.
-- [ ] `cortland-queue` skill: writing specs and stacks for planners; ask vs. fix item for workers.
+- [x] Worker questions → `blocked`, shown inline in the panel and in the agent inbox, plus a desktop notification; answer field sends it.
+- [x] Stuck at an approval prompt → `blocked` with "waiting on a prompt in pane N".
+- [x] `queue add --fix-of` from worker panes (draft only), in the worker brief.
+- [x] Stale detection wired to retry/drop of dependencies.
+- [x] `timeout`: stop the worker, then review with the reason.
+- [x] `budget_usd`: price from the telemetry rate card, stop on crossing, then review with the reason.
+- [x] Sandbox denials → `blocked` with "sandbox denied: <what>"; allow for this item or re-run unsandboxed. Never silent.
+- [x] Rate-limit detection pauses the runner, with the reason in the panel header; you resume.
+- [x] `cortland-queue` skill: writing specs and stacks for planners; ask vs. fix item for workers.
 
 From dogfooding (2026-12-09): the runner control, prompts, and trust.
 
-- [ ] Replace the "Paused" / "Runner on" pill with a real button: "Start runner" when off, "Pause runner" when on, count beside it.
-- [ ] When the runner is off and items are ready: a line under the header, "Runner paused · N ready items won't start · Start".
-- [ ] Ready items say "Waiting for the runner" (track status and drawer) while it's paused, with a Start button in the drawer, so the narrow sidebar, where the drawer covers the header, still shows it.
-- [ ] Blocked on a prompt (not a question): the drawer says so, shows the prompt's text from the pane, and offers Go to pane instead of the answer box, which can't pick a menu option.
-- [ ] **Priority: no human gate at a worker's start.** Claude's folder-trust prompt stops every sandboxed queue worker: the sandbox gets a throwaway copy of ~/.claude.json (sandbox.cpp, claudeStateCopy), so "Yes, I trust" is lost and each new worktree asks again. Fix: before launching a queue worker, mark its worktree path trusted in that sandbox copy only (projects[<path>].hasTrustDialogAccepted), never in the real file. Then sweep for any other start-up gate (auth, first-run notices, permission mode) with a real worker, so a stack runs end to end with nobody there.
-- [ ] Git identity in the sandbox: workers can't see ~/.gitconfig, so commits fail with "Author identity unknown". Pass the host's user.name/user.email into the worker (GIT_AUTHOR_*/GIT_COMMITTER_* or a read-only gitconfig) so commits are the user's.
-- [ ] Worker brief: if a commit fails on identity, ask the lead; never invent an identity (a dogfood worker committed as "Claude" with the user's email).
-- [ ] The task file must be readable from the sandboxed worker (it lives in the main checkout): mount it read-only or copy it beside the worktree, as dependency reports are.
+- [x] Replace the "Paused" / "Runner on" pill with a real button: "Start runner" when off, "Pause runner" when on, count beside it.
+- [x] When the runner is off and items are ready: a line under the header, "Runner paused · N ready items won't start · Start".
+- [x] Ready items say "Waiting for the runner" (track status and drawer) while it's paused, with a Start button in the drawer, so the narrow sidebar, where the drawer covers the header, still shows it.
+- [x] Blocked on a prompt (not a question): the drawer says so, shows the prompt's text from the pane, and offers Go to pane instead of the answer box, which can't pick a menu option.
+- [x] **Priority: no human gate at a worker's start.** Claude's folder-trust prompt stops every sandboxed queue worker: the sandbox gets a throwaway copy of ~/.claude.json (sandbox.cpp, claudeStateCopy), so "Yes, I trust" is lost and each new worktree asks again. Fix: before launching a queue worker, mark its worktree path trusted in that sandbox copy only (projects[<path>].hasTrustDialogAccepted), never in the real file. Then sweep for any other start-up gate (auth, first-run notices, permission mode) with a real worker, so a stack runs end to end with nobody there.
+- [x] Git identity in the sandbox: workers can't see ~/.gitconfig, so commits fail with "Author identity unknown". Pass the host's user.name/user.email into the worker (GIT_AUTHOR_*/GIT_COMMITTER_* or a read-only gitconfig) so commits are the user's.
+- [x] Worker brief: if a commit fails on identity, ask the lead; never invent an identity (a dogfood worker committed as "Claude" with the user's email).
+- [x] The task file must be readable from the sandboxed worker (it lives in the main checkout): mount it read-only or copy it beside the worktree, as dependency reports are.
+- [x] Checks in a sandboxed worker survive another worktree's removal: accepting a phase removes its worktree while the next phase runs, and the checks re-used the next worker's launch-time bwrap arguments, which protected the removed worktree's `.git/worktrees/<name>/` pointers, so bwrap refused to start (found in the real-worker run).
 
 ## 5. Unattended
 

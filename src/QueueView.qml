@@ -185,37 +185,21 @@ Rectangle {
     Keys.onEscapePressed: if (drawerOpen) closeDrawer()
 
     // --- pieces ------------------------------------------------------------------------------------
-    // The header's runner switch and its count (QueueView's header).
-    component RunnerPill: Rectangle {
+    // The header's runner button and its count (QueueView's header): "Start
+    // runner" when it's off, "Pause runner" when it's on.
+    component RunnerPill: QueueButton {
+        objectName: "queueRunnerButton"
+        qv: view
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
-        height: view.px(view.narrow ? 28 : 36)
-        width: runnerRow.implicitWidth + 2 * view.px(view.narrow ? 11 : 14)
-        radius: height / 2
-        color: runnerHover.hovered ? view.cLine : "transparent"
-        border.width: 1
-        border.color: view.cBorder
-        Row {
-            id: runnerRow
-            anchors.centerIn: parent
-            spacing: view.px(view.narrow ? 6 : 8)
-            Rectangle {
-                anchors.verticalCenter: parent.verticalCenter
-                width: view.px(8); height: width; radius: width / 2
-                color: view.runnerOn ? view.cDone : view.cMuted
-            }
-            Text {
-                text: view.narrow ? (view.runnerOn ? qsTr("On") : qsTr("Paused"))
-                                  : (view.runnerOn ? qsTr("Runner on") : qsTr("Runner paused"))
-                color: view.cText
-                font.pixelSize: view.px(view.narrow ? 12 : 13)
-            }
-        }
-        HoverHandler { id: runnerHover; cursorShape: Qt.PointingHandCursor }
-        TapHandler { onTapped: view.toggleRunner() }
-        ToolTip.visible: runnerHover.hovered
+        primary: !view.runnerOn
+        fill: view.cRunning
+        text: view.narrow ? (view.runnerOn ? qsTr("Pause") : qsTr("Start"))
+                          : (view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner"))
+        onClicked: view.toggleRunner()
+        ToolTip.visible: hovered
         ToolTip.delay: 600
-        ToolTip.text: view.runnerOn ? qsTr("Runner on: click to stop starting new items (workers at work carry on)")
-                                    : qsTr("Runner paused: click to start ready items, up to %1 at once").arg(view.status.max_running || 2)
+        ToolTip.text: view.runnerOn ? qsTr("Pause: nothing new starts; workers at work carry on")
+                                    : qsTr("Start ready items, up to %1 at once").arg(view.status.max_running || 2)
     }
     component RunningCount: Text {
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
@@ -447,6 +431,38 @@ Rectangle {
                     color: view.cBlocked
                     wrapMode: Text.WordWrap
                     font.pixelSize: view.px(12)
+                }
+                // The runner is off with work it would start: say so, with a Start.
+                Row {
+                    objectName: "queuePausedLine"
+                    width: parent.width
+                    spacing: view.px(8)
+                    visible: qm.root.length > 0 && !view.runnerOn
+                             && ((view.counts.startable || 0) > 0 || (view.status.paused_why || "").length > 0)
+                    Text {
+                        id: pausedText
+                        width: Math.min(implicitWidth, parent.width - pausedStart.width - parent.spacing)
+                        anchors.verticalCenter: parent.verticalCenter
+                        wrapMode: Text.WordWrap
+                        text: {
+                            const n = view.counts.startable || 0
+                            let t = qsTr("Runner paused")
+                            if (view.status.paused_why) t += ": " + view.status.paused_why
+                            if (n > 0) t += " · " + (n === 1 ? qsTr("1 ready item won't start")
+                                                             : qsTr("%1 ready items won't start").arg(n))
+                            return t
+                        }
+                        color: view.status.paused_why ? view.cBlocked : view.cSub
+                        font.pixelSize: view.px(12)
+                    }
+                    QueueButton {
+                        id: pausedStart
+                        qv: view
+                        size: 28
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Start")
+                        onClicked: view.toggleRunner()
+                    }
                 }
                 Text {
                     width: parent.width

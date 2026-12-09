@@ -370,10 +370,17 @@ private:
                             const DaemonSession* callerSession);
     void handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& workerKey,
                             const QString& callerPane, const DaemonSession* callerSession);
+    // A queue worker's start (pane_split's sandbox_trust and sandbox_ro).
+    struct SpawnExtras {
+        bool trustWorkspace;  // no initializers: `= {}` below value-initializes (false)
+        QStringList extraRo;
+        QStringList extraRw;
+    };
     DaemonSession* spawnHeadlessSession(const QString& paneId, const QString& cwd, const QStringList& argv,
                                         const QString& name, const QStringList& extraEnv, bool sandboxed,
                                         bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
-                                        const QString& worktreeBranch, QString* error);
+                                        const QString& worktreeBranch, QString* error,
+                                        const SpawnExtras& extras = {});
     void reloadOpenTasksFromSessions();
     void handleWorktree(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                         const DaemonSession* callerSession);
@@ -408,6 +415,7 @@ private:
         bool openingAnchor = false;
         QList<std::function<void(const QString& paneId, const QString& error)>> anchorWaiters;
         QString why;  // why nothing is starting, for queue_status
+        QString paused;  // why the runner paused itself (a usage limit); you resume it
         bool ticking = false;
         bool tickAgain = false;
         QSet<QString> starting;  // items being started (worktree, task, pane)
@@ -429,7 +437,21 @@ private:
     // the windows ({kind: "queue", root, renamed?}) so their panels refresh.
     void queueWatch(const QString& root);
     void queueFolderChanged(const QString& root);
-    void queueChanged(const QString& root, const QJsonArray& renamed = {});
+    // `needs`: an item that just came to need you ({id, title, kind, reason,
+    // pane}), for the window's desktop notification.
+    void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
+    void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId);
+    // A worker's turn ended without a report: a usage limit pauses the
+    // runner, a sandbox denial blocks the item (never silent).
+    void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);
+    // Stops a running item's worker (its process; the pane stays to read)
+    // and sends the item to review with `reason`: timeout and budget_usd.
+    void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
+    // Every few seconds while items run: their timeouts.
+    void queueCheckLimits();
+    // A worker's cost from its telemetry: budget_usd.
+    void queueWorkerCost(const QString& paneId, double costUsd);
+    QTimer* m_queueClock = nullptr;
     QFileSystemWatcher* m_queueWatcher = nullptr;
     // Mail and events for a queue lead; true when `childId` reports to one.
     bool queueWorkerEvent(const QString& childId, const QJsonObject& event);

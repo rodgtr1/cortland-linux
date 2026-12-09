@@ -130,6 +130,9 @@ class TerminalView : public QQuickItem {
     Q_PROPERTY(QStringList sandboxExtraRw MEMBER m_sandboxExtraRw)
     Q_PROPERTY(QStringList sandboxExtraRo MEMBER m_sandboxExtraRo)
     Q_PROPERTY(QStringList sandboxEnv MEMBER m_sandboxEnv)
+    // A queue worker's pane: its workspace is trusted in the sandbox's copy of
+    // ~/.claude.json (panelaunch::Request::sandboxTrustWorkspace).
+    Q_PROPERTY(bool sandboxTrustWorkspace MEMBER m_sandboxTrustWorkspace)
     Q_PROPERTY(QVariantList sandboxProfiles MEMBER m_sandboxProfiles)
 
 public:
@@ -513,6 +516,7 @@ private:
     QStringList m_sandboxExtraRw;
     QStringList m_sandboxExtraRo;
     QStringList m_sandboxEnv;
+    bool m_sandboxTrustWorkspace = false;
     QVariantList m_sandboxProfiles;
     QStringList m_sandboxArgs;
     QStringList m_rebuiltSandboxArgs;  // checkSandboxArgs, after reattaching

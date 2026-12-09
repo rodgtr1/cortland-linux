@@ -129,6 +129,13 @@ QList<Profile> parseProfiles(const QVariantList& list, const QString& homeDir = 
 const Profile* matchProfile(const QList<Profile>& profiles, const QString& workspaceRoot,
                             const QString& mainRepository);
 
+// Marks each of `dirs` trusted (projects[<dir>].hasTrustDialogAccepted) in
+// a Claude Code state file, so Claude Code starts there without its folder
+// trust prompt. Only ever for a sandbox's private copy (claudeStateCopy),
+// never the real ~/.claude.json: a queue worker (docs/queue.md) starts with
+// nobody there to answer the prompt. Other fields are kept as they were.
+bool trustInClaudeState(const QString& stateFile, const QStringList& dirs, QString* error = nullptr);
+
 // Mounts from bwrap arguments, for pane_sandbox_info: [{path, mode}] where
 // mode is "rw", "ro", or "tmpfs".
 QVariantList describeMounts(const QStringList& bwrapArgs);

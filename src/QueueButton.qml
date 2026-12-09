@@ -14,6 +14,7 @@ Rectangle {
     property bool shown: true
     // The mock's 36 px; 32 on the Needs you cards; 28 in the sidebar.
     property int size: qv.narrow ? 28 : 36
+    readonly property alias hovered: hover.hovered
     signal clicked()
 
     visible: shown

@@ -141,7 +141,8 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status, int 
 
 void QueueModel::reshape() {
     const QString worker = m_status.value(QStringLiteral("default_worker")).toString();
-    const QJsonObject v = queue::panelView(m_items, m_stacks, QDateTime::currentMSecsSinceEpoch(), worker);
+    const QJsonObject v = queue::panelView(m_items, m_stacks, QDateTime::currentMSecsSinceEpoch(), worker,
+                                           m_status.value(QStringLiteral("running"), true).toBool());
     m_view = v.toVariantMap();
     const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;
     if (running && !m_clock.isActive()) m_clock.start();

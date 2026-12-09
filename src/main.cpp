@@ -271,7 +271,8 @@ int main(int argc, char* argv[]) {
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
     // At launch, bring existing integrations up to this build (never create one)
     // and keep optional skills in sync with [skills] in config.toml.
-    if (!parser.isSet(scriptOpt) && !isRemote) {
+    // CORTLAND_SKIP_AGENT_REFRESH=1: test runs with the real HOME write nothing under ~/.claude.
+    if (!parser.isSet(scriptOpt) && !isRemote && qgetenv("CORTLAND_SKIP_AGENT_REFRESH") != "1") {
         agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
         agentInstaller.refresh();
         QObject::connect(&config, &Config::changed, &agentInstaller, [&] {
@@ -657,6 +658,8 @@ int main(int argc, char* argv[]) {
             if (kind == QLatin1String("queue")) {
                 QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
                                                 ev.value(QStringLiteral("renamed")).toArray().toVariantList());
+                if (ev.value(QStringLiteral("needs")).isObject())
+                    QueueEvents::instance()->notifyNeeds(ev.value(QStringLiteral("needs")).toObject().toVariantMap());
                 return;
             }
             const QString sizedSid = multiWindow.applyStateEvent(ev);

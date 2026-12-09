@@ -61,7 +61,7 @@ bool typesValid(const QJsonObject& r) {
                                         "type", "telemetry", "url", "name", "task", "role", "part",
                                         "done_when", "exec", "log_path", "agent", "remember"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
-                                      "raise", "accepted", "wait"};
+                                      "raise", "accepted", "wait", "sandbox_trust"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -736,8 +736,16 @@ QVariantList Automation::agentInbox() const {
                                         beingFixed.contains(f.checks.value("root").toString()));
         const QVariantMap risk = m_riskSummary ? m_riskSummary(f.paneId) : QVariantMap();
         bucket = agentinbox::withRisk(bucket, risk.value("counts").toBool());
-        if (w && (w->status == "waiting on lead" || w->status == "reported"))
+        // A queue worker's lead is you (cortlandd's runner): its question needs
+        // you, like an agent at a prompt, until it's answered.
+        const bool queueAsks = w && task && task->leadPane.startsWith(QLatin1String("queue:")) &&
+                               w->status == "waiting on lead" && !f.exited;
+        if (queueAsks) {
+            bucket = agentinbox::Asking;
+            status = tr("Asks you (queue) · %1").arg(clock);
+        } else if (w && (w->status == "waiting on lead" || w->status == "reported")) {
             status += QStringLiteral(" · ") + (w->status == "reported" ? tr("reported") : tr("asked its lead"));
+        }
 
         // Its last word: what it last told its lead, else its session's title.
         QString lastReply;
@@ -1592,7 +1600,24 @@ QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) c
     if ((c && c->restricted()) || (caller && caller->sandboxed())) {
         options["sandbox"] = true;
         if (!caller || !caller->sandboxAllowNetwork()) options["sandboxNetwork"] = false;
+        return options;
     }
+    // A queue worker's start (cortlandd's task_spawn for the queue): its
+    // worktree trusted in the sandbox's copy of ~/.claude.json, the git
+    // identity in its environment, its task file's folder read-only, and
+    // what you allowed it after a sandbox denial read-write.
+    // Never from a sandboxed caller, which could otherwise widen a sandbox.
+    if (r.value("sandbox_trust").toBool()) options["trustWorkspace"] = true;
+    QStringList env, ro, rw;
+    for (const QJsonValue& v : r.value("env").toArray())
+        if (const QString e = v.toString(); e.indexOf('=') > 0 && e.size() < 4096) env << e;
+    for (const QJsonValue& v : r.value("sandbox_ro").toArray())
+        if (const QString p = v.toString(); p.startsWith('/')) ro << QDir::cleanPath(p);
+    for (const QJsonValue& v : r.value("sandbox_rw").toArray())
+        if (const QString p = v.toString(); p.startsWith('/')) rw << QDir::cleanPath(p);
+    if (!env.isEmpty()) options["env"] = env;
+    if (!ro.isEmpty()) options["extraRo"] = ro;
+    if (!rw.isEmpty()) options["extraRw"] = rw;
     return options;
 }
 

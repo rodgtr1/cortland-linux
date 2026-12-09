@@ -349,7 +349,23 @@ QJsonObject queueRequest(const QStringList& args) {
         needId("an item id");
         return r;
     }
-    if (sub == "ready" || sub == "accept" || sub == "retry") {
+    if (sub == "retry") {
+        r["action"] = "queue_retry";
+        needId("an item id");
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--unsandboxed") r["unsandboxed"] = true;
+            else throw CliError{"queue retry supports only --unsandboxed"};
+        }
+        return r;
+    }
+    if (sub == "allow") {
+        r["action"] = "queue_allow";
+        needId("an item id and a path");
+        if (args.size() != 3) throw CliError{"queue allow takes an item id and one path"};
+        r["path"] = QFileInfo(args[2]).absoluteFilePath();
+        return r;
+    }
+    if (sub == "ready" || sub == "accept") {
         r["action"] = "queue_" + sub;
         needId(sub == "ready" ? "an item or stack id" : "an item id");
         if (args.size() > 2) throw CliError{"queue " + sub + " takes one id"};
@@ -608,7 +624,8 @@ QJsonObject makeRequest(const QStringList& args) {
                       draft (--ready: ready to start; never from an agent's pane); a --file with
                       stack: true and one "## " section per phase adds a stack
   queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
-  queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id>
+  queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
+  queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
   queue drop <id|stack> [--remove-worktree] | queue start | stop | status
   queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
   queue new               write a new spec from the template into the queue folder and print its

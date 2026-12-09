@@ -220,11 +220,35 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     and the item returns to `running`; failing again → `review` marked
     failing. A repo with no checks goes to `review` with `checks: none`.
   - `question` → `blocked`, with the question as the reason. Your answer goes
-    back with `cortland-ctl send <pane> …`, which unblocks it. (The panel,
-    inbox and notification are phase 4.)
+    back from the drawer's answer box or `cortland-ctl send <pane> …`, which
+    unblocks it. The item leads Needs you, the worker's row in the Agents
+    inbox moves to Needs input ("Asks you (queue)"), and a desktop
+    notification goes out (with `[notifications] needs_input` on).
   - `exit` → `review` with the exit code as the reason.
   - `agent_state ready` (stuck at an approval prompt) → `blocked`, with
-    "waiting on a prompt in pane N", until the agent works again.
+    "waiting on a prompt in pane N", until the agent works again. The drawer
+    shows the pane's text and Go to pane instead of an answer box, which
+    can't pick a menu option.
+  - `agent_state done` with no report (the turn ended): the runner reads the
+    pane. A usage limit pauses the runner with the reason in the panel
+    header ("you resume") and blocks the item; tell it to go on once the
+    limit resets. A sandbox denial blocks the item with "sandbox denied:
+    <what>"; Allow for this item (`queue allow <id> <path>`: the path is
+    mounted read-write on a fresh run) or re-run it unsandboxed (`queue retry
+    <id> --unsandboxed`). Workers are told to ask "sandbox denied: …" too.
+- **No human gate at a worker's start:** the worktree is marked trusted in
+  the sandbox's throwaway copy of `~/.claude.json` (never the real file), the
+  person's git identity (from the repo's git config, which may link outside
+  home where a sandbox can't follow) goes in as `GIT_AUTHOR_*` /
+  `GIT_COMMITTER_*`, and the main checkout's task folder is mounted
+  read-only so the brief's task file can be read. The brief says never to
+  invent an identity, and how to add a fix item (`queue add --fix-of`).
+- **Limits:** `timeout` stops the worker (its process; the pane stays) and
+  puts the item in review with the reason; `budget_usd` does the same once
+  the worker's cost, priced from its telemetry with the rate card, crosses
+  it. Blocked items don't time out: they wait on you.
+- **Stale:** a dependency retried or dropped makes started dependents stale,
+  and their workers are told to stop.
 - **Picking the next item:** the first ready item, in panel order, whose
   dependencies are met and whose base can be decided. Dragging to reorder
   writes an `order:` field. No priority system in v1.
@@ -251,7 +275,8 @@ cortland-ctl queue show <id>
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
 cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)
-cortland-ctl queue retry <id>              # review|blocked|stale → ready
+cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
+cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
 cortland-ctl queue drop <id|stack> [--remove-worktree]
 cortland-ctl queue start | stop | status
 ```
@@ -304,8 +329,10 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
   - Review: Open diff (Changes panel on the worktree, against its base),
     Check output, Accept, Send back, Add fix, Retry, Drop.
   - Stale: Retry, Drop.
-- Header: runner on/off, `n running / max`, "+ Add" (opens a spec from a
-  template).
+- Header: "Start runner" / "Pause runner", `n running / max`, "+ Add" (opens
+  a spec from a template). While paused with ready items: "Runner paused · N
+  ready items won't start · Start"; ready items say "Waiting for the runner",
+  and the drawer has its own Start (the sidebar's drawer covers the header).
 
 ## Phases
 
@@ -368,7 +395,10 @@ a scratch `HOME` and config (`[queue] enabled`, fake workers from
 `tests/fixtures/fake-queue-worker.sh`), runs every runner path (add, ready,
 start, report → checks → review, the automatic round, send back, accept with
 worktree cleanup, a two-phase stack, a fix item, retry, drop, a question and
-its answer, an early exit, `sandbox: false`, a sandboxed pane's add), prints a
+its answer, an early exit, `sandbox: false`, a sandboxed pane's add, and
+phase 4: no trust prompt, the person's git identity, the task file, a worker's
+fix item, a prompt, a usage limit, a sandbox denial with allow and
+unsandboxed re-run, timeout, budget, stale), prints a
 line per step and a summary, then stops the app and its cortlandd and puts the
 testbed back on a clean `main`.
 

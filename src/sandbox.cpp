@@ -5,6 +5,9 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
 #include <QMap>
 #include <QSet>
 #include <QStandardPaths>
@@ -591,6 +594,40 @@ QVariantList describeMounts(const QStringList& a) {
         }
     }
     return out;
+}
+
+bool trustInClaudeState(const QString& stateFile, const QStringList& dirs, QString* error) {
+    auto fail = [error](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    QFile in(stateFile);
+    if (!in.open(QIODevice::ReadOnly)) return fail(QStringLiteral("can't read %1").arg(stateFile));
+    QJsonParseError parse{};
+    QJsonDocument doc = QJsonDocument::fromJson(in.readAll(), &parse);
+    in.close();
+    if (!doc.isObject()) return fail(QStringLiteral("%1 isn't a JSON object: %2").arg(stateFile, parse.errorString()));
+    QJsonObject root = doc.object();
+    QJsonObject projects = root.value(QStringLiteral("projects")).toObject();
+    bool changed = false;
+    for (const QString& d : dirs) {
+        const QString dir = QDir::cleanPath(d);
+        if (d.isEmpty() || !dir.startsWith('/')) continue;
+        QJsonObject project = projects.value(dir).toObject();
+        if (project.value(QStringLiteral("hasTrustDialogAccepted")).toBool()) continue;
+        project[QStringLiteral("hasTrustDialogAccepted")] = true;
+        projects[dir] = project;
+        changed = true;
+    }
+    if (!changed) return true;
+    root[QStringLiteral("projects")] = projects;
+    QSaveFile out(stateFile);
+    if (!out.open(QIODevice::WriteOnly)) return fail(QStringLiteral("can't write %1").arg(stateFile));
+    out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!out.commit()) return fail(QStringLiteral("can't write %1").arg(stateFile));
+    // QSaveFile writes a new file: keep the copy private.
+    QFile::setPermissions(stateFile, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    return true;
 }
 
 } // namespace Sandbox

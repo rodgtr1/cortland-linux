@@ -1790,6 +1790,10 @@ private slots:
         QVERIFY(skill.readAll().contains("name: cortland-panes"));
         QVERIFY(QFileInfo::exists(home + "/.claude/skills/cortland-panes/agents/openai.yaml"));
         QVERIFY(!QFileInfo::exists(home + "/.claude/skills/sidekick-panes"));
+        // The queue's skill goes beside it.
+        QFile queueSkill(home + "/.claude/skills/cortland-queue/SKILL.md");
+        QVERIFY(queueSkill.open(QIODevice::ReadOnly));
+        QVERIFY(queueSkill.readAll().contains("name: cortland-queue"));
         QVERIFY(QDir(elsewhere).isEmpty());  // a symlinked skill is theirs
 
         // A refresh restores a stale copy but never creates a removed one.
@@ -2598,6 +2602,35 @@ private slots:
         QVERIFY(!QFileInfo::exists(repo + "/.git/worktrees/evil"));
         QVERIFY(!QFileInfo::exists(repo + "/.claude/settings.local.json"));
         QVERIFY(!QFileInfo::exists(wt + "/.claude/settings.local.json"));
+    }
+
+    void sandboxTrustsWorkspaceInTheCopy() {
+        QTemporaryDir dir;
+        const QString state = dir.path() + "/copy.claude.json";
+        write(state, R"({"numStartups": 7, "projects": {"/a": {"hasTrustDialogAccepted": false, "x": 1}}})");
+        QString error;
+        QVERIFY2(Sandbox::trustInClaudeState(state, {"/a", "/b/c/", ""}, &error), qPrintable(error));
+        QFile f(state);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+        const QJsonObject projects = root.value("projects").toObject();
+        QCOMPARE(root.value("numStartups").toInt(), 7);  // the rest kept
+        QVERIFY(projects.value("/a").toObject().value("hasTrustDialogAccepted").toBool());
+        QCOMPARE(projects.value("/a").toObject().value("x").toInt(), 1);
+        QVERIFY(projects.value("/b/c").toObject().value("hasTrustDialogAccepted").toBool());
+        QCOMPARE(projects.size(), 2);
+        QCOMPARE(QFile::permissions(state) & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions{});
+        write(dir.path() + "/bad.json", "not json");
+        QVERIFY(!Sandbox::trustInClaudeState(dir.path() + "/bad.json", {"/a"}));
+        // A pane's own read-only paths join [sandbox] extra_ro; trust is carried.
+        panelaunch::ConfigFields cfg;
+        cfg.sandboxExtraRo = {"/cfg"};
+        panelaunch::Request req;
+        req.sandboxExtraRo = {"/tasks"};
+        req.sandboxTrustWorkspace = true;
+        const panelaunch::Spec spec = panelaunch::buildSpec(cfg, req);
+        QCOMPARE(spec.sandboxExtraRo, (QStringList{"/cfg", "/tasks"}));
+        QVERIFY(spec.sandboxTrustWorkspace);
     }
 
     void sandboxProtectsWhatRunsLater() {

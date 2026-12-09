@@ -24,6 +24,13 @@ sock=${XDG_RUNTIME_DIR:-/tmp}/cortland-qa.sock
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/queue-e2e.XXXXXX")
 mkdir -p "$scratch/home/.config/cortland" "$scratch/state"
 echo ': # scratch home for tests/queue_e2e.sh' >"$scratch/home/.bashrc"
+# The person's git identity behind a link out of home (a dotfiles repo), which
+# a sandbox can't follow: Cortland must pass it in for commits to be theirs.
+mkdir -p "$scratch/dotfiles" "$scratch/home/.config/git" "$scratch/allowed"
+printf '[user]\n\tname = Queue Person\n\temail = person@example.test\n' >"$scratch/dotfiles/gitconfig"
+ln -s "$scratch/dotfiles/gitconfig" "$scratch/home/.config/git/config"
+# Claude Code's state: sandboxed workers get a copy, trusted in their worktree.
+echo '{"projects": {}}' >"$scratch/home/.claude.json"
 # Cortland reads $HOME/.config/cortland/config.toml.
 cat >"$scratch/home/.config/cortland/config.toml" <<EOF
 [queue]
@@ -117,6 +124,13 @@ check "the item records branch, base, worktree, task, timestamps" \
      [ -n "$(field "$a" task)" ] && [ -n "$(field "$a" started)" ] && [ -n "$(field "$a" reported)" ] && [ -n "$(field "$a" checked)" ]'
 check "review shows behind main by N" '[ "$(field "$a" behind_text)" = "behind main by 0" ]'
 check "the report is kept with the item" 'ctl queue show "$a" | jq -r .report | grep -q "Round 1"'
+report_a=$(ctl queue show "$a" | jq -r .report)
+check "no trust prompt: the worktree is trusted in the sandbox's copy of ~/.claude.json only" \
+    '[[ "$report_a" == *trusted=true* ]] && [ "$(jq -c .projects "$scratch/home/.claude.json")" = "{}" ]'
+check "commits are the person's: git identity passed into the sandbox" \
+    '[ "$(git -C "$testbed" log -1 --format="%an <%ae>" "$(field "$a" branch)")" = "Queue Person <person@example.test>" ] &&
+     [[ "$report_a" == *"author=Queue Person"* ]]'
+check "the task file is readable from the sandbox" '[[ "$report_a" == *taskfile=readable* ]]'
 pane_a=$(worker_pane "$a")
 check "workers are sandboxed by default" '[ "$(ctl pane sandbox-info "$pane_a" | jq -r .sandboxed)" = true ]'
 check "workers open in the Queue · <repo> tab" \
@@ -165,8 +179,10 @@ stack: true
 ## Phase one
 Write the first file.
 ## Phase two
+worker: FAKE fixof CTL
 Build on phase one.
 EOF
+sed -i "s|FAKE|$fake|; s|CTL|$ctl_bin|" "$scratch/plan.md"
 stack_json=$(ctl queue add --file "$scratch/plan.md" --ready)
 s=$(jq -r .stack <<<"$stack_json")
 p1=$(jq -r '.items[0]' <<<"$stack_json")
@@ -180,11 +196,14 @@ check "accepting phase one starts phase two on phase one's branch (stacking)" \
     'wait_state "$p2" review && [ "$(field "$p2" base)" = "$(field "$p1" branch)" ]'
 check "phase two's brief carries phase one's handoff" \
     'grep -q "### $p1: Phase one" "$(ctl task status "$(field "$p2" task)" | jq -r .file)"'
+wfx=$(ctl queue list | jq -r --arg p "$p1" '[.[] | select(.fix_of == $p and .state == "draft")][0].id // empty')
+check "a worker's queue add --fix-of makes a draft fix item at the stack's end" \
+    '[ -n "$wfx" ] && [ "$(field "$wfx" stack)" = "$s" ] && ctl queue show "$p1" | jq -e --arg f "$wfx" ".fixes | index(\$f)" >/dev/null'
 
 # --- fix item ------------------------------------------------------------------------------
 fx=$(add "Fix a bug phase one left." --fix-of "$p1")
 check "a fix item joins the end of the stack as a draft" \
-    '[ "$(field "$fx" state)" = draft ] && [ "$(field "$fx" stack)" = "$s" ] && [ "$(ctl queue show "$fx" | jq -r ".after[0]")" = "$p2" ] &&
+    '[ "$(field "$fx" state)" = draft ] && [ "$(field "$fx" stack)" = "$s" ] && [ "$(ctl queue show "$fx" | jq -r ".after[0]")" = "$wfx" ] &&
      [ "$(field "$fx" fix_of)" = "$p1" ] && ctl queue show "$p1" | jq -e --arg f "$fx" ".fixes | index(\$f)" >/dev/null'
 
 # --- retry -----------------------------------------------------------------------------------
@@ -207,6 +226,95 @@ check "a worker that exits goes to review with the reason" \
 check "send back to an ended worker is refused (retry instead)" '! ctl queue send-back "$x" "more" >/dev/null 2>&1'
 ctl queue drop "$q" >/dev/null
 ctl queue drop "$x" >/dev/null
+
+# --- phase 4: prompts, limits, sandbox denials, timeout, budget, stale ----------------------
+pr=$(add "Stops at a prompt." --title "Prompted" --worker "$fake prompt $ctl_bin" --ready)
+check "stuck at a prompt: blocked, waiting on a prompt, with the pane's text" \
+    'wait_state "$pr" blocked && [ "$(field "$pr" blocked_kind)" = prompt ] && [[ "$(field "$pr" reason)" == "waiting on a prompt in pane"* ]] &&
+     ctl queue show "$pr" | jq -r .screen | grep -q "Allow this command"'
+ctl send "$(worker_pane "$pr")" "1" >/dev/null
+check "answered in the pane, it goes on to review" 'wait_state "$pr" review'
+ctl queue drop "$pr" >/dev/null
+
+li=$(add "Hits a usage limit." --title "Limited" --worker "$fake limit $ctl_bin" --ready)
+check "a usage limit blocks the item and pauses the runner, saying why" \
+    'wait_state "$li" blocked && [ "$(field "$li" blocked_kind)" = limit ] &&
+     [ "$(ctl queue status | jq -r .running)" = false ] && ctl queue status | jq -r .paused_why | grep -q "hit your limit"'
+ctl send "$(worker_pane "$li")" "Go on." >/dev/null
+check "told to go on, it reaches review; the runner stays paused until you start it" \
+    'wait_state "$li" review && [ "$(ctl queue status | jq -r .running)" = false ]'
+ctl queue drop "$li" >/dev/null
+ctl queue start >/dev/null
+check "start clears the pause" '[ -z "$(ctl queue status | jq -r ".paused_why // empty")" ]'
+
+dn=$(add "Needs a folder outside its worktree." --title "Denied" --worker "$fake denied:$scratch/allowed $ctl_bin" --ready)
+check "a sandbox denial blocks the item, never silently" \
+    'wait_state "$dn" blocked && [ "$(field "$dn" blocked_kind)" = sandbox ] && [[ "$(field "$dn" reason)" == "sandbox denied: "*"Read-only file system"* ]]'
+ctl queue allow "$dn" "$scratch/allowed" >/dev/null
+check "allow for this item: it runs again with the folder writable" \
+    'wait_state "$dn" review && [ -e "$scratch/allowed/written-by-$dn" ] && [ "$(ctl queue show "$dn" | jq -r ".sandbox_allow[0]")" = "$scratch/allowed" ]'
+ctl queue drop "$dn" >/dev/null
+dn2=$(add "Denied again." --title "Denied two" --worker "$fake denied:/nonexistent-dir $ctl_bin" --ready)
+wait_state "$dn2" blocked >/dev/null
+ctl queue retry "$dn2" --unsandboxed >/dev/null
+check "or re-run it unsandboxed" \
+    'wait_state "$dn2" review && [ "$(ctl queue show "$dn2" | jq -r .sandbox)" = false ] &&
+     [ "$(ctl pane sandbox-info "$(worker_pane "$dn2")" | jq -r .sandboxed)" = false ]'
+ctl queue drop "$dn2" >/dev/null
+
+cat >"$scratch/slow.md" <<SPEC
+---
+title: Slow
+worker: $fake hang $ctl_bin
+timeout: 3s
+---
+Never finishes.
+SPEC
+sl=$(ctl queue add --file "$scratch/slow.md" --ready | jq -r .id)
+check "timeout: the worker is stopped and the item goes to review with the reason" \
+    'wait_state "$sl" review && [[ "$(field "$sl" reason)" == "timed out after 3s"* ]]'
+ctl queue drop "$sl" >/dev/null
+
+cat >"$scratch/costly.md" <<SPEC
+---
+title: Costly
+worker: $fake hang $ctl_bin
+budget_usd: 1
+---
+Spends too much.
+SPEC
+co=$(ctl queue add --file "$scratch/costly.md" --ready | jq -r .id)
+wait_state "$co" running >/dev/null
+for _ in $(seq 1 40); do [ -n "$(field "$co" worker_id)" ] && break; sleep 0.25; done
+usage='{"model":"claude-opus-5-5","inputTokens":0,"outputTokens":1000000,"cacheReadTokens":0,"cacheCreation5mTokens":0,"cacheCreation1hTokens":0,"assistantResponses":3,"userPrompts":1,"contextTokens":1000}'
+python3 -c 'import json,socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall((json.dumps({"action":"report_telemetry","pane_id":sys.argv[2],"telemetry":sys.argv[3]})+"\n").encode()); r=s.recv(4096); json.loads(r).get("ok") or print("  report_telemetry:", r.decode().strip())' \
+    "$sock" "$(worker_pane "$co")" "$usage"
+check "budget_usd: crossing it stops the worker, review with the reason" \
+    'wait_state "$co" review && [[ "$(field "$co" reason)" == "over budget: \$"*" of \$1.00"* ]]'
+ctl queue drop "$co" >/dev/null
+
+cat >"$scratch/chain.md" <<SPEC
+---
+title: Chain
+stack: true
+after_mode: checks
+---
+## Base
+Base work.
+## On top
+worker: $fake hang $ctl_bin
+Builds on it before it's accepted.
+SPEC
+chain=$(ctl queue add --file "$scratch/chain.md" --ready)
+c1=$(jq -r '.items[0]' <<<"$chain")
+c2=$(jq -r '.items[1]' <<<"$chain")
+check "after_mode checks: the next phase starts once the first passes its checks" 'wait_state "$c1" review && wait_state "$c2" running'
+ctl queue retry "$c1" >/dev/null
+check "retrying a dependency leaves the started dependent stale, and tells its worker to stop" \
+    'wait_state "$c2" stale && [[ "$(field "$c2" reason)" == *"$c1 was retried"* ]] &&
+     for _ in $(seq 1 40); do grep -q "Stop: $c1" "$(ctl task status "$(field "$c2" task)" | jq -r .file)" && break; sleep 0.25; done &&
+     grep -q "Stop: $c1" "$(ctl task status "$(field "$c2" task)" | jq -r .file)"'
+ctl queue drop "$(jq -r .stack <<<"$chain")" >/dev/null
 
 # --- sandbox: false; agent panes only add drafts -------------------------------------------
 cat >"$scratch/open.md" <<'EOF'

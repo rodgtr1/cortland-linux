@@ -29,9 +29,13 @@ public:
     static QueueEvents* instance();
     // `root` empty: every repository (cortlandd restarted, say).
     void notify(const QString& root, const QVariantList& renamed = {}) { emit changed(root, renamed); }
+    // An item came to need you (blocked, stale, or stopped by a limit):
+    // {id, title, state, kind?, reason, repo, pane?}, for the notification.
+    void notifyNeeds(const QVariantMap& needs) { emit needsYou(needs); }
 signals:
     // `renamed`: dropped files the watcher adopted, [{from, to, id, stack?}].
     void changed(const QString& root, const QVariantList& renamed);
+    void needsYou(const QVariantMap& needs);
 };
 
 class QueueModel : public QObject {

@@ -21,6 +21,8 @@
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="agents/cortland-panes/SKILL.md">agents/cortland-panes/SKILL.md</file>
         <file alias="agents/cortland-panes/agents/openai.yaml">agents/cortland-panes/agents/openai.yaml</file>
+        <file alias="agents/cortland-queue/SKILL.md">agents/cortland-queue/SKILL.md</file>
+        <file alias="agents/cortland-queue/agents/openai.yaml">agents/cortland-queue/agents/openai.yaml</file>
         <file alias="agents/delegate/SKILL.md">agents/delegate/SKILL.md</file>
         <file alias="agents/delegate/agents/openai.yaml">agents/delegate/agents/openai.yaml</file>
         <file alias="TabStrip.qml">TabStrip.qml</file>

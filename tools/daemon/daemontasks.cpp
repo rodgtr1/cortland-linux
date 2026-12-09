@@ -591,6 +591,15 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             const QString k = QString::fromLatin1(key);
             if (r.contains(k)) split[k] = r.value(k);
         }
+        // The queue's workers start with nobody there: their worktree trusted
+        // in the sandbox's copy of ~/.claude.json, the person's git identity,
+        // and the task file readable (docs/queue.md, "The runner").
+        if (isQueueLead(task->leadPane)) {
+            for (const char* key : {"sandbox_trust", "env", "sandbox_ro", "sandbox_rw"}) {
+                const QString k = QString::fromLatin1(key);
+                if (r.contains(k)) split[k] = r.value(k);
+            }
+        }
 
         task->workers << w;
         saveTask(*task);
@@ -893,7 +902,8 @@ void DaemonServer::handleWaitChildren(IpcConnection* conn, const QJsonObject& r,
 DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const QString& cwd, const QStringList& argv,
                                                   const QString& name, const QStringList& extraEnv, bool sandboxed,
                                                   bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
-                                                  const QString& worktreeBranch, QString* error) {
+                                                  const QString& worktreeBranch, QString* error,
+                                                  const SpawnExtras& extras) {
     panelaunch::Request req;
     req.paneId = paneId;
     req.argv = argv;
@@ -906,6 +916,9 @@ DaemonSession* DaemonServer::spawnHeadlessSession(const QString& paneId, const Q
     req.sandboxed = sandboxed;
     req.sandboxAllowNetwork = sandboxAllowNetwork;
     req.sandboxConfine = sandboxConfine;
+    req.sandboxTrustWorkspace = extras.trustWorkspace;
+    req.sandboxExtraRo = extras.extraRo;
+    req.sandboxExtraRw = extras.extraRw;
 
     const panelaunch::Spec spec = panelaunch::buildSpec(panelaunch::configFields(m_config), req);
     const panelaunch::Result launch = panelaunch::prepare(spec);
@@ -1133,7 +1146,16 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     for (const QJsonValue& v : r.value(QStringLiteral("env")).toArray()) {
         if (v.isString()) extraEnv << v.toString();
     }
-    auto finishHeadless = [this, conn = QPointer<IpcConnection>(conn), argv, name, extraEnv, parent, workerKey,
+    // A queue worker's (see task_spawn); never from a sandboxed caller.
+    SpawnExtras extras{};
+    if (!conn->restricted() && !(callerSession && callerSession->isSandboxed())) {
+        extras.trustWorkspace = r.value(QStringLiteral("sandbox_trust")).toBool();
+        for (const QJsonValue& v : r.value(QStringLiteral("sandbox_ro")).toArray())
+            if (v.toString().startsWith(QLatin1Char('/'))) extras.extraRo << QDir::cleanPath(v.toString());
+        for (const QJsonValue& v : r.value(QStringLiteral("sandbox_rw")).toArray())
+            if (v.toString().startsWith(QLatin1Char('/'))) extras.extraRw << QDir::cleanPath(v.toString());
+    }
+    auto finishHeadless = [this, conn = QPointer<IpcConnection>(conn), argv, name, extraEnv, extras, parent, workerKey,
                            sandboxed, sandboxAllowNetwork, branch, rollbackWorker, headless](const QString& finalCwd,
                                                                                    const QVariantMap& confine) {
         if (!conn || conn->closed()) {
@@ -1146,7 +1168,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         QString spawnErr;
         DaemonSession* created =
             spawnHeadlessSession(newPaneId, finalCwd, argv, name, extraEnv, sandboxed, sandboxAllowNetwork, confine,
-                                 branch, &spawnErr);
+                                 branch, &spawnErr, extras);
         if (!created) {
             rollbackWorker();
             conn->reply(ipcFail(spawnErr.isEmpty() ? QStringLiteral("Failed to spawn headless session") : spawnErr));

@@ -1610,7 +1610,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (s && !s->tabId().isEmpty()) ev[QStringLiteral("tab_id")] = s->tabId();
         if (usage.contains(QStringLiteral("model"))) ev[QStringLiteral("model")] = usage.value(QStringLiteral("model")).toString();
         if (const auto u = usageFrom(usage)) {
-            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) ev[QStringLiteral("cost_usd")] = *cost;
+            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) {
+                ev[QStringLiteral("cost_usd")] = *cost;
+                // A queue item's budget_usd (daemonqueue.cpp).
+                if (isQueueLead(m_parentOf.value(paneId))) queueWorkerCost(paneId, *cost);
+            }
         }
         broadcastIpcEvent(ev);
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("telemetry")},
@@ -1765,7 +1769,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_ready"), QStringLiteral("queue_accept"),    QStringLiteral("queue_send_back"),
         QStringLiteral("queue_retry"), QStringLiteral("queue_drop"),      QStringLiteral("queue_start"),
         QStringLiteral("queue_stop"),  QStringLiteral("queue_status"),    QStringLiteral("queue_order"),
-        QStringLiteral("queue_template"),
+        QStringLiteral("queue_template"), QStringLiteral("queue_allow"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);

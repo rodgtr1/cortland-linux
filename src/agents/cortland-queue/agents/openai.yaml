@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cortland Queue"
+  short_description: "Write specs and stacks for Cortland's work queue"
+  default_prompt: "Use $cortland-queue to turn this plan into queue items as drafts."

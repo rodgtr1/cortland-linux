@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QDateTime>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -94,6 +95,9 @@ struct Item {
     int autoRounds = 0;
     QStringList fixes;
     QString fixOf;
+    // Paths you allowed this item's sandbox to write (Allow for this item,
+    // after a "sandbox denied"), mounted read-write on its next run.
+    QStringList sandboxAllow;
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -278,12 +282,39 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a
 // running item's elapsed time.
+// `runnerOn` false: a ready item with nothing else to wait for says "Waiting
+// for the runner"; counts.startable is how many of those there are.
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
-                      const QString& defaultWorker = {});
+                      const QString& defaultWorker = {}, bool runnerOn = true);
 // "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.
 QString shortWorker(const QString& command);
 // "14m", "1h 05m" from an ISO time to `nowMs`.
 QString elapsedText(const QString& isoStart, qint64 nowMs);
+
+// ---- Blocked flow and limits (phase 4) ----
+
+// What a blocked item waits on, from the start of its reason: the runner's
+// "waiting on a prompt in pane N" (an approval or menu in the pane), a
+// "sandbox denied: …" (from the worker's question or its screen), a "usage
+// limit: …", or else a question from the worker. Empty unless blocked.
+inline constexpr char kPromptReason[] = "waiting on a prompt";
+inline constexpr char kSandboxReason[] = "sandbox denied";
+inline constexpr char kLimitReason[] = "usage limit";
+QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "question" | ""
+
+// "2h", "90m", "1h30m", "45s" → seconds; nullopt for anything else.
+std::optional<qint64> durationSeconds(const QString& text);
+// budget_usd as a number ("10", "$7.50"); nullopt when unset or not positive.
+std::optional<double> budgetUsd(const Item& item);
+// Why a running item must stop now: past its timeout since `started`, or its
+// worker's cost at or over budget_usd. Empty when it may go on.
+QString timeoutReason(const Item& item, const QDateTime& now);
+QString overBudgetReason(const Item& item, double costUsd);
+// The line on a worker's screen saying it hit a usage or rate limit, or that
+// the sandbox denied something; empty when there's none. Read when its turn
+// ends without a report.
+QString rateLimitLine(const QString& screen);
+QString sandboxDenialLine(const QString& screen);
 
 // Whether an action may come from an agent's pane (a sandboxed pane, a task
 // worker, or one with an agent running): only adding drafts and reading.

@@ -5397,6 +5397,24 @@ max_auto_rounds = 3
         QVERIFY(verify::sandboxedArgs({"--bind", "a", "b"}, "/w/repo", "/w/repo", "x", &error).isEmpty());
     }
 
+    // Another worktree removed after the pane started: its pointers, kept
+    // read-only under a read-only .git/worktrees, are gone and left out.
+    // Something gone under a read-write mount still fails the run.
+    void verifySandboxedArgsSkipVanishedProtects() {
+        QTemporaryDir tmp;
+        const QString git = tmp.path() + "/repo/.git";
+        QVERIFY(QDir().mkpath(git + "/worktrees/mine"));
+        const QString gone = git + "/worktrees/gone/commondir";
+        const QString hooks = git + "/hooks";
+        const QStringList pane{"--bind", git, git, "--ro-bind", git + "/worktrees", git + "/worktrees",
+                               "--ro-bind", gone, gone, "--ro-bind", hooks, hooks,
+                               "--bind", git + "/worktrees/mine", git + "/worktrees/mine", "--", "claude"};
+        const QStringList a = verify::sandboxedArgs(pane, tmp.path() + "/repo", tmp.path() + "/repo", "true");
+        QVERIFY(!a.contains(gone));
+        QCOMPARE(a.count(hooks), 2);
+        QVERIFY(a.contains(git + "/worktrees/mine"));
+    }
+
     void verifyMainRepositoryOfAWorktree() {
         Repo repo;
         repo.write("a.txt", "a\n");

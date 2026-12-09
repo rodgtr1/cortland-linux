@@ -1,0 +1,123 @@
+---
+name: cortland-queue
+description: Write specs and stacks for Cortland's work queue and add them as drafts, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue, turn a plan or a discussion into queue items, split a feature into phases, or when your brief says you are working on a queue item (the text "Do queue item q…"). Experimental: needs [queue] enabled = true.
+---
+
+# Cortland Queue
+
+The queue is a per-repository backlog of specs in `<repo>/.cortland/queue/`. Cortland
+runs each ready item as a task with one worker in its own worktree and branch, runs the
+repository's checks when the worker reports, and holds the result for the person to
+review. Nothing is merged, pushed or accepted automatically.
+
+Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fails with
+"the queue is experimental and off", tell the person; don't work around it.
+
+From an agent's pane you can only **add drafts and read** (`add`, `list`, `show`,
+`status`). Marking ready, starting the runner, accepting and sending back are the
+person's. Say what you added and that it waits for them to mark it ready.
+
+## Planning: writing a spec
+
+A worker gets the spec verbatim and nothing else from this conversation, so write it for
+a capable engineer who has never seen the discussion:
+
+- **What to build**, and why, in a few sentences.
+- **Where**: files and modules it may touch; what it must not touch.
+- **Done when**: what's true when it's finished. In a repository with checks
+  (`.cortland/verify.toml`) the default `done_when: verify` means the checks pass and
+  the work is committed. Without checks, `done_when` must be a sentence the worker can
+  report against, or the item can't be marked ready.
+- **If stuck**: what to ask about rather than guess.
+- One reviewable change per item. If it would take a reviewer more than one sitting,
+  split it into phases.
+
+```sh
+cortland-ctl queue add --title "Sort search results by updated_at" - <<'SPEC'
+When no sort is given, search results are sorted newest first by updated_at.
+Touch src/search/ only. Don't change the API's response shape.
+Done when the checks pass and a test covers the default sort.
+If the index has no updated_at, ask.
+SPEC
+```
+
+Options: `--worker "claude --model opus"` (else `[queue] worker`), `--after q…[,q…]`
+(builds on those items; starts from the branch of the one unmerged dependency),
+`--after-mode checks` (start once dependencies pass their checks instead of once
+they're accepted; for chains meant to keep moving unattended), `--done-when "…"`.
+
+A spec file can carry front matter too:
+
+```markdown
+---
+title: Sort search results by updated_at
+worker: claude --model sonnet
+timeout: 2h          # the worker is stopped after this, and the item goes to review
+budget_usd: 10       # likewise once its cost crosses this
+sandbox: false       # only when it truly needs the host (sandboxed is the default)
+---
+<the spec>
+```
+
+`cortland-ctl queue add --file spec.md`.
+
+## Planning: a stack (several phases)
+
+Work with phases is several items in a chain, each with its own checks, review and
+branch. Write one file with `stack: true` and one `##` section per phase; each phase
+builds on the one before it. A phase can override `worker`, `done_when`, `after_mode`,
+`timeout`, `budget_usd` or `sandbox` with `key: value` lines right under its heading.
+
+```markdown
+---
+title: Search sort
+stack: true
+worker: claude --model opus
+---
+## Phase 1: sort in the query layer
+...spec...
+## Phase 2: sort control in the UI
+worker: claude --model sonnet
+...spec, which can rely on phase 1's work...
+```
+
+`cortland-ctl queue add --file plan.md` adds the stack and prints its id (`s…`) and the
+items. Each phase's worker is told what the phases before it did (their spec and report).
+Order phases so each one leaves the repository working and reviewable.
+
+## Working on a queue item
+
+Your brief says "Do queue item q…". You are in your own worktree on your own branch;
+Cortland leads your task, and the person reviews.
+
+- Commit on your branch. Never merge, rebase or push.
+- Commits are the person's: Cortland gives git their name and email. If a commit fails
+  because git doesn't know who you are, ask; never set an identity yourself (no
+  `git config user.*`, no `--author`, no `-c user.*`).
+- Report with `cortland-ctl report "<what you did, against done-when>"`. Cortland runs
+  the checks; if they fail you get the failure once to fix.
+
+**Ask or add a fix item?**
+
+- Something unclear in your spec, or a bug outside your item that **blocks** you:
+  `cortland-ctl ask "<question>"`. The item shows as blocked until the person answers;
+  the answer arrives in your input.
+- A bug outside your item that **doesn't block** you (often in a phase you build on):
+  don't fix it in your branch, which would mix unreviewed changes into your diff. Add a
+  fix item and carry on:
+
+  ```sh
+  cortland-ctl queue add --fix-of <id of the item whose work has the bug> \
+      "<what's wrong, where, and how to tell it's fixed>"
+  ```
+
+  It's a draft at the end of that item's stack, for the person to mark ready. Mention
+  it in your report.
+- **The sandbox denies something** you need (a read-only file system, permission
+  denied, no network, a path that isn't there): don't work around it. Ask with the
+  reason first: `cortland-ctl ask "sandbox denied: <the path or command, and why you
+  need it>"`. The person can allow that path for this item or run it unsandboxed.
+- Stopped at a prompt you can't answer yourself: the item shows as blocked on it, and
+  the person answers in your pane.
+- Told to stop because your base changed (a dependency was retried or dropped): stop;
+  don't commit more.

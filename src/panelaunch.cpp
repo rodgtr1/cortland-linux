@@ -72,8 +72,9 @@ Spec buildSpec(const ConfigFields& cfg, const Request& req) {
     spec.sandboxAllowNetwork = req.sandboxAllowNetwork.value_or(cfg.sandboxAllowNetwork);
     spec.sandboxConfine = req.sandboxConfine;
     spec.sandboxProfiles = cfg.sandboxProfiles;
-    spec.sandboxExtraRw = cfg.sandboxExtraRw;
-    spec.sandboxExtraRo = cfg.sandboxExtraRo;
+    spec.sandboxExtraRw = cfg.sandboxExtraRw + req.sandboxExtraRw;
+    spec.sandboxExtraRo = cfg.sandboxExtraRo + req.sandboxExtraRo;
+    spec.sandboxTrustWorkspace = req.sandboxTrustWorkspace;
     spec.sandboxEnv = cfg.sandboxEnv;
     return spec;
 }
@@ -187,6 +188,9 @@ Result prepare(const Spec& spec) {
                 QFile::setPermissions(copy, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
                 opts.claudeStateCopy = copy;
                 out.claudeStateCopy = copy;
+                // Only in this copy: the real file is never changed.
+                if (spec.sandboxTrustWorkspace && Sandbox::mountsWorkspace(opts.workspaceRoot))
+                    Sandbox::trustInClaudeState(copy, {opts.workspaceRoot, opts.workingDirectory});
             }
         }
 

@@ -13,6 +13,13 @@ Rectangle {
     readonly property var it: v.sel || ({})
     readonly property var d: v.detail || ({})
     readonly property string state_: it.state || ""
+    // What a blocked item waits on: question, prompt, limit or sandbox.
+    readonly property string blockedKind: state_ === "blocked" ? (d.blocked_kind || it.blocked_kind || "question") : ""
+    // A path in a "sandbox denied: …" line, to offer to allow.
+    function deniedPath() {
+        const m = /(\/[^\s:'"`)]+)/.exec(it.reason || "")
+        return m ? m[1] : ""
+    }
     property bool showOutput: false
     property bool confirmDrop: false
 
@@ -27,6 +34,7 @@ Rectangle {
         function onSelectedChanged() {
             feedback.text = ""
             answer.text = ""
+            allowPath.text = ""
             drawer.showOutput = false
             drawer.confirmDrop = false
             flick.contentY = 0
@@ -181,7 +189,36 @@ Rectangle {
                 }
             }
 
-            // Blocked: the worker's question and your answer.
+            // Ready while the runner is paused: it won't start until it runs.
+            // (Here too, since in the sidebar the drawer covers the header.)
+            Row {
+                objectName: "queueDrawerStart"
+                visible: drawer.state_ === "ready" && !drawer.v.runnerOn
+                width: parent.width
+                spacing: drawer.v.px(10)
+                Text {
+                    width: parent.width - drawerStart.width - parent.spacing
+                    anchors.verticalCenter: parent.verticalCenter
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Waiting for the runner: it's paused, so this won't start.")
+                    color: drawer.v.cSub
+                    font.pixelSize: drawer.v.px(13)
+                }
+                QueueButton {
+                    id: drawerStart
+                    qv: drawer.v
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Start runner")
+                    primary: true
+                    fill: drawer.v.cRunning
+                    onClicked: drawer.v.toggleRunner()
+                }
+            }
+
+            // Blocked: what it waits on. A question gets an answer box; a
+            // prompt in the pane can only be answered there (the box can't
+            // pick a menu option), so it shows the pane's text and Go to pane;
+            // a sandbox denial offers to allow a path or re-run unsandboxed.
             Rectangle {
                 visible: drawer.state_ === "blocked"
                 width: parent.width
@@ -194,7 +231,11 @@ Rectangle {
                     width: parent.width - 2 * x
                     spacing: drawer.v.px(10)
                     Text {
-                        text: (drawer.it.reason || "").startsWith("waiting on a prompt") ? qsTr("The worker waits") : qsTr("The worker asks")
+                        objectName: "queueBlockedHeading"
+                        text: drawer.blockedKind === "prompt" ? qsTr("The worker waits at a prompt in its pane")
+                              : drawer.blockedKind === "limit" ? qsTr("The worker hit a usage limit")
+                              : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
+                                                                 : qsTr("The worker asks")
                         color: drawer.v.cBlocked
                         font.pixelSize: drawer.v.px(12)
                         font.weight: Font.DemiBold
@@ -207,22 +248,111 @@ Rectangle {
                         lineHeight: 1.2
                         font.pixelSize: drawer.v.px(14)
                     }
-                    Text { text: qsTr("Your answer"); color: drawer.v.cSub; font.pixelSize: drawer.v.px(12) }
-                    ThemedTextArea {
-                        id: answer
-                        objectName: "queueAnswer"
+                    // What the pane shows now.
+                    Rectangle {
+                        visible: drawer.blockedKind !== "question" && (drawer.d.screen || "").trim().length > 0
                         width: parent.width
-                        implicitHeight: drawer.v.px(64)
+                        height: visible ? screenText.implicitHeight + 16 : 0
                         radius: 8
-                        placeholderText: qsTr("Type the answer the worker gets…")
+                        color: appTheme.background
+                        TextEdit {
+                            id: screenText
+                            objectName: "queuePromptText"
+                            x: 8; y: 8
+                            width: parent.width - 16
+                            readOnly: true
+                            selectByMouse: true
+                            wrapMode: TextEdit.WrapAnywhere
+                            text: (drawer.d.screen || "").trim()
+                            color: drawer.v.cSub
+                            font.family: drawer.v.mono
+                            font.pixelSize: drawer.v.px(11)
+                        }
+                    }
+                    Text {
+                        visible: drawer.blockedKind === "prompt"
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("Answer it in the worker's pane: an approval or a menu takes a key there.")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
                     }
                     QueueButton {
+                        visible: drawer.blockedKind === "prompt"
                         qv: drawer.v
-                        text: qsTr("Send answer")
+                        text: qsTr("Go to pane")
                         primary: true
                         fill: drawer.v.cBlocked
                         onClicked: {
+                            if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                            drawer.v.goToPane(drawer.it.pane)
+                        }
+                    }
+                    // A sandbox denial: allow a path for this item, or run it unsandboxed.
+                    Column {
+                        visible: drawer.blockedKind === "sandbox"
+                        width: parent.width
+                        spacing: drawer.v.px(8)
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: qsTr("Allow a folder for this item (it runs again with it writable), or run it again unsandboxed.")
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        ThemedTextField {
+                            id: allowPath
+                            objectName: "queueAllowPath"
+                            width: parent.width
+                            placeholderText: drawer.deniedPath() || qsTr("/path/to/allow")
+                        }
+                        Flow {
+                            width: parent.width
+                            spacing: drawer.v.px(8)
+                            QueueButton {
+                                qv: drawer.v
+                                text: qsTr("Allow and re-run")
+                                primary: true
+                                fill: drawer.v.cBlocked
+                                onClicked: {
+                                    const path = allowPath.text.trim() || drawer.deniedPath()
+                                    if (!path) { allowPath.forceActiveFocus(); return }
+                                    drawer.v.act("queue_allow", drawer.it.id, { path: path })
+                                }
+                            }
+                            QueueButton {
+                                qv: drawer.v
+                                text: qsTr("Re-run unsandboxed")
+                                onClicked: drawer.v.act("queue_retry", drawer.it.id, { unsandboxed: true })
+                            }
+                        }
+                    }
+                    Text {
+                        visible: drawer.blockedKind !== "prompt"
+                        text: drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
+                                                             : qsTr("Your answer")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    ThemedTextArea {
+                        id: answer
+                        objectName: "queueAnswer"
+                        visible: drawer.blockedKind !== "prompt"
+                        width: parent.width
+                        implicitHeight: drawer.v.px(64)
+                        radius: 8
+                        placeholderText: drawer.blockedKind === "limit" ? qsTr("Go on where you left off.")
+                                                                        : qsTr("Type the answer the worker gets…")
+                    }
+                    QueueButton {
+                        visible: drawer.blockedKind !== "prompt"
+                        qv: drawer.v
+                        text: qsTr("Send answer")
+                        primary: drawer.blockedKind !== "sandbox"
+                        fill: drawer.v.cBlocked
+                        onClicked: {
                             const text = answer.text.trim()
+                                         || (drawer.blockedKind === "limit" ? answer.placeholderText : "")
                             if (!text) { answer.forceActiveFocus(); return }
                             if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
                             drawer.v.qmMessage(drawer.it.pane, text, () => { answer.text = "" })

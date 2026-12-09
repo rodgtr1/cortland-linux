@@ -3,6 +3,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "config.h"
+#include "queuemodel.h"
 #include "terminalview.h"
 
 #include <QDBusConnection>
@@ -38,6 +39,22 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
     // A tick later, so the command that failed has been recorded first.
     connect(automation, &Automation::failureMarkChanged, this,
             [this](const QString& paneId, bool marked) { onFailureMark(paneId, marked); }, Qt::QueuedConnection);
+
+    // A queue item that needs you: a worker's question, a prompt, a limit, a
+    // sandbox denial, a stale base or a stop. Like an agent at a prompt.
+    connect(QueueEvents::instance(), &QueueEvents::needsYou, this, [this](const QVariantMap& n) {
+        const QString pane = n.value("pane").toString();
+        if (!inForeground()) emit wantAttention();
+        if (!allowed("needs_input", false)) return;
+        const QString kind = n.value("kind").toString();
+        const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
+                              : n.value("state") == "stale" ? tr("Queue: %1 is stale").arg(n.value("id").toString())
+                              : n.value("state") == "review" ? tr("Queue: %1 was stopped").arg(n.value("id").toString())
+                                                             : tr("Queue: %1 needs you").arg(n.value("id").toString());
+        const QString body = n.value("title").toString() + QStringLiteral("\n") + n.value("reason").toString();
+        // Keyed by the worker's pane, so clicking it shows the pane.
+        send(pane.isEmpty() ? QStringLiteral("queue:") + n.value("id").toString() : pane, Kind::NeedsInput, title, body);
+    });
 
     auto bus = QDBusConnection::sessionBus();
     bus.connect(kService, kPath, kService, "ActionInvoked", this, SLOT(onActionInvoked(uint, QString)));

@@ -71,7 +71,8 @@ Item {
     // Queue panes (the queue full width): {entryId, queueRoot}
     ListModel { id: queuePanesModel }
 
-    // `sandbox`: {sandbox, sandboxNetwork, confine}; what's missing follows
+    // `sandbox`: {sandbox, sandboxNetwork, confine, trustWorkspace, env,
+    // extraRo, extraRw}; what's missing follows
     // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
     // pane gets exactly that workspace (TerminalView.sandboxConfine).
     function addPane(paneId, cwd, command, argv, name, sandbox, sessionId) {
@@ -83,7 +84,11 @@ Item {
                        startSandbox: sandbox.sandbox !== undefined ? !!sandbox.sandbox : config.sandboxEnabled,
                        startSandboxNetwork: sandbox.sandboxNetwork !== undefined ? !!sandbox.sandboxNetwork
                                                                                  : config.sandboxAllowNetwork,
-                       startSessionId: sessionId || "" })
+                       startSessionId: sessionId || "",
+                       startTrust: !!sandbox.trustWorkspace,
+                       startEnv: JSON.stringify(sandbox.env || []),
+                       startExtraRo: JSON.stringify(sandbox.extraRo || []),
+                       startExtraRw: JSON.stringify(sandbox.extraRw || []) })
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
@@ -347,6 +352,12 @@ Item {
             required property bool startSandboxNetwork
             required property string startConfine
             required property string startSessionId
+            // A queue worker's: trusted workspace, environment, read-only paths
+            // (Automation::sandboxOptions).
+            required property bool startTrust
+            required property string startEnv
+            required property string startExtraRo
+            required property string startExtraRw
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             readonly property bool isTerminal: true
             // A task's lead and workers, and every pane in a split tab, get a
@@ -369,8 +380,10 @@ Item {
             sandboxed: startSandbox
             sandboxAllowNetwork: startSandboxNetwork
             sandboxConfine: JSON.parse(startConfine)
-            sandboxExtraRw: config.sandboxExtraRw
-            sandboxExtraRo: config.sandboxExtraRo
+            sandboxExtraRw: config.sandboxExtraRw.concat(JSON.parse(startExtraRw))
+            sandboxExtraRo: config.sandboxExtraRo.concat(JSON.parse(startExtraRo))
+            sandboxTrustWorkspace: startTrust
+            environment: JSON.parse(startEnv)
             sandboxEnv: config.sandboxEnv
             sandboxProfiles: config.sandboxProfiles
 
