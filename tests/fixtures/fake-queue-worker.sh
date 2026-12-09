@@ -1,0 +1,57 @@
+#!/bin/bash
+# A stand-in for an agent as a queue worker (tests/queue_e2e.sh): it says it's
+# an agent (OSC 666, as an agent's hook does), works in its worktree, commits,
+# and reports with cortland-ctl. Messages typed into its pane (send back, the
+# checks' failures, an answer) start its next round.
+#
+#   fake-queue-worker.sh <mode> <cortland-ctl> <brief…>
+#
+# Modes:
+#   pass        write a file, commit, report; each message: another commit, report
+#   fail-once   first round leaves FAIL (the testbed's check fails); the next
+#               round removes it
+#   fail-always every round leaves FAIL
+#   ask         ask a question first, and start work once the answer comes
+#   exit        exit with code 3 at once
+mode=${1:-pass}
+ctl=${2:-cortland-ctl}
+brief=${!#}
+item=$(grep -o 'Do queue item q[a-z0-9]*' <<<"$brief" | head -1 | awk '{print $4}')
+[ -n "$item" ] || item=unknown
+
+agent() { printf '\033]666;vte.ext.cortland.agent=%s\033\\' "$1"; }
+commit() { git -c user.name=queue-test -c user.email=queue-test@localhost commit -qam "$1" >/dev/null 2>&1 ||
+           { git add -A && git -c user.name=queue-test -c user.email=queue-test@localhost commit -qm "$1"; }; }
+# One message: its lines arrive together; wait for the first, then take the rest.
+await() {
+    agent busy
+    local line
+    read -r line || exit 0
+    while read -r -t 1 line; do :; done
+}
+
+round=0
+work() {
+    round=$((round + 1))
+    echo "$item round $round" >>"queue-$item.txt"
+    git add "queue-$item.txt"
+    case "$mode" in
+        fail-always) touch FAIL; git add FAIL ;;
+        fail-once) if [ $round -eq 1 ]; then touch FAIL; git add FAIL; else git rm -q -f FAIL 2>/dev/null; rm -f FAIL; fi ;;
+    esac
+    commit "$item: round $round"
+    "$ctl" report "Round $round of $item done: wrote queue-$item.txt and committed." >/dev/null
+    echo "reported round $round"
+}
+
+agent busy
+echo "fake worker for $item ($mode) in $PWD"
+case "$mode" in
+    exit) echo "giving up"; exit 3 ;;
+    ask) "$ctl" ask "Should $item touch the README too?" >/dev/null; echo "asked"; await ;;
+esac
+work
+while true; do
+    await
+    work
+done

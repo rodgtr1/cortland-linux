@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -690,6 +691,132 @@ private slots:
         QCOMPARE(items[1].state, State::Review);
         QCOMPARE(errors.size(), 1);
         QVERIFY(errors[0].startsWith("qcccc.md: "));
+    }
+    // ---- Phase 2: the runner's helpers ----
+
+    void runnerFields_roundTrip() {
+        Item it = make(QStringLiteral("qab23"), State::Done);
+        it.checked = QStringLiteral("2026-12-09T10:00:00Z");
+        it.checksDetail = QStringLiteral("tests: failed (exit 1)");
+        it.finished = QStringLiteral("2026-12-09T11:00:00Z");
+        it.worktreeNote = QStringLiteral("left in place: it has uncommitted changes");
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->checked, it.checked);
+        QCOMPARE(back->checksDetail, it.checksDetail);
+        QCOMPARE(back->finished, it.finished);
+        QCOMPARE(back->worktreeNote, it.worktreeNote);
+    }
+
+    void retry_clearsRunnerFields() {
+        Item it = make(QStringLiteral("qab23"), State::Review);
+        it.checked = it.checksDetail = it.finished = it.worktreeNote = QStringLiteral("x");
+        QVERIFY(apply(it, Event::Retry));
+        QVERIFY(it.checked.isEmpty() && it.checksDetail.isEmpty() && it.finished.isEmpty() && it.worktreeNote.isEmpty());
+    }
+
+    void slug_andBranch() {
+        QCOMPARE(slug(QStringLiteral("Sort results by updated_at!")), QStringLiteral("sort-results-by-updated-at"));
+        QCOMPARE(slug(QStringLiteral("  ")), QStringLiteral("item"));
+        QVERIFY(slug(QString(100, QLatin1Char('a'))).size() <= 40);
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        it.title = QStringLiteral("Fix the thing");
+        QCOMPARE(branchFor(it), QStringLiteral("queue/q7k2m-fix-the-thing"));
+        const QStringList taken = {QStringLiteral("queue/q7k2m-fix-the-thing"), QStringLiteral("queue/q7k2m-fix-the-thing-2")};
+        QCOMPARE(branchFor(it, [&](const QString& b) { return taken.contains(b); }),
+                 QStringLiteral("queue/q7k2m-fix-the-thing-3"));
+    }
+
+    void workerArgv_itemThenFallback() {
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        QCOMPARE(workerArgv(it, QStringLiteral("claude")), QStringList{QStringLiteral("claude")});
+        it.worker = QStringLiteral("claude --model \"opus 5\"");
+        QCOMPARE(workerArgv(it, QStringLiteral("codex")),
+                 (QStringList{QStringLiteral("claude"), QStringLiteral("--model"), QStringLiteral("opus 5")}));
+        it.worker.clear();
+        QVERIFY(workerArgv(it, QString()).isEmpty());
+    }
+
+    void taskRequest_specThenHandoff() {
+        Item it = make(QStringLiteral("q2222"), State::Ready, {QStringLiteral("q1111")});
+        it.title = QStringLiteral("Phase two");
+        it.body = QStringLiteral("Build on phase one.\n");
+        const QString plain = taskRequest(it, {});
+        QVERIFY(plain.startsWith(QStringLiteral("Queue item q2222: Phase two\n\nBuild on phase one.")));
+        QVERIFY(!plain.contains(QStringLiteral("Handoff")));
+        const QString withDep = taskRequest(
+            it, {{QStringLiteral("q1111"), QStringLiteral("Phase one"), QStringLiteral("queue/q1111-phase-one"),
+                  QStringLiteral("/r/.cortland/queue/q1111.md"), QStringLiteral("Wrote the parser.")}});
+        QVERIFY(withDep.contains(QStringLiteral("## Handoff")));
+        QVERIFY(withDep.contains(QStringLiteral("### q1111: Phase one")));
+        QVERIFY(withDep.contains(QStringLiteral("Branch: queue/q1111-phase-one")));
+        QVERIFY(withDep.contains(QStringLiteral("Wrote the parser.")));
+        QVERIFY(withDep.indexOf(QStringLiteral("Build on phase one.")) < withDep.indexOf(QStringLiteral("## Handoff")));
+        const QString noReport = taskRequest(it, {{QStringLiteral("q1111"), {}, {}, {}, {}}});
+        QVERIFY(noReport.contains(QStringLiteral("Report: none")));
+    }
+
+    void workerPartAndDoneWhen() {
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        it.branch = QStringLiteral("queue/q7k2m-x");
+        it.base = QStringLiteral("main");
+        const QString part = workerPart(it);
+        QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));  // the fake worker reads the id from here
+        QVERIFY(part.contains(QStringLiteral("branch queue/q7k2m-x, started from main")));
+        QVERIFY(part.contains(QStringLiteral("never merge")));
+        QVERIFY(workerDoneWhen(it).contains(QStringLiteral("checks pass")));
+        it.doneWhen = QStringLiteral("The README says how to run it.");
+        QCOMPARE(workerDoneWhen(it), it.doneWhen);
+    }
+
+    void failureMessage_detailAndTail() {
+        const QString m = failureMessage(QStringLiteral("tests: failed (exit 1)"), QStringLiteral("boom\n"));
+        QVERIFY(m.contains(QStringLiteral("tests: failed (exit 1)")));
+        QVERIFY(m.contains(QStringLiteral("Last output:\nboom")));
+        QVERIFY(m.contains(QStringLiteral("cortland-ctl report")));
+        QVERIFY(!failureMessage(QStringLiteral("x"), QString()).contains(QStringLiteral("Last output")));
+    }
+
+    void toJson_fields() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review, {QStringLiteral("q1111")}, QStringLiteral("queue/q7k2m-x"));
+        it.checks = QStringLiteral("fail");
+        it.autoRounds = 1;
+        it.sandbox = false;
+        it.body = QStringLiteral("spec\n");
+        const QJsonObject o = toJson(it);
+        QCOMPARE(o.value(QStringLiteral("state")).toString(), QStringLiteral("review"));
+        QCOMPARE(o.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/q7k2m-x"));
+        QCOMPARE(o.value(QStringLiteral("after")).toArray().first().toString(), QStringLiteral("q1111"));
+        QCOMPARE(o.value(QStringLiteral("auto_rounds")).toInt(), 1);
+        QCOMPARE(o.value(QStringLiteral("sandbox")).toBool(true), false);
+        QVERIFY(!o.contains(QStringLiteral("spec")));
+        QVERIFY(!o.contains(QStringLiteral("done_when")));  // the default isn't listed
+        QCOMPARE(toJson(it, true).value(QStringLiteral("spec")).toString(), QStringLiteral("spec\n"));
+    }
+
+    void agentMay_onlyDraftsAndReads() {
+        for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
+        for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
+                              "queue_stop"})
+            QVERIFY(!agentMay(QLatin1String(a)));
+    }
+
+    void loadItemAndStack_andReportPath() {
+        QTemporaryDir dir;
+        Item it = make(QStringLiteral("q7k2m"), State::Draft);
+        QVERIFY(createItem(dir.path(), it));
+        QVERIFY(loadItem(dir.path(), QStringLiteral("q7k2m")));
+        QString why;
+        QVERIFY(!loadItem(dir.path(), QStringLiteral("q9999"), &why));
+        QVERIFY(why.contains(QStringLiteral("No queue item")));
+        QVERIFY(!loadItem(dir.path(), QStringLiteral("../x"), &why));
+        Stack st;
+        st.id = QStringLiteral("s9qd2");
+        st.items = {QStringLiteral("q7k2m")};
+        QVERIFY(createStack(dir.path(), st));
+        QCOMPARE(loadStack(dir.path(), QStringLiteral("s9qd2"))->items, st.items);
+        QVERIFY(!loadStack(dir.path(), QStringLiteral("s2222")));
+        QCOMPARE(reportPath(dir.path(), QStringLiteral("q7k2m")), dir.path() + QStringLiteral("/reports/q7k2m.md"));
     }
 };
 

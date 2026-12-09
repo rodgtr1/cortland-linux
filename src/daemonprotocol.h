@@ -395,9 +395,15 @@ inline QString defaultControlSocketPath(const QString& socketEnv = qEnvironmentV
     return QDir::cleanPath(QDir::homePath() + QStringLiteral("/.config/cortland/cortland.sock"));
 }
 
+// Next to the control socket, named after it: cortland.sock →
+// cortland-sandbox.sock, cortland-dev.sock → cortland-dev-sandbox.sock. The
+// window (Automation::sandboxSocketPath) and cortlandd must agree, or a
+// sandboxed pane finds nothing at its socket path.
 inline QString sandboxControlSocketPath(const QString& controlSocketPath) {
     if (controlSocketPath.isEmpty()) return {};
-    return QDir::cleanPath(QFileInfo(controlSocketPath).absolutePath() + QStringLiteral("/cortland-sandbox.sock"));
+    const QFileInfo main(controlSocketPath);
+    return QDir::cleanPath(main.absolutePath() + QLatin1Char('/') + main.completeBaseName() +
+                           QStringLiteral("-sandbox.sock"));
 }
 
 inline QString defaultSocketPath(const QString& daemonSocketEnv = qEnvironmentVariable("CORTLAND_DAEMON_SOCKET"),

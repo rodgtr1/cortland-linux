@@ -5,6 +5,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QProcess>
 #include <QRegularExpression>
 
 #include <algorithm>
@@ -32,6 +34,7 @@ const QStringList kItemKeys = {
     QStringLiteral("task"),     QStringLiteral("worker_id"), QStringLiteral("branch"),     QStringLiteral("base"),
     QStringLiteral("worktree"), QStringLiteral("started"),   QStringLiteral("reported"),   QStringLiteral("checks"),
     QStringLiteral("reason"),   QStringLiteral("auto_rounds"), QStringLiteral("fixes"),    QStringLiteral("fix_of"),
+    QStringLiteral("checked"),  QStringLiteral("checks_detail"), QStringLiteral("finished"), QStringLiteral("worktree_note"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items")};
 // What a phase of a stack plan may set under its heading.
@@ -235,6 +238,10 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("auto_rounds")) it.autoRounds = qMax(0, v.toInt());
     else if (key == QLatin1String("fixes")) it.fixes = listOf(value);
     else if (key == QLatin1String("fix_of")) it.fixOf = v;
+    else if (key == QLatin1String("checked")) it.checked = v;
+    else if (key == QLatin1String("checks_detail")) it.checksDetail = v;
+    else if (key == QLatin1String("finished")) it.finished = v;
+    else if (key == QLatin1String("worktree_note")) it.worktreeNote = v;
     return true;
 }
 
@@ -264,6 +271,10 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("auto_rounds")) return it.autoRounds ? QString::number(it.autoRounds) : QString();
     if (key == QLatin1String("fixes")) return formatList(it.fixes);
     if (key == QLatin1String("fix_of")) return formatString(it.fixOf);
+    if (key == QLatin1String("checked")) return formatString(it.checked);
+    if (key == QLatin1String("checks_detail")) return formatString(it.checksDetail);
+    if (key == QLatin1String("finished")) return formatString(it.finished);
+    if (key == QLatin1String("worktree_note")) return formatString(it.worktreeNote);
     return {};
 }
 
@@ -408,6 +419,10 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.started.clear();
         it.reported.clear();
         it.checks.clear();
+        it.checksDetail.clear();
+        it.checked.clear();
+        it.finished.clear();
+        it.worktreeNote.clear();
         it.reason.clear();
         it.autoRounds = 0;
         break;
@@ -747,6 +762,149 @@ QList<Item> loadItems(const QString& dir, QStringList* errors) {
             *errors << QStringLiteral("%1: %2").arg(fi.fileName(), why);
     }
     return out;
+}
+
+std::optional<Item> loadItem(const QString& dir, const QString& id, QString* error) {
+    if (!isItemId(id)) {
+        if (error) *error = QStringLiteral("'%1' isn't a queue item id").arg(id);
+        return std::nullopt;
+    }
+    QFile f(itemPath(dir, id));
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("No queue item %1").arg(id);
+        return std::nullopt;
+    }
+    return parseItem(QString::fromUtf8(f.readAll()), id, error);
+}
+
+std::optional<Stack> loadStack(const QString& dir, const QString& id, QString* error) {
+    QFile f(stackPath(dir, id));
+    if (!isStackId(id) || !f.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("No stack %1").arg(id);
+        return std::nullopt;
+    }
+    return parseStackFile(QString::fromUtf8(f.readAll()), id, error);
+}
+
+// ---- The runner's helpers ----
+
+QString reportPath(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("reports/") + id + QStringLiteral(".md"));
+}
+
+QString slug(const QString& title) {
+    QString out;
+    bool dash = false;
+    for (const QChar c : title.toLower()) {
+        if ((c >= QLatin1Char('a') && c <= QLatin1Char('z')) || (c >= QLatin1Char('0') && c <= QLatin1Char('9'))) {
+            if (dash && !out.isEmpty()) out += QLatin1Char('-');
+            out += c;
+            dash = false;
+        } else {
+            dash = true;
+        }
+        if (out.size() >= 40) break;
+    }
+    while (out.endsWith(QLatin1Char('-'))) out.chop(1);
+    return out.isEmpty() ? QStringLiteral("item") : out;
+}
+
+QString branchFor(const Item& it, const std::function<bool(const QString&)>& taken) {
+    const QString base = QStringLiteral("queue/%1-%2").arg(it.id, slug(it.title));
+    if (!taken || !taken(base)) return base;
+    for (int n = 2; n < 1000; ++n) {
+        const QString b = base + QLatin1Char('-') + QString::number(n);
+        if (!taken(b)) return b;
+    }
+    return base;
+}
+
+QStringList workerArgv(const Item& it, const QString& fallback) {
+    const QString cmd = it.worker.trimmed().isEmpty() ? fallback.trimmed() : it.worker.trimmed();
+    return QProcess::splitCommand(cmd);
+}
+
+QString taskRequest(const Item& it, const QList<Handoff>& deps) {
+    QString out = QStringLiteral("Queue item %1: %2\n\n").arg(it.id, it.title.isEmpty() ? it.id : it.title);
+    out += it.body.trimmed() + QLatin1Char('\n');
+    if (!deps.isEmpty()) {
+        out += QStringLiteral(
+            "\n## Handoff\n\nThis item builds on the work below. Read each one's spec and report first, so you know "
+            "what already exists; don't redo or change it here (if it has a bug that blocks you, ask).\n");
+        for (const Handoff& d : deps) {
+            out += QStringLiteral("\n### %1: %2\n").arg(d.id, d.title.isEmpty() ? d.id : d.title);
+            if (!d.branch.isEmpty()) out += QStringLiteral("Branch: %1\n").arg(d.branch);
+            if (!d.file.isEmpty()) out += QStringLiteral("Spec: %1\n").arg(d.file);
+            QString report = d.report.trimmed();
+            if (report.size() > 4000) report = report.left(4000) + QStringLiteral("\n[… cut]");
+            out += report.isEmpty() ? QStringLiteral("Report: none\n") : QStringLiteral("Report:\n%1\n").arg(report);
+        }
+    }
+    return out;
+}
+
+QString workerPart(const Item& it) {
+    QString part = QStringLiteral("Do queue item %1, as the request above describes, in this worktree").arg(it.id);
+    if (!it.branch.isEmpty()) part += QStringLiteral(" (branch %1").arg(it.branch);
+    if (!it.base.isEmpty()) part += QStringLiteral(", started from %1").arg(it.base);
+    if (!it.branch.isEmpty()) part += QLatin1Char(')');
+    part += QStringLiteral(". Commit your work on this branch; never merge, rebase or push. Cortland runs the "
+                           "repository's checks when you report, and a person reviews the result. A bug outside "
+                           "your item that doesn't block you: note it in your report.");
+    return part;
+}
+
+QString workerDoneWhen(const Item& it) {
+    const QString dw = it.doneWhen.trimmed();
+    if (dw.isEmpty() || dw.compare(QLatin1String("verify"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("The repository's checks pass (cortland-ctl verify --wait) and your work is committed.");
+    return dw;
+}
+
+QString failureMessage(const QString& detail, const QString& tail) {
+    QString out = QStringLiteral("The checks failed after your report:\n%1").arg(detail.trimmed());
+    if (!tail.trimmed().isEmpty()) out += QStringLiteral("\n\nLast output:\n%1").arg(tail.trimmed().right(3000));
+    out += QStringLiteral("\n\nFix it, commit, and report again with cortland-ctl report.");
+    return out;
+}
+
+QJsonObject toJson(const Item& it, bool body) {
+    QJsonObject o{{QStringLiteral("id"), it.id}, {QStringLiteral("title"), it.title},
+                  {QStringLiteral("state"), stateName(it.state)}};
+    auto put = [&](const char* k, const QString& v) {
+        if (!v.isEmpty()) o[QLatin1String(k)] = v;
+    };
+    put("worker", it.worker);
+    if (!it.after.isEmpty()) o[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
+    if (it.afterMode == AfterMode::Checks) o[QStringLiteral("after_mode")] = QStringLiteral("checks");
+    put("stack", it.stack);
+    if (it.doneWhen != QLatin1String("verify")) o[QStringLiteral("done_when")] = it.doneWhen;
+    if (it.order) o[QStringLiteral("order")] = *it.order;
+    if (!it.sandbox) o[QStringLiteral("sandbox")] = false;
+    put("created", it.created);
+    put("task", it.task);
+    put("worker_id", it.workerId);
+    put("branch", it.branch);
+    put("base", it.base);
+    put("worktree", it.worktree);
+    put("started", it.started);
+    put("reported", it.reported);
+    put("checks", it.checks);
+    put("checked", it.checked);
+    put("checks_detail", it.checksDetail);
+    put("reason", it.reason);
+    put("finished", it.finished);
+    put("worktree_note", it.worktreeNote);
+    if (it.autoRounds) o[QStringLiteral("auto_rounds")] = it.autoRounds;
+    if (!it.fixes.isEmpty()) o[QStringLiteral("fixes")] = QJsonArray::fromStringList(it.fixes);
+    put("fix_of", it.fixOf);
+    if (body) o[QStringLiteral("spec")] = it.body;
+    return o;
+}
+
+bool agentMay(const QString& action) {
+    return action == QLatin1String("queue_add") || action == QLatin1String("queue_list") ||
+           action == QLatin1String("queue_show") || action == QLatin1String("queue_status");
 }
 
 }  // namespace queue

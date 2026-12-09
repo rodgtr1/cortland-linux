@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QJsonObject>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -84,7 +85,11 @@ struct Item {
     QString worktree;
     QString started;
     QString reported;
-    QString checks;  // "pass" | "fail" | "" (none yet)
+    QString checks;  // "pass" | "fail" | "none" (the repo has no checks) | "" (not run yet)
+    QString checked;       // when the last checks finished
+    QString checksDetail;  // one line per failed check, "name: exit 1"
+    QString finished;      // when it was accepted or dropped
+    QString worktreeNote;  // why the worktree was left in place on accept
     QString reason;  // why it's blocked, stale, or in review without passing
     int autoRounds = 0;
     QStringList fixes;
@@ -199,5 +204,48 @@ bool saveStack(const QString& queueDir, const Stack& stack, QString* error = nul
 // Every <id>.md in the folder that parses; the others go to `errors` as
 // "file: why".
 QList<Item> loadItems(const QString& queueDir, QStringList* errors = nullptr);
+std::optional<Item> loadItem(const QString& queueDir, const QString& id, QString* error = nullptr);
+std::optional<Stack> loadStack(const QString& queueDir, const QString& id, QString* error = nullptr);
+
+// ---- The runner's helpers (phase 2) ----
+
+// The worker's report, kept beside the item (reports/<id>.md) so the brief of
+// an item built on it can carry it: the item file's body never changes.
+QString reportPath(const QString& queueDir, const QString& id);
+
+// "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
+// characters, "item" when nothing is left.
+QString slug(const QString& title);
+// The branch a run works on: queue/<id>-<slug>, with "-2", "-3", … when
+// `taken` says an earlier run's branch is still there.
+QString branchFor(const Item& item, const std::function<bool(const QString&)>& taken = {});
+
+// The worker command as argv (shell-style quoting), the item's or else
+// `fallback`; empty when both are.
+QStringList workerArgv(const Item& item, const QString& fallback);
+
+// The task a run becomes: its request (what the worker reads verbatim: the
+// spec, then a handoff note per dependency with its report), and the
+// worker's part and done-when.
+struct Handoff {
+    QString id;
+    QString title;
+    QString branch;
+    QString file;    // the item file, for reference
+    QString report;  // the worker's report, or empty
+};
+QString taskRequest(const Item& item, const QList<Handoff>& deps);
+QString workerPart(const Item& item);
+QString workerDoneWhen(const Item& item);
+
+// The failure sent back to the worker on its automatic round.
+QString failureMessage(const QString& checksDetail, const QString& outputTail);
+
+// An item as queue_list / queue_show return it. `body` adds the spec.
+QJsonObject toJson(const Item& item, bool body = false);
+
+// Whether an action may come from an agent's pane (a sandboxed pane, a task
+// worker, or one with an agent running): only adding drafts and reading.
+bool agentMay(const QString& action);
 
 }  // namespace queue

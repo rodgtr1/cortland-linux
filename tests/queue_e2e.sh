@@ -1,0 +1,239 @@
+#!/bin/bash
+# End-to-end run of the queue's runner and CLI (docs/queue.md, phase 2)
+# against the dev build, offscreen, on its own socket, with fake workers
+# (tests/fixtures/fake-queue-worker.sh) in a throwaway repository.
+#
+#   tests/queue_e2e.sh [testbed]       (default ~/Repos/queue-testbed)
+#
+# The testbed is a git repository on `main` whose .cortland/verify.toml runs a
+# check that fails while a file named FAIL exists. It must be clean; the run
+# puts it back the way it was (queue folder, task files, worktrees and
+# queue/* branches removed). The installed Cortland is never touched: the dev
+# app gets its own socket, cortlandd, HOME and config, and both are stopped
+# at the end. Prints one line per step and a summary; exits 1 on a failure.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+testbed=$(cd "${1:-$HOME/Repos/queue-testbed}" && pwd) || exit 1
+ctl_bin=$here/build/tools/cortland-ctl
+fake=$here/tests/fixtures/fake-queue-worker.sh
+[ -x "$here/build/cortland" ] && [ -x "$ctl_bin" ] || { echo "build first: bin/build"; exit 1; }
+[ -z "$(git -C "$testbed" status --porcelain)" ] || { echo "$testbed isn't clean"; exit 1; }
+[ "$(git -C "$testbed" branch --show-current)" = main ] || { echo "$testbed isn't on main"; exit 1; }
+
+sock=${XDG_RUNTIME_DIR:-/tmp}/cortland-qa.sock
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/queue-e2e.XXXXXX")
+mkdir -p "$scratch/home/.config/cortland" "$scratch/state"
+echo ': # scratch home for tests/queue_e2e.sh' >"$scratch/home/.bashrc"
+# Cortland reads $HOME/.config/cortland/config.toml.
+cat >"$scratch/home/.config/cortland/config.toml" <<EOF
+[queue]
+enabled = true
+max_running = 2
+worker = "$fake pass $ctl_bin"
+
+[sandbox]
+# The fake worker and the dev cortland-ctl, inside sandboxed workers.
+extra_ro = ["$here/tests/fixtures", "$here/build/tools"]
+
+[sessions]
+keep_running_on_quit = false
+EOF
+
+# A clean environment: nothing of the pane this runs in (its CORTLAND_* shim,
+# approval and socket settings belong to the installed app).
+env_dev=(env -i PATH="/usr/local/bin:/usr/bin:/bin" LANG="${LANG:-C.UTF-8}" TERM=xterm-256color
+         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}" HOME="$scratch/home" XDG_CONFIG_HOME="$scratch/home/.config"
+         XDG_STATE_HOME="$scratch/state" CORTLAND_SOCKET_PATH="$sock")
+ctl() { (cd "$testbed" && "${env_dev[@]}" "$ctl_bin" "$@"); }
+
+passed=0
+failed=0
+steps=()
+ok() { passed=$((passed + 1)); steps+=("PASS  $1"); echo "PASS  $1"; }
+bad() { failed=$((failed + 1)); steps+=("FAIL  $1"); echo "FAIL  $1"; }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+
+field() { ctl queue show "$1" 2>/dev/null | jq -r ".$2 // empty"; }
+# Waits until item $1's state is $2 (60 s).
+wait_state() {
+    local i
+    for i in $(seq 1 240); do
+        [ "$(field "$1" state)" = "$2" ] && return 0
+        sleep 0.25
+    done
+    echo "  $1 is $(field "$1" state), not $2: $(ctl queue show "$1" | jq -c '{state,reason,checks,checks_detail,waiting}')"
+    return 1
+}
+add() { ctl queue add "$@" | jq -r '.id'; }
+worker_pane() { ctl task status "$(field "$1" task)" | jq -r '.workers[0].pane_id'; }
+
+cleanup() {
+    if [ -n "${app_pid:-}" ]; then
+        kill "$app_pid" 2>/dev/null
+        for _ in $(seq 1 40); do kill -0 "$app_pid" 2>/dev/null || break; sleep 0.25; done
+        kill -9 "$app_pid" 2>/dev/null
+    fi
+    # The dev app's cortlandd: the one started with this socket.
+    for pid in $(pgrep -x cortlandd); do
+        if tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qx -- "$sock"; then
+            kill "$pid" 2>/dev/null
+        fi
+    done
+    sleep 1
+    # The testbed as it was.
+    git -C "$testbed" worktree list --porcelain | awk '/^worktree /{print $2}' | while read -r wt; do
+        [ "$wt" = "$testbed" ] || git -C "$testbed" worktree remove --force "$wt" 2>/dev/null
+    done
+    git -C "$testbed" worktree prune
+    git -C "$testbed" for-each-ref --format='%(refname:short)' refs/heads/queue/ | xargs -r git -C "$testbed" branch -q -D
+    git -C "$testbed" reset -q --hard
+    git -C "$testbed" clean -q -fdx
+    rmdir "$testbed.worktrees" 2>/dev/null
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 2' INT TERM
+
+# --- the dev app -------------------------------------------------------------------
+"${env_dev[@]}" QT_QPA_PLATFORM=offscreen "$here/build/cortland" >"$scratch/app.log" 2>&1 &
+app_pid=$!
+for _ in $(seq 1 80); do ctl ping >/dev/null 2>&1 && break; sleep 0.25; done
+check "dev app answers on its own socket" 'ctl ping >/dev/null 2>&1'
+
+# --- runner off by default; add, ready, start ----------------------------------------
+check "runner is off until started" '[ "$(ctl queue status | jq -r .running)" = false ]'
+a=$(add "Write a file and commit it." --title "Item A" --ready)
+check "add --ready makes a ready item ($a)" '[ "$(field "$a" state)" = ready ]'
+d=$(add "Something to do later." --title "Draft item")
+check "add without --ready makes a draft" '[ "$(field "$d" state)" = draft ]'
+check "ready: draft → ready" 'ctl queue ready "$d" >/dev/null && [ "$(field "$d" state)" = ready ]'
+ctl queue drop "$d" >/dev/null
+check "drop a ready item" '[ "$(field "$d" state)" = dropped ]'
+check "nothing starts while the runner is off" 'sleep 1; [ "$(field "$a" state)" = ready ]'
+ctl queue start >/dev/null
+check "start: the item runs, reports, checks pass, review" 'wait_state "$a" review && [ "$(field "$a" checks)" = pass ]'
+check "the item records branch, base, worktree, task, timestamps" \
+    '[ "$(field "$a" base)" = main ] && [[ "$(field "$a" branch)" == queue/$a-item-a ]] && [ -d "$(field "$a" worktree)" ] &&
+     [ -n "$(field "$a" task)" ] && [ -n "$(field "$a" started)" ] && [ -n "$(field "$a" reported)" ] && [ -n "$(field "$a" checked)" ]'
+check "review shows behind main by N" '[ "$(field "$a" behind_text)" = "behind main by 0" ]'
+check "the report is kept with the item" 'ctl queue show "$a" | jq -r .report | grep -q "Round 1"'
+pane_a=$(worker_pane "$a")
+check "workers are sandboxed by default" '[ "$(ctl pane sandbox-info "$pane_a" | jq -r .sandboxed)" = true ]'
+check "workers open in the Queue · <repo> tab" \
+    'ctl pane list | jq -e --arg p "$pane_a" ".result.panes[] | select(.pane_id == \$p)" >/dev/null &&
+     [ -n "$(ctl queue status | jq -r ".anchor_pane // empty")" ]'
+
+# --- send back, accept with worktree cleanup ---------------------------------------
+ctl queue send-back "$a" "Add one more line, please." >/dev/null
+check "send back: review → running" '[ "$(field "$a" state)" = running ] || [ "$(field "$a" state)" = checking ]'
+check "send back reaches the same worker, which reports again" \
+    'wait_state "$a" review && ctl queue show "$a" | jq -r .report | grep -q "Round 2"'
+wt_a=$(field "$a" worktree)
+ctl queue accept "$a" >/dev/null
+check "accept: review → done" '[ "$(field "$a" state)" = done ]'
+sleep 3
+check "accept removes a clean worktree, keeps the branch" \
+    '[ ! -d "$wt_a" ] && git -C "$testbed" rev-parse -q --verify "refs/heads/$(field "$a" branch)" >/dev/null &&
+     [[ "$(field "$a" worktree_note)" == removed* ]]'
+check "accept closes the worker's pane" '! ctl pane list | jq -e --arg p "$pane_a" ".result.panes[] | select(.pane_id == \$p)" >/dev/null'
+
+# --- failing checks -------------------------------------------------------------------
+f=$(add "Fails once, then fixes it." --title "Fail once" --worker "$fake fail-once $ctl_bin" --ready)
+g=$(add "Always fails." --title "Fail always" --worker "$fake fail-always $ctl_bin" --ready)
+check "failing checks go back to the worker once, then pass" \
+    'wait_state "$f" review && [ "$(field "$f" checks)" = pass ] && [ "$(field "$f" auto_rounds)" = 1 ]'
+check "failing twice: review, marked failing" \
+    'wait_state "$g" review && [ "$(field "$g" checks)" = fail ] && [ "$(field "$g" reason)" = "checks failed" ] &&
+     [[ "$(field "$g" checks_detail)" == *tests* ]]'
+wt_g=$(field "$g" worktree)
+ctl queue drop "$g" --remove-worktree >/dev/null
+sleep 3
+check "drop --remove-worktree removes even a failing worktree" '[ "$(field "$g" state)" = dropped ] && [ ! -d "$wt_g" ]'
+wt_f=$(field "$f" worktree)
+touch "$wt_f/untracked-leftover"
+ctl queue accept "$f" >/dev/null
+sleep 3
+check "accept leaves a dirty worktree in place and says why" \
+    '[ -d "$wt_f" ] && [[ "$(field "$f" worktree_note)" == *"uncommitted changes"* ]]'
+
+# --- a two-phase stack ------------------------------------------------------------------
+cat >"$scratch/plan.md" <<'EOF'
+---
+title: Two phases
+stack: true
+---
+## Phase one
+Write the first file.
+## Phase two
+Build on phase one.
+EOF
+stack_json=$(ctl queue add --file "$scratch/plan.md" --ready)
+s=$(jq -r .stack <<<"$stack_json")
+p1=$(jq -r '.items[0]' <<<"$stack_json")
+p2=$(jq -r '.items[1]' <<<"$stack_json")
+check "a stack plan adds a stack ($s) with one item per phase" \
+    '[ "$(field "$p1" stack)" = "$s" ] && [ "$(field "$p2" stack)" = "$s" ] && [ "$(ctl queue show "$p2" | jq -r ".after[0]")" = "$p1" ]'
+check "phase one runs; phase two waits for it to be accepted" \
+    'wait_state "$p1" review && [ "$(field "$p2" state)" = ready ] && [[ "$(field "$p2" waiting)" == *"accepted"* ]]'
+ctl queue accept "$p1" >/dev/null
+check "accepting phase one starts phase two on phase one's branch (stacking)" \
+    'wait_state "$p2" review && [ "$(field "$p2" base)" = "$(field "$p1" branch)" ]'
+check "phase two's brief carries phase one's handoff" \
+    'grep -q "### $p1: Phase one" "$(ctl task status "$(field "$p2" task)" | jq -r .file)"'
+
+# --- fix item ------------------------------------------------------------------------------
+fx=$(add "Fix a bug phase one left." --fix-of "$p1")
+check "a fix item joins the end of the stack as a draft" \
+    '[ "$(field "$fx" state)" = draft ] && [ "$(field "$fx" stack)" = "$s" ] && [ "$(ctl queue show "$fx" | jq -r ".after[0]")" = "$p2" ] &&
+     [ "$(field "$fx" fix_of)" = "$p1" ] && ctl queue show "$p1" | jq -e --arg f "$fx" ".fixes | index(\$f)" >/dev/null'
+
+# --- retry -----------------------------------------------------------------------------------
+old_branch=$(field "$p2" branch)
+ctl queue retry "$p2" >/dev/null
+check "retry: review → ready, then a fresh run on a new branch" \
+    'wait_state "$p2" review && [ "$(field "$p2" branch)" = "$old_branch-2" ] && [ "$(field "$p2" base)" = "$(field "$p1" branch)" ]'
+ctl queue drop "$s" >/dev/null
+check "drop a stack drops what isn't done" \
+    '[ "$(field "$p1" state)" = done ] && [ "$(field "$p2" state)" = dropped ] && [ "$(field "$fx" state)" = dropped ]'
+
+# --- blocked: a question and its answer; an early exit ----------------------------------------
+q=$(add "Ask first." --title "Asker" --worker "$fake ask $ctl_bin" --ready)
+check "a worker's question blocks the item" 'wait_state "$q" blocked && [[ "$(field "$q" reason)" == *README* ]]'
+ctl send "$(worker_pane "$q")" "No, leave the README alone." >/dev/null
+check "the answer unblocks it, and it goes on to review" 'wait_state "$q" review'
+x=$(add "Exits early." --title "Quitter" --worker "$fake exit $ctl_bin" --ready)
+check "a worker that exits goes to review with the reason" \
+    'wait_state "$x" review && [[ "$(field "$x" reason)" == *"exited (code 3)"* ]]'
+check "send back to an ended worker is refused (retry instead)" '! ctl queue send-back "$x" "more" >/dev/null 2>&1'
+ctl queue drop "$q" >/dev/null
+ctl queue drop "$x" >/dev/null
+
+# --- sandbox: false; agent panes only add drafts -------------------------------------------
+cat >"$scratch/open.md" <<'EOF'
+---
+title: Unsandboxed
+sandbox: false
+---
+Runs outside the sandbox.
+EOF
+u=$(ctl queue add --file "$scratch/open.md" --ready | jq -r .id)
+wait_state "$u" review >/dev/null
+check "sandbox: false runs the worker unsandboxed" '[ "$(ctl pane sandbox-info "$(worker_pane "$u")" | jq -r .sandboxed)" = false ]'
+ctl queue drop "$u" >/dev/null
+anchor=$(ctl queue status | jq -r .anchor_pane)
+out=$testbed/.sandbox-out
+ctl pane split "$anchor" --sandbox --no-focus --cwd "$testbed" --exec sh -c \
+    "'$ctl_bin' queue add --ready 'From a sandboxed pane.' >'$out.json' 2>'$out.err'; echo \"start: \$('$ctl_bin' queue start 2>&1)\" >>'$out'; sleep 30" \
+    >/dev/null
+for _ in $(seq 1 40); do grep -q '^start:' "$out" 2>/dev/null && break; sleep 0.25; done
+sid=$(jq -r '.id // empty' <"$out.json" 2>/dev/null)
+check "a sandboxed pane's add --ready makes a draft, and says so" \
+    '[ -n "$sid" ] && [ "$(field "$sid" state)" = draft ] && grep -q "always are" "$out.err"'
+check "a sandboxed pane can't start the runner" 'grep -q "^start: Not from an agent" "$out"'
+
+ctl queue stop >/dev/null
+check "stop: the runner is off" '[ "$(ctl queue status | jq -r .running)" = false ]'
+
+echo
+echo "queue e2e: $passed passed, $failed failed"
+[ "$failed" -eq 0 ]

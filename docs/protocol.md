@@ -2212,3 +2212,65 @@ No control-socket action reads or ignores its warnings: they are for the
 person, and an agent could otherwise silence its own. Windows and `cortlandd`
 exchange them on the window control channel (`docs/cortlandd.md`, "Risky Change
 Alarm"). They're also not in `agent_list` or `agent_summary`.
+
+### 13.9 The queue (`queue_*`, experimental)
+
+The queue (`docs/queue.md`) is a per-repository backlog of specs, one
+Markdown file per item in `<repo>/.cortland/queue/<id>.md`, that `cortlandd`
+runs one task each. Every action fails with `"The queue is experimental and
+off: set [queue] enabled = true in config.toml"` unless that is set.
+
+**Which repository.** `cwd` (an absolute directory; `cortland-ctl` sends its
+own) names it, else the calling pane's directory; from the sandbox socket it
+is always the caller's workspace. A worktree's queue is its main checkout's,
+so `cwd` may be inside any worktree.
+
+**Who may do what.** From an agent's pane (the sandbox socket, a sandboxed
+pane, any task's worker, or a pane running an agent) only `queue_add`,
+`queue_list`, `queue_show` and `queue_status` work; `queue_add` there always
+makes drafts, whatever `ready` says, and replies with a `note` saying so.
+Everything else fails with `"Not from an agent's pane: …"`.
+
+**Items** come back as `{id, title, state, file, worker?, after?, after_mode?
+("checks"), stack?, done_when? (when not "verify"), order?, sandbox? (false),
+created, task?, worker_id?, branch?, base?, worktree?, started?, reported?,
+checks? ("pass" | "fail" | "none"), checked?, checks_detail?, reason?,
+finished?, worktree_note?, auto_rounds?, fixes?, fix_of?, behind?,
+behind_text? ("behind main by 3"), waiting? (why a ready item hasn't
+started)}`. States: `draft`, `ready`, `running`, `checking`, `review`,
+`blocked`, `stale`, `done`, `dropped`.
+
+| Action | Fields | Does |
+|---|---|---|
+| `queue_add` | `text` (a spec, or a whole item or stack-plan file, required), `title`, `after` (array of item ids), `after_mode` (`accept` \| `checks`), `worker` (command line), `done_when`, `ready` (bool), `fix_of` (item id) | A `stack: true` file becomes a stack: one item per `## ` section, each after the one before; replies `{stack, items, state, dir}`. Otherwise one item (a file's front matter is kept; only `draft` or `ready` states come in), replies `{id, state, file, stack?, after?}`. `ready` checks the ready rule (no checks in the repo needs a sentence `done_when`). `fix_of` makes a draft fix item at the end of the owner's stack (after its last item), or after the owner when it has none, and adds it to the owner's `fixes`. |
+| `queue_list` | `state`, `stack` | `{root, default_branch, items: [Item…], errors?}` in panel order (`order`, then `created`). |
+| `queue_show` | `id` | `{item}`: the Item plus `spec` (the body) and `report` (the worker's last report). |
+| `queue_ready` | `id` (item or stack) | draft → ready (a stack: each draft in it). Replies `{ready: [ids]}`. |
+| `queue_accept` | `id` | review → done: the worker's pane closes, its task is done, and its worktree is removed if it has no uncommitted or untracked changes (the branch stays); otherwise it's left and `worktree_note` says why. Never merges. |
+| `queue_send_back` | `id`, `text` (feedback) | review → running: `text` is typed into the same worker's pane (`<cortland from="you" kind="feedback">`). Fails when the worker has ended: retry instead. |
+| `queue_retry` | `id` | review \| blocked \| stale → ready: the pane closes, the task ends, a clean worktree is removed, and the next run starts on a fresh branch (`queue/<id>-<slug>-2`, …). Started items after it go stale. |
+| `queue_drop` | `id` (item or stack), `remove_worktree` (bool) | → dropped (a stack: everything in it not done). Closes the pane and ends the task; `remove_worktree` removes the worktree even with changes. Started items after it go stale. |
+| `queue_start` / `queue_stop` | | Turns this repository's runner on or off (off at first, and after a restart). Stopping starts nothing new; workers at work carry on. Replies as `queue_status`. |
+| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, why?, anchor_pane?}`. `why` says why nothing is starting. |
+
+**The runner** (in `cortlandd`) starts the first ready item, in panel
+order, whose dependencies are met and whose base can be decided, while
+fewer than `[queue] max_running` hold a slot (running, checking, blocked).
+It creates the branch `queue/<id>-<slug>` on the base (the default branch,
+or the one unmerged dependency's branch), a task whose `leadPane` is
+`queue:<repo root>` and whose request is the spec plus a handoff note per
+dependency, and starts the worker with `task_spawn` (`role` = the item id,
+`brief`, `worktree` = the branch, `sandbox` = the item's, default true),
+split from the one plain shell in the window's `Queue · <repo>` tab. It
+opens that tab with `new_tab` and two fields only it sends: `queue_pane_id`
+(the new pane's id) and `title`. With no window attached nothing starts, and
+`why` says so.
+
+For a task led by `queue:<root>` nothing is typed into a lead: `report` moves
+the item to checking and runs `verify_run` on the worker's pane (failures go
+back to the worker once, as `<cortland from="Cortland" kind="checks">`, then
+the item goes to review marked failing); `question` blocks it (an answer by
+`pane_message` to the worker unblocks it); the worker's exit puts it in
+review with the reason; agent state `ready` blocks it with "waiting on a
+prompt in pane N" until the agent works again. `task_ask` / `task_report`
+reply `delivered: true` with a `note`.

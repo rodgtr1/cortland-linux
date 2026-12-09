@@ -31,6 +31,7 @@
 #include "agentstate.h"
 #include "approvals.h"
 #include "automation.h"
+#include "daemonprotocol.h"
 #include "sessionrecall.h"
 #include "terminalview.h"
 #include "sandbox.h"
@@ -78,6 +79,20 @@ private slots:
     }
 
     // --- theme -------------------------------------------------------------------
+
+    // The window and cortlandd name the sandbox socket the same way, for any
+    // control socket name (a dev build's cortland-dev.sock as well).
+    void sandboxSocketPathMatchesDaemon() {
+        const QString saved = Automation::socketPath();
+        for (const QString& path : {QStringLiteral("/run/user/1000/cortland-qa.sock"),
+                                    QStringLiteral("/home/u/.config/cortland/cortland.sock")}) {
+            Automation::setSocketPath(path);
+            QCOMPARE(Automation::sandboxSocketPath(), cortlandd::sandboxControlSocketPath(path));
+        }
+        QCOMPARE(cortlandd::sandboxControlSocketPath(QStringLiteral("/x/cortland.sock")),
+                 QStringLiteral("/x/cortland-sandbox.sock"));
+        Automation::setSocketPath(saved);
+    }
 
     void themeFallsBack() {
         QTemporaryDir dir;

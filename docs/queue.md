@@ -187,31 +187,59 @@ any ──drop──▶ dropped
 
 ## The runner
 
-Lives in the window process for phases 1–4 (beside `Automation`), and moves
-to `cortlandd` in phase 5 so the queue keeps running with no window open.
+Lives in `cortlandd`, beside its tasks (`tools/daemon/daemonqueue.cpp`). Queue
+tasks are ordinary daemon tasks, so the runner was moved there from the
+window early (it was planned for phase 5): a second copy of the task system
+in the window would drift. It still needs a window to show workers in (see
+below), and the overnight window, prompt policy and summary stay in phase 5.
 
 - One runner per repository, started by `cortland-ctl queue start` or the
-  panel. It's off by default and stays off across restarts until phase 5.
-- **Concurrency:** `[queue] max_running = 2` (per repo). Capped by the
-  16-pane tab limit.
-- **Where workers live:** one tab per repo named `Queue · <repo>`, one pane
-  per running item, split automatically. You can click in and watch any time.
-  A worker's pane stays open through review so Send back reaches the same
-  session. It closes on accept, drop or retry.
-- **Cortland as lead:** the task's `leadPane` is the sentinel `queue:<repo>`
-  instead of a pane id. Mail "to the lead" goes to the runner:
-  - `report` → `checking`, run `verify` in the worker's worktree.
-  - `question` → `blocked`, question shown in the panel and the agent inbox,
-    plus a desktop notification. Your answer goes back with `send`.
-  - `exit` → `review` with the last lines of output.
+  panel. It's off by default, and off again whenever `cortlandd` restarts.
+  Stopping starts nothing new; workers already at work carry on.
+- **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
+  checking and blocked items. Capped by the 16-pane tab limit.
+- **Where workers live:** one tab per repo named `Queue · <repo>`, opened in
+  the background with one plain shell (the anchor) that workers are split
+  from, one pane per running item. You can click in and watch any time. A
+  worker's pane stays open through review so Send back reaches the same
+  session. It closes on accept, drop or retry. With no window attached,
+  nothing starts and `queue status` says why (headless workers can come
+  later).
+- **Worker:** the item's `worker:` command, else `[queue] worker` (default
+  `claude`), started with `task_spawn` and Cortland's brief. The task's
+  request is the spec verbatim plus a handoff note per dependency (its id,
+  title, branch, spec file and report); the report is kept in
+  `.cortland/queue/reports/<id>.md` because a sandboxed worker can't read the
+  main checkout. The worker's role is the item id.
+- **Cortland as lead:** the task's `leadPane` is the sentinel
+  `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
+  runner instead of into a pane:
+  - `report` → `checking`, then `verify_run` on the worker's pane (the same
+    checks a window runs for task workers, forwarded to the window as
+    today). Pass → `review`; fail → the failure goes back to the worker once
+    and the item returns to `running`; failing again → `review` marked
+    failing. A repo with no checks goes to `review` with `checks: none`.
+  - `question` → `blocked`, with the question as the reason. Your answer goes
+    back with `cortland-ctl send <pane> …`, which unblocks it. (The panel,
+    inbox and notification are phase 4.)
+  - `exit` → `review` with the exit code as the reason.
   - `agent_state ready` (stuck at an approval prompt) → `blocked`, with
-    "waiting on a prompt in pane N".
+    "waiting on a prompt in pane N", until the agent works again.
 - **Picking the next item:** the first ready item, in panel order, whose
   dependencies are met and whose base can be decided. Dragging to reorder
   writes an `order:` field. No priority system in v1.
-- **Worktree:** branch `queue/<id>-<slug>` from its base (see Dependencies),
-  created through the same path as `pane_split --worktree`, so sandbox rules
-  apply unchanged.
+- **Worktree:** branch `queue/<id>-<slug>` created on its base (see
+  Dependencies), then opened through the same path as `pane_split
+  --worktree`, so sandbox rules apply unchanged. A retried item gets a fresh
+  branch (`…-2`, `…-3`); the old one stays.
+- **Ending a run:** accept, retry and drop close the pane and finish the
+  task. Accept and retry remove the worktree folder if it's clean and leave
+  it (noted in `worktree_note`) if not; drop removes it only with
+  `--remove-worktree`. Branches always stay.
+- **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
+  `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
+  `reason`, `finished` and `worktree_note`. `queue show` and `queue list`
+  add "behind main by N" from git.
 
 ## cortland-ctl
 
@@ -325,6 +353,24 @@ CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland
 
 The dev build gets its own socket and daemon, so the installed Cortland is
 untouched. Point it at a throwaway repo with a `.cortland/verify.toml` first.
+
+Cortland reads `$HOME/.config/cortland/config.toml` (not `$XDG_CONFIG_HOME`),
+so `[queue] enabled = true` there turns the queue on for the installed app's
+cortlandd too, once it has this code. For a fully separate run, give the dev
+build its own `HOME`, as the end-to-end script does:
+
+```sh
+tests/queue_e2e.sh            # ~/Repos/queue-testbed by default
+```
+
+It starts the dev build offscreen on `$XDG_RUNTIME_DIR/cortland-qa.sock` with
+a scratch `HOME` and config (`[queue] enabled`, fake workers from
+`tests/fixtures/fake-queue-worker.sh`), runs every runner path (add, ready,
+start, report → checks → review, the automatic round, send back, accept with
+worktree cleanup, a two-phase stack, a fix item, retry, drop, a question and
+its answer, an early exit, `sandbox: false`, a sandboxed pane's add), prints a
+line per step and a summary, then stops the app and its cortlandd and puts the
+testbed back on a clean `main`.
 
 ## How it will be used first
 

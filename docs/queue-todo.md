@@ -28,19 +28,20 @@ starts.
 
 ## 2. Runner and CLI
 
-- [ ] Protocol: `queue_add/list/show/ready/accept/send_back/retry/drop/start/stop/status` in `docs/protocol.md`.
-- [ ] `automation.cpp`: handlers; agent (restricted) panes can only add drafts and can't ready/accept/send back.
-- [ ] `cortland-ctl queue …` subcommands, including `--file` for stacks and `--fix-of`.
-- [ ] Runner per repo in the window process: start/stop, `max_running`, off by default.
-- [ ] Cortland-as-lead: `leadPane = queue:<repo>`; route report/question/exit/agent_state to the runner.
-- [ ] Spawn: create the worktree on the decided base, open it in the `Queue · <repo>` tab, start the worker with a brief that includes the handoff notes for its dependencies.
-- [ ] On report: `checking`, run verify in the worktree, then `review`, or send the failure back once.
-- [ ] Send back: feedback to the same worker pane, state back to running.
-- [ ] Accept / retry / drop, with the pane closing rules; `--remove-worktree`.
-- [ ] On accept, remove the worktree folder if it's clean (branch kept); a dirty one is left and noted in the item.
-- [ ] Workers sandboxed by default; `sandbox: false` per item.
-- [ ] Review shows "behind main by N".
-- [ ] Record `branch`, `base`, `worktree`, timestamps, check results in the item file.
+- [x] Protocol: `queue_add/list/show/ready/accept/send_back/retry/drop/start/stop/status` in `docs/protocol.md`.
+- [x] Handlers (in `cortlandd`, `tools/daemon/daemonqueue.cpp`; `automation.cpp` only opens the queue's tab); agent (restricted) panes can only add drafts and can't ready/accept/send back.
+- [x] `cortland-ctl queue …` subcommands, including `--file` for stacks and `--fix-of`.
+- [x] Runner per repo (in `cortlandd`, beside its tasks; see queue.md "The runner"): start/stop, `max_running`, off by default.
+- [x] Cortland-as-lead: `leadPane = queue:<repo>`; route report/question/exit/agent_state to the runner.
+- [x] Spawn: create the worktree on the decided base, open it in the `Queue · <repo>` tab, start the worker with a brief that includes the handoff notes for its dependencies.
+- [x] On report: `checking`, run verify in the worktree, then `review`, or send the failure back once.
+- [x] Send back: feedback to the same worker pane, state back to running.
+- [x] Accept / retry / drop, with the pane closing rules; `--remove-worktree`.
+- [x] On accept, remove the worktree folder if it's clean (branch kept); a dirty one is left and noted in the item.
+- [x] Workers sandboxed by default; `sandbox: false` per item.
+- [x] Review shows "behind main by N".
+- [x] Record `branch`, `base`, `worktree`, timestamps, check results in the item file.
+- [x] End-to-end script: `tests/queue_e2e.sh` (dev build, own socket, `~/Repos/queue-testbed`, fake workers in `tests/fixtures/fake-queue-worker.sh`).
 - [ ] Dogfood: queue a real small Cortland fix and a 2-phase stack from the terminal.
 
 ## 3. Panel

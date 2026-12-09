@@ -1932,6 +1932,12 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (exec.size() > 32768) return invalid();
         if (!exec.isEmpty()) options["command"] = exec;
         if (r.value("raise").toBool() && !restricted) options["raise"] = true;
+        // The queue's tab (docs/queue.md): cortlandd names its one pane, so it
+        // can split workers from it, and the tab; it opens in the background.
+        if (!restricted && isUuid(r.value("queue_pane_id").toString())) {
+            options["queuePaneId"] = r.value("queue_pane_id").toString().toLower();
+            options["title"] = r.value("title").toString().left(80);
+        }
         emit newTabRequested(cwd, options);
         return c->reply(ok());
     }

@@ -2522,6 +2522,15 @@ ApplicationWindow {
         // cortland-ctl open-diff: read the file in the person's editor.
         function onOpenFileRequested(path) { win.openInEditor(path) }
         function onNewTabRequested(cwd, options) {
+            // The queue's tab: one plain shell its workers split from, named
+            // and with the pane id cortlandd chose, left in the background.
+            if (options.queuePaneId) {
+                const panes = {}
+                panes[options.queuePaneId] = { cwd: cwd || "", command: "", sandbox: { sandbox: false } }
+                win.openTab({ tree: paneLayout.leaf(options.queuePaneId), activePane: options.queuePaneId,
+                              title: options.title || "", panes: panes }, cwd, "", false)
+                return
+            }
             win.openTab(null, cwd || win.expandHome(config.defaultCwd), options.command || "", undefined, options)
             // A second launch of Cortland (main.cpp) opens its tab here.
             if (options.raise) desktop.raise(win)

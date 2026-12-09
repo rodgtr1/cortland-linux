@@ -379,6 +379,8 @@ void DaemonServer::flushOutbox(const QString& paneId) {
 void DaemonServer::workerEvent(const QString& childId, QJsonObject event) {
     const QString lead = m_parentOf.value(childId);
     if (lead.isEmpty()) return;
+    // A queue item's worker: the runner is its lead (daemonqueue.cpp).
+    if (queueWorkerEvent(childId, event)) return;
     event[QStringLiteral("pane_id")] = childId;
     event[QStringLiteral("name")] = senderLabel(childId);
     taskboard::Worker* worker = nullptr;
@@ -560,9 +562,13 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         if (w.part.isEmpty()) w.part = w.command;
 
+        // The queue leads with no pane of its own: its workers split from the
+        // pane it names (one in its "Queue · <repo>" tab).
+        const QString source =
+            isQueueLead(task->leadPane) ? r.value(QStringLiteral("anchor_pane")).toString() : task->leadPane;
         QJsonObject split{
             {QStringLiteral("action"), QStringLiteral("pane_split")},
-            {QStringLiteral("pane_id"), task->leadPane},
+            {QStringLiteral("pane_id"), source},
             {QStringLiteral("direction"), r.value(QStringLiteral("direction")).toString(QStringLiteral("right"))},
             {QStringLiteral("focus"), false},
             {QStringLiteral("report"), true},
@@ -588,7 +594,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
 
         task->workers << w;
         saveTask(*task);
-        handleSplitOrSpawn(conn, split, task->leadPane, task->id + QLatin1Char(' ') + w.id, callerPane, callerSession);
+        handleSplitOrSpawn(conn, split, source, task->id + QLatin1Char(' ') + w.id, callerPane, callerSession);
         return;
     }
 
@@ -619,6 +625,11 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             m_verify->releaseHeld(caller);
         }
         QJsonObject result{{QStringLiteral("task"), t->id}, {QStringLiteral("delivered"), delivered}};
+        if (isQueueLead(t->leadPane)) {
+            result[QStringLiteral("delivered")] = true;
+            result[QStringLiteral("note")] = ask ? QStringLiteral("Cortland's queue has your question; the answer arrives in your input")
+                                                 : QStringLiteral("Cortland's queue has your report and runs the checks");
+        }
         if (queued) {
             result[QStringLiteral("queued")] = true;
             result[QStringLiteral("note")] =
@@ -808,6 +819,7 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
         workerEvent(sender, {{QStringLiteral("type"), QStringLiteral("message")}});
     }
+    queueMessaged(paneId);  // a blocked queue item's answer
     QJsonObject result{{QStringLiteral("from"), label}};
     if (queued) {
         // Not typed into a shell or a non-agent program: kept until an agent runs there.

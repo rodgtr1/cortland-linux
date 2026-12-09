@@ -348,6 +348,9 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     resolveStatusWaiters(sessionId, state, false);
 
     feedTurn(s);
+    // A queue worker stopped at a prompt (or went back to work): its runner hears.
+    if (!s->exited && isQueueLead(m_parentOf.value(pid)))
+        queueWorkerEvent(pid, {{QStringLiteral("type"), QStringLiteral("agent_state")}, {QStringLiteral("state"), state}});
 
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("agent_state")},
                     {QStringLiteral("sessionId"), sessionId},
@@ -1280,6 +1283,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     const bool restricted = conn->restricted();
     const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
+                             action.startsWith(QLatin1String("queue_")) ||
                              action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
                              action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve") ||
                              action == QLatin1String("verify_run");
@@ -1752,6 +1756,18 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (action.startsWith(QLatin1String("task_"))) {
         handleTask(conn, action, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    // The queue (docs/queue.md, daemonqueue.cpp).
+    static const QSet<QString> kQueueActions = {
+        QStringLiteral("queue_add"),   QStringLiteral("queue_list"),      QStringLiteral("queue_show"),
+        QStringLiteral("queue_ready"), QStringLiteral("queue_accept"),    QStringLiteral("queue_send_back"),
+        QStringLiteral("queue_retry"), QStringLiteral("queue_drop"),      QStringLiteral("queue_start"),
+        QStringLiteral("queue_stop"),  QStringLiteral("queue_status"),
+    };
+    if (kQueueActions.contains(action)) {
+        handleQueue(conn, action, req, callerPaneId, callerSession);
         return;
     }
 

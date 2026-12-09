@@ -40,6 +40,7 @@ HEADERS += \
     ../../src/searchcore.h \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
+    ../../src/queue.h \
     ../../src/textdiff.h \
     ../../src/turncoordinator.h \
     ../../src/turnsnapshots.h \
@@ -54,6 +55,7 @@ SOURCES += \
     daemonserver.cpp \
     daemoncontrol.cpp \
     daemontasks.cpp \
+    daemonqueue.cpp \
     daemonchecks.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
@@ -78,6 +80,7 @@ SOURCES += \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
+    ../../src/queue.cpp \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \
     ../../src/turnsnapshots.cpp \

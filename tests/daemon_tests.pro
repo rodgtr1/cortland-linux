@@ -52,6 +52,7 @@ HEADERS += \
     ../src/singleinstance.h \
     ../src/sshhosts.h \
     ../src/taskboard.h \
+    ../src/queue.h \
     ../src/textdiff.h \
     ../src/turncoordinator.h \
     ../src/turnsnapshots.h \
@@ -102,6 +103,7 @@ SOURCES += \
     ../src/singleinstance.cpp \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
+    ../src/queue.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
     ../src/turnsnapshots.cpp \
@@ -111,6 +113,7 @@ SOURCES += \
     ../tools/daemon/daemonserver.cpp \
     ../tools/daemon/daemoncontrol.cpp \
     ../tools/daemon/daemontasks.cpp \
+    ../tools/daemon/daemonqueue.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \

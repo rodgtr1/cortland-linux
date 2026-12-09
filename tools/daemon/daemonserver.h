@@ -2,6 +2,7 @@
 
 #include "daemonprotocol.h"
 #include "panenames.h"
+#include "queue.h"
 #include "streamscanner.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
@@ -394,6 +395,44 @@ private:
     void setTabLayout(const QString& tabId, const QJsonObject& layout, qint64 atMs = 0);
     void forgetSessionInTabLayouts(const QString& sessionId);
     QJsonArray tabLayoutsJson() const;
+
+    // The queue's runner (docs/queue.md, daemonqueue.cpp): one per repository,
+    // off until queue_start, only with [queue] enabled. Cortland leads each
+    // item's task: its leadPane is "queue:<repo root>", and what a worker
+    // sends its lead comes here instead of into a pane.
+    struct QueueRunner {
+        QString root;
+        bool on = false;
+        QString anchorPane;  // the idle shell in "Queue · <repo>" workers split from
+        bool openingAnchor = false;
+        QList<std::function<void(const QString& paneId, const QString& error)>> anchorWaiters;
+        QString why;  // why nothing is starting, for queue_status
+        bool ticking = false;
+        bool tickAgain = false;
+        QSet<QString> starting;  // items being started (worktree, task, pane)
+        QSet<QString> checking;  // items whose checks are running
+    };
+    static bool isQueueLead(const QString& leadPane);
+    static QString queueRootOf(const QString& leadPane);
+    void handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
+                     const DaemonSession* callerSession);
+    void queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root, bool agent);
+    // Mail and events for a queue lead; true when `childId` reports to one.
+    bool queueWorkerEvent(const QString& childId, const QJsonObject& event);
+    // A message reached a worker pane: a blocked item's answer.
+    void queueMessaged(const QString& paneId);
+    void queueTick(const QString& root);
+    void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
+                    const QStringList& handoffReports);
+    void queueRunChecks(const QString& root, const QString& id);
+    void queueEnsureAnchor(const QString& root, std::function<void(const QString& paneId, const QString& error)> done);
+    // Ends an item's run: closes its pane, finishes its task, and removes the
+    // worktree (`force`: even with changes; else only a clean one, noting why
+    // not in the item). Saves the item.
+    void queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force);
+    // Items started on `id`'s work go stale (it was retried or dropped).
+    void queueMarkStale(const QString& root, const QString& id);
+    QHash<QString, QueueRunner> m_queues;
 
     // Checks for sessions with no pane (daemonchecks.cpp): the project's
     // commands after a turn that changed files, as a window runs them for its
