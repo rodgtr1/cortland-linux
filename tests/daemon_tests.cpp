@@ -3803,6 +3803,117 @@ private slots:
         leadPty.closeSession();
     }
 
+    // A headless worker at Claude's folder-trust prompt, before any hook: it
+    // shows as ready, mail waits rather than answer the prompt (whose default
+    // exits), Enter puts it back to idle with the mail still held, and a hook
+    // delivers it. `report` says it was sent. `task done` ends the worker even
+    // while the Agents inbox's view is attached to it.
+    void headlessWorkerAtTheTrustPrompt() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-trust-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient win;
+        QList<QJsonObject> events;
+        connect(&win, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& ev) { events << ev; });
+        QVERIFY2(win.attach(sock, ctrl, false, 2000), qPrintable(win.lastError()));
+        auto cleanup = qScopeGuard([&] {
+            win.detach();
+            DaemonPty::killAllSessions(sock);
+        });
+        auto path = [&](const char* name) { return dir.filePath(QString::fromLatin1(name)); };
+        auto read = [&](const char* name) {
+            QFile f(path(name));
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        auto writeScript = [&](const char* name, const QByteArray& text) {
+            QFile f(path(name));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        const QByteArray d = dir.path().toUtf8(), ctl = ctlBin.toUtf8();
+        // The prompt as Claude draws it: cursor moves between the words.
+        writeScript("worker.sh",
+                    "printf 'Quick safety check\\r\\nIs\\033[4Gthis\\033[9Ga\\033[11Gproject\\033[19Gyou\\033[23Gcreated"
+                    "\\033[31Gor\\033[34Gone\\033[38Gyou\\033[42Gtrust?\\r\\n 1. Yes, I trust this folder\\r\\n 2. No, exit\\r\\n'\n"
+                    "'" + ctl + "' report 'hello lead' > '" + d + "/report.out' 2> '" + d + "/report.err'\n"
+                    "stty -echo\nexec cat >> '" + d + "/inbox.log'\n");
+        writeScript("lead.sh",
+                    "set -e\n"
+                    "TID=$('" + ctl + "' task new trust | sed -n 's/.*\"task\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n"
+                    "'" + ctl + "' task spawn \"$TID\" --headless --role w --no-brief -- /bin/sh '" + d + "/worker.sh' > '" + d + "/spawn.tmp'\n"
+                    "mv '" + d + "/spawn.tmp' '" + d + "/spawn.json'\n"
+                    "while [ ! -e '" + d + "/go' ]; do sleep 0.05; done\n"
+                    "'" + ctl + "' task done \"$TID\" --force > '" + d + "/done.json'\n"
+                    "sleep 60\n");
+        const QString leadPane = QStringLiteral("74747474-7474-4747-8747-747474747001");
+        DaemonPty lead;
+        lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadPane}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(lead.start(QStringLiteral("/bin/sh"), {path("lead.sh")}, dir.path(),
+                            {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrl, QStringLiteral("CORTLAND_PANE_ID=") + leadPane},
+                            80, 24, 0, 0),
+                 qPrintable(lead.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(path("spawn.json")), 10000);
+        const QString pane = QJsonDocument::fromJson(read("spawn.json").toUtf8()).object().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!pane.isEmpty());
+        auto ipc = [&](const QJsonObject& req) { return sendIpcSync(ctrl, req, 5000); };
+        auto stateOf = [&] {
+            const QJsonArray panes = ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray();
+            for (const QJsonValue& v : panes)
+                if (v.toObject().value(QStringLiteral("pane_id")).toString() == pane)
+                    return v.toObject().value(QStringLiteral("agent_status")).toString();
+            return QStringLiteral("gone");
+        };
+
+        // The report said it went (the lead runs no agent: queued, with a note).
+        QTRY_COMPARE_WITH_TIMEOUT(read("report.out"), QStringLiteral("Sent to the lead.\n"), 5000);
+        QVERIFY2(read("report.err").contains(QStringLiteral("queued")), qPrintable(read("report.err")));
+
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(), QStringLiteral("ready"), 5000);
+        const QJsonObject sent = ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                      {QStringLiteral("pane_id"), pane},
+                                      {QStringLiteral("text"), QStringLiteral("mail-for-the-worker")}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(sent).toJson()));
+        QVERIFY(sent.value(QStringLiteral("result")).toObject().value(QStringLiteral("queued")).toBool());
+        QTest::qWait(1500);
+        QVERIFY2(!read("inbox.log").contains(QStringLiteral("mail-for-the-worker")), qPrintable(read("inbox.log")));
+
+        // Answered: idle until the hooks report, the mail still held.
+        QVERIFY(ipc({{QStringLiteral("action"), QStringLiteral("pane_send_key")}, {QStringLiteral("pane_id"), pane},
+                     {QStringLiteral("key"), QStringLiteral("enter")}})
+                    .value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(), QStringLiteral("idle"), 3000);
+        QTest::qWait(1000);
+        QVERIFY(!read("inbox.log").contains(QStringLiteral("mail-for-the-worker")));
+        ipc({{QStringLiteral("action"), QStringLiteral("agent_status")}, {QStringLiteral("pane_id"), pane},
+             {QStringLiteral("status"), QStringLiteral("busy")}, {QStringLiteral("protocol_version"), 2}});
+        QTRY_VERIFY_WITH_TIMEOUT(read("inbox.log").contains(QStringLiteral("mail-for-the-worker")), 5000);
+
+        // The Agents inbox's view attaches (it keeps the worker headless).
+        QString sid;
+        for (const QJsonObject& ev : std::as_const(events))
+            if (ev.value(QStringLiteral("kind")).toString() == QLatin1String("session_opened") &&
+                ev.value(QStringLiteral("paneId")).toString() == pane)
+                sid = ev.value(QStringLiteral("sessionId")).toString();
+        QVERIFY(!sid.isEmpty());
+        DaemonPty view;
+        view.setWindowToken(win.windowToken());
+        view.setKeepHeadless(true);
+        QVERIFY2(view.attach(sid, 80, 24, 0, 0), qPrintable(view.lastError()));
+        QTest::qWait(300);
+
+        writeScript("go", "");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(path("done.json")) && !read("done.json").isEmpty(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(), QStringLiteral("gone"), 5000);
+    }
+
     // task spawn --headless with a window attached: no pane is asked of the
     // window; ten workers run in cortlandd, each announced to the window and
     // listed in its snapshot with its state, and each still reports, reads

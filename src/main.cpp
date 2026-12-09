@@ -71,6 +71,7 @@
 #include "theme.h"
 #include "translator.h"
 #include "turncoordinator.h"
+#include "turnsnapshots.h"
 #include "worktrees.h"
 
 // One word, owner-only, replaced atomically; never through a symlink.
@@ -894,6 +895,12 @@ int main(int argc, char* argv[]) {
         [isRemote] { return isRemote; },
         [] { return Sandbox::bwrapPath(); },
         [&automation](const QString& paneId) { return automation.workerAtWork(paneId); },
+        false,
+        {},
+        [](const QString& root) {
+            const auto tree = turns::SnapshotService().writeWorkingTree(root);
+            return tree.ok() ? *tree : QString();
+        },
     });
     QObject::connect(&config, &Config::changed, &verifyModel, &VerifyModel::reloadAll);
     if (!isRemote) {
