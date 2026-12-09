@@ -47,12 +47,12 @@ Rectangle {
         }
     ]
 
-    // The queue's icon (experimental): stations on a line with a spur.
+    // The queue's icon (experimental): a checklist, the first item done.
     readonly property var queuePanel: ({
         id: "queue", tip: qsTr("Queue"), box: 24,
-        d: "M7.2 8a2.2 2.2 0 1 1-4.4 0a2.2 2.2 0 1 1 4.4 0zM14.2 8a2.2 2.2 0 1 1-4.4 0a2.2 2.2 0 1 1 4.4 0z"
-           + "M21.2 8a2.2 2.2 0 1 1-4.4 0a2.2 2.2 0 1 1 4.4 0zM7.2 8h2.6M14.2 8h2.6M12 10.2v3.3a3 3 0 0 0 3 3h1.8"
-           + "M21.2 16.5a2.2 2.2 0 1 1-4.4 0a2.2 2.2 0 1 1 4.4 0z"
+        d: "M3.5 6l1.5 1.5 3-3M11 6h9.5"
+           + "M7 12a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0zM11 12h9.5"
+           + "M7 18a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0zM11 18h9.5"
     })
     readonly property var shownPanels: config.queueEnabled ? panels.concat([queuePanel]) : panels
 

@@ -1140,7 +1140,7 @@ ApplicationWindow {
             handoff: '<path d="M4 12h12M12 6l6 6-6 6"/><path d="M20 5v14"/>',
             gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>',
             config: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
-            queue: '<circle cx="5" cy="8" r="2.2"/><circle cx="12" cy="8" r="2.2"/><circle cx="19" cy="8" r="2.2"/><path d="M7.2 8h2.6M14.2 8h2.6M12 10.2v3.3a3 3 0 0 0 3 3h1.8"/><circle cx="19" cy="16.5" r="2.2"/>'
+            queue: '<path d="M3.5 6l1.5 1.5 3-3M11 6h9.5M11 12h9.5M11 18h9.5"/><circle cx="5.5" cy="12" r="1.5"/><circle cx="5.5" cy="18" r="1.5"/>'
         }
         const list = [
             { title: qsTr("New Tab"), shortcut: "Ctrl+Shift+T", icon: icon.plus, run: () => win.newTab() },
