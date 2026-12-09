@@ -1015,10 +1015,6 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
         complete(*r);
         return;
     }
-    r->lastPass.reset();
-    const auto waiters = std::exchange(r->startWaiters, {});
-    for (const auto& w : waiters)
-        w({{QStringLiteral("ok"), true}, {QStringLiteral("root"), root}, {QStringLiteral("status"), "running"}});
     startNext(root);
 }
 
@@ -1035,8 +1031,15 @@ void VerifyModel::startNext(const QString& root) {
     if (!r || !r->run) return;
     Run* run = r->run.get();
     if (run->process || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
-    // Commands run from here: what passed before may not hold any more.
-    if (run->index < 0) r->lastPass.reset();
+    if (run->index < 0) {
+        // Commands run from here: what passed before may not hold any more,
+        // and verify without --wait has its answer.
+        r->lastPass.reset();
+        const auto waiters = std::exchange(r->startWaiters, {});
+        for (const auto& w : waiters)
+            w({{QStringLiteral("ok"), true}, {QStringLiteral("root"), root}, {QStringLiteral("status"), "running"}});
+        if (r->run.get() != run) return;  // a waiter started something else
+    }
     const int index = run->index + 1;
     if (index >= run->commands.size()) {
         complete(*r);

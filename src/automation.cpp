@@ -968,7 +968,11 @@ bool Automation::acceptsMessages(TerminalView* v) const {
 
 // Mail is typed into the pane: only into an agent, never a shell or a
 // program such as python or psql that would run it line by line.
-bool Automation::runsAgent(TerminalView* v) const { return acceptsMessages(v) && v->agentState() != "idle"; }
+// Ready with no hook to say so is a prompt on screen (the folder-trust one's
+// default exits): mail waits rather than answer it.
+bool Automation::runsAgent(TerminalView* v) const {
+    return acceptsMessages(v) && v->agentState() != "idle" && !v->agent()->heuristicReady();
+}
 
 void Automation::deliver(const QString& paneId, const QString& envelope) {
     m_outbox[paneId] << envelope;
