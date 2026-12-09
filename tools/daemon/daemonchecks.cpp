@@ -12,6 +12,7 @@
 #include "ptyprocess.h"
 #include "sandbox.h"
 #include "turncoordinator.h"
+#include "turnsnapshots.h"
 #include "verify.h"
 #include "worktrees.h"
 
@@ -63,6 +64,10 @@ void DaemonServer::initChecks() {
     // What its sessions run in (spawnHeadlessSession): a window's, whose PATH
     // has the person's tools, when one has attached.
     env.commandEnvironment = [this] { return m_windowEnv; };
+    env.fingerprint = [](const QString& root) {
+        const auto tree = turns::SnapshotService().writeWorkingTree(root);
+        return tree.ok() ? *tree : QString();
+    };
     m_verify->setEnvironment(env);
 
     connect(m_turns, &TurnCoordinator::turnFinishedWithChanges, this,
@@ -235,6 +240,7 @@ void DaemonServer::runChecksFor(IpcConnection* connection, const DaemonSession* 
                         {QStringLiteral("output_tail"), m.value(QStringLiteral("outputTail")).toString()}};
                 }
                 out[QStringLiteral("checks")] = checks;
+                if (result.value(QStringLiteral("reused")).toBool()) out[QStringLiteral("reused")] = true;
                 out[QStringLiteral("passed")] = result.value(QStringLiteral("passed")).toInt();
                 out[QStringLiteral("failed")] = result.value(QStringLiteral("failed")).toInt();
             }

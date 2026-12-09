@@ -239,6 +239,12 @@ public:
         // The environment commands run in ("KEY=VALUE"); this process's when
         // unset or empty.
         std::function<QStringList()> commandEnvironment = {};
+        // The working tree's fingerprint: a git tree id of every file as it is
+        // now, the real index untouched; empty when it can't be had. Called
+        // off the GUI thread when a run starts. A run whose fingerprint and
+        // commands match the last run that passed reuses its results instead
+        // of running anything. Unset: every run runs.
+        std::function<QString(const QString& root)> fingerprint = {};
     };
 
     explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
@@ -301,8 +307,10 @@ public:
     // the pane's held checks once it has reported, unless a run since covers them.
     void releaseHeld(const QString& paneId);
 
-    // cortland-ctl verify: runs the checks for the pane's root. `done` gets
-    // {ok, error} at once without `wait`, or the results when the run ends.
+    // cortland-ctl verify: runs the checks for the pane's root (or joins the
+    // run in progress). `done` gets {ok, error}, or without `wait` "running"
+    // once the commands start; with `wait`, or when the last passing run's
+    // results are reused (`reused`), the results.
     void runForPane(const QString& paneId, bool wait, std::function<void(const QVariantMap& result)> done);
 
     // The pane is gone: its run is stopped, its process group killed (unless
@@ -379,12 +387,27 @@ private:
         QString note;
         std::unique_ptr<Run> run;
         QList<std::function<void(const QVariantMap&)>> waiters;
+        // cortland-ctl verify without --wait, until the run's fingerprint is
+        // known: then it gets "running", or the reused results.
+        QList<std::function<void(const QVariantMap&)>> startWaiters;
+        // The last run that passed, for reuse while nothing has changed. Set
+        // when a run passes; dropped when commands start running.
+        struct LastPass {
+            QString tree;
+            QList<verify::Command> commands;
+            QList<verify::CheckResult> checks;
+            int timeoutSeconds = verify::kDefaultTimeoutSeconds;
+        };
+        std::optional<LastPass> lastPass;
+        bool reused = false;  // the checks shown are the last pass's, run again for nothing
     };
 
     Root& load(const QString& root);
     bool start(Root& r, const QString& paneId, Trigger trigger, QString* error = nullptr);
     void cancel(Root& r);
     void startNext(const QString& root);
+    // The run's fingerprint is known: reuse the last pass, or run the commands.
+    void fingerprinted(const QString& root, quint64 runId, const QString& tree);
     void finishCommand(const QString& root, int index, verify::State state, int exitCode);
     void complete(Root& r);
     void completeHeadless(Root& r, bool failed);
@@ -415,6 +438,7 @@ private:
     QHash<QString, Root*> m_roots;
     QHash<QString, QString> m_held;    // roots with checks to run, by the pane they wait for
     QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
+    quint64 m_nextRunId = 0;
     QSet<QString> m_failedPanes;
     struct PaneResult {
         bool passed = false;

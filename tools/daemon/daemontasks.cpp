@@ -742,6 +742,12 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         for (const taskboard::Worker& w : task->workers) {
             DaemonSession* s = findSessionByPaneId(w.paneId);
             if (!s) continue;
+            // A headless worker has no pane to close, even while the Agents
+            // inbox shows it (that view attaches a client): end it here.
+            if (s->paneless) {
+                destroySession(s->id, true);
+                continue;
+            }
             if (DaemonClient* targetWin = windowForSession(s)) {
                 targetWin->sendJson(FrameType::StateEvent, {{QStringLiteral("kind"), QStringLiteral("close_pane")},
                                                             {QStringLiteral("paneId"), w.paneId}});

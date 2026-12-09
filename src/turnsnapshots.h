@@ -183,12 +183,15 @@ public:
     git::Result<std::optional<QString>> rewindUndoCommit(const QString& root) const;
     // Deletes the oldest snapshot refs beyond kRetainedCount.
     git::VoidResult prune(const QString& root);
+    // The working tree as a git tree id, written through a copy of the index
+    // (the real one is untouched), skip-worktree and assume-unchanged files as
+    // they are on disk. Also the checks' fingerprint (VerifyModel).
+    git::Result<QString> writeWorkingTree(const QString& root) const;
 
 private:
     git::ProcessResult runGit(const QString& root, const QStringList& args, const QMap<QString, QString>& env = {}) const;
     git::Result<QString> gitOut(const QString& root, const QStringList& args, const QMap<QString, QString>& env = {},
                              bool trimmed = true) const;
-    git::Result<QString> writeWorkingTree(const QString& root) const;
     git::Result<QString> currentHead(const QString& root) const;
     git::Result<QSet<QString>> restoreWorkingTree(const QList<Change>& changes, const QString& commit,
                                                   const QString& root) const;

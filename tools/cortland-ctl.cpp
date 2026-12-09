@@ -714,6 +714,18 @@ int main(int argc, char** argv) {
     } else if (a0 == "worktree" && a1 == "prune") {
         const QString text = result.value("text").toString();
         if (!text.isEmpty()) printLine(text);
+    } else if (a0 == "ask" || a0 == "report") {
+        // Say it went, so a worker doesn't send its report again.
+        const bool delivered = result.value("delivered").toBool();
+        const bool queued = result.value("queued").toBool();
+        if (delivered || queued) {
+            printLine(a0 == "ask" ? QStringLiteral("Sent to the lead. The answer arrives in your input.")
+                                  : QStringLiteral("Sent to the lead."));
+            if (queued) warn(result.value("note").toString());
+        } else {
+            printLine(QStringLiteral("Saved in the task file."));
+            warn(QStringLiteral("The lead's pane is gone: the message is only in the task file"));
+        }
     } else if (a0 == "verify") {
         printJson(result);
         if (result.value("failed").toInt() > 0) return 1;

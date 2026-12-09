@@ -1994,6 +1994,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                           {"output_tail", m.value("outputTail").toString()}};
                 }
                 out["checks"] = checks;
+                if (result.value("reused").toBool()) out["reused"] = true;
                 out["passed"] = result.value("passed").toInt();
                 out["failed"] = result.value("failed").toInt();
             }

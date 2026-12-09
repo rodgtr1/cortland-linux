@@ -5494,6 +5494,103 @@ max_auto_rounds = 3
         QVERIFY(rig.state_().value("note").toString().contains("Opus"));
     }
 
+    // A run on the same files and commands as the last one that passed takes
+    // its results without running anything; Run checks, a change to a file
+    // (even one marked skip-worktree) or to the commands, and a failure since
+    // all make it run.
+    void verifyReusesTheLastPassForTheSameTree() {
+        VerifyRig rig;
+        QTemporaryDir scratch;
+        const QString log = scratch.filePath("log");
+        VerifyModel::Environment env;
+        env.globalTable = [&rig] { return rig.global; };
+        env.panes = [&rig] { return rig.panes; };
+        env.fingerprint = [](const QString& root) {
+            const auto tree = turns::SnapshotService().writeWorkingTree(root);
+            return tree.ok() ? *tree : QString();
+        };
+        rig.model->setEnvironment(env);
+        const QString passing = QString("echo run >> %1").arg(log);
+        rig.setCommands({passing});
+        auto runs = [&] {
+            QFile f(log);
+            return f.open(QIODevice::ReadOnly) ? int(f.readAll().count('\n')) : 0;
+        };
+        auto verify = [&](bool wait) {
+            QVariantMap out;
+            bool answered = false;
+            rig.model->runForPane("p1", wait, [&](const QVariantMap& m) {
+                out = m;
+                answered = true;
+            });
+            [&] { QVERIFY(QTest::qWaitFor([&] { return answered; }, 10000)); }();
+            return out;
+        };
+
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.turn();
+        QVERIFY(finished.wait(10000));
+        QCOMPARE(runs(), 1);
+        QVERIFY(!rig.state_().value("reused").toBool());
+
+        // Nothing changed: the last pass is the answer, with or without --wait.
+        QVariantMap r = verify(true);
+        QVERIFY(r.value("ok").toBool());
+        QVERIFY(r.value("reused").toBool());
+        QCOMPARE(r.value("passed").toInt(), 1);
+        r = verify(false);
+        QVERIFY(r.value("reused").toBool());
+        QCOMPARE(r.value("status").toString(), QString("done"));
+        QCOMPARE(runs(), 1);
+        // A turn with no change to the files reuses it too.
+        rig.turn();
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(rig.repo.path), 10000);
+        QCOMPARE(runs(), 1);
+
+        // Run checks always runs.
+        finished.clear();
+        QVERIFY(rig.model->run(rig.repo.path));
+        QVERIFY(finished.wait(10000));
+        QCOMPARE(runs(), 2);
+        QVERIFY(!rig.state_().value("reused").toBool());
+
+        // A changed file runs them; without --wait the answer is "running".
+        rig.repo.write("a.txt", "changed\n");
+        r = verify(false);
+        QCOMPARE(r.value("status").toString(), QString("running"));
+        QVERIFY(!r.contains("checks"));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(rig.repo.path), 10000);
+        QCOMPARE(runs(), 3);
+        QVERIFY(verify(true).value("reused").toBool());
+        QCOMPARE(runs(), 3);
+
+        // Committing them changes no file: still reused. A skip-worktree
+        // file's edit counts.
+        rig.repo.commitAll("changed");
+        rig.repo.git({"update-index", "--skip-worktree", "a.txt"});
+        QVERIFY(verify(true).value("reused").toBool());
+        QCOMPARE(runs(), 3);
+        rig.repo.write("a.txt", "hidden edit\n");
+        QVERIFY(!verify(true).value("reused").toBool());
+        QCOMPARE(runs(), 4);
+
+        // Other commands run.
+        rig.setCommands({passing, "true"});
+        rig.model->refresh(rig.repo.path);
+        QVERIFY(!verify(true).value("reused").toBool());
+        QCOMPARE(runs(), 5);
+
+        // A failure keeps nothing: the next run runs.
+        rig.setCommands({passing, "false"});
+        rig.model->refresh(rig.repo.path);
+        r = verify(true);
+        QCOMPARE(r.value("failed").toInt(), 1);
+        QCOMPARE(runs(), 6);
+        r = verify(true);
+        QVERIFY(!r.value("reused").toBool());
+        QCOMPARE(runs(), 7);
+    }
+
     void verifyTimeoutKillsTheWholeGroup() {
         VerifyRig rig;
         QTemporaryDir scratch;
