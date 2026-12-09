@@ -69,6 +69,17 @@ Build to the approved tracks mock: https://claude.ai/artifact/33Mqj3RX37fQ9bdjgn
 - [ ] Rate-limit detection pauses the runner, with the reason in the panel header; you resume.
 - [ ] `cortland-queue` skill: writing specs and stacks for planners; ask vs. fix item for workers.
 
+From dogfooding (2026-12-09): the runner control, prompts, and trust.
+
+- [ ] Replace the "Paused" / "Runner on" pill with a real button: "Start runner" when off, "Pause runner" when on, count beside it.
+- [ ] When the runner is off and items are ready: a line under the header, "Runner paused · N ready items won't start · Start".
+- [ ] Ready items say "Waiting for the runner" (track status and drawer) while it's paused, with a Start button in the drawer, so the narrow sidebar, where the drawer covers the header, still shows it.
+- [ ] Blocked on a prompt (not a question): the drawer says so, shows the prompt's text from the pane, and offers Go to pane instead of the answer box, which can't pick a menu option.
+- [ ] **Priority: no human gate at a worker's start.** Claude's folder-trust prompt stops every sandboxed queue worker: the sandbox gets a throwaway copy of ~/.claude.json (sandbox.cpp, claudeStateCopy), so "Yes, I trust" is lost and each new worktree asks again. Fix: before launching a queue worker, mark its worktree path trusted in that sandbox copy only (projects[<path>].hasTrustDialogAccepted), never in the real file. Then sweep for any other start-up gate (auth, first-run notices, permission mode) with a real worker, so a stack runs end to end with nobody there.
+- [ ] Git identity in the sandbox: workers can't see ~/.gitconfig, so commits fail with "Author identity unknown". Pass the host's user.name/user.email into the worker (GIT_AUTHOR_*/GIT_COMMITTER_* or a read-only gitconfig) so commits are the user's.
+- [ ] Worker brief: if a commit fails on identity, ask the lead; never invent an identity (a dogfood worker committed as "Claude" with the user's email).
+- [ ] The task file must be readable from the sandboxed worker (it lives in the main checkout): mount it read-only or copy it beside the worktree, as dependency reports are.
+
 ## 5. Unattended
 
 Lowest priority: first use is daytime queueing. May wait until that has proved itself.
