@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end run of the queue's runner and CLI (docs/queue.md, phase 2)
+# End-to-end run of the queue's runner and CLI (docs/queue.md, phases 2 and 3)
 # against the dev build, offscreen, on its own socket, with fake workers
 # (tests/fixtures/fake-queue-worker.sh) in a throwaway repository.
 #
@@ -233,6 +233,58 @@ check "a sandboxed pane can't start the runner" 'grep -q "^start: Not from an ag
 
 ctl queue stop >/dev/null
 check "stop: the runner is off" '[ "$(ctl queue status | jq -r .running)" = false ]'
+
+# --- phase 3: the folder watcher, the template, edits, reorder -----------------------------
+qdir=$testbed/.cortland/queue
+# Waits until the shell test $1 holds (10 s).
+wait_for() { local i; for i in $(seq 1 40); do eval "$1" && return 0; sleep 0.25; done; return 1; }
+id_titled() { ctl queue list | jq -r --arg t "$1" '[.[] | select(.title == $t)][0].id // empty'; }
+wait_titled() { wait_for '[ -n "$(id_titled "'"$1"'")" ]'; }
+
+printf 'Sort search results by date\n\nWhen no sort is given, newest first.\n' >"$qdir/sort-by-date.md"
+check "a dropped .md becomes a draft with an id, renamed to <id>.md" \
+    'wait_titled "Sort search results by date" && e=$(id_titled "Sort search results by date") &&
+     [ ! -e "$qdir/sort-by-date.md" ] && [ -f "$qdir/$e.md" ] && [ "$(field "$e" state)" = draft ]'
+e=$(id_titled "Sort search results by date")
+printf -- '---\ntitle: Dropped ready\nstate: ready\n---\nSays it is ready.\n' >"$qdir/ready-one.md"
+check "a dropped file that says ready stays ready (the repo has checks)" \
+    'wait_titled "Dropped ready" && [ "$(field "$(id_titled "Dropped ready")" state)" = ready ]'
+printf -- '---\ntitle: Dropped stack\nstack: true\n---\n## First\nOne.\n## Second\nTwo.\n' >"$qdir/plan-dropped.md"
+check "a dropped stack plan becomes its stack" \
+    'wait_titled First && [ -n "$(field "$(id_titled First)" stack)" ] &&
+     [ "$(field "$(id_titled Second)" stack)" = "$(field "$(id_titled First)" stack)" ] && [ ! -e "$qdir/plan-dropped.md" ]'
+printf -- '---\ntitle: never closes\n' >"$qdir/broken.md"
+check "a file that can't be adopted stays, and queue list says why" \
+    'wait_for "ctl queue list 2>&1 >/dev/null | grep -q broken.md" && [ -f "$qdir/broken.md" ]'
+rm -f "$qdir/broken.md"
+tpl=$(ctl queue new)
+check "queue new writes the template; unchanged, the watcher leaves it" \
+    '[ -f "$tpl" ] && grep -q "s queue" "$tpl" && sleep 1.5 && [ -f "$tpl" ]'
+sed -i 's/^title: $/title: From the template/; s/^What to build:$/What to build: a thing/' "$tpl"
+check "saved with changes, the template becomes a draft, without its note" \
+    'wait_titled "From the template" && [ ! -e "$tpl" ] && ! grep -q "<!--" "$qdir/$(id_titled "From the template").md"'
+
+# Reorder: what starts first.
+r1=$(add "First by creation." --title "Order one" --ready)
+r2=$(add "Second by creation." --title "Order two" --ready)
+ctl queue order "$r2" "$r1" >/dev/null
+check "queue order writes order: and the panel order follows it" \
+    '[ "$(field "$r2" order)" = 1 ] && [ "$(field "$r1" order)" = 2 ] && grep -qx "order: 1" "$qdir/$r2.md" &&
+     [ "$(ctl queue list --state ready | jq -r --arg a "$r1" --arg b "$r2" "[.[] | select(.id == \$a or .id == \$b) | .id] | join(\" \")")" = "$r2 $r1" ]'
+ctl pane split "$anchor" --sandbox --no-focus --cwd "$testbed" --exec sh -c \
+    "'$ctl_bin' queue order '$r1' '$r2' >'$out.order' 2>&1; sleep 30" >/dev/null
+for _ in $(seq 1 40); do grep -q . "$out.order" 2>/dev/null && break; sleep 0.25; done
+check "a sandboxed pane can't reorder" 'grep -q "Not from an agent" "$out.order"'
+for x in "$r1" "$r2" "$(id_titled "Dropped ready")" "$(field "$(id_titled First)" stack)" "$(id_titled "From the template")"; do
+    ctl queue drop "$x" >/dev/null
+done
+
+# An edit is seen: a draft edited to ready in its file starts once the runner is on.
+sed -i 's/^state: draft$/state: ready/' "$qdir/$e.md"
+ctl queue start >/dev/null
+check "an edit to an item file is picked up (a draft edited to ready runs)" 'wait_state "$e" review'
+ctl queue stop >/dev/null
+ctl queue drop "$e" >/dev/null
 
 echo
 echo "queue e2e: $passed passed, $failed failed"

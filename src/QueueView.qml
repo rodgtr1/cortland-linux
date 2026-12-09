@@ -1,0 +1,1223 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Shapes
+import Cortland
+
+// The queue's tracks view (docs/queue.md, phase 3), built to the approved
+// mock (docs/design/queue-tracks-mock.html) in the theme's own colors:
+// green done, magenta (the theme's mauve) what needs you and review, yellow
+// blocked or stale, blue running, muted waiting and draft.
+//
+// Wide (a pane): the header with the runner, the Needs you cards, one track
+// per stack with a station per item and fix items on dashed spurs, the loose
+// items' row, and the detail drawer sliding in on the right. Narrow (the
+// sidebar): the same, with each stack on one line (title, dots, n/m) and the
+// drawer over the panel. Drag a track (or a loose item) to reorder what
+// starts first.
+//
+// Everything goes through QueueModel to cortlandd as you, so Ready, Accept
+// and Send back work here; the view refreshes when cortlandd says the queue
+// changed.
+Rectangle {
+    id: view
+
+    // Any directory in the repository.
+    property string directory: ""
+    // On screen: the model only asks cortlandd while it is.
+    property bool shown: true
+    readonly property bool narrow: width < 620
+    // The sidebar's view offers the full-width one.
+    property bool showExpand: false
+    property alias model: qm
+    readonly property alias drawerItem: drawer  // scripts and screenshots
+
+    signal openFile(string path)
+    signal goToPane(string paneId)
+    signal openDiff(string worktree, string base)
+    signal expand(string root)
+
+    color: narrow ? appTheme.mantle : appTheme.background
+    clip: true
+
+    QueueModel {
+        id: qm
+        directory: view.directory
+        active: view.shown && config.queueEnabled && view.visible
+    }
+
+    // --- the look ----------------------------------------------------------------------------
+    readonly property real s: config.sidebarTextScale
+    function px(n) { return Math.round(n * s) }
+    readonly property string mono: config.fontFamily.length > 0 ? config.fontFamily : "monospace"
+    // palette() isn't a property, so read one to follow theme changes.
+    readonly property color cDone: { appTheme.foreground; return appTheme.success }
+    readonly property color cNeeds: { appTheme.foreground; return appTheme.palette(5) }
+    readonly property color cBlocked: { appTheme.foreground; return appTheme.warning }
+    readonly property color cRunning: { appTheme.foreground; return appTheme.palette(4) }
+    readonly property color cDanger: { appTheme.foreground; return appTheme.error }
+    readonly property color cText: appTheme.foreground
+    readonly property color cSub: appTheme.subtext0
+    readonly property color cMuted: appTheme.overlay0
+    readonly property color cLine: appTheme.surface0
+    readonly property color cBorder: appTheme.surface1
+    readonly property color cCard: narrow ? appTheme.background : appTheme.mantle
+    // Text on a filled (primary) button.
+    readonly property color cOnFill: appTheme.dark ? appTheme.background : "white"
+
+    function tone(role) {
+        if (role === "done") return cDone
+        if (role === "review") return cNeeds
+        if (role === "blocked" || role === "stale") return cBlocked
+        if (role === "running") return cRunning
+        return cSub
+    }
+
+    // --- the data ------------------------------------------------------------------------------
+    readonly property var vd: qm.view || ({})
+    readonly property var needs: vd.needs || []
+    readonly property var tracks: vd.tracks || []
+    readonly property var loose: vd.loose || []
+    readonly property var units: vd.units || []
+    readonly property var counts: vd.counts || ({})
+    readonly property var status: qm.status || ({})
+    readonly property bool runnerOn: !!status.running
+
+    property string selected: ""
+    property var detail: ({})
+    property string notice: ""
+    property bool noticeIsError: false
+    readonly property var sel: itemById(selected)
+    readonly property bool drawerOpen: selected.length > 0 && sel !== null
+
+    function itemById(id) {
+        if (!id) return null
+        for (const t of tracks)
+            for (const st of t.stations) {
+                if (st.id === id) return st
+                for (const f of (st.fixes || [])) if (f.id === id) return f
+            }
+        for (const l of loose) if (l.id === id) return l
+        for (const n of needs) if (n.id === id) return n
+        return null
+    }
+    function select(id) {
+        if (selected === id) { loadDetail(); return }
+        selected = id
+        detail = ({})
+        notice = ""
+        loadDetail()
+    }
+    function closeDrawer() { selected = ""; detail = ({}); notice = "" }
+    function loadDetail() {
+        const id = selected
+        if (!id) return
+        qm.request({ action: "queue_show", id: id }, (ok, res) => {
+            if (id === view.selected && ok) view.detail = res.item || ({})
+        })
+    }
+    Connections {
+        target: qm
+        function onChanged() {
+            if (view.selected && view.sel === null && qm.loaded) view.closeDrawer()
+            else view.loadDetail()
+        }
+    }
+
+    function say(text, isError) { notice = text; noticeIsError = !!isError }
+    // A queue action as you; `then` runs when it worked.
+    function act(action, id, extra, then) {
+        const req = Object.assign({ action: action, id: id }, extra || {})
+        qm.request(req, (ok, res) => {
+            if (!ok) { view.say(String(res), true); return }
+            view.say("", false)
+            if (then) then(res)
+        })
+    }
+    function addItem() {
+        qm.request({ action: "queue_template" }, (ok, res) => {
+            if (ok) view.openFile(res.file)
+            else view.say(String(res), true)
+        })
+    }
+    function addFix(item) {
+        const text = qsTr("Describe the bug found in %1 (%2) and how to tell it's fixed.").arg(item.id).arg(item.title)
+        qm.request({ action: "queue_add", fix_of: item.id, text: text }, (ok, res) => {
+            if (!ok) { view.say(String(res), true); return }
+            view.select(res.id)
+            view.openFile(res.file)
+        })
+    }
+    function qmMessage(pane, text, then) {
+        qm.message(pane, text, (ok, res) => {
+            if (!ok) { view.say(String(res), true); return }
+            view.say(qsTr("Sent to the worker."), false)
+            if (then) then(res)
+        })
+    }
+    function toggleRunner() {
+        qm.request({ action: runnerOn ? "queue_stop" : "queue_start" }, (ok, res) => {
+            if (!ok) view.say(String(res), true)
+        })
+    }
+
+    // Drag to reorder: `key` ("s:<stack>" or "q:<item>") moves before
+    // `beforeKey`, or after the last of its kind when that's empty.
+    function moveUnit(key, beforeKey) {
+        const keyOf = u => u.stack ? "s:" + u.stack : "q:" + u.item
+        const list = units.slice()
+        const from = list.findIndex(u => keyOf(u) === key)
+        if (from < 0 || key === beforeKey) return
+        const moving = list.splice(from, 1)[0]
+        let to = list.length
+        if (beforeKey) {
+            to = list.findIndex(u => keyOf(u) === beforeKey)
+            if (to < 0) return
+        } else {
+            for (let i = list.length - 1; i >= 0; --i)
+                if (!!list[i].stack === !!moving.stack) { to = i + 1; break }
+        }
+        list.splice(to, 0, moving)
+        let ids = []
+        for (const u of list) ids = ids.concat(u.stack ? u.items : [u.item])
+        qm.reorder(ids, (ok, res) => { if (!ok) view.say(String(res), true) })
+    }
+
+    Keys.onEscapePressed: if (drawerOpen) closeDrawer()
+
+    // --- pieces ------------------------------------------------------------------------------------
+    // The header's runner switch and its count (QueueView's header).
+    component RunnerPill: Rectangle {
+        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+        height: view.px(view.narrow ? 28 : 36)
+        width: runnerRow.implicitWidth + 2 * view.px(view.narrow ? 11 : 14)
+        radius: height / 2
+        color: runnerHover.hovered ? view.cLine : "transparent"
+        border.width: 1
+        border.color: view.cBorder
+        Row {
+            id: runnerRow
+            anchors.centerIn: parent
+            spacing: view.px(view.narrow ? 6 : 8)
+            Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: view.px(8); height: width; radius: width / 2
+                color: view.runnerOn ? view.cDone : view.cMuted
+            }
+            Text {
+                text: view.narrow ? (view.runnerOn ? qsTr("On") : qsTr("Paused"))
+                                  : (view.runnerOn ? qsTr("Runner on") : qsTr("Runner paused"))
+                color: view.cText
+                font.pixelSize: view.px(view.narrow ? 12 : 13)
+            }
+        }
+        HoverHandler { id: runnerHover; cursorShape: Qt.PointingHandCursor }
+        TapHandler { onTapped: view.toggleRunner() }
+        ToolTip.visible: runnerHover.hovered
+        ToolTip.delay: 600
+        ToolTip.text: view.runnerOn ? qsTr("Runner on: click to stop starting new items (workers at work carry on)")
+                                    : qsTr("Runner paused: click to start ready items, up to %1 at once").arg(view.status.max_running || 2)
+    }
+    component RunningCount: Text {
+        anchors.verticalCenter: parent ? parent.verticalCenter : undefined
+        // What holds a slot, by state (blocked and checking ones count
+        // towards max too), then the max.
+        text: {
+            const c = view.vd.counts || {}
+            let t = qsTr("%1 running").arg(c.running || 0)
+            if (c.blocked) t += " · " + qsTr("%1 blocked").arg(c.blocked)
+            if (c.checking) t += " · " + qsTr("%1 checking").arg(c.checking)
+            return t + " · " + qsTr("max %1").arg(view.status.max_running || config.queueMaxRunning)
+        }
+        color: view.cSub
+        font.pixelSize: view.px(view.narrow ? 12 : 13)
+    }
+
+    component SectionTitle: Text {
+        color: view.cSub
+        font.pixelSize: view.px(12)
+        font.weight: Font.DemiBold
+        font.letterSpacing: view.px(12) * 0.08
+        font.capitalization: Font.AllUppercase
+    }
+
+    // A station's dot: filled (done, running), a ring with a halo (review,
+    // blocked, stale), a ring (ready, waiting) or a dashed ring (draft).
+    component Dot: Item {
+        id: dot
+        property string role: "waiting"
+        property string kind: "ring"
+        property bool strong: false  // ready (not waiting): the brighter ring
+        property real scaleBy: 1
+        readonly property color c: view.tone(role)
+        readonly property real core: (kind === "filled" ? 14 : kind === "halo" ? 16 : 14) * scaleBy
+        implicitWidth: 22 * scaleBy
+        implicitHeight: 22 * scaleBy
+
+        Rectangle {  // running: a soft pulse around it
+            id: pulse
+            visible: dot.role === "running"
+            anchors.centerIn: parent
+            width: dot.core
+            height: width
+            radius: width / 2
+            color: dot.c
+            opacity: 0.55
+            SequentialAnimation {
+                running: pulse.visible && view.visible
+                loops: Animation.Infinite
+                ParallelAnimation {
+                    NumberAnimation { target: pulse; property: "width"; from: dot.core; to: dot.core + 14 * dot.scaleBy; duration: 900; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: pulse; property: "opacity"; from: 0.55; to: 0; duration: 900; easing.type: Easing.InOutSine }
+                }
+                ParallelAnimation {
+                    NumberAnimation { target: pulse; property: "width"; from: dot.core + 14 * dot.scaleBy; to: dot.core; duration: 900; easing.type: Easing.InOutSine }
+                    NumberAnimation { target: pulse; property: "opacity"; from: 0; to: 0.55; duration: 900; easing.type: Easing.InOutSine }
+                }
+            }
+        }
+        Rectangle {  // the halo
+            visible: dot.kind === "halo"
+            anchors.centerIn: parent
+            width: dot.core + 10 * dot.scaleBy
+            height: width
+            radius: width / 2
+            color: Qt.rgba(dot.c.r, dot.c.g, dot.c.b, 0.16)
+        }
+        Rectangle {
+            visible: dot.kind !== "dashed"
+            anchors.centerIn: parent
+            width: dot.core
+            height: width
+            radius: width / 2
+            color: dot.kind === "filled" ? dot.c : "transparent"
+            border.width: dot.kind === "halo" ? 3 * dot.scaleBy : dot.kind === "ring" ? 2 * dot.scaleBy : 0
+            border.color: dot.kind === "ring" && !dot.strong ? view.cMuted : dot.c
+        }
+        Canvas {  // a draft: a dashed ring, drawn as short arcs
+            id: dashes
+            visible: dot.kind === "dashed"
+            anchors.centerIn: parent
+            width: Math.ceil(dot.core) + 2
+            height: width
+            readonly property color stroke: view.cMuted
+            onStrokeChanged: requestPaint()
+            onWidthChanged: requestPaint()
+            onPaint: {
+                const c = getContext("2d")
+                c.reset()
+                c.strokeStyle = stroke
+                c.lineWidth = 2 * dot.scaleBy
+                const r = dot.core / 2 - dot.scaleBy
+                const n = 8
+                for (let i = 0; i < n; ++i) {
+                    const a0 = (i / n) * 2 * Math.PI
+                    c.beginPath()
+                    c.arc(width / 2, height / 2, r, a0, a0 + (2 * Math.PI / n) * 0.55)
+                    c.stroke()
+                }
+            }
+        }
+    }
+
+    // The fix spur: a dashed corner from the station down to the fix.
+    component Spur: Shape {
+        width: 14
+        height: 14
+        preferredRendererType: Shape.CurveRenderer
+        ShapePath {
+            strokeColor: view.cMuted
+            strokeWidth: 1.5
+            fillColor: "transparent"
+            strokeStyle: ShapePath.DashLine
+            dashPattern: [2, 2]
+            startX: 0.75; startY: 0
+            PathLine { x: 0.75; y: 4.5 }
+            PathArc { x: 9.75; y: 13.25; radiusX: 9; radiusY: 9; direction: PathArc.Counterclockwise }
+            PathLine { x: 14; y: 13.25 }
+        }
+    }
+
+    // --- layout --------------------------------------------------------------------------------------
+    readonly property real drawerWidth: narrow ? width : Math.min(440, Math.max(380, width * 0.3))
+
+    Flickable {
+        id: mainFlick
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        width: view.narrow || !view.drawerOpen ? view.width : view.width - view.drawerWidth
+        contentWidth: width
+        contentHeight: mainCol.implicitHeight + mainCol.y * 2
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+            id: mainCol
+            x: view.narrow ? view.px(12) : view.px(40)
+            y: view.narrow ? view.px(12) : view.px(32)
+            width: mainFlick.width - 2 * x
+            spacing: view.narrow ? view.px(20) : view.px(36)
+
+            // Header: the repository on the left; the runner, how many run
+            // and + Add on the right (below, when they don't fit beside it).
+            Item {
+                id: header
+                width: parent.width
+                readonly property bool stacked: headLeft.width + headRight.width + view.px(16) > width
+                height: stacked ? headLeft.height + view.px(10) + headRight.height : Math.max(headLeft.height, headRight.height)
+                Row {
+                    id: headLeft
+                    y: header.stacked ? 0 : (header.height - height) / 2
+                    spacing: view.px(view.narrow ? 8 : 14)
+                    Text {
+                        id: headTitle
+                        visible: !view.narrow
+                        text: qsTr("Queue")
+                        color: view.cText
+                        font.pixelSize: view.px(22)
+                        font.weight: Font.DemiBold
+                        font.letterSpacing: -0.2
+                    }
+                    Text {
+                        visible: !view.narrow && qm.repoName.length > 0
+                        anchors.baseline: headTitle.baseline
+                        text: qm.repoName + (qm.defaultBranch ? " · " + qm.defaultBranch : "")
+                        color: view.cSub
+                        font.family: view.mono
+                        font.pixelSize: view.px(13)
+                    }
+                    // Narrow: the runner and the count lead.
+                    RunnerPill { visible: view.narrow && qm.root.length > 0 }
+                    RunningCount { visible: view.narrow && qm.root.length > 0 }
+                }
+                Row {
+                    id: headRight
+                    x: header.width - width
+                    y: header.stacked ? headLeft.height + view.px(10) : (header.height - height) / 2
+                    spacing: view.px(view.narrow ? 6 : 10)
+                    RunnerPill { visible: !view.narrow && qm.root.length > 0 }
+                    RunningCount { visible: !view.narrow && qm.root.length > 0 }
+                    QueueButton {
+                        qv: view
+                        visible: qm.root.length > 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("+ Add")
+                        primary: true
+                        onClicked: view.addItem()
+                    }
+                    Rectangle {  // the sidebar's way to the full-width view
+                        visible: view.showExpand && qm.root.length > 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: view.px(28); height: width; radius: width / 2
+                        color: expandHover.hovered ? view.cLine : "transparent"
+                        VectorIcon {
+                            anchors.centerIn: parent
+                            width: 14; height: 14
+                            svg: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'
+                            color: expandHover.hovered ? view.cText : view.cSub
+                            strokeWidth: 2
+                        }
+                        HoverHandler { id: expandHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: view.expand(qm.root) }
+                        ToolTip.visible: expandHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Open the queue full width")
+                    }
+                }
+            }
+
+            // What stops things: no checks, why nothing starts, files that
+            // couldn't be read or adopted, or nothing to show at all.
+            Column {
+                width: parent.width
+                spacing: view.px(6)
+                visible: children.length > 0
+                Text {
+                    width: parent.width
+                    visible: qm.error.length > 0
+                    text: qm.error
+                    color: view.cSub
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: view.px(13)
+                }
+                Text {
+                    width: parent.width
+                    visible: qm.root.length > 0 && view.status.has_checks === false
+                    text: qsTr("No checks in this repo: review shows only the worker's report, and an item needs a sentence as its done_when to be ready. Add .cortland/verify.toml to check work.")
+                    color: view.cBlocked
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: view.px(12)
+                }
+                Text {
+                    width: parent.width
+                    // Items waiting their turn say so on their stations.
+                    visible: view.runnerOn && (view.status.why || "").length > 0
+                             && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
+                    text: qsTr("Nothing starts: %1").arg(view.status.why || "")
+                    color: view.cSub
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: view.px(12)
+                }
+                Repeater {
+                    model: qm.errors
+                    Text {
+                        required property string modelData
+                        width: parent.width
+                        text: modelData
+                        color: view.cDanger
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: view.px(12)
+                    }
+                }
+                Text {
+                    width: parent.width
+                    visible: view.notice.length > 0 && !view.drawerOpen
+                    text: view.notice
+                    color: view.noticeIsError ? view.cDanger : view.cSub
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: view.px(12)
+                }
+            }
+
+            // --- Needs you ---------------------------------------------------------------------------
+            Column {
+                visible: qm.root.length > 0
+                width: parent.width
+                spacing: view.px(14)
+                Item {
+                    width: parent.width
+                    height: needsTitle.implicitHeight
+                    SectionTitle { id: needsTitle; text: qsTr("Needs you") }
+                    Text {
+                        anchors.right: parent.right
+                        anchors.baseline: needsTitle.baseline
+                        text: {
+                            const parts = [qsTr("%1 to review").arg(view.counts.review || 0),
+                                           qsTr("%1 blocked").arg(view.counts.blocked || 0)]
+                            if (view.counts.stale) parts.push(qsTr("%1 stale").arg(view.counts.stale))
+                            return parts.join(" · ")
+                        }
+                        color: view.cSub
+                        font.pixelSize: view.px(12)
+                    }
+                }
+                Text {
+                    visible: view.needs.length === 0
+                    topPadding: view.px(view.narrow ? 4 : 18)
+                    bottomPadding: topPadding
+                    text: qsTr("Nothing waiting on you. The queue is moving.")
+                    color: view.cSub
+                    font.pixelSize: view.px(14)
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                }
+                Grid {
+                    id: needsGrid
+                    visible: view.needs.length > 0
+                    width: parent.width
+                    readonly property real gap: view.px(12)
+                    columns: Math.max(1, Math.floor((width + gap) / (view.px(280) + gap)))
+                    columnSpacing: gap
+                    rowSpacing: gap
+                    readonly property real cardWidth: (width - (columns - 1) * gap) / columns
+                    Repeater {
+                        model: view.needs
+                        delegate: Rectangle {
+                            id: card
+                            required property var modelData
+                            readonly property var n: modelData
+                            readonly property color t: view.tone(n.role)
+                            width: needsGrid.cardWidth
+                            height: cardCol.implicitHeight + 2 * cardCol.y
+                            radius: view.px(14)
+                            color: view.cCard
+                            border.width: 1
+                            border.color: view.selected === n.id ? t : view.cLine
+                            Column {
+                                id: cardCol
+                                x: view.px(view.narrow ? 14 : 18)
+                                y: view.px(view.narrow ? 12 : 16)
+                                width: parent.width - 2 * x
+                                spacing: view.px(10)
+                                Row {
+                                    spacing: view.px(8)
+                                    width: parent.width
+                                    Rectangle {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: view.px(7); height: width; radius: width / 2
+                                        color: card.t
+                                    }
+                                    Text {
+                                        width: parent.width - view.px(15)
+                                        elide: Text.ElideRight
+                                        textFormat: Text.StyledText
+                                        text: card.n.kind + "<font color='" + view.cSub + "'> · "
+                                              + String(card.n.where).replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
+                                        color: card.t
+                                        font.pixelSize: view.px(12)
+                                        font.weight: Font.Medium
+                                    }
+                                }
+                                Text {
+                                    width: parent.width
+                                    text: card.n.title
+                                    color: view.cText
+                                    wrapMode: Text.WordWrap
+                                    lineHeight: 1.1
+                                    font.pixelSize: view.px(view.narrow ? 14 : 15)
+                                    font.weight: Font.DemiBold
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    TapHandler { onTapped: view.select(card.n.id) }
+                                }
+                                Text {
+                                    width: parent.width
+                                    visible: text.length > 0
+                                    text: card.n.meta || ""
+                                    color: view.cSub
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                    lineHeight: 1.15
+                                    font.pixelSize: view.px(12)
+                                }
+                                Flow {
+                                    width: parent.width
+                                    spacing: view.px(8)
+                                    topPadding: 2
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "review"
+                                        text: qsTr("Accept"); primary: true; size: 32
+                                        onClicked: view.act("queue_accept", card.n.id)
+                                    }
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "review"
+                                        text: qsTr("Send back"); size: 32
+                                        onClicked: { view.select(card.n.id); drawer.focusFeedback() }
+                                    }
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "review" && !!card.n.worktree
+                                        text: qsTr("Diff"); size: 32
+                                        onClicked: view.openDiff(card.n.worktree, card.n.base || qm.defaultBranch)
+                                    }
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "blocked"
+                                        text: qsTr("Answer…"); primary: true; fill: view.cBlocked; size: 32
+                                        onClicked: { view.select(card.n.id); drawer.focusAnswer() }
+                                    }
+                                    QueueButton {
+                                        qv: view
+                                        visible: card.n.role === "stale"
+                                        text: qsTr("Retry"); primary: true; fill: view.cBlocked; size: 32
+                                        onClicked: view.act("queue_retry", card.n.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Tracks ----------------------------------------------------------------------------------
+            Column {
+                id: tracksSection
+                visible: qm.root.length > 0
+                width: parent.width
+                spacing: view.px(6)
+                SectionTitle {
+                    text: qsTr("Tracks")
+                    bottomPadding: view.px(view.narrow ? 4 : 10)
+                }
+                Text {
+                    visible: view.tracks.length === 0 && view.loose.length === 0
+                    text: qsTr("No items yet. + Add writes a spec, or drop a .md file into .cortland/queue/.")
+                    color: view.cSub
+                    font.pixelSize: view.px(13)
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    bottomPadding: view.px(12)
+                }
+
+                // Wide: a track per stack, then the loose items' row.
+                Column {
+                    id: wideTracks
+                    visible: !view.narrow
+                    width: parent.width
+                    property int dragIndex: -1
+                    property int dropIndex: -1
+                    Repeater {
+                        id: trackRepeater
+                        model: view.narrow ? [] : view.tracks
+                        delegate: Item {
+                            id: track
+                            required property var modelData
+                            required property int index
+                            readonly property var t: modelData
+                            width: wideTracks.width
+                            height: trackFlow.implicitHeight + view.px(36)
+                            z: trackDrag.active ? 10 : 0
+                            transform: Translate { y: trackDrag.active ? trackDrag.translation.y : 0 }
+                            Rectangle { width: parent.width; height: 1; color: view.cLine }
+                            Rectangle {  // where a dragged track lands
+                                visible: wideTracks.dropIndex === track.index && wideTracks.dragIndex !== track.index
+                                width: parent.width; height: 2; color: view.cNeeds
+                            }
+                            Flow {
+                                id: trackFlow
+                                y: view.px(18)
+                                width: parent.width
+                                spacing: view.px(24)
+                                Column {
+                                    id: trackHead
+                                    width: view.px(190)
+                                    spacing: view.px(6)
+                                    Text {
+                                        width: parent.width
+                                        text: track.t.title
+                                        color: view.cText
+                                        elide: Text.ElideRight
+                                        font.pixelSize: view.px(15)
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Text {
+                                        text: qsTr("%1 of %2 done").arg(track.t.done).arg(track.t.total)
+                                              + (track.t.worker ? " · " + track.t.worker : "")
+                                        color: view.cSub
+                                        font.pixelSize: view.px(12)
+                                    }
+                                    Rectangle {
+                                        width: view.px(120); height: 3; radius: 2
+                                        color: view.cLine
+                                        clip: true
+                                        Rectangle {
+                                            height: 3; radius: 2
+                                            width: parent.width * track.t.progress
+                                            color: view.cDone
+                                            Behavior on width { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
+                                        }
+                                    }
+                                    HoverHandler { cursorShape: trackDrag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor }
+                                    DragHandler {
+                                        id: trackDrag
+                                        target: null
+                                        xAxis.enabled: false
+                                        onActiveChanged: {
+                                            if (active) { wideTracks.dragIndex = track.index; return }
+                                            const before = wideTracks.dropIndex
+                                            wideTracks.dragIndex = -1
+                                            wideTracks.dropIndex = -1
+                                            if (before === track.index || before === track.index + 1) return
+                                            const target = before >= 0 && before < view.tracks.length ? "s:" + view.tracks[before].stack : ""
+                                            view.moveUnit("s:" + track.t.stack, target)
+                                        }
+                                        onTranslationChanged: if (active) {
+                                            const yMid = track.y + track.height / 2 + translation.y
+                                            let to = trackRepeater.count
+                                            for (let i = 0; i < trackRepeater.count; ++i) {
+                                                const it = trackRepeater.itemAt(i)
+                                                if (it && yMid < it.y + it.height / 2) { to = i; break }
+                                            }
+                                            wideTracks.dropIndex = to
+                                        }
+                                    }
+                                }
+                                Flickable {
+                                    width: Math.max(view.px(400), trackFlow.width - trackHead.width - trackFlow.spacing)
+                                    height: stationRow.implicitHeight + 8
+                                    contentWidth: stationRow.implicitWidth
+                                    flickableDirection: Flickable.HorizontalFlick
+                                    boundsBehavior: Flickable.StopAtBounds
+                                    clip: true
+                                    interactive: contentWidth > width
+                                    Row {
+                                        id: stationRow
+                                        y: 2
+                                        Repeater {
+                                            model: track.t.stations
+                                            delegate: StationColumn {
+                                                required property var modelData
+                                                required property int index
+                                                item: modelData
+                                                last: index === track.t.stations.length - 1
+                                                colWidth: view.px(230)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Loose items: their own row, each its own station.
+                    Item {
+                        id: looseTrack
+                        visible: view.loose.length > 0
+                        width: wideTracks.width
+                        height: visible ? looseFlow.implicitHeight + view.px(36) : 0
+                        Rectangle { width: parent.width; height: 1; color: view.cLine }
+                        Flow {
+                            id: looseFlow
+                            y: view.px(18)
+                            width: parent.width
+                            spacing: view.px(24)
+                            Column {
+                                id: looseHead
+                                width: view.px(190)
+                                spacing: view.px(6)
+                                Text {
+                                    text: qsTr("Loose items")
+                                    color: view.cText
+                                    font.pixelSize: view.px(15)
+                                    font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    text: qsTr("%1 open").arg(view.loose.length)
+                                    color: view.cSub
+                                    font.pixelSize: view.px(12)
+                                }
+                                Rectangle { width: view.px(120); height: 3; radius: 2; color: view.cLine }
+                            }
+                            Flickable {
+                                width: Math.max(view.px(400), looseFlow.width - looseHead.width - looseFlow.spacing)
+                                height: looseRow.implicitHeight + 8
+                                contentWidth: looseRow.implicitWidth
+                                flickableDirection: Flickable.HorizontalFlick
+                                boundsBehavior: Flickable.StopAtBounds
+                                clip: true
+                                interactive: contentWidth > width
+                                Row {
+                                    id: looseRow
+                                    y: 2
+                                    property int dragIndex: -1
+                                    property int dropIndex: -1
+                                    Repeater {
+                                        id: looseRepeater
+                                        model: view.narrow ? [] : view.loose
+                                        delegate: StationColumn {
+                                            id: looseStation
+                                            required property var modelData
+                                            required property int index
+                                            item: modelData
+                                            last: true
+                                            colWidth: view.px(200)
+                                            z: looseDrag.active ? 10 : 0
+                                            transform: Translate { x: looseDrag.active ? looseDrag.translation.x : 0 }
+                                            showDrop: looseRow.dropIndex === index && looseRow.dragIndex !== index
+                                            DragHandler {
+                                                id: looseDrag
+                                                target: null
+                                                yAxis.enabled: false
+                                                onActiveChanged: {
+                                                    if (active) { looseRow.dragIndex = looseStation.index; return }
+                                                    const before = looseRow.dropIndex
+                                                    looseRow.dragIndex = -1
+                                                    looseRow.dropIndex = -1
+                                                    if (before === looseStation.index || before === looseStation.index + 1) return
+                                                    const target = before >= 0 && before < view.loose.length ? "q:" + view.loose[before].id : ""
+                                                    view.moveUnit("q:" + looseStation.item.id, target)
+                                                }
+                                                onTranslationChanged: if (active) {
+                                                    const xMid = looseStation.x + looseStation.width / 2 + translation.x
+                                                    let to = looseRepeater.count
+                                                    for (let i = 0; i < looseRepeater.count; ++i) {
+                                                        const it = looseRepeater.itemAt(i)
+                                                        if (it && xMid < it.x + it.width / 2) { to = i; break }
+                                                    }
+                                                    looseRow.dropIndex = to
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Narrow: one line per stack (title, dots, n/m), then a line
+                // per loose item. Drag a line to reorder.
+                Column {
+                    id: narrowTracks
+                    visible: view.narrow
+                    width: parent.width
+                    property int dragIndex: -1
+                    property int dropIndex: -1
+                    // Stacks then loose items, each a row: {kind, key, data}.
+                    readonly property var rows: {
+                        const out = []
+                        if (!view.narrow) return out
+                        for (const t of view.tracks) out.push({ kind: "stack", key: "s:" + t.stack, t: t })
+                        for (const l of view.loose) out.push({ kind: "item", key: "q:" + l.id, t: l })
+                        return out
+                    }
+                    Repeater {
+                        id: narrowRepeater
+                        model: narrowTracks.rows
+                        delegate: Item {
+                            id: line
+                            required property var modelData
+                            required property int index
+                            readonly property var r: modelData
+                            readonly property bool isStack: r.kind === "stack"
+                            width: narrowTracks.width
+                            height: view.px(isStack ? 40 : 38)
+                            z: lineDrag.active ? 10 : 0
+                            transform: Translate { y: lineDrag.active ? lineDrag.translation.y : 0 }
+                            Rectangle { width: parent.width; height: 1; color: view.cLine }
+                            Rectangle {
+                                visible: narrowTracks.dropIndex === line.index && narrowTracks.dragIndex !== line.index
+                                width: parent.width; height: 2; color: view.cNeeds
+                            }
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.topMargin: 1
+                                visible: lineHover.hovered || (!line.isStack && view.selected === line.r.t.id)
+                                color: Qt.rgba(1, 1, 1, 0.04)
+                            }
+                            // A stack: title on the left; its dots and n/m held to the right.
+                            Item {
+                                visible: line.isStack
+                                anchors.fill: parent
+                                Text {
+                                    id: stackTitle
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.max(0, Math.min(implicitWidth, dots.x - view.px(8)))
+                                    text: line.isStack ? line.r.t.title : ""
+                                    elide: Text.ElideRight
+                                    color: view.cText
+                                    font.pixelSize: view.px(13)
+                                    font.weight: Font.DemiBold
+                                }
+                                Row {
+                                    id: dots
+                                    anchors.right: count.left
+                                    anchors.rightMargin: view.px(8)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 0
+                                    Repeater {
+                                        model: line.isStack ? line.r.t.stations : []
+                                        delegate: Row {
+                                            required property var modelData
+                                            required property int index
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            Dot {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                role: modelData.role
+                                                kind: modelData.dot
+                                                strong: modelData.state === "ready" && !modelData.waiting
+                                                scaleBy: 0.7
+                                                Rectangle {
+                                                    anchors.centerIn: parent
+                                                    width: parent.width + 4; height: width; radius: width / 2
+                                                    color: "transparent"
+                                                    border.width: 1.5
+                                                    border.color: appTheme.accent
+                                                    visible: view.selected === modelData.id
+                                                }
+                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                TapHandler { onTapped: view.select(modelData.id) }
+                                                ToolTip.visible: dotHover.hovered
+                                                ToolTip.delay: 300
+                                                ToolTip.text: modelData.label + " · " + modelData.status
+                                                HoverHandler { id: dotHover }
+                                            }
+                                            // A fix: a small dashed tick after its station.
+                                            Repeater {
+                                                model: modelData.fixes || []
+                                                delegate: Dot {
+                                                    required property var modelData
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    role: modelData.role
+                                                    kind: modelData.dot
+                                                    scaleBy: 0.5
+                                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                    TapHandler { onTapped: view.select(modelData.id) }
+                                                }
+                                            }
+                                            Rectangle {
+                                                visible: index < line.r.t.stations.length - 1
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: view.px(8); height: 2
+                                                color: modelData.role === "done" ? view.cDone : view.cBorder
+                                            }
+                                        }
+                                    }
+                                }
+                                Text {
+                                    id: count
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: view.px(4)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: line.isStack ? line.r.t.done + "/" + line.r.t.total : ""
+                                    color: view.cSub
+                                    font.pixelSize: view.px(12)
+                                }
+                            }
+                            // A loose item: its dot, title and status.
+                            Row {
+                                visible: !line.isStack
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width
+                                spacing: view.px(6)
+                                Dot {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    role: line.isStack ? "waiting" : line.r.t.role
+                                    kind: line.isStack ? "ring" : line.r.t.dot
+                                    strong: !line.isStack && line.r.t.state === "ready" && !line.r.t.waiting
+                                    scaleBy: 0.7
+                                }
+                                Text {
+                                    id: looseTitle
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.min(implicitWidth, parent.width - looseStatus.implicitWidth - view.px(30))
+                                    text: line.isStack ? "" : line.r.t.title
+                                    elide: Text.ElideRight
+                                    color: view.cText
+                                    font.pixelSize: view.px(13)
+                                }
+                                Text {
+                                    id: looseStatus
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width - looseTitle.width - view.px(30)
+                                    horizontalAlignment: Text.AlignRight
+                                    elide: Text.ElideRight
+                                    text: line.isStack ? "" : line.r.t.status.split(" · ")[0]
+                                    color: line.isStack ? view.cSub : view.tone(line.r.t.role)
+                                    font.pixelSize: view.px(11)
+                                }
+                            }
+                            HoverHandler { id: lineHover; cursorShape: lineDrag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor }
+                            TapHandler {
+                                onTapped: {
+                                    if (!line.isStack) { view.select(line.r.t.id); return }
+                                    // A stack line opens its first station needing you, else its first open one.
+                                    const st = line.r.t.stations
+                                    const pick = st.find(x => x.role === "review" || x.role === "blocked" || x.role === "stale")
+                                              || st.find(x => x.role !== "done") || st[0]
+                                    if (pick) view.select(pick.id)
+                                }
+                            }
+                            DragHandler {
+                                id: lineDrag
+                                target: null
+                                xAxis.enabled: false
+                                onActiveChanged: {
+                                    if (active) { narrowTracks.dragIndex = line.index; return }
+                                    const before = narrowTracks.dropIndex
+                                    narrowTracks.dragIndex = -1
+                                    narrowTracks.dropIndex = -1
+                                    if (before === line.index || before === line.index + 1) return
+                                    // Within its own kind: stacks among stacks, loose among loose.
+                                    const rows = narrowTracks.rows
+                                    const target = before >= 0 && before < rows.length && rows[before].kind === line.r.kind
+                                                   ? rows[before].key : ""
+                                    view.moveUnit(line.r.key, target)
+                                }
+                                onTranslationChanged: if (active) {
+                                    const yMid = line.y + line.height / 2 + translation.y
+                                    let to = narrowRepeater.count
+                                    for (let i = 0; i < narrowRepeater.count; ++i) {
+                                        const it = narrowRepeater.itemAt(i)
+                                        if (it && yMid < it.y + it.height / 2) { to = i; break }
+                                    }
+                                    narrowTracks.dropIndex = to
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // The legend, under a rule.
+                Rectangle {
+                    visible: !view.narrow && (view.tracks.length > 0 || view.loose.length > 0)
+                    width: parent.width; height: 1; color: view.cLine
+                }
+                Flow {
+                    visible: !view.narrow && (view.tracks.length > 0 || view.loose.length > 0)
+                    width: parent.width
+                    topPadding: view.px(12)
+                    spacing: view.px(22)
+                    Repeater {
+                        model: [
+                            { label: qsTr("done"), role: "done", kind: "filled" },
+                            { label: qsTr("review"), role: "review", kind: "ring", strong: true },
+                            { label: qsTr("blocked"), role: "blocked", kind: "ring", strong: true },
+                            { label: qsTr("running"), role: "running", kind: "filled" },
+                            { label: qsTr("ready / waiting"), role: "waiting", kind: "ring" },
+                            { label: qsTr("draft"), role: "draft", kind: "dashed" }
+                        ]
+                        delegate: Row {
+                            required property var modelData
+                            spacing: view.px(6)
+                            Item {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: view.px(12); height: width
+                                Rectangle {
+                                    visible: modelData.kind !== "dashed"
+                                    anchors.centerIn: parent
+                                    width: view.px(modelData.kind === "filled" ? 10 : 12); height: width; radius: width / 2
+                                    color: modelData.kind === "filled" ? view.tone(modelData.role) : "transparent"
+                                    border.width: modelData.kind === "ring" ? 2 : 0
+                                    border.color: modelData.strong ? view.tone(modelData.role) : view.cMuted
+                                }
+                                Dot {
+                                    visible: modelData.kind === "dashed"
+                                    anchors.centerIn: parent
+                                    role: "draft"; kind: "dashed"; scaleBy: 12 / 14
+                                }
+                            }
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.label
+                                color: view.cSub
+                                font.pixelSize: view.px(12)
+                            }
+                        }
+                    }
+                    Row {
+                        spacing: view.px(6)
+                        Spur { anchors.verticalCenter: parent.verticalCenter }
+                        Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("fix"); color: view.cSub; font.pixelSize: view.px(12) }
+                    }
+                }
+            }
+        }
+    }
+
+    // A station: its dot and the line on to the next, its title and status,
+    // and its fix items on spurs below.
+    component StationColumn: Item {
+        id: station
+        property var item: ({})
+        property bool last: true
+        property real colWidth: 230
+        property bool showDrop: false
+        width: colWidth
+        height: stationCol.implicitHeight
+        Rectangle {
+            visible: station.showDrop
+            x: -6; width: 2; height: parent.height; color: view.cNeeds
+        }
+        Column {
+            id: stationCol
+            width: parent.width
+            spacing: view.px(10)
+            Item {
+                width: parent.width
+                height: 22
+                Item {
+                    id: hit
+                    width: 22; height: 22
+                    scale: dotHover.hovered ? 1.15 : 1
+                    Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
+                    Rectangle {  // selected
+                        anchors.centerIn: parent
+                        width: 30; height: 30; radius: 15
+                        color: "transparent"
+                        border.width: 2
+                        border.color: appTheme.accent
+                        visible: view.selected === station.item.id
+                    }
+                    Dot {
+                        anchors.centerIn: parent
+                        role: station.item.role || "waiting"
+                        kind: station.item.dot || "ring"
+                        strong: station.item.state === "ready" && !station.item.waiting
+                    }
+                    HoverHandler { id: dotHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: view.select(station.item.id) }
+                }
+                Rectangle {
+                    visible: !station.last
+                    x: 22 + 6
+                    y: 10
+                    width: parent.width - 22 - 12
+                    height: 2
+                    color: station.item.role === "done" ? view.cDone : view.cBorder
+                }
+            }
+            Column {
+                width: parent.width - view.px(16)
+                spacing: 3
+                Text {
+                    width: parent.width
+                    text: station.item.label || station.item.title || ""
+                    color: view.cText
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    font.pixelSize: view.px(13)
+                    font.weight: Font.Medium
+                }
+                Text {
+                    width: parent.width
+                    text: station.item.status || ""
+                    color: view.tone(station.item.role)
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    font.pixelSize: view.px(12)
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                TapHandler { onTapped: view.select(station.item.id) }
+            }
+            Repeater {
+                model: station.item.fixes || []
+                delegate: Row {
+                    required property var modelData
+                    x: 10
+                    spacing: 8
+                    Spur {}
+                    Column {
+                        topPadding: 6
+                        spacing: 2
+                        Row {
+                            spacing: 6
+                            Dot {
+                                anchors.verticalCenter: parent.verticalCenter
+                                role: modelData.role
+                                kind: modelData.dot
+                                scaleBy: 0.7
+                                width: 11; height: 11
+                            }
+                            Text {
+                                width: Math.min(implicitWidth, station.width - 46)
+                                wrapMode: Text.WordWrap
+                                maximumLineCount: 2
+                                elide: Text.ElideRight
+                                text: modelData.title
+                                color: view.cText
+                                font.pixelSize: view.px(12)
+                                font.weight: Font.Medium
+                            }
+                        }
+                        Text {
+                            text: modelData.status
+                            color: view.cSub
+                            font.pixelSize: view.px(11)
+                        }
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        TapHandler { onTapped: view.select(modelData.id) }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- the detail drawer -----------------------------------------------------------------------------
+    QueueDrawer {
+        id: drawer
+        queueView: view
+        width: view.drawerWidth
+        height: view.height
+        // As in the mock: it slides 24 px in from the right as it fades in.
+        x: view.width - width + (view.drawerOpen ? 0 : 24)
+        opacity: view.drawerOpen ? 1 : 0
+        visible: opacity > 0
+        Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+        Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+    }
+}

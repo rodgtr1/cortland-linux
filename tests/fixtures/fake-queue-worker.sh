@@ -13,6 +13,7 @@
 #   fail-always every round leaves FAIL
 #   ask         ask a question first, and start work once the answer comes
 #   exit        exit with code 3 at once
+#   hang        keep working and never report (a running item, for screenshots)
 mode=${1:-pass}
 ctl=${2:-cortland-ctl}
 brief=${!#}
@@ -48,6 +49,7 @@ agent busy
 echo "fake worker for $item ($mode) in $PWD"
 case "$mode" in
     exit) echo "giving up"; exit 3 ;;
+    hang) echo "working on it"; while true; do sleep 3600; done ;;
     ask) "$ctl" ask "Should $item touch the README too?" >/dev/null; echo "asked"; await ;;
 esac
 work

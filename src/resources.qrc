@@ -13,6 +13,10 @@
         <file alias="CommandPalette.qml">CommandPalette.qml</file>
         <file alias="ShortcutsOverlay.qml">ShortcutsOverlay.qml</file>
         <file alias="ChangesPane.qml">ChangesPane.qml</file>
+        <file alias="QueueView.qml">QueueView.qml</file>
+        <file alias="QueueDrawer.qml">QueueDrawer.qml</file>
+        <file alias="QueueButton.qml">QueueButton.qml</file>
+        <file alias="QueuePane.qml">QueuePane.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="agents/cortland-panes/SKILL.md">agents/cortland-panes/SKILL.md</file>

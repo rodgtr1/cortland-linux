@@ -56,6 +56,8 @@ class Config : public QObject {
     Q_PROPERTY(QStringList remoteAllowedOrigins READ remoteAllowedOrigins NOTIFY changed)
     Q_PROPERTY(QVariantList remoteHosts READ remoteHosts NOTIFY changed)
     Q_PROPERTY(bool skillsDelegate READ skillsDelegate NOTIFY changed)
+    Q_PROPERTY(bool queueEnabled READ queueEnabled NOTIFY changed)
+    Q_PROPERTY(int queueMaxRunning READ queueMaxRunning NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 

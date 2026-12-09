@@ -59,12 +59,17 @@ Item {
     signal closePaneRequested(string paneId)
     // A link from a pane that isn't a web or mail link: the window asks first.
     signal confirmLink(string url)
+    // The queue pane's Go to pane and Open diff.
+    signal queueGoToPane(string paneId)
+    signal queueOpenDiff(string worktree, string base)
 
     ListModel { id: panes }
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope}
     ListModel { id: changePanes }
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
+    // Queue panes (the queue full width): {entryId, queueRoot}
+    ListModel { id: queuePanesModel }
 
     // `sandbox`: {sandbox, sandboxNetwork, confine}; what's missing follows
     // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
@@ -128,6 +133,21 @@ Item {
     // The names of files with unsaved edits in this tab's editors.
     function unsavedFiles() {
         return editors().filter(v => v.modified).map(v => v.document.fileName)
+    }
+
+    // The queue full width on `root` (any directory in the repository).
+    function addQueuePane(paneId, root) {
+        queuePanesModel.append({ entryId: paneId, queueRoot: root })
+    }
+
+    // The queue panes of this tab, for reuse.
+    function queuePanes() {
+        const out = []
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isQueuePane) out.push(v)
+        }
+        return out
     }
 
     // The changes panes of this tab, for reuse.
@@ -198,6 +218,12 @@ Item {
                 break
             }
         }
+        for (let i = 0; i < queuePanesModel.count; ++i) {
+            if (queuePanesModel.get(i).entryId === paneId) {
+                queuePanesModel.remove(i)
+                break
+            }
+        }
         const next = paneLayout.remove(tree, paneId)
         const ids = paneLayout.panes(tree)
         const fallback = paneLayout.cycle(tree, paneId, -1)
@@ -257,14 +283,14 @@ Item {
         return out
     }
 
-    // Changes panes are not restored: they are left out of the saved tree.
+    // Changes and queue panes are not restored: they are left out of the saved tree.
     // Editors are, by the file they show.
     function sessionState() {
         const paneStates = {}
         let saved = tree
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
-            if (v && (v.isChangesPane || (v.isEditorPane && v.filePath.length === 0))) {
+            if (v && (v.isChangesPane || v.isQueuePane || (v.isEditorPane && v.filePath.length === 0))) {
                 saved = paneLayout.remove(saved, id)
                 continue
             }
@@ -788,6 +814,34 @@ Item {
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onCloseRequested: grid.closePaneRequested(entryId)
             onConfirmLink: (url) => grid.confirmLink(url)
+        }
+    }
+
+    Repeater {
+        model: queuePanesModel
+        delegate: QueuePane {
+            id: queueView
+            required property string entryId
+            required property string queueRoot
+            root: queueRoot
+            readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            x: rect.x
+            y: rect.y
+            width: rect.width
+            height: rect.height
+            visible: grid.current && width > 0 && height > 0
+            dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
+            paneId: entryId
+            Component.onCompleted: {
+                grid.setView(entryId, queueView)
+                if (grid.activePane.length === 0) grid.activePane = entryId
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusActivePane)
+            }
+            onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
+            onOpenFile: (path) => grid.openFile(path, 0, 0)
+            onGoToPane: (id) => grid.queueGoToPane(id)
+            onOpenDiff: (worktree, base) => grid.queueOpenDiff(worktree, base)
+            onCloseRequested: Qt.callLater(grid.removePane, entryId)
         }
     }
 

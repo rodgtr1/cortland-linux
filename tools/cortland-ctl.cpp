@@ -335,8 +335,12 @@ QJsonObject queueRequest(const QStringList& args) {
         r["action"] = "queue_list";
         for (int i = 1; i < args.size(); ++i) {
             if (args[i] == "--json") continue;
-            if ((args[i] == "--state" || args[i] == "--stack") && i + 1 < args.size()) r[args[i].mid(2)] = args[++i];
-            else throw CliError{"queue list supports only --state S, --stack s… and --json"};
+            if ((args[i] == "--state" || args[i] == "--stack") && i + 1 < args.size()) {
+                const QString key = args[i].mid(2);
+                r[key] = args[++i];
+            } else {
+                throw CliError{"queue list supports only --state S, --stack s… and --json"};
+            }
         }
         return r;
     }
@@ -367,13 +371,27 @@ QJsonObject queueRequest(const QStringList& args) {
         }
         return r;
     }
+    if (sub == "new") {
+        if (args.size() > 1) throw CliError{"queue new takes no arguments"};
+        r["action"] = "queue_template";
+        return r;
+    }
+    if (sub == "order") {
+        r["action"] = "queue_order";
+        QJsonArray ids;
+        for (const QString& a : args.mid(1))
+            for (const QString& id : a.split(',', Qt::SkipEmptyParts)) ids << id.trimmed();
+        if (ids.isEmpty()) throw CliError{"queue order requires item ids in their new order"};
+        r["ids"] = ids;
+        return r;
+    }
     if (sub == "start" || sub == "stop" || sub == "status") {
         if (args.size() > 1) throw CliError{"queue " + sub + " takes no arguments"};
         r["action"] = "queue_" + sub;
         return r;
     }
     throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | retry | drop | "
-                   "start | stop | status"};
+                   "order | new | start | stop | status"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -592,6 +610,9 @@ QJsonObject makeRequest(const QStringList& args) {
   queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id>
   queue drop <id|stack> [--remove-worktree] | queue start | stop | status
+  queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
+  queue new               write a new spec from the template into the queue folder and print its
+                          path; saved with changes, it becomes a draft
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
   pane list | current
   pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus]
@@ -826,6 +847,7 @@ int main(int argc, char** argv) {
         if (!text.isEmpty()) printLine(text);
     } else if (a0 == "queue") {
         if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
+        else if (a1 == "new") printLine(result.value("file").toString());
         else if (a1 == "show") printJson(result.value("item"));
         else printJson(result);
         if (result.contains("errors"))

@@ -797,7 +797,7 @@ private slots:
     void agentMay_onlyDraftsAndReads() {
         for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
-                              "queue_stop"})
+                              "queue_stop", "queue_order", "queue_template"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 
@@ -817,6 +817,175 @@ private slots:
         QCOMPARE(loadStack(dir.path(), QStringLiteral("s9qd2"))->items, st.items);
         QVERIFY(!loadStack(dir.path(), QStringLiteral("s2222")));
         QCOMPARE(reportPath(dir.path(), QStringLiteral("q7k2m")), dir.path() + QStringLiteral("/reports/q7k2m.md"));
+    }
+
+    // ---- Phase 3: the panel's template, dropped files, reorder ----
+    void template_namesTheRepoAndParsesAsADraft() {
+        const QString t = newItemTemplate(QStringLiteral("queue-testbed"));
+        QVERIFY(t.contains(QStringLiteral("queue-testbed's queue")));
+        QString why;
+        const auto it = parseItem(t, QStringLiteral("qaaaa"), &why);
+        QVERIFY2(it, qPrintable(why));
+        QCOMPARE(it->state, State::Draft);
+        QVERIFY(it->title.isEmpty());
+        QVERIFY(isUnchangedTemplate(t, QStringLiteral("queue-testbed")));
+        QVERIFY(isUnchangedTemplate(QString(t).replace(QLatin1String("\n"), QLatin1String("\r\n")) + QLatin1String("\n"),
+                                    QStringLiteral("queue-testbed")));
+        QVERIFY(!isUnchangedTemplate(t, QStringLiteral("other")));
+        QString edited = t;
+        edited.replace(QStringLiteral("What to build:\n"), QStringLiteral("What to build: a sort control\n"));
+        QVERIFY(!isUnchangedTemplate(edited, QStringLiteral("queue-testbed")));
+        // Adopted, the note goes and the spec's first real line titles it.
+        const QString kept = withoutTemplateNote(edited);
+        QVERIFY(!kept.contains(QStringLiteral("<!--")));
+        QVERIFY(kept.contains(QStringLiteral("What to build: a sort control")));
+        QCOMPARE(titleFromSpec(parseItem(kept, QString())->body), QStringLiteral("a sort control"));
+        QCOMPARE(titleFromSpec(QStringLiteral("\n\nFix the parser\nmore")), QStringLiteral("Fix the parser"));
+        QCOMPARE(titleFromSpec(QStringLiteral("What to build:\n\nIf stuck:\n")), QString());
+        QCOMPARE(templateFileName(1), QStringLiteral("new-item.md"));
+        QCOMPARE(templateFileName(3), QStringLiteral("new-item-3.md"));
+    }
+
+    void droppedFiles_areVisibleMarkdownNotNamedById() {
+        QVERIFY(isDroppedFile(QStringLiteral("sort-by-date.md")));
+        QVERIFY(isDroppedFile(QStringLiteral("new-item.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral("q7k2m.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral("s9qd2.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral(".sort.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral("sort.md~")));
+        QVERIFY(!isDroppedFile(QStringLiteral("sort.txt")));
+        QVERIFY(!isDroppedFile(QStringLiteral(".md")));
+    }
+
+    void applyOrder_numbersFromOneAndReportsChanges() {
+        QList<Item> items{make(QStringLiteral("qaaaa"), State::Ready), make(QStringLiteral("qbbbb"), State::Ready),
+                          make(QStringLiteral("qcccc"), State::Draft)};
+        items[0].created = QStringLiteral("1");
+        items[1].created = QStringLiteral("2");
+        items[2].created = QStringLiteral("3");
+        items[2].order = 1;
+        const QStringList changed = applyOrder(items, {QStringLiteral("qcccc"), QStringLiteral("qbbbb"), QStringLiteral("qaaaa")});
+        QCOMPARE(changed, (QStringList{QStringLiteral("qbbbb"), QStringLiteral("qaaaa")}));
+        QStringList ids;
+        for (const Item* it : panelOrder(items)) ids << it->id;
+        QCOMPARE(ids, (QStringList{QStringLiteral("qcccc"), QStringLiteral("qbbbb"), QStringLiteral("qaaaa")}));
+        // Written to the file and read back.
+        QVERIFY(renderItem(items[1]).contains(QStringLiteral("order: 2")));
+        QCOMPARE(parseItem(renderItem(items[1]), QStringLiteral("qbbbb"))->order, std::optional<int>(2));
+        QVERIFY(applyOrder(items, {QStringLiteral("qcccc"), QStringLiteral("qbbbb")}).isEmpty());
+    }
+
+    void panelView_shapesNeedsTracksSpursAndLoose() {
+        auto obj = [](std::initializer_list<std::pair<QString, QJsonValue>> kv) {
+            QJsonObject o;
+            for (const auto& [k, v] : kv) o[k] = v;
+            return o;
+        };
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T12:14:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+        const QJsonArray items{
+            obj({{"id", "qaaaa"}, {"title", "Phase 1: file and state core"}, {"state", "done"}, {"stack", "s9qd2"},
+                 {"worker", "claude --model opus"}}),
+            obj({{"id", "qbbbb"}, {"title", "Phase 2: runner and CLI"}, {"state", "review"}, {"stack", "s9qd2"},
+                 {"checks", "pass"}, {"diff", "+412 \u221238"}, {"worker", "claude --model opus"}}),
+            obj({{"id", "qcccc"}, {"title", "Phase 3: panel"}, {"state", "ready"}, {"stack", "s9qd2"},
+                 {"waiting", "waits for qbbbb to be accepted"}}),
+            obj({{"id", "qdddd"}, {"title", "Fix: parser"}, {"state", "draft"}, {"stack", "s9qd2"}, {"fix_of", "qaaaa"}}),
+            obj({{"id", "qeeee"}, {"title", "Sort by updated_at"}, {"state", "running"}, {"stack", "s4hx2"},
+                 {"started", "2026-12-09T12:00:00Z"}, {"worker", "codex -m gpt-6"}}),
+            obj({{"id", "qffff"}, {"title", "Sort control"}, {"state", "ready"}, {"stack", "s4hx2"}}),
+            obj({{"id", "qgggg"}, {"title", "--json for pane list"}, {"state", "review"}, {"checks", "fail"}}),
+            obj({{"id", "qhhhh"}, {"title", "Wrong socket"}, {"state", "blocked"}, {"reason", "Which socket?"}}),
+            obj({{"id", "qjjjj"}, {"title", "README"}, {"state", "draft"}}),
+            obj({{"id", "qkkkk"}, {"title", "Old"}, {"state", "done"}}),
+            obj({{"id", "qmmmm"}, {"title", "Dropped"}, {"state", "dropped"}, {"stack", "s4hx2"}}),
+        };
+        const QJsonArray stacks{
+            obj({{"id", "s9qd2"}, {"title", "Queue feature"}, {"items", QJsonArray{"qaaaa", "qbbbb", "qcccc", "qdddd"}}}),
+            obj({{"id", "s4hx2"}, {"title", "Search sort"}, {"items", QJsonArray{"qeeee", "qffff", "qmmmm"}}}),
+        };
+        const QJsonObject v = panelView(items, stacks, now, QStringLiteral("claude"));
+        // The header's slot counts, by state: one running, one blocked, none checking.
+        const QJsonObject slotCounts = v["counts"].toObject();
+        QCOMPARE(slotCounts["running"].toInt(), 1);
+        QCOMPARE(slotCounts["blocked"].toInt(), 1);
+        QCOMPARE(slotCounts["checking"].toInt(), 0);
+        {
+            QJsonArray withChecking = items;
+            withChecking.append(obj({{"id", "qnnnn"}, {"title", "Checks"}, {"state", "checking"}}));
+            const QJsonObject c = panelView(withChecking, stacks, now, QStringLiteral("claude"))["counts"].toObject();
+            QCOMPARE(c["running"].toInt(), 1);
+            QCOMPARE(c["checking"].toInt(), 1);
+        }
+
+        const QJsonArray needs = v["needs"].toArray();
+        QCOMPARE(needs.size(), 3);
+        QCOMPARE(needs[0].toObject()["id"].toString(), QStringLiteral("qbbbb"));  // review first, in panel order
+        QCOMPARE(needs[0].toObject()["kind"].toString(), QStringLiteral("Review"));
+        QCOMPARE(needs[0].toObject()["where"].toString(), QStringLiteral("Queue feature"));
+        QCOMPARE(needs[0].toObject()["meta"].toString(), QStringLiteral("Checks pass · +412 \u221238 · opus"));
+        QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qgggg"));
+        QCOMPARE(needs[1].toObject()["where"].toString(), QStringLiteral("Loose item"));
+        QCOMPARE(needs[1].toObject()["meta"].toString(), QStringLiteral("Checks failing · claude"));
+        QCOMPARE(needs[2].toObject()["kind"].toString(), QStringLiteral("Blocked"));
+        QCOMPARE(needs[2].toObject()["meta"].toString(), QStringLiteral("Which socket?"));
+
+        const QJsonArray tracks = v["tracks"].toArray();
+        QCOMPARE(tracks.size(), 2);
+        const QJsonObject feature = tracks[0].toObject();
+        QCOMPARE(feature["title"].toString(), QStringLiteral("Queue feature"));
+        QCOMPARE(feature["done"].toInt(), 1);
+        QCOMPARE(feature["total"].toInt(), 3);
+        QCOMPARE(feature["worker"].toString(), QStringLiteral("opus"));
+        const QJsonArray st = feature["stations"].toArray();
+        QCOMPARE(st.size(), 3);
+        QCOMPARE(st[0].toObject()["label"].toString(), QStringLiteral("1 · file and state core"));
+        QCOMPARE(st[0].toObject()["dot"].toString(), QStringLiteral("filled"));
+        QCOMPARE(st[1].toObject()["role"].toString(), QStringLiteral("review"));
+        QCOMPARE(st[1].toObject()["dot"].toString(), QStringLiteral("halo"));
+        QCOMPARE(st[2].toObject()["status"].toString(), QStringLiteral("Waits for phase 2 to be accepted"));
+        QCOMPARE(st[2].toObject()["dot"].toString(), QStringLiteral("ring"));
+        // The fix hangs off the station it fixes.
+        const QJsonArray fixes = st[0].toObject()["fixes"].toArray();
+        QCOMPARE(fixes.size(), 1);
+        QCOMPARE(fixes[0].toObject()["id"].toString(), QStringLiteral("qdddd"));
+        QCOMPARE(fixes[0].toObject()["dot"].toString(), QStringLiteral("dashed"));
+        QCOMPARE(fixes[0].toObject()["status"].toString(), QStringLiteral("Draft · fix for phase 1"));
+
+        const QJsonObject search = tracks[1].toObject();
+        QCOMPARE(search["total"].toInt(), 2);  // the dropped one is gone
+        QCOMPARE(search["worker"].toString(), QStringLiteral("gpt-6"));
+        QCOMPARE(search["stations"].toArray()[0].toObject()["status"].toString(), QStringLiteral("Running · 14m"));
+        QCOMPARE(search["stations"].toArray()[0].toObject()["role"].toString(), QStringLiteral("running"));
+
+        const QJsonArray loose = v["loose"].toArray();
+        QCOMPARE(loose.size(), 3);  // done ones are left out
+        QCOMPARE(loose[2].toObject()["status"].toString(), QStringLiteral("Draft"));
+
+        const QJsonArray units = v["units"].toArray();
+        QCOMPARE(units.size(), 5);
+        QCOMPARE(units[0].toObject()["stack"].toString(), QStringLiteral("s9qd2"));
+        QCOMPARE(units[0].toObject()["items"].toArray().size(), 4);
+        QCOMPARE(units[2].toObject()["item"].toString(), QStringLiteral("qgggg"));
+
+        const QJsonObject counts = v["counts"].toObject();
+        QCOMPARE(counts["review"].toInt(), 2);
+        QCOMPARE(counts["blocked"].toInt(), 1);
+        QCOMPARE(counts["running"].toInt(), 1);
+
+        // A stack with everything done has no track.
+        QJsonArray allDone{obj({{"id", "qaaaa"}, {"title", "A"}, {"state", "done"}, {"stack", "s9qd2"}})};
+        QVERIFY(panelView(allDone, stacks, now)["tracks"].toArray().isEmpty());
+    }
+
+    void shortWorkerAndElapsed() {
+        QCOMPARE(shortWorker(QStringLiteral("claude --model opus")), QStringLiteral("opus"));
+        QCOMPARE(shortWorker(QStringLiteral("codex -m gpt-6-sol")), QStringLiteral("gpt-6-sol"));
+        QCOMPARE(shortWorker(QStringLiteral("/usr/bin/claude")), QStringLiteral("claude"));
+        QCOMPARE(shortWorker(QString()), QString());
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T13:05:30Z"), Qt::ISODate).toMSecsSinceEpoch();
+        QCOMPARE(elapsedText(QStringLiteral("2026-12-09T12:00:00Z"), now), QStringLiteral("1h 05m"));
+        QCOMPARE(elapsedText(QStringLiteral("2026-12-09T13:05:00.120Z"), now), QStringLiteral("0m"));
+        QCOMPARE(elapsedText(QStringLiteral("nonsense"), now), QString());
     }
 };
 

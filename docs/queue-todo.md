@@ -48,14 +48,14 @@ starts.
 
 Build to the approved tracks mock: https://claude.ai/artifact/33Mqj3RX37fQ9bdjgnDym1
 
-- [ ] Needs you strip, tracks with stations and fix spurs, detail drawer, motion as in the mock.
-- [ ] `QueuePanel.qml` next to Agents, for the focused pane's repo; sections by state, Review first.
-- [ ] Stacks as indented groups with progress; base and fixes shown per row.
-- [ ] Per-state actions (Edit, Ready, Go to pane, Open diff against base, Check output, Accept, Send back, Add fix, Retry, Drop).
-- [ ] Drag to reorder → `order:` field.
-- [ ] "+ Add" and palette "Queue: Add item" open a spec template in the editor.
-- [ ] Folder watcher: dropped `.md` files get an id, a rename and draft state; edits refresh the panel.
-- [ ] "No checks in this repo" warning.
+- [x] Needs you strip, tracks with stations and fix spurs, detail drawer, motion as in the mock.
+- [x] The panel next to Agents, for the focused pane's repo (`QueueView.qml`; sidebar at narrow width, a pane at full width). Laid out as the mock's tracks rather than sections by state: Needs you (review, then blocked, then stale) leads.
+- [x] Stacks as tracks with progress; base in the drawer, fixes as spurs under their station.
+- [x] Per-state actions (Edit spec, Mark ready, Go to pane, Open diff against base, Check output, Accept, Send back, Add fix, Retry, Drop).
+- [x] Drag to reorder → `order:` field (`queue_order`, `cortland-ctl queue order`).
+- [x] "+ Add" and palette "Queue: Add item" open a spec template in the editor (`queue_template`, `cortland-ctl queue new`).
+- [x] Folder watcher: dropped `.md` files get an id, a rename and draft state; edits refresh the panel (pushed `queue` state events, no polling).
+- [x] "No checks in this repo" warning.
 
 ## 4. Blocked flow and limits
 

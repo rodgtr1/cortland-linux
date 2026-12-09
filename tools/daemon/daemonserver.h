@@ -8,6 +8,7 @@
 #include "telemetrycore.h"
 
 #include <QByteArray>
+#include <QFileSystemWatcher>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -411,12 +412,25 @@ private:
         bool tickAgain = false;
         QSet<QString> starting;  // items being started (worktree, task, pane)
         QSet<QString> checking;  // items whose checks are running
+        QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
+        QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
     };
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
     void handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                      const DaemonSession* callerSession);
     void queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root, bool agent);
+    // queue_add's work: the reply ({ok, result} or {ok: false, error}).
+    // `dropped`: a file dropped into the folder, adopted as it says (a draft
+    // unless it says ready and may be).
+    QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false);
+    // The folder watcher (phase 3): watches root's queue folder and its item
+    // files; a change adopts dropped files (an id, a rename, draft) and tells
+    // the windows ({kind: "queue", root, renamed?}) so their panels refresh.
+    void queueWatch(const QString& root);
+    void queueFolderChanged(const QString& root);
+    void queueChanged(const QString& root, const QJsonArray& renamed = {});
+    QFileSystemWatcher* m_queueWatcher = nullptr;
     // Mail and events for a queue lead; true when `childId` reports to one.
     bool queueWorkerEvent(const QString& childId, const QJsonObject& event);
     // A message reached a worker pane: a blocked item's answer.

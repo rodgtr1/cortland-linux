@@ -28,8 +28,12 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QProcess>
+#include <QRegularExpression>
+#include <QJsonDocument>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
+
+#include <algorithm>
 
 namespace cortlandd {
 namespace {
@@ -151,6 +155,19 @@ QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QStrin
             o[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
         }
     }
+    // What review would show: the branch's own changes on its base.
+    if ((it.state == queue::State::Review || it.state == queue::State::Done) && !it.branch.isEmpty() &&
+        !it.base.isEmpty() && branchExists(root, it.branch)) {
+        const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--shortstat"),
+                                 it.base + QStringLiteral("...") + it.branch});
+        if (g.ok) {
+            static const QRegularExpression ins(QStringLiteral("(\\d+) insertion")), del(QStringLiteral("(\\d+) deletion"));
+            const auto a = ins.match(g.out), d = del.match(g.out);
+            o[QStringLiteral("diff")] = QStringLiteral("+%1 \u2212%2")
+                                            .arg(a.hasMatch() ? a.captured(1) : QStringLiteral("0"),
+                                                 d.hasMatch() ? d.captured(1) : QStringLiteral("0"));
+        }
+    }
     return o;
 }
 
@@ -221,6 +238,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     const QString qdir = queue::queueDir(root);
     QueueRunner& run = m_queues[root];
     run.root = root;
+    queueWatch(root);
     auto reply = [conn](const QJsonObject& o) { conn->reply(o); };
     auto fail = [conn](const QString& e) { conn->reply(qFail(e)); };
     QPointer<IpcConnection> c(conn);
@@ -239,7 +257,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                       {QStringLiteral("busy"), busy},
                       {QStringLiteral("max_running"), m_config->queueMaxRunning()},
                       {QStringLiteral("counts"), counts},
-                      {QStringLiteral("has_checks"), repoHasChecks(root, m_config)}};
+                      {QStringLiteral("has_checks"), repoHasChecks(root, m_config)},
+                      {QStringLiteral("default_worker"), m_config->queueWorker()}};
         if (!q.why.isEmpty()) o[QStringLiteral("why")] = q.why;
         if (!q.anchorPane.isEmpty()) o[QStringLiteral("anchor_pane")] = q.anchorPane;
         return o;
@@ -250,12 +269,14 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         run.on = true;
         run.why.clear();
         queueTick(root);
+        queueChanged(root);
         return reply(qOk(status()));
     }
     if (action == QLatin1String("queue_stop")) {
         // Workers already at work go on; nothing new starts.
         run.on = false;
         run.why.clear();
+        queueChanged(root);
         return reply(qOk(status()));
     }
 
@@ -286,6 +307,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (pick.waiting.contains(it.id)) o[QStringLiteral("waiting")] = pick.waiting.value(it.id);
                         const QString report = readText(queue::reportPath(qdir, it.id));
                         if (!report.isEmpty()) o[QStringLiteral("report")] = report;
+                        // The last checks, one entry each (name, state, exit_code, output_tail).
+                        const QJsonDocument checks = QJsonDocument::fromJson(
+                            readText(queue::reportPath(qdir, it.id).chopped(3) + QStringLiteral(".checks.json")).toUtf8());
+                        if (checks.isArray()) o[QStringLiteral("checks_results")] = checks.array();
                         return {{QStringLiteral("item"), o}};
                     }
                     return {{QStringLiteral("error"), QStringLiteral("No queue item %1 in %2").arg(id, root)}};
@@ -300,129 +325,92 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 }
                 QJsonObject res{{QStringLiteral("root"), root}, {QStringLiteral("default_branch"), def},
                                 {QStringLiteral("items"), out}};
+                // The stacks those items belong to, for their titles and order.
+                QJsonArray stacks;
+                QSet<QString> seen;
+                for (const QJsonValue& v : out) {
+                    const QString sid = v.toObject().value(QStringLiteral("stack")).toString();
+                    if (sid.isEmpty() || seen.contains(sid)) continue;
+                    seen.insert(sid);
+                    if (const auto st = queue::loadStack(qdir, sid))
+                        stacks << QJsonObject{{QStringLiteral("id"), st->id}, {QStringLiteral("title"), st->title},
+                                              {QStringLiteral("items"), QJsonArray::fromStringList(st->items)}};
+                }
+                res[QStringLiteral("stacks")] = stacks;
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
                 return res;
             },
-            [c](const QJsonObject& res) {
+            [this, c, root](QJsonObject res) {
                 if (!c || c->closed()) return;
-                if (res.contains(QStringLiteral("error"))) c->reply(qFail(res.value(QStringLiteral("error")).toString()));
-                else c->reply(qOk(res));
+                if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
+                // The worker's pane, for the panel's Go to pane.
+                auto withPane = [this](QJsonObject o) {
+                    const QString task = o.value(QStringLiteral("task")).toString();
+                    if (task.isEmpty() || !m_tasks.contains(task)) return o;
+                    const taskboard::Worker* w = m_tasks[task].worker(o.value(QStringLiteral("worker_id")).toString());
+                    if (w && !w->paneId.isEmpty() && findSessionByPaneId(w->paneId)) o[QStringLiteral("pane")] = w->paneId;
+                    return o;
+                };
+                if (res.contains(QStringLiteral("item"))) {
+                    res[QStringLiteral("item")] = withPane(res.value(QStringLiteral("item")).toObject());
+                } else {
+                    QJsonArray items;
+                    for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray()) items << withPane(v.toObject());
+                    res[QStringLiteral("items")] = items;
+                    const QueueRunner& q = m_queues[root];
+                    if (!q.dropErrors.isEmpty()) {
+                        QJsonArray errors = res.value(QStringLiteral("errors")).toArray();
+                        for (auto it = q.dropErrors.cbegin(); it != q.dropErrors.cend(); ++it)
+                            errors << QStringLiteral("%1: %2").arg(it.key(), it.value());
+                        res[QStringLiteral("errors")] = errors;
+                    }
+                }
+                c->reply(qOk(res));
             });
         return;
     }
 
-    auto taken = [qdir](const QString& id) {
-        return QFileInfo::exists(queue::itemPath(qdir, id)) || QFileInfo::exists(queue::stackPath(qdir, id));
-    };
     const bool hasChecks = repoHasChecks(root, m_config);
 
-    if (action == QLatin1String("queue_add")) {
-        const QString text = r.value(QStringLiteral("text")).toString();
-        if (text.trimmed().isEmpty() || text.size() > 200000) return fail(QStringLiteral("queue add needs a spec"));
-        const bool wantReady = r.value(QStringLiteral("ready")).toBool() && !agent;
-        QStringList after;
-        for (const QJsonValue& v : r.value(QStringLiteral("after")).toArray()) after << v.toString().trimmed().toLower();
-        for (const QString& a : after)
-            if (!queue::isItemId(a) || !QFileInfo::exists(queue::itemPath(qdir, a)))
-                return fail(QStringLiteral("No queue item %1 to come after").arg(a));
-        const QString afterMode = r.value(QStringLiteral("after_mode")).toString();
-        if (!afterMode.isEmpty() && afterMode != QLatin1String("accept") && afterMode != QLatin1String("checks"))
-            return fail(QStringLiteral("--after-mode is accept or checks"));
-        // Overrides from the command line, on top of the file's own fields.
-        auto override = [&](queue::Item& it, bool first) {
-            if (r.contains(QStringLiteral("worker"))) it.worker = r.value(QStringLiteral("worker")).toString();
-            if (!afterMode.isEmpty())
-                it.afterMode = afterMode == QLatin1String("checks") ? queue::AfterMode::Checks : queue::AfterMode::Accept;
-            if (first)
-                for (const QString& a : after)
-                    if (!it.after.contains(a)) it.after << a;
-            // Only drafts and ready come in from a file; the rest is Cortland's.
-            if (agent || (it.state != queue::State::Draft && it.state != queue::State::Ready)) it.state = queue::State::Draft;
-        };
-        auto makeReady = [&](queue::Item& it) -> QString {
-            if (!wantReady || it.state == queue::State::Ready) return {};
-            QString why;
-            if (!queue::canMarkReady(it, hasChecks, &why)) return why;
-            queue::apply(it, queue::Event::MarkReady);
-            return {};
-        };
-        const QDateTime stamp = QDateTime::currentDateTimeUtc();
-        auto created = [&](int i) {
-            return stamp.addMSecs(i).toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss.zzz'Z'"));
-        };
+    if (action == QLatin1String("queue_add")) return reply(queueAdd(root, r, agent));
 
-        if (queue::isStackPlan(text)) {
-            if (r.contains(QStringLiteral("fix_of"))) return fail(QStringLiteral("--fix-of adds one item, not a stack"));
-            QString why;
-            auto plan = queue::parseStackPlan(text, taken, {}, &why);
-            if (!plan) return fail(why);
-            for (int i = 0; i < plan->items.size(); ++i) {
-                queue::Item& it = plan->items[i];
-                override(it, i == 0);
-                it.created = created(i);
-                if (const QString e = makeReady(it); !e.isEmpty()) return fail(QStringLiteral("%1: %2").arg(it.title, e));
-            }
-            QString error;
-            if (!queue::createStack(qdir, plan->stack, &error)) return fail(error);
-            QJsonArray ids;
-            for (const queue::Item& it : plan->items) {
-                if (!queue::createItem(qdir, it, &error)) return fail(error);
-                ids << it.id;
-            }
-            QJsonObject out{{QStringLiteral("stack"), plan->stack.id}, {QStringLiteral("items"), ids},
-                            {QStringLiteral("state"), queue::stateName(plan->items.first().state)},
-                            {QStringLiteral("dir"), qdir}};
-            if (agent && r.value(QStringLiteral("ready")).toBool())
-                out[QStringLiteral("note")] = QStringLiteral("Added as drafts: items from an agent's pane always are");
-            queueTick(root);
-            return reply(qOk(out));
+    // Drag to reorder: the ids in their new panel order.
+    if (action == QLatin1String("queue_order")) {
+        QStringList ids;
+        for (const QJsonValue& v : r.value(QStringLiteral("ids")).toArray()) {
+            const QString id = v.toString().trimmed().toLower();
+            if (!queue::isItemId(id)) return fail(QStringLiteral("queue order takes item ids (q…)"));
+            if (!ids.contains(id)) ids << id;
         }
-
-        queue::Item it;
-        if (text.startsWith(QLatin1String("---"))) {
-            QString why;
-            auto parsed = queue::parseItem(text, QString(), &why);
-            if (!parsed) return fail(why);
-            it = *parsed;
-        } else {
-            it.body = text.trimmed() + QLatin1Char('\n');
+        if (ids.isEmpty()) return fail(QStringLiteral("queue order needs the ids in their new order"));
+        QList<queue::Item> items = queue::loadItems(qdir);
+        for (const QString& id : ids) {
+            const bool known = std::any_of(items.cbegin(), items.cend(), [&](const queue::Item& it) { return it.id == id; });
+            if (!known) return fail(QStringLiteral("No queue item %1").arg(id));
         }
-        it.id = queue::newItemId(taken);
-        if (it.id.isEmpty()) return fail(QStringLiteral("Couldn't choose an item id"));
-        if (r.contains(QStringLiteral("title"))) it.title = r.value(QStringLiteral("title")).toString().simplified();
-        if (it.title.isEmpty()) it.title = it.body.trimmed().section(QLatin1Char('\n'), 0, 0).simplified().left(80);
-        if (r.contains(QStringLiteral("done_when"))) it.doneWhen = r.value(QStringLiteral("done_when")).toString().trimmed();
-        if (it.doneWhen.isEmpty()) it.doneWhen = QStringLiteral("verify");
-        override(it, true);
-        it.created = created(0);
-
-        std::optional<queue::Item> owner;
-        std::optional<queue::Stack> stack;
-        const QString fixOf = r.value(QStringLiteral("fix_of")).toString().trimmed().toLower();
-        if (!fixOf.isEmpty()) {
-            QString why;
-            owner = queue::loadItem(qdir, fixOf, &why);
-            if (!owner) return fail(why);
-            if (!owner->stack.isEmpty()) {
-                stack = queue::loadStack(qdir, owner->stack, &why);
-                if (!stack) return fail(why);
-            }
-            queue::addFix(*owner, it, stack ? &*stack : nullptr);
-            if (!r.contains(QStringLiteral("title"))) it.title = QStringLiteral("Fix: %1").arg(owner->title);
-        }
-        if (const QString e = makeReady(it); !e.isEmpty()) return fail(e);
+        const QStringList changed = queue::applyOrder(items, ids);
         QString error;
-        if (!queue::createItem(qdir, it, &error)) return fail(error);
-        if (owner && !queue::saveItem(qdir, *owner, &error)) return fail(error);
-        if (stack && !queue::saveStack(qdir, *stack, &error)) return fail(error);
-        QJsonObject out{{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)},
-                        {QStringLiteral("file"), queue::itemPath(qdir, it.id)}};
-        if (!it.stack.isEmpty()) out[QStringLiteral("stack")] = it.stack;
-        if (!it.after.isEmpty()) out[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
-        if (agent && r.value(QStringLiteral("ready")).toBool())
-            out[QStringLiteral("note")] = QStringLiteral("Added as a draft: items from an agent's pane always are");
+        for (const queue::Item& it : items)
+            if (changed.contains(it.id) && !queue::saveItem(qdir, it, &error)) return fail(error);
         queueTick(root);
-        return reply(qOk(out));
+        return reply(qOk({{QStringLiteral("order"), QJsonArray::fromStringList(ids)},
+                          {QStringLiteral("changed"), QJsonArray::fromStringList(changed)}}));
+    }
+
+    // "+ Add": a new spec from the template, in the folder. The watcher
+    // leaves it alone until it's saved with changes, then adopts it.
+    if (action == QLatin1String("queue_template")) {
+        QDir().mkpath(qdir);
+        const QString text = queue::newItemTemplate(QFileInfo(root).fileName());
+        for (int n = 1; n < 100; ++n) {
+            const QString path = QDir(qdir).filePath(queue::templateFileName(n));
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::NewOnly)) continue;
+            f.write(text.toUtf8());
+            f.close();
+            return reply(qOk({{QStringLiteral("file"), path}, {QStringLiteral("root"), root}}));
+        }
+        return fail(QStringLiteral("Couldn't write a new item template in %1").arg(qdir));
     }
 
     // The rest name an item (or, for ready and drop, a stack).
@@ -526,6 +514,222 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     fail(QStringLiteral("Unknown command: %1").arg(action));
 }
 
+QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped) {
+    const QString qdir = queue::queueDir(root);
+    auto taken = [qdir](const QString& id) {
+        return QFileInfo::exists(queue::itemPath(qdir, id)) || QFileInfo::exists(queue::stackPath(qdir, id));
+    };
+    const bool hasChecks = repoHasChecks(root, m_config);
+
+    const QString text = r.value(QStringLiteral("text")).toString();
+    if (text.trimmed().isEmpty() || text.size() > 200000) return qFail(QStringLiteral("queue add needs a spec"));
+    const bool wantReady = r.value(QStringLiteral("ready")).toBool() && !agent;
+    QStringList after;
+    for (const QJsonValue& v : r.value(QStringLiteral("after")).toArray()) after << v.toString().trimmed().toLower();
+    for (const QString& a : after)
+        if (!queue::isItemId(a) || !QFileInfo::exists(queue::itemPath(qdir, a)))
+            return qFail(QStringLiteral("No queue item %1 to come after").arg(a));
+    const QString afterMode = r.value(QStringLiteral("after_mode")).toString();
+    if (!afterMode.isEmpty() && afterMode != QLatin1String("accept") && afterMode != QLatin1String("checks"))
+        return qFail(QStringLiteral("--after-mode is accept or checks"));
+    // Overrides from the command line, on top of the file's own fields.
+    auto override = [&](queue::Item& it, bool first) {
+        if (r.contains(QStringLiteral("worker"))) it.worker = r.value(QStringLiteral("worker")).toString();
+        if (!afterMode.isEmpty())
+            it.afterMode = afterMode == QLatin1String("checks") ? queue::AfterMode::Checks : queue::AfterMode::Accept;
+        if (first)
+            for (const QString& a : after)
+                if (!it.after.contains(a)) it.after << a;
+        // Only drafts and ready come in from a file; the rest is Cortland's.
+        if (agent || (it.state != queue::State::Draft && it.state != queue::State::Ready)) it.state = queue::State::Draft;
+        // A dropped file that says ready is, if the ready rule lets it be.
+        if (dropped && it.state == queue::State::Ready) {
+            queue::Item asDraft = it;
+            asDraft.state = queue::State::Draft;
+            if (!queue::canMarkReady(asDraft, hasChecks)) it.state = queue::State::Draft;
+        }
+    };
+    auto makeReady = [&](queue::Item& it) -> QString {
+        if (!wantReady || it.state == queue::State::Ready) return {};
+        QString why;
+        if (!queue::canMarkReady(it, hasChecks, &why)) return why;
+        queue::apply(it, queue::Event::MarkReady);
+        return {};
+    };
+    const QDateTime stamp = QDateTime::currentDateTimeUtc();
+    auto created = [&](int i) {
+        return stamp.addMSecs(i).toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss.zzz'Z'"));
+    };
+
+    if (queue::isStackPlan(text)) {
+        if (r.contains(QStringLiteral("fix_of"))) return qFail(QStringLiteral("--fix-of adds one item, not a stack"));
+        QString why;
+        auto plan = queue::parseStackPlan(text, taken, {}, &why);
+        if (!plan) return qFail(why);
+        for (int i = 0; i < plan->items.size(); ++i) {
+            queue::Item& it = plan->items[i];
+            override(it, i == 0);
+            it.created = created(i);
+            if (const QString e = makeReady(it); !e.isEmpty()) return qFail(QStringLiteral("%1: %2").arg(it.title, e));
+        }
+        QString error;
+        if (!queue::createStack(qdir, plan->stack, &error)) return qFail(error);
+        QJsonArray ids;
+        for (const queue::Item& it : plan->items) {
+            if (!queue::createItem(qdir, it, &error)) return qFail(error);
+            ids << it.id;
+        }
+        QJsonObject out{{QStringLiteral("stack"), plan->stack.id}, {QStringLiteral("items"), ids},
+                        {QStringLiteral("state"), queue::stateName(plan->items.first().state)},
+                        {QStringLiteral("dir"), qdir}};
+        if (agent && r.value(QStringLiteral("ready")).toBool())
+            out[QStringLiteral("note")] = QStringLiteral("Added as drafts: items from an agent's pane always are");
+        queueTick(root);
+        return qOk(out);
+    }
+
+    queue::Item it;
+    if (text.startsWith(QLatin1String("---"))) {
+        QString why;
+        auto parsed = queue::parseItem(text, QString(), &why);
+        if (!parsed) return qFail(why);
+        it = *parsed;
+    } else {
+        it.body = text.trimmed() + QLatin1Char('\n');
+    }
+    it.id = queue::newItemId(taken);
+    if (it.id.isEmpty()) return qFail(QStringLiteral("Couldn't choose an item id"));
+    if (r.contains(QStringLiteral("title"))) it.title = r.value(QStringLiteral("title")).toString().simplified();
+    if (it.title.isEmpty()) it.title = queue::titleFromSpec(it.body);
+    if (it.title.isEmpty()) return qFail(QStringLiteral("queue add needs a spec"));
+    if (r.contains(QStringLiteral("done_when"))) it.doneWhen = r.value(QStringLiteral("done_when")).toString().trimmed();
+    if (it.doneWhen.isEmpty()) it.doneWhen = QStringLiteral("verify");
+    override(it, true);
+    it.created = created(0);
+
+    std::optional<queue::Item> owner;
+    std::optional<queue::Stack> stack;
+    const QString fixOf = r.value(QStringLiteral("fix_of")).toString().trimmed().toLower();
+    if (!fixOf.isEmpty()) {
+        QString why;
+        owner = queue::loadItem(qdir, fixOf, &why);
+        if (!owner) return qFail(why);
+        if (!owner->stack.isEmpty()) {
+            stack = queue::loadStack(qdir, owner->stack, &why);
+            if (!stack) return qFail(why);
+        }
+        queue::addFix(*owner, it, stack ? &*stack : nullptr);
+        if (!r.contains(QStringLiteral("title"))) it.title = QStringLiteral("Fix: %1").arg(owner->title);
+    }
+    if (const QString e = makeReady(it); !e.isEmpty()) return qFail(e);
+    QString error;
+    if (!queue::createItem(qdir, it, &error)) return qFail(error);
+    if (owner && !queue::saveItem(qdir, *owner, &error)) return qFail(error);
+    if (stack && !queue::saveStack(qdir, *stack, &error)) return qFail(error);
+    QJsonObject out{{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)},
+                    {QStringLiteral("file"), queue::itemPath(qdir, it.id)}};
+    if (!it.stack.isEmpty()) out[QStringLiteral("stack")] = it.stack;
+    if (!it.after.isEmpty()) out[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
+    if (agent && r.value(QStringLiteral("ready")).toBool())
+        out[QStringLiteral("note")] = QStringLiteral("Added as a draft: items from an agent's pane always are");
+    queueTick(root);
+    return qOk(out);
+}
+
+// --- The folder watcher -------------------------------------------------------------
+
+void DaemonServer::queueWatch(const QString& root) {
+    if (!m_queueWatcher) {
+        m_queueWatcher = new QFileSystemWatcher(this);
+        auto changed = [this](const QString& path) {
+            // The item file or the folder: either way, its repository's queue.
+            for (auto it = m_queues.begin(); it != m_queues.end(); ++it) {
+                const QString qdir = queue::queueDir(it.key());
+                if (path != qdir && !path.startsWith(qdir + QLatin1Char('/'))) continue;
+                if (it->folderDebounce) it->folderDebounce->start();
+                return;
+            }
+        };
+        connect(m_queueWatcher, &QFileSystemWatcher::directoryChanged, this, changed);
+        connect(m_queueWatcher, &QFileSystemWatcher::fileChanged, this, changed);
+    }
+    QueueRunner& run = m_queues[root];
+    run.root = root;
+    if (!run.folderDebounce) {
+        run.folderDebounce = new QTimer(this);
+        run.folderDebounce->setSingleShot(true);
+        run.folderDebounce->setInterval(250);
+        connect(run.folderDebounce, &QTimer::timeout, this, [this, root] { queueFolderChanged(root); });
+    }
+    const QString qdir = queue::queueDir(root);
+    // The folder is the queue's own: made here so files dropped in later are seen.
+    if (!QFileInfo(qdir).isDir()) QDir().mkpath(qdir);
+    QStringList want{qdir};
+    for (const QFileInfo& f : QDir(qdir).entryInfoList({QStringLiteral("*.md")}, QDir::Files))
+        want << f.absoluteFilePath();
+    const QStringList have = m_queueWatcher->files() + m_queueWatcher->directories();
+    QStringList add;
+    for (const QString& p : want)
+        if (!have.contains(p)) add << p;
+    if (!add.isEmpty()) m_queueWatcher->addPaths(add);
+}
+
+void DaemonServer::queueFolderChanged(const QString& root) {
+    if (!m_config || !m_config->queueEnabled()) return;
+    const QString qdir = queue::queueDir(root);
+    QueueRunner& run = m_queues[root];
+    // Adopt dropped files: an id, a rename to <id>.md, draft unless they say
+    // ready (and may be). A stack plan becomes its stack. "+ Add"'s template
+    // waits until it's been edited.
+    QJsonArray renamed;
+    const QString repoName = QFileInfo(root).fileName();
+    for (const QFileInfo& f : QDir(qdir).entryInfoList({QStringLiteral("*.md")}, QDir::Files, QDir::Name)) {
+        if (!queue::isDroppedFile(f.fileName())) continue;
+        const QString path = f.absoluteFilePath();
+        // Still being written (or saved empty): the next change brings it back.
+        if (f.size() == 0) continue;
+        const QString text = readText(path);
+        if (queue::isUnchangedTemplate(text, repoName)) {
+            run.dropErrors.remove(f.fileName());
+            continue;
+        }
+        const QJsonObject res = queueAdd(root, {{QStringLiteral("text"), queue::withoutTemplateNote(text)}}, false, true);
+        if (!res.value(QStringLiteral("ok")).toBool()) {
+            run.dropErrors.insert(f.fileName(), res.value(QStringLiteral("error")).toString());
+            continue;
+        }
+        run.dropErrors.remove(f.fileName());
+        QFile::remove(path);
+        const QJsonObject out = res.value(QStringLiteral("result")).toObject();
+        QJsonObject entry{{QStringLiteral("from"), path}};
+        if (out.contains(QStringLiteral("id"))) {
+            entry[QStringLiteral("to")] = out.value(QStringLiteral("file")).toString();
+            entry[QStringLiteral("id")] = out.value(QStringLiteral("id")).toString();
+        } else {
+            const QString first = out.value(QStringLiteral("items")).toArray().first().toString();
+            entry[QStringLiteral("to")] = queue::itemPath(qdir, first);
+            entry[QStringLiteral("id")] = first;
+            entry[QStringLiteral("stack")] = out.value(QStringLiteral("stack")).toString();
+        }
+        renamed << entry;
+    }
+    // Forget errors for files that are gone.
+    for (auto it = run.dropErrors.begin(); it != run.dropErrors.end();) {
+        if (QFileInfo::exists(QDir(qdir).filePath(it.key()))) ++it;
+        else it = run.dropErrors.erase(it);
+    }
+    queueWatch(root);  // new files, and files an atomic save replaced
+    // An edit may have made something startable.
+    queueTick(root);
+    queueChanged(root, renamed);
+}
+
+void DaemonServer::queueChanged(const QString& root, const QJsonArray& renamed) {
+    QJsonObject ev{{QStringLiteral("kind"), QStringLiteral("queue")}, {QStringLiteral("root"), root}};
+    if (!renamed.isEmpty()) ev[QStringLiteral("renamed")] = renamed;
+    pushStateEvent(ev);
+}
+
 // --- Starting items ---------------------------------------------------------------
 
 void DaemonServer::queueTick(const QString& root) {
@@ -585,6 +789,7 @@ void DaemonServer::queueTick(const QString& root) {
             QueueRunner& run = m_queues[root];
             run.ticking = false;
             if (!run.on) return;
+            const QString whyBefore = run.why;
             if (!n.error.isEmpty()) {
                 run.why = n.error;
             } else if (n.pick.id.isEmpty()) {
@@ -611,12 +816,15 @@ void DaemonServer::queueTick(const QString& root) {
                     if (!error.isEmpty()) {
                         q.starting.remove(item.id);
                         q.why = error;
+                        queueChanged(root);
                         return;
                     }
                     Q_UNUSED(pane);
                     queueStart(root, item, base, branch, packed);
                 });
             }
+            // The panel's header says why nothing starts.
+            if (run.why != whyBefore) queueChanged(root);
             if (run.tickAgain || !n.pick.id.isEmpty()) queueTick(root);
         });
 }
@@ -981,6 +1189,13 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
                 queue::apply(*it, queue::Event::ChecksFail);
             }
         }
+        // Each check's result, for the panel's Check output.
+        writeText(queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".checks.json"),
+                  QString::fromUtf8(QJsonDocument(resp.value(QStringLiteral("result"))
+                                                      .toObject()
+                                                      .value(QStringLiteral("checks"))
+                                                      .toArray())
+                                        .toJson(QJsonDocument::Compact)));
         queue::saveItem(qdir, *it);
         // The automatic round: the failure goes back to the same worker.
         if (it->state == queue::State::Running && m_tasks.contains(it->task)) {

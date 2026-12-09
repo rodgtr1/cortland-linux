@@ -244,6 +244,47 @@ QString failureMessage(const QString& checksDetail, const QString& outputTail);
 // An item as queue_list / queue_show return it. `body` adds the spec.
 QJsonObject toJson(const Item& item, bool body = false);
 
+// ---- The panel and the folder (phase 3) ----
+
+// The spec "+ Add" and "Queue: Add item" open in the editor, for the
+// repository named `repoName`. Saved unchanged it stays a template: the folder
+// watcher only adopts it once it's been edited.
+QString newItemTemplate(const QString& repoName);
+bool isUnchangedTemplate(const QString& text, const QString& repoName);
+// A saved template's text without its note, and the title to give it when the
+// title line was left empty: its first line of spec that isn't one of the
+// template's headings.
+QString withoutTemplateNote(const QString& text);
+QString titleFromSpec(const QString& body);
+// The file name "+ Add" writes the template to, `n` making it unique.
+QString templateFileName(int n);
+
+// A file in the queue folder the watcher adopts: a visible "*.md" whose name
+// isn't an item id (an id's file is already an item).
+bool isDroppedFile(const QString& fileName);
+
+// Drag to reorder: `ids` in their new panel order get order 1, 2, 3, …; the
+// items whose order changed are returned (changed in `items`).
+QStringList applyOrder(QList<Item>& items, const QStringList& ids);
+
+// The tracks view (docs/queue.md, the approved mock), shaped from what
+// queue_list returns: `items` in panel order and their `stacks`. Returns
+//   needs:  review, blocked and stale items as cards {id, title, kind, role, where, meta}
+//   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
+//   loose:  items in no stack, not done or dropped, as stations
+//   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
+//   counts: {review, blocked, stale, running, open}
+// A station is its item plus label, status, role (done | review | blocked |
+// stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
+// a stack's stations carry their fix items as `fixes`. `nowMs` is for a
+// running item's elapsed time.
+QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
+                      const QString& defaultWorker = {});
+// "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.
+QString shortWorker(const QString& command);
+// "14m", "1h 05m" from an ISO time to `nowMs`.
+QString elapsedText(const QString& isoStart, qint64 nowMs);
+
 // Whether an action may come from an agent's pane (a sandboxed pane, a task
 // worker, or one with an agent running): only adding drafts and reading.
 bool agentMay(const QString& action);

@@ -2250,8 +2250,25 @@ started)}`. States: `draft`, `ready`, `running`, `checking`, `review`,
 | `queue_send_back` | `id`, `text` (feedback) | review → running: `text` is typed into the same worker's pane (`<cortland from="you" kind="feedback">`). Fails when the worker has ended: retry instead. |
 | `queue_retry` | `id` | review \| blocked \| stale → ready: the pane closes, the task ends, a clean worktree is removed, and the next run starts on a fresh branch (`queue/<id>-<slug>-2`, …). Started items after it go stale. |
 | `queue_drop` | `id` (item or stack), `remove_worktree` (bool) | → dropped (a stack: everything in it not done). Closes the pane and ends the task; `remove_worktree` removes the worktree even with changes. Started items after it go stale. |
+| `queue_order` | `ids` (item ids, in their new panel order) | Drag to reorder: the items get `order` 1, 2, 3, … in that order (others keep theirs). Replies `{order, changed}`. Not from an agent's pane. |
+| `queue_template` | | "+ Add": writes a new spec from the template to `new-item.md` (`new-item-2.md`, …) in the queue folder and replies `{file, root}` for the editor. The folder watcher leaves it alone until it's saved with changes. Not from an agent's pane. |
 | `queue_start` / `queue_stop` | | Turns this repository's runner on or off (off at first, and after a restart). Stopping starts nothing new; workers at work carry on. Replies as `queue_status`. |
 | `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, why?, anchor_pane?}`. `why` says why nothing is starting. |
+
+**Items** also carry `pane` (the worker's pane, while it exists) in
+`queue_list` and `queue_show`, for the panel's Go to pane.
+
+**The folder watcher.** Any queue action makes `cortlandd` watch that
+repository's queue folder (made if missing) and its item files. A visible
+`*.md` whose name isn't an item id is adopted: it gets an id and becomes
+`<id>.md` (a `stack: true` plan becomes its stack and items), a draft unless
+it says `state: ready` and the ready rule allows it; the original file is
+removed. One that can't be adopted stays, and `queue_list`'s `errors` says
+why. After every change to the folder (an edit, a drop, the runner saving an
+item) and when the runner starts, stops or its `why` changes, attached
+windows get the state event `{kind: "queue", root, renamed?: [{from, to, id,
+stack?}]}`; the panel refreshes on it, and an editor showing a renamed file
+follows it to its new name.
 
 **The runner** (in `cortlandd`) starts the first ready item, in panel
 order, whose dependencies are met and whose base can be decided, while

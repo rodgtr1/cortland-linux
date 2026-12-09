@@ -1,0 +1,400 @@
+import QtQuick
+import QtQuick.Controls
+
+// The queue's detail drawer (QueueView.qml), sliding in from the right: id
+// and where, title and status, worker, branch, base and after, the worker's
+// question with an answer box when blocked, the spec, the report and each
+// check with its output, and the actions for the item's state (a feedback
+// box for Send back).
+Rectangle {
+    id: drawer
+    property var queueView
+    readonly property var v: queueView
+    readonly property var it: v.sel || ({})
+    readonly property var d: v.detail || ({})
+    readonly property string state_: it.state || ""
+    property bool showOutput: false
+    property bool confirmDrop: false
+
+    color: v.narrow ? appTheme.mantle : appTheme.mantle
+    Rectangle { width: 1; height: parent.height; color: v.cLine; visible: !v.narrow }
+
+    function focusFeedback() { Qt.callLater(() => { feedback.forceActiveFocus(); flick.contentY = Math.max(0, flick.contentHeight - flick.height) }) }
+    function focusAnswer() { Qt.callLater(() => answer.forceActiveFocus()) }
+
+    Connections {
+        target: drawer.v
+        function onSelectedChanged() {
+            feedback.text = ""
+            answer.text = ""
+            drawer.showOutput = false
+            drawer.confirmDrop = false
+            flick.contentY = 0
+        }
+    }
+    Timer { id: dropTimer; interval: 3000; onTriggered: drawer.confirmDrop = false }
+
+    function afterOf() {
+        const ids = it.after || []
+        if (ids.length === 0) return qsTr("nothing")
+        return ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+    }
+    function baseText() {
+        if (it.base) return it.base
+        if (state_ === "draft" || state_ === "ready") return qsTr("decided at start")
+        return "—"
+    }
+    readonly property var checks: d.checks_results || []
+
+    component Heading: Text {
+        color: drawer.v.cSub
+        font.pixelSize: drawer.v.px(12)
+        font.weight: Font.DemiBold
+        font.letterSpacing: drawer.v.px(12) * 0.08
+        font.capitalization: Font.AllUppercase
+    }
+    component Body: TextEdit {
+        width: parent.width
+        readOnly: true
+        selectByMouse: true
+        wrapMode: TextEdit.Wrap
+        color: appTheme.subtext0
+        selectionColor: appTheme.accent
+        selectedTextColor: appTheme.accentForeground
+        font.pixelSize: drawer.v.px(13)
+    }
+    component Field: Row {
+        property string label
+        property string value
+        property bool mono: true
+        width: parent.width
+        spacing: drawer.v.px(12)
+        Text {
+            width: drawer.v.px(72)
+            text: parent.label
+            color: drawer.v.cSub
+            font.pixelSize: drawer.v.px(13)
+        }
+        Text {
+            width: parent.width - drawer.v.px(84)
+            text: parent.value
+            color: drawer.v.cText
+            wrapMode: Text.WrapAnywhere
+            font.family: parent.mono ? drawer.v.mono : Qt.application.font.family
+            font.pixelSize: drawer.v.px(parent.mono ? 12 : 13)
+        }
+    }
+
+    Flickable {
+        id: flick
+        anchors.fill: parent
+        anchors.leftMargin: 1
+        contentWidth: width
+        contentHeight: Math.max(height, col.implicitHeight + 2 * col.y)
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+            id: col
+            x: drawer.v.px(drawer.v.narrow ? 16 : 28)
+            y: drawer.v.px(drawer.v.narrow ? 16 : 28)
+            width: flick.width - 2 * x
+            spacing: drawer.v.px(22)
+
+            // id · where, title, status; and the close button.
+            Item {
+                width: parent.width
+                height: Math.max(titleCol.implicitHeight, close.height)
+                Column {
+                    id: titleCol
+                    width: parent.width - close.width - 12
+                    spacing: drawer.v.px(6)
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: (drawer.it.id || "") + " · " + (drawer.it.where || "")
+                        color: drawer.v.cSub
+                        font.family: drawer.v.mono
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    Text {
+                        width: parent.width
+                        text: drawer.it.title || ""
+                        color: drawer.v.cText
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: drawer.v.px(19)
+                        font.weight: Font.DemiBold
+                    }
+                    Row {
+                        spacing: drawer.v.px(7)
+                        width: parent.width
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: drawer.v.px(7); height: width; radius: width / 2
+                            color: drawer.v.tone(drawer.it.role)
+                        }
+                        Text {
+                            width: parent.width - drawer.v.px(14)
+                            text: drawer.it.status || ""
+                            color: drawer.v.tone(drawer.it.role)
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: drawer.v.px(13)
+                        }
+                    }
+                }
+                Rectangle {
+                    id: close
+                    anchors.right: parent.right
+                    width: 36; height: 36; radius: 18
+                    color: closeHover.hovered ? drawer.v.cLine : "transparent"
+                    VectorIcon {
+                        anchors.centerIn: parent
+                        width: 16; height: 16
+                        svg: '<path d="M6 6l12 12M18 6L6 18"/>'
+                        color: drawer.v.cSub
+                        strokeWidth: 2.2
+                    }
+                    HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler { onTapped: drawer.v.closeDrawer() }
+                }
+            }
+
+            Column {
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Field { label: qsTr("Worker"); value: drawer.it.worker || drawer.v.status.default_worker || "" }
+                Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
+                Field { label: qsTr("Base"); value: drawer.baseText() }
+                Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
+                Field {
+                    visible: !!drawer.it.behind_text && drawer.it.behind > 0
+                    label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
+                }
+                Field {
+                    visible: (drawer.it.fixes || []).length > 0
+                    label: qsTr("Fixes"); value: (drawer.it.fixes || []).join(", ")
+                }
+                Field {
+                    visible: !!drawer.it.worktree_note
+                    label: qsTr("Worktree"); value: drawer.it.worktree_note || ""; mono: false
+                }
+            }
+
+            // Blocked: the worker's question and your answer.
+            Rectangle {
+                visible: drawer.state_ === "blocked"
+                width: parent.width
+                height: askCol.implicitHeight + 2 * askCol.y
+                radius: 12
+                color: drawer.v.cLine
+                Column {
+                    id: askCol
+                    x: drawer.v.px(16); y: drawer.v.px(14)
+                    width: parent.width - 2 * x
+                    spacing: drawer.v.px(10)
+                    Text {
+                        text: (drawer.it.reason || "").startsWith("waiting on a prompt") ? qsTr("The worker waits") : qsTr("The worker asks")
+                        color: drawer.v.cBlocked
+                        font.pixelSize: drawer.v.px(12)
+                        font.weight: Font.DemiBold
+                    }
+                    Text {
+                        width: parent.width
+                        text: drawer.it.reason || ""
+                        color: drawer.v.cText
+                        wrapMode: Text.WordWrap
+                        lineHeight: 1.2
+                        font.pixelSize: drawer.v.px(14)
+                    }
+                    Text { text: qsTr("Your answer"); color: drawer.v.cSub; font.pixelSize: drawer.v.px(12) }
+                    ThemedTextArea {
+                        id: answer
+                        objectName: "queueAnswer"
+                        width: parent.width
+                        implicitHeight: drawer.v.px(64)
+                        radius: 8
+                        placeholderText: qsTr("Type the answer the worker gets…")
+                    }
+                    QueueButton {
+                        qv: drawer.v
+                        text: qsTr("Send answer")
+                        primary: true
+                        fill: drawer.v.cBlocked
+                        onClicked: {
+                            const text = answer.text.trim()
+                            if (!text) { answer.forceActiveFocus(); return }
+                            if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                            drawer.v.qmMessage(drawer.it.pane, text, () => { answer.text = "" })
+                        }
+                    }
+                }
+            }
+
+            Column {
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Spec") }
+                Body {
+                    text: (drawer.d.spec || "").trim() || (drawer.d.id ? qsTr("(empty)") : "…")
+
+                }
+            }
+
+            Column {
+                visible: (drawer.d.report || "").length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Report") }
+                Body { text: (drawer.d.report || "").trim() }
+            }
+
+            // Checks: each one's result; Check output shows what it printed.
+            Column {
+                visible: !!drawer.it.checks
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading {
+                    text: qsTr("Checks") + (drawer.it.diff ? " · " + drawer.it.diff : "")
+                }
+                Repeater {
+                    model: drawer.checks
+                    delegate: Column {
+                        required property var modelData
+                        readonly property bool passed: modelData.state === "passed"
+                        width: parent.width
+                        spacing: 4
+                        Row {
+                            width: parent.width
+                            spacing: drawer.v.px(10)
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: drawer.v.px(7); height: width; radius: width / 2
+                                color: passed ? drawer.v.cDone : drawer.v.cDanger
+                            }
+                            Text {
+                                width: parent.width - drawer.v.px(60)
+                                elide: Text.ElideRight
+                                text: modelData.name || ""
+                                color: drawer.v.cText
+                                font.family: drawer.v.mono
+                                font.pixelSize: drawer.v.px(12)
+                            }
+                            Text {
+                                text: passed ? qsTr("pass") : qsTr("fail")
+                                color: passed ? drawer.v.cDone : drawer.v.cDanger
+                                font.family: drawer.v.mono
+                                font.pixelSize: drawer.v.px(12)
+                            }
+                        }
+                        Rectangle {
+                            visible: drawer.showOutput && (modelData.output_tail || "").length > 0
+                            width: parent.width
+                            height: visible ? outText.implicitHeight + 16 : 0
+                            radius: 8
+                            color: appTheme.background
+                            TextEdit {
+                                id: outText
+                                x: 8; y: 8
+                                width: parent.width - 16
+                                readOnly: true
+                                selectByMouse: true
+                                wrapMode: TextEdit.WrapAnywhere
+                                text: (modelData.output_tail || "").trim()
+                                color: drawer.v.cSub
+                                font.family: drawer.v.mono
+                                font.pixelSize: drawer.v.px(11)
+                            }
+                        }
+                    }
+                }
+                Text {
+                    visible: drawer.checks.length === 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: drawer.it.checks === "none" ? qsTr("No checks in this repo.")
+                          : drawer.it.checks === "pass" ? qsTr("All checks pass.")
+                          : (drawer.it.checks_detail || qsTr("Checks failed."))
+                    color: drawer.it.checks === "fail" ? drawer.v.cDanger : drawer.v.cSub
+                    font.family: drawer.v.mono
+                    font.pixelSize: drawer.v.px(12)
+                }
+            }
+
+            // The actions for its state.
+            Column {
+                width: parent.width
+                spacing: drawer.v.px(10)
+
+                Text {
+                    visible: drawer.state_ === "review"
+                    text: qsTr("Feedback for the worker (Send back)")
+                    color: drawer.v.cSub
+                    font.pixelSize: drawer.v.px(12)
+                }
+                ThemedTextArea {
+                    id: feedback
+                    objectName: "queueFeedback"
+                    visible: drawer.state_ === "review"
+                    width: parent.width
+                    implicitHeight: drawer.v.px(84)
+                    radius: 8
+                    placeholderText: qsTr("What to fix…")
+                }
+                Flow {
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    // review
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Accept"); primary: true
+                        onClicked: drawer.v.act("queue_accept", drawer.it.id) }
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Send back")
+                        onClicked: {
+                            const text = feedback.text.trim()
+                            if (!text) { drawer.v.say(qsTr("Write the feedback first."), true); feedback.forceActiveFocus(); return }
+                            drawer.v.act("queue_send_back", drawer.it.id, { text: text }, () => { feedback.text = "" })
+                        } }
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review" || drawer.state_ === "done"; text: qsTr("Add fix")
+                        onClicked: drawer.v.addFix(drawer.it) }
+                    // draft and ready
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
+                        onClicked: drawer.v.act("queue_ready", drawer.it.id) }
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "draft" || drawer.state_ === "ready"; text: qsTr("Edit spec")
+                        onClicked: drawer.v.openFile(drawer.it.file) }
+                    // stale
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "stale"; text: qsTr("Retry"); primary: true
+                        fill: drawer.v.cBlocked
+                        onClicked: drawer.v.act("queue_retry", drawer.it.id) }
+                    // the worker and its work
+                    QueueButton { qv: drawer.v; text: qsTr("Open diff")
+                        shown: !!drawer.it.worktree && ["running", "checking", "review", "blocked", "stale"].indexOf(drawer.state_) >= 0
+                        onClicked: drawer.v.openDiff(drawer.it.worktree, drawer.it.base || drawer.v.model.defaultBranch) }
+                    QueueButton { qv: drawer.v; text: drawer.showOutput ? qsTr("Hide check output") : qsTr("Check output")
+                        shown: drawer.checks.some(c => (c.output_tail || "").length > 0)
+                        onClicked: drawer.showOutput = !drawer.showOutput }
+                    QueueButton { qv: drawer.v; text: qsTr("Go to pane")
+                        shown: !!drawer.it.pane
+                        onClicked: drawer.v.goToPane(drawer.it.pane) }
+                    QueueButton { qv: drawer.v; text: qsTr("Retry")
+                        shown: drawer.state_ === "review" || drawer.state_ === "blocked"
+                        onClicked: drawer.v.act("queue_retry", drawer.it.id) }
+                    QueueButton { qv: drawer.v; text: drawer.confirmDrop ? qsTr("Drop it") : qsTr("Drop"); danger: true
+                        shown: drawer.state_ !== "done" && drawer.state_ !== "dropped" && drawer.state_ !== ""
+                        onClicked: {
+                            if (!drawer.confirmDrop) { drawer.confirmDrop = true; dropTimer.restart(); return }
+                            drawer.confirmDrop = false
+                            const id = drawer.it.id
+                            drawer.v.act("queue_drop", id, {}, () => { if (drawer.v.selected === id) drawer.v.closeDrawer() })
+                        } }
+                }
+                Text {
+                    visible: drawer.v.notice.length > 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: drawer.v.notice
+                    color: drawer.v.noticeIsError ? drawer.v.cDanger : drawer.v.cSub
+                    font.pixelSize: drawer.v.px(12)
+                }
+            }
+        }
+    }
+}

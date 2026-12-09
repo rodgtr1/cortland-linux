@@ -1,0 +1,119 @@
+#pragma once
+
+#include <QJSValue>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <functional>
+
+// The queue panel's data (docs/queue.md, phase 3): one repository's items,
+// shaped for the tracks view by queue::panelView, and its runner's status.
+// It talks to cortlandd over the control socket as the person (the window is
+// no pane, so Ready, Accept and Send back are allowed), one request per
+// connection, never blocking the UI.
+//
+// Live updates: cortlandd pushes {kind: "queue", root} on the window's
+// control channel whenever the queue folder changes (the runner saving an
+// item, an edit, a dropped file) or the runner starts, stops or says why it
+// waits. main.cpp hands those to QueueEvents, and every model showing that
+// repository refreshes. Nothing polls; a model that isn't shown (`active`
+// false) refreshes when it's shown again.
+class QueueEvents : public QObject {
+    Q_OBJECT
+public:
+    static QueueEvents* instance();
+    // `root` empty: every repository (cortlandd restarted, say).
+    void notify(const QString& root, const QVariantList& renamed = {}) { emit changed(root, renamed); }
+signals:
+    // `renamed`: dropped files the watcher adopted, [{from, to, id, stack?}].
+    void changed(const QString& root, const QVariantList& renamed);
+};
+
+class QueueModel : public QObject {
+    Q_OBJECT
+    // Any directory in the repository (a worktree's is its main checkout's queue).
+    Q_PROPERTY(QString directory READ directory WRITE setDirectory NOTIFY directoryChanged)
+    // Shown: refreshes only while true.
+    Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
+    Q_PROPERTY(QString root READ root NOTIFY changed)
+    Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
+    Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
+    // queue::panelView: needs, tracks, loose, units, counts.
+    Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
+    // queue_status: running, busy, max_running, has_checks, why, default_worker.
+    Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
+    Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
+    // Why there's nothing to show (the queue is off, not a repository, …).
+    Q_PROPERTY(QString error READ error NOTIFY changed)
+    Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
+    Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+
+public:
+    explicit QueueModel(QObject* parent = nullptr);
+
+    // The control socket requests go to (main.cpp sets the window's).
+    static void setSocketPath(const QString& path);
+    static QString socketPath();
+
+    QString directory() const { return m_directory; }
+    void setDirectory(const QString& dir);
+    bool active() const { return m_active; }
+    void setActive(bool on);
+    QString root() const { return m_root; }
+    QString repoName() const;
+    QString defaultBranch() const { return m_defaultBranch; }
+    QVariantMap view() const { return m_view; }
+    QVariantMap status() const { return m_status; }
+    QStringList errors() const { return m_errors; }
+    QString error() const { return m_error; }
+    bool loading() const { return m_pending > 0; }
+    bool loaded() const { return m_loaded; }
+
+    Q_INVOKABLE void refresh();
+    // Sends a queue action for this repository ({action, id, text, …}; `cwd`
+    // is added) and calls `callback(ok, resultOrError)`. The panel refreshes
+    // on cortlandd's event, and once more here when the action succeeds.
+    Q_INVOKABLE void request(const QVariantMap& request, const QJSValue& callback = QJSValue());
+    // A pane_message to a worker: a blocked item's answer.
+    Q_INVOKABLE void message(const QString& paneId, const QString& text, const QJSValue& callback = QJSValue());
+    // Items in a new panel order (drag to reorder): queue_order.
+    Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& callback = QJSValue());
+
+    // One request on the control socket; `done` gets the reply, or
+    // {ok: false, error} when there's none.
+    static void send(const QJsonObject& request, QObject* context, std::function<void(const QJsonObject&)> done);
+
+signals:
+    void directoryChanged();
+    void activeChanged();
+    void changed();
+    void loadingChanged();
+
+private:
+    void reshape();
+    void scheduleRefresh();
+    void finish(const QJsonObject& list, const QJsonObject& status, int generation);
+    void call(const QJsonObject& request, const QJSValue& callback);
+
+    QString m_directory;
+    bool m_active = false;
+    bool m_dirty = true;
+    bool m_loaded = false;
+    QString m_root;
+    QString m_defaultBranch;
+    QJsonArray m_items;
+    QJsonArray m_stacks;
+    QVariantMap m_view;
+    QVariantMap m_status;
+    QStringList m_errors;
+    QString m_error;
+    int m_pending = 0;
+    int m_generation = 0;
+    QTimer m_debounce;
+    QTimer m_clock;  // a running item's elapsed time
+};
