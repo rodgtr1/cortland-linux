@@ -7,6 +7,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QImage>
 #include <QProcess>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -506,6 +507,62 @@ private slots:
         QCOMPARE(doc.save(), QString());
         QVERIFY(!doc.modified());
         QCOMPARE(readFile(path), QByteArray("package main\n\nfunc main() {}\n"));
+    }
+
+    // An image opens as its picture, at any size; saving leaves it alone, a
+    // rewrite on disk shows the new one, and SVG stays text to edit.
+    void anImageOpensAsAPicture() {
+        QTemporaryDir dir;
+        const QString png = dir.path() + "/shot.png";
+        QImage small(40, 20, QImage::Format_RGB32);
+        small.fill(Qt::white);
+        QVERIFY(small.save(png));
+        const QByteArray before = readFile(png);
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setLiveReload(false);
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(png));
+        QVERIFY(doc.isImage());
+        QCOMPARE(doc.loadError(), QString());
+        QCOMPARE(doc.imageWidth(), 40);
+        QCOMPARE(doc.imageHeight(), 20);
+        QVERIFY2(doc.imageCaption().startsWith(QString::fromUtf8("PNG · 40×20 · ")),
+                 qPrintable(doc.imageCaption()));
+        QCOMPARE(doc.imageUrl().toLocalFile(), QFileInfo(png).absoluteFilePath());
+        QCOMPARE(doc.text(), QString());
+        QVERIFY(doc.save().startsWith("error:"));
+        QCOMPARE(readFile(png), before);
+
+        const QUrl firstUrl = doc.imageUrl();
+        QImage wider(60, 30, QImage::Format_RGB32);
+        wider.fill(Qt::black);
+        QVERIFY(wider.save(png));
+        QVERIFY(doc.reload());
+        QCOMPARE(doc.imageWidth(), 60);
+        QVERIFY(doc.imageUrl() != firstUrl);
+
+        // Past the editor's size limit for text.
+        const QString big = dir.path() + "/big.bmp";
+        QImage large(2400, 1600, QImage::Format_RGB32);
+        large.fill(Qt::darkCyan);
+        QVERIFY(large.save(big));
+        QVERIFY(QFileInfo(big).size() > editorfile::kMaxFileSize);
+        QVERIFY(doc.open(big));
+        QVERIFY(doc.isImage());
+
+        const QString svg = dir.path() + "/icon.svg";
+        writeFile(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>\n");
+        QVERIFY(doc.open(svg));
+        QVERIFY(!doc.isImage());
+        QVERIFY(doc.text().startsWith("<svg"));
+
+        // Not an image after all: still "a binary file".
+        const QString fake = dir.path() + "/fake.png";
+        writeFile(fake, QByteArray("\x00\x01not a png", 11));
+        QVERIFY(!doc.open(fake));
+        QVERIFY(!doc.isImage());
+        QVERIFY(doc.loadError().contains("binary"));
     }
 
     void saveRefusesToRevertAnExternalEdit() {

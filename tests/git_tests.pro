@@ -24,6 +24,7 @@ HEADERS += \
     ../src/links.h \
     ../src/sshhosts.h \
     ../src/gitbranch.h \
+    ../src/imagepreview.h \
     ../src/gitservice.h \
     ../src/github.h \
     ../src/gitwatch.h \
@@ -55,6 +56,7 @@ SOURCES += \
     ../src/links.cpp \
     ../src/sshhosts.cpp \
     ../src/gitbranch.cpp \
+    ../src/imagepreview.cpp \
     ../src/gitservice.cpp \
     ../src/github.cpp \
     ../src/gitwatch.cpp \

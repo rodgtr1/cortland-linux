@@ -1,5 +1,6 @@
 #pragma once
 
+#include "imagepreview.h"
 #include "gitdiff.h"
 #include "gitservice.h"
 #include "turnsnapshots.h"
@@ -84,13 +85,7 @@ const QSet<QString>& previewableImageExtensions();
 // (a deleted image, or an SVG that won't render, keeps its text or "Binary
 // file" row). Reads the file's header only, but still blocks on the disk:
 // call it on the load's worker thread.
-struct ImagePreview {
-    int width = 0;   // pixels
-    int height = 0;
-    qint64 bytes = 0;
-    QString format;  // "PNG", "SVG", ...
-    bool operator==(const ImagePreview&) const = default;
-};
+using ImagePreview = imagepreview::Info;
 std::optional<ImagePreview> imagePreview(const Section& section, const QString& repositoryRoot);
 // The line under the picture: "PNG · 640×480 · 12.3 kB".
 QString imageCaption(const ImagePreview& preview);
