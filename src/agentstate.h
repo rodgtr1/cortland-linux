@@ -56,11 +56,11 @@ public:
     // A parked edit approval (show_diff) started or ended for this pane.
     void approvalParked(bool parked);
 
-    // cortlandd, for a session no pane shows: output (escapes removed) is
-    // read only for the folder-trust prompt, which comes before any hook. At
-    // it the state is ready; an answer (Enter or a digit) puts it back to
-    // idle until the hooks report. A hook report ends the watch.
-    void watchTrustPrompt(const QString& text);
+    // cortlandd, for a session no pane shows: its raw output, whose last
+    // 4 KB are read for the prompt markers until a hook reports. A prompt
+    // before the hooks start (Claude's folder-trust one) makes it ready; an
+    // answer (Enter or a digit) puts it back to idle until the hooks report.
+    void watchPromptBeforeHooks(const QByteArray& raw);
     // Ready came from the text alone, with no hook to say so.
     bool heuristicReady() const { return m_state == Ready && !m_explicit; }
 
@@ -80,8 +80,8 @@ private:
     QDateTime m_changedAt = QDateTime::currentDateTimeUtc();
     bool m_explicit = false;
     QString m_recent;
-    QString m_trustRecent;
-    bool m_trustReady = false;
+    QByteArray m_promptTail;    // watchPromptBeforeHooks
+    bool m_promptReady = false; // ready at a prompt from before the hooks
     QTimer m_quiet;
     QTimer m_gatedPoll;
     QSet<QString> m_suppressed;

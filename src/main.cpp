@@ -884,7 +884,7 @@ int main(int argc, char* argv[]) {
                 p.sandboxed = v->sandboxed();
                 p.sandboxRoot = v->sandboxRoot();
                 p.sandboxArgs = v->checkSandboxArgs();
-                p.runsAgent = v->running() && v->agentState() != "idle";
+                p.runsAgent = v->running() && v->agentState() != "idle" && !v->agent()->heuristicReady();
                 p.label = labels.value(p.id);
                 out << p;
             }

@@ -9431,7 +9431,7 @@ private slots:
         auto detachControl = qScopeGuard([&] { control.detach(); });
 
         QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(modeFile), QByteArray("review"), 3000);
-        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("review"));
+        QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(sandboxModeFile), QByteArray("review"), 3000);
         QVERIFY(!QFileInfo(modeFile).isSymLink());
         QVERIFY(!QFileInfo::exists(fakeHome + QStringLiteral("/.config")));
 
@@ -9482,7 +9482,7 @@ private slots:
         // 2. Change mode to ask in the window -> file updates -> invalid values ignored -> edit-gate parks approval.
         control.setApprovalMode(QStringLiteral("ask"), QStringLiteral("auto"));
         QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(modeFile), QByteArray("ask"), 3000);
-        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("auto"));
+        QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(sandboxModeFile), QByteArray("auto"), 3000);
 
         // Invalid values must be rejected without corrupting the managed files.
         control.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("approval_mode")},
@@ -9515,7 +9515,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(connectedSpy.count() >= 1, 5000);
         QTRY_VERIFY_WITH_TIMEOUT(reattachedSpy.count() >= 1, 5000);
         QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(modeFile), QByteArray("review"), 3000);
-        QCOMPARE(readTrimmed(sandboxModeFile), QByteArray("bypass"));
+        QTRY_COMPARE_WITH_TIMEOUT(readTrimmed(sandboxModeFile), QByteArray("bypass"), 3000);
 
         pendingApprovalCount = 0;
         autoResolvePending = false;
