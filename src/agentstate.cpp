@@ -14,7 +14,28 @@ const QStringList kPromptMarkers = {
     "press enter to confirm or esc to cancel",
     "enter to submit answer",
     "enter to submit all",
+    // Claude's folder-trust prompt, new and old wording. It comes before any
+    // hook starts, so only the text shows a worker waiting there.
+    "is this a project you created or one you trust?",
+    "do you trust the files in this folder?",
 };
+
+const QStringList kTrustMarkers = {
+    "is this a project you created or one you trust?",
+    "do you trust the files in this folder?",
+};
+
+// Claude draws some prompts with cursor moves between the words, not spaces,
+// so once escapes are gone the words run together: compare without spaces.
+QString squash(const QString& s) {
+    QString out;
+    out.reserve(s.size());
+    for (const QChar c : s)
+        if (!c.isSpace()) out += c;
+    return out;
+}
+
+bool containsLoose(const QString& squashedHay, const QString& marker) { return squashedHay.contains(squash(marker)); }
 
 // A marker must start a line once leading spaces and box borders are
 // removed, so a file or diff that merely contains the phrase doesn't count.
@@ -91,15 +112,18 @@ bool AgentStateDetector::isGated(const QString& token) { return token.trimmed().
 QSet<QString> AgentStateDetector::promptMarkers(const QString& lowered, bool lineAnchored) {
     QSet<QString> out;
     if (!lineAnchored) {
+        const QString hay = squash(lowered);
         for (const QString& m : kPromptMarkers)
-            if (lowered.contains(m)) out.insert(m);
-        if (lowered.contains("do you want to") && lowered.contains("1. yes")) out.insert("do you want to");
+            if (containsLoose(hay, m)) out.insert(m);
+        if (containsLoose(hay, "do you want to") && containsLoose(hay, "1. yes")) out.insert("do you want to");
         return out;
     }
-    const QStringList lines = lowered.split('\n');
+    QStringList lines = lowered.split('\n');
+    for (QString& l : lines) l = squash(stripChrome(l));
     auto anyStarts = [&](const QString& m) {
+        const QString sm = squash(m);
         for (const QString& l : lines)
-            if (stripChrome(l).startsWith(m)) return true;
+            if (l.startsWith(sm)) return true;
         return false;
     };
     for (const QString& m : kPromptMarkers)
@@ -128,6 +152,8 @@ void AgentStateDetector::apply(State s, bool authoritative) {
 
 void AgentStateDetector::reset() {
     m_explicit = false;
+    m_trustReady = false;
+    m_trustRecent.clear();
     m_gatedPoll.stop();
     m_quiet.stop();
     m_recent.clear();
@@ -135,9 +161,29 @@ void AgentStateDetector::reset() {
     apply(Idle, false);
 }
 
+bool AgentStateDetector::isTrustPrompt(const QString& lowered) {
+    const QString hay = squash(lowered);
+    for (const QString& m : kTrustMarkers)
+        if (containsLoose(hay, m)) return true;
+    return false;
+}
+
+void AgentStateDetector::watchTrustPrompt(const QString& text) {
+    if (m_explicit || text.isEmpty()) return;
+    m_trustRecent += text.toLower();
+    if (m_trustRecent.size() > 4096) m_trustRecent = m_trustRecent.right(4096);
+    if (m_state != Ready && isTrustPrompt(m_trustRecent)) {
+        m_trustReady = true;
+        apply(Ready, false);
+    }
+}
+
 bool AgentStateDetector::handleToken(const QString& token) {
     State s;
     if (!stateForToken(token, s)) return false;
+    // Hooks run now: the trust watch is over for good.
+    m_trustReady = false;
+    m_trustRecent.clear();
     const State before = m_state;
     m_quiet.stop();
     if (isGated(token)) {
@@ -188,6 +234,17 @@ void AgentStateDetector::handleInput(const QByteArray& bytes) {
         const char last = bytes.back();
         const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
         if (last == '\r' || last == '\n' || digit) apply(Working, true);
+        return;
+    }
+    if (m_trustReady) {
+        // Answered the trust prompt: back to idle until the hooks report.
+        const char last = bytes.back();
+        const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
+        if (last == '\r' || last == '\n' || digit) {
+            m_trustReady = false;
+            m_trustRecent.clear();
+            apply(Idle, false);
+        }
         return;
     }
     if (m_state == Ready || m_state == Done) {

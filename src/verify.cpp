@@ -437,7 +437,11 @@ QVariantMap toVariant(const CheckResult& c) {
 using namespace verify;
 
 struct VerifyModel::Run {
+    quint64 id = 0;
     QList<Command> commands;
+    bool reuse = false;          // may take the last pass's results
+    bool fingerprinting = false; // the tree's fingerprint is being taken
+    QString tree;                // the fingerprint; empty without one
     QString program;           // sh, or bwrap
     QStringList sandboxArgs;   // the pane's, when sandboxed
     QString sandboxRoot;
@@ -628,7 +632,8 @@ QVariantMap VerifyModel::stateOf(const Root& r) const {
             {QStringLiteral("remote"), r.remote},
             {QStringLiteral("hash"), r.fileHash},
             {QStringLiteral("asked"), m_askQueue.contains(r.root)},
-            {QStringLiteral("trigger"), trigger}};
+            {QStringLiteral("trigger"), trigger},
+            {QStringLiteral("reused"), r.reused}};
 }
 
 QVariantMap VerifyModel::paneChecks() const {
@@ -795,7 +800,8 @@ void VerifyModel::checkTurn(const QString& paneId, const QString& root, bool cha
 }
 
 void VerifyModel::failWaiters(Root& r) {
-    const auto waiters = std::exchange(r.waiters, {});
+    auto waiters = std::exchange(r.waiters, {});
+    waiters += std::exchange(r.startWaiters, {});
     const QString why = r.reason.isEmpty() ? tr("The checks stopped before finishing (status: %1)").arg(r.status)
                                            : r.reason;
     for (const auto& w : waiters) w({{QStringLiteral("ok"), false}, {QStringLiteral("error"), why}});
@@ -965,16 +971,55 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     }
 
     r.reason.clear();
+    r.reused = false;
     r.trigger = trigger;
     r.pane = paneId.isEmpty() ? r.pane : paneId;
     r.checksTimeout = r.settings.timeoutSeconds;
     r.checks.clear();
     for (const Command& c : run->commands) r.checks << CheckResult{c.name, c.command, State::Queued, -1, 0, {}};
+    run->id = ++m_nextRunId;
+    // Run checks always runs: the person asked. A sandboxed agent's checkout
+    // isn't fingerprinted: git out here would read a config it can write.
+    run->reuse = trigger != Trigger::Manual;
+    run->fingerprinting = bool(m_env.fingerprint) && run->sandboxArgs.isEmpty();
+    const quint64 id = run->id;
+    const bool fingerprinting = run->fingerprinting;
     r.run = std::move(run);
     r.status = "running";
     const QString root = r.root;
-    QTimer::singleShot(0, this, [this, root] { startNext(root); });
+    if (!fingerprinting) {
+        QTimer::singleShot(0, this, [this, root] { startNext(root); });
+        return true;
+    }
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, root, id] {
+        watcher->deleteLater();
+        fingerprinted(root, id, watcher->result());
+    });
+    watcher->setFuture(QtConcurrent::run([fingerprint = m_env.fingerprint, root] { return fingerprint(root); }));
     return true;
+}
+
+void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QString& tree) {
+    Root* r = m_roots.value(root);
+    if (!r || !r->run || r->run->id != runId) return;  // stopped, or another run since
+    Run* run = r->run.get();
+    run->fingerprinting = false;
+    run->tree = tree;
+    if (run->reuse && !tree.isEmpty() && r->lastPass && r->lastPass->tree == tree &&
+        r->lastPass->commands == run->commands) {
+        // Nothing changed since they passed: that run is the answer.
+        r->checks = r->lastPass->checks;
+        r->checksTimeout = r->lastPass->timeoutSeconds;
+        r->reused = true;
+        complete(*r);
+        return;
+    }
+    r->lastPass.reset();
+    const auto waiters = std::exchange(r->startWaiters, {});
+    for (const auto& w : waiters)
+        w({{QStringLiteral("ok"), true}, {QStringLiteral("root"), root}, {QStringLiteral("status"), "running"}});
+    startNext(root);
 }
 
 void VerifyModel::cancel(Root& r) {
@@ -989,7 +1034,9 @@ void VerifyModel::startNext(const QString& root) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->process) return;  // already started (a duplicate singleShot)
+    if (run->process || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
+    // Commands run from here: what passed before may not hold any more.
+    if (run->index < 0) r->lastPass.reset();
     const int index = run->index + 1;
     if (index >= run->commands.size()) {
         complete(*r);
@@ -1082,6 +1129,8 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
 
 void VerifyModel::complete(Root& r) {
     const int seq = r.run ? r.run->seq : r.changeSeq;
+    const QString tree = r.run ? r.run->tree : QString();
+    const QList<Command> commands = r.run ? r.run->commands : QList<Command>{};
     r.run.reset();
     r.ranSeq = seq;
     r.finishedMs = QDateTime::currentMSecsSinceEpoch();
@@ -1089,6 +1138,9 @@ void VerifyModel::complete(Root& r) {
     int failed = 0;
     for (const CheckResult& c : r.checks)
         if (c.state == State::Failed || c.state == State::TimedOut) ++failed;
+    // A pass is kept for the next run on the same files; a failure keeps nothing.
+    if (failed == 0 && !r.reused && !tree.isEmpty())
+        r.lastPass = Root::LastPass{tree, commands, r.checks, r.checksTimeout};
     if (m_env.headless) {
         completeHeadless(r, failed > 0);
     } else {
@@ -1103,7 +1155,8 @@ void VerifyModel::complete(Root& r) {
         }
     }
     const QVariantMap state = stateOf(r);
-    const auto waiters = std::exchange(r.waiters, {});
+    auto waiters = std::exchange(r.waiters, {});
+    waiters += std::exchange(r.startWaiters, {});
     for (const auto& w : waiters) {
         QVariantMap m = state;
         m.insert(QStringLiteral("ok"), true);
@@ -1265,6 +1318,11 @@ void VerifyModel::runForPane(const QString& paneId, bool wait, std::function<voi
     }
     Root& r = *m_roots.value(root);
     if (!wait) {
+        // Until the fingerprint is known, it may be no run at all but the last pass.
+        if (r.run && r.run->fingerprinting) {
+            r.startWaiters << std::move(done);
+            return;
+        }
         done({{QStringLiteral("ok"), true}, {QStringLiteral("root"), root}, {QStringLiteral("status"), "running"}});
         return;
     }

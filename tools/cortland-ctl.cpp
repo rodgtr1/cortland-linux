@@ -853,6 +853,19 @@ int main(int argc, char** argv) {
         if (result.contains("errors"))
             for (const QJsonValue& e : result.value("errors").toArray()) warn(e.toString());
         if (result.contains("note")) warn(result.value("note").toString());
+    } else if (a0 == "ask" || a0 == "report") {
+        // Say it went, so a worker doesn't send its report again.
+        const bool delivered = result.value("delivered").toBool();
+        const bool queued = result.value("queued").toBool();
+        if (delivered || queued) {
+            printLine(a0 == "ask" ? QStringLiteral("Sent to the lead. The answer arrives in your input.")
+                                  : QStringLiteral("Sent to the lead."));
+            // The queued note, or the queue runner's ("Cortland's queue has your report…").
+            if (queued || result.contains("note")) warn(result.value("note").toString());
+        } else {
+            printLine(QStringLiteral("Saved in the task file."));
+            warn(QStringLiteral("The lead's pane is gone: the message is only in the task file"));
+        }
     } else if (a0 == "verify") {
         printJson(result);
         if (result.value("failed").toInt() > 0) return 1;

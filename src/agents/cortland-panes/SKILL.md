@@ -1,6 +1,6 @@
 ---
 name: cortland-panes
-description: Control Cortland terminal panes and orchestrate visible worker agents. Use when running inside Cortland and asked to split work into panes, launch separate Claude/Codex processes, run servers or tests beside the current agent, inspect pane output, or wait for another pane or agent to finish. Also use when the user refers to a Cortland tab or pane by number or name, such as "see 779", "look at #482", or "the tab beside this one".
+description: Control Cortland terminal panes and orchestrate visible worker agents. Use when running inside Cortland and asked to split work into panes, launch separate Claude/Codex processes, run servers or tests beside the current agent, inspect pane output, or wait for another pane or agent to finish. Also use when the user refers to a Cortland tab or pane by number or name, such as "see 779", "look at #482", or "the tab beside this one". Also use before building or running tests inside Cortland in a repository with `.cortland/verify.toml`.
 ---
 
 # Cortland Panes
@@ -46,6 +46,24 @@ cortland-ctl pane run api "npm test"
 ```
 
 A name or short id that matches nothing, a tab with several panes, or a value that is one pane's short id and another's name fails with an error listing the choices; never guess between them. Name the workers you launch (`--name`, below) so you and the user can both refer to them, and name an existing pane with `cortland-ctl pane rename <pane> <name>` (no name clears it). Names are unique across the window and can't look like a short id; pick another if a split reports the name is taken.
+
+## Builds and tests: let Cortland's checks run them
+
+If the repository has `.cortland/verify.toml` (or `[verify] commands` in
+Cortland's config.toml), those are its checks, and Cortland already runs
+them after an agent turn that changed files. Before you build or test, read
+the file. For anything it covers, run
+
+```sh
+cortland-ctl verify --wait
+```
+
+and never the same commands yourself. It joins a run already in progress,
+and when the last run passed and no file or check command has changed since,
+it returns that result at once (`"reused": true`) without running anything.
+Either way it prints the results as JSON (exit 1 if any check failed), so
+the checks never run twice for the same files. Run your own command only for
+what the checks don't cover, such as a single test while you fix it.
 
 ## Launch a worker
 

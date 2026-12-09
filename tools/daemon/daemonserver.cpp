@@ -390,7 +390,9 @@ bool DaemonSession::acceptsMessages() const {
 }
 
 bool DaemonSession::runsAgent() const {
-    return agent && agent->state() != AgentStateDetector::Idle && acceptsMessages();
+    // Ready from the text alone may be a prompt (the folder-trust one, whose
+    // default answer exits): mail waits for a hook rather than answer it.
+    return agent && agent->state() != AgentStateDetector::Idle && !agent->heuristicReady() && acceptsMessages();
 }
 
 bool DaemonSession::isSandboxed() const { return meta.value(QStringLiteral("sandbox")).toBool(false); }
@@ -1686,6 +1688,12 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     s->totalOutputBytes += quint64(data.size());
     for (const StreamScanner::Event& ev : s->scanner.feed(data)) {
         if (ev.kind == StreamScanner::Event::AgentToken && s->agent) s->agent->handleToken(ev.value);
+    }
+    // No pane reads this session's output, so nothing else would see a worker
+    // waiting at the folder-trust prompt before its hooks start.
+    if (s->paneless && s->agent && !s->agent->hookAuthoritative()) {
+        const QString text = QString::fromUtf8(data.size() > 4096 ? data.right(4096) : data);
+        s->agent->watchTrustPrompt(StreamScanner::transcript(text));
     }
     checkOutputWaiters(sessionId, data);
     if (!s->attachments.isEmpty()) {
