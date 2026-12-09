@@ -17,6 +17,7 @@ HEADERS += \
     ../src/editor/editordocument.h \
     ../src/gitbranch.h \
     ../src/gitdiff.h \
+    ../src/imagepreview.h \
     ../src/gitservice.h \
     ../src/gitwatch.h \
     ../src/searchcore.h \
@@ -33,6 +34,7 @@ SOURCES += \
     ../src/editor/editordocument.cpp \
     ../src/gitbranch.cpp \
     ../src/gitdiff.cpp \
+    ../src/imagepreview.cpp \
     ../src/gitservice.cpp \
     ../src/gitwatch.cpp \
     ../src/searchcore.cpp \

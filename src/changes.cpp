@@ -77,32 +77,15 @@ std::optional<turns::Snapshot> snapshot(Scope scope, const QList<turns::Snapshot
 
 Source shownSource(const Source& created, Scope scope) { return created.offersScopes() ? source(scope) : created; }
 
-const QSet<QString>& previewableImageExtensions() {
-    static const QSet<QString> extensions{"png",  "jpg", "jpeg", "gif", "heic", "heif", "webp",
-                                          "tiff", "tif", "bmp",  "ico", "icns", "svg"};
-    return extensions;
-}
+const QSet<QString>& previewableImageExtensions() { return imagepreview::extensions(); }
 
 std::optional<ImagePreview> imagePreview(const Section& section, const QString& repositoryRoot) {
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) return std::nullopt;
     if (section.isConflicted) return std::nullopt;
-    const QString suffix = QFileInfo(section.path).suffix().toLower();
-    if (!previewableImageExtensions().contains(suffix)) return std::nullopt;
-    const QFileInfo info(section.absolutePath(repositoryRoot));
-    if (!info.isFile()) return std::nullopt;
-    QImageReader reader(info.filePath());
-    const QSize size = reader.size();
-    if (!reader.canRead() || !size.isValid() || size.isEmpty()) return std::nullopt;
-    return ImagePreview{size.width(), size.height(), info.size(), suffix.toUpper()};
+    return imagepreview::read(section.absolutePath(repositoryRoot));
 }
 
-QString imageCaption(const ImagePreview& preview) {
-    return QStringLiteral("%1 \u00B7 %2\u00D7%3 \u00B7 %4")
-        .arg(preview.format)
-        .arg(preview.width)
-        .arg(preview.height)
-        .arg(QLocale().formattedDataSize(preview.bytes, 1, QLocale::DataSizeSIFormat));
-}
+QString imageCaption(const ImagePreview& preview) { return imagepreview::caption(preview); }
 
 namespace {
 
