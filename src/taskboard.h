@@ -52,8 +52,10 @@ struct Task {
 
 // A new task id: "t" and four characters from an alphabet without look-alikes
 // (no 0/o, 1/l/i), retried until `taken` says it's free. `random` returns
-// indexes into the alphabet (tests pass a fixed sequence).
-QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+// indexes into the alphabet (tests pass a fixed sequence). `prefix` replaces
+// the "t" for other id kinds (the queue's "q" and "s").
+QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {},
+              const QString& prefix = QStringLiteral("t"));
 
 // Whether `s` looks like a task id ("tk3f9") or a worker id ("tk3f9.2").
 bool isTaskId(const QString& s);
@@ -64,8 +66,9 @@ QString tasksDir(const QString& repoRoot, const QString& dir);
 
 // Creates `path` with `contents` only if no file is there yet (O_EXCL), so a
 // task file is never overwritten by a new task. Creates the folder, and a
-// .gitignore in it so task files stay out of commits. False on failure.
-bool createNew(const QString& path, const QString& contents, QString* error);
+// .gitignore in it so task files stay out of commits (unless `ignoreFolder`
+// is false, as for the queue's folder). False on failure.
+bool createNew(const QString& path, const QString& contents, QString* error, bool ignoreFolder = true);
 
 // Replaces the file's contents atomically.
 bool save(const QString& path, const QString& contents, QString* error);

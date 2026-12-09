@@ -1,0 +1,97 @@
+# Queue: to-do
+
+Design: [queue.md](queue.md). Branch `queue-experiment`. Check items off as
+they land. Each phase ends usable on its own. Review this list before work
+starts.
+
+## 0. Before starting
+
+- [x] Review `docs/queue.md` and this list; settle the open questions (see Decisions in queue.md).
+- [x] Confirm the dev build runs beside the installed app (`CORTLAND_SOCKET_PATH=…cortland-dev.sock build/cortland`).
+- [x] Make a throwaway test repo: `~/Repos/queue-testbed` (`touch FAIL` makes its check fail).
+- [x] Add `[queue] enabled` (default false) and `max_running` to config (`src/config.h`); nothing below is reachable without it.
+
+## 1. File and state core (pure, tested)
+
+- [x] `src/queue.h/.cpp`: `Item`, `Stack` structs; ids (`q…`, `s…`) reusing the taskboard alphabet.
+- [x] Parse/render item files (front matter + verbatim body); unknown fields kept on rewrite.
+- [x] Parse a `stack: true` file into a stack plus one item per `##` section, each `after` the previous.
+- [x] State machine as a pure function: `next(state, event) → state | error`, covering every arrow in queue.md.
+- [x] Ready rule: no checks configured requires a sentence `done_when`.
+- [x] Dependency rule: deps met for `after_mode` accept vs checks.
+- [x] Base rule: default branch / single unmerged dep's branch / wait with "merge … first".
+- [x] Pick-next: panel order, deps met, base decidable, under `max_running`.
+- [x] Stale rule: a dependency retried or dropped marks started dependents stale.
+- [x] Fix items: `fix_of` appends to the end of the owner's stack; owner gets `fixes`.
+- [x] Atomic save, O_EXCL create (reuse taskboard helpers).
+- [x] Unit tests for all of the above in `tests/`.
+
+## 2. Runner and CLI
+
+- [ ] Protocol: `queue_add/list/show/ready/accept/send_back/retry/drop/start/stop/status` in `docs/protocol.md`.
+- [ ] `automation.cpp`: handlers; agent (restricted) panes can only add drafts and can't ready/accept/send back.
+- [ ] `cortland-ctl queue …` subcommands, including `--file` for stacks and `--fix-of`.
+- [ ] Runner per repo in the window process: start/stop, `max_running`, off by default.
+- [ ] Cortland-as-lead: `leadPane = queue:<repo>`; route report/question/exit/agent_state to the runner.
+- [ ] Spawn: create the worktree on the decided base, open it in the `Queue · <repo>` tab, start the worker with a brief that includes the handoff notes for its dependencies.
+- [ ] On report: `checking`, run verify in the worktree, then `review`, or send the failure back once.
+- [ ] Send back: feedback to the same worker pane, state back to running.
+- [ ] Accept / retry / drop, with the pane closing rules; `--remove-worktree`.
+- [ ] On accept, remove the worktree folder if it's clean (branch kept); a dirty one is left and noted in the item.
+- [ ] Workers sandboxed by default; `sandbox: false` per item.
+- [ ] Review shows "behind main by N".
+- [ ] Record `branch`, `base`, `worktree`, timestamps, check results in the item file.
+- [ ] Dogfood: queue a real small Cortland fix and a 2-phase stack from the terminal.
+
+## 3. Panel
+
+Build to the approved tracks mock: https://claude.ai/artifact/33Mqj3RX37fQ9bdjgnDym1
+
+- [ ] Needs you strip, tracks with stations and fix spurs, detail drawer, motion as in the mock.
+- [ ] `QueuePanel.qml` next to Agents, for the focused pane's repo; sections by state, Review first.
+- [ ] Stacks as indented groups with progress; base and fixes shown per row.
+- [ ] Per-state actions (Edit, Ready, Go to pane, Open diff against base, Check output, Accept, Send back, Add fix, Retry, Drop).
+- [ ] Drag to reorder → `order:` field.
+- [ ] "+ Add" and palette "Queue: Add item" open a spec template in the editor.
+- [ ] Folder watcher: dropped `.md` files get an id, a rename and draft state; edits refresh the panel.
+- [ ] "No checks in this repo" warning.
+
+## 4. Blocked flow and limits
+
+- [ ] Worker questions → `blocked`, shown inline in the panel and in the agent inbox, plus a desktop notification; answer field sends it.
+- [ ] Stuck at an approval prompt → `blocked` with "waiting on a prompt in pane N".
+- [ ] `queue add --fix-of` from worker panes (draft only), in the worker brief.
+- [ ] Stale detection wired to retry/drop of dependencies.
+- [ ] `timeout`: stop the worker, then review with the reason.
+- [ ] `budget_usd`: price from the telemetry rate card, stop on crossing, then review with the reason.
+- [ ] Sandbox denials → `blocked` with "sandbox denied: <what>"; allow for this item or re-run unsandboxed. Never silent.
+- [ ] Rate-limit detection pauses the runner, with the reason in the panel header; you resume.
+- [ ] `cortland-queue` skill: writing specs and stacks for planners; ask vs. fix item for workers.
+
+## 5. Unattended
+
+Lowest priority: first use is daytime queueing. May wait until that has proved itself.
+
+- [ ] Move the runner into `cortlandd`; the window becomes a view.
+- [ ] `[queue] window = "23:00-06:00"` starts/stops the runner.
+- [ ] Unattended prompt policy: block and move on.
+- [ ] "Last night" summary at the top of the panel.
+
+## 6. Trustworthy checks (to sort out later)
+
+From the Shopify Rust rewrite post; see queue.md phase 6. Decide scope and order before starting.
+
+- [ ] Declared files: `touch:` / `dont_touch:` checked against the diff; no two items with overlapping patterns run at once.
+- [ ] Failing test as done-when (fails on base, passes after, test unchanged); "test first" stack template.
+- [ ] Tests-not-weakened check (deleted/changed tests, new skips).
+- [ ] "Find work" items that produce drafts.
+- [ ] Check duration per item and per queue.
+
+## Later / not in this experiment
+
+- [ ] Reviewer on a different model before review (`review_by:`).
+- [ ] Yes/no model questions about each diff, asked twice, blocking on yes.
+- [ ] Mac parity (same file format and protocol).
+- [ ] Combining several unmerged dependencies into one base.
+- [ ] Dispatch to cloud agents.
+- [ ] Automatic worktree cleanup after merge.

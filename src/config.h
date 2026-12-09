@@ -121,6 +121,11 @@ public:
     bool alarmEnabled() const { return flag("alarm", "enabled", true); }
     // [tasks] headless_workers: task workers start with no pane (Agents inbox).
     bool headlessWorkers() const { return flag("tasks", "headless_workers", false); }
+    // [queue] (experimental, docs/queue.md): a per-repository backlog of specs
+    // that Cortland runs as tasks. enabled: off by default; nothing of the
+    // queue is reachable without it. max_running: workers at once per repo.
+    bool queueEnabled() const { return flag("queue", "enabled", false); }
+    int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
     bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }
     bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
     QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }

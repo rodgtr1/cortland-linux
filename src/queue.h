@@ -1,0 +1,203 @@
+#pragma once
+
+#include <QHash>
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <functional>
+#include <optional>
+
+// The queue (experimental, docs/queue.md): a per-repository backlog of specs
+// that Cortland runs one task each. This is the pure core: item and stack
+// files, ids, the state machine, and the dependency, base, pick-next, stale
+// and fix rules. Nothing here touches git, the config or the runner; whether a
+// branch is merged and whether the repo has checks come in as inputs.
+namespace queue {
+
+enum class State { Draft, Ready, Running, Checking, Review, Blocked, Stale, Done, Dropped };
+enum class AfterMode { Accept, Checks };
+
+QString stateName(State s);
+std::optional<State> stateFromName(const QString& name);
+
+// What happens to an item; each is an arrow in queue.md's States diagram.
+enum class Event {
+    MarkReady,          // draft → ready
+    Start,              // ready → running (slot free, deps met)
+    Report,             // running → checking (worker reports)
+    ChecksPass,         // checking → review
+    ChecksFail,         // checking → running (one automatic round), then → review
+    Accept,             // review → done
+    SendBack,           // review → running (your feedback)
+    Retry,              // review | blocked | stale → ready
+    Ask,                // running → blocked (worker asks / stuck at a prompt)
+    Answer,             // blocked → running
+    Exit,               // running → review (worker exits)
+    Timeout,            // running → review (times out)
+    DependencyChanged,  // started → stale (a dependency was retried or dropped)
+    Drop,               // any → dropped
+};
+
+QString eventName(Event e);
+
+// How many automatic rounds a failed check gets before the item goes to
+// review marked failing.
+constexpr int kMaxAutoRounds = 1;
+
+struct Transition {
+    std::optional<State> state;  // unset: the event isn't allowed here
+    QString error;               // why not
+    bool ok() const { return state.has_value(); }
+};
+
+// The state machine. `autoRoundsUsed` only matters for ChecksFail: under
+// kMaxAutoRounds the failure goes back to the worker, after that to review.
+Transition next(State state, Event event, int autoRoundsUsed = 0);
+
+// One field of the front matter as it was in the file: its key and its full
+// text (the "key: value" line plus any indented lines under it), kept so a
+// rewrite leaves unknown and unchanged fields exactly as they were.
+struct Field {
+    QString key;
+    QString raw;
+};
+
+struct Item {
+    QString id;  // from the file name, "q7k2m"
+    QString title;
+    State state = State::Draft;
+    QString worker;
+    QStringList after;
+    AfterMode afterMode = AfterMode::Accept;
+    QString stack;
+    QString doneWhen = QStringLiteral("verify");
+    QString timeout;
+    QString budgetUsd;
+    std::optional<int> order;  // panel order, written by drag to reorder
+    bool sandbox = true;
+    QString created;
+    // Added by Cortland as the item runs.
+    QString task;
+    QString workerId;
+    QString branch;
+    QString base;
+    QString worktree;
+    QString started;
+    QString reported;
+    QString checks;  // "pass" | "fail" | "" (none yet)
+    QString reason;  // why it's blocked, stale, or in review without passing
+    int autoRounds = 0;
+    QStringList fixes;
+    QString fixOf;
+
+    QString body;          // the spec, verbatim
+    QList<Field> fields;   // front matter as parsed, in file order
+};
+
+struct Stack {
+    QString id;  // "s9qd2"
+    QString title;
+    QStringList items;  // in order
+    QString body;       // text above the first phase in the stack file
+    QList<Field> fields;
+};
+
+// Ids: "q" (items) or "s" (stacks) plus four characters from the task id
+// alphabet, retried until `taken` says it's free.
+QString newItemId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+QString newStackId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+bool isItemId(const QString& s);
+bool isStackId(const QString& s);
+
+// <repo>/.cortland/queue, its item files and stacks/<id>.md.
+QString queueDir(const QString& repoRoot);
+QString itemPath(const QString& queueDir, const QString& id);
+QString stackPath(const QString& queueDir, const QString& id);
+
+// An item file: front matter between "---" lines, then the spec verbatim. A
+// file without front matter is all spec, and a draft. Fails on a bad state or
+// after_mode, or front matter that never closes.
+std::optional<Item> parseItem(const QString& text, const QString& id, QString* error = nullptr);
+QString renderItem(const Item& item);
+
+std::optional<Stack> parseStackFile(const QString& text, const QString& id, QString* error = nullptr);
+QString renderStack(const Stack& stack);
+
+// A `stack: true` plan: one item per "##" section (outside code fences),
+// titled by its heading, each after the one before. The first phase is after
+// whatever the plan's own `after` names. The plan's other fields (worker,
+// after_mode, done_when, state, …) are every phase's defaults; a phase
+// overrides worker, done_when, after_mode, timeout, budget_usd or sandbox with
+// "key: value" lines right under its heading.
+struct ParsedStack {
+    Stack stack;
+    QList<Item> items;
+};
+bool isStackPlan(const QString& text);
+std::optional<ParsedStack> parseStackPlan(const QString& text, const std::function<bool(const QString&)>& taken,
+                                          const std::function<int(int)>& random = {}, QString* error = nullptr);
+
+// Moves the item along `event`, keeping its fields in step: ChecksPass/Fail
+// record `checks` and count the automatic round, Retry clears what the last
+// run left (branch, worktree, task, …), and Ask/Exit/Timeout/
+// DependencyChanged record `reason` (Ask: the question).
+bool apply(Item& item, Event event, QString* error = nullptr, const QString& reason = {});
+
+// Ready rule: an item can be marked ready only from draft, and in a repo with
+// no checks only if its done_when is a sentence (not "verify").
+bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
+
+using Lookup = std::function<const Item*(const QString& id)>;
+using IsMerged = std::function<bool(const QString& branch)>;
+
+// Dependency rule: accept mode needs every item it's after done; checks mode
+// needs each done or in review with passing checks.
+bool depsMet(const Item& item, const Lookup& lookup, QString* why = nullptr);
+
+// Base rule: every dependency merged → the default branch; one unmerged → its
+// branch; two or more → wait, with "merge qA or qB first".
+struct Base {
+    enum Kind { Default, Dependency, Wait } kind = Default;
+    QString branch;  // what to start from (empty when waiting)
+    QString waitReason;
+};
+Base decideBase(const Item& item, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch);
+
+// States that hold one of the runner's slots: the worker is at work.
+bool holdsSlot(State s);
+// Started on its branch, so a changed dependency leaves it stale.
+bool started(State s);
+
+// Items in panel order: by `order` (unordered last), then `created`, then id.
+QList<const Item*> panelOrder(const QList<Item>& items);
+
+// Pick-next: the first ready item in panel order whose dependencies are met
+// and whose base can be decided, if fewer than `maxRunning` hold a slot.
+// `waiting` says why each ready item that was passed over waits.
+struct Pick {
+    QString id;  // empty: nothing to start
+    Base base;
+    QHash<QString, QString> waiting;
+};
+Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch);
+
+// Stale rule: the ids of items after `depId` that have started, which a
+// retry or drop of `depId` leaves stale.
+QStringList staleAfter(const QList<Item>& items, const QString& depId);
+
+// Fix items: `fix` becomes a fix of `owner` (fix_of; owner's fixes gets it)
+// and a draft. With a stack it joins the stack's end, after its last item;
+// with none it stands alone, after the owner so it builds on its work.
+void addFix(Item& owner, Item& fix, Stack* stack);
+
+// Files: O_EXCL create and atomic save (taskboard's), with no .gitignore:
+// the queue folder is meant to be committable.
+bool createItem(const QString& queueDir, const Item& item, QString* error = nullptr);
+bool saveItem(const QString& queueDir, const Item& item, QString* error = nullptr);
+bool createStack(const QString& queueDir, const Stack& stack, QString* error = nullptr);
+bool saveStack(const QString& queueDir, const Stack& stack, QString* error = nullptr);
+// Every <id>.md in the folder that parses; the others go to `errors` as
+// "file: why".
+QList<Item> loadItems(const QString& queueDir, QStringList* errors = nullptr);
+
+}  // namespace queue

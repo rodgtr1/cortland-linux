@@ -39,10 +39,11 @@ const Worker* Task::workerForPane(const QString& paneId) const {
     return nullptr;
 }
 
-QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random) {
+QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random,
+              const QString& prefix) {
     auto pick = [&](int n) { return random ? random(n) : int(QRandomGenerator::global()->bounded(n)); };
     for (int attempt = 0; attempt < 1000; ++attempt) {
-        QString id = QStringLiteral("t");
+        QString id = prefix;
         for (int i = 0; i < 4; ++i) id += kAlphabet.at(pick(int(kAlphabet.size())) % kAlphabet.size());
         if (!taken(id)) return id;
     }
@@ -63,14 +64,14 @@ QString tasksDir(const QString& repoRoot, const QString& dir) {
     return QDir(repoRoot.isEmpty() ? dir : repoRoot).filePath(QStringLiteral(".cortland/tasks"));
 }
 
-bool createNew(const QString& path, const QString& contents, QString* error) {
+bool createNew(const QString& path, const QString& contents, QString* error, bool ignoreFolder) {
     const QString folder = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(folder)) {
         if (error) *error = QStringLiteral("Couldn't create %1").arg(folder);
         return false;
     }
     const QString ignore = QDir(folder).filePath(QStringLiteral(".gitignore"));
-    if (!QFileInfo::exists(ignore)) {
+    if (ignoreFolder && !QFileInfo::exists(ignore)) {
         QFile f(ignore);
         if (f.open(QIODevice::WriteOnly | QIODevice::NewOnly))
             f.write("# Cortland task files: working notes between agents, not part of the project.\n*\n");

@@ -3,7 +3,7 @@
 #
 #   bin/test                     every suite
 #   bin/test git app             only these (app, telemetry, sessionrecall,
-#                                git, editor, api, daemon)
+#                                git, editor, api, daemon, queue)
 #   bin/test --changed-only git  skip a suite whose test binary (and the test
 #                                fixtures) haven't changed since it last passed,
 #                                as after a turn that only edited docs
@@ -18,7 +18,7 @@ if [ "${1:-}" = "--changed-only" ]; then
     changed_only=1
     shift
 fi
-all="app telemetry sessionrecall git editor api daemon"
+all="app telemetry sessionrecall git editor api daemon queue"
 suites="${*:-$all}"
 for s in $suites; do
     case " $all " in
@@ -88,5 +88,6 @@ for s in $suites; do
         editor) run editor editor-tests editor_tests.pro editor_tests ;;
         api) run api api-tests api_tests.pro api_tests ;;
         daemon) run daemon daemon-tests daemon_tests.pro daemon_tests ;;
+        queue) run queue queue-tests queue_tests.pro queue_tests ;;
     esac
 done
