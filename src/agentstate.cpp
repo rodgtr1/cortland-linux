@@ -1,5 +1,7 @@
 #include "agentstate.h"
 
+#include "streamscanner.h"
+
 #include <QStringList>
 
 namespace {
@@ -36,6 +38,15 @@ QString squash(const QString& s) {
 }
 
 bool containsLoose(const QString& squashedHay, const QString& marker) { return squashedHay.contains(squash(marker)); }
+
+// Enter, or a single menu digit: what answers a prompt. Arrow keys only move
+// within it.
+bool isAnswerKey(const QByteArray& bytes) {
+    if (bytes.isEmpty()) return false;
+    const char last = bytes.back();
+    const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
+    return last == '\r' || last == '\n' || digit;
+}
 
 // A marker must start a line once leading spaces and box borders are
 // removed, so a file or diff that merely contains the phrase doesn't count.
@@ -152,8 +163,8 @@ void AgentStateDetector::apply(State s, bool authoritative) {
 
 void AgentStateDetector::reset() {
     m_explicit = false;
-    m_trustReady = false;
-    m_trustRecent.clear();
+    m_promptReady = false;
+    m_promptTail.clear();
     m_gatedPoll.stop();
     m_quiet.stop();
     m_recent.clear();
@@ -168,22 +179,24 @@ bool AgentStateDetector::isTrustPrompt(const QString& lowered) {
     return false;
 }
 
-void AgentStateDetector::watchTrustPrompt(const QString& text) {
-    if (m_explicit || text.isEmpty()) return;
-    m_trustRecent += text.toLower();
-    if (m_trustRecent.size() > 4096) m_trustRecent = m_trustRecent.right(4096);
-    if (m_state != Ready && isTrustPrompt(m_trustRecent)) {
-        m_trustReady = true;
-        apply(Ready, false);
-    }
+void AgentStateDetector::watchPromptBeforeHooks(const QByteArray& raw) {
+    if (m_explicit || raw.isEmpty() || m_state == Ready) return;
+    // Raw bytes, so an escape sequence or a character split between reads
+    // is whole when the tail is read.
+    m_promptTail += raw;
+    if (m_promptTail.size() > 4096) m_promptTail = m_promptTail.right(4096);
+    const QString text = StreamScanner::transcript(QString::fromUtf8(m_promptTail)).toLower();
+    if (promptMarkers(text, false).isEmpty()) return;
+    m_promptReady = true;
+    apply(Ready, false);
 }
 
 bool AgentStateDetector::handleToken(const QString& token) {
     State s;
     if (!stateForToken(token, s)) return false;
-    // Hooks run now: the trust watch is over for good.
-    m_trustReady = false;
-    m_trustRecent.clear();
+    // Hooks run now: the watch for a prompt before them is over for good.
+    m_promptReady = false;
+    m_promptTail.clear();
     const State before = m_state;
     m_quiet.stop();
     if (isGated(token)) {
@@ -214,6 +227,8 @@ void AgentStateDetector::handleOutput(const QString& text) {
     if (m_recent.size() > 8000) m_recent = m_recent.right(4000);
     if (!(promptMarkers(m_recent, false) - m_suppressed).isEmpty()) {
         m_quiet.stop();
+        // The trust prompt comes before the hooks: answered, it is idle again.
+        if (isTrustPrompt(m_recent)) m_promptReady = true;
         apply(Ready, false);
         return;
     }
@@ -230,21 +245,21 @@ void AgentStateDetector::handleInput(const QByteArray& bytes) {
     if (m_explicit) {
         // No hook fires when a permission prompt is answered, so an answer
         // (Enter, or a single menu digit) is what moves ready to working.
-        if (m_state != Ready) return;
-        const char last = bytes.back();
-        const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
-        if (last == '\r' || last == '\n' || digit) apply(Working, true);
+        if (m_state == Ready && isAnswerKey(bytes)) apply(Working, true);
         return;
     }
-    if (m_trustReady) {
-        // Answered the trust prompt: back to idle until the hooks report.
-        const char last = bytes.back();
-        const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
-        if (last == '\r' || last == '\n' || digit) {
-            m_trustReady = false;
-            m_trustRecent.clear();
-            apply(Idle, false);
-        }
+    // A prompt on screen with no hook to say so: only an answer moves on
+    // from it (an arrow key choosing a line doesn't), or mail held for it
+    // would go into the still-open prompt.
+    if (m_state == Ready && !isAnswerKey(bytes)) return;
+    if (m_promptReady) {
+        // Answered a prompt from before the hooks (the folder-trust one):
+        // back to idle until they report.
+        m_promptReady = false;
+        m_promptTail.clear();
+        m_suppressed = promptMarkers(m_recent, false);
+        m_recent.clear();
+        apply(Idle, false);
         return;
     }
     if (m_state == Ready || m_state == Done) {
@@ -261,6 +276,7 @@ void AgentStateDetector::commandFinished() { reset(); }
 
 void AgentStateDetector::processExited(bool worker) {
     if (worker) {
+        m_promptReady = false;
         m_gatedPoll.stop();
         m_quiet.stop();
         apply(Done, m_explicit);

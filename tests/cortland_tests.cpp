@@ -1718,30 +1718,52 @@ private slots:
         QCOMPARE(pane.state(), AgentStateDetector::Ready);
     }
 
-    // cortlandd's watch for a session no pane shows: ready at the trust
-    // prompt, idle once answered, and over for good once a hook reports.
-    void agentTrustWatch() {
+    // cortlandd's watch for a session no pane shows: ready at a prompt
+    // before the hooks, idle once answered, over for good once a hook reports.
+    void agentPromptBeforeHooksWatch() {
         AgentStateDetector d;
-        d.watchTrustPrompt("Thinking... do you want to proceed?");  // only the trust prompt counts
+        d.watchPromptBeforeHooks("Is\x1b[4Gthis\x1b[9Ga\x1b[1");  // an escape split between reads
         QCOMPARE(d.state(), AgentStateDetector::Idle);
-        d.watchTrustPrompt("Is this a project you ");
-        QCOMPARE(d.state(), AgentStateDetector::Idle);
-        d.watchTrustPrompt("created or one you trust?");  // split across reads
+        d.watchPromptBeforeHooks("1Gproject\x1b[19Gyou\x1b[23Gcreated or one you trust?\r\n");
         QCOMPARE(d.state(), AgentStateDetector::Ready);
         QVERIFY(d.heuristicReady());
-        d.handleInput("x");  // not an answer
+        d.handleInput("x");
+        d.handleInput("\x1b[B");  // choosing a line isn't answering
         QCOMPARE(d.state(), AgentStateDetector::Ready);
         d.handleInput("\r");
         QCOMPARE(d.state(), AgentStateDetector::Idle);
         QVERIFY(!d.hookAuthoritative());
-        // Shown again (another folder): ready again; a hook ends the watch.
-        d.watchTrustPrompt("Do you trust the files in this folder?");
+        // The answered prompt doesn't count again; another prompt does.
+        d.watchPromptBeforeHooks("loading\r\n");
+        QCOMPARE(d.state(), AgentStateDetector::Idle);
+        d.watchPromptBeforeHooks("Allow command?\r\n");
         QCOMPARE(d.state(), AgentStateDetector::Ready);
+        d.handleInput("1");
+        QCOMPARE(d.state(), AgentStateDetector::Idle);
         d.handleToken("busy");
         QCOMPARE(d.state(), AgentStateDetector::Working);
         QVERIFY(!d.heuristicReady());
-        d.watchTrustPrompt("Do you trust the files in this folder?");
+        d.watchPromptBeforeHooks("Do you trust the files in this folder?");
         QCOMPARE(d.state(), AgentStateDetector::Working);
+    }
+
+    // A pane without hooks at a prompt: an arrow key leaves it ready (mail
+    // waits); the trust prompt answered is idle until hooks report, another
+    // prompt answered is working.
+    void agentHeuristicPromptNeedsAnAnswer() {
+        AgentStateDetector trust;
+        trust.handleOutput("Is this a project you created or one you trust?\n❯ 1. Yes\n  2. No, exit");
+        QCOMPARE(trust.state(), AgentStateDetector::Ready);
+        trust.handleInput("\x1b[A");
+        QCOMPARE(trust.state(), AgentStateDetector::Ready);
+        trust.handleInput("\r");
+        QCOMPARE(trust.state(), AgentStateDetector::Idle);
+        AgentStateDetector perm;
+        perm.handleOutput("Do you want to proceed?\n❯ 1. Yes\n  2. No");
+        perm.handleInput("\x1b[B");
+        QCOMPARE(perm.state(), AgentStateDetector::Ready);
+        perm.handleInput("\r");
+        QCOMPARE(perm.state(), AgentStateDetector::Working);
     }
 
     void agentWorkerExitIsDone() {

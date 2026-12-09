@@ -1691,10 +1691,7 @@ void DaemonServer::onSessionOutput(const QString& sessionId, const QByteArray& d
     }
     // No pane reads this session's output, so nothing else would see a worker
     // waiting at the folder-trust prompt before its hooks start.
-    if (s->paneless && s->agent && !s->agent->hookAuthoritative()) {
-        const QString text = QString::fromUtf8(data.size() > 4096 ? data.right(4096) : data);
-        s->agent->watchTrustPrompt(StreamScanner::transcript(text));
-    }
+    if (s->paneless && s->agent && !s->agent->hookAuthoritative()) s->agent->watchPromptBeforeHooks(data);
     checkOutputWaiters(sessionId, data);
     if (!s->attachments.isEmpty()) {
         const QByteArray encoded = encodeFrame(FrameType::Output, data);
