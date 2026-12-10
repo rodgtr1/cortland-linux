@@ -185,7 +185,9 @@ Item {
         if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         const from = views[target]
         sandbox = Object.assign({}, sandbox || {})
-        if (from && from.isTerminal && from.sandboxed) {
+        // inheritSandbox false (cortlandd's queue workers, Automation::
+        // sandboxOptions): the pane's sandbox is its own, not its neighbour's.
+        if (from && from.isTerminal && from.sandboxed && sandbox.inheritSandbox !== false) {
             sandbox.sandbox = true
             if (!from.sandboxAllowNetwork) sandbox.sandboxNetwork = false
             // Its workspace, not one worked out from its directory, which

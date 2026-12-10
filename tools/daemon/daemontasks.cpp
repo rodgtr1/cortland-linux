@@ -567,9 +567,10 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         if (w.part.isEmpty()) w.part = w.command;
 
         // The queue leads with no pane of its own: its workers split from the
-        // pane it names (one in its "Queue · <repo>" tab).
-        const QString source =
-            isQueueLead(task->leadPane) ? r.value(QStringLiteral("anchor_pane")).toString() : task->leadPane;
+        // pane it names (a worker in its "Queue · <repo>" tab), or the first
+        // opens that tab (new_tab_title, in cwd).
+        const bool queueLead = isQueueLead(task->leadPane);
+        const QString source = queueLead ? r.value(QStringLiteral("split_from")).toString() : task->leadPane;
         QJsonObject split{
             {QStringLiteral("action"), QStringLiteral("pane_split")},
             {QStringLiteral("pane_id"), source},
@@ -598,7 +599,14 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         // The queue's workers start with nobody there: their worktree trusted
         // in the sandbox's copy of ~/.claude.json, the person's git identity,
         // and the task file readable (docs/queue.md, "The runner").
-        if (isQueueLead(task->leadPane)) {
+        if (queueLead) {
+            // Each worker's sandbox is its own (its worktree), not that of
+            // the worker it's split beside.
+            split[QStringLiteral("inherit_sandbox")] = false;
+            if (source.isEmpty() && r.value(QStringLiteral("new_tab_title")).isString()) {
+                split.remove(QStringLiteral("pane_id"));
+                split[QStringLiteral("new_tab_title")] = r.value(QStringLiteral("new_tab_title"));
+            }
             for (const char* key : {"sandbox_trust", "env", "sandbox_ro", "sandbox_rw"}) {
                 const QString k = QString::fromLatin1(key);
                 if (r.contains(k)) split[k] = r.value(k);
@@ -720,10 +728,16 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         if (DaemonSession* s = findSessionByPaneId(w->paneId)) {
             if (DaemonClient* targetWin = windowForSession(s)) {
+                // close_tab: a worker alone in its tab goes with its tab (the
+                // window otherwise won't close a tab's last pane). Asked as
+                // cortlandd's own request, which may (not the caller's, which
+                // may be on the sandbox socket: it was allowed by mayManage).
                 QJsonObject closeReq{{QStringLiteral("action"), QStringLiteral("pane_close")},
-                                     {QStringLiteral("pane_id"), w->paneId}};
-                forwardToWindow(conn, closeReq, callerPane, [conn](const QJsonObject&) {
-                    if (conn && !conn->closed()) conn->reply(ipcOk());
+                                     {QStringLiteral("pane_id"), w->paneId},
+                                     {QStringLiteral("close_tab"), true}};
+                QPointer<IpcConnection> cptr(conn);
+                forwardToWindow(nullptr, closeReq, QString(), [cptr](const QJsonObject&) {
+                    if (cptr && !cptr->closed()) cptr->reply(ipcOk());
                 }, targetWin);
                 return;
             }
@@ -772,9 +786,22 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                 destroySession(s->id, true);
                 continue;
             }
+            // close_tab: a worker alone in its tab goes with its tab, as in
+            // task_close.
             if (DaemonClient* targetWin = windowForSession(s)) {
-                targetWin->sendJson(FrameType::StateEvent, {{QStringLiteral("kind"), QStringLiteral("close_pane")},
-                                                            {QStringLiteral("paneId"), w.paneId}});
+                const QString pane = w.paneId;
+                forwardToWindow(nullptr,
+                                {{QStringLiteral("action"), QStringLiteral("pane_close")},
+                                 {QStringLiteral("pane_id"), pane},
+                                 {QStringLiteral("close_tab"), true}},
+                                QString(),
+                                [pane](const QJsonObject& resp) {
+                                    if (!resp.value(QStringLiteral("ok")).toBool())
+                                        qWarning("cortlandd: task done: couldn't close worker pane %s: %s",
+                                                 qPrintable(pane),
+                                                 qPrintable(resp.value(QStringLiteral("error")).toString()));
+                                },
+                                targetWin);
             } else {
                 destroySession(s->id, true);
             }
@@ -1002,7 +1029,11 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     };
 
     const QString dir = r.value(QStringLiteral("direction")).toString();
-    if (!isUuid(paneId) ||
+    // new_tab_title (the queue's first worker, from task_spawn only): no pane
+    // to split; the window opens the pane as a background tab of its own.
+    const bool newTab = paneId.isEmpty() && !r.contains(QStringLiteral("pane_id")) &&
+                        r.value(QStringLiteral("new_tab_title")).isString();
+    if ((!newTab && !isUuid(paneId)) ||
         (dir != QLatin1String("right") && dir != QLatin1String("horizontal") && dir != QLatin1String("down") &&
          dir != QLatin1String("vertical"))) {
         return failAndRollback(QStringLiteral("Invalid arguments for command: pane_split"));
@@ -1031,8 +1062,8 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         return failAndRollback(QStringLiteral("Invalid arguments for command: pane_split"));
     }
 
-    DaemonSession* source = findSessionByPaneId(paneId);
-    if (!source || source->exited) {
+    DaemonSession* source = newTab ? nullptr : findSessionByPaneId(paneId);
+    if (!newTab && (!source || source->exited)) {
         return failAndRollback(QStringLiteral("Pane not found"));
     }
 
@@ -1061,10 +1092,16 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     // With a window attached AND the source pane attached to it, forward the
     // visual split to the window so QML builds the split layout; intercept the
     // response to bind task worker + parentOf state inside cortlandd.
-    if (DaemonClient* targetWin = headless ? nullptr : windowForSession(source)) {
+    DaemonClient* newTabWin = nullptr;
+    if (newTab) {
+        newTabWin = localWindowClient();
+        if (!newTabWin) newTabWin = activeWindowClient(true);
+        if (headless || !newTabWin) return failAndRollback(QStringLiteral("No window attached"));
+    }
+    if (DaemonClient* targetWin = newTab ? newTabWin : headless ? nullptr : windowForSession(source)) {
         QJsonObject fwd = r;
         fwd[QStringLiteral("action")] = QStringLiteral("pane_split");
-        fwd[QStringLiteral("pane_id")] = paneId;
+        if (!newTab) fwd[QStringLiteral("pane_id")] = paneId;
         // Strip report so Automation doesn't duplicate daemon-owned parentOf;
         // daemon records parentOf + worker binding upon ForwardResponse.
         fwd.remove(QStringLiteral("report"));

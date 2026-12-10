@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
+#include <QUuid>
 #include <QtConcurrent>
 
 #include <algorithm>
@@ -228,6 +229,46 @@ struct TakeoverFixture {
 // A cortlandd with one headless worker in a git repository whose check is
 // check.sh: it passes when code.txt says "good". The worker's agent is `cat`
 // into inbox.log; the test plays its turns through the control socket.
+// A window for the queue's tests: it opens each pane cortlandd asks for
+// (pane_split, beside a pane or as a tab of its own) as a session of its
+// own, and answers every other request.
+struct QueueWindow {
+    DaemonControlClient& win;
+    QString cwd;
+    QList<QJsonObject> forwarded;
+    std::vector<std::unique_ptr<DaemonPty>> ptys;
+    QHash<QString, DaemonPty*> byPane;
+    QObject context;  // gone with it, so is the connection
+
+    QueueWindow(DaemonControlClient& w, const QString& dir) : win(w), cwd(dir) {
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &context,
+                         [this](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             forwarded << req;
+                             QJsonObject resp{{QStringLiteral("ok"), true}};
+                             if (req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split")) {
+                                 const QString paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                                 auto pty = std::make_unique<DaemonPty>();
+                                 pty->setWindowToken(win.windowToken());
+                                 pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId},
+                                                                   {QStringLiteral("cwd"), cwd}});
+                                 pty->start(QStringLiteral("/bin/sh"),
+                                            {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, cwd, {}, 80, 24, 0, 0);
+                                 byPane.insert(paneId, pty.get());
+                                 ptys.push_back(std::move(pty));
+                                 resp[QStringLiteral("result")] =
+                                     QJsonObject{{QStringLiteral("pane"), QJsonObject{{QStringLiteral("pane_id"), paneId}}}};
+                             }
+                             win.sendForwardResponse(reqId, resp);
+                         });
+    }
+    QList<QJsonObject> requests(const QString& action) const {
+        QList<QJsonObject> out;
+        for (const QJsonObject& r : forwarded)
+            if (r.value(QStringLiteral("action")).toString() == action) out << r;
+        return out;
+    }
+};
+
 struct HeadlessChecksRig {
     QTemporaryDir dir{QStringLiteral("/tmp/cd-hc-XXXXXX")};
     QByteArray oldState = qgetenv("XDG_STATE_HOME"), oldGit = qgetenv("GIT_CONFIG_GLOBAL");
@@ -347,6 +388,49 @@ struct HeadlessChecksRig {
         return QTest::qWaitFor([&] { return state() == QLatin1String(want) && (wantTries < 0 || tries() == wantTries); }, 10000);
     }
 };
+
+// A queue rig: [queue] on, a window that opens panes, and items.
+// The test sets rig.ipc (wire) before ready().
+struct QueueTabRig {
+    HeadlessChecksRig rig;
+    DaemonControlClient win;
+    std::unique_ptr<QueueWindow> window;
+    QString root, qdir;
+    bool ready(const QByteArray& config) {
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n" + config);
+        if (!rig.listen()) return false;
+        if (!win.attach(rig.sock, rig.ctrl, false, 3000)) return false;
+        window = std::make_unique<QueueWindow>(win, rig.repo);
+        root = QFileInfo(rig.repo).canonicalFilePath();
+        qdir = queue::queueDir(root);
+        return QDir().mkpath(qdir);
+    }
+    ~QueueTabRig() {
+        DaemonPty::killAllSessions(rig.sock);
+        win.detach();
+    }
+    void add(const QString& id) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Ready;
+        queue::saveItem(qdir, it);
+    }
+    QJsonObject start() {
+        return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_start")}, {QStringLiteral("cwd"), root}});
+    }
+    QJsonObject status() {
+        return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_status")}, {QStringLiteral("cwd"), root}})
+            .value(QStringLiteral("result")).toObject();
+    }
+    QString taskOf(const QString& id) {
+        const auto item = queue::loadItem(qdir, id);
+        return item ? item->task : QString();
+    }
+    QList<QJsonObject> splits() const { return window->requests(QStringLiteral("pane_split")); }
+    QString title() const { return QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName()); }
+};
+
 
 // A window's risky change alarm, on a HeadlessChecksRig's cortlandd.
 struct RiskWindow {
@@ -4262,23 +4346,9 @@ private slots:
         DaemonControlClient win;
         QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
         auto detach = qScopeGuard([&] { win.detach(); });
-        // The window opens the queue's tab (its pane's session) and answers
-        // the rest.
-        std::vector<std::unique_ptr<DaemonPty>> panes;
-        QObject::connect(&win, &DaemonControlClient::forwardRequest, &win,
-                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
-                             if (req.value(QStringLiteral("action")).toString() == QLatin1String("new_tab")) {
-                                 auto pty = std::make_unique<DaemonPty>();
-                                 pty->setWindowToken(win.windowToken());
-                                 pty->setSpawnMetadata(
-                                     QJsonObject{{QStringLiteral("paneId"), req.value(QStringLiteral("queue_pane_id"))},
-                                                 {QStringLiteral("cwd"), rig.repo}});
-                                 pty->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
-                                            rig.repo, {}, 80, 24, 0, 0);
-                                 panes.push_back(std::move(pty));
-                             }
-                             win.sendForwardResponse(reqId, QJsonObject{{QStringLiteral("ok"), true}});
-                         });
+        // The window opens the worker's pane (its session) and answers the
+        // rest.
+        QueueWindow panes(win, rig.repo);
         auto cleanup = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
 
         const QString root = QFileInfo(rig.repo).canonicalFilePath();
@@ -4314,6 +4384,143 @@ private slots:
         const auto parsed = taskboard::parse(QString::fromUtf8(f.readAll()));
         QVERIFY(parsed);
         QCOMPARE(parsed->queueItem, it.id);
+    }
+
+    // (a) The first worker opens the "Queue · <repo>" tab itself, as its only
+    // pane: no shell is opened for workers to split from.
+    void queueFirstWorkerOpensTheTab() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        q.add(QStringLiteral("qtabb"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty(), 15000);
+        QVERIFY(q.window->requests(QStringLiteral("new_tab")).isEmpty());
+        QCOMPARE(q.splits().size(), 1);
+        const QJsonObject split = q.splits().first();
+        QVERIFY(!split.contains(QStringLiteral("pane_id")));
+        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), q.title());
+        QCOMPARE(QFileInfo(split.value(QStringLiteral("cwd")).toString()).canonicalFilePath(), q.root);
+        QVERIFY(split.value(QStringLiteral("worktree")).toString().startsWith(QStringLiteral("queue/qtabb")));
+        // Its pane is the task's worker, and queue_status names no other pane.
+        QCOMPARE(q.window->byPane.size(), 1);
+        QVERIFY(!q.status().contains(QStringLiteral("anchor_pane")));
+    }
+
+    // (b) A second worker splits beside the first, in its tab.
+    void queueNextWorkerSplitsBesideTheFirst() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 2\n"));
+        q.add(QStringLiteral("qtabb"));
+        q.add(QStringLiteral("qtabc"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty(),
+                                 15000);
+        const QList<QJsonObject> splits = q.splits();
+        QCOMPARE(splits.size(), 2);
+        QVERIFY(splits.at(0).value(QStringLiteral("new_tab_title")).isString());
+        QVERIFY(!splits.at(1).contains(QStringLiteral("new_tab_title")));
+        // Its sandbox is its own, not the first worker's.
+        QCOMPARE(splits.at(1).value(QStringLiteral("inherit_sandbox")), QJsonValue(false));
+        QVERIFY(q.window->byPane.contains(splits.at(1).value(QStringLiteral("pane_id")).toString()));
+    }
+
+    // (c) You close the queue's tab: the next worker opens a fresh one, and
+    // queue_status names no closed pane.
+    void queueClosedTabIsReopened() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        q.add(QStringLiteral("qtabb"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty(), 15000);
+        QCOMPARE(q.window->byPane.size(), 1);
+        const QString first = q.window->byPane.keys().first();
+        auto live = [&] {
+            bool on = false;
+            QMetaObject::invokeMethod(q.rig.daemon->server, [&] { on = q.rig.daemon->server->paneLiveForTest(first); },
+                                      Qt::BlockingQueuedConnection);
+            return on;
+        };
+        QVERIFY(live());
+        // You close the tab: the window closes its one pane's session.
+        q.window->byPane.value(first)->closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(!live(), 5000);
+
+        q.add(QStringLiteral("qtabc"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabc")).isEmpty(), 15000);
+        const QList<QJsonObject> splits = q.splits();
+        QCOMPARE(splits.size(), 2);
+        QVERIFY(!splits.at(1).contains(QStringLiteral("pane_id")));
+        QCOMPARE(splits.at(1).value(QStringLiteral("new_tab_title")).toString(), q.title());
+        const QJsonObject status = q.status();
+        QVERIFY(!status.contains(QStringLiteral("anchor_pane")));
+        QVERIFY(!QJsonDocument(status).toJson().contains(first.toUtf8()));
+    }
+
+    // (d) task done and task close close a worker alone in its tab, and the
+    // tab with it: cortlandd asks the window with close_tab, which a window
+    // otherwise refuses for a tab's last pane.
+    void taskDoneClosesALoneWorkerWithItsTab() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto worker = [&](const QString& paneId) {
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setWindowToken(q.win.windowToken());
+            pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), q.rig.repo}});
+            pty->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, q.rig.repo, {},
+                       80, 24, 0, 0);
+            q.window->ptys.push_back(std::move(pty));
+        };
+        const QString done1 = QStringLiteral("5bdeee50-b73d-4274-a640-e9004d48c001");
+        const QString closed1 = QStringLiteral("5bdeee50-b73d-4274-a640-e9004d48c002");
+        worker(done1);
+        worker(closed1);
+        auto task = [&](const QString& id, const QString& paneId) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = QStringLiteral("lone ") + id;
+            t.leadPane = q.rig.leadPane;
+            t.file = q.rig.dir.filePath(id + QStringLiteral(".md"));
+            t.created = QDateTime::currentDateTimeUtc();
+            taskboard::Worker w;
+            w.id = id + QStringLiteral(".1");
+            w.paneId = paneId;
+            w.status = QStringLiteral("reported");
+            t.workers << w;
+            QMetaObject::invokeMethod(q.rig.daemon->server, [&] { q.rig.daemon->server->insertTaskForTest(t); },
+                                      Qt::BlockingQueuedConnection);
+        };
+        task(QStringLiteral("tlon1"), done1);
+        task(QStringLiteral("tlon2"), closed1);
+        auto closeOf = [&](const QString& paneId) {
+            for (const QJsonObject& r : q.window->requests(QStringLiteral("pane_close")))
+                if (r.value(QStringLiteral("pane_id")).toString() == paneId) return r;
+            return QJsonObject();
+        };
+
+        const QJsonObject finished = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_done")},
+                                                {QStringLiteral("task"), QStringLiteral("tlon1")},
+                                                {QStringLiteral("force"), true}});
+        QVERIFY2(finished.value(QStringLiteral("ok")).toBool(), qPrintable(finished.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!closeOf(done1).isEmpty(), 5000);
+        QVERIFY(closeOf(done1).value(QStringLiteral("close_tab")).toBool());
+
+        // task_close answers once the window has: off this thread, which
+        // is the window's.
+        QFuture<QJsonObject> closing = QtConcurrent::run([&] {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_close")},
+                              {QStringLiteral("pane_id"), closed1},
+                              {QStringLiteral("force"), true}});
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(closing.isFinished(), 10000);
+        const QJsonObject closed = closing.result();
+        QVERIFY2(closed.value(QStringLiteral("ok")).toBool(), qPrintable(closed.value(QStringLiteral("error")).toString()));
+        QVERIFY(!closeOf(closed1).isEmpty());
+        QVERIFY(closeOf(closed1).value(QStringLiteral("close_tab")).toBool());
     }
 
     // No window at any point: a task's worker breaks the check, reports, is

@@ -6,8 +6,9 @@
 // Cortland leads each item's task: the task's leadPane is "queue:<repo root>",
 // so what a worker sends its lead (report, question, exit, agent state) comes
 // to queueWorkerEvent instead of into a pane. Workers open in a window's
-// "Queue · <repo>" tab, split from one idle shell pane there (the anchor), so
-// they're ordinary task workers made by task_spawn.
+// "Queue · <repo>" tab: the first one's pane opens it, the rest split beside
+// a worker there, and it closes with its last; they're ordinary task workers
+// made by task_spawn.
 
 #include "daemonserver.h"
 
@@ -284,7 +285,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                       {QStringLiteral("default_worker"), m_config->queueWorker()}};
         if (!q.why.isEmpty()) o[QStringLiteral("why")] = q.why;
         if (!q.paused.isEmpty()) o[QStringLiteral("paused_why")] = q.paused;
-        if (!q.anchorPane.isEmpty()) o[QStringLiteral("anchor_pane")] = q.anchorPane;
         return o;
     };
 
@@ -913,17 +913,15 @@ void DaemonServer::queueTick(const QString& root) {
                     // id \x1f title \x1f branch \x1f report
                     packed << QStringList{d.id, d.title, d.branch, n.reports.value(i)}.join(QChar(0x1f));
                 }
-                queueEnsureAnchor(root, [this, root, item, base, branch, packed](const QString& pane, const QString& error) {
-                    QueueRunner& q = m_queues[root];
-                    if (!error.isEmpty()) {
-                        q.starting.remove(item.id);
-                        q.why = error;
-                        queueChanged(root);
-                        return;
-                    }
-                    Q_UNUSED(pane);
+                // Workers open in a window's "Queue · <repo>" tab.
+                if (!localWindowClient() && !activeWindowClient(true)) {
+                    run.starting.remove(item.id);
+                    run.why = QStringLiteral("No Cortland window is open: queue workers run in a window's \"%1\" "
+                                             "tab, so nothing starts until one is")
+                                  .arg(queueTabTitle(root));
+                } else {
                     queueStart(root, item, base, branch, packed);
-                });
+                }
             }
             // The panel's header says why nothing starts.
             if (run.why != whyBefore) queueChanged(root);
@@ -931,67 +929,27 @@ void DaemonServer::queueTick(const QString& root) {
         });
 }
 
-void DaemonServer::queueEnsureAnchor(const QString& root,
-                                     std::function<void(const QString& paneId, const QString& error)> done) {
-    QueueRunner& run = m_queues[root];
-    auto usable = [this](const QString& id) {
-        const DaemonSession* s = id.isEmpty() ? nullptr : findSessionByPaneId(id);
-        return s && !s->exited && windowForSession(s);
-    };
-    if (usable(run.anchorPane)) return done(run.anchorPane, {});
-    const QString title = QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName());
-    // After a restart: the tab is still open.
-    for (const DaemonSession* s : orderedSessions()) {
-        if (s->exited || taskOfWorkerConst(s->paneId())) continue;
-        const QString tab = !s->tabTitle().isEmpty() ? s->tabTitle() : m_tabTitles.value(s->tabId());
-        if (tab == title && usable(s->paneId())) {
-            run.anchorPane = s->paneId();
-            return done(run.anchorPane, {});
+QString DaemonServer::queueTabTitle(const QString& root) {
+    return QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName());
+}
+
+QString DaemonServer::queueTabPane(const QString& root) const {
+    // The newest of the queue's worker panes still open in a window: they're
+    // all in its tab (the first opened it, the rest split from one there).
+    QString best;
+    QDateTime newest;
+    for (const taskboard::Task& t : m_tasks) {
+        if (t.leadPane != kLeadPrefix + root) continue;
+        for (const taskboard::Worker& w : t.workers) {
+            const DaemonSession* s = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
+            if (!s || s->exited || s->paneless || !windowForSession(s)) continue;
+            if (best.isEmpty() || t.created > newest) {
+                best = w.paneId;
+                newest = t.created;
+            }
         }
     }
-    DaemonClient* win = localWindowClient();
-    if (!win) win = activeWindowClient(true);
-    if (!win) {
-        return done({}, QStringLiteral("No Cortland window is open: queue workers run in a window's \"%1\" tab, so "
-                                       "nothing starts until one is")
-                            .arg(title));
-    }
-    run.anchorWaiters << std::move(done);
-    if (run.openingAnchor) return;
-    run.openingAnchor = true;
-    QStringList taken;
-    for (const DaemonSession* s : orderedSessions()) taken << s->paneId();
-    const QString paneId = panenames::newPaneId(taken);
-    auto finish = [this, root](const QString& pane, const QString& error) {
-        QueueRunner& q = m_queues[root];
-        q.openingAnchor = false;
-        if (!pane.isEmpty()) q.anchorPane = pane;
-        const auto waiters = std::exchange(q.anchorWaiters, {});
-        for (const auto& w : waiters) w(pane, error);
-    };
-    const QJsonObject req{{QStringLiteral("action"), QStringLiteral("new_tab")},
-                          {QStringLiteral("cwd"), root},
-                          {QStringLiteral("queue_pane_id"), paneId},
-                          {QStringLiteral("title"), title}};
-    forwardToWindow(nullptr, req, QString(), [this, paneId, finish, usable](const QJsonObject& resp) {
-        if (!resp.value(QStringLiteral("ok")).toBool())
-            return finish({}, QStringLiteral("Couldn't open the queue's tab: %1")
-                                  .arg(resp.value(QStringLiteral("error")).toString()));
-        // The window starts the pane's session; wait until it's here.
-        auto* timer = new QTimer(this);
-        auto tries = std::make_shared<int>(0);
-        connect(timer, &QTimer::timeout, this, [timer, tries, paneId, finish, usable] {
-            if (usable(paneId)) {
-                timer->deleteLater();
-                return finish(paneId, {});
-            }
-            if (++*tries > 100) {
-                timer->deleteLater();
-                finish({}, QStringLiteral("The queue's tab didn't open"));
-            }
-        });
-        timer->start(150);
-    }, win);
+    return best;
 }
 
 void DaemonServer::queueStart(const QString& root, const queue::Item& item, const queue::Base& base,
@@ -1000,18 +958,16 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
         QString error;
         QStringList identity;  // GIT_AUTHOR_* / GIT_COMMITTER_* from the host's git config
     };
-    inBackground(
-        this,
-        [root, base, branch]() -> Prepared {
-            Prepared p;
-            if (!branchExists(root, branch)) {
-                const Git g = git(root, {QStringLiteral("branch"), branch, base.branch});
-                if (!g.ok) p.error = QStringLiteral("git branch failed: %1").arg(g.err.trimmed());
+    // The rest, once the branch is made: deferred while another worker is
+    // opening the queue's tab, so it splits beside that one rather than
+    // opening a second tab.
+    auto launch = std::make_shared<std::function<void(const Prepared&)>>();
+    std::weak_ptr<std::function<void(const Prepared&)>> self = launch;
+    *launch = [this, root, item, base, branch, packedDeps, self](const Prepared& prepared) {
+            if (QueueRunner& r = m_queues[root]; r.openingTab) {
+                if (auto again = self.lock()) r.tabWaiters << [again, prepared] { (*again)(prepared); };
+                return;
             }
-            p.identity = gitIdentityEnv(root);
-            return p;
-        },
-        [this, root, item, base, branch, packedDeps](const Prepared& prepared) {
             const QString& gitError = prepared.error;
             QueueRunner& run = m_queues[root];
             const QString qdir = queue::queueDir(root);
@@ -1024,7 +980,10 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 }
             };
             if (!gitError.isEmpty()) return giveUp(gitError);
-            if (!findSessionByPaneId(run.anchorPane)) return giveUp(QStringLiteral("the queue's tab is gone"));
+            // Beside a worker in the queue's tab, else in a new one (none is
+            // open yet, or you closed it): that worker's pane is its first.
+            const QString splitFrom = queueTabPane(root);
+            const bool opensTab = splitFrom.isEmpty();
             const QStringList argv = queue::workerArgv(item, m_config->queueWorker());
             if (argv.isEmpty()) return giveUp(QStringLiteral("no worker command (set worker: or [queue] worker)"));
 
@@ -1068,7 +1027,6 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                               {QStringLiteral("command"), QJsonArray::fromStringList(argv)},
                               {QStringLiteral("brief"), true},
                               {QStringLiteral("worktree"), branch},
-                              {QStringLiteral("anchor_pane"), run.anchorPane},
                               {QStringLiteral("direction"), QStringLiteral("right")},
                               {QStringLiteral("sandbox"), item.sandbox},
                               // Nobody's there to answer Claude Code's folder trust prompt; the
@@ -1078,9 +1036,47 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                               {QStringLiteral("sandbox_ro"), QJsonArray{dir}},
                               {QStringLiteral("sandbox_rw"), QJsonArray::fromStringList(item.sandboxAllow)}};
             if (!prepared.identity.isEmpty()) spawn[QStringLiteral("env")] = QJsonArray::fromStringList(prepared.identity);
+            if (opensTab) {
+                spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root);
+                spawn[QStringLiteral("cwd")] = root;
+                run.openingTab = true;
+            } else {
+                spawn[QStringLiteral("split_from")] = splitFrom;
+            }
             auto* conn = new IpcConnection(
-                [this, root, item, base, branch, taskId](const QJsonObject& resp) {
+                [this, root, item, base, branch, taskId, opensTab](const QJsonObject& resp) {
                     QueueRunner& q = m_queues[root];
+                    // The tab is open (or failed to): the workers waiting for
+                    // it go on, beside this one once its session is here (the
+                    // window starts it as the pane appears).
+                    if (opensTab) {
+                        const QString opened = resp.value(QStringLiteral("result")).toObject()
+                                                   .value(QStringLiteral("pane")).toObject()
+                                                   .value(QStringLiteral("pane_id")).toString();
+                        auto release = [this, root] {
+                            QueueRunner& r = m_queues[root];
+                            r.openingTab = false;
+                            const auto waiters = std::exchange(r.tabWaiters, {});
+                            for (const auto& w : waiters) w();
+                        };
+                        auto here = [this, opened] {
+                            const DaemonSession* s = findSessionByPaneId(opened);
+                            return s && !s->exited && windowForSession(s);
+                        };
+                        if (opened.isEmpty() || here()) {
+                            QTimer::singleShot(0, this, release);  // after this item's own start
+                        } else {
+                            auto* timer = new QTimer(this);
+                            auto tries = std::make_shared<int>(0);
+                            connect(timer, &QTimer::timeout, this, [timer, tries, here, release] {
+                                if (!here() && ++*tries <= 100) return;
+                                timer->deleteLater();
+                                timer->stop();
+                                release();
+                            });
+                            timer->start(150);
+                        }
+                    }
                     const QString qdir = queue::queueDir(root);
                     q.starting.remove(item.id);
                     taskboard::Task* task = m_tasks.contains(taskId) ? &m_tasks[taskId] : nullptr;
@@ -1128,7 +1124,19 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 },
                 this);
             handleTask(conn, QStringLiteral("task_spawn"), spawn, QString(), kLeadPrefix + root, nullptr);
-        });
+        };
+    inBackground(
+        this,
+        [root, base, branch]() -> Prepared {
+            Prepared p;
+            if (!branchExists(root, branch)) {
+                const Git g = git(root, {QStringLiteral("branch"), branch, base.branch});
+                if (!g.ok) p.error = QStringLiteral("git branch failed: %1").arg(g.err.trimmed());
+            }
+            p.identity = gitIdentityEnv(root);
+            return p;
+        },
+        [launch](const Prepared& prepared) { (*launch)(prepared); });
 }
 
 // --- Ending a run -----------------------------------------------------------------

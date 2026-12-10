@@ -199,7 +199,9 @@ signals:
     // every pane's agent.
     void paneRegistered(TerminalView* view);
     // `options`: "sandbox" and "sandboxNetwork" (bools) when the request
-    // set them; QML falls back to [sandbox] for whatever is missing.
+    // set them; QML falls back to [sandbox] for whatever is missing. An
+    // empty `paneId` with options.newTabTitle: the pane opens a background
+    // tab of its own with that title (the queue's first worker).
     void splitRequested(int requestId, const QString& paneId, const QString& direction, const QString& cwd,
                         const QStringList& argv, bool focus, const QVariantMap& options);
     void focusRequested(const QString& paneId);
@@ -250,6 +252,9 @@ private:
     // pane_split's work, shared with task_spawn (`worker`: "task worker-id"
     // to register the new pane as that worker, or empty).
     void splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker);
+    // pane_split with new_tab_title and no pane_id: the pane opens a tab of
+    // its own (splitRequested with an empty paneId and options.newTabTitle).
+    void newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const QString& worker);
     // A request's sandbox and sandbox_network, as splitRequested's options;
     // a request from a sandboxed pane always gets a sandboxed pane.
     QVariantMap sandboxOptions(IpcConnection* c, const QJsonObject& r) const;

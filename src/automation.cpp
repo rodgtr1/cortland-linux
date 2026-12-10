@@ -59,9 +59,10 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "name", "task", "role", "part",
-                                        "done_when", "exec", "log_path", "agent", "remember"};
+                                        "done_when", "exec", "log_path", "agent", "remember", "new_tab_title"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
-                                      "raise", "accepted", "wait", "sandbox_trust", "close_tab"};
+                                      "raise", "accepted", "wait", "sandbox_trust", "close_tab",
+                                      "inherit_sandbox"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -1565,7 +1566,8 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         if (!r.value("force").toBool())
             if (const QString why = closeBlocker(*w); !why.isEmpty())
                 return c->reply(fail(QStringLiteral("%1 is %2; pass --force to close it anyway").arg(w->id, why)));
-        if (TerminalView* v = pane(w->paneId); v && tabPaneCount(v->tabId()) > 1) emit closeRequested(w->paneId);
+        // A worker alone in its tab goes with its tab.
+        if (pane(w->paneId)) emit closeRequested(w->paneId);
         return c->reply(ok());
     }
 
@@ -1584,9 +1586,10 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         task->done = true;
         logToTask(*task, caller == task->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), QString(), "done",
                   QStringLiteral("Task finished; its workers' panes are closed."));
+        // A worker alone in its tab goes with its tab.
         QStringList closing;
         for (const taskboard::Worker& w : task->workers)
-            if (TerminalView* v = pane(w.paneId); v && tabPaneCount(v->tabId()) > 1) closing << w.paneId;
+            if (pane(w.paneId)) closing << w.paneId;
         for (const QString& p : closing) emit closeRequested(p);
         return c->reply(ok({{"task", id}, {"file", m_tasks.value(id).file}}));
     }
@@ -1615,6 +1618,9 @@ QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) c
     // what you allowed it after a sandbox denial read-write.
     // Never from a sandboxed caller, which could otherwise widen a sandbox.
     if (r.value("sandbox_trust").toBool()) options["trustWorkspace"] = true;
+    // inherit_sandbox false: a split doesn't take on the source pane's
+    // sandbox (a queue worker beside another, each in its own worktree).
+    if (r.contains("inherit_sandbox") && !r.value("inherit_sandbox").toBool()) options["inheritSandbox"] = false;
     QStringList env, ro, rw;
     for (const QJsonValue& v : r.value("env").toArray())
         if (const QString e = v.toString(); e.indexOf('=') > 0 && e.size() < 4096) env << e;
@@ -1709,6 +1715,12 @@ QString Automation::confinedDirectory(const TerminalView* caller, const QString&
 
 void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker) {
     const QString dir = r.value("direction").toString();
+    // new_tab_title (cortlandd, the queue's first worker): no pane to split
+    // from; the new pane opens a tab of its own with that title, in the
+    // background (docs/queue.md, "Where workers live"). Never from the
+    // sandbox socket.
+    if (!r.value("pane_id").isString() && r.value("new_tab_title").isString() && !(c && c->restricted()))
+        return newTabPaneRequest(c, r, worker);
     if (!isUuid(paneId) || (dir != "right" && dir != "horizontal" && dir != "down" && dir != "vertical"))
         return c->reply(fail("Invalid arguments for command: pane_split"));
     QString cwd;
@@ -1827,6 +1839,50 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
     if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
     emit splitRequested(id, paneId, direction, cwd, argv, focus, options);
+}
+
+void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const QString& worker) {
+    const QString cwd = validatedDirectory(r.value("cwd").toString());
+    if (cwd.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
+    QStringList argv;
+    const QJsonArray a = r.value("command").toArray();
+    if (a.size() > 256) return c->reply(fail("Invalid arguments for command: pane_split"));
+    for (const QJsonValue& v : a) {
+        if (v.toString().size() > 32768) return c->reply(fail("Invalid arguments for command: pane_split"));
+        argv << v.toString();
+    }
+    const QString branch = r.value("worktree").toString();
+    if (r.contains("worktree") && !worktree::isValidBranchName(branch))
+        return c->reply(fail("Invalid arguments for command: pane_split"));
+    QString name;
+    if (r.contains("name")) {
+        QString error;
+        name = panenames::normalized(r.value("name").toString(), &error);
+        if (name.isNull()) return c->reply(fail(error));
+        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
+            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+    }
+    QSet<QString> tabs;
+    for (TerminalView* v : panes()) tabs.insert(v->tabId());
+    if (tabs.size() >= 20) return c->reply(fail("Tab limit (20) reached; close a tab first"));
+    QVariantMap options = sandboxOptions(c, r);
+    options["newTabTitle"] = r.value("new_tab_title").toString().left(80);
+    QPointer<IpcConnection> conn(c);
+    auto open = [this, conn, argv, options, name, worker](const QString& dir) {
+        if (!conn) return;
+        const int id = m_nextRequest++;
+        m_pendingSplits.insert(id, conn);
+        if (!name.isEmpty()) m_pendingNames.insert(id, name);
+        if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
+        emit splitRequested(id, QString(), "row", dir, argv, false, options);
+    };
+    if (!r.contains("worktree")) return open(cwd);
+    inBackground(this, [branch, cwd]() { return worktree::ensure(branch, cwd); },
+                 [conn, open](const worktree::Result<QString>& res) {
+                     if (!conn) return;
+                     if (!res.value) return conn->reply(fail(res.error));
+                     open(*res.value);
+                 });
 }
 
 // --- dispatch ---------------------------------------------------------------------------
@@ -1964,12 +2020,6 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (exec.size() > 32768) return invalid();
         if (!exec.isEmpty()) options["command"] = exec;
         if (r.value("raise").toBool() && !restricted) options["raise"] = true;
-        // The queue's tab (docs/queue.md): cortlandd names its one pane, so it
-        // can split workers from it, and the tab; it opens in the background.
-        if (!restricted && isUuid(r.value("queue_pane_id").toString())) {
-            options["queuePaneId"] = r.value("queue_pane_id").toString().toLower();
-            options["title"] = r.value("title").toString().left(80);
-        }
         emit newTabRequested(cwd, options);
         return c->reply(ok());
     }
@@ -2739,7 +2789,8 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     }
     if (kind == QLatin1String("close_pane")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
-        if (TerminalView* v = pane(paneId); v && tabPaneCount(v->tabId()) > 1) emit closeRequested(paneId);
+        // task done's: a worker alone in its tab goes with its tab.
+        if (pane(paneId)) emit closeRequested(paneId);
         return;
     }
 }

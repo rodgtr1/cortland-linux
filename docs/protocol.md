@@ -211,6 +211,9 @@ ignored. `null` counts as absent.
 | `sandbox` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
 | `sandbox_network` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
 | `sandbox_trust` | bool | `pane_split` (Linux only; cortlandd's queue) |
+| `new_tab_title` | string | `pane_split` (Linux only; cortlandd's queue) |
+| `close_tab` | bool | `pane_close` (Linux only; cortlandd) |
+| `inherit_sandbox` | bool | `pane_split` (Linux only; cortlandd's queue) |
 | `exec` | string | `new_tab` (Linux only) |
 | `raise` | bool | `new_tab` (Linux only) |
 | `force` | bool | `worktree_remove` |
@@ -520,6 +523,8 @@ the focused pane. Without the variable, it means the focused pane.
 | `sandbox_trust` | bool | no | `false` | Linux only; what the queue's runner sends for its workers (§13.9). Marks the new sandboxed pane's workspace trusted (`projects[<path>].hasTrustDialogAccepted`) in the sandbox's private copy of `~/.claude.json`, so Claude Code starts without its folder trust prompt. The real file is never changed. Ignored from a sandboxed pane or the sandbox socket. |
 | `env` | array of strings | no | none | `"KEY=VALUE"` entries for the new pane's environment (kept inside a sandbox). From the window, ignored from a sandboxed pane or the sandbox socket. |
 | `sandbox_ro` / `sandbox_rw` | array of strings | no | none | Linux only. Absolute paths mounted read-only / read-write in this pane's sandbox on top of `[sandbox] extra_ro` / `extra_rw`. Ignored from a sandboxed pane or the sandbox socket. |
+| `inherit_sandbox` | bool | no | `true` | Linux only; cortlandd sends `false` for the queue's workers (§13.9). `false`: the new pane doesn't take on a sandboxed source pane's sandbox and workspace; it gets its own from `sandbox` and its directory, as any pane does. Ignored from a sandboxed pane or the sandbox socket, whose splits are always at least as confined. |
+| `new_tab_title` | string | no | none | Linux only; what cortlandd sends for the queue's first worker (§13.9), never from the sandbox socket. With no `pane_id`, the new pane opens as the only pane of a new background tab with this title (at most 80 characters) rather than beside a pane; `cwd` is then required and is the repository for `worktree`. Fails with `"Tab limit (20) reached; close a tab first"` at the tab cap. |
 
 Behavior:
 
@@ -601,7 +606,9 @@ Errors, checked in this order:
 1. `"Pane has unsaved changes; save or close it in Cortland first"`, for an
    editor pane with unsaved edits.
 2. `"Pane not found or cannot close the last pane"`, for an unknown id, or
-   when this is the only pane in its tab.
+   when this is the only pane in its tab, unless `close_tab` (bool, Linux)
+   is set: cortlandd sends it to close a task or queue worker alone in its
+   tab, which closes with it. It's ignored from the sandbox socket.
 
 On success the pane closes and its process is killed. Every `wait_*` request
 waiting on that pane fails (§3.19). Reply `{"ok":true}`.
@@ -1960,8 +1967,8 @@ any pane that isn't some task's worker (the person).
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
-| `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). |
-| `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane. Worktrees stay. |
+| `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). A worker alone in its tab closes with its tab. |
+| `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane (one alone in its tab with its tab). Worktrees stay. |
 
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
 `pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or
@@ -2259,7 +2266,7 @@ budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
 | `queue_order` | `ids` (item ids, in their new panel order) | Drag to reorder: the items get `order` 1, 2, 3, … in that order (others keep theirs). Replies `{order, changed}`. Not from an agent's pane. |
 | `queue_template` | | "+ Add": writes a new spec from the template to `new-item.md` (`new-item-2.md`, …) in the queue folder and replies `{file, root}` for the editor. The folder watcher leaves it alone until it's saved with changes. Not from an agent's pane. |
 | `queue_start` / `queue_stop` | | Turns this repository's runner on or off (off at first, and after a restart). Stopping starts nothing new; workers at work carry on. Replies as `queue_status`. |
-| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, why?, paused_why?, anchor_pane?}`. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
+| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, why?, paused_why?}`. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
 
 **Items** also carry `pane` (the worker's pane, while it exists) in
 `queue_list` and `queue_show`, for the panel's Go to pane.
@@ -2291,9 +2298,13 @@ passed on to `pane_split` only for a queue-led task, `sandbox_trust`, `env`
 with the person's git identity as `GIT_AUTHOR_*` / `GIT_COMMITTER_*` from the
 repository's git config, `sandbox_ro` with the main checkout's task folder,
 and `sandbox_rw` with the item's `sandbox_allow`),
-split from the one plain shell in the window's `Queue · <repo>` tab. It
-opens that tab with `new_tab` and two fields only it sends: `queue_pane_id`
-(the new pane's id) and `title`. With no window attached nothing starts, and
+in the window's `Queue · <repo>` tab: split beside the newest of the queue's
+worker panes still open (`task_spawn`'s `split_from`, only it sends), else,
+with none open (the first worker, or you closed the tab), as the only pane of
+a new background tab of that name (`pane_split`'s `new_tab_title`, §3.12). A worker that
+starts while another is opening the tab waits for it and splits beside it.
+There is no other pane in the tab, so it closes with its last worker
+(`pane_close` with `close_tab`). With no window attached nothing starts, and
 `why` says so.
 
 For a task led by `queue:<root>` nothing is typed into a lead: `report` moves

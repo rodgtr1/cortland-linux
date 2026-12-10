@@ -198,13 +198,14 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   Stopping starts nothing new; workers already at work carry on.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
   checking and blocked items. Capped by the 16-pane tab limit.
-- **Where workers live:** one tab per repo named `Queue · <repo>`, opened in
-  the background with one plain shell (the anchor) that workers are split
-  from, one pane per running item. You can click in and watch any time. A
-  worker's pane stays open through review so Send back reaches the same
-  session. It closes on accept, drop or retry. With no window attached,
-  nothing starts and `queue status` says why (headless workers can come
-  later).
+- **Where workers live:** one tab per repo named `Queue · <repo>`, one pane
+  per item, and nothing else. The first worker's pane opens the tab, in the
+  background; later workers split beside a worker there. You can click in and
+  watch any time. A worker's pane stays open through review so Send back
+  reaches the same session. It closes on accept, drop or retry, and the tab
+  closes with its last worker. If you close the tab, the next worker opens a
+  new one. With no window attached, nothing starts and `queue status` says
+  why (headless workers can come later).
 - **Worker:** the item's `worker:` command, else `[queue] worker` (default
   `claude`), started with `task_spawn` and Cortland's brief. The task's
   request is the spec verbatim plus a handoff note per dependency (its id,

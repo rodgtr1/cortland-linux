@@ -2552,6 +2552,17 @@ ApplicationWindow {
     Connections {
         target: automation
         function onSplitRequested(requestId, paneId, direction, cwd, argv, focus, options) {
+            // The queue's first worker: its pane is a new background tab's
+            // only pane, named as cortlandd asks; later workers split from it.
+            if (paneId === "" && options.newTabTitle) {
+                const newId = win.newPaneId()
+                const panes = {}
+                panes[newId] = { cwd: cwd || "", command: "", argv: argv, sandbox: options }
+                win.openTab({ tree: paneLayout.leaf(newId), activePane: newId, title: options.newTabTitle,
+                              panes: panes }, cwd, "", false)
+                automation.splitDone(requestId, newId, "")
+                return
+            }
             const i = win.gridIndexFor(paneId)
             if (i < 0) {
                 automation.splitDone(requestId, "", qsTr("Pane not found"))
@@ -2577,15 +2588,6 @@ ApplicationWindow {
         // cortland-ctl open-diff: read the file in the person's editor.
         function onOpenFileRequested(path) { win.openInEditor(path) }
         function onNewTabRequested(cwd, options) {
-            // The queue's tab: one plain shell its workers split from, named
-            // and with the pane id cortlandd chose, left in the background.
-            if (options.queuePaneId) {
-                const panes = {}
-                panes[options.queuePaneId] = { cwd: cwd || "", command: "", sandbox: { sandbox: false } }
-                win.openTab({ tree: paneLayout.leaf(options.queuePaneId), activePane: options.queuePaneId,
-                              title: options.title || "", panes: panes }, cwd, "", false)
-                return
-            }
             win.openTab(null, cwd || win.expandHome(config.defaultCwd), options.command || "", undefined, options)
             // A second launch of Cortland (main.cpp) opens its tab here.
             if (options.raise) desktop.raise(win)

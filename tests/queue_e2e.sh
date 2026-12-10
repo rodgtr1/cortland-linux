@@ -106,6 +106,13 @@ trap 'exit 2' INT TERM
 app_pid=$!
 for _ in $(seq 1 80); do ctl ping >/dev/null 2>&1 && break; sleep 0.25; done
 check "dev app answers on its own socket" 'ctl ping >/dev/null 2>&1'
+# The app's own first pane, to split test panes from (not a queue tab's).
+host=
+for _ in $(seq 1 40); do
+    host=$(ctl pane list | jq -r '.result.panes[0].pane_id // empty')
+    [ -n "$host" ] && break
+    sleep 0.25
+done
 
 # --- runner off by default; add, ready, start ----------------------------------------
 check "runner is off until started" '[ "$(ctl queue status | jq -r .running)" = false ]'
@@ -133,9 +140,11 @@ check "commits are the person's: git identity passed into the sandbox" \
 check "the task file is readable from the sandbox" '[[ "$report_a" == *taskfile=readable* ]]'
 pane_a=$(worker_pane "$a")
 check "workers are sandboxed by default" '[ "$(ctl pane sandbox-info "$pane_a" | jq -r .sandboxed)" = true ]'
-check "workers open in the Queue · <repo> tab" \
-    'ctl pane list | jq -e --arg p "$pane_a" ".result.panes[] | select(.pane_id == \$p)" >/dev/null &&
-     [ -n "$(ctl queue status | jq -r ".anchor_pane // empty")" ]'
+tab_a=$(ctl pane list | jq -r --arg p "$pane_a" '.result.panes[] | select(.pane_id == $p) | .tab_id')
+tab_panes() { ctl pane list | jq --arg t "$1" '[.result.panes[] | select(.tab_id == $t)] | length'; }
+check "the first worker opens the Queue · <repo> tab as its only pane" \
+    '[ -n "$tab_a" ] && [ "$tab_a" != "$(ctl pane list | jq -r --arg p "$host" ".result.panes[] | select(.pane_id == \$p) | .tab_id")" ] &&
+     [ "$(tab_panes "$tab_a")" = 1 ] && [ -z "$(ctl queue status | jq -r ".anchor_pane // empty")" ]'
 
 # --- send back, accept with worktree cleanup ---------------------------------------
 ctl queue send-back "$a" "Add one more line, please." >/dev/null
@@ -150,6 +159,7 @@ check "accept removes a clean worktree, keeps the branch" \
     '[ ! -d "$wt_a" ] && git -C "$testbed" rev-parse -q --verify "refs/heads/$(field "$a" branch)" >/dev/null &&
      [[ "$(field "$a" worktree_note)" == removed* ]]'
 check "accept closes the worker's pane" '! ctl pane list | jq -e --arg p "$pane_a" ".result.panes[] | select(.pane_id == \$p)" >/dev/null'
+check "the queue's tab closes with its last worker" '[ "$(tab_panes "$tab_a")" = 0 ]'
 
 # --- failing checks -------------------------------------------------------------------
 f=$(add "Fails once, then fixes it." --title "Fail once" --worker "$fake fail-once $ctl_bin" --ready)
@@ -328,9 +338,8 @@ u=$(ctl queue add --file "$scratch/open.md" --ready | jq -r .id)
 wait_state "$u" review >/dev/null
 check "sandbox: false runs the worker unsandboxed" '[ "$(ctl pane sandbox-info "$(worker_pane "$u")" | jq -r .sandboxed)" = false ]'
 ctl queue drop "$u" >/dev/null
-anchor=$(ctl queue status | jq -r .anchor_pane)
 out=$testbed/.sandbox-out
-ctl pane split "$anchor" --sandbox --no-focus --cwd "$testbed" --exec sh -c \
+ctl pane split "$host" --sandbox --no-focus --cwd "$testbed" --exec sh -c \
     "'$ctl_bin' queue add --ready 'From a sandboxed pane.' >'$out.json' 2>'$out.err'; echo \"start: \$('$ctl_bin' queue start 2>&1)\" >>'$out'; sleep 30" \
     >/dev/null
 for _ in $(seq 1 40); do grep -q '^start:' "$out" 2>/dev/null && break; sleep 0.25; done
@@ -379,7 +388,7 @@ ctl queue order "$r2" "$r1" >/dev/null
 check "queue order writes order: and the panel order follows it" \
     '[ "$(field "$r2" order)" = 1 ] && [ "$(field "$r1" order)" = 2 ] && grep -qx "order: 1" "$qdir/$r2.md" &&
      [ "$(ctl queue list --state ready | jq -r --arg a "$r1" --arg b "$r2" "[.[] | select(.id == \$a or .id == \$b) | .id] | join(\" \")")" = "$r2 $r1" ]'
-ctl pane split "$anchor" --sandbox --no-focus --cwd "$testbed" --exec sh -c \
+ctl pane split "$host" --sandbox --no-focus --cwd "$testbed" --exec sh -c \
     "'$ctl_bin' queue order '$r1' '$r2' >'$out.order' 2>&1; sleep 30" >/dev/null
 for _ in $(seq 1 40); do grep -q . "$out.order" 2>/dev/null && break; sleep 0.25; done
 check "a sandboxed pane can't reorder" 'grep -q "Not from an agent" "$out.order"'

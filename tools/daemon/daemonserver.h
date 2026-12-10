@@ -226,6 +226,10 @@ public:
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
+    bool paneLiveForTest(const QString& paneId) const {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && !s->exited;
+    }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
     void flushDirtyTasks();
@@ -412,9 +416,10 @@ private:
     struct QueueRunner {
         QString root;
         bool on = false;
-        QString anchorPane;  // the idle shell in "Queue · <repo>" workers split from
-        bool openingAnchor = false;
-        QList<std::function<void(const QString& paneId, const QString& error)>> anchorWaiters;
+        // A worker's pane is opening the "Queue · <repo>" tab; the next
+        // workers wait for it so they split beside it (tabWaiters).
+        bool openingTab = false;
+        QList<std::function<void()>> tabWaiters;
         QString why;  // why nothing is starting, for queue_status
         QString paused;  // why the runner paused itself (a usage limit); you resume it
         bool ticking = false;
@@ -462,7 +467,10 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
-    void queueEnsureAnchor(const QString& root, std::function<void(const QString& paneId, const QString& error)> done);
+    static QString queueTabTitle(const QString& root);
+    // A live worker pane in root's "Queue · <repo>" tab to split the next
+    // worker from; empty when there's none (the next worker opens the tab).
+    QString queueTabPane(const QString& root) const;
     // Ends an item's run: closes its pane, finishes its task, and removes the
     // worktree (`force`: even with changes; else only a clean one, noting why
     // not in the item). Saves the item.
