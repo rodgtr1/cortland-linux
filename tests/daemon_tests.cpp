@@ -28,6 +28,7 @@
 #include "config.h"
 #include "daemoncontrolclient.h"
 #include "daemonprotocol.h"
+#include "proof.h"
 #include "daemonpty.h"
 #include "daemonserver.h"
 #include "multiwindow.h"
@@ -5065,6 +5066,57 @@ private slots:
         rig.report("busy");
         QTRY_VERIFY_WITH_TIMEOUT((seen = proofs(), !seen.contains(QStringLiteral("attach")) && !seen.contains(rig.leadPane)),
                                  5000);
+    }
+
+    // A worker's proof with "command" parts: cortlandd runs each itself in
+    // the worker's checkout and keeps the real output on the worker; one
+    // that fails is unproven, and one over [proof] max_commands isn't run.
+    void headlessProofCommandsRunInTheWorkersCheckout() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"), "[proof]\nmax_commands = 2\ncommand_timeout = 20\n");
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        auto worker = [&] {
+            const QByteArray md = rig.read(file);
+            const int at = md.indexOf("<!-- cortland-task:");
+            if (at < 0) return QJsonObject();
+            const int end = md.indexOf(" -->", at);
+            const QByteArray raw = md.mid(at + 19, end - at - 19).replace("--\\u003e", "-->");
+            return QJsonDocument::fromJson(raw).object().value(QStringLiteral("workers")).toArray().at(0).toObject();
+        };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "The tool works", "parts": [)"
+                  R"({"asked": "runs here", "kind": "command", "run": "pwd; echo hello from proof"},)"
+                  R"({"asked": "rejects bad input", "kind": "command", "run": "echo nope >&2; exit 4"},)"
+                  R"({"asked": "a third", "kind": "command", "run": "touch ../third-ran"}]})");
+        const QByteArray said = tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json"));
+        QVERIFY2(said.contains("Proof saved with task " + task.toUtf8()), said.constData());
+        QVERIFY2(said.contains("running its 2 commands"), said.constData());
+        QVERIFY2(said.contains("over the limit of 2"), said.constData());
+
+        auto parts = [&] { return worker().value(QStringLiteral("proof")).toObject().value(QStringLiteral("parts")).toArray(); };
+        auto result = [&](int i) { return parts().at(i).toObject().value(QStringLiteral("result")).toObject(); };
+        QTRY_VERIFY2_WITH_TIMEOUT(result(1).value(QStringLiteral("state")).toString() == QStringLiteral("failed"),
+                                  rig.read(file).constData(), 15000);
+        QCOMPARE(result(0).value(QStringLiteral("state")).toString(), QStringLiteral("passed"));
+        QCOMPARE(result(0).value(QStringLiteral("output")).toString(),
+                 QFileInfo(rig.repo).canonicalFilePath() + QStringLiteral("\nhello from proof"));
+        QCOMPARE(result(1).value(QStringLiteral("exitCode")).toInt(), 4);
+        QCOMPARE(result(1).value(QStringLiteral("output")).toString(), QStringLiteral("nope"));
+        QCOMPARE(result(2).value(QStringLiteral("state")).toString(), QStringLiteral("skipped"));
+        QVERIFY(!QFileInfo::exists(rig.dir.filePath(QStringLiteral("third-ran"))));
+        // The verdict counts the failed and skipped ones as unproven.
+        const proof::Proof kept = proof::stored(worker().value(QStringLiteral("proof")).toObject());
+        QCOMPARE(int(std::count_if(kept.parts.cbegin(), kept.parts.cend(), [](const proof::Part& p) { return !proof::proved(p); })),
+                 2);
+        // The lead's log says what came of them.
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("✗ $ echo nope >&2; exit 4 → exit 4"), 5000);
+        QVERIFY(rig.read(file).contains("✓ $ pwd; echo hello from proof → exit 0"));
     }
 
     // Two workers in one checkout: both rows and the log get the one run's

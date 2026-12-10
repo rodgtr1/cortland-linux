@@ -268,6 +268,45 @@ JSON
 it couldn't prove, and `"want": "card"` asks for the full card. It works from a
 task's worker (kept with the worker, in the task file) and from any other pane.
 
+### Command proof
+
+For a command-line tool or an API, the strongest proof is the command and its
+real output. A `command` part can carry `run`, and Cortland runs it itself, in
+the agent's checkout, instead of taking the agent's word for what it printed:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Added --json to feed list",
+ "parts": [{"asked": "feed list prints JSON", "kind": "command", "run": "./feed list --json | head -5"}]}
+JSON
+```
+
+It runs the way the checks run, through the same code: `sh -c` in the agent's
+repository or worktree, with the checks' environment (plus `CORTLAND_PROOF=1`),
+in its own process group. The commands come from the agent, so they get the
+care a fetched `verify.toml` does: for a sandboxed agent they run inside its
+sandbox, with its own mounts, never on your machine outside it (and not at all
+without bubblewrap); for an agent that isn't sandboxed they run as its checks
+would, which is no more than the agent could run itself. The part counts as
+proved only when its command exits 0; one that fails, times out or can't run
+is unproven in the verdict. A `command` part without `run` is the agent's word,
+like any other part, and a `result` the agent sends is ignored.
+
+Limits, in `[proof]` in `.cortland/verify.toml`:
+
+```toml
+[proof]
+command_timeout = 60   # seconds per command (default 60, at most 3600)
+max_commands = 5       # commands run per proof (default 5, at most 20); the rest aren't run, and count as unproven
+```
+
+Each command's output is kept up to 16 KB: past that, its first and last 8 KB,
+with a `[… 93 KB cut …]` line between them. On the card each command shows
+under its part in a monospace block, with how it ended (`Passed · exit 0`,
+`Failed · exit 2`, `Failed · timed out after 60 s`) and its output, folded
+after 20 lines with **Show all**. The task's log gets a line per command once
+they've run.
+
 ### The proof card
 
 Click a **Proof ready** row, or a proof line, and the proof card opens over
@@ -280,7 +319,8 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   Click the ⚠ line to see what the alarm found.
 - **The checklist**: each part you asked for beside its proof. A part the agent
   couldn't prove says **No proof**, in red, so nothing that doesn't work slips
-  by. `command` and `screenshot` proof show as text for now.
+  by. A command Cortland ran shows its command, exit status and output (see
+  Command proof), in red when it failed. `screenshot` proof shows as text for now.
 - **Merge it**, by the path that already finishes that agent's work: a linked
   worktree opens the Changes panel's Merge dialog for its branch (and a task's
   worker is accepted once the merge lands); a task's worker in the main

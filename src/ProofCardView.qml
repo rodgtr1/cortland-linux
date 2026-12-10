@@ -4,7 +4,8 @@ import QtQuick.Controls
 // The proof card (proofcard.h), over the tabs in the main area. A "Proof
 // ready" row in the Agents panel opens it, and so does a proof line. Top to
 // bottom: the summary, the verdict (checks and the risky change alarm), each
-// part asked for beside its proof ("No proof" when there is none), then Merge
+// part asked for beside its proof ("No proof" when there is none; a command
+// Cortland ran with its exit status and output), then Merge
 // it (Accept for a queue item) and Send it back with a note. Escape or ✕
 // closes it.
 Rectangle {
@@ -202,13 +203,15 @@ Rectangle {
                         radius: Math.min(6, appTheme.radius)
                         color: appTheme.mantle
                         border.width: 1
-                        border.color: modelData.proved ? appTheme.surface0 : Qt.alpha(appTheme.error, 0.6)
+                        border.color: modelData.proved || pending ? appTheme.surface0 : Qt.alpha(appTheme.error, 0.6)
+                        readonly property bool command: (modelData.run || "").length > 0
+                        readonly property bool pending: command && modelData.ranState === "running"
                         Text {
                             id: mark
                             x: 12
                             y: 9
-                            text: partRow.modelData.proved ? "✓" : "✗"
-                            color: partRow.modelData.proved ? view.good : view.bad
+                            text: partRow.modelData.proved ? "✓" : partRow.pending ? "…" : "✗"
+                            color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
                             font.pixelSize: 15
                             font.weight: Font.Bold
                         }
@@ -250,21 +253,98 @@ Rectangle {
                                 }
                             }
                             Text {
-                                objectName: partRow.modelData.proved ? "proofText" : "noProof"
+                                objectName: partRow.command ? "commandNote"
+                                                            : partRow.modelData.proved ? "proofText" : "noProof"
+                                visible: !partRow.command || text.length > 0
                                 width: partColumn.width
                                 text: partRow.modelData.proof
                                 textFormat: Text.PlainText
-                                color: partRow.modelData.proved ? appTheme.subtext0 : view.bad
+                                color: partRow.modelData.proved || partRow.command ? appTheme.subtext0 : view.bad
                                 font.pixelSize: 13
-                                font.weight: partRow.modelData.proved ? Font.Normal : Font.DemiBold
+                                font.weight: partRow.modelData.proved || partRow.command ? Font.Normal : Font.DemiBold
                                 font.family: partRow.modelData.proved && partRow.modelData.kind === "command" ? "monospace" : Qt.application.font.family
                                 wrapMode: Text.Wrap
                             }
-                            // Room for a command's output or a screenshot under
-                            // its part (a later phase); empty for now.
+                            // A command Cortland ran: the command, how it
+                            // ended, and its output, the first lines of it
+                            // until Show all.
                             Column {
+                                id: detail
                                 objectName: "partDetail"
+                                visible: partRow.command
                                 width: partColumn.width
+                                spacing: 4
+                                topPadding: 2
+                                property bool expanded: false
+                                readonly property int foldAt: 20
+                                readonly property var outputLines: (partRow.modelData.output || "").split("\n")
+                                readonly property bool foldable: outputLines.length > foldAt + 2
+                                Rectangle {
+                                    width: parent.width
+                                    height: commandText.implicitHeight + 10
+                                    radius: Math.min(4, appTheme.radius)
+                                    color: appTheme.crust
+                                    Text {
+                                        id: commandText
+                                        objectName: "commandText"
+                                        x: 8
+                                        y: 5
+                                        width: parent.width - 16
+                                        text: "$ " + (partRow.modelData.run || "")
+                                        textFormat: Text.PlainText
+                                        color: appTheme.foreground
+                                        font.family: "monospace"
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WrapAnywhere
+                                    }
+                                }
+                                Text {
+                                    objectName: "commandStatus"
+                                    width: parent.width
+                                    text: partRow.modelData.ranState === "passed" ? qsTr("Passed · %1").arg(partRow.modelData.status)
+                                        : partRow.pending ? qsTr("Running…")
+                                        : partRow.modelData.ranState === "failed" || partRow.modelData.ranState === "timedOut"
+                                          ? qsTr("Failed · %1").arg(partRow.modelData.status)
+                                          : (partRow.modelData.status || "").charAt(0).toUpperCase() + (partRow.modelData.status || "").slice(1)
+                                    textFormat: Text.PlainText
+                                    color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                    wrapMode: Text.Wrap
+                                }
+                                Rectangle {
+                                    visible: (partRow.modelData.output || "").length > 0
+                                    width: parent.width
+                                    height: outputText.implicitHeight + 10
+                                    radius: Math.min(4, appTheme.radius)
+                                    color: appTheme.crust
+                                    Text {
+                                        id: outputText
+                                        objectName: "commandOutput"
+                                        x: 8
+                                        y: 5
+                                        width: parent.width - 16
+                                        text: detail.foldable && !detail.expanded
+                                              ? detail.outputLines.slice(0, detail.foldAt).join("\n")
+                                              : (partRow.modelData.output || "")
+                                        textFormat: Text.PlainText
+                                        color: appTheme.subtext0
+                                        font.family: "monospace"
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WrapAnywhere
+                                    }
+                                }
+                                Text {
+                                    objectName: "showAll"
+                                    visible: detail.foldable
+                                    text: detail.expanded ? qsTr("Show less")
+                                                          : qsTr("Show all (%1 lines)").arg(detail.outputLines.length)
+                                    color: appTheme.accent
+                                    font.pixelSize: 12
+                                    font.underline: showAllHover.hovered
+                                    HoverHandler { id: showAllHover; cursorShape: Qt.PointingHandCursor }
+                                    TapHandler { onTapped: detail.expanded = !detail.expanded }
+                                }
                             }
                         }
                     }

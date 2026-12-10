@@ -504,9 +504,13 @@ QJsonObject makeRequest(const QStringList& args) {
                       {"summary": "<one sentence: what was done>",
                        "parts": [{"asked": "<a part of the request, in the person's words>",
                                   "proof": "<how it is shown to work; "" if not proved>",
-                                  "kind": "test|command|note|screenshot"}],
+                                  "kind": "test|command|note|screenshot",
+                                  "run": "<shell command>"}],     (run: only with kind command)
                        "want": "card"}                 (want is optional: ask for a full card)
                       list every part of the request, including ones you couldn't prove;
+                      Cortland runs each "run" itself in your checkout (as the checks run, and
+                      in your sandbox if you have one) and puts its real output on the card;
+                      the part counts as proved only if it exits 0
                       kept with the task's worker (or the pane), and Cortland decides how
                       loudly to show it: nothing, an inbox line, or a card
   pane list | current
@@ -743,6 +747,13 @@ int main(int argc, char** argv) {
     } else if (a0 == "proof") {
         printLine(result.contains("task") ? QStringLiteral("Proof saved with task %1.").arg(result.value("task").toString())
                                           : QStringLiteral("Proof saved."));
+        if (const int n = result.value("commands").toInt(); n > 0)
+            printLine(n == 1 ? QStringLiteral("Cortland is running its command; the output goes on the card.")
+                             : QStringLiteral("Cortland is running its %1 commands; the output goes on the card.").arg(n));
+        if (const int skipped = result.value("skipped").toInt(); skipped > 0)
+            warn(QStringLiteral("%1 command(s) over the limit of %2 won't run, and their parts count as unproven")
+                     .arg(skipped)
+                     .arg(result.value("maxCommands").toInt()));
     } else if (a0 == "ask" || a0 == "report") {
         // Say it went, so a worker doesn't send its report again.
         const bool delivered = result.value("delivered").toBool();

@@ -1,6 +1,7 @@
 #include "proof.h"
 
 #include <QCoreApplication>
+#include <algorithm>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -34,7 +35,9 @@ bool stringField(const QJsonObject& o, const QString& key, const QString& where,
     return true;
 }
 
-QString tr(const char* text) { return QCoreApplication::translate("Proof", text); }
+QString tr(const char* text, const char* disambiguation = nullptr, int n = -1) {
+    return QCoreApplication::translate("Proof", text, disambiguation, n);
+}
 
 }  // namespace
 
@@ -76,6 +79,10 @@ bool fromJson(const QJsonObject& o, Proof* out, QString* error) {
         if (!kKinds.contains(part.kind))
             return fail(error, where + QStringLiteral("\"kind\" must be one of %1, not \"%2\"")
                                            .arg(kKinds.join(QStringLiteral(", ")), part.kind));
+        // What Cortland runs; a `result` from the agent is never read.
+        if (!stringField(po, QStringLiteral("run"), where, &part.run, error, kMaxField)) return false;
+        if (!part.run.isEmpty() && part.kind != QLatin1String("command"))
+            return fail(error, where + QStringLiteral("\"run\" goes only with \"kind\": \"command\""));
         p.parts << part;
     }
     const QJsonValue want = o.value(QStringLiteral("want"));
@@ -91,10 +98,22 @@ bool fromJson(const QJsonObject& o, Proof* out, QString* error) {
 
 QJsonObject toJson(const Proof& p) {
     QJsonArray parts;
-    for (const Part& part : p.parts)
-        parts.append(QJsonObject{{QStringLiteral("asked"), part.asked},
-                                 {QStringLiteral("proof"), part.proof},
-                                 {QStringLiteral("kind"), part.kind}});
+    for (const Part& part : p.parts) {
+        QJsonObject po{{QStringLiteral("asked"), part.asked},
+                       {QStringLiteral("proof"), part.proof},
+                       {QStringLiteral("kind"), part.kind}};
+        if (runs(part)) {
+            po[QStringLiteral("run")] = part.run;
+            QJsonObject ran{{QStringLiteral("state"), part.ran.state}};
+            if (part.ran.exitCode >= 0) ran[QStringLiteral("exitCode")] = part.ran.exitCode;
+            if (part.ran.durationMs > 0) ran[QStringLiteral("durationMs")] = part.ran.durationMs;
+            if (part.ran.timeoutSeconds > 0) ran[QStringLiteral("timeoutSeconds")] = part.ran.timeoutSeconds;
+            if (!part.ran.output.isEmpty()) ran[QStringLiteral("output")] = part.ran.output;
+            if (!part.ran.note.isEmpty()) ran[QStringLiteral("note")] = part.ran.note;
+            po[QStringLiteral("result")] = ran;
+        }
+        parts.append(po);
+    }
     QJsonObject o{{QStringLiteral("summary"), p.summary}, {QStringLiteral("parts"), parts}};
     if (p.wantCard) o[QStringLiteral("want")] = QStringLiteral("card");
     if (p.at.isValid()) o[QStringLiteral("atMs")] = p.at.toMSecsSinceEpoch();
@@ -107,8 +126,21 @@ Proof stored(const QJsonObject& o) {
     p.summary = o.value(QStringLiteral("summary")).toString();
     for (const QJsonValue& v : o.value(QStringLiteral("parts")).toArray()) {
         const QJsonObject po = v.toObject();
-        p.parts << Part{po.value(QStringLiteral("asked")).toString(), po.value(QStringLiteral("proof")).toString(),
-                        po.value(QStringLiteral("kind")).toString()};
+        Part part;
+        part.asked = po.value(QStringLiteral("asked")).toString();
+        part.proof = po.value(QStringLiteral("proof")).toString();
+        part.kind = po.value(QStringLiteral("kind")).toString();
+        part.run = po.value(QStringLiteral("run")).toString();
+        if (runs(part)) {
+            const QJsonObject ran = po.value(QStringLiteral("result")).toObject();
+            part.ran.state = ran.value(QStringLiteral("state")).toString();
+            part.ran.exitCode = ran.value(QStringLiteral("exitCode")).toInt(-1);
+            part.ran.durationMs = qint64(ran.value(QStringLiteral("durationMs")).toInteger(0));
+            part.ran.timeoutSeconds = ran.value(QStringLiteral("timeoutSeconds")).toInt(0);
+            part.ran.output = ran.value(QStringLiteral("output")).toString();
+            part.ran.note = ran.value(QStringLiteral("note")).toString();
+        }
+        p.parts << part;
     }
     p.wantCard = o.value(QStringLiteral("want")).toString() == QLatin1String("card");
     const qint64 ms = qint64(o.value(QStringLiteral("atMs")).toInteger(0));
@@ -203,7 +235,16 @@ Config configFrom(const QVariantMap& table) {
             if (x.typeId() == QMetaType::QString && !x.toString().trimmed().isEmpty()) out << x.toString().trimmed();
         return out;
     };
-    return {strings(table.value(QStringLiteral("always"))), strings(table.value(QStringLiteral("never")))};
+    Config c{strings(table.value(QStringLiteral("always"))), strings(table.value(QStringLiteral("never")))};
+    auto number = [&](const char* key, int lo, int hi, int* out) {
+        const QVariant v = table.value(QLatin1String(key));
+        bool ok = false;
+        const int n = v.toInt(&ok);
+        if (v.isValid() && ok && n >= lo && n <= hi && v.typeId() != QMetaType::QString) *out = n;
+    };
+    number("command_timeout", 1, 3600, &c.commandTimeout);
+    number("max_commands", 0, 20, &c.maxCommands);
+    return c;
 }
 
 QStringList cardFiles(const QStringList& changed, const Config& config) {
@@ -267,11 +308,121 @@ bool startsTurn(const QString& previous, const QString& next, bool hookAuthorita
 
 QString cardTitle(bool proofSent) { return proofSent ? tr("Proof ready") : tr("Proof ready — no proof sent"); }
 
+bool proved(const Part& part) {
+    if (runs(part)) return part.ran.state == QLatin1String("passed");
+    return !part.proof.trimmed().isEmpty();
+}
+
+namespace {
+// Cuts `bytes` back to a whole line: the head at its last line end, the
+// tail after its first.
+QByteArray wholeLines(const QByteArray& bytes, bool head) {
+    if (head) {
+        const qsizetype nl = bytes.lastIndexOf('\n');
+        return nl > 0 ? bytes.left(nl) : bytes;
+    }
+    const qsizetype nl = bytes.indexOf('\n');
+    return nl >= 0 && nl + 1 < bytes.size() ? bytes.mid(nl + 1) : bytes;
+}
+QString humanBytes(qint64 n) {
+    if (n < 1024) return n == 1 ? tr("1 byte") : tr("%1 bytes").arg(n);
+    if (n < 1024 * 1024) return QStringLiteral("%1 KB").arg((n + 512) / 1024);
+    return QStringLiteral("%1 MB").arg(double(n) / (1024 * 1024), 0, 'f', 1);
+}
+}  // namespace
+
+QString capOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap) {
+    const int half = cap / 2;
+    QByteArray h = head;
+    QByteArray t = tail;
+    qint64 cut = dropped;
+    if (cut == 0 && h.size() + t.size() <= cap) return QString::fromUtf8(h + t);
+    // Too much: the first and last half of the cap, at line ends.
+    if (h.size() > half) {
+        cut += h.size() - half;
+        h.truncate(half);
+    }
+    if (t.size() > half) {
+        cut += t.size() - half;
+        t = t.right(half);
+    }
+    const QByteArray hl = wholeLines(h, true);
+    const QByteArray tl = wholeLines(t, false);
+    cut += (h.size() - hl.size()) + (t.size() - tl.size());
+    QString out = QString::fromUtf8(hl);
+    if (!out.isEmpty() && !out.endsWith('\n')) out += '\n';
+    out += tr("[… %1 cut …]").arg(humanBytes(cut));
+    if (!tl.isEmpty()) out += '\n' + QString::fromUtf8(tl);
+    return out;
+}
+
+QString ranText(const Part& part) {
+    const Ran& r = part.ran;
+    if (r.state == QLatin1String("passed")) return tr("exit 0");
+    if (r.state == QLatin1String("failed"))
+        return r.exitCode >= 0 ? tr("exit %1").arg(r.exitCode) : tr("failed: %1").arg(r.note.isEmpty() ? tr("killed") : r.note);
+    if (r.state == QLatin1String("timedOut")) return tr("timed out after %n s", nullptr, r.timeoutSeconds);
+    if (r.state == QLatin1String("skipped") || r.state == QLatin1String("error"))
+        return tr("not run: %1").arg(r.note);
+    if (r.state == QLatin1String("running")) return tr("running");
+    return tr("not run yet");
+}
+
+QStringList prepareCommands(Proof* p, const Config& config) {
+    QStringList out;
+    for (Part& part : p->parts) {
+        if (!runs(part)) continue;
+        part.ran = Ran{};
+        part.ran.timeoutSeconds = config.commandTimeout;
+        if (out.size() < config.maxCommands) {
+            part.ran.state = QStringLiteral("running");
+            out << part.run;
+        } else {
+            part.ran.state = QStringLiteral("skipped");
+            part.ran.note = config.maxCommands == 1
+                                ? tr("Cortland runs at most 1 command per proof ([proof] max_commands)")
+                                : tr("Cortland runs at most %1 commands per proof ([proof] max_commands)")
+                                      .arg(config.maxCommands);
+        }
+    }
+    return out;
+}
+
+int skippedCommands(const Proof& p) {
+    return int(std::count_if(p.parts.cbegin(), p.parts.cend(), [](const Part& part) {
+        return runs(part) && part.ran.state == QLatin1String("skipped");
+    }));
+}
+
+void applyRan(Proof* p, const QList<Ran>& results) {
+    qsizetype next = 0;
+    for (Part& part : p->parts) {
+        if (!runs(part) || part.ran.state != QLatin1String("running")) continue;
+        if (next >= results.size()) break;
+        part.ran = results[next++];
+    }
+}
+
+QString ranLog(const Proof& p) {
+    QStringList lines;
+    for (const Part& part : p.parts)
+        if (runs(part))
+            lines << QStringLiteral("%1 $ %2 → %3")
+                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), part.run.simplified(),
+                              ranText(part));
+    if (lines.isEmpty()) return {};
+    return tr("Ran the proof's commands:") + QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
+}
+
 QString cardText(const Proof& p) {
     QStringList lines{p.summary.simplified()};
     for (const Part& part : p.parts) {
         const QString asked = part.asked.simplified();
-        if (part.proof.trimmed().isEmpty()) {
+        if (runs(part)) {
+            lines << QStringLiteral("%1 %2: $ %3 → %4")
+                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), asked, part.run.simplified(),
+                              ranText(part));
+        } else if (part.proof.trimmed().isEmpty()) {
             lines << QStringLiteral("✗ %1: %2").arg(asked, tr("not proved"));
         } else {
             lines << QStringLiteral("✓ %1: %2 (%3)").arg(asked, part.proof.simplified(), part.kind);
@@ -285,7 +436,8 @@ QString askText() {
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "
         "{\"summary\": \"<one sentence: what you did>\", \"parts\": [{\"asked\": \"<a part of the request, in the "
         "person's words>\", \"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
-        "\"test|command|note|screenshot\"}]}. List every part of the request, including ones you couldn't prove. "
+        "\"test|command|note|screenshot\"}]}. For a command, add \"run\": \"<shell command>\" and Cortland runs it "
+        "in your checkout and shows its real output. List every part of the request, including ones you couldn't prove. "
         "This is the only time Cortland asks.");
 }
 

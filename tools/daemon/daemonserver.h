@@ -1,6 +1,7 @@
 #pragma once
 
 #include "daemonprotocol.h"
+#include "proof.h"
 #include "panenames.h"
 #include "streamscanner.h"
 #include "taskboard.h"
@@ -373,6 +374,12 @@ private:
                                         bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
                                         const QString& worktreeBranch, QString* error);
     void reloadOpenTasksFromSessions();
+    // A proof that arrived (task_proof): stored on the worker or the pane,
+    // and its "command" parts started (VerifyModel::runProofCommands); the
+    // reply's {stored, task, commands, skipped, maxCommands}.
+    QJsonObject takeProof(const QString& caller, proof::Proof p);
+    // Their results, onto the caller's proof if it's still the one sent at `atMs`.
+    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results);
     // Proof (src/proof.h): looks at the files a task's worker changed, stores
     // them on it, and, with `mayAsk`, asks it once for proof when it changed
     // some and sent none.

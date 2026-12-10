@@ -74,25 +74,43 @@ Verdict verdict(const Checks& c, const Risk& risk, int unproven, bool proofSent)
 QVariantList checklist(const proof::Proof& p) {
     QVariantList out;
     for (const proof::Part& part : p.parts) {
-        const QString proof = part.proof.trimmed();
-        out << QVariantMap{{QStringLiteral("asked"), part.asked.trimmed()},
-                           {QStringLiteral("proof"), proof.isEmpty() ? tr("No proof") : proof},
-                           {QStringLiteral("kind"), part.kind.isEmpty() ? QStringLiteral("note") : part.kind},
-                           {QStringLiteral("proved"), !proof.isEmpty()}};
+        const QString text = part.proof.trimmed();
+        QVariantMap m{{QStringLiteral("asked"), part.asked.trimmed()},
+                      {QStringLiteral("kind"), part.kind.isEmpty() ? QStringLiteral("note") : part.kind},
+                      {QStringLiteral("proved"), proof::proved(part)}};
+        if (proof::runs(part)) {
+            // What Cortland ran, and what came of it; the agent's own words,
+            // if any, above it.
+            m[QStringLiteral("proof")] = text;
+            m[QStringLiteral("run")] = part.run;
+            m[QStringLiteral("ranState")] = part.ran.state;
+            m[QStringLiteral("status")] = proof::ranText(part);
+            m[QStringLiteral("exitCode")] = part.ran.exitCode;
+            m[QStringLiteral("output")] = part.ran.output;
+            m[QStringLiteral("outputLines")] =
+                part.ran.output.isEmpty() ? 0 : int(part.ran.output.count(QLatin1Char('\n'))) + 1;
+        } else {
+            m[QStringLiteral("proof")] = text.isEmpty() ? tr("No proof") : text;
+            m[QStringLiteral("run")] = QString();
+        }
+        out << m;
     }
     return out;
 }
 
 int unproven(const proof::Proof& p) {
     return int(std::count_if(p.parts.cbegin(), p.parts.cend(),
-                             [](const proof::Part& part) { return part.proof.trimmed().isEmpty(); }));
+                             [](const proof::Part& part) { return !proof::proved(part); }));
 }
 
 QString sendBackText(const QString& note, const proof::Proof& p) {
     QStringList lines{tr("Sent back from the proof card:"), note.trimmed()};
     QStringList missing;
     for (const proof::Part& part : p.parts)
-        if (part.proof.trimmed().isEmpty()) missing << QStringLiteral("- ") + part.asked.simplified();
+        if (proof::runs(part) && !proof::proved(part))
+            missing << QStringLiteral("- %1 ($ %2: %3)").arg(part.asked.simplified(), part.run.simplified(),
+                                                            proof::ranText(part));
+        else if (!proof::proved(part)) missing << QStringLiteral("- ") + part.asked.simplified();
     if (!missing.isEmpty()) lines << QString() << tr("No proof yet for:") << missing;
     lines << QString() << tr("Fix it, then send proof again with cortland-ctl proof.");
     return lines.join(QLatin1Char('\n'));

@@ -1954,7 +1954,7 @@ any pane that isn't some task's worker (the person).
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
 | `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
-| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot` (the last two kept as text for now); `want` may only be `"card"`. Other keys are ignored. Bad input fails with what's wrong. From a task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. See "Proof" below. |
+| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot` (the last kept as text for now); `run` (only with `command`) is a shell command Cortland runs itself (see "Command proof" below); `want` may only be `"card"`. Other keys, and a part's `result`, are ignored. Bad input fails with what's wrong. From a task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit. See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). |
@@ -1993,6 +1993,25 @@ as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
 worker; it never asks again. Inbox rows carry `proofLevel` (`line`/`card`),
 `proofLine`, `proofWhy`, and for a card `proofTitle` ("Proof ready") and
 `proofText` (the summary, then `✓ asked: proof (kind)` / `✗ asked: not proved`).
+
+**Command proof.** A part with `kind: "command"` and `run` is run by whoever
+handles `task_proof` (cortlandd, or a window with none), through
+`VerifyModel::runProofCommands`: the checks' runner, in the caller's checkout
+(its repository root, else its directory), with the checks' environment plus
+`CORTLAND_PROOF=1`, in the caller's sandbox when it is sandboxed (or another
+sandboxed pane works in that checkout; never outside it, and not at all
+without bubblewrap). The first `[proof] max_commands` (default 5) run one after
+another, each stopped after `[proof] command_timeout` seconds (default 60); the
+rest are `skipped`. Stored, each such part has `run` and `result: {state,
+exitCode?, durationMs?, timeoutSeconds?, output?, note?}`; `state` is `running`,
+`passed`, `failed`, `timedOut`, `skipped` or `error` (couldn't run: `note`).
+`output` is at most 16 KB: its head and tail at line ends, with a
+`[… N KB cut …]` line between. A part with `run` is proved only when `state` is
+`passed`. Results land on the proof they were started for (matched by `atMs`;
+a newer proof from the pane replaces the run), the worker's task log gets
+"Ran the proof's commands:" with a `✓`/`✗ $ command → exit N` line each, and a
+plain pane's `proof` StateEvent is pushed again. `proofText` shows such a part
+as `✓ asked: $ command → exit 0`.
 
 A pane that isn't a task's worker keeps only its latest proof, for the turn it
 was sent in: when its next turn starts (working from done or idle, by hooks)

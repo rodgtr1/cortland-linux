@@ -39,11 +39,15 @@ struct Verdict {
     QString text;  // "Works. All 3 checks passed, no risky changes found."
     QString tone;  // "good", "warn", "bad" or "neutral"
 };
-// `unproven`: parts with no proof; `proofSent`: the agent sent any.
+// `unproven`: parts with no proof, or whose command didn't pass;
+// `proofSent`: the agent sent any.
 Verdict verdict(const Checks& checks, const Risk& risk, int unproven, bool proofSent);
 
-// Each part asked for, beside its proof: [{asked, proof, kind, proved}],
-// `proof` "No proof" for a part with none (proved false).
+// Each part asked for, beside its proof: [{asked, proof, kind, proved, run}],
+// `proof` "No proof" for a part with none (proved false). A command part
+// Cortland ran also has {ranState, status ("exit 0", "timed out after 60 s",
+// …), exitCode, output, outputLines}, and its `proof` is the agent's own
+// words, possibly empty; it's proved only when the command passed.
 QVariantList checklist(const proof::Proof& p);
 int unproven(const proof::Proof& p);
 

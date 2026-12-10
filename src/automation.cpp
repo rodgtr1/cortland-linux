@@ -674,6 +674,58 @@ void Automation::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
         });
 }
 
+QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
+    // Its commands run in the agent's own checkout, as its checks do.
+    const TerminalView* v = pane(caller);
+    const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+    const proof::Config config = proofConfig(root);
+    const QStringList commands = proof::prepareCommands(&p, config);
+    QJsonObject result{{"stored", true}};
+    if (!commands.isEmpty()) result["commands"] = int(commands.size());
+    if (const int skipped = proof::skippedCommands(p); skipped > 0) {
+        result["skipped"] = skipped;
+        result["maxCommands"] = config.maxCommands;
+    }
+    taskboard::Worker* w = nullptr;
+    if (taskboard::Task* t = taskOfWorker(caller, &w)) {
+        w->proof = proof::toJson(p);
+        logToTask(*t, taskboard::label(*w), QString(), "proof", proof::cardText(p));
+        if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
+        result["task"] = t->id;
+    } else {
+        m_paneProofs.insert(caller, proof::toJson(p));
+        emit agentRowsChanged();
+    }
+    if (!commands.isEmpty()) {
+        const qint64 at = p.at.toMSecsSinceEpoch();
+        auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
+            if (guard) proofRan(caller, at, results);
+        };
+        if (m_runProof) {
+            m_runProof(caller, root, commands, config.commandTimeout, done);
+        } else {
+            QList<proof::Ran> none;
+            for (qsizetype i = 0; i < commands.size(); ++i)
+                none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run commands here"};
+            QTimer::singleShot(0, this, [done, none] { done(none); });
+        }
+    }
+    return result;
+}
+
+void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    // A newer proof, or none any more: these results are for nothing shown.
+    if (!stored || qint64(stored->value("atMs").toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    proof::applyRan(&p, results);
+    *stored = proof::toJson(p);
+    if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", proof::ranLog(p));
+    emit agentRowsChanged();
+}
+
 proof::Config Automation::proofConfig(const QString& root) const {
     if (root.isEmpty()) return {};
     const QFileInfo file(verify::repoFilePath(verify::repoFileRoot(root, verify::mainRepository(root))));
@@ -1616,16 +1668,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         QString error;
         if (!proof::fromJson(r.value("proof").toObject(), &p, &error)) return c->reply(fail(error));
         if (caller.isEmpty()) return c->reply(fail("proof works only from a pane Cortland runs"));
-        taskboard::Worker* w = nullptr;
-        if (taskboard::Task* t = taskOfWorker(caller, &w)) {
-            w->proof = proof::toJson(p);
-            logToTask(*t, taskboard::label(*w), QString(), "proof", proof::cardText(p));
-            if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
-            return c->reply(ok({{"task", t->id}, {"stored", true}}));
-        }
-        m_paneProofs.insert(caller, proof::toJson(p));
-        emit agentRowsChanged();
-        return c->reply(ok({{"stored", true}}));
+        return c->reply(ok(takeProof(caller, std::move(p))));
     }
 
     if (action == "task_note") {

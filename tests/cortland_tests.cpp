@@ -822,6 +822,117 @@ private slots:
         QVERIFY(error.contains("too long"));
     }
 
+    // A "command" part's `run` (proof.h): read from the agent, never its
+    // `result`; the limits from `[proof]`; what ran, stored and read back;
+    // and a command that didn't pass is a part with no proof.
+    void proofCommandPartsAreRunByCortland() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": "CLI works", "parts": [
+                                    {"asked": "prints the version", "proof": "", "kind": "command", "run": "tool --version",
+                                     "result": {"state": "passed", "output": "forged"}},
+                                    {"asked": "lists", "proof": "tool ls", "kind": "command"},
+                                    {"asked": "fails cleanly", "kind": "command", "run": "tool bad"},
+                                    {"asked": "a note", "proof": "said so"}]})",
+                              &p, &error),
+                 qPrintable(error));
+        QCOMPARE(p.parts[0].run, QStringLiteral("tool --version"));
+        // What the agent says came of it is ignored.
+        QVERIFY(p.parts[0].ran.state.isEmpty());
+        QVERIFY(p.parts[0].ran.output.isEmpty());
+        QVERIFY(!proof::proved(p.parts[0]));
+        // Without `run`, a command part is the agent's word, as before.
+        QVERIFY(!proof::runs(p.parts[1]));
+        QVERIFY(proof::proved(p.parts[1]));
+        QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "test", "run": "x"}]})", &p, &error));
+        QVERIFY(error.contains("\"run\" goes only with \"kind\": \"command\""));
+        QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": 3}]})", &p, &error));
+        QVERIFY(error.contains("\"run\" must be a string"));
+
+        // [proof] command_timeout and max_commands, with defaults and bounds.
+        QCOMPARE(proof::configFrom({}).commandTimeout, 60);
+        QCOMPARE(proof::configFrom({}).maxCommands, 5);
+        proof::Config c = proof::configFrom({{"command_timeout", 5}, {"max_commands", 2}});
+        QCOMPARE(c.commandTimeout, 5);
+        QCOMPARE(c.maxCommands, 2);
+        c = proof::configFrom({{"command_timeout", 0}, {"max_commands", 99}});
+        QCOMPARE(c.commandTimeout, 60);
+        QCOMPARE(c.maxCommands, 5);
+        QCOMPARE(proof::configFrom({{"command_timeout", "30"}}).commandTimeout, 60);
+        QCOMPARE(verify::parseRepoFile("[proof]\ncommand_timeout = 7\nmax_commands = 1\n").proof.commandTimeout, 7);
+        QCOMPARE(verify::parseRepoFile("[proof]\ncommand_timeout = 7\nmax_commands = 1\n").proof.maxCommands, 1);
+
+        // More commands than the limit: the rest are skipped, unproven.
+        QVERIFY(proof::parse(R"({"summary": "s", "parts": [
+                                   {"asked": "a", "kind": "command", "run": "one"},
+                                   {"asked": "b", "kind": "command", "run": "two"},
+                                   {"asked": "c", "kind": "command", "run": "three"},
+                                   {"asked": "d", "proof": "words"}]})",
+                             &p, &error));
+        c = proof::Config{};
+        c.maxCommands = 2;
+        c.commandTimeout = 9;
+        QCOMPARE(proof::prepareCommands(&p, c), (QStringList{"one", "two"}));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
+        QCOMPARE(p.parts[0].ran.timeoutSeconds, 9);
+        QCOMPARE(p.parts[2].ran.state, QStringLiteral("skipped"));
+        QVERIFY(p.parts[2].ran.note.contains("at most 2 commands"));
+        QCOMPARE(proof::skippedCommands(p), 1);
+        QCOMPARE(proofcard::unproven(p), 3);  // two running, one skipped
+        proof::applyRan(&p, {proof::Ran{"passed", 0, 12, 9, "hello", {}}, proof::Ran{"failed", 3, 5, 9, "boom", {}}});
+        QVERIFY(proof::proved(p.parts[0]));
+        QVERIFY(!proof::proved(p.parts[1]));
+        QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("exit 3"));
+        QCOMPARE(proofcard::unproven(p), 2);
+        p.parts[1].ran = proof::Ran{"timedOut", -1, 9000, 9, "slow", {}};
+        QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("timed out after 9 s"));
+        QCOMPARE(proof::ranText(p.parts[2]), QStringLiteral("not run: ") + p.parts[2].ran.note);
+
+        // Stored with the worker, and read back whole.
+        const proof::Proof back = proof::stored(proof::toJson(p));
+        QCOMPARE(back.parts, p.parts);
+        QCOMPARE(proof::cardText(back).section('\n', 1, 3),
+                 QStringLiteral("✓ a: $ one → exit 0\n✗ b: $ two → timed out after 9 s\n✗ c: $ three → not run: ") +
+                     p.parts[2].ran.note);
+        QVERIFY(proof::ranLog(back).startsWith("Ran the proof's commands:\n✓ $ one → exit 0"));
+
+        // On the card: the command, its status and output; unproven when it failed.
+        const QVariantList parts = proofcard::checklist(back);
+        QCOMPARE(parts[0].toMap().value("run").toString(), QStringLiteral("one"));
+        QCOMPARE(parts[0].toMap().value("ranState").toString(), QStringLiteral("passed"));
+        QCOMPARE(parts[0].toMap().value("output").toString(), QStringLiteral("hello"));
+        QCOMPARE(parts[0].toMap().value("outputLines").toInt(), 1);
+        QVERIFY(parts[0].toMap().value("proved").toBool());
+        QVERIFY(!parts[1].toMap().value("proved").toBool());
+        QCOMPARE(parts[1].toMap().value("status").toString(), QStringLiteral("timed out after 9 s"));
+        QCOMPARE(parts[3].toMap().value("run").toString(), QString());
+        QVERIFY(proofcard::sendBackText("fix it", back).contains("- b ($ two: timed out after 9 s)"));
+        QCOMPARE(proofcard::verdict({}, {}, proofcard::unproven(back), true).text,
+                 QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
+    }
+
+    // Output over the cap keeps its head and tail, at line ends, and says
+    // how much was cut.
+    void proofCommandOutputIsCapped() {
+        QCOMPARE(proof::capOutput("a\nb\n", "", 0), QStringLiteral("a\nb\n"));
+        QCOMPARE(proof::capOutput("head\n", "tail\n", 0, 100), QStringLiteral("head\ntail\n"));
+        QByteArray head;
+        for (int i = 0; head.size() < 600; ++i) head += "head line " + QByteArray::number(i) + "\n";
+        QByteArray tail;
+        for (int i = 0; tail.size() < 600; ++i) tail += "tail line " + QByteArray::number(i) + "\n";
+        const QString out = proof::capOutput(head.left(500), tail, 10000, 1000);
+        QVERIFY(out.startsWith("head line 0\n"));
+        QVERIFY(out.trimmed().endsWith(tail.trimmed().split('\n').last()));
+        QVERIFY(out.contains(QRegularExpression("\\[… \\d+ KB cut …\\]")));
+        QVERIFY(out.toUtf8().size() < 1100);
+        // No half lines either side of the mark.
+        const QStringList lines = out.split('\n');
+        const int mark = int(lines.indexOf(QRegularExpression("^\\[… .* cut …\\]$")));
+        QVERIFY(mark > 0);
+        QVERIFY(lines[mark - 1].startsWith("head line "));
+        QVERIFY(lines[mark + 1].startsWith("tail line "));
+    }
+
     // Which files call for a card: the defaults, and `[proof]` in verify.toml.
     void proofGlobsAndConfig() {
         using proof::matches;

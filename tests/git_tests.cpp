@@ -5989,6 +5989,135 @@ max_auto_rounds = 3
         QVERIFY(!reply.value("ok").toBool());
     }
 
+    // A proof's commands (VerifyModel::runProofCommands) run as the checks
+    // do: in the pane's checkout, with the checks' environment, one after
+    // another; one that passes, one that fails, one that times out, and
+    // output over the cap.
+    void proofCommandsRunAsTheChecksDo() {
+        VerifyRig rig;
+        QList<proof::Ran> got;
+        bool done = false;
+        auto run = [&](const QStringList& commands, int timeout) {
+            got.clear();
+            done = false;
+            rig.model->runProofCommands("p1", rig.repo.path, commands, timeout, [&](const QList<proof::Ran>& r) {
+                got = r;
+                done = true;
+            });
+            return QTest::qWaitFor([&] { return done; }, 15000);
+        };
+        QElapsedTimer clock;
+        clock.start();
+        QVERIFY(run({"pwd; echo \"verify=$CORTLAND_VERIFY proof=$CORTLAND_PROOF\"",
+                     "echo boom >&2; exit 3",
+                     "echo started; sleep 30",
+                     "seq 1 20000"},
+                    1));
+        QVERIFY(clock.elapsed() < 10000);  // the sleep was cut short
+        QCOMPARE(got.size(), 4);
+        QCOMPARE(got[0].state, QStringLiteral("passed"));
+        QCOMPARE(got[0].exitCode, 0);
+        QCOMPARE(got[0].output, QFileInfo(rig.repo.path).canonicalFilePath() + "\nverify=1 proof=1");
+        QCOMPARE(got[1].state, QStringLiteral("failed"));
+        QCOMPARE(got[1].exitCode, 3);
+        QCOMPARE(got[1].output, QStringLiteral("boom"));
+        QCOMPARE(got[2].state, QStringLiteral("timedOut"));
+        QCOMPARE(got[2].timeoutSeconds, 1);
+        QCOMPARE(got[2].output, QStringLiteral("started"));
+        // 20000 lines is ~109 KB: its head and tail, and the cut marked.
+        QCOMPARE(got[3].state, QStringLiteral("passed"));
+        QVERIFY(got[3].output.startsWith("1\n2\n3\n"));
+        QVERIFY(got[3].output.endsWith("19999\n20000"));
+        QVERIFY(got[3].output.contains(" KB cut …]"));
+        QVERIFY(got[3].output.toUtf8().size() <= proof::kMaxCommandOutput + 100);
+        QVERIFY(!rig.model->runningProof("p1"));
+
+        // A newer proof replaces the run in progress; the old one says nothing.
+        int oldCalls = 0;
+        rig.model->runProofCommands("p1", rig.repo.path, {"sleep 30"}, 60, [&](const QList<proof::Ran>&) { ++oldCalls; });
+        QVERIFY(rig.model->runningProof("p1"));
+        QVERIFY(run({"echo again"}, 60));
+        QCOMPARE(got[0].output, QStringLiteral("again"));
+        QCOMPARE(oldCalls, 0);
+        // A pane closing ends its run, as an error.
+        done = false;
+        rig.model->runProofCommands("p1", rig.repo.path, {"sleep 30", "true"}, 60, [&](const QList<proof::Ran>& r) {
+            got = r;
+            done = true;
+        });
+        rig.model->paneClosed("p1");
+        QVERIFY(done);
+        QCOMPARE(got.size(), 2);
+        QCOMPARE(got[1].state, QStringLiteral("error"));
+        QCOMPARE(got[1].note, QStringLiteral("its pane closed"));
+
+        // A sandboxed pane without bubblewrap: nothing runs on the host.
+        const QString marker = rig.state.filePath("ran-on-host");
+        rig.panes[0].sandboxed = true;
+        rig.panes[0].sandboxRoot = rig.repo.path;
+        rig.panes[0].sandboxArgs = {"--chdir", rig.repo.path, "--", "claude"};
+        QVERIFY(run({"touch " + marker}, 60));
+        QCOMPARE(got[0].state, QStringLiteral("error"));
+        QVERIFY(got[0].note.contains("bubblewrap"));
+        // Nor for another pane in the same checkout: code the sandboxed one wrote runs only in its sandbox.
+        rig.panes << VerifyModel::PaneInfo{"p2", rig.repo.path, rig.repo.path, false, {}, {}, true, "Two"};
+        got.clear();
+        done = false;
+        rig.model->runProofCommands("p2", rig.repo.path, {"touch " + marker}, 60, [&](const QList<proof::Ran>& r) {
+            got = r;
+            done = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return done; }, 5000));
+        QCOMPARE(got[0].state, QStringLiteral("error"));
+        QVERIFY(!QFile::exists(marker));
+    }
+
+    // A sandboxed agent's proof command runs in its sandbox with the pane's
+    // own arguments: it can write in its checkout, but not outside it, and
+    // doesn't see what the sandbox hides from home.
+    void proofCommandsOfASandboxedAgentStayInItsSandbox() {
+        if (Sandbox::bwrapPath().isEmpty()) QSKIP("bubblewrap (bwrap) isn't installed");
+        {
+            QProcess probe;
+            probe.start(Sandbox::bwrapPath(), {"--ro-bind", "/", "/", "--", "true"});
+            if (!probe.waitForFinished(5000) || probe.exitCode() != 0) QSKIP("bwrap can't create a sandbox here");
+        }
+        VerifyRig rig;
+        QTemporaryDir homeDir;
+        const QString home = QFileInfo(homeDir.path()).canonicalFilePath();
+        QDir().mkpath(home + "/.ssh");
+        QFile key(home + "/.ssh/id_ed25519");
+        QVERIFY(key.open(QIODevice::WriteOnly));
+        key.write("SECRET-KEY\n");
+        key.close();
+        QTemporaryDir elsewhere;
+        const QString outside = QFileInfo(elsewhere.path()).canonicalFilePath() + "/escaped";
+        Sandbox::Options opts;
+        opts.workspaceRoot = rig.repo.path;
+        opts.workingDirectory = rig.repo.path;
+        opts.homeDir = home;
+        rig.panes[0].sandboxed = true;
+        rig.panes[0].sandboxRoot = rig.repo.path;
+        rig.panes[0].sandboxArgs = Sandbox::buildArgs("claude", {}, opts);
+        rig.bwrap = Sandbox::bwrapPath();
+        QList<proof::Ran> got;
+        rig.model->runProofCommands("p1", rig.repo.path,
+                                    {"echo made > made-by-proof.txt && cat made-by-proof.txt",
+                                     "mkdir -p " + QFileInfo(outside).path() + " && touch " + outside + " && ls " + outside,
+                                     "cat " + home + "/.ssh/id_ed25519"},
+                                    30, [&](const QList<proof::Ran>& r) { got = r; });
+        QVERIFY(QTest::qWaitFor([&] { return !got.isEmpty(); }, 15000));
+        QCOMPARE(got.size(), 3);
+        QVERIFY2(got[0].state == "passed", qPrintable(got[0].output));
+        QCOMPARE(got[0].output, QStringLiteral("made"));
+        QVERIFY(QFile::exists(rig.repo.file("made-by-proof.txt")));
+        // It ran, inside: the sandbox's own /tmp, gone when it ended.
+        QCOMPARE(got[1].state, QStringLiteral("passed"));
+        QVERIFY(!QFile::exists(outside));
+        QCOMPARE(got[2].state, QStringLiteral("failed"));
+        QVERIFY(!got[2].output.contains("SECRET-KEY"));
+    }
+
     // A real bwrap run with a sandboxed pane's own arguments: the check can
     // write in the repository, but not outside it, and doesn't see what the
     // sandbox hides from home.

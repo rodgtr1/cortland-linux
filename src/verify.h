@@ -18,6 +18,7 @@
 #include <optional>
 
 class QProcess;
+class QProcessEnvironment;
 class QTimer;
 
 // Per-project checks: after an agent turn that changed files, Cortland runs
@@ -338,6 +339,23 @@ public:
     QVariantMap savePane(const QString& paneId) const;
     void restorePane(const QString& paneId, const QVariantMap& saved);
 
+    // Commands from an agent's proof (proof.h: a "command" part's `run`),
+    // run as the checks run: in `root` through `sh -c`, with the checks'
+    // environment, in their own process group, in `paneId`'s sandbox when it
+    // is sandboxed (or another sandboxed pane works in that checkout), never
+    // outside it. One after another, each stopped after `timeoutSeconds`.
+    // They come from the agent, so they're treated like a fetched
+    // verify.toml's commands, but there's no question to ask: unsandboxed,
+    // the agent could run them itself; sandboxed, they run where it does.
+    // `done` gets one Ran per command (output capped by proof::capOutput);
+    // "error" ones, with `note` saying why, when they can't run here. A newer
+    // call for the same pane stops this one, and `done` isn't called for it;
+    // a pane closing or stopAll ends it with "error".
+    using ProofDone = std::function<void(const QList<proof::Ran>& results)>;
+    void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
+                          int timeoutSeconds, ProofDone done);
+    bool runningProof(const QString& paneId) const { return m_proofRuns.contains(paneId); }
+
     // For tests.
     bool isRunning(const QString& root) const;
     int autoRounds(const QString& paneId) const { return m_autoRounds.value(paneId); }
@@ -358,6 +376,24 @@ signals:
 
 private:
     struct Run;
+    class Job;
+    struct ProofRun;
+    // How code an agent wrote runs in a checkout: plain `sh`, or bwrap with
+    // a sandboxed pane's arguments.
+    struct Launch {
+        QString program;
+        QStringList sandboxArgs;
+        QString sandboxRoot;
+    };
+    // The turn's pane when it is sandboxed, else any sandboxed pane in this
+    // checkout; plain sh otherwise. False, with `error`, when it can't run.
+    bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error) const;
+    void startProofCommand(const QString& paneId);
+    // Ends a pane's proof run: what hasn't run is "error" with `why`.
+    void endProofRun(const QString& paneId, const QString& why);
+    // What the commands run with ("KEY=VALUE" from the environment, or this
+    // process's), plus NO_COLOR and CORTLAND_VERIFY.
+    QProcessEnvironment commandEnvironment() const;
     struct Root {
         QString root;
         QString repository;
@@ -445,6 +481,7 @@ private:
     Environment m_env;
     std::unique_ptr<verify::TrustStore> m_trust;
     QHash<QString, Root*> m_roots;
+    QHash<QString, std::shared_ptr<ProofRun>> m_proofRuns;  // by pane
     QHash<QString, QString> m_held;    // roots with checks to run, by the pane they wait for
     QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
     quint64 m_nextRunId = 0;

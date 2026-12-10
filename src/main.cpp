@@ -925,6 +925,11 @@ int main(int argc, char* argv[]) {
                                                std::function<void(const QVariantMap&)> done) {
         verifyModel.runForPane(paneId, wait, std::move(done));
     });
+    // A proof's "command" parts run as the checks do (proof.h).
+    automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
+                                             int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done) {
+        verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done));
+    });
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;

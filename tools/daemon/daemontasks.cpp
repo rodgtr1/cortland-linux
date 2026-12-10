@@ -316,6 +316,60 @@ void DaemonServer::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
         });
 }
 
+QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
+    // Its commands run in the agent's own checkout, as its checks do.
+    const DaemonSession* s = findSessionByPaneId(caller);
+    const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+    const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
+    const QStringList commands = proof::prepareCommands(&p, config);
+    QJsonObject result{{QStringLiteral("stored"), true}};
+    if (!commands.isEmpty()) result[QStringLiteral("commands")] = int(commands.size());
+    if (const int skipped = proof::skippedCommands(p); skipped > 0) {
+        result[QStringLiteral("skipped")] = skipped;
+        result[QStringLiteral("maxCommands")] = config.maxCommands;
+    }
+    taskboard::Worker* w = nullptr;
+    if (taskboard::Task* t = taskOfWorker(caller, &w)) {
+        w->proof = proof::toJson(p);
+        logToTask(*t, taskboard::label(*w), QString(), QStringLiteral("proof"), proof::cardText(p));
+        // Once it has reported, what it changed is looked at again.
+        if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
+        result[QStringLiteral("task")] = t->id;
+    } else {
+        m_paneProofs.insert(caller, proof::toJson(p));
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), caller},
+                        {QStringLiteral("proof"), m_paneProofs.value(caller)}});
+    }
+    if (!commands.isEmpty()) {
+        initChecks();
+        const qint64 at = p.at.toMSecsSinceEpoch();
+        m_verify->runProofCommands(caller, root, commands, config.commandTimeout,
+                                   [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
+                                       if (guard) proofRan(caller, at, results);
+                                   });
+    }
+    return result;
+}
+
+void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    // A newer proof, or none any more: these results are for nothing shown.
+    if (!stored || qint64(stored->value(QStringLiteral("atMs")).toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    proof::applyRan(&p, results);
+    *stored = proof::toJson(p);
+    if (t) {
+        logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"), proof::ranLog(p));
+        return;
+    }
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                    {QStringLiteral("paneId"), caller},
+                    {QStringLiteral("proof"), *stored}});
+}
+
 void DaemonServer::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                              const QString& text) {
     task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), from, to, kind, agentmail::clean(text)};
@@ -677,20 +731,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             conn->reply(ipcFail(QStringLiteral("proof works only from a pane Cortland runs")));
             return;
         }
-        taskboard::Worker* w = nullptr;
-        if (taskboard::Task* t = taskOfWorker(caller, &w)) {
-            w->proof = proof::toJson(p);
-            logToTask(*t, taskboard::label(*w), QString(), QStringLiteral("proof"), proof::cardText(p));
-            // Once it has reported, what it changed is looked at again.
-            if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
-            conn->reply(ipcOk({{QStringLiteral("task"), t->id}, {QStringLiteral("stored"), true}}));
-            return;
-        }
-        m_paneProofs.insert(caller, proof::toJson(p));
-        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
-                        {QStringLiteral("paneId"), caller},
-                        {QStringLiteral("proof"), m_paneProofs.value(caller)}});
-        conn->reply(ipcOk({{QStringLiteral("stored"), true}}));
+        conn->reply(ipcOk(takeProof(caller, std::move(p))));
         return;
     }
 

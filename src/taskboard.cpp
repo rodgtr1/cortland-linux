@@ -186,7 +186,8 @@ QString brief(const Task& t, const Worker& w) {
                "sentence>\", \"parts\": [{\"asked\": \"<a part of the request, in the person's words>\", "
                "\"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
                "\"test|command|note|screenshot\"}]}. List every part of the request, including ones you couldn't "
-               "prove; nothing more.\n"
+               "prove; nothing more. For a command part, add \"run\": \"<shell command>\": Cortland runs it in your "
+               "checkout and shows its real output.\n"
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n")
                .arg(t.file);

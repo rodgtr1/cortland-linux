@@ -443,31 +443,70 @@ QVariantMap toVariant(const CheckResult& c) {
 
 using namespace verify;
 
-struct VerifyModel::Run {
-    quint64 id = 0;
-    QList<Command> commands;
-    bool reuse = false;          // may take the last pass's results
-    bool fingerprinting = false; // the tree's fingerprint is being taken
-    QString tree;                // the fingerprint; empty without one
-    QString program;           // sh, or bwrap
-    QStringList sandboxArgs;   // the pane's, when sandboxed
-    QString sandboxRoot;
-    int index = -1;
-    int seq = 0;
-    bool timedOut = false;
-    QPointer<QProcess> process;
-    QTimer* timer = nullptr;
+// One command, as a check runs: `sh -c` (or bwrap with a sandboxed pane's
+// arguments) in the root, in its own process group so a timeout or a stop
+// ends what it started too, killed after the timeout. The checks and a
+// proof's commands both run through this.
+class VerifyModel::Job : public QObject {
+public:
+    // Called once, when it ends by itself or times out (not after stop()).
+    std::function<void(State state, int exitCode)> done;
+    int headCap = 0;  // bytes kept from the start of the output
+    QByteArray head;  // the first headCap bytes
+    QByteArray tail;  // the rest, its last kMaxOutputBytes
+    qint64 dropped = 0;  // cut from between them
     QElapsedTimer clock;
-    QByteArray output;
 
-    ~Run() {
-        delete timer;
-        stop();
+    ~Job() override { stop(); }
+
+    void start(const Launch& how, const QString& root, const QString& command, const QProcessEnvironment& env,
+               int timeoutSeconds) {
+        auto* p = new QProcess;
+        m_process = p;
+        p->setWorkingDirectory(root);
+        p->setProcessChannelMode(QProcess::MergedChannels);
+        p->setStandardInputFile(QProcess::nullDevice());
+        p->setProcessEnvironment(env);
+        // Its own process group, so a timeout or a restart stops what it started too.
+        p->setChildProcessModifier([] { ::setpgid(0, 0); });
+        QStringList args;
+        if (how.sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
+        else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command);
+        connect(p, &QProcess::readyRead, this, [this, p] {
+            if (m_process == p) take(p->readAll());
+        });
+        connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus status) {
+            if (m_process != p) return;
+            take(p->readAll());
+            const State s = m_timedOut ? State::TimedOut
+                            : status == QProcess::NormalExit && code == 0 ? State::Passed
+                                                                          : State::Failed;
+            finish(s, status == QProcess::NormalExit ? code : -1);
+        });
+        connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
+            if (e != QProcess::FailedToStart || m_process != p) return;
+            take(VerifyModel::tr("Couldn't start: %1").arg(p->errorString()).toUtf8());
+            finish(State::Failed, -1);
+        });
+        m_timer.setSingleShot(true);
+        connect(&m_timer, &QTimer::timeout, this, [this, p] {
+            if (m_process != p) return;
+            m_timedOut = true;
+            const qint64 pid = p->processId();
+            if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+            p->kill();
+        });
+        clock.start();
+        p->start(how.program, args);
+        m_timer.start(timeoutSeconds * 1000);
     }
+
+    // Stops it (and what it started), without calling done.
     void stop() {
-        if (!process) return;
-        QProcess* p = process;
-        process = nullptr;
+        m_timer.stop();
+        if (!m_process) return;
+        QProcess* p = m_process;
+        m_process = nullptr;
         QObject::disconnect(p, nullptr, nullptr, nullptr);
         const qint64 pid = p->processId();
         if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
@@ -475,6 +514,53 @@ struct VerifyModel::Run {
         QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
         if (p->state() == QProcess::NotRunning) p->deleteLater();
     }
+    bool running() const { return m_process; }
+
+private:
+    void take(QByteArray more) {
+        if (head.size() < headCap) {
+            const qsizetype n = std::min<qsizetype>(headCap - head.size(), more.size());
+            head += more.left(n);
+            more.remove(0, n);
+        }
+        tail += more;
+        if (tail.size() > kMaxOutputBytes) {
+            dropped += tail.size() - kMaxOutputBytes;
+            tail = tail.right(kMaxOutputBytes);
+        }
+    }
+    void finish(State s, int exitCode) {
+        // Whatever it left behind in its group goes with it.
+        stop();
+        if (done) done(s, exitCode);
+    }
+
+    QPointer<QProcess> m_process;
+    QTimer m_timer;
+    bool m_timedOut = false;
+};
+
+struct VerifyModel::Run {
+    quint64 id = 0;
+    QList<Command> commands;
+    bool reuse = false;          // may take the last pass's results
+    bool fingerprinting = false; // the tree's fingerprint is being taken
+    QString tree;                // the fingerprint; empty without one
+    Launch launch;               // sh, or bwrap with the pane's arguments
+    int index = -1;
+    int seq = 0;
+    std::unique_ptr<Job> job;
+};
+
+// A proof's commands for one pane, one after another.
+struct VerifyModel::ProofRun {
+    QString root;
+    Launch launch;
+    QStringList commands;
+    int timeoutSeconds = proof::kDefaultCommandTimeout;
+    QList<proof::Ran> results;
+    ProofDone done;
+    std::unique_ptr<Job> job;
 };
 
 VerifyModel::VerifyModel(QObject* parent, const QString& trustPath)
@@ -948,34 +1034,13 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     };
     if (r.settings.commands.isEmpty()) return false;
 
-    // Code a sandboxed agent wrote runs in its sandbox: the turn's pane when
-    // it is sandboxed, else any sandboxed pane in this checkout.
-    std::optional<PaneInfo> sandbox;
-    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
-    for (const PaneInfo& p : panes)
-        if (p.id == paneId && p.sandboxed) sandbox = p;
-    if (!sandbox)
-        for (const PaneInfo& p : panes)
-            if (p.sandboxed && (QDir::cleanPath(p.root) == r.root || QDir::cleanPath(p.sandboxRoot) == r.root)) {
-                sandbox = p;
-                break;
-            }
-
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, r.root, &launch, &why)) return unavailable(why);
     auto run = std::make_unique<Run>();
     run->commands = r.settings.commands;
     run->seq = r.changeSeq;
-    run->program = QStringLiteral("sh");
-    if (sandbox) {
-        const QString bwrap = m_env.bwrapPath ? m_env.bwrapPath() : QString();
-        if (bwrap.isEmpty())
-            return unavailable(tr("Checks don't run for a sandboxed agent without bubblewrap installed."));
-        QString why;
-        if (sandboxedArgs(sandbox->sandboxArgs, sandbox->sandboxRoot, r.root, QStringLiteral("true"), &why).isEmpty())
-            return unavailable(tr("Checks don't run here: a sandboxed agent works in this repository, and %1.").arg(why));
-        run->program = bwrap;
-        run->sandboxArgs = sandbox->sandboxArgs;
-        run->sandboxRoot = sandbox->sandboxRoot;
-    }
+    run->launch = launch;
 
     r.reason.clear();
     r.reused = false;
@@ -988,7 +1053,7 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     // Run checks always runs: the person asked. A sandboxed agent's checkout
     // isn't fingerprinted: git out here would read a config it can write.
     run->reuse = trigger != Trigger::Manual;
-    run->fingerprinting = bool(m_env.fingerprint) && run->sandboxArgs.isEmpty();
+    run->fingerprinting = bool(m_env.fingerprint) && run->launch.sandboxArgs.isEmpty();
     const quint64 id = run->id;
     const bool fingerprinting = run->fingerprinting;
     r.run = std::move(run);
@@ -1037,7 +1102,7 @@ void VerifyModel::startNext(const QString& root) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->process || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
+    if (run->job || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
     if (run->index < 0) {
         // Commands run from here: what passed before may not hold any more,
         // and verify without --wait has its answer.
@@ -1053,15 +1118,19 @@ void VerifyModel::startNext(const QString& root) {
         return;
     }
     run->index = index;
-    run->timedOut = false;
-    run->output.clear();
     r->checks[index].state = State::Running;
 
-    auto* p = new QProcess;
-    run->process = p;
-    p->setWorkingDirectory(root);
-    p->setProcessChannelMode(QProcess::MergedChannels);
-    p->setStandardInputFile(QProcess::nullDevice());
+    run->job = std::make_unique<Job>();
+    run->job->done = [this, root, run, index](State s, int exitCode) {
+        Root* r = m_roots.value(root);
+        if (!r || r->run.get() != run) return;
+        finishCommand(root, index, s, exitCode);
+    };
+    run->job->start(run->launch, root, run->commands[index].command, commandEnvironment(), r->settings.timeoutSeconds);
+    bump();
+}
+
+QProcessEnvironment VerifyModel::commandEnvironment() const {
     QProcessEnvironment env;
     const QStringList given = m_env.commandEnvironment ? m_env.commandEnvironment() : QStringList{};
     for (const QString& entry : given)
@@ -1069,72 +1138,125 @@ void VerifyModel::startNext(const QString& root) {
     if (given.isEmpty()) env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("NO_COLOR"), QStringLiteral("1"));
     env.insert(QStringLiteral("CORTLAND_VERIFY"), QStringLiteral("1"));
-    p->setProcessEnvironment(env);
-    // Its own process group, so a timeout or a restart stops what it started too.
-    p->setChildProcessModifier([] { ::setpgid(0, 0); });
-    const QString command = run->commands[index].command;
-    QStringList args;
-    if (run->sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
-    else args = sandboxedArgs(run->sandboxArgs, run->sandboxRoot, root, command);
+    return env;
+}
 
-    connect(p, &QProcess::readyRead, this, [run, p] {
-        if (run->process != p) return;
-        run->output += p->readAll();
-        if (run->output.size() > kMaxOutputBytes) run->output = run->output.right(kMaxOutputBytes);
-    });
-    connect(p, &QProcess::finished, this, [this, root, run, p, index](int code, QProcess::ExitStatus status) {
-        Root* r = m_roots.value(root);
-        if (!r || r->run.get() != run || run->process != p) return;
-        run->output += p->readAll();
-        const State s = run->timedOut ? State::TimedOut
-                        : status == QProcess::NormalExit && code == 0 ? State::Passed
-                                                                      : State::Failed;
-        finishCommand(root, index, s, status == QProcess::NormalExit ? code : -1);
-    });
-    connect(p, &QProcess::errorOccurred, this, [this, root, run, p, index](QProcess::ProcessError e) {
-        if (e != QProcess::FailedToStart) return;
-        Root* r = m_roots.value(root);
-        if (!r || r->run.get() != run || run->process != p) return;
-        run->output += tr("Couldn't start: %1").arg(p->errorString()).toUtf8();
-        finishCommand(root, index, State::Failed, -1);
-    });
-
-    delete run->timer;
-    run->timer = new QTimer;
-    run->timer->setSingleShot(true);
-    connect(run->timer, &QTimer::timeout, this, [run, p] {
-        if (run->process != p) return;
-        run->timedOut = true;
-        const qint64 pid = p->processId();
-        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
-        p->kill();
-    });
-    run->clock.start();
-    p->start(run->program, args);
-    run->timer->start(r->settings.timeoutSeconds * 1000);
-    bump();
+bool VerifyModel::launchFor(const QString& paneId, const QString& rootIn, Launch* out, QString* error) const {
+    const QString root = QDir::cleanPath(rootIn);
+    // Code a sandboxed agent wrote runs in its sandbox: the turn's pane when
+    // it is sandboxed, else any sandboxed pane in this checkout.
+    std::optional<PaneInfo> sandbox;
+    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
+    for (const PaneInfo& p : panes)
+        if (p.id == paneId && p.sandboxed) sandbox = p;
+    if (!sandbox)
+        for (const PaneInfo& p : panes)
+            if (p.sandboxed && (QDir::cleanPath(p.root) == root || QDir::cleanPath(p.sandboxRoot) == root)) {
+                sandbox = p;
+                break;
+            }
+    *out = Launch{QStringLiteral("sh"), {}, {}};
+    if (!sandbox) return true;
+    const QString bwrap = m_env.bwrapPath ? m_env.bwrapPath() : QString();
+    if (bwrap.isEmpty()) {
+        if (error) *error = tr("Checks don't run for a sandboxed agent without bubblewrap installed.");
+        return false;
+    }
+    QString why;
+    if (sandboxedArgs(sandbox->sandboxArgs, sandbox->sandboxRoot, root, QStringLiteral("true"), &why).isEmpty()) {
+        if (error) *error = tr("Checks don't run here: a sandboxed agent works in this repository, and %1.").arg(why);
+        return false;
+    }
+    *out = Launch{bwrap, sandbox->sandboxArgs, sandbox->sandboxRoot};
+    return true;
 }
 
 void VerifyModel::finishCommand(const QString& root, int index, State state, int exitCode) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->timer) run->timer->stop();
     CheckResult& c = r->checks[index];
     c.state = state;
     c.exitCode = exitCode;
-    c.durationMs = run->clock.elapsed();
-    c.outputTail = tidyOutput(run->output, kTailLines);
-    // Kill whatever it left behind in its group, then let the process go.
-    if (QProcess* p = run->process) {
-        run->process = nullptr;
-        const qint64 pid = p->processId();
-        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
-        QObject::disconnect(p, nullptr, this, nullptr);
-        p->deleteLater();
+    if (run->job) {
+        c.durationMs = run->job->clock.elapsed();
+        c.outputTail = tidyOutput(run->job->tail, kTailLines);
+        // Let it go once its signal is over.
+        run->job->stop();
+        run->job.release()->deleteLater();
     }
     bump();
     QTimer::singleShot(0, this, [this, root] { startNext(root); });
+}
+
+// --- a proof's commands -------------------------------------------------------------
+
+void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
+                                   int timeoutSeconds, ProofDone done) {
+    // A newer proof from the pane replaces what its last one ran.
+    m_proofRuns.remove(paneId);
+    auto unable = [&](const QString& why) {
+        QList<proof::Ran> out;
+        for (qsizetype i = 0; i < commands.size(); ++i) out << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, why};
+        // Never from within the call: the caller stores the proof first.
+        if (done) QTimer::singleShot(0, this, [done, out] { done(out); });
+    };
+    if (commands.isEmpty()) return unable({});
+    if (m_env.isRemote && m_env.isRemote())
+        return unable(tr("this window works on a remote host, and its files aren't here"));
+    if (root.isEmpty() || !QFileInfo(root).isDir()) return unable(tr("the agent's checkout isn't here"));
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, root, &launch, &why)) return unable(why);
+    auto run = std::make_shared<ProofRun>();
+    run->root = QDir::cleanPath(root);
+    run->launch = launch;
+    run->commands = commands;
+    run->timeoutSeconds = std::max(1, timeoutSeconds);
+    run->done = std::move(done);
+    m_proofRuns.insert(paneId, run);
+    startProofCommand(paneId);
+}
+
+void VerifyModel::startProofCommand(const QString& paneId) {
+    const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+    if (!run || run->job) return;
+    const int index = int(run->results.size());
+    if (index >= run->commands.size()) {
+        m_proofRuns.remove(paneId);
+        if (run->done) run->done(run->results);
+        return;
+    }
+    run->job = std::make_unique<Job>();
+    run->job->headCap = proof::kMaxCommandOutput / 2;
+    ProofRun* raw = run.get();
+    run->job->done = [this, paneId, raw](State s, int exitCode) {
+        const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+        if (run.get() != raw) return;
+        Job* job = run->job.release();
+        proof::Ran ran;
+        ran.state = stateName(s);
+        ran.exitCode = exitCode;
+        ran.durationMs = job->clock.elapsed();
+        ran.timeoutSeconds = run->timeoutSeconds;
+        // Capped first, so tidying never reads more than the card keeps.
+        ran.output = tidyOutput(proof::capOutput(job->head, job->tail, job->dropped).toUtf8(), 0);
+        job->deleteLater();
+        run->results << ran;
+        QTimer::singleShot(0, this, [this, paneId] { startProofCommand(paneId); });
+    };
+    QProcessEnvironment env = commandEnvironment();
+    env.insert(QStringLiteral("CORTLAND_PROOF"), QStringLiteral("1"));
+    run->job->start(run->launch, run->root, run->commands[index], env, run->timeoutSeconds);
+}
+
+void VerifyModel::endProofRun(const QString& paneId, const QString& why) {
+    const std::shared_ptr<ProofRun> run = m_proofRuns.take(paneId);
+    if (!run) return;
+    run->job.reset();
+    while (run->results.size() < run->commands.size())
+        run->results << proof::Ran{QStringLiteral("error"), -1, 0, run->timeoutSeconds, {}, why};
+    if (run->done) run->done(run->results);
 }
 
 void VerifyModel::complete(Root& r) {
@@ -1371,6 +1493,7 @@ QVariantMap VerifyModel::paneStatus(const QString& paneId) const {
 
 void VerifyModel::paneClosed(const QString& paneId) {
     if (paneId.isEmpty()) return;
+    endProofRun(paneId, tr("its pane closed"));
     m_held.remove(paneId);
     m_autoRounds.remove(paneId);
     m_tries.remove(paneId);
@@ -1396,6 +1519,7 @@ void VerifyModel::paneClosed(const QString& paneId) {
 }
 
 void VerifyModel::stopAll(const QString& why) {
+    for (const QString& pane : m_proofRuns.keys()) endProofRun(pane, why);
     for (Root* r : std::as_const(m_roots)) {
         cancel(*r);
         r->pendingTurn = false;
