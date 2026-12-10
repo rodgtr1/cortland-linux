@@ -2019,7 +2019,12 @@ whoever handles `task_proof`, through `VerifyModel::runProofShots` and
 (a path on the site: no scheme, host or `//`), `{"click": sel}`, `{"type":
 text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
 caption}`; a selector is CSS or `text=…`. With `[proof] serve` and `url` set,
-the first 5 such parts run (the rest `skipped`): `serve` starts in the
+the first 5 such parts run (the rest `skipped`), only once that checkout's
+verify.toml may run, as the checks decide (`VerifyModel::siteRefusal`: a
+fetched file not yet allowed, or declined, is refused with "Approve this
+repository's checks to let Cortland start its site" and no `site`; `serve`
+is listed among the file's commands in the question, and a file with only
+`serve` asks too): `serve` starts in the
 caller's checkout as a proof command would (its sandbox, refused when that
 sandbox has no network; the checks' environment plus `CORTLAND_PROOF=1`, its
 own process group), after checking nothing answers at `url` already;
@@ -2041,7 +2046,7 @@ and `url` are set), for Try it. The task log gets "Took the proof's
 screenshots:" with a `✓`/`✗ asked → result` line each.
 
 `task_proof_try` (`pane_id`, `stop?`; not from a sandboxed pane) is the proof
-card's **Try it**: it starts that pane's site the same way and replies `{url}`
+card's **Try it**: it starts that pane's site the same way (refused the same way until allowed) and replies `{url}`
 once it answers (or fails with why); with `stop` it stops it and replies
 `{stopped}`. A site left running is stopped after two hours, or when its pane
 closes or Cortland quits.

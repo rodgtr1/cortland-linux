@@ -1064,6 +1064,24 @@ private slots:
         QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
         QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("taking screenshots"));
         QCOMPARE(p.parts[proof::kMaxShotParts].ran.state, QStringLiteral("skipped"));
+        QCOMPARE(p.site, c.url);
+        // Its verify.toml isn't allowed yet: none run, no Try it.
+        proof::refuseShots(&p, "Approve this repository's checks to let Cortland start its site");
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("error"));
+        QCOMPARE(p.parts[0].ran.note, QStringLiteral("Approve this repository's checks to let Cortland start its site"));
+        QCOMPARE(p.parts[proof::kMaxShotParts].ran.state, QStringLiteral("skipped"));
+        QVERIFY(p.site.isEmpty());
+        // Refused once the lookup ended (the proof came in while it ran): the same.
+        proof::Proof late;
+        QVERIFY(proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "screenshot", "steps": [{"shot": "x"}]}]})", &late, nullptr));
+        QCOMPARE(proof::prepareShots(&late, c).size(), 1);
+        QCOMPARE(late.site, c.url);
+        proof::Ran refused;
+        refused.state = "error";
+        refused.note = proof::siteNotAllowedText();
+        proof::applyShots(&late, {refused});
+        QVERIFY(late.site.isEmpty());
+        QCOMPARE(late.parts[0].ran.note, proof::siteNotAllowedText());
 
         // What came back: a pass with two shots, a failure at step 1 with the
         // page as it was, and a "running" part a newer result never reached.

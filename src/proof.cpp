@@ -493,12 +493,26 @@ QList<QList<Step>> prepareShots(Proof* p, const Config& config) {
     return out;
 }
 
+void refuseShots(Proof* p, const QString& why) {
+    p->site.clear();
+    for (Part& part : p->parts)
+        if (shoots(part) && part.ran.state == QLatin1String("running")) {
+            part.ran.state = QStringLiteral("error");
+            part.ran.note = why;
+        }
+}
+
+QString siteNotAllowedText() {
+    return QCoreApplication::translate("proof", "Approve this repository's checks to let Cortland start its site");
+}
+
 void applyShots(Proof* p, const QList<Ran>& results) {
     qsizetype next = 0;
     for (Part& part : p->parts) {
         if (!shoots(part) || part.ran.state != QLatin1String("running")) continue;
         if (next >= results.size()) break;
         part.ran = results[next++];
+        if (part.ran.state == QLatin1String("error") && part.ran.note == siteNotAllowedText()) p->site.clear();
     }
 }
 

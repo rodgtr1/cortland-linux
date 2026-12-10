@@ -128,6 +128,8 @@ public:
     using SiteRunner = std::function<void(const QString& paneId, const QString& root, const proof::Config& config,
                                           bool stop, std::function<void(bool ok, const QString& url, const QString& error)> done)>;
     void setSiteRunner(SiteRunner runner) { m_runSite = std::move(runner); }
+    // Why a checkout's [proof] serve may not start yet (VerifyModel::siteRefusal).
+    void setSiteRefusal(std::function<QString(const QString& root)> refusal) { m_siteRefusal = std::move(refusal); }
     // The pane a worker reports to (it was started with `report`), or empty.
     Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
@@ -360,6 +362,7 @@ private:
     ProofRunner m_runProof;
     ShotRunner m_runShots;
     SiteRunner m_runSite;
+    std::function<QString(const QString& root)> m_siteRefusal;
     // Stores a proof that arrived, and starts its commands; the reply's
     // {commands, skipped, maxCommands}.
     QJsonObject takeProof(const QString& caller, proof::Proof p);

@@ -247,7 +247,15 @@ QString ranLog(const Proof& p);
 // `url` in `config`, all of them "error", saying so. Returns the steps of
 // the ones to run, in order.
 QList<QList<Step>> prepareShots(Proof* p, const Config& config);
+// The site can't start (its verify.toml isn't allowed yet): the parts
+// prepareShots made "running" become "error" with `why`, and `site` is cleared
+// (no Try it).
+void refuseShots(Proof* p, const QString& why);
+// Why: the repository's verify.toml (and so its [proof] serve) isn't allowed.
+QString siteNotAllowedText();
 // What was taken, in prepareShots' order, onto the parts still "running".
+// Refused as not allowed (looked up after the proof came in), `site` is
+// cleared too.
 void applyShots(Proof* p, const QList<Ran>& results);
 // For the task log: "Took the proof's screenshots: ✓ Saves settings → 2 screenshots …".
 QString shotLog(const Proof& p);

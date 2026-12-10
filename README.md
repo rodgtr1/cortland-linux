@@ -338,6 +338,13 @@ url = "http://localhost:5173"    # where it answers
 serve_timeout = 60               # seconds to wait for url to answer (default 60, at most 600)
 ```
 
+`serve` is a command from the repository, so it's treated like its checks: in
+a verify.toml that came with a cloned repository it starts nothing until you
+allow that file (it's listed in the same question as the checks' commands,
+and **Always allow** or **Allow once** covers both). Until then a screenshot
+part says "Approve this repository's checks to let Cortland start its site"
+and the card has no Try it.
+
 It starts `serve` in the agent's repository or worktree, the way proof
 commands run (in the agent's sandbox when it has one, and not at all when
 that sandbox has no network), waits until `url` answers, runs each part's

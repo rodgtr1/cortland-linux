@@ -322,7 +322,15 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
     const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
     const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
-    const QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
+    QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
+    if (!p.site.isEmpty()) {
+        // serve runs only once its verify.toml may, as the checks decide.
+        initChecks();
+        if (const QString why = m_verify->siteRefusal(root); !why.isEmpty()) {
+            proof::refuseShots(&p, why);
+            shots.clear();
+        }
+    }
     QJsonObject result{{QStringLiteral("stored"), true}};
     if (!commands.isEmpty()) result[QStringLiteral("commands")] = int(commands.size());
     if (const int skipped = proof::skippedCommands(p); skipped > 0) {

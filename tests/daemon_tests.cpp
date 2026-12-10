@@ -5189,6 +5189,95 @@ private slots:
             10000);
     }
 
+    // A fetched verify.toml's [proof] serve starts nothing until the person
+    // allows it, for the proof's screenshots and Try it alike; then it does.
+    void headlessProofSiteWaitsForTheChecksAnswer() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        QTcpServer probe;
+        probe.listen(QHostAddress::LocalHost, 0);
+        const quint16 port = probe.serverPort();
+        probe.close();
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  QStringLiteral("[proof]\nserve = \"touch started; python3 -m http.server %1 --bind 127.0.0.1\"\n"
+                                 "url = \"http://127.0.0.1:%1\"\nserve_timeout = 20\n")
+                      .arg(port)
+                      .toUtf8());
+        rig.write(QStringLiteral("repo/index.html"), "<!doctype html><h1>Hello</h1>");
+        rig.write(QStringLiteral("repo/.git/info/exclude"), "");
+        rig.git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), rig.dir.filePath(QStringLiteral("o.git"))});
+        rig.git({QStringLiteral("add"), QStringLiteral("-A")});
+        rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("site")});
+        rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), rig.dir.filePath(QStringLiteral("o.git"))});
+        rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("main")});
+        QVERIFY(verify::provenance(rig.repo).fetched);
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        const QString started = rig.dir.filePath(QStringLiteral("repo/started"));
+        const QString approve = QStringLiteral("Approve this repository's checks to let Cortland start its site");
+        auto answers = [&] {
+            QTcpSocket s;
+            s.connectToHost(QHostAddress::LocalHost, port);
+            return s.waitForConnected(500);
+        };
+        auto stopSite = qScopeGuard([&] {
+            rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_try")}, {QStringLiteral("pane_id"), w[0]},
+                     {QStringLiteral("stop"), true}});
+        });
+
+        // The proof: its screenshot part says why, and the site never starts.
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "The site says hello", "parts": [)"
+                  R"({"asked": "says hello", "kind": "screenshot", "steps": [{"open": "/"}, {"shot": "Home"}]}]})");
+        const QByteArray said = tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json"));
+        QVERIFY2(said.contains("Proof saved with task " + task.toUtf8()), said.constData());
+        // Said now, or (while where the file came from is still being looked
+        // up) in the part's result.
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        QTRY_VERIFY2_WITH_TIMEOUT(rig.read(file).contains(approve.toUtf8()) && !rig.read(file).contains("\"running\""),
+                                  rig.read(file).constData(), 10000);
+        QVERIFY2(!rig.read(file).contains("\"site\""), rig.read(file).constData());  // no Try it on the card
+        // Try it: refused the same way.
+        const QJsonObject tried = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_try")},
+                                           {QStringLiteral("pane_id"), w[0]}});
+        QVERIFY(!tried.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(tried.value(QStringLiteral("error")).toString(), approve);
+        QTest::qWait(500);
+        QVERIFY(!QFile::exists(started));
+        QVERIFY(!answers());
+
+        // Allowed (Always allow, from a window): Try it starts the site.
+        verify::TrustStore trust;
+        QVERIFY(trust.path().startsWith(rig.dir.path()));
+        QVERIFY(trust.allow(rig.repo, verify::readRepoFile(rig.repo).hash));
+        const QJsonObject again = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_try")},
+                                           {QStringLiteral("pane_id"), w[0]}});
+        QVERIFY2(again.value(QStringLiteral("ok")).toBool(), QJsonDocument(again).toJson().constData());
+        QCOMPARE(again.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(), QStringLiteral("http://127.0.0.1:%1").arg(port));
+        QVERIFY(QFile::exists(started));
+        QVERIFY(answers());
+        stopSite.dismiss();
+        const QJsonObject stopped = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_proof_try")},
+                                             {QStringLiteral("pane_id"), w[0]}, {QStringLiteral("stop"), true}});
+        QVERIFY(stopped.value(QStringLiteral("result")).toObject().value(QStringLiteral("stopped")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!answers(), 10000);
+        // And the proof's screenshots are no longer refused.
+        const QByteArray now = tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json"));
+        QVERIFY2(!now.contains(approve.toUtf8()), now.constData());
+        QVERIFY2(now.contains("screenshots"), now.constData());
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                const QByteArray md = rig.read(file);
+                return md.contains("\"site\"") && !md.contains("\"state\":\"running\"");
+            }(),
+            60000);
+        QTRY_VERIFY_WITH_TIMEOUT(!answers(), 10000);
+    }
+
     // Two workers in one checkout: both rows and the log get the one run's
     // result, across a takeover too, and one of them the failure.
     void headlessWorkersShareACheckout() {

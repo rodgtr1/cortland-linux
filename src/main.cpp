@@ -945,6 +945,7 @@ int main(int argc, char* argv[]) {
         }
         verifyModel.startProofSite(paneId, root, config, std::move(done));
     });
+    automation.setSiteRefusal([&verifyModel](const QString& root) { return verifyModel.siteRefusal(root); });
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;

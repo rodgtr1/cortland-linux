@@ -6390,6 +6390,85 @@ max_auto_rounds = 3
         QTRY_VERIFY_WITH_TIMEOUT(!fakesite::answers(QUrl(c.url)), 5000);
     }
 
+    // [proof] serve takes the checks' answer: from a fetched verify.toml it
+    // starts nothing, for the proof or Try it, until the person allows it,
+    // and it's shown in the question with the commands.
+    void proofSiteWaitsForTheChecksAnswer() {
+        VerifyRig rig;
+        QFile index(rig.repo.file("index.html"));
+        QVERIFY(index.open(QIODevice::WriteOnly));
+        index.write("<h1>Hello</h1>");
+        index.close();
+        const quint16 port = fakesite::freePort();
+        proof::Config c;
+        c.serve = "touch started; " + fakesite::command(port, rig.repo.path);
+        c.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
+        c.serveTimeout = 15;
+        QByteArray toml = "[proof]\nserve = \"" + c.serve.toUtf8().replace('\\', "\\\\").replace('"', "\\\"") +
+                          "\"\nurl = \"" + c.url.toUtf8() + "\"\n";
+        rig.writeFetched(toml);
+        QCOMPARE(verify::proofConfig(rig.repo.path).serve, c.serve);
+        const QString marker = rig.repo.file("started");
+        const QString approve = QStringLiteral("Approve this repository's checks to let Cortland start its site");
+        qputenv("CORTLAND_PROOF_BROWSER", "none");  // past the answer, nothing more is needed
+        auto unset = qScopeGuard([] { qunsetenv("CORTLAND_PROOF_BROWSER"); });
+
+        QList<proof::Ran> got;
+        auto shoot = [&] {
+            got.clear();
+            bool done = false;
+            rig.model->runProofShots("p1", rig.repo.path, {{proof::Step{"open", "/", {}, -1}}}, c,
+                                     [&](const QList<proof::Ran>& r) {
+                                         got = r;
+                                         done = true;
+                                     });
+            return QTest::qWaitFor([&] { return done; }, 20000);
+        };
+        bool ok = false;
+        QString error;
+        auto tryIt = [&] {
+            bool answered = false;
+            rig.model->startProofSite("p1", rig.repo.path, c, [&](bool o, const QString&, const QString& e) {
+                ok = o;
+                error = e;
+                answered = true;
+            });
+            return QTest::qWaitFor([&] { return answered; }, 20000);
+        };
+        // Fetched and not answered: the proof's screenshots and Try it say so.
+        QVERIFY(shoot());
+        QCOMPARE(got[0].state, QStringLiteral("error"));
+        QCOMPARE(got[0].note, approve);
+        QVERIFY(tryIt());
+        QVERIFY(!ok);
+        QCOMPARE(error, approve);
+        QCOMPARE(rig.model->siteRefusal(rig.repo.path), approve);
+        QVERIFY(!QFile::exists(marker));
+        QVERIFY(!fakesite::answers(QUrl(c.url)));
+        // The question shows serve beside the commands.
+        rig.model->review(rig.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.prompt().isEmpty(), 10000);
+        QVERIFY(rig.prompt().value("commands").toStringList().join("\n").contains("[proof] serve"));
+        const QString hash = rig.prompt().value("hash").toString();
+        // Don't run: still nothing.
+        rig.model->deny(rig.repo.path, hash);
+        QVERIFY(tryIt());
+        QCOMPARE(error, approve);
+        QVERIFY(!QFile::exists(marker));
+
+        // Allowed: Try it starts it, and the proof's screenshots get past the answer.
+        rig.model->allowAlways(rig.repo.path, hash);
+        QCOMPARE(rig.model->siteRefusal(rig.repo.path), QString());
+        QVERIFY(tryIt());
+        QVERIFY2(ok, qPrintable(error));
+        QVERIFY(QFile::exists(marker));
+        QVERIFY(fakesite::answers(QUrl(c.url)));
+        QVERIFY(rig.model->stopProofSite("p1"));
+        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::answers(QUrl(c.url)), 5000);
+        QVERIFY(shoot());
+        QVERIFY2(got[0].note.contains("no Chromium-family browser"), qPrintable(got[0].note));
+    }
+
     // A real headless browser on the fake site: typing, clicking, waiting and
     // screenshots; an error page and an element that never shows fail their
     // part with a screenshot of the page as it was. The browser and the site

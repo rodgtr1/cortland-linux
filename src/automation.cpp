@@ -680,7 +680,13 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
     const proof::Config config = proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
-    const QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
+    QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
+    // serve runs only once its verify.toml may, as the checks decide.
+    if (!p.site.isEmpty() && m_siteRefusal)
+        if (const QString why = m_siteRefusal(root); !why.isEmpty()) {
+            proof::refuseShots(&p, why);
+            shots.clear();
+        }
     QJsonObject result{{"stored", true}};
     if (!commands.isEmpty()) result["commands"] = int(commands.size());
     if (const int skipped = proof::skippedCommands(p); skipped > 0) {

@@ -371,6 +371,13 @@ public:
                        const proof::Config& config, ProofDone done);
     bool runningShots(const QString& paneId) const;
 
+    // Why `[proof] serve` can't start in `root` now: its verify.toml came
+    // from a remote and hasn't been allowed (or was declined), or doesn't
+    // parse; empty when it may (or there's no serve). It takes the checks'
+    // answer, as its commands do. `checking`, when given, is set while
+    // that's still being looked up (nothing is refused yet).
+    QString siteRefusal(const QString& root, bool* checking = nullptr);
+
     // Try it, on the proof card: the site started the same way and left
     // running for the person; `done` once `url` answers (ok, the URL) or
     // it can't (the error). Stopped by stopProofSite, the pane closing,
@@ -419,6 +426,9 @@ private:
     bool serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
                       proofsite::ServeOptions* out, QString* error) const;
     void startShots();
+    // Runs `then` once root's verify.toml is no longer being looked up
+    // (provenance), or after 30 s.
+    void whenChecked(const QString& root, std::function<void()> then, int triesLeft = 150);
     // Ends a pane's screenshots (every pane's when empty): "error" with `why`.
     void endShots(const QString& paneId, const QString& why);
     // Ends a pane's proof run: what hasn't run is "error" with `why`.
@@ -434,6 +444,7 @@ private:
         QString reason;
         QString fileHash;       // the verify.toml content the status is for
         QStringList fileCommands;  // for the prompt
+        QString fileServe;         // its [proof] serve, which needs the same answer as its commands
         bool fromFile = false;
         QString fileRoot;       // the checkout the verify.toml is in (repoFileRoot)
         QString remote;         // where a fetched file came from

@@ -621,6 +621,7 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
     r.fileRoot = root;
     r.fileHash.clear();
     r.fileCommands.clear();
+    r.fileServe.clear();
     if (m_env.isRemote && m_env.isRemote()) {
         r.status = "off";
         r.settings = {};
@@ -637,9 +638,14 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
             status = "error";
             r.reason = tr(".cortland/verify.toml: %1").arg(file.error);
             r.settings = {};
-        } else if (file.settings.hasCommands && !file.settings.commands.isEmpty()) {
-            r.fromFile = true;
+        } else if ((file.settings.hasCommands && !file.settings.commands.isEmpty()) || !file.proof.serve.isEmpty()) {
+            // Its commands, or the command that starts its site for the
+            // proof's screenshots: either runs only once it's allowed.
+            r.fromFile = file.settings.hasCommands && !file.settings.commands.isEmpty();
             for (const Command& c : file.settings.commands) r.fileCommands << c.command;
+            r.fileServe = file.proof.serve;
+            if (!r.fileServe.isEmpty())
+                r.fileCommands << r.fileServe + QStringLiteral("    # [proof] serve: starts the site for proof screenshots");
             const TrustStore::Answer answer = m_trust->answer(r.repository, file.hash);
             bool trusted = answer == TrustStore::Answer::Allowed || r.onceHash == file.hash;
             bool checking = false;
@@ -1273,6 +1279,28 @@ void VerifyModel::endProofRun(const QString& paneId, const QString& why) {
 
 // --- a proof's screenshots ------------------------------------------------------------
 
+QString VerifyModel::siteRefusal(const QString& root, bool* checking) {
+    if (checking) *checking = false;
+    if (root.isEmpty() || (m_env.isRemote && m_env.isRemote())) return {};
+    const Root& r = load(root);
+    if (r.fileServe.isEmpty() && r.status != "error") return {};
+    if (r.status == "checking") {
+        if (checking) *checking = true;
+        return {};
+    }
+    if (r.status == "untrusted" || r.status == "declined")
+        return proof::siteNotAllowedText();
+    if (r.status == "error") return r.reason;
+    return {};
+}
+
+void VerifyModel::whenChecked(const QString& root, std::function<void()> then, int triesLeft) {
+    bool checking = false;
+    siteRefusal(root, &checking);
+    if (!checking || triesLeft <= 0) return then();
+    QTimer::singleShot(200, this, [this, root, then, triesLeft] { whenChecked(root, then, triesLeft - 1); });
+}
+
 bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
                                proofsite::ServeOptions* out, QString* error) const {
     auto fail = [error](const QString& why) {
@@ -1324,6 +1352,21 @@ void VerifyModel::runProofShots(const QString& paneId, const QString& root, cons
     };
     if (parts.isEmpty()) {
         unable({});
+        startShots();
+        return;
+    }
+    // Only once its verify.toml may run: the checks' answer.
+    bool checking = false;
+    siteRefusal(root, &checking);
+    if (checking) {
+        QPointer<VerifyModel> self(this);
+        whenChecked(root, [self, paneId, root, parts, config, done] {
+            if (self) self->runProofShots(paneId, root, parts, config, done);
+        });
+        return;
+    }
+    if (const QString refused = siteRefusal(root); !refused.isEmpty()) {
+        unable(refused);
         startShots();
         return;
     }
@@ -1396,9 +1439,18 @@ void VerifyModel::startProofSite(const QString& paneId, const QString& root, con
         return;
     }
     stopProofSite(paneId);
+    bool checking = false;
+    siteRefusal(root, &checking);
+    if (checking) {
+        QPointer<VerifyModel> self(this);
+        whenChecked(root, [self, paneId, root, config, done] {
+            if (self) self->startProofSite(paneId, root, config, done);
+        });
+        return;
+    }
     proofsite::ServeOptions options;
-    QString why;
-    if (!serveOptions(paneId, root, config, &options, &why)) {
+    QString why = siteRefusal(root);
+    if (!why.isEmpty() || !serveOptions(paneId, root, config, &options, &why)) {
         QTimer::singleShot(0, this, [done, why] { done(false, {}, why); });
         return;
     }
