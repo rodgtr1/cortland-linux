@@ -59,7 +59,10 @@ class Automation : public QObject {
     Q_PROPERTY(QStringList tabOrder READ tabOrder WRITE setTabOrder NOTIFY agentRowsChanged)
     // A header for panes that take part in a task, and for named panes in a
     // split tab: {paneId: {title, role, status, tone}}. tone is one of
-    // attention (needs the person), active, waiting, good, bad, quiet.
+    // attention (needs the person), active, waiting, good, bad, quiet. A
+    // lead's tag adds lead: true and busyWorkers (its workers at work);
+    // every tag has failed (an unacknowledged failed command), for the
+    // header's avatar.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
     // Each terminal pane's short id ("482"), by pane id; see panenames::shortId.
     Q_PROPERTY(QVariantMap shortIds READ shortIds NOTIFY agentRowsChanged)

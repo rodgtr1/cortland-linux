@@ -1348,9 +1348,10 @@ QVariantMap Automation::paneTags() const {
                 tag["title"] = w->id;
                 tag["role"] = w->role;
             } else if (t.leadPane == id && !t.done) {
-                int waiting = 0, open = 0;
+                int waiting = 0, open = 0, busy = 0;
                 for (const taskboard::Worker& w : t.workers) {
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
+                    if (taskboard::atWork(w)) ++busy;
                     // Its workers with a pane, and those with none (headless).
                     if (pane(w.paneId) || (m_headless.contains(w.paneId) && !m_headless[w.paneId].exited)) ++open;
                 }
@@ -1358,7 +1359,9 @@ QVariantMap Automation::paneTags() const {
                        {"role", t.title.isEmpty() ? tr("lead") : tr("lead · %1").arg(t.title)},
                        {"status", waiting ? tr("%1 waiting on lead").arg(waiting)
                                   : open == 1 ? tr("1 worker") : tr("%1 workers").arg(open)},
-                       {"tone", waiting ? "waiting" : "quiet"}};
+                       {"tone", waiting ? "waiting" : "quiet"},
+                       {"lead", true},
+                       {"busyWorkers", busy}};
             }
         }
         // Every pane in a split tab gets a header, so each one's short id
@@ -1367,6 +1370,8 @@ QVariantMap Automation::paneTags() const {
             tag = {{"title", v->paneName()}, {"role", ""}, {"status", ""}, {"tone", "quiet"}};
         if (!tag.isEmpty()) {
             tag["shortId"] = shortIdOf(id);
+            // An unacknowledged failed command, for the header's avatar.
+            tag["failed"] = m_failedAt.contains(id);
             out.insert(id, tag);
         }
     }

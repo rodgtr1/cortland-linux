@@ -497,12 +497,31 @@ Item {
                     if (tone === "bad") return appTheme.error
                     return appTheme.overlay0
                 }
+                // The avatar's pose: needs you first, then a failure, then
+                // its own work, then a lead waiting on busy workers.
+                readonly property string avatarPose: {
+                    const st = view.agentState
+                    if (view.running && st === "ready") return "ready"
+                    if (tag.tone === "bad" || tag.failed) return "failed"
+                    if (st === "working") return "working"
+                    if (tag.lead && (tag.busyWorkers || 0) > 0) return "lead"
+                    if (st === "done" || tag.tone === "good") return "done"
+                    return "idle"
+                }
                 Row {
                     x: 8
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
                     width: parent.width - status.width - headerClose.width - 32
                     clip: true
+                    AgentAvatar {
+                        visible: config.agentAvatars
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.round(15 * config.sidebarTextScale)
+                        height: width
+                        pose: header.avatarPose
+                        animate: header.visible && config.agentAvatars
+                    }
                     // The pane's short id: what you and agents can call it
                     // ("look at #482"). Hovering shows the full id.
                     Text {
