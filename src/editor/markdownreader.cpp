@@ -72,6 +72,7 @@ QString expandWikilinks(const QString& markdown) {
 static constexpr int kFill = QTextFormat::UserProperty + 7;
 
 static constexpr qreal kHeadingScale[] = {1.0, 1.9, 1.5, 1.25, 1.1, 1.0, 1.0};
+static constexpr qreal kCompactHeadingScale[] = {1.0, 1.35, 1.2, 1.08, 1.0, 1.0, 1.0};
 static constexpr int kMaxImageWidth = 640;
 static constexpr int kMaxImageHeight = 480;
 
@@ -83,6 +84,10 @@ void render(QTextDocument* document, const QString& markdown, const QString& bas
     document->setDefaultFont(style.body);
     document->setDocumentMargin(0);
     document->setMarkdown(expandWikilinks(body), QTextDocument::MarkdownDialectGitHub);
+    if (style.compact) {
+        const qreal px = style.body.pixelSize() > 0 ? style.body.pixelSize() : style.body.pointSizeF();
+        document->setIndentWidth(px * 1.4);
+    }
 
     const qreal size = style.body.pointSizeF() > 0 ? style.body.pointSizeF() : style.body.pixelSize();
     const bool pixels = style.body.pointSizeF() <= 0;
@@ -107,19 +112,49 @@ void render(QTextDocument* document, const QString& markdown, const QString& bas
 
         bf.setLineHeight(level > 0 ? 115 : 135, QTextBlockFormat::ProportionalHeight);
         if (level > 0) {
-            bf.setTopMargin(size * (level == 1 ? 1.2 : 0.9));
-            bf.setBottomMargin(size * 0.4);
+            const bool first = style.compact && block == document->begin();
+            bf.setTopMargin(first ? 0 : size * (style.compact ? 0.8 : (level == 1 ? 1.2 : 0.9)));
+            bf.setBottomMargin(size * (style.compact ? 0.3 : 0.4));
             QTextCharFormat cf;
-            QFont f = sized(style.body, size * kHeadingScale[std::clamp(level, 1, 6)]);
+            const qreal* scale = style.compact ? kCompactHeadingScale : kHeadingScale;
+            QFont f = sized(style.body, size * scale[std::clamp(level, 1, 6)]);
             f.setBold(true);
             cf.setFont(f);
             if (level >= 6) cf.setForeground(style.secondary);
-            bc.mergeCharFormat(cf);
+            else if (style.heading.isValid()) cf.setForeground(style.heading);
+            if (style.compact) {
+                // Qt's import grows headings on its own too (a size adjustment,
+                // which would win over a pixel size): the scale is all here.
+                for (auto it = block.begin(); !it.atEnd(); ++it) {
+                    const QTextFragment frag = it.fragment();
+                    QTextCharFormat f = frag.charFormat();
+                    f.clearProperty(QTextFormat::FontSizeAdjustment);
+                    f.merge(cf);
+                    QTextCursor fc(document);
+                    fc.setPosition(frag.position());
+                    fc.setPosition(frag.position() + frag.length(), QTextCursor::KeepAnchor);
+                    fc.setCharFormat(f);
+                }
+            } else {
+                bc.mergeCharFormat(cf);
+            }
         } else if (codeBlock) {
             bf.setBackground(style.codeBackground);
             bf.setProperty(kFill, true);
             bf.setLeftMargin(bf.leftMargin() + 10);
             bf.setLineHeight(115, QTextBlockFormat::ProportionalHeight);
+            if (style.compact) {
+                // Room around a block's tint: space before its first line and after its last.
+                const auto isCode = [](const QTextBlock& b) {
+                    return b.isValid() && (b.blockFormat().hasProperty(QTextFormat::BlockCodeFence) ||
+                                           b.blockFormat().hasProperty(QTextFormat::BlockCodeLanguage) ||
+                                           b.charFormat().fontFixedPitch());
+                };
+                // (The previous block is styled already: its fill mark says.)
+                const bool afterCode = block.previous().isValid() && block.previous().blockFormat().boolProperty(kFill);
+                bf.setTopMargin(afterCode ? 0 : size * 0.6);
+                bf.setBottomMargin(isCode(block.next()) ? 0 : size * 0.9);
+            }
             QTextCharFormat cf;
             cf.setFont(sized(style.code, std::max(size - 1, 9.0)));
             bc.mergeCharFormat(cf);

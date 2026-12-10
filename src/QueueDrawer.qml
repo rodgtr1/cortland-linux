@@ -62,15 +62,19 @@ Rectangle {
         font.letterSpacing: drawer.v.px(12) * 0.08
         font.capitalization: Font.AllUppercase
     }
-    component Body: TextEdit {
-        width: parent.width
-        readOnly: true
-        selectByMouse: true
-        wrapMode: TextEdit.Wrap
-        color: appTheme.subtext0
-        selectionColor: appTheme.accent
-        selectedTextColor: appTheme.accentForeground
-        font.pixelSize: drawer.v.px(13)
+    // A spec or report, rendered; its links open in the browser or the
+    // editor (relative to the repository, then to the spec's folder).
+    component Markdown: QueueMarkdown {
+        qv: drawer.v
+        directories: [drawer.v.model.root, drawer.specDirectory()]
+        onOpenUrl: (url) => Qt.openUrlExternally(url)
+        onOpenFile: (path) => drawer.v.openFile(path)
+        onUnresolved: (link) => drawer.v.say(qsTr("Can't open %1: no such file.").arg(link), true)
+    }
+    function specDirectory() {
+        const f = drawer.d.file || drawer.it.file || ""
+        const i = f.lastIndexOf("/")
+        return i > 0 ? f.slice(0, i) : ""
     }
     component Field: Row {
         property string label
@@ -382,9 +386,9 @@ Rectangle {
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Heading { text: qsTr("Spec") }
-                Body {
+                Markdown {
+                    objectName: "queueSpec"
                     text: (drawer.d.spec || "").trim() || (drawer.d.id ? qsTr("(empty)") : "…")
-
                 }
             }
 
@@ -393,7 +397,7 @@ Rectangle {
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Heading { text: qsTr("Report") }
-                Body { text: (drawer.d.report || "").trim() }
+                Markdown { objectName: "queueReport"; text: (drawer.d.report || "").trim() }
             }
 
             // Checks: each one's result; Check output shows what it printed.

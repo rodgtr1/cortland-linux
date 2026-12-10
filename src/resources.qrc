@@ -16,6 +16,7 @@
         <file alias="QueueView.qml">QueueView.qml</file>
         <file alias="QueueDrawer.qml">QueueDrawer.qml</file>
         <file alias="QueueButton.qml">QueueButton.qml</file>
+        <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>
         <file alias="QueuePane.qml">QueuePane.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>

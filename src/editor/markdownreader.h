@@ -20,6 +20,10 @@ struct Style {
     QFont body;
     QFont code;
     QColor text, secondary, muted, link, codeBackground;
+    // Headings in this color when set (else the text's own).
+    QColor heading;
+    // Smaller headings and tighter spacing, for a panel rather than a page.
+    bool compact = false;
 };
 
 bool isMarkdown(const QString& extension);

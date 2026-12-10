@@ -45,6 +45,8 @@ HEADERS += \
     ../src/taskboard.h \
     ../src/queue.h \
     ../src/queuemodel.h \
+    ../src/markdowntext.h \
+    ../src/editor/markdownreader.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
     ../src/terminalcore.h \
@@ -105,6 +107,8 @@ SOURCES += \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
     ../src/queuemodel.cpp \
+    ../src/markdowntext.cpp \
+    ../src/editor/markdownreader.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \

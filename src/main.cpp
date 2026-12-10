@@ -61,6 +61,7 @@
 #include "ollamamodels.h"
 #include "palette.h"
 #include "queuemodel.h"
+#include "markdowntext.h"
 #include "panelaunch.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
@@ -840,6 +841,7 @@ int main(int argc, char* argv[]) {
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
     qmlRegisterType<QueueModel>("Cortland", 1, 0, "QueueModel");
+    qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
     qmlRegisterType<OllamaModels>("Cortland", 1, 0, "OllamaModels");
     ChangesModel::setEnvironment({
         &turnCoordinator,

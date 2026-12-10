@@ -7,6 +7,9 @@
 #include <QQmlEngine>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -32,6 +35,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "queuemodel.h"
+#include "markdowntext.h"
 #include "daemonprotocol.h"
 #include "sessionrecall.h"
 #include "terminalview.h"
@@ -136,6 +140,7 @@ struct QueueHarness {
     explicit QueueHarness(int width, bool inPane = false) {
         static const bool registered = [] {
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
+            qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             return true;
         }();
         Q_UNUSED(registered);
@@ -6787,6 +6792,81 @@ private slots:
         QTest::mouseRelease(&h.window, Qt::LeftButton, {}, QPoint(from.x(), toY));
         QTRY_COMPARE(FakeQueueModel::s_order, QStringList({"q4", "q1", "q2", "q3"}));
         QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // The drawer renders an item's spec and report as Markdown: no raw
+    // `##`, `**` or backticks, in the sidebar and in a pane; and a link opens
+    // a repository file in the editor, a web link outside.
+    void queueDrawerRendersMarkdown() {
+        QTemporaryDir repo;
+        QVERIFY(repo.isValid());
+        QDir(repo.path()).mkpath("src");
+        write(repo.path() + "/src/thing.cpp", "int x;\n");
+        const QString spec = "## Goal\n\nMake **this** work with `code`.\n\n"
+                             "- one\n- two\n\n1. first\n2. second\n\n"
+                             "```\nmake test\n```\n\nSee [the file](src/thing.cpp) and [docs](https://example.com).\n";
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QCOMPARE(h.view->property("narrow").toBool(), width < 620);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"spec", spec}, {"file", repo.path() + "/q3.md"},
+                                                     {"report", "# Done\n\n* **Built** it; ran `make`."}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            for (const char* name : {"queueSpec", "queueReport"}) {
+                QQuickItem* md = h.find(name);
+                QVERIFY2(md, name);
+                QString shown;
+                QTRY_VERIFY((shown = md->property("edit").value<QQuickItem*>()->property("textDocument")
+                                         .value<QQuickTextDocument*>()->textDocument()->toPlainText()).length() > 0);
+                QVERIFY2(!shown.contains("##") && !shown.contains("**") && !shown.contains('`') && !shown.startsWith("# "),
+                         qPrintable(shown));
+                QTRY_VERIFY2(md->height() > 0 && md->isVisible(), qPrintable(QString("%1 h=%2 vis=%3 w=%4").arg(name).arg(md->height()).arg(md->isVisible()).arg(md->width())));
+            }
+            QQuickItem* specItem = h.find("queueSpec");
+            QTextDocument* doc = specItem->property("edit").value<QQuickItem*>()->property("textDocument")
+                                     .value<QQuickTextDocument*>()->textDocument();
+            QVERIFY(doc->toPlainText().contains("Goal"));
+            QVERIFY(doc->toPlainText().contains("make test"));
+            // A heading, a list, bold text and a code block survive as structure.
+            int headings = 0, listed = 0;
+            bool bold = false;
+            for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+                if (b.blockFormat().headingLevel() > 0) ++headings;
+                if (b.textList()) ++listed;
+                for (auto it = b.begin(); !it.atEnd(); ++it)
+                    if (it.fragment().text() == "this" && it.fragment().charFormat().fontWeight() >= QFont::Bold) bold = true;
+            }
+            QCOMPARE(headings, 1);
+            QCOMPARE(listed, 4);
+            QVERIFY(bold);
+
+            // Links: a relative path opens in the editor, a web link outside.
+            QSignalSpy opened(h.view, SIGNAL(openFile(QString)));
+            QVariant routed;
+            QMetaObject::invokeMethod(specItem, "route", Q_RETURN_ARG(QVariant, routed), Q_ARG(QVariant, "src/thing.cpp"));
+            QCOMPARE(routed.toMap().value("kind").toString(), QString("file"));
+            QMetaObject::invokeMethod(specItem, "route", Q_RETURN_ARG(QVariant, routed), Q_ARG(QVariant, "https://example.com"));
+            QCOMPARE(routed.toMap().value("kind").toString(), QString("url"));
+            QMetaObject::invokeMethod(specItem, "route", Q_RETURN_ARG(QVariant, routed), Q_ARG(QVariant, "nope/missing.md"));
+            QCOMPARE(routed.toMap().value("kind").toString(), QString("none"));
+            QMetaObject::invokeMethod(specItem, "follow", Q_ARG(QVariant, "src/thing.cpp"));
+            QCOMPARE(opened.count(), 1);
+            QCOMPARE(opened.first().first().toString(), QFileInfo(repo.path() + "/src/thing.cpp").absoluteFilePath());
+            // Clicking the link in the rendered text does the same.
+            QQuickItem* edit = specItem->property("edit").value<QQuickItem*>();
+            QTextCursor find = doc->find("the file");
+            QVERIFY(!find.isNull());
+            QRectF r;
+            QMetaObject::invokeMethod(edit, "positionToRectangle", Q_RETURN_ARG(QRectF, r),
+                                      Q_ARG(int, find.selectionStart() + 2));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            const QPointF at = edit->mapToScene(QPointF(r.x() + 1, r.y() + r.height() / 2));
+            QVERIFY(at.y() > 0 && at.y() < h.window.height());
+            QTest::mouseClick(&h.window, Qt::LeftButton, {}, at.toPoint());
+            QTRY_COMPARE(opened.count(), 2);
+        }
     }
 
     // In the full-width pane, a tap on a queue button or on the drawer still
