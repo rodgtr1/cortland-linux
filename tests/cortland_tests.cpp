@@ -1,3 +1,4 @@
+#include <functional>
 #include <QDir>
 #include <QFile>
 #include <QQuickWindow>
@@ -101,6 +102,7 @@ public:
     static inline QVariantList s_requests;  // each request, whole
     static inline bool s_hasChecks = true;  // the repository has checks
     static inline int s_checksFileCalls = 0;  // checksFile() (Set up checks)
+    static inline bool s_requestOk = false;  // requests succeed (else fail with "fake")
 
     using QObject::QObject;
     QString root() const { return QStringLiteral("/tmp/fake-queue-repo"); }
@@ -118,7 +120,8 @@ public:
         s_actions << request.value("action").toString();
         s_requests << request;
         QJSValue cb = callback;
-        if (cb.isCallable()) cb.call({QJSValue(false), QJSValue(QStringLiteral("fake"))});
+        if (cb.isCallable())
+            cb.call({QJSValue(s_requestOk), s_requestOk ? QJSValue() : QJSValue(QStringLiteral("fake"))});
     }
     Q_INVOKABLE void message(const QString&, const QString&, const QJSValue& = QJSValue()) {}
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& = QJSValue()) { s_order = ids; }
@@ -171,6 +174,7 @@ struct QueueHarness {
         FakeQueueModel::s_actions.clear();
         FakeQueueModel::s_requests.clear();
         FakeQueueModel::s_checksFileCalls = 0;
+        FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_order.clear();
         config.insert("fontFamily", QString());
         config.insert("sidebarTextScale", 1.0);
@@ -216,7 +220,53 @@ struct QueueHarness {
         const QPointF c = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
         QTest::mouseClick(&window, Qt::LeftButton, {}, c.toPoint());
     }
+    // Show `view` (QueueModel.view) instead of the harness's own.
+    void setView(const QVariantMap& v) {
+        FakeQueueModel::s_view = v;
+        QMetaObject::invokeMethod(view->property("model").value<QObject*>(), "changed");
+        QTest::qWait(100);  // laid out before a tap aims at it
+    }
+    // The text `item`'s tooltip shows on hover (its attached ToolTip; a
+    // hover offscreen doesn't open one).
+    QString tooltipOf(QQuickItem* item) {
+        for (QObject* o : item->children())
+            if (o->inherits("QQuickToolTipAttached")) return o->property("text").toString();
+        return {};
+    }
 };
+
+// A stack of four with a fix: phase 1 done (its fix a draft), phase 2 in
+// review, phases 3 and 4 drafts (phase 3 `next`); a second stack, ready;
+// and a loose draft.
+static QVariantMap stackedQueueView(const QString& next = "draft") {
+    auto item = [](const QString& id, const QString& role, const QString& state, const QString& dot,
+                   const QString& label) {
+        return QVariantMap{{"id", id}, {"role", role}, {"state", state}, {"dot", dot}, {"label", label},
+                           {"title", "Title " + id}, {"status", state == "draft" ? "Draft" : state},
+                           {"file", "/tmp/fake-queue-repo/" + id + ".md"}};
+    };
+    QVariantMap q1 = item("q1", "done", "done", "filled", "1 · One");
+    QVariantMap fix = item("f1", "draft", "draft", "dashed", "Fix one");
+    fix["status"] = "Draft · fix for phase 1";
+    fix["fix_of"] = "q1";
+    q1["fixes"] = QVariantList{fix};
+    QVariantMap q2 = item("q2", "review", "review", "halo", "2 · Two");
+    q2["kind"] = "Review";
+    q2["where"] = "Stack";
+    const QVariantMap q3 = item("q3", next == "draft" ? "draft" : "waiting", next,
+                                next == "draft" ? "dashed" : "ring", "3 · Three");
+    const QVariantMap q4 = item("q4", "draft", "draft", "dashed", "4 · Four");
+    const QVariantMap q5 = item("q5", "waiting", "ready", "ring", "1 · Five");
+    const QVariantMap q9 = item("q9", "draft", "draft", "dashed", "Loose");
+    return {{"needs", QVariantList{q2}}, {"loose", QVariantList{q9}}, {"counts", QVariantMap{{"review", 1}}},
+            {"units", QVariantList{QVariantMap{{"stack", "s"}, {"items", QStringList{"q1", "q2", "q3", "q4", "f1"}}},
+                                   QVariantMap{{"stack", "t"}, {"items", QStringList{"q5"}}},
+                                   QVariantMap{{"item", "q9"}}}},
+            {"tracks", QVariantList{QVariantMap{{"stack", "s"}, {"title", "Stack"}, {"done", 1}, {"total", 4},
+                                                {"progress", 0.25}, {"stations", QVariantList{q1, q2, q3, q4}}},
+                                    QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
+                                                {"progress", 0.0}, {"stations", QVariantList{q5}}}}}};
+}
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -6808,6 +6858,186 @@ private slots:
         QTest::mouseRelease(&h.window, Qt::LeftButton, {}, QPoint(from.x(), toY));
         QTRY_COMPARE(FakeQueueModel::s_order, QStringList({"q4", "q1", "q2", "q3"}));
         QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // A fix tick on a compact track hangs below the phase it fixes (it runs
+    // where it sits in the stack, not next), opens the fix, and says whose
+    // fix it is and its state.
+    void queueCompactTrackFixTick() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        QQuickItem *fix = nullptr, *q1 = nullptr, *q2 = nullptr;
+        QTRY_VERIFY((fix = h.find("queueTrackFix:f1")) && fix->isVisible() && fix->width() > 0);
+        q1 = h.find("queueTrackDot:q1");
+        q2 = h.find("queueTrackDot:q2");
+        QVERIFY(q1 && q2);
+        const QRectF f = fix->mapRectToScene(QRectF(0, 0, fix->width(), fix->height()));
+        const QRectF d1 = q1->mapRectToScene(QRectF(0, 0, q1->width(), q1->height()));
+        const QRectF d2 = q2->mapRectToScene(QRectF(0, 0, q2->width(), q2->height()));
+        // Below the line, under phase 1, not a stop between phases 1 and 2.
+        QVERIFY2(f.center().y() > d1.bottom() - 2, qPrintable(QString("%1 %2").arg(f.center().y()).arg(d1.bottom())));
+        QVERIFY(f.left() >= d1.left() && f.right() <= d2.right());
+        QCOMPARE(h.tooltipOf(fix), QString("Fix for phase 1 · draft\nTitle f1"));
+        h.tap(fix);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("f1"));
+        QTest::qWait(50);
+        QCOMPARE(h.view->property("selected").toString(), QString("f1"));
+    }
+
+    // A track's count counts its fix ticks too, as they show as dots; its
+    // tooltip (and the wide track's line) says which are phases and fixes.
+    void queueTrackCountIncludesFixes() {
+        {
+            QueueHarness h(400);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(stackedQueueView());
+            QQuickItem* count = nullptr;
+            QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
+            QCOMPARE(count->property("text").toString(), QString("1/5"));
+            QCOMPARE(h.tooltipOf(count), QString("1 of 4 phases done · 1 fix, open"));
+            QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0/1"));
+        }
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        QQuickItem* count = nullptr;
+        QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
+        QCOMPARE(count->property("text").toString(), QString("1 of 4 phases done · 1 fix, open"));
+        QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0 of 1 phase done"));
+    }
+
+    // A compact track's chevron shows each phase, its fixes under it, and
+    // hides them again; it doesn't open a phase, and a row does.
+    void queueCompactTrackExpands() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        QQuickItem *chevron = nullptr, *phases = nullptr;
+        QTRY_VERIFY((chevron = h.find("queueTrackExpand:s")) && chevron->isVisible() && chevron->width() > 0);
+        phases = h.find("queueTrackPhases:s");
+        QVERIFY(phases && !phases->isVisible());
+        QCOMPARE(h.tooltipOf(chevron), QString("Expand: each phase and fix"));
+        h.tap(chevron);
+        QTRY_VERIFY(phases->isVisible() && phases->height() > 0);
+        QTest::qWait(50);
+        QCOMPARE(h.view->property("selected").toString(), QString());
+        auto top = [&](const char* name) {
+            QQuickItem* r = h.find(name);
+            return r && r->isVisible() ? r->mapToScene(QPointF(0, 0)).y() : -1.0;
+        };
+        const qreal r1 = top("queueTrackRow:q1"), rf = top("queueTrackRow:f1"), r2 = top("queueTrackRow:q2"),
+                    r3 = top("queueTrackRow:q3"), r4 = top("queueTrackRow:q4");
+        QVERIFY(r1 >= 0 && r1 < rf && rf < r2 && r2 < r3 && r3 < r4);
+        // The other track below moved down to make room.
+        QVERIFY(h.find("queueTrackTitle:t")->mapToScene(QPointF(0, 0)).y() > r4);
+        h.tap(h.find("queueTrackRow:q3"));
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q3"));
+        QMetaObject::invokeMethod(h.view, "closeDrawer");
+        QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+        h.tap(chevron);
+        QTRY_VERIFY(!phases->isVisible());
+        QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // Mark ready from the tracks list: a track's button marks its stack
+    // ready (every draft on it), a draft's its own item; neither opens it,
+    // and Start runner stays apart. A track without drafts has none.
+    void queueMarkReadyFromTracks() {
+        auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
+        auto ready = [](const QString& id) { return QVariantMap{{"action", "queue_ready"}, {"id", id}}; };
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.resize(width, 1000);  // the wide loose row on screen too
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(stackedQueueView());
+            QQuickItem* track = nullptr;
+            QTRY_VERIFY((track = h.find("queueTrackReady:s")) && track->isVisible() && track->width() > 0);
+            QVERIFY(!h.find("queueTrackReady:t")->isVisible());
+            FakeQueueModel::s_requests.clear();
+            h.tap(track);
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QCOMPARE(lastRequest(), ready("s"));
+            if (width < 620) {
+                h.tap(h.find("queueTrackExpand:s"));
+                QTest::qWait(100);  // the rows laid out before a tap aims at one
+            }
+            QQuickItem* q3 = nullptr;
+            QTRY_VERIFY((q3 = h.find("queueReady:q3")) && q3->isVisible() && q3->width() > 0);
+            for (const char* notDraft : {"queueReady:q1", "queueReady:q2", "queueReady:q5"})
+                QVERIFY2(!h.find(notDraft) || !h.find(notDraft)->isVisible(), notDraft);
+            h.tap(q3);
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
+            QCOMPARE(lastRequest(), ready("q3"));
+            // A fix's own, and a loose draft's.
+            for (const char* id : {"f1", "q9"}) {
+                QQuickItem* b = nullptr;
+                QTRY_VERIFY2((b = h.find(QString("queueReady:") + id)) && b->isVisible() && b->width() > 0, id);
+                const int before = FakeQueueModel::s_requests.size();
+                h.tap(b);
+                QTRY_COMPARE(FakeQueueModel::s_requests.size(), before + 1);
+                QCOMPARE(lastRequest(), ready(id));
+            }
+            QTest::qWait(50);
+            QCOMPARE(h.view->property("selected").toString(), QString());
+            QVERIFY(!FakeQueueModel::s_actions.contains("queue_start"));
+        }
+    }
+
+    // Accept & start next, on a stack whose next phase is a draft: Accept,
+    // then Mark ready on that phase, from the review box and the drawer;
+    // not offered when the next phase isn't a draft, or off a stack.
+    void queueAcceptAndStartNext() {
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        FakeQueueModel::s_requestOk = true;
+        const QVariantList want{QVariantMap{{"action", "queue_accept"}, {"id", "q2"}},
+                                QVariantMap{{"action", "queue_ready"}, {"id", "q3"}}};
+        QTRY_VERIFY(h.find("queueNeedsCard:q2"));
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q2"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QQuickItem* next = h.find("queueReviewAcceptNext");
+        QTRY_VERIFY(next && next->isVisible() && next->width() > 0);
+        QVERIFY(h.find("queueReviewAccept")->isVisible());  // plain Accept stays
+        QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+        FakeQueueModel::s_requests.clear();
+        h.tap(next);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
+        QCOMPARE(FakeQueueModel::s_requests, want);
+        QTRY_VERIFY(!h.view->property("reviewOpen").toBool());
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q2"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* drawerNext = h.find("queueDrawerAcceptNext");
+        QTRY_VERIFY(drawerNext && drawerNext->isVisible());
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(drawerNext, "clicked");
+        QCOMPARE(FakeQueueModel::s_requests, want);
+
+        // The next phase is ready already: plain Accept only.
+        h.setView(stackedQueueView("ready"));
+        QTRY_VERIFY(!drawerNext->isVisible());
+        QVERIFY(h.find("queueDrawerAccept")->isVisible());
+        QVERIFY(h.view->property("selected").toString() == "q2");
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q2"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QVERIFY(!h.find("queueReviewAcceptNext")->isVisible());
+        // The last phase has no next; a loose item no stack.
+        QVariant got;
+        h.setView(stackedQueueView());
+        QMetaObject::invokeMethod(h.view, "nextDraftAfter", Q_RETURN_ARG(QVariant, got), Q_ARG(QVariant, "q2"));
+        QCOMPARE(got.toMap().value("id").toString(), QString("q3"));
+        QMetaObject::invokeMethod(h.view, "nextDraftAfter", Q_RETURN_ARG(QVariant, got), Q_ARG(QVariant, "q4"));
+        QVERIFY(got.isNull());
+        QMetaObject::invokeMethod(h.view, "nextDraftAfter", Q_RETURN_ARG(QVariant, got), Q_ARG(QVariant, "q9"));
+        QVERIFY(got.isNull());
     }
 
     // The drawer renders an item's spec and report as Markdown: no raw

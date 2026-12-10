@@ -483,6 +483,13 @@ Rectangle {
                     // review
                     QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Accept"); primary: true
                         onClicked: drawer.v.accept(drawer.it.id) }
+                    QueueButton { objectName: "queueDrawerAcceptNext"; qv: drawer.v; text: qsTr("Accept & start next")
+                        readonly property var next: drawer.state_ === "review" ? drawer.v.nextDraftAfter(drawer.it.id) : null
+                        shown: next !== null
+                        onClicked: drawer.v.acceptAndStartNext(drawer.it.id)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: next ? qsTr("Accept, then mark %1 ready").arg(next.label || next.title) : "" }
                     QueueButton { objectName: "queueDrawerSendBack"; qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Send back")
                         onClicked: drawer.v.sendBack(drawer.it.id, feedback) }
                     QueueButton { qv: drawer.v; shown: drawer.state_ === "review" || drawer.state_ === "done"; text: qsTr("Add fix")

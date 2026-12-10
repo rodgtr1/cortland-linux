@@ -176,6 +176,82 @@ Rectangle {
     }
     function openItemDiff(item) { openDiff(item.worktree, item.base || qm.defaultBranch) }
 
+    // --- stacks: what's next, counts, Mark ready ------------------------------------------------
+    // The stack's next phase after `id` (a phase, or a fix: after the phase
+    // it fixes) when that's a draft: Accept & start next marks it ready, as
+    // Accept alone leaves it a draft and nothing starts. Null otherwise.
+    function nextDraftAfter(id) {
+        if (!id) return null
+        for (const t of tracks) {
+            const st = t.stations || []
+            const at = st.findIndex(s => s.id === id || (s.fixes || []).some(f => f.id === id))
+            if (at < 0) continue
+            const next = st.slice(at + 1).find(s => s.state !== "done")
+            return next && next.state === "draft" ? next : null
+        }
+        return null
+    }
+    function acceptAndStartNext(id, then) {
+        const next = nextDraftAfter(id)
+        accept(id, (res) => {
+            if (next) act("queue_ready", next.id, {}, () => { if (then) then(res) })
+            else if (then) then(res)
+        })
+    }
+    // A track's phases and fixes, done and in all: the compact count counts
+    // every dot it draws (fix ticks too), and its tooltip says which are which.
+    function trackCounts(t) {
+        const c = { phases: 0, phasesDone: 0, fixes: 0, fixesDone: 0 }
+        for (const s of (t && t.stations) || []) {
+            ++c.phases
+            if (s.state === "done") ++c.phasesDone
+            for (const f of (s.fixes || [])) {
+                ++c.fixes
+                if (f.state === "done") ++c.fixesDone
+            }
+        }
+        c.done = c.phasesDone + c.fixesDone
+        c.total = c.phases + c.fixes
+        return c
+    }
+    function trackCountText(t) {
+        const c = trackCounts(t)
+        return c.done + "/" + c.total
+    }
+    function trackCountTip(t) {
+        const c = trackCounts(t)
+        let s = c.phases === 1 ? qsTr("%1 of 1 phase done").arg(c.phasesDone)
+                               : qsTr("%1 of %2 phases done").arg(c.phasesDone).arg(c.phases)
+        if (c.fixes > 0) s += " · " + fixesText(c)
+        return s
+    }
+    function fixesText(c) {
+        if (c.fixes === 1) return c.fixesDone ? qsTr("1 fix, done") : qsTr("1 fix, open")
+        return qsTr("%1 of %2 fixes done").arg(c.fixesDone).arg(c.fixes)
+    }
+    // A fix tick's tooltip: whose fix it is and its state. It hangs below
+    // its phase, as it doesn't run next: it runs where it sits in the stack.
+    function fixTip(phaseNumber, fix) {
+        const state = String(fix.status || fix.state || "").split(" · ")[0].toLowerCase()
+        return qsTr("Fix for phase %1 · %2").arg(phaseNumber).arg(state) + "\n" + (fix.title || "")
+    }
+    // Drafts on a track (phases or fixes): its Mark ready marks them all.
+    function trackHasDrafts(t) {
+        for (const s of (t && t.stations) || []) {
+            if (s.state === "draft") return true
+            for (const f of (s.fixes || [])) if (f.state === "draft") return true
+        }
+        return false
+    }
+    function markReady(id) { act("queue_ready", id) }
+    // Compact stacks shown phase by phase, by stack id.
+    property var expanded: ({})
+    function toggleExpanded(stack) {
+        const e = Object.assign({}, expanded)
+        e[stack] = !e[stack]
+        expanded = e
+    }
+
     // What an item is done when, as Markdown: the spec's own "Done when" or
     // "How to tell it's done" section if it has one, else its done_when
     // field (a sentence, or "verify": the repository's checks).
@@ -300,6 +376,21 @@ Rectangle {
     component Tap: TapHandler {
         gesturePolicy: TapHandler.ReleaseWithinBounds
         onPressedChanged: if (pressed) view.activated()
+    }
+    // Mark ready on a draft in the tracks list (a station, a fix, a loose
+    // item), so you can switch drafts on without opening each drawer. Start
+    // runner stays its own button: Mark ready only lets the runner take it.
+    component ReadyButton: QueueButton {
+        property var item: ({})
+        objectName: "queueReady:" + (item.id || "")
+        qv: view
+        shown: item.state === "draft"
+        size: 24
+        text: qsTr("Mark ready")
+        onClicked: view.markReady(item.id)
+        ToolTip.visible: hovered
+        ToolTip.delay: 600
+        ToolTip.text: qsTr("Let the runner take it (Start runner starts it)")
     }
     component RunnerPill: QueueButton {
         objectName: "queueRunnerButton"
@@ -904,7 +995,10 @@ Rectangle {
                                         font.weight: Font.DemiBold
                                     }
                                     Text {
-                                        text: qsTr("%1 of %2 done").arg(track.t.done).arg(track.t.total)
+                                        objectName: "queueTrackCount:" + track.t.stack
+                                        width: parent.width
+                                        wrapMode: Text.WordWrap
+                                        text: view.trackCountTip(track.t)
                                               + (track.t.worker ? " · " + track.t.worker : "")
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
@@ -919,6 +1013,18 @@ Rectangle {
                                             color: view.cDone
                                             Behavior on width { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
                                         }
+                                    }
+                                    // Its drafts, phases and fixes, all at once.
+                                    QueueButton {
+                                        objectName: "queueTrackReady:" + track.t.stack
+                                        qv: view
+                                        shown: view.trackHasDrafts(track.t)
+                                        size: 26
+                                        text: qsTr("Mark track ready")
+                                        onClicked: view.markReady(track.t.stack)
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: qsTr("Mark every draft on this track ready (Start runner starts them)")
                                     }
                                     HoverHandler { cursorShape: trackDrag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor }
                                     DragHandler {
@@ -1082,8 +1188,14 @@ Rectangle {
                             required property int index
                             readonly property var r: modelData
                             readonly property bool isStack: r.kind === "stack"
+                            readonly property bool open: isStack && !!view.expanded[r.t.stack]
+                            readonly property bool hasFixes: isStack && view.trackCounts(r.t).fixes > 0
+                            // Where the line's dots, title and count sit: fix
+                            // ticks hang below on spurs, so a track with fixes
+                            // is a little taller.
+                            readonly property real mid: view.px(20)
                             width: narrowTracks.width
-                            height: view.px(isStack ? 40 : 38)
+                            height: head.height + (phases.visible ? phases.height : 0)
                             z: lineDrag.active ? 10 : 0
                             transform: Translate { y: lineDrag.active ? lineDrag.translation.y : 0 }
                             Rectangle { width: parent.width; height: 1; color: view.cLine }
@@ -1091,164 +1203,284 @@ Rectangle {
                                 visible: narrowTracks.dropIndex === line.index && narrowTracks.dragIndex !== line.index
                                 width: parent.width; height: 2; color: view.cNeeds
                             }
-                            Rectangle {
-                                anchors.fill: parent
-                                anchors.topMargin: 1
-                                visible: lineHover.hovered || (!line.isStack && view.selected === line.r.t.id)
-                                color: Qt.rgba(1, 1, 1, 0.04)
-                            }
-                            // A stack: title on the left; its dots and n/m held to the right.
                             Item {
-                                visible: line.isStack
-                                anchors.fill: parent
-                                Text {
-                                    id: stackTitle
-                                    objectName: line.isStack ? "queueTrackTitle:" + line.r.t.stack : ""
-                                    anchors.left: parent.left
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: Math.max(0, Math.min(implicitWidth, dots.x - view.px(8)))
-                                    text: line.isStack ? line.r.t.title : ""
-                                    elide: Text.ElideRight
-                                    color: view.cText
-                                    font.pixelSize: view.px(13)
-                                    font.weight: Font.DemiBold
+                                id: head
+                                width: parent.width
+                                height: view.px(!line.isStack ? 38 : line.hasFixes ? 48 : 40)
+                                Rectangle {
+                                    anchors.fill: parent
+                                    anchors.topMargin: 1
+                                    visible: lineHover.hovered || (!line.isStack && view.selected === line.r.t.id)
+                                    color: Qt.rgba(1, 1, 1, 0.04)
                                 }
-                                Row {
-                                    id: dots
-                                    anchors.right: count.left
-                                    anchors.rightMargin: view.px(8)
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 0
-                                    Repeater {
-                                        model: line.isStack ? line.r.t.stations : []
-                                        delegate: Row {
-                                            required property var modelData
-                                            required property int index
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            Dot {
-                                                objectName: "queueTrackDot:" + modelData.id
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                role: modelData.role
-                                                kind: modelData.dot
-                                                strong: modelData.state === "ready" && !modelData.waiting
-                                                scaleBy: 0.7
+                                // A stack: a chevron that shows each phase, the
+                                // title, then its dots, n/m and Mark ready on the right.
+                                Item {
+                                    visible: line.isStack
+                                    anchors.fill: parent
+                                    Item {
+                                        id: chevron
+                                        objectName: line.isStack ? "queueTrackExpand:" + line.r.t.stack : ""
+                                        y: line.mid - height / 2
+                                        width: view.px(18)
+                                        height: view.px(24)
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "›"
+                                            rotation: line.open ? 90 : 0
+                                            Behavior on rotation { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
+                                            color: chevronHover.hovered ? view.cText : view.cSub
+                                            font.pixelSize: view.px(17)
+                                            font.weight: Font.DemiBold
+                                        }
+                                        HoverHandler { id: chevronHover; cursorShape: Qt.PointingHandCursor }
+                                        Tap { onTapped: view.toggleExpanded(line.r.t.stack) }
+                                        ToolTip.visible: chevronHover.hovered
+                                        ToolTip.delay: 300
+                                        ToolTip.text: line.open ? qsTr("Collapse") : qsTr("Expand: each phase and fix")
+                                    }
+                                    Text {
+                                        id: stackTitle
+                                        objectName: line.isStack ? "queueTrackTitle:" + line.r.t.stack : ""
+                                        x: chevron.width
+                                        y: line.mid - height / 2
+                                        width: Math.max(0, Math.min(implicitWidth, dots.x - x - view.px(8)))
+                                        text: line.isStack ? line.r.t.title : ""
+                                        elide: Text.ElideRight
+                                        color: view.cText
+                                        font.pixelSize: view.px(13)
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Row {
+                                        id: dots
+                                        anchors.right: count.left
+                                        anchors.rightMargin: view.px(8)
+                                        y: line.mid - view.px(22 * 0.7) / 2
+                                        spacing: 0
+                                        Repeater {
+                                            model: line.isStack ? line.r.t.stations : []
+                                            // A station: its dot on the line, the line on
+                                            // to the next, and its fixes below on a spur
+                                            // (they run where they sit in the stack, not next).
+                                            delegate: Item {
+                                                id: stn
+                                                required property var modelData
+                                                required property int index
+                                                readonly property var fixes: modelData.fixes || []
+                                                readonly property bool notLast: index < line.r.t.stations.length - 1
+                                                width: Math.max(stDot.width + (notLast ? view.px(8) : 0),
+                                                                fixes.length > 0 ? fixTicks.x + fixTicks.width + view.px(3) : 0)
+                                                height: stDot.height
                                                 Rectangle {
-                                                    anchors.centerIn: parent
-                                                    width: parent.width + 4; height: width; radius: width / 2
-                                                    color: "transparent"
-                                                    border.width: 1.5
-                                                    border.color: appTheme.accent
-                                                    visible: view.selected === modelData.id
+                                                    visible: stn.notLast
+                                                    x: stDot.width
+                                                    y: stDot.height / 2 - 1
+                                                    width: stn.width - stDot.width; height: 2
+                                                    color: stn.modelData.role === "done" ? view.cDone : view.cBorder
                                                 }
-                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                                // Its own tap (as each dot and fix tick here): the
-                                                // line's handler below would open the current phase.
-                                                Tap { onTapped: view.select(modelData.id) }
-                                                ToolTip.visible: dotHover.hovered
-                                                ToolTip.delay: 300
-                                                ToolTip.text: modelData.label + " · " + modelData.status
-                                                HoverHandler { id: dotHover }
-                                            }
-                                            // A fix: a small dashed tick after its station.
-                                            Repeater {
-                                                model: modelData.fixes || []
-                                                delegate: Dot {
-                                                    required property var modelData
-                                                    anchors.verticalCenter: parent.verticalCenter
-                                                    role: modelData.role
-                                                    kind: modelData.dot
-                                                    scaleBy: 0.5
+                                                Dot {
+                                                    id: stDot
+                                                    objectName: "queueTrackDot:" + stn.modelData.id
+                                                    role: stn.modelData.role
+                                                    kind: stn.modelData.dot
+                                                    strong: stn.modelData.state === "ready" && !stn.modelData.waiting
+                                                    scaleBy: 0.7
+                                                    Rectangle {
+                                                        anchors.centerIn: parent
+                                                        width: parent.width + 4; height: width; radius: width / 2
+                                                        color: "transparent"
+                                                        border.width: 1.5
+                                                        border.color: appTheme.accent
+                                                        visible: view.selected === stn.modelData.id
+                                                    }
                                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                                    Tap { onTapped: view.select(modelData.id) }
+                                                    // Its own tap (as each dot and fix tick here): the
+                                                    // line's handler below would open the current phase.
+                                                    Tap { onTapped: view.select(stn.modelData.id) }
+                                                    ToolTip.visible: dotHover.hovered
+                                                    ToolTip.delay: 300
+                                                    ToolTip.text: stn.modelData.label + " · " + stn.modelData.status
+                                                    HoverHandler { id: dotHover }
                                                 }
-                                            }
-                                            Rectangle {
-                                                visible: index < line.r.t.stations.length - 1
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                width: view.px(8); height: 2
-                                                color: modelData.role === "done" ? view.cDone : view.cBorder
+                                                // A fix: a small tick on a dashed spur below its phase.
+                                                Spur {
+                                                    id: fixSpur
+                                                    visible: stn.fixes.length > 0
+                                                    x: stDot.width / 2 - 0.75
+                                                    y: stDot.height / 2 + view.px(5)
+                                                    height: 14 * 0.8
+                                                    width: 14 * 0.8
+                                                    scale: 0.8
+                                                    transformOrigin: Item.TopLeft
+                                                }
+                                                Row {
+                                                    id: fixTicks
+                                                    visible: stn.fixes.length > 0
+                                                    x: fixSpur.x + fixSpur.width
+                                                    y: fixSpur.y + 13.25 * 0.8 - height / 2
+                                                    spacing: view.px(2)
+                                                    Repeater {
+                                                        model: stn.fixes
+                                                        delegate: Dot {
+                                                            required property var modelData
+                                                            objectName: "queueTrackFix:" + modelData.id
+                                                            role: modelData.role
+                                                            kind: modelData.dot
+                                                            scaleBy: 0.5
+                                                            Rectangle {
+                                                                anchors.centerIn: parent
+                                                                width: parent.width + 2; height: width; radius: width / 2
+                                                                color: "transparent"
+                                                                border.width: 1.5
+                                                                border.color: appTheme.accent
+                                                                visible: view.selected === modelData.id
+                                                            }
+                                                            HoverHandler { id: fixHover; cursorShape: Qt.PointingHandCursor }
+                                                            Tap { onTapped: view.select(modelData.id) }
+                                                            ToolTip.visible: fixHover.hovered
+                                                            ToolTip.delay: 300
+                                                            ToolTip.text: view.fixTip(stn.index + 1, modelData)
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Text {
-                                    id: count
-                                    anchors.right: parent.right
-                                    anchors.rightMargin: view.px(4)
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: line.isStack ? line.r.t.done + "/" + line.r.t.total : ""
-                                    color: view.cSub
-                                    font.pixelSize: view.px(12)
-                                }
-                            }
-                            // A loose item: its dot, title and status.
-                            Row {
-                                visible: !line.isStack
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: parent.width
-                                spacing: view.px(6)
-                                Dot {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    role: line.isStack ? "waiting" : line.r.t.role
-                                    kind: line.isStack ? "ring" : line.r.t.dot
-                                    strong: !line.isStack && line.r.t.state === "ready" && !line.r.t.waiting
-                                    scaleBy: 0.7
-                                }
-                                Text {
-                                    id: looseTitle
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: Math.min(implicitWidth, parent.width - looseStatus.implicitWidth - view.px(30))
-                                    text: line.isStack ? "" : line.r.t.title
-                                    elide: Text.ElideRight
-                                    color: view.cText
-                                    font.pixelSize: view.px(13)
-                                }
-                                Text {
-                                    id: looseStatus
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - looseTitle.width - view.px(30)
-                                    horizontalAlignment: Text.AlignRight
-                                    elide: Text.ElideRight
-                                    text: line.isStack ? "" : line.r.t.status.split(" · ")[0]
-                                    color: line.isStack ? view.cSub : view.tone(line.r.t.role)
-                                    font.pixelSize: view.px(11)
-                                }
-                            }
-                            HoverHandler { id: lineHover; cursorShape: lineDrag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor }
-                            TapHandler {
-                                onTapped: {
-                                    if (!line.isStack) { view.select(line.r.t.id); return }
-                                    // A stack line opens its first station needing you, else its first open one.
-                                    const st = line.r.t.stations
-                                    const pick = st.find(x => x.role === "review" || x.role === "blocked" || x.role === "stale")
-                                              || st.find(x => x.role !== "done") || st[0]
-                                    if (pick) view.select(pick.id)
-                                }
-                            }
-                            DragHandler {
-                                id: lineDrag
-                                target: null
-                                xAxis.enabled: false
-                                onActiveChanged: {
-                                    if (active) { narrowTracks.dragIndex = line.index; return }
-                                    const before = narrowTracks.dropIndex
-                                    narrowTracks.dragIndex = -1
-                                    narrowTracks.dropIndex = -1
-                                    if (before === line.index || before === line.index + 1) return
-                                    // Within its own kind: stacks among stacks, loose among loose.
-                                    const rows = narrowTracks.rows
-                                    const target = before >= 0 && before < rows.length && rows[before].kind === line.r.kind
-                                                   ? rows[before].key : ""
-                                    view.moveUnit(line.r.key, target)
-                                }
-                                onTranslationChanged: if (active) {
-                                    const yMid = line.y + line.height / 2 + translation.y
-                                    let to = narrowRepeater.count
-                                    for (let i = 0; i < narrowRepeater.count; ++i) {
-                                        const it = narrowRepeater.itemAt(i)
-                                        if (it && yMid < it.y + it.height / 2) { to = i; break }
+                                    // Done of all the dots drawn, fixes too; the tooltip says which.
+                                    Text {
+                                        id: count
+                                        objectName: line.isStack ? "queueTrackCount:" + line.r.t.stack : ""
+                                        anchors.right: trackReady.visible ? trackReady.left : parent.right
+                                        anchors.rightMargin: view.px(trackReady.visible ? 8 : 4)
+                                        y: line.mid - height / 2
+                                        text: line.isStack ? view.trackCountText(line.r.t) : ""
+                                        color: view.cSub
+                                        font.pixelSize: view.px(12)
+                                        HoverHandler { id: countHover }
+                                        ToolTip.visible: countHover.hovered
+                                        ToolTip.delay: 300
+                                        ToolTip.text: line.isStack ? view.trackCountTip(line.r.t) : ""
                                     }
-                                    narrowTracks.dropIndex = to
+                                    QueueButton {
+                                        id: trackReady
+                                        objectName: line.isStack ? "queueTrackReady:" + line.r.t.stack : ""
+                                        qv: view
+                                        shown: line.isStack && view.trackHasDrafts(line.r.t)
+                                        size: 24
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: view.px(4)
+                                        y: line.mid - height / 2
+                                        text: qsTr("Mark ready")
+                                        onClicked: view.markReady(line.r.t.stack)
+                                        ToolTip.visible: hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: qsTr("Mark every draft on this track ready (Start runner starts them)")
+                                    }
+                                }
+                                // A loose item: its dot, title and status, and Mark ready on a draft.
+                                Row {
+                                    visible: !line.isStack
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: parent.width
+                                    spacing: view.px(6)
+                                    readonly property real readyWidth: looseReady.visible ? looseReady.width + spacing : 0
+                                    Dot {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        role: line.isStack ? "waiting" : line.r.t.role
+                                        kind: line.isStack ? "ring" : line.r.t.dot
+                                        strong: !line.isStack && line.r.t.state === "ready" && !line.r.t.waiting
+                                        scaleBy: 0.7
+                                    }
+                                    Text {
+                                        id: looseTitle
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: Math.min(implicitWidth, parent.width - looseStatus.implicitWidth - view.px(30) - parent.readyWidth)
+                                        text: line.isStack ? "" : line.r.t.title
+                                        elide: Text.ElideRight
+                                        color: view.cText
+                                        font.pixelSize: view.px(13)
+                                    }
+                                    Text {
+                                        id: looseStatus
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: parent.width - looseTitle.width - view.px(30) - parent.readyWidth
+                                        horizontalAlignment: Text.AlignRight
+                                        elide: Text.ElideRight
+                                        text: line.isStack ? "" : line.r.t.status.split(" · ")[0]
+                                        color: line.isStack ? view.cSub : view.tone(line.r.t.role)
+                                        font.pixelSize: view.px(11)
+                                    }
+                                    ReadyButton {
+                                        id: looseReady
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        item: line.isStack ? ({}) : line.r.t
+                                    }
+                                }
+                                HoverHandler { id: lineHover; cursorShape: lineDrag.active ? Qt.ClosedHandCursor : Qt.PointingHandCursor }
+                                TapHandler {
+                                    onTapped: {
+                                        if (!line.isStack) { view.select(line.r.t.id); return }
+                                        // A stack line opens its first station needing you, else its first open one.
+                                        const st = line.r.t.stations
+                                        const pick = st.find(x => x.role === "review" || x.role === "blocked" || x.role === "stale")
+                                                  || st.find(x => x.role !== "done") || st[0]
+                                        if (pick) view.select(pick.id)
+                                    }
+                                }
+                                DragHandler {
+                                    id: lineDrag
+                                    target: null
+                                    xAxis.enabled: false
+                                    onActiveChanged: {
+                                        if (active) { narrowTracks.dragIndex = line.index; return }
+                                        const before = narrowTracks.dropIndex
+                                        narrowTracks.dragIndex = -1
+                                        narrowTracks.dropIndex = -1
+                                        if (before === line.index || before === line.index + 1) return
+                                        // Within its own kind: stacks among stacks, loose among loose.
+                                        const rows = narrowTracks.rows
+                                        const target = before >= 0 && before < rows.length && rows[before].kind === line.r.kind
+                                                       ? rows[before].key : ""
+                                        view.moveUnit(line.r.key, target)
+                                    }
+                                    onTranslationChanged: if (active) {
+                                        const yMid = line.y + line.height / 2 + translation.y
+                                        let to = narrowRepeater.count
+                                        for (let i = 0; i < narrowRepeater.count; ++i) {
+                                            const it = narrowRepeater.itemAt(i)
+                                            if (it && yMid < it.y + it.height / 2) { to = i; break }
+                                        }
+                                        narrowTracks.dropIndex = to
+                                    }
+                                }
+                            }
+                            // Expanded: a row per phase, each fix on a spur under
+                            // its phase, and Mark ready on each draft.
+                            Column {
+                                id: phases
+                                objectName: line.isStack ? "queueTrackPhases:" + line.r.t.stack : ""
+                                visible: line.open
+                                y: head.height
+                                width: parent.width
+                                bottomPadding: view.px(6)
+                                Repeater {
+                                    model: line.open ? line.r.t.stations : []
+                                    delegate: Column {
+                                        id: phaseCol
+                                        required property var modelData
+                                        required property int index
+                                        width: phases.width
+                                        PhaseRow { item: phaseCol.modelData; indent: view.px(22) }
+                                        Repeater {
+                                            model: phaseCol.modelData.fixes || []
+                                            delegate: PhaseRow {
+                                                required property var modelData
+                                                item: modelData
+                                                fixOf: phaseCol.index + 1
+                                                indent: view.px(40)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1483,6 +1715,7 @@ Rectangle {
                     elide: Text.ElideRight
                     font.pixelSize: view.px(12)
                 }
+                ReadyButton { item: station.item }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                 Tap { onTapped: view.select(station.item.id) }
             }
@@ -1521,12 +1754,76 @@ Rectangle {
                             color: view.cSub
                             font.pixelSize: view.px(11)
                         }
+                        ReadyButton { item: modelData }
                         HoverHandler { cursorShape: Qt.PointingHandCursor }
                         Tap { onTapped: view.select(modelData.id) }
                     }
                 }
             }
         }
+    }
+
+    // An expanded compact track's row (QueueView's narrow tracks): a phase,
+    // or a fix (`fixOf`, the phase it fixes) on a spur under its phase; its
+    // dot, title and status, and Mark ready on a draft. A tap opens it.
+    component PhaseRow: Item {
+        id: pr
+        property var item: ({})
+        property int fixOf: 0
+        property real indent: 0
+        objectName: "queueTrackRow:" + (item.id || "")
+        width: parent ? parent.width : 0
+        height: view.px(30)
+        Rectangle {
+            anchors.fill: parent
+            visible: prHover.hovered || view.selected === pr.item.id
+            color: Qt.rgba(1, 1, 1, 0.04)
+        }
+        Spur {
+            visible: pr.fixOf > 0
+            x: pr.indent - width - view.px(2)
+            y: pr.height / 2 - 13.25
+        }
+        Dot {
+            id: prDot
+            x: pr.indent
+            anchors.verticalCenter: parent.verticalCenter
+            role: pr.item.role || "waiting"
+            kind: pr.item.dot || "ring"
+            strong: pr.item.state === "ready" && !pr.item.waiting
+            scaleBy: pr.fixOf > 0 ? 0.55 : 0.7
+        }
+        Text {
+            x: prDot.x + prDot.width + view.px(6)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(0, prStatus.x - x - view.px(8))
+            text: pr.fixOf > 0 ? (pr.item.title || "") : (pr.item.label || pr.item.title || "")
+            elide: Text.ElideRight
+            color: view.cText
+            font.pixelSize: view.px(12)
+            font.weight: pr.fixOf > 0 ? Font.Normal : Font.Medium
+        }
+        Text {
+            id: prStatus
+            anchors.right: prReady.visible ? prReady.left : parent.right
+            anchors.rightMargin: view.px(prReady.visible ? 8 : 4)
+            anchors.verticalCenter: parent.verticalCenter
+            text: String(pr.item.status || "").split(" · ")[0]
+            color: view.tone(pr.item.role)
+            font.pixelSize: view.px(11)
+        }
+        ReadyButton {
+            id: prReady
+            item: pr.item
+            anchors.right: parent.right
+            anchors.rightMargin: view.px(4)
+            anchors.verticalCenter: parent.verticalCenter
+        }
+        HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
+        Tap { onTapped: view.select(pr.item.id) }
+        ToolTip.visible: prHover.hovered && pr.fixOf > 0
+        ToolTip.delay: 300
+        ToolTip.text: pr.fixOf > 0 ? view.fixTip(pr.fixOf, pr.item) : ""
     }
 
     // --- the detail drawer -----------------------------------------------------------------------------
