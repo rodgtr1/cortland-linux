@@ -234,6 +234,7 @@ void Automation::registerPane(TerminalView* view) {
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
         m_lastExit.remove(id);
+        m_paneProofs.remove(id);
         emit agentRowsChanged();
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
@@ -714,14 +715,14 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     sig.config = proofConfig(root);
     const proof::Decision d = proof::decide(sig);
     if (d.level == proof::Level::Nothing) return;
-    // A card shows the proof; with none sent, the line stands in.
-    const bool card = d.level == proof::Level::Card && sig.hasProof;
-    row["proofLevel"] = proof::levelName(card ? proof::Level::Card : proof::Level::Line);
+    row["proofLevel"] = proof::levelName(d.level);
     row["proofLine"] = proof::line(sent, report, checksText);
     row["proofWhy"] = d.why.join(QStringLiteral("; "));
-    if (card) {
-        row["proofTitle"] = tr("Proof ready");
-        row["proofText"] = proof::cardText(sent);
+    if (d.level == proof::Level::Card) {
+        // Skipping proof doesn't lower the level: the card says none came,
+        // over what the report and checks say.
+        row["proofTitle"] = proof::cardTitle(sig.hasProof);
+        row["proofText"] = sig.hasProof ? proof::cardText(sent) : row["proofLine"].toString();
     }
 }
 
@@ -1013,6 +1014,13 @@ QString Automation::tabState(const QString& tabId) const {
 // --- events -------------------------------------------------------------------------
 
 void Automation::onAgentState(TerminalView* view) {
+    // A new turn: a plain pane's proof was for the one before.
+    if (m_paneProofs.contains(view->paneId()) &&
+        proof::startsTurn(m_lastAgentEvent.value(view->paneId()).value("state").toString(), view->agentState(),
+                          view->agent() && view->agent()->hookAuthoritative())) {
+        m_paneProofs.remove(view->paneId());
+        emit agentRowsChanged();
+    }
     if (view->tabId().isEmpty()) return;
     const QJsonObject e{{"type", "agent_state"}, {"pane_id", view->paneId()}, {"tab_id", view->tabId()},
                         {"state", view->agentState()}, {"at", isoNow(view->agent()->changedAt())}};
@@ -2651,6 +2659,13 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         m_headless.insert(paneId, h);
         m_headlessOrder << paneId;
     }
+    // What panes that aren't task workers sent (cortlandd's `proofs`).
+    if (snapshot.value(QStringLiteral("proofs")).isObject()) {
+        m_paneProofs.clear();
+        const QJsonObject proofs = snapshot.value(QStringLiteral("proofs")).toObject();
+        for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
+            if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
+    }
     if (snapshot.contains(QStringLiteral("tasks"))) {
         m_tasks.clear();
         for (const QJsonValue& v : snapshot.value(QStringLiteral("tasks")).toArray()) {
@@ -2706,6 +2721,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
             if (kind == QLatin1String("session_closed")) {
+                m_paneProofs.remove(it.key());
                 m_headlessOrder.removeAll(it.key());
                 m_headless.erase(it);
             } else {

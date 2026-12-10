@@ -1973,8 +1973,10 @@ is done and it sent proof):
   *.scss *.tsx *.jsx *.vue *.svelte *.qml`, `**/templates/**` and template
   extensions: `src/proof.cpp`, `interfaceGlobs`), the repository's `[proof]`
   `always` globs match one, the request or the worker's part asks for proof
-  ("show me", "prove it"), the risky change alarm has a warning on the pane, or
-  the proof has `want: "card"`. A card without proof sent falls back to the line.
+  ("show me it works", "prove it", "with proof"; not a bare "show me"), the risky change alarm has a warning on the pane, or
+  the proof has `want: "card"`. Skipping proof never lowers it: a card with
+  none sent stays a card, titled "Proof ready — no proof sent", with the line
+  as its text.
 
 The agent can raise the level, never lower it. Files changed are the worker's
 working tree against its oldest turn snapshot (committed changes count), kept
@@ -1991,6 +1993,12 @@ as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
 worker; it never asks again. Inbox rows carry `proofLevel` (`line`/`card`),
 `proofLine`, `proofWhy`, and for a card `proofTitle` ("Proof ready") and
 `proofText` (the summary, then `✓ asked: proof (kind)` / `✗ asked: not proved`).
+
+A pane that isn't a task's worker keeps only its latest proof, for the turn it
+was sent in: when its next turn starts (working from done or idle, by hooks)
+cortlandd drops it and pushes `proof` with an empty `proof`; the window drops
+it too when the pane closes. The WindowAttachAck snapshot has `proofs`
+(`{paneId: proof}`) for a window that attaches later.
 
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
 `pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or

@@ -1,4 +1,5 @@
 #include "daemonserver.h"
+#include "proof.h"
 
 #include "riskalarm.h"
 
@@ -337,6 +338,15 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     if (!s || !s->agent) return;
     const QString pid = s->paneId();
     const QString state = s->agent->stateName();
+    // A new turn: a plain pane's proof was for the one before.
+    if (m_paneProofs.contains(pid) &&
+        proof::startsTurn(m_lastAgentEvent.value(pid).value(QStringLiteral("state")).toString(), state,
+                          s->agent->hookAuthoritative())) {
+        m_paneProofs.remove(pid);
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), pid},
+                        {QStringLiteral("proof"), QJsonObject()}});
+    }
 
     QJsonObject ev{{QStringLiteral("type"), QStringLiteral("agent_state")},
                    {QStringLiteral("pane_id"), pid},
@@ -1068,6 +1078,10 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         {QStringLiteral("tasks"), taskSnap.value(QStringLiteral("tasks"))},
         {QStringLiteral("parentOf"), taskSnap.value(QStringLiteral("parentOf"))},
     };
+    // Proof from panes that aren't task workers (a worker's is in `tasks`).
+    QJsonObject proofs;
+    for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
+    snap[QStringLiteral("proofs")] = proofs;
     return snap;
 }
 

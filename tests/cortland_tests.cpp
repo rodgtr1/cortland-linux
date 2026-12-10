@@ -922,6 +922,20 @@ private slots:
         QVERIFY(proof::asksForProof("prove that the login works"));
         QVERIFY(!proof::asksForProof("Fix the dates in the RSS feed"));
         QVERIFY(!proof::asksForProof("showmen and proofreading"));
+        // A bare "show me" isn't asking for proof.
+        QVERIFY(!proof::asksForProof("show me the diff"));
+        QVERIFY(!proof::asksForProof("Show me where the parser lives, then fix it"));
+        QVERIFY(proof::asksForProof("show me that it works"));
+        QVERIFY(proof::asksForProof("ship it with proof"));
+
+        // A new turn makes a plain pane's proof stale; a turn resuming after
+        // input doesn't, nor do heuristics without hooks.
+        QVERIFY(proof::startsTurn("done", "working", true));
+        QVERIFY(proof::startsTurn("idle", "working", true));
+        QVERIFY(proof::startsTurn("", "working", true));
+        QVERIFY(!proof::startsTurn("ready", "working", true));
+        QVERIFY(!proof::startsTurn("working", "done", true));
+        QVERIFY(!proof::startsTurn("done", "working", false));
 
         // The agent can't lower it: proof that doesn't ask for a card leaves a
         // card a card, and there's no way to ask for less (parse rejects it).
@@ -1024,7 +1038,8 @@ private slots:
                                   {"w-docs", {"README.md"}, true},
                                   {"w-none", {"src/feed.cpp"}, false},
                                   {"w-nothing", {}, false},
-                                  {"w-busy", {"src/Main.qml"}, true}};
+                                  {"w-busy", {"src/Main.qml"}, true},
+                                  {"w-uinone", {"src/Main.qml"}, false}};
         for (int i = 0; i < workers.size(); ++i) {
             taskboard::Worker w{QStringLiteral("tprf2.%1").arg(i + 1), workers[i].pane, "impl", "part", {}, "claude",
                                 i == 4 ? "working" : "reported"};
@@ -1068,6 +1083,10 @@ private slots:
         QVERIFY(!r["w-nothing"].contains("proofLevel"));
         // Still at work: nothing yet.
         QVERIFY(!r["w-busy"].contains("proofLevel"));
+        // Skipping proof doesn't lower the level: still a card, saying none came.
+        QCOMPARE(r["w-uinone"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["w-uinone"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
+        QCOMPARE(r["w-uinone"].value("proofText").toString(), QStringLiteral("Fixed the feed dates."));
         // The last thing it told its lead is its report, not the proof.
         QCOMPARE(r["w-ui"].value("lastReply").toString(), QStringLiteral("Fixed the feed dates. More."));
 
@@ -1083,10 +1102,6 @@ private slots:
         // A pane that isn't a worker: its proof, from cortlandd's `proof` event.
         proof::Proof card;
         QVERIFY(proof::parse(R"({"summary": "Tidied", "parts": [{"asked": "tidy"}], "want": "card"})", &card, nullptr));
-        sessions = {};
-        sessions["sidp"] = QJsonObject{{"paneId", "plain"}, {"state", "done"}, {"changedAtMs", nowMs}, {"headless", true},
-                                       {"meta", QJsonObject{{"paneId", "plain"}, {"cwd", repo.path()},
-                                                            {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs}}}};
         automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sidp"}, {"paneId", "plain"},
                                           {"meta", QJsonObject{{"paneId", "plain"}, {"headless", true}, {"cwd", repo.path()}}}});
         automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "sidp"}, {"paneId", "plain"},
@@ -1095,6 +1110,28 @@ private slots:
         automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "plain"}, {"proof", proof::toJson(card)}});
         QCOMPARE(rows()["plain"].value("proofLevel").toString(), QStringLiteral("card"));
         QCOMPARE(rows()["plain"].value("proofText").toString(), QStringLiteral("Tidied\n✗ tidy: not proved"));
+        // cortlandd clears it when the pane's next turn starts.
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "plain"}, {"proof", QJsonObject()}});
+        QVERIFY(!rows()["plain"].contains("proofLevel"));
+        // A window attaching later gets it in the snapshot.
+        QJsonObject snap{{"sessions", QJsonObject{{"sidp", QJsonObject{{"paneId", "plain"}, {"state", "done"},
+                                                                       {"changedAtMs", nowMs}, {"headless", true},
+                                                                       {"meta", QJsonObject{{"paneId", "plain"},
+                                                                                            {"cwd", repo.path()}}}}}}},
+                         {"tasks", QJsonArray{}},
+                         {"parentOf", QJsonObject{}},
+                         {"proofs", QJsonObject{{"plain", proof::toJson(card)}}}};
+        automation.applyDaemonSnapshot(snap);
+        QCOMPARE(rows()["plain"].value("proofLevel").toString(), QStringLiteral("card"));
+        // Closed: gone.
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sidp"}, {"paneId", "plain"}});
+        // Its proof went with it: a session with that pane id has none.
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sidq"}, {"paneId", "plain"},
+                                          {"meta", QJsonObject{{"paneId", "plain"}, {"headless", true}, {"cwd", repo.path()}}}});
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "sidq"}, {"paneId", "plain"},
+                                          {"agentState", QJsonObject{{"state", "done"}, {"changedAtMs", nowMs}}}});
+        QVERIFY(rows().contains("plain"));
+        QVERIFY(!rows()["plain"].contains("proofLevel"));
     }
 
     void taskFileAndBriefKeepTheRequest() {

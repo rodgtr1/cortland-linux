@@ -239,12 +239,12 @@ on the agent's row in the Agents panel:
 - **Proof ready**, with the summary and each part (✓ proved, ✗ not), when the
   change touched interface files (`*.html *.css *.scss *.tsx *.jsx *.vue
   *.svelte *.qml` and templates), the project says so, your request asked
-  ("show me", "prove it"), the risky change alarm flagged it, or the agent
+  ("show me it works", "prove it"), the risky change alarm flagged it, or the agent
   asked for it. The agent can raise the level, never lower it.
 
 A task's worker that changed files and reports without proof is asked once to
 send it; if it still doesn't, its row gets the line from its report and the
-checks. Which files call for a card is set per repository in
+checks, as a "Proof ready — no proof sent" card when Cortland called for one. Which files call for a card is set per repository in
 `.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
 cards off for changed files and risky changes alike:
 

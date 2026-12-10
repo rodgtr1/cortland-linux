@@ -5046,8 +5046,25 @@ private slots:
         QCOMPARE(proofMails(), 1);
         QVERIFY(workers()[1].toObject().value(QStringLiteral("proof")).toObject().isEmpty());
 
-        // The lead isn't a worker: its proof is kept for its pane.
+        // The lead isn't a worker: its proof is kept for its pane, for the
+        // turn it was sent in, and a window that attaches later gets it.
+        auto proofs = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject{{QStringLiteral("attach"), false}};
+            return window.snapshot().value(QStringLiteral("proofs")).toObject();
+        };
+        rig.pane = rig.leadPane;
+        rig.report("busy");
         QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
+        rig.report("done");
+        QJsonObject seen = proofs();
+        QCOMPARE(seen.value(rig.leadPane).toObject().value(QStringLiteral("summary")).toString(),
+                 QStringLiteral("Moved the button"));
+        // Turn 2 doesn't show turn 1's proof.
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT((seen = proofs(), !seen.contains(QStringLiteral("attach")) && !seen.contains(rig.leadPane)),
+                                 5000);
     }
 
     // Two workers in one checkout: both rows and the log get the one run's

@@ -223,8 +223,8 @@ bool cardsOff(const QStringList& changed, const Config& config) {
 
 bool asksForProof(const QString& text) {
     static const QRegularExpression re(
-        QStringLiteral("\\b(show me|prove (it|that|to me|this)|proof that|with proof|show (me )?(the )?proof|"
-                       "demonstrate (it|that))\\b"),
+        QStringLiteral("\\b(show me (that )?(it|this|they|that) (works?|passes|pass)|prove (it|that|to me|this)|"
+                       "proof that|with proof|show (me )?(the )?proof|demonstrate (it|that))\\b"),
         QRegularExpression::CaseInsensitiveOption);
     return re.match(text).hasMatch();
 }
@@ -259,6 +259,13 @@ QString line(const Proof& p, const QString& report, const QString& checks) {
     if (what.isEmpty()) what = tr("Finished");
     return checks.isEmpty() ? what : what + QStringLiteral(" · ") + checks;
 }
+
+bool startsTurn(const QString& previous, const QString& next, bool hookAuthoritative) {
+    return hookAuthoritative && next == QLatin1String("working") &&
+           (previous.isEmpty() || previous == QLatin1String("done") || previous == QLatin1String("idle"));
+}
+
+QString cardTitle(bool proofSent) { return proofSent ? tr("Proof ready") : tr("Proof ready — no proof sent"); }
 
 QString cardText(const Proof& p) {
     QStringList lines{p.summary.simplified()};

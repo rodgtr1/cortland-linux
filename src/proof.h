@@ -90,9 +90,14 @@ QStringList cardFiles(const QStringList& changed, const Config& config);
 // off for the repository.
 bool cardsOff(const QStringList& changed, const Config& config);
 
-// Whether the request (or a worker's part) asks for proof: "show me",
-// "prove it", ...
+// Whether the request (or a worker's part) asks for proof: "show me it
+// works", "prove it", "with proof", ... (not a bare "show me").
 bool asksForProof(const QString& text);
+
+// A pane's agent began a new turn (`next` is "working", from "done", "idle"
+// or no state yet, and its hooks say so): a plain pane's proof from the turn
+// before is stale.
+bool startsTurn(const QString& previous, const QString& next, bool hookAuthoritative);
 
 // What Cortland knows when a task or turn finishes.
 struct Signals {
@@ -112,6 +117,9 @@ Decision decide(const Signals& s);
 // The inbox line: the proof's summary, else the report's first line, then the
 // checks ("Fixed RSS dates · checks passed").
 QString line(const Proof& p, const QString& report, const QString& checks);
+// The card's title: "Proof ready", or with none sent "Proof ready — no proof
+// sent" (skipping proof never lowers the level).
+QString cardTitle(bool proofSent);
 // The card for now: the summary, then a line per part ("✓ asked: proof
 // (kind)", "✗ asked: not proved").
 QString cardText(const Proof& p);
