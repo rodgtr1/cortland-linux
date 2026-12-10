@@ -389,6 +389,25 @@ QJsonObject queueRequest(const QStringList& args) {
         r["text"] = textArg(args.mid(3));
         return r;
     }
+    if (sub == "answer" || sub == "escalate") {
+        // The item's lead's, from its pane: the answer goes to the worker, an
+        // escalation hands the question to the person.
+        r["action"] = "queue_" + sub;
+        needId(sub == "answer" ? "an item id and the answer" : "an item id and why it's the person's");
+        if (args.size() < 3)
+            throw CliError{sub == "answer" ? "queue answer requires the answer (or - to read it from stdin)"
+                                           : "queue escalate requires why it's the person's to decide (or - to read it "
+                                             "from stdin)"};
+        r["text"] = textArg(args.mid(2));
+        return r;
+    }
+    if (sub == "overrule") {
+        r["action"] = "queue_overrule";
+        needId("an item id and your correction");
+        if (args.size() < 3) throw CliError{"queue overrule requires your correction (or - to read it from stdin)"};
+        r["text"] = textArg(args.mid(2));
+        return r;
+    }
     if (sub == "drop") {
         r["action"] = "queue_drop";
         needId("an item or stack id");
@@ -418,7 +437,7 @@ QJsonObject queueRequest(const QStringList& args) {
         return r;
     }
     throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | retry | drop | "
-                   "order | new | start | stop | status | verdict"};
+                   "order | new | start | stop | status | verdict | answer | escalate | overrule"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -639,6 +658,11 @@ QJsonObject makeRequest(const QStringList& args) {
   queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
   queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
                           from the item's reviewer only: its one verdict, with a sign-off or feedback
+  queue answer <id> <answer | ->   queue escalate <id> <why | ->
+                          from the item's lead only (the pane that added it): answer its worker's
+                          question, or hand it to the person (scope changes, product choices)
+  queue overrule <id> <correction | ->
+                          yours: correct the lead's answer; the worker gets it as a correction
   queue drop <id|stack> [--remove-worktree] | queue start | stop | status
   queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
   queue new               write a new spec from the template into the queue folder and print its

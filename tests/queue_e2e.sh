@@ -275,6 +275,29 @@ check "send back to an ended worker is refused (retry instead)" '! ctl queue sen
 ctl queue drop "$q" >/dev/null
 ctl queue drop "$x" >/dev/null
 
+# --- the lead: the planning agent's pane answers its worker's question first ------------
+ctl pane split "$host" --no-focus --cwd "$testbed" --exec bash "$here/tests/fixtures/fake-queue-lead.sh" \
+    "$ctl_bin" "$scratch" "$fake ask $ctl_bin" >/dev/null
+wait_for '[ -s "$scratch/lead-item" ]'
+lq=$(cat "$scratch/lead-item" 2>/dev/null)
+check "an item added from an agent's pane is led by that pane ($lq), as a draft" \
+    '[ -n "$lq" ] && [ -n "$(field "$lq" lead)" ] && pane_open "$(field "$lq" lead)" && [ "$(field "$lq" state)" = draft ]'
+ctl queue ready "$lq" >/dev/null
+check "its worker's question goes to the lead's pane, not to you" \
+    'for _ in $(seq 1 240); do grep -qF "touch the README too?" "$scratch/lead-got" 2>/dev/null && break; sleep 0.25; done &&
+     grep -qF "kind=\"question\"" "$scratch/lead-got" &&
+     grep -qF "queue=\"$lq\"" "$scratch/lead-got" && grep -qF "touch the README too?" "$scratch/lead-got"'
+check "the lead's answer reaches the worker, and it goes on to review" 'wait_state "$lq" review'
+check "the lead's answer is logged on the item and in the task file" \
+    '[ "$(ctl queue show "$lq" | jq -r ".answers[0].by + \" \" + .answers[0].kind")" = "lead answer" ] &&
+     grep -q "the plan keeps docs for a later phase" "$(ctl task status "$(field "$lq" task)" | jq -r .file)"'
+check "answer from another pane is refused" '! ctl queue answer "$lq" "From outside." >/dev/null 2>&1'
+check "you can overrule it: the correction is logged" \
+    'ctl queue overrule "$lq" "Do update the README after all." >/dev/null &&
+     [ "$(ctl queue show "$lq" | jq -r ".answers[-1].kind")" = overrule ] &&
+     wait_for "grep -q \"overruling the lead\" \"$(ctl task status "$(field "$lq" task)" | jq -r .file)\""'
+ctl queue drop "$lq" >/dev/null
+
 # --- phase 4: prompts, limits, sandbox denials, timeout, budget, stale ----------------------
 pr=$(add "Stops at a prompt." --title "Prompted" --worker "$fake prompt $ctl_bin" --ready)
 check "stuck at a prompt: blocked, waiting on a prompt, with the pane's text" \

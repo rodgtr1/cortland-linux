@@ -438,11 +438,14 @@ private:
     static QString queueRootOf(const QString& leadPane);
     void handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                      const DaemonSession* callerSession);
-    void queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root, bool agent);
+    // `adder`: the agent's pane a queue_add comes from, which leads what it adds.
+    void queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root, bool agent,
+                     const QString& adder = {}, bool restricted = false);
     // queue_add's work: the reply ({ok, result} or {ok: false, error}).
     // `dropped`: a file dropped into the folder, adopted as it says (a draft
     // unless it says ready and may be).
-    QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false);
+    QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false,
+                         const QString& adder = {}, bool restricted = false);
     // The folder watcher (phase 3): watches root's queue folder and its item
     // files; a change adopts dropped files (an id, a rename, draft) and tells
     // the windows ({kind: "queue", root, renamed?}) so their panels refresh.
@@ -524,6 +527,18 @@ private:
                             const QJsonObject& event);
     // Stops the item's running review (you acted first): its pane closes.
     void queueStopReview(const QString& root, queue::Item& item, const QString& why);
+    // The lead (docs/queue.md, "The lead"): a worker's question goes to its
+    // item's lead first (the planning agent's pane), else to you with why.
+    // `question` is the whole question.
+    void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question);
+    // The lead's question is yours now (it didn't answer in time, its pane
+    // closed, or it escalated): `note` shows above the question.
+    void queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
+                           const QString& by, const QString& text = {});
+    // queue_answer and queue_escalate, from the item's lead's pane only.
+    void queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane);
+    // The item's worker's pane, if it's open.
+    QString queueWorkerPane(const queue::Item& item) const;
     QHash<QString, QueueRunner> m_queues;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 

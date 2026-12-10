@@ -7192,6 +7192,94 @@ private slots:
         }
     }
 
+    // The lead (docs/queue.md, "The lead"): the drawer shows what the lead
+    // answered ("Answered by lead: …"), and Overrule sends your correction to
+    // the worker (queue_overrule); a question the lead still has says so, and
+    // one it escalated shows its note above the question.
+    void queueDrawerShowsTheLeadsAnswers() {
+        FakeQueueModel::s_loose = {QVariantMap{{"id", "q5"}, {"title", "phase 2"}, {"state", "running"},
+                                               {"status", "Running"}, {"role", "running"}, {"dot", "filled"},
+                                               {"pane", "p5"}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_requestOk = false; });
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            FakeQueueModel::s_requestOk = true;
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+            h.view->setProperty("detail", QVariantMap{
+                {"id", "q5"}, {"state", "running"}, {"spec", "Phase two."},
+                {"answers", QVariantList{
+                    QVariantMap{{"by", "Cortland"}, {"kind", "fallback"}, {"text", "Not asked the lead: its pane is closed"}},
+                    QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"question", "Merge phase 1 from the card?"},
+                                {"text", "No: the queue never merges; your branch stacks on phase 1's."}}}}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QQuickItem* drawer = h.find("queueDrawer");
+            QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
+            QTRY_VERIFY(h.find("queueLeadAnswers") && h.find("queueLeadAnswers")->isVisible());
+            QQuickItem* shown = nullptr;
+            QTRY_VERIFY((shown = h.find("queueLeadAnswer")));
+            QCOMPARE(shown->property("text").toString(),
+                     QString("Answered by lead: No: the queue never merges; your branch stacks on phase 1's."));
+            QVERIFY(h.findText("Asked: Merge phase 1 from the card?"));
+            // A fallback isn't an answer: not listed.
+            QVERIFY(!h.findText("Not asked the lead: its pane is closed"));
+
+            QQuickItem* overrule = h.find("queueOverrule");
+            QVERIFY(overrule && overrule->isVisible());
+            QMetaObject::invokeMethod(overrule, "clicked");
+            QQuickItem* text = h.find("queueOverruleText");
+            QTRY_VERIFY(text && text->isVisible());
+            text->setProperty("text", "Merge it yourself first, then rebase.");
+            FakeQueueModel::s_requests.clear();
+            QMetaObject::invokeMethod(h.find("queueSendOverrule"), "clicked");
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QCOMPARE(FakeQueueModel::s_requests.first(),
+                     QVariant(QVariantMap{{"action", "queue_overrule"}, {"id", "q5"},
+                                          {"text", "Merge it yourself first, then rebase."}}));
+            QTRY_VERIFY(!text->isVisible());
+
+        }
+    }
+
+    // A question the stack's lead has: the drawer says so; once it's yours,
+    // the lead's note (its escalation) shows above the question.
+    void queueDrawerAskedTheLead() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        const QVariantMap blocked{{"id", "q6"}, {"title", "phase 3"}, {"state", "blocked"}, {"role", "blocked"},
+                                  {"dot", "halo"}, {"reason", "Which way?"}, {"blocked_kind", "question"}, {"pane", "p6"}};
+        QVariantMap asked = blocked;
+        asked["status"] = "Blocked · asked the lead";
+        asked["lead_asked"] = "2026-12-10T10:00:00Z";
+        QVariantMap escalated = blocked;
+        escalated["status"] = "Blocked · asks you";
+        escalated["lead_note"] = "The lead escalated: a product choice";
+        for (const QVariantMap& item : {asked, escalated}) {
+            FakeQueueModel::s_loose = {item};
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q6"}, {"state", "blocked"}, {"blocked_kind", "question"},
+                                                     {"question", "Which way?"}, {"spec", "Phase three."}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QQuickItem* heading = nullptr;
+            QTRY_VERIFY((heading = h.find("queueBlockedHeading")) && heading->isVisible());
+            QQuickItem* note = h.find("queueLeadNote");
+            QVERIFY(note);
+            if (item.contains("lead_asked")) {
+                QCOMPARE(heading->property("text").toString(), QString("The worker asks · asked the lead"));
+                QVERIFY(!note->isVisible());
+            } else {
+                QCOMPARE(heading->property("text").toString(), QString("The worker asks"));
+                QTRY_VERIFY(note->isVisible());
+                QCOMPARE(note->property("text").toString(), QString("The lead escalated: a product choice"));
+            }
+            // You can still answer it yourself.
+            QVERIFY(h.find("queueAnswer")->isVisible());
+        }
+    }
+
     // Text that acts on a tap: "Set up checks →" sets up checks, and a
     // Needs you card's title opens its item (a blocked one the drawer, a
     // review one the review box), each on its own, not through a handler

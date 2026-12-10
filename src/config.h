@@ -138,6 +138,9 @@ public:
     // the fix items it adds start as.
     QString queueReviewer() const { return str("queue", "reviewer", QString()); }
     QString queueReview() const { return str("queue", "review", QStringLiteral("suggest")); }
+    // [queue] lead_timeout: how long a worker's question waits for the
+    // stack's lead (the planning agent's pane) before it comes to you.
+    QString queueLeadTimeout() const { return str("queue", "lead_timeout", QStringLiteral("10m")); }
     int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
     bool queueFollowupsReady() const {
         return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");

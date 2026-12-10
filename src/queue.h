@@ -115,6 +115,16 @@ struct Item {
     QString reviewTree;  // review_tree
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
+    // The lead (docs/queue.md, "The lead"): the planning agent's pane that
+    // answers the worker's questions first. Set by queue add from an agent's
+    // pane, or by front matter (a pane id or name; "none": no lead).
+    QString lead;
+    // Added by Cortland: when the worker's open question went to the lead
+    // (cleared once it's answered, escalated or falls back to you), and the
+    // note shown above it once it's yours (the lead's escalation, or why the
+    // lead wasn't asked or didn't answer).
+    QString leadAsked;  // lead_asked
+    QString leadNote;   // lead_note
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -127,6 +137,7 @@ struct Stack {
     // The branch whose Stack ready card you dismissed: the card stays away
     // until the stack's branch for a PR changes (a fix accepted later).
     QString dismissed;
+    QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString body;       // text above the first phase in the stack file
     QList<Field> fields;
 };
@@ -449,9 +460,36 @@ QString overBudgetReason(const Item& item, double costUsd);
 QString rateLimitLine(const QString& screen);
 QString sandboxDenialLine(const QString& screen);
 
+// ---- The lead (docs/queue.md, "The lead") ----
+
+// The item's lead pane: empty when it has none (unset, or "none").
+inline constexpr char kNoLead[] = "none";
+QString leadOf(const Item& item);
+// Where a blocked item's worker question goes. Only a question (blockedKind
+// "question") goes to a lead; prompts, sandbox denials and usage limits are
+// always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.
+struct LeadPane {
+    bool live = false;
+    bool agent = false;
+};
+struct LeadRoute {
+    bool toLead = false;
+    QString why;  // for you: why the lead wasn't asked (empty with no lead, or not a question)
+};
+LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
+// Why the lead's turn is over: blocked on a question it was asked more than
+// `timeout` ("10m"; a bad value means 10m) ago. Empty while it may still answer.
+QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);
+// What the lead reads: the item, the spec's title, the worker's whole question,
+// what to answer and what to escalate, and how to reply.
+QString leadQuestion(const Item& item, const QString& question);
+// What the worker gets when you overrule the lead's answer.
+QString overruleText(const QString& correction);
+
 // Whether an action may come from an agent's pane (a sandboxed pane, a task
 // worker, or one with an agent running): only adding drafts and reading.
-// (queue_verdict is the item's own reviewer's, checked by cortlandd.)
+// (queue_verdict is the item's own reviewer's, queue_answer and
+// queue_escalate its lead's; cortlandd checks those.)
 bool agentMay(const QString& action);
 
 }  // namespace queue

@@ -1,6 +1,6 @@
 ---
 name: cortland-queue
-description: Write specs and stacks for Cortland's work queue and add them as drafts, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue, turn a plan or a discussion into queue items, split a feature into phases, or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
+description: Write specs and stacks for Cortland's work queue and add them as drafts, answer their workers' questions as the stack's lead, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue, turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
 ---
 
 # Cortland Queue
@@ -88,6 +88,35 @@ worker: claude --model sonnet
 items. Each phase's worker is told what the phases before it did (their spec and report).
 Order phases so each one leaves the repository working and reviewable.
 
+## You'll be asked: the stack's lead
+
+What you add from your pane, you lead: its workers' questions come to you first, since
+you know what was decided and why and a fresh worker doesn't. `lead: none` in the front
+matter opts out (questions go to the person); `lead: <pane>` names another pane. Keep
+your pane open while the stack runs; once it closes, or if you don't answer within
+`[queue] lead_timeout` (10 minutes by default), questions go to the person.
+
+A question arrives in your input as `<cortland from="tk3f9.1 q7k2m" … queue="q7k2m"
+kind="question">` with the item, its spec's title and the whole question. Reply once,
+from this pane:
+
+```sh
+cortland-ctl queue answer q7k2m "<the answer>"     # what the plan settles
+cortland-ctl queue escalate q7k2m "<why it's the person's>"
+```
+
+- **Answer** what the plan and the discussion behind it settle, and what follows from
+  how the queue works: the queue never merges; a later phase works on a branch stacked
+  on the earlier phases, which hold their work; the worker commits on its own branch and
+  never merges, rebases or pushes.
+- **Escalate** scope changes, product choices, anything the plan doesn't settle, and
+  anything you'd be guessing at. The person gets the question with your note.
+- Don't fix the worker's code or start other agents to answer; don't answer from a
+  guess. Every answer is logged and shown on the item, and the person can overrule it
+  (the worker gets their correction).
+- Questions about prompts, sandbox denials and usage limits never come to you: they're
+  the person's.
+
 ## Working on a queue item
 
 Your brief says "Do queue item q…". You are in your own worktree on your own branch;
@@ -109,8 +138,10 @@ either arrives in your input.
 **Ask or add a fix item?**
 
 - Something unclear in your spec, or a bug outside your item that **blocks** you:
-  `cortland-ctl ask "<question>"`. The item shows as blocked until the person answers;
-  the answer arrives in your input.
+  `cortland-ctl ask "<question>"`. The item shows as blocked until it's answered: by the
+  stack's lead (the agent that planned it, `from="lead"`) when it has one, else the
+  person. The answer arrives in your input. A "Correction from the person, overruling the
+  lead" replaces the lead's answer: follow it.
 - A bug outside your item that **doesn't block** you (often in a phase you build on):
   don't fix it in your branch, which would mix unreviewed changes into your diff. Add a
   fix item and carry on:

@@ -1134,7 +1134,8 @@ private slots:
     void agentMay_onlyDraftsAndReads() {
         for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
-                              "queue_stop", "queue_order", "queue_template", "queue_verdict"})
+                              "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
+                              "queue_escalate", "queue_overrule"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 
@@ -1605,6 +1606,126 @@ private slots:
         QCOMPARE(panelView(rows, stacks({}), 0)["needs"].toArray().size(), 1);
         const QJsonObject loose = panelView({toJson(make("qlose", State::Done, {}, "queue/qlose-x"))}, {}, 0);
         QVERIFY(loose["needs"].toArray().isEmpty());
+    }
+
+    // ---- The lead (docs/queue.md, "The lead") ----
+    void lead_fieldsRoundTripAndStackPlansCarryIt() {
+        Item it = make(QStringLiteral("qlead"), State::Blocked);
+        it.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        it.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        it.leadNote = QStringLiteral("The lead escalated: a product choice");
+        it.reason = QStringLiteral("Which way?");
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->lead, it.lead);
+        QCOMPARE(back->leadAsked, it.leadAsked);
+        QCOMPARE(back->leadNote, it.leadNote);
+        QCOMPARE(leadOf(*back), it.lead);
+        it.lead = QStringLiteral("none");
+        QVERIFY(leadOf(it).isEmpty());
+        it.lead.clear();
+        QVERIFY(leadOf(it).isEmpty());
+
+        // A plan's lead: is the stack's and every phase's.
+        const auto ps = parseStackPlan(QStringLiteral("---\ntitle: Plan\nstack: true\nlead: planner\n---\n## One\na\n## Two\nb\n"),
+                                       {}, {});
+        QVERIFY(ps);
+        QCOMPARE(ps->stack.lead, QStringLiteral("planner"));
+        for (const Item& p : ps->items) QCOMPARE(p.lead, QStringLiteral("planner"));
+        Stack st = ps->stack;
+        st.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        QCOMPARE(parseStackFile(renderStack(st), st.id)->lead, st.lead);
+
+        // A new question, an answer or a retry clears what the lead was asked.
+        Item q = make(QStringLiteral("qask1"), State::Running);
+        q.lead = QStringLiteral("p");
+        QVERIFY(apply(q, Event::Ask, nullptr, QStringLiteral("Which?")));
+        q.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        q.leadNote = QStringLiteral("note");
+        QVERIFY(apply(q, Event::Answer));
+        QVERIFY(q.leadAsked.isEmpty() && q.leadNote.isEmpty());
+        QCOMPARE(q.lead, QStringLiteral("p"));  // the lead stays
+        QJsonObject o = toJson(q);
+        QCOMPARE(o["lead"].toString(), QStringLiteral("p"));
+        QVERIFY(!o.contains("lead_asked"));
+    }
+
+    void lead_routesOnlyQuestionsToALiveAgentLead() {
+        Item it = make(QStringLiteral("qrt01"), State::Blocked);
+        it.reason = QStringLiteral("Should I merge phase 1 from the card?");
+        const LeadPane live{true, true}, gone{false, false}, shell{true, false};
+        // No lead (unset or none): yours, as before, with nothing to explain.
+        LeadRoute r = routeQuestion(it, live);
+        QVERIFY(!r.toLead);
+        QVERIFY(r.why.isEmpty());
+        it.lead = QStringLiteral("none");
+        QVERIFY(!routeQuestion(it, live).toLead);
+        // A live agent lead: its question.
+        it.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        QVERIFY(routeQuestion(it, live).toLead);
+        // Gone, or no agent in its pane: yours, saying why.
+        r = routeQuestion(it, gone);
+        QVERIFY(!r.toLead);
+        QCOMPARE(r.why, QStringLiteral("Not asked the lead: its pane is closed"));
+        r = routeQuestion(it, shell);
+        QVERIFY(!r.toLead);
+        QCOMPARE(r.why, QStringLiteral("Not asked the lead: no agent runs in its pane"));
+        // Prompts, sandbox denials and usage limits are always yours.
+        for (const QString& reason : {QStringLiteral("waiting on a prompt in pane 3"),
+                                      QStringLiteral("sandbox denied: /etc/x"), QStringLiteral("usage limit: resets 5pm")}) {
+            it.reason = reason;
+            r = routeQuestion(it, live);
+            QVERIFY2(!r.toLead, qPrintable(reason));
+            QVERIFY(r.why.isEmpty());
+        }
+        // Not blocked: nothing to route.
+        Item running = make(QStringLiteral("qrt02"), State::Running);
+        running.lead = it.lead;
+        QVERIFY(!routeQuestion(running, live).toLead);
+    }
+
+    void lead_timeoutAndBrief() {
+        Item it = make(QStringLiteral("qto01"), State::Blocked);
+        it.reason = QStringLiteral("Which?");
+        const QDateTime asked = QDateTime::fromString(QStringLiteral("2026-12-10T10:00:00Z"), Qt::ISODate);
+        QVERIFY(leadTimeoutReason(it, asked.addSecs(3600), QStringLiteral("10m")).isEmpty());  // not asked
+        it.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        QVERIFY(leadTimeoutReason(it, asked.addSecs(599), QStringLiteral("10m")).isEmpty());
+        QCOMPARE(leadTimeoutReason(it, asked.addSecs(600), QStringLiteral("10m")),
+                 QStringLiteral("The lead didn't answer within 10m"));
+        QCOMPARE(leadTimeoutReason(it, asked.addSecs(31), QStringLiteral("30s")),
+                 QStringLiteral("The lead didn't answer within 30s"));
+        // A bad value is the default.
+        QVERIFY(leadTimeoutReason(it, asked.addSecs(300), QStringLiteral("soon")).isEmpty());
+        QCOMPARE(leadTimeoutReason(it, asked.addSecs(600), QStringLiteral("soon")),
+                 QStringLiteral("The lead didn't answer within 10m"));
+
+        it.title = QStringLiteral("Phase 2: wire it up");
+        const QString brief = leadQuestion(it, QStringLiteral("Should I merge phase 1 from the card?"));
+        for (const char* want : {"qto01", "Phase 2: wire it up", "Should I merge phase 1 from the card?",
+                                 "cortland-ctl queue answer qto01", "cortland-ctl queue escalate qto01",
+                                 "scope changes, product choices", "never merges"})
+            QVERIFY2(brief.contains(QLatin1String(want)), want);
+        QCOMPARE(overruleText(QStringLiteral(" Merge it. ")),
+                 QStringLiteral("Correction from the person, overruling the lead: Merge it."));
+    }
+
+    void panelView_aQuestionTheLeadHasIsNoCard() {
+        QJsonObject it{{"id", "qpl01"}, {"title", "Asked"}, {"state", "blocked"}, {"reason", "Which?"},
+                       {"blocked_kind", "question"}, {"lead_asked", "2026-12-10T10:00:00Z"}};
+        QJsonObject view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QVERIFY(view["needs"].toArray().isEmpty());
+        QCOMPARE(view["counts"].toObject()["blocked"].toInt(), 0);
+        QCOMPARE(view["counts"].toObject()["with_lead"].toInt(), 1);
+        QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asked the lead"));
+        // Yours once it isn't the lead's: the card, with the lead's note.
+        it.remove("lead_asked");
+        it["lead_note"] = "The lead escalated: a product choice";
+        view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QCOMPARE(view["needs"].toArray().size(), 1);
+        QCOMPARE(view["needs"].toArray().first().toObject()["lead_note"].toString(),
+                 QStringLiteral("The lead escalated: a product choice"));
+        QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asks you"));
     }
 
     void compareUrlForAPullRequest() {

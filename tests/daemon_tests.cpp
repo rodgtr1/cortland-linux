@@ -241,6 +241,9 @@ struct QueueWindow {
     // Run each pane's own command (argv from pane_split) with `env` and its
     // CORTLAND_PANE_ID, rather than a sleep: fake workers and reviewers.
     bool runCommands = false;
+    // Spawn them as command panes (argv in their metadata), as Cortland
+    // starts an agent: busy, so mail is typed into them.
+    bool commandPanes = false;
     QStringList env;
     QObject context;  // gone with it, so is the connection
 
@@ -253,10 +256,12 @@ struct QueueWindow {
                                  const QString paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
                                  auto pty = std::make_unique<DaemonPty>();
                                  pty->setWindowToken(win.windowToken());
-                                 pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId},
-                                                                   {QStringLiteral("cwd"), cwd}});
                                  QStringList argv;
                                  for (const QJsonValue& v : req.value(QStringLiteral("command")).toArray()) argv << v.toString();
+                                 QJsonObject meta{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), cwd}};
+                                 if (commandPanes && runCommands && !argv.isEmpty())
+                                     meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+                                 pty->setSpawnMetadata(meta);
                                  if (runCommands && !argv.isEmpty())
                                      pty->start(argv.first(), argv.mid(1), cwd,
                                                 env + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + paneId}, 80, 24, 0, 0);
@@ -508,6 +513,119 @@ struct ReviewRig {
         for (const QJsonObject& s : q.splits())
             if (QJsonDocument(s.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh")) out << s;
         return out;
+    }
+};
+
+// The lead (docs/queue.md, "The lead"): a planning agent's pane (lead.sh,
+// an agent by OSC 666) adds the item from plan.md, so it leads it; each
+// question typed into its pane is logged to lead-got, and once the test
+// writes lead-reply ("answer" or "escalate", then the text) it replies with
+// cortland-ctl (an escalation through the sandbox socket, which a lead's own
+// pane may use too). With lead-die it ends right after adding. The worker
+// (worker.sh) first tries to answer its own item, then asks (worker-mode:
+// a question, "prompt", or "sandbox" for a denial) and logs what it's sent to
+// worker-got. The test sets q.rig.ipc (wire) before ready().
+struct LeadRig {
+    QueueTabRig q;
+    QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+    QString leadPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QList<QJsonObject> events;  // the window's queue events
+    std::vector<std::unique_ptr<DaemonPty>> panes;
+    QStringList env() const {
+        return {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("CTL=") + ctl,
+                QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(q.rig.ctrl),
+                QStringLiteral("PATH=/usr/bin:/bin")};
+    }
+    bool ready(const QByteArray& config) {
+        if (!QFileInfo(ctl).isExecutable()) return false;
+        if (!q.ready("review = \"off\"\n" + config)) return false;
+        q.window->runCommands = true;
+        q.window->commandPanes = true;
+        q.window->env = env();
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [this](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue")) events << e;
+        });
+        q.rig.write(QStringLiteral("worker.sh"),
+                    "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                    "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                    "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                    "\"$CTL\" queue answer \"$id\" 'From the worker.' >\"$d/worker-answer.out\" 2>&1\n"
+                    "case \"$(cat \"$d/worker-mode\" 2>/dev/null)\" in\n"
+                    "  prompt) echo 'Allow this? 1. Yes 2. No'; printf '\\033]666;vte.ext.cortland.agent=ready\\033\\\\' ;;\n"
+                    "  sandbox) \"$CTL\" ask 'sandbox denied: /usr/x is a read-only file system' >/dev/null ;;\n"
+                    "  *) \"$CTL\" ask \"Should $id merge phase 1 from the card?\" >/dev/null ;;\n"
+                    "esac\n"
+                    "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/worker-got\"; done\n");
+        q.rig.write(QStringLiteral("lead.sh"),
+                    "d=$(dirname \"$0\")\n"
+                    "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                    "sleep 0.5\n"
+                    "\"$CTL\" queue add --file \"$d/plan.md\" >\"$d/add.out\" 2>&1\n"
+                    "[ -e \"$d/lead-die\" ] && exit 0\n"
+                    "while IFS= read -r line; do\n"
+                    "  printf '%s\\n' \"$line\" >>\"$d/lead-got\"\n"
+                    "  case \"$line\" in *'kind=\"question\"'*)\n"
+                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2)\n"
+                    "    ( while [ ! -e \"$d/lead-reply\" ]; do sleep 0.1; done\n"
+                    "      verb=$(head -1 \"$d/lead-reply\"); text=$(tail -n +2 \"$d/lead-reply\")\n"
+                    "      sock=$CORTLAND_SOCKET_PATH; [ \"$verb\" = escalate ] && sock=$SANDBOX_SOCK\n"
+                    "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue \"$verb\" \"$id\" \"$text\" >\"$d/lead.out\" 2>&1 ) & ;;\n"
+                    "  esac\n"
+                    "done\n");
+        q.rig.write(QStringLiteral("plan.md"),
+                    "---\ntitle: Phase 2\nworker: bash " + q.rig.dir.filePath(QStringLiteral("worker.sh")).toUtf8() +
+                        "\ndone_when: The worker asks and gets its answer.\n---\nDo phase 2.\n");
+        return true;
+    }
+    // A pane of the window running `script` (bash), as cortlandd sees it.
+    QString pane(const QString& script, const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces)) {
+        auto pty = std::make_unique<DaemonPty>();
+        pty->setWindowToken(q.win.windowToken());
+        // A command pane (argv), as a pane an agent was started in.
+        pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), id}, {QStringLiteral("cwd"), q.root},
+                                          {QStringLiteral("argv"), QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}}});
+        if (!pty->start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, q.root,
+                        env() + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + id}, 80, 24, 0, 0))
+            return {};
+        panes.push_back(std::move(pty));
+        return id;
+    }
+    // The lead's pane adds plan.md; its item, once it's there.
+    QString startLead() {
+        if (pane(QStringLiteral("exec bash ") + q.rig.dir.filePath(QStringLiteral("lead.sh")), leadPane).isEmpty()) return {};
+        QString id;
+        QTest::qWaitFor([&] {
+            const QList<queue::Item> items = queue::loadItems(q.qdir);
+            if (!items.isEmpty()) id = items.first().id;
+            return !id.isEmpty();
+        }, 10000);
+        return id;
+    }
+    bool run(const QString& id) {
+        const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                             {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        return ready.value(QStringLiteral("ok")).toBool() && q.start().value(QStringLiteral("ok")).toBool();
+    }
+    std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
+    QJsonObject show(const QString& id) {
+        return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), id},
+                          {QStringLiteral("cwd"), q.root}})
+            .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+    }
+    QString taskFile(const QString& id) {
+        const auto it = item(id);
+        QFile f(QDir(taskboard::tasksDir(q.root, q.root)).filePath((it ? it->task : QString()) + QStringLiteral(".md")));
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    }
+    // A needs-you event for `id`, of `kind` when given.
+    bool needsYou(const QString& id, const QString& kind = {}) const {
+        for (const QJsonObject& ev : events) {
+            const QJsonObject n = ev.value(QStringLiteral("needs")).toObject();
+            if (n.value(QStringLiteral("id")).toString() == id &&
+                (kind.isEmpty() || n.value(QStringLiteral("kind")).toString() == kind))
+                return true;
+        }
+        return false;
     }
 };
 
@@ -4971,6 +5089,192 @@ private slots:
     // After a restart: a review started before this cortlandd, whose reviewer
     // is gone, is yours ("the reviewer stopped"), not "reviewing" forever. One
     // started since is left alone.
+    // --- the lead (docs/queue.md, "The lead") --------------------------------------------
+
+    // The planning agent's pane that adds an item leads it. Its worker's
+    // question goes to that pane first (not to you: no needs-you event), and
+    // the item says it asked the lead. Only the lead's pane answers: not the
+    // worker's, not a pane-less caller, not another pane (on the control
+    // socket or the sandbox one). The lead's answer reaches the worker, runs
+    // the item again, and is logged in its task file and its answers; your
+    // overrule goes to the worker as a correction, and is logged too.
+    void queueQuestionGoesToTheLeadFirst() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString id = r.startLead();
+        QVERIFY2(!id.isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
+        QCOMPARE(r.item(id)->lead, r.leadPane);
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QCOMPARE(r.show(id).value(QStringLiteral("lead_asked")).toString(), r.item(id)->leadAsked);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead-got")).contains("</cortland>"), 5000);
+        const QByteArray got = r.q.rig.read(QStringLiteral("lead-got"));
+        QVERIFY2(got.contains("kind=\"question\"") && got.contains(QStringLiteral("queue=\"%1\"").arg(id).toUtf8()) &&
+                     got.contains("cortland-ctl queue answer " + id.toUtf8()) && got.contains("Phase 2") &&
+                     got.contains("merge phase 1 from the card?"),
+                 got.constData());
+        QVERIFY(!r.needsYou(id));
+
+        // Not from the worker's pane, nor from no pane, nor from a stranger's.
+        QVERIFY2(r.q.rig.read(QStringLiteral("worker-answer.out")).contains("Only " + id.toUtf8() + "'s lead"),
+                 r.q.rig.read(QStringLiteral("worker-answer.out")).constData());
+        const QJsonObject outside = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_answer")},
+                                                 {QStringLiteral("id"), id},
+                                                 {QStringLiteral("text"), QStringLiteral("Yes.")}});
+        QVERIFY(!outside.value(QStringLiteral("ok")).toBool());
+        r.pane(QStringLiteral("d=%1; \"$CTL\" queue answer %2 'Stranger.' >$d/stranger.out 2>&1; "
+                              "CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" queue escalate %2 'Stranger.' "
+                              ">$d/stranger-sandbox.out 2>&1; sleep 60")
+                   .arg(r.q.rig.dir.path(), id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("stranger.out")).contains("Only " + id.toUtf8() + "'s lead"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("stranger-sandbox.out")).contains("Only " + id.toUtf8() + "'s lead"), 5000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+
+        r.q.rig.write(QStringLiteral("lead-reply"), "answer\nNo: the queue never merges; your branch stacks on phase 1's.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("the queue never merges"),
+                                  (r.q.rig.read(QStringLiteral("lead.out")) + " | " + r.q.rig.read(QStringLiteral("worker-got"))).constData(),
+                                  10000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("worker-got")).contains("from=\"lead\""), r.q.rig.read(QStringLiteral("worker-got")).constData());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        QVERIFY(!r.needsYou(id));
+        QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("lead"));
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("answer"));
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("text")).toString(),
+                 QStringLiteral("No: the queue never merges; your branch stacks on phase 1's."));
+        QVERIFY(answers.first().toObject().value(QStringLiteral("question")).toString().contains(QStringLiteral("merge phase 1")));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("the queue never merges")), 5000);
+        QVERIFY(r.taskFile(id).contains(QStringLiteral("(answer)")));
+
+        // Your overrule: a correction to the worker.
+        const QJsonObject again = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_overrule")},
+                                               {QStringLiteral("id"), id},
+                                               {QStringLiteral("text"), QStringLiteral("Merge it yourself first.")},
+                                               {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(again.value(QStringLiteral("ok")).toBool(), qPrintable(again.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got"))
+                                     .contains("Correction from the person, overruling the lead: Merge it yourself first."),
+                                 10000);
+        answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 2);
+        QCOMPARE(answers.last().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("overrule"));
+        QCOMPARE(answers.last().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("(overrule)")), 5000);
+    }
+
+    // The lead escalates (from its own pane, here through the sandbox socket):
+    // the question is yours, a needs-you event, with its note on the item.
+    void queueLeadEscalatesToYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\nA product choice: which layout ships.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        const auto it = r.item(id);
+        QCOMPARE(it->state, queue::State::Blocked);
+        QVERIFY(it->leadAsked.isEmpty());
+        QCOMPARE(it->leadNote, QStringLiteral("The lead escalated: A product choice: which layout ships."));
+        const QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("escalate"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("(escalate)")), 5000);
+        // Yours now: the lead can't answer it any more.
+        QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("from=\"lead\""));
+    }
+
+    // A lead that doesn't answer within lead_timeout: the question is yours.
+    void queueLeadTimeoutComesToYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("lead_timeout = \"2s\"\n"));
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        QVERIFY(!r.needsYou(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 15000);
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("The lead didn't answer within 2s"));
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        // Too late for the lead.
+        r.q.rig.write(QStringLiteral("lead-reply"), "answer\nLate.");
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("the person's now"), 5000);
+    }
+
+    // The lead's pane closed (here right after it added the item): its
+    // worker's question is yours, saying why. With no lead (added by you)
+    // it's yours as before, with nothing to say.
+    void queueDeadOrNoLeadMeansYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-die"), "");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QCOMPARE(r.item(id)->lead, r.leadPane);
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("Not asked the lead: its pane is closed"));
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+
+        // Added by you (no agent's pane): no lead.
+        const QJsonObject added = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                               {QStringLiteral("cwd"), r.q.root},
+                                               {QStringLiteral("text"), QString::fromUtf8(r.q.rig.read(QStringLiteral("plan.md")))}});
+        QVERIFY2(added.value(QStringLiteral("ok")).toBool(), qPrintable(added.value(QStringLiteral("error")).toString()));
+        const QString mine = added.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString();
+        QVERIFY(r.item(mine)->lead.isEmpty());
+        QVERIFY(!added.value(QStringLiteral("result")).toObject().contains(QStringLiteral("lead")));
+        QVERIFY(r.run(mine));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(mine, QStringLiteral("question")), 20000);
+        QVERIFY(r.item(mine)->leadNote.isEmpty());
+        // lead: none in the front matter, and a lead named in it.
+        const QByteArray plan = r.q.rig.read(QStringLiteral("plan.md"));
+        QByteArray none = plan;
+        none.replace("title: Phase 2\n", "title: Phase 2\nlead: none\n");
+        const QJsonObject opted = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                               {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("text"), QString::fromUtf8(none)}});
+        QVERIFY(opted.value(QStringLiteral("ok")).toBool());
+        QVERIFY(queue::leadOf(*r.item(opted.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString())).isEmpty());
+        QByteArray named = plan;
+        named.replace("title: Phase 2\n", "title: Phase 2\nlead: no-such-pane\n");
+        const QJsonObject bad = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                             {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("text"), QString::fromUtf8(named)}});
+        QVERIFY(!bad.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(bad.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("lead: no-such-pane")),
+                 qPrintable(bad.value(QStringLiteral("error")).toString()));
+    }
+
+    // Prompts and sandbox denials never go to the lead, live as it is.
+    void queuePromptsAndDenialsSkipTheLead() {
+        for (const QByteArray mode : {QByteArray("prompt"), QByteArray("sandbox")}) {
+            LeadRig r;
+            if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(r.q.rig);
+            QVERIFY(r.ready(""));
+            r.q.rig.write(QStringLiteral("worker-mode"), mode);
+            const QString id = r.startLead();
+            QVERIFY(!id.isEmpty());
+            QVERIFY(r.run(id));
+            QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QString::fromUtf8(mode)), 20000);
+            QVERIFY(r.item(id)->leadAsked.isEmpty());
+            QVERIFY(r.item(id)->leadNote.isEmpty());
+            QTest::qWait(300);
+            QVERIFY2(!r.q.rig.read(QStringLiteral("lead-got")).contains("kind=\"question\""),
+                     r.q.rig.read(QStringLiteral("lead-got")).constData());
+        }
+    }
+
     void queueReviewFromBeforeARestartIsYours() {
         QueueTabRig q;
         wire(q.rig);

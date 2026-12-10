@@ -42,9 +42,11 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"), QStringLiteral("accepted_by"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("lead"),
+    QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
 };
-const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed")};
+const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
+                                QStringLiteral("lead")};
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
@@ -268,6 +270,9 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_head")) it.reviewHead = v;
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
     else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
+    else if (key == QLatin1String("lead")) it.lead = v;
+    else if (key == QLatin1String("lead_asked")) it.leadAsked = v;
+    else if (key == QLatin1String("lead_note")) it.leadNote = v;
     return true;
 }
 
@@ -313,6 +318,9 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_head")) return formatString(it.reviewHead);
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
     if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
+    if (key == QLatin1String("lead")) return formatString(it.lead);
+    if (key == QLatin1String("lead_asked")) return formatString(it.leadAsked);
+    if (key == QLatin1String("lead_note")) return formatString(it.leadNote);
     return {};
 }
 
@@ -481,10 +489,20 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.reviewHead.clear();
         it.reviewTree.clear();
         it.acceptedBy.clear();
+        it.leadAsked.clear();
+        it.leadNote.clear();
         break;
-    case Event::Ask: it.reason = reason; break;
+    case Event::Ask:
+        it.reason = reason;
+        it.leadAsked.clear();
+        it.leadNote.clear();
+        break;
     case Event::Answer:
-    case Event::Start: it.reason.clear(); break;
+    case Event::Start:
+        it.reason.clear();
+        it.leadAsked.clear();
+        it.leadNote.clear();
+        break;
     case Event::Exit: it.reason = reason.isEmpty() ? QStringLiteral("worker exited") : reason; break;
     case Event::Timeout: it.reason = reason.isEmpty() ? QStringLiteral("timed out") : reason; break;
     case Event::DependencyChanged: it.reason = reason.isEmpty() ? QStringLiteral("base changed") : reason; break;
@@ -548,6 +566,7 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
         if (f.key == QLatin1String("title")) st.title = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("items")) st.items = listOf(valueOf(f.raw));
         else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("lead")) st.lead = unquote(valueOf(f.raw));
     }
     return st;
 }
@@ -557,12 +576,14 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("title")) return formatString(s.title);
         if (k == QLatin1String("items")) return formatList(s.items);
         if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
+        if (k == QLatin1String("lead")) return formatString(s.lead);
         return QString();
     };
     auto normalize = [&](const QString& k, const QString& raw) {
         Stack tmp;
         if (k == QLatin1String("title")) tmp.title = unquote(valueOf(raw));
         else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
+        else if (k == QLatin1String("lead")) tmp.lead = unquote(valueOf(raw));
         else tmp.items = listOf(valueOf(raw));
         return current(tmp, k);
     };
@@ -614,6 +635,7 @@ std::optional<ParsedStack> parseStackPlan(const QString& text, const std::functi
     out.stack.id = newStackId(isTaken, random);
     made << out.stack.id;
     out.stack.title = plan->title;
+    out.stack.lead = plan->lead;  // and every phase's, from the plan's fields
     out.stack.body = trimBlankLines(preamble);
 
     // Every phase starts from the plan's fields, less what's the plan's own.
@@ -1061,6 +1083,11 @@ QJsonObject toJson(const Item& it, bool body) {
     put("verdict_text", it.verdictText);
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
     put("accepted_by", it.acceptedBy);
+    put("lead", leadOf(it));
+    if (it.state == State::Blocked) {
+        put("lead_asked", it.leadAsked);
+        put("lead_note", it.leadNote);
+    }
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
     return o;
@@ -1536,6 +1563,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (kind == QLatin1String("prompt")) return QStringLiteral("Blocked · at a prompt");
             if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
             if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
+            if (!str(o, "lead_asked").isEmpty()) return QStringLiteral("Blocked · asked the lead");
             return QStringLiteral("Blocked · asks you");
         }
         if (st == QLatin1String("stale")) return QStringLiteral("Stale · base changed");
@@ -1576,7 +1604,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
-                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0}};
+                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0},
+                       {QStringLiteral("with_lead"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
@@ -1595,6 +1624,11 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                                          : str(o, "waiting").isEmpty()))
             counts[QStringLiteral("startable")] = counts.value(QStringLiteral("startable")).toInt() + 1;
         if (r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) continue;
+        // A question the lead has: not yours (yet), so no card.
+        if (r == QLatin1String("blocked") && !str(o, "lead_asked").isEmpty()) {
+            counts[QStringLiteral("with_lead")] = counts.value(QStringLiteral("with_lead")).toInt() + 1;
+            continue;
+        }
         counts[r] = counts.value(r).toInt() + 1;
         QJsonObject card = station(id);
         card[QStringLiteral("kind")] = capitalized(r);
@@ -1623,6 +1657,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             meta = parts.join(QStringLiteral(" · "));
         } else {
             meta = str(o, "reason");
+            // Why it's yours and not the lead's: its escalation, or why it wasn't asked.
+            if (!str(o, "lead_note").isEmpty()) card[QStringLiteral("lead_note")] = str(o, "lead_note");
             if (meta.isEmpty() && r == QLatin1String("stale")) meta = QStringLiteral("Its base changed: retry or drop it.");
         }
         card[QStringLiteral("meta")] = meta;
@@ -1813,6 +1849,45 @@ QString sandboxDenialLine(const QString& screen) {
                        "^bwrap: )"),
         QRegularExpression::CaseInsensitiveOption);
     return lastMatchingLine(screen, re);
+}
+
+// ---- The lead ----
+
+QString leadOf(const Item& it) {
+    const QString l = it.lead.trimmed();
+    return l.compare(QLatin1String(kNoLead), Qt::CaseInsensitive) == 0 ? QString() : l;
+}
+
+LeadRoute routeQuestion(const Item& it, const LeadPane& lead) {
+    if (blockedKind(it) != QLatin1String("question") || leadOf(it).isEmpty()) return {};
+    if (!lead.live) return {false, QStringLiteral("Not asked the lead: its pane is closed")};
+    if (!lead.agent) return {false, QStringLiteral("Not asked the lead: no agent runs in its pane")};
+    return {true, {}};
+}
+
+QString leadTimeoutReason(const Item& it, const QDateTime& now, const QString& timeout) {
+    if (it.state != State::Blocked || it.leadAsked.isEmpty()) return {};
+    const auto parsed = durationSeconds(timeout);
+    const qint64 limit = parsed && *parsed > 0 ? *parsed : 600;
+    const QDateTime asked = QDateTime::fromString(it.leadAsked, Qt::ISODate);
+    if (!asked.isValid() || asked.secsTo(now) < limit) return {};
+    return QStringLiteral("The lead didn't answer within %1")
+        .arg(parsed && *parsed > 0 ? timeout.trimmed() : QStringLiteral("10m"));
+}
+
+QString leadQuestion(const Item& it, const QString& question) {
+    return QStringLiteral(
+               "%1's worker asks (queue item %1, \"%2\"; you added it, so you're its lead):\n\n%3\n\n"
+               "Answer what your plan and what you know of the work settle: cortland-ctl queue answer %1 "
+               "\"<answer>\" (it goes to the worker, and the person sees it on the item). Escalate scope changes, "
+               "product choices and anything the plan doesn't settle: cortland-ctl queue escalate %1 \"<why>\" "
+               "(the question goes to the person, with your note). Don't answer from a guess. The queue never "
+               "merges: earlier phases of a stack are on the branch this one stacks on.")
+        .arg(it.id, it.title, question.trimmed());
+}
+
+QString overruleText(const QString& correction) {
+    return QStringLiteral("Correction from the person, overruling the lead: %1").arg(correction.trimmed());
 }
 
 bool agentMay(const QString& action) {

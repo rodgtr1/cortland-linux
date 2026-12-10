@@ -65,6 +65,8 @@ Rectangle {
             feedback.text = ""
             drawer.prefilledFor = ""
             answer.text = ""
+            overruleText.text = ""
+            drawer.overruling = false
             allowPath.text = ""
             drawer.showOutput = false
             drawer.confirmDrop = false
@@ -85,6 +87,16 @@ Rectangle {
     }
     onItChanged: prefill()
     readonly property var reviews: d.reviews || []
+    // The lead's answers to the worker's questions, its escalations, and your
+    // overrules (queue_show's answers), oldest first; the last lead answer can
+    // be overruled.
+    readonly property var answers: (d.answers || []).filter(a => a.kind !== "fallback")
+    readonly property int lastLeadAnswer: {
+        for (let i = answers.length - 1; i >= 0; --i)
+            if (answers[i].kind === "answer") return i
+        return -1
+    }
+    property bool overruling: false
 
     function afterOf() {
         const ids = it.after || []
@@ -299,10 +311,31 @@ Rectangle {
                         text: drawer.blockedKind === "prompt" ? qsTr("The worker waits at a prompt in its pane")
                               : drawer.blockedKind === "limit" ? qsTr("The worker hit a usage limit")
                               : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
-                                                                 : qsTr("The worker asks")
+                              : drawer.it.lead_asked ? qsTr("The worker asks · asked the lead")
+                                                     : qsTr("The worker asks")
                         color: drawer.v.cBlocked
                         font.pixelSize: drawer.v.px(12)
                         font.weight: Font.DemiBold
+                    }
+                    // Why the question is yours and not the lead's: its
+                    // escalation note, or why it wasn't asked or didn't answer.
+                    Text {
+                        objectName: "queueLeadNote"
+                        visible: (drawer.it.lead_note || "").length > 0
+                        width: parent.width
+                        text: drawer.it.lead_note || ""
+                        color: drawer.v.cSub
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: drawer.v.px(12)
+                        font.italic: true
+                    }
+                    Text {
+                        visible: !!drawer.it.lead_asked
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("The stack's lead (the agent that planned it) has the question: it answers what the plan settles and hands you the rest. You can answer first.")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
                     }
                     // A question (or a denial the worker asked about): the
                     // whole of it, rendered (queue_show's question; the reason
@@ -433,6 +466,91 @@ Rectangle {
                             if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
                             drawer.v.qmMessage(drawer.it.pane, text, () => { answer.text = "" })
                         }
+                    }
+                }
+            }
+
+            // The lead's answers (docs/queue.md, "The lead"): what it decided
+            // for the worker, so you read decisions instead of relaying them,
+            // and can overrule the last one.
+            Column {
+                objectName: "queueLeadAnswers"
+                visible: drawer.answers.length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("The lead's answers") }
+                Repeater {
+                    model: drawer.answers
+                    delegate: Column {
+                        required property var modelData
+                        required property int index
+                        width: parent.width
+                        spacing: drawer.v.px(4)
+                        Text {
+                            objectName: "queueLeadAnswer"
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: modelData.kind === "answer" ? qsTr("Answered by lead: %1").arg(modelData.text)
+                                  : modelData.kind === "escalate" ? qsTr("Escalated by lead: %1").arg(modelData.text)
+                                  : modelData.kind === "overrule" ? qsTr("Overruled by you: %1").arg(modelData.text)
+                                                                  : modelData.text
+                            color: drawer.v.cText
+                            font.pixelSize: drawer.v.px(13)
+                            font.weight: modelData.kind === "overrule" ? Font.DemiBold : Font.Normal
+                        }
+                        Text {
+                            visible: (modelData.question || "").length > 0
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                            text: qsTr("Asked: %1").arg((modelData.question || "").trim())
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(11)
+                        }
+                    }
+                }
+                QueueButton {
+                    objectName: "queueOverrule"
+                    visible: drawer.lastLeadAnswer >= 0 && !drawer.overruling
+                    qv: drawer.v
+                    text: qsTr("Overrule…")
+                    onClicked: { drawer.overruling = true; Qt.callLater(() => overruleText.forceActiveFocus()) }
+                }
+                ThemedTextArea {
+                    id: overruleText
+                    objectName: "queueOverruleText"
+                    visible: drawer.overruling
+                    width: parent.width
+                    implicitHeight: drawer.v.px(64)
+                    radius: 8
+                    placeholderText: qsTr("Your correction: the worker gets it as overruling the lead…")
+                }
+                Flow {
+                    visible: drawer.overruling
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    QueueButton {
+                        objectName: "queueSendOverrule"
+                        qv: drawer.v
+                        text: qsTr("Send correction")
+                        primary: true
+                        onClicked: {
+                            const text = overruleText.text.trim()
+                            if (!text) { overruleText.forceActiveFocus(); return }
+                            drawer.v.act("queue_overrule", drawer.it.id, { text: text }, () => {
+                                overruleText.text = ""
+                                drawer.overruling = false
+                                drawer.v.say(qsTr("Sent to the worker as a correction."), false)
+                            })
+                        }
+                    }
+                    QueueButton {
+                        qv: drawer.v
+                        text: qsTr("Cancel")
+                        onClicked: { overruleText.text = ""; drawer.overruling = false }
                     }
                 }
             }

@@ -37,6 +37,7 @@ timeout: 2h             # phase 4
 budget_usd: 10          # phase 4
 review_by: claude --model sonnet   # optional: who reviews it (The reviewer)
 review: suggest         # optional: suggest | send_back | accept | off
+lead: none              # optional: who answers its worker's questions (The lead)
 ---
 <the spec, verbatim: what to build, files it may touch, what not to touch,
 how to tell it's done, what to do if stuck>
@@ -401,6 +402,54 @@ mustn't change anything. While it works, the item stays in `review` and says
   accepted" (or "agent reviewing…") with the sign-off under it; the review
   box shows the same; the drawer's Agent review lists every verdict.
 
+## The lead
+
+The agent that planned a stack knows what was decided and why; a fresh
+worker doesn't, and neither does the reviewer (on purpose: it reads the diff
+with fresh eyes). So the planning agent is the stack's **lead**: its worker's
+questions go to it first, and you read its decisions instead of relaying
+them. Two roles, kept apart: the lead knows the intent and answers
+questions; the reviewer checks the work.
+
+- **Who leads:** `queue add` from an agent's pane makes that pane the lead of
+  what it adds: the stack file and each item get `lead: <pane id>`. A plan's
+  front matter `lead:` overrides it (a pane id or anything `pane` commands
+  take: a name, a short id, a worker id), and `lead: none` opts out. Items
+  you add (no agent in the pane, or a file dropped in the folder) have no
+  lead. A fix item has its owner's lead, whoever adds it (its worker, its
+  reviewer). From a sandboxed pane, `lead:` may only name that pane or none.
+- **What goes to it:** a worker's question (`cortland-ctl ask`), when the
+  item has a lead whose pane is open and runs an agent. It's typed into the
+  lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
+  with the item, the spec's title, the whole question, and how to reply. The
+  item is blocked and says "Blocked · asked the lead": no Needs you card, no
+  notification (you can still answer it from the drawer first). Prompts in
+  the worker's pane, sandbox denials ("sandbox denied: …" questions too) and
+  usage limits are always yours.
+- **Its reply,** from the lead's own pane only (the item's recorded lead; its
+  sandbox socket too), never the worker's or another pane's:
+  - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
+    goes to the worker as the drawer's answer box sends it (`from="lead"`),
+    and the item runs again.
+  - `cortland-ctl queue escalate <id> "<why>"`: scope changes, product
+    choices and anything the plan doesn't settle. The question is yours (a
+    Needs you card and notification, as before), with "The lead escalated:
+    <why>" above it.
+- **Falls back to you** with the reason above the question when the lead's
+  pane is closed or runs no agent ("Not asked the lead: its pane is
+  closed"), when its pane closes before it answers, or when it doesn't answer
+  within `[queue] lead_timeout` (default `10m`: "The lead didn't answer within
+  10m"). Once it's yours the lead can't answer it any more.
+- **Logged and shown:** every answer, escalation and fallback goes in the
+  task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
+  show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the
+  file over (the task file keeps them). The drawer lists them, "Answered by
+  lead: …" with what was asked, and **Overrule…** sends your correction to the
+  worker as "Correction from the person, overruling the lead: …"
+  (`queue_overrule`, or `cortland-ctl queue overrule <id> "<correction>"`),
+  logged in both too. The item keeps `lead`, and while it's blocked
+  `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
+
 ## cortland-ctl
 
 ```
@@ -417,6 +466,9 @@ cortland-ctl queue drop <id|stack> [--remove-worktree]
 cortland-ctl queue start | stop | status
 cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
                                            # the item's reviewer only, from its pane
+cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
+cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
+cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
 ```
 
 The protocol actions (`queue_add`, `queue_list`, …) go into `docs/protocol.md`
