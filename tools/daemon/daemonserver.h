@@ -455,6 +455,12 @@ private:
     // verdict).
     void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
                        const QString& reason = {});
+    // Stack ready (docs/queue.md): the branch for one PR of `stack` once every
+    // phase is accepted, else empty; and, after an accept or drop, the needs
+    // event {kind: "stack_ready", …} when that branch is new (it wasn't ready
+    // before, or a fix moved it) and you haven't dismissed it.
+    QString queueStackReadyBranch(const QString& root, const QString& stack);
+    void queueStackReadyCheck(const QString& root, const QString& stack, const QString& branchBefore);
     // A worker's turn ended without a report: a usage limit pauses the
     // runner, a sandbox denial blocks the item (never silent).
     void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);

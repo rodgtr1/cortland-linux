@@ -1770,6 +1770,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_retry"), QStringLiteral("queue_drop"),      QStringLiteral("queue_start"),
         QStringLiteral("queue_stop"),  QStringLiteral("queue_status"),    QStringLiteral("queue_order"),
         QStringLiteral("queue_template"), QStringLiteral("queue_allow"),    QStringLiteral("queue_verdict"),
+        QStringLiteral("queue_stack_dismiss"), QStringLiteral("queue_stack_diff"), QStringLiteral("queue_stack_pr"),
     };
     if (kQueueActions.contains(action)) {
         handleQueue(conn, action, req, callerPaneId, callerSession);

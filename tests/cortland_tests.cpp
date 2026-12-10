@@ -115,13 +115,15 @@ public:
     static inline bool s_hasChecks = true;  // the repository has checks
     static inline int s_checksFileCalls = 0;  // checksFile() (Set up checks)
     static inline bool s_requestOk = false;  // requests succeed (else fail with "fake")
+    static inline QVariantMap s_result;      // what a request that succeeds answers
+    static inline bool s_gh = false;         // queue_status's gh
 
     using QObject::QObject;
     QString root() const { return QStringLiteral("/tmp/fake-queue-repo"); }
     QString repoName() const { return QStringLiteral("fake"); }
     QString defaultBranch() const { return QStringLiteral("main"); }
     QVariantMap view() const { return s_view; }
-    QVariantMap status() const { return {{"running", false}, {"has_checks", s_hasChecks}}; }
+    QVariantMap status() const { return {{"running", false}, {"has_checks", s_hasChecks}, {"gh", s_gh}}; }
     QStringList errors() const { return {}; }
     QString error() const { return {}; }
     bool loading() const { return false; }
@@ -133,7 +135,8 @@ public:
         s_requests << request;
         QJSValue cb = callback;
         if (cb.isCallable())
-            cb.call({QJSValue(s_requestOk), s_requestOk ? QJSValue() : QJSValue(QStringLiteral("fake"))});
+            cb.call({QJSValue(s_requestOk), s_requestOk ? qjsEngine(this)->toScriptValue(s_result)
+                                                        : QJSValue(QStringLiteral("fake"))});
     }
     Q_INVOKABLE void message(const QString&, const QString&, const QJSValue& = QJSValue()) {}
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& = QJSValue()) { s_order = ids; }
@@ -148,8 +151,17 @@ private:
     bool m_active = false;
 };
 
+// The window's `desktop` for the queue panel: what it copied.
+class FakeDesktop : public QObject {
+    Q_OBJECT
+public:
+    QStringList copied;
+    Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+};
+
 // The queue panel in a window, over a stack of three with phase 3 running.
 struct QueueHarness {
+    FakeDesktop desktop;
     QTemporaryDir themeDir;
     Theme theme{themeDir.path()};
     QQmlPropertyMap config;
@@ -187,6 +199,7 @@ struct QueueHarness {
         FakeQueueModel::s_requests.clear();
         FakeQueueModel::s_checksFileCalls = 0;
         FakeQueueModel::s_requestOk = false;
+        FakeQueueModel::s_result.clear();
         FakeQueueModel::s_order.clear();
         config.insert("fontFamily", QString());
         config.insert("sidebarTextScale", 1.0);
@@ -194,6 +207,7 @@ struct QueueHarness {
         config.insert("queueMaxRunning", 2);
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("desktop", &desktop);
         window.setResizeMode(QQuickView::SizeRootObjectToView);
         window.resize(width, 700);
         if (inPane) {
@@ -7432,6 +7446,87 @@ private slots:
         const QVariantMap failing{{"checks", "fail"}};
         QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, failing));
         QVERIFY(line.toString().isEmpty());
+    }
+
+    // Stack ready: one card for the stack's PR, first in Needs you, listing
+    // each phase's sign-off and who accepted it, the fix items with their
+    // state (an open one flagged), the branch onto its base; Copy branch,
+    // Open diff (the whole stack, in the checkout cortlandd names), Open PR
+    // (only with gh: the page cortlandd names, in the browser) and Dismiss.
+    void queueStackReadyCard() {
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("https", &catcher, "open");
+        auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        const QVariantList phases{
+            QVariantMap{{"id", "qa"}, {"label", "1 · tokens"}, {"verdict_label", "accepted"},
+                        {"verdict_text", "Tokens covered, tests pass."}, {"accepted_by", "agent"}, {"evidence", 2}},
+            QVariantMap{{"id", "qb"}, {"label", "2 · grammar"}, {"accepted_by", "you"}}};
+        const QVariantList fixes{
+            QVariantMap{{"id", "qf"}, {"title", "Cover the empty case"}, {"state", "draft"}, {"fix_of", "qb"},
+                        {"from_review", true}, {"open", true}},
+            QVariantMap{{"id", "qg"}, {"title", "Rename lexer"}, {"state", "done"}, {"fix_of", "qa"},
+                        {"from_review", false}, {"open", false}}};
+        const QVariantMap ready{{"branch", "queue/qb-grammar"}, {"base", "main"}, {"behind_text", "behind main by 3"},
+                                {"diff", "+120 −14"}, {"phases", phases}, {"fixes", fixes}, {"open_fixes", 1}};
+        const QVariantMap card{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"}, {"role", "stack_ready"},
+                               {"kind", "Stack ready"}, {"where", "one PR onto main"},
+                               {"meta", "2 phases accepted · 2 fixes (1 open)"}, {"ready", ready}};
+        FakeQueueModel::s_needs = {card};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+
+        for (const bool gh : {false, true}) {
+            FakeQueueModel::s_gh = gh;
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QQuickItem* section = h.find("queueStackReady:sstak");
+            QVERIFY(section && section->isVisible());
+            QCOMPARE(h.find("queueStackBranch:sstak")->property("text").toString(), QString("queue/qb-grammar"));
+            QCOMPARE(h.find("queueStackBase:sstak")->property("text").toString(),
+                     QString("onto main · behind main by 3 · +120 −14"));
+            QCOMPARE(h.find("queueStackPhase:qa")->property("text").toString(),
+                     QString("1 · tokens · review: accepted · accepted by agent · 2 evidence files"));
+            QCOMPARE(h.find("queueStackSignoff:qa")->property("text").toString(), QString("Tokens covered, tests pass."));
+            QCOMPARE(h.find("queueStackPhase:qb")->property("text").toString(), QString("2 · grammar · accepted by you"));
+            QVERIFY(!h.find("queueStackSignoff:qb")->isVisible());
+            QQuickItem* open = h.find("queueStackFix:qf");
+            QCOMPARE(open->property("text").toString(),
+                     QString("Fix: Cover the empty case · draft, not on this branch yet · from the review"));
+            QCOMPARE(open->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
+            QCOMPARE(h.find("queueStackFix:qg")->property("text").toString(), QString("Fix: Rename lexer · done"));
+            QVERIFY(h.findText("Parser"));
+            QCOMPARE(h.find("queueStackPr:sstak")->isVisible(), gh);
+            // No Accept, Send back or Diff of an item's on it.
+            QVERIFY(!h.findText("Accept") && !h.findText("Send back"));
+
+            FakeQueueModel::s_requestOk = true;
+            h.tap(h.find("queueStackCopy:sstak"));
+            QTRY_COMPARE(h.desktop.copied, QStringList{"queue/qb-grammar"});
+
+            FakeQueueModel::s_result = {{"worktree", "/tmp/repo.worktrees/queue-qb-grammar"}, {"base", "main"},
+                                        {"branch", "queue/qb-grammar"}};
+            QSignalSpy diffs(h.view, SIGNAL(openDiff(QString, QString)));
+            h.tap(h.find("queueStackDiff:sstak"));
+            QTRY_COMPARE(diffs.count(), 1);
+            QCOMPARE(diffs.first(), (QVariantList{"/tmp/repo.worktrees/queue-qb-grammar", "main"}));
+            QCOMPARE(FakeQueueModel::s_requests.last().toMap(),
+                     (QVariantMap{{"action", "queue_stack_diff"}, {"id", "sstak"}}));
+
+            if (gh) {
+                FakeQueueModel::s_result = {{"url", "https://github.com/o/r/compare/main...queue/qb-grammar?expand=1"},
+                                            {"existing", false}, {"branch", "queue/qb-grammar"}, {"base", "main"}};
+                h.tap(h.find("queueStackPr:sstak"));
+                QTRY_COMPARE(catcher.urls.size(), 1);
+                QCOMPARE(catcher.urls.first().toString(),
+                         QString("https://github.com/o/r/compare/main...queue/qb-grammar?expand=1"));
+                QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("action").toString(), QString("queue_stack_pr"));
+            }
+
+            h.tap(h.find("queueStackDismiss:sstak"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.last().toMap(),
+                         (QVariantMap{{"action", "queue_stack_dismiss"}, {"id", "sstak"}}));
+            FakeQueueModel::s_requestOk = false;
+        }
     }
 
     // The worker's evidence (queue_show's evidence): the drawer shows its

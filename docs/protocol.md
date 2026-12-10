@@ -2258,13 +2258,13 @@ review_started?, review_round?, verdict? ("accept" | "follow_ups" |
 follow-ups", "send back", "needs you"), verdict_text? (the sign-off or
 feedback, on one line, at most 2000 characters), followups? (fix item ids
 the reviewer added), agent_review? ("reviewing", while the agent review
-runs)}`. States: `draft`, `ready`, `running`, `checking`, `review`,
+runs), accepted_by? ("you" | "agent": who accepted it; cleared by retry)}`. States: `draft`, `ready`, `running`, `checking`, `review`,
 `blocked`, `stale`, `done`, `dropped`.
 
 | Action | Fields | Does |
 |---|---|---|
 | `queue_add` | `text` (a spec, or a whole item or stack-plan file, required), `title`, `after` (array of item ids), `after_mode` (`accept` \| `checks`), `worker` (command line), `done_when`, `ready` (bool), `fix_of` (item id) | A `stack: true` file becomes a stack: one item per `## ` section, each after the one before; replies `{stack, items, state, dir}`. Otherwise one item (a file's front matter is kept; only `draft` or `ready` states come in), replies `{id, state, file, stack?, after?}`. `ready` checks the ready rule (no checks in the repo needs a sentence `done_when`). `fix_of` makes a draft fix item at the end of the owner's stack (after its last item), or after the owner when it has none, and adds it to the owner's `fixes`. |
-| `queue_list` | `state`, `stack` | `{root, default_branch, items: [Item…], errors?}` in panel order (`order`, then `created`). |
+| `queue_list` | `state`, `stack` | `{root, default_branch, items: [Item…], stacks: [Stack…], errors?}` in panel order (`order`, then `created`). A Stack is `{id, title, items (its order), ready?}` for each stack an item listed belongs to. `ready` is there once every phase of the stack is done (accepted; dropped ones don't count; its fix items may still be open), the stack's review as a whole: `{branch (the newest done item's branch in the stack's order, which holds every phase before it: the branch for one PR), base (its first phase's base, else the default branch), dismissed (the stack file's `dismissed` is this branch), open_fixes (n), phases: [{id, title, label ("1 · title"), branch?, verdict?, verdict_label?, verdict_text?, accepted_by?, finished?, evidence (files in its evidence folder)}], fixes: [{id, title, state, fix_of, from_review (a reviewer's follow-up), open (not done: not on `branch` yet)}], exists (the branch is there), merged (into the default branch), behind?, behind_text?, diff? ("+12 −3", base...branch), evidence (all phases')}`. |
 | `queue_show` | `id` | `{item}`: the Item plus `spec` (the body), `report` (the worker's last report), `reviews` (every agent review of this run, in order: `{round, verdict, label, text (whole), by, mode, action ("accepted" \| "sent_back" \| "for_you"), why? (for you: why), followups?, readied?, at}`), `evidence` when its evidence folder (`.cortland/queue/reports/<id>/`) has files: `[{path (absolute), name (relative to the folder), kind ("image" \| "video" \| "text" \| "file"), size (bytes)}]`, by name, regular files only (no links), its subfolders too, at most 200, `question` while it's blocked on the worker's question (`blocked_kind` `question`, or `sandbox` when the worker asked about a denial): the whole latest question from the task log, where `reason` keeps it cut to 500 characters at a word with an ellipsis, and, while it's blocked on something in its pane (`blocked_kind` other than `question`), `screen`: the pane's last lines, such as the prompt it waits at. |
 | `queue_ready` | `id` (item or stack) | draft → ready (a stack: each draft in it). Replies `{ready: [ids]}`. |
 | `queue_accept` | `id` | review → done: the worker's pane closes, its task is done, and its worktree is removed if it has no uncommitted or untracked changes (the branch stays); otherwise it's left and `worktree_note` says why. Never merges. |
@@ -2276,7 +2276,10 @@ runs)}`. States: `draft`, `ready`, `running`, `checking`, `review`,
 | `queue_order` | `ids` (item ids, in their new panel order) | Drag to reorder: the items get `order` 1, 2, 3, … in that order (others keep theirs). Replies `{order, changed}`. Not from an agent's pane. |
 | `queue_template` | | "+ Add": writes a new spec from the template to `new-item.md` (`new-item-2.md`, …) in the queue folder and replies `{file, root}` for the editor. The folder watcher leaves it alone until it's saved with changes. Not from an agent's pane. |
 | `queue_start` / `queue_stop` | | Turns this repository's runner on or off (off at first, and after a restart). Stopping starts nothing new; workers at work carry on. Replies as `queue_status`. |
-| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, why?, paused_why?}`. `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
+| `queue_stack_dismiss` | `id` (stack) | A ready stack's card goes: the stack file records `dismissed: <branch>`. It's back (and a new `needs` event is sent) only when the stack's branch changes, a fix item accepted later. Fails unless the stack is ready. Replies `{id, dismissed (the branch)}`. Not from an agent's pane. |
+| `queue_stack_diff` | `id` (stack) | For Open diff on the whole stack: a checkout of its branch, the worktree already on it or a new one (`worktree::ensure`, as `pane_split --worktree`). Replies `{worktree, base, branch}`; the window opens a changes pane on `worktree` against `base`. Fails unless the stack is ready and its branch exists. Not from an agent's pane. |
+| `queue_stack_pr` | `id` (stack) | For Open PR: the page to open in the browser, never a push, a `gh pr create` or a merge. Needs `gh` on `cortlandd`'s PATH. An open PR for the branch (`gh pr view <branch>`): its URL, `existing: true`. Else, with the branch on `origin` (`git ls-remote`): GitHub's compare page, `<gh repo view's url>/compare/<base>...<branch>?expand=1`. Else it fails with "<branch> isn't on GitHub yet: push it first (git push -u origin <branch>), then Open PR again. …". Replies `{url, existing, branch, base}`. Not from an agent's pane. |
+| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
 
 **Items** also carry `pane` (the worker's pane, while it exists) in
 `queue_list` and `queue_show`, for the panel's Go to pane.
@@ -2293,7 +2296,10 @@ windows get the state event `{kind: "queue", root, renamed?: [{from, to, id,
 stack?}], needs?}`. `needs` is set when an item just came to need you
 (blocked, stale, stopped by a limit, or a reviewer's verdict left for you,
 `kind` `review`): `{id, title, state, kind?, reason, repo, pane?}`, for the window's desktop notification (`[notifications]
-needs_input`); the panel refreshes on it, and an editor showing a renamed file
+needs_input`). When a `queue_accept` (yours or the reviewer's) or `queue_drop` leaves a stack ready with a branch it didn't
+have ready before (its last phase accepted, or a fix item accepted after), and you haven't dismissed that branch, `needs` is
+`{kind: "stack_ready", id (the stack), stack, title (the stack's), state: "done", branch, base, open_fixes, reason, repo}`,
+once; the window notifies "Queue: stack <title> is ready for a PR"; the panel refreshes on it, and an editor showing a renamed file
 follows it to its new name.
 
 **The runner** (in `cortlandd`) starts the first ready item, in panel

@@ -113,6 +113,8 @@ struct Item {
     // changes) when the review started: a reviewer must leave both as they were.
     QString reviewHead;  // review_head
     QString reviewTree;  // review_tree
+    // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
+    QString acceptedBy;  // accepted_by
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -122,6 +124,9 @@ struct Stack {
     QString id;  // "s9qd2"
     QString title;
     QStringList items;  // in order
+    // The branch whose Stack ready card you dismissed: the card stays away
+    // until the stack's branch for a PR changes (a fix accepted later).
+    QString dismissed;
     QString body;       // text above the first phase in the stack file
     QList<Field> fields;
 };
@@ -340,6 +345,34 @@ QString reviewerChange(const QString& headBefore, const QString& headNow, const 
 // since its review started (`created` of each looked up).
 QStringList followupsOf(const Item& item, const Lookup& lookup);
 
+// ---- Stack ready (docs/queue.md, "Stack ready") ----
+
+// A stack's review as a whole, once every phase is accepted: the branch for
+// one PR (the newest accepted item's, which holds every phase before it),
+// what it goes onto, and its fix items. Open fix items don't hold it back:
+// they're listed as open, and aren't on `branch` until they're accepted.
+struct StackReady {
+    bool ready = false;      // every phase done (fix items may be open), with a branch
+    QString branch;          // the newest done item's branch, in the stack's order
+    QString base;            // what its first phase started from (else the default branch)
+    QStringList phases;      // its phases (not fixes, not dropped), in order
+    QStringList fixes;       // its fix items (not dropped), in order
+    QStringList openFixes;   // those not done: not on `branch` yet
+    bool dismissed = false;  // you dismissed the card for this branch
+};
+// The stack's items are those it lists, then any other item naming it; a fix
+// item is one whose fix_of is in the stack. Items in no stack never count.
+StackReady stackReady(const Stack& stack, const QList<Item>& items, const QString& defaultBranch);
+// queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
+// phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
+// verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
+// from_review, open}]}. cortlandd adds what git and the folder know.
+QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items);
+// GitHub's page for opening a PR of `branch` onto `base`:
+// <repoUrl>/compare/<base>...<branch>?expand=1, each part URL-encoded but
+// its slashes. Empty unless repoUrl is an https URL.
+QString compareUrl(const QString& repoUrl, const QString& base, const QString& branch);
+
 // ---- The panel and the folder (phase 3) ----
 
 // The spec "+ Add" and "Queue: Add item" open in the editor, for the
@@ -365,12 +398,14 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 
 // The tracks view (docs/queue.md, the approved mock), shaped from what
 // queue_list returns: `items` in panel order and their `stacks`. Returns
-//   needs:  review, blocked and stale items as cards {id, title, kind, role, where, meta,
-//           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}
+//   needs:  stacks ready for a PR (stacks[].ready, not dismissed or merged), then review,
+//           blocked and stale items, as cards {id, title, kind, role, where, meta,
+//           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}; a
+//           stack's card has role stack_ready, id and stack its id, and its `ready`
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
 //   loose:  items in no stack, not done or dropped, as stations
 //   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
-//   counts: {review, blocked, stale, running, open}
+//   counts: {review, blocked, stale, running, open, stack_ready}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a

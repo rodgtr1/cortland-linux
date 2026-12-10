@@ -135,6 +135,46 @@ and accept each phase on its own. A small `stacks/<id>.md` file records the
 stack's title and its order. Items can be added to the end later, which is
 how fix items join.
 
+## Stack ready
+
+Each phase gets its own review, but what lands on main is the stack, so
+that's the review that matters. Once a stack's last phase is accepted
+(every phase done; dropped ones don't count), one **Stack ready** card leads
+Needs you:
+
+- the stack's title, and the **branch for one PR**: the newest accepted
+  item's branch in the stack's order, which holds every phase before it,
+  with the base it goes onto (the first phase's), "behind main by N" and
+  "+N −M" for the whole stack;
+- **each phase's sign-off:** the agent review's verdict and its sign-off
+  text, who accepted it (agent or you; recorded as `accepted_by` on the
+  item), and how many evidence files it has;
+- **the fix items** added to the stack (by the reviewer's follow-ups, a
+  worker, or you) with their state.
+
+**Open fix items don't hold the card back.** It appears once every phase
+is accepted; an open fix is listed in the warning colour as "draft, not on
+this branch yet", because the branch the card names doesn't have it. When
+that fix is accepted later, its branch (built on top) becomes the stack's
+branch, and the card comes back with it, even if you'd dismissed it. Drop a
+fix you don't want.
+
+Actions: **Copy branch**; **Open diff**, the whole stack against its base in
+a changes pane (on the last item's worktree if it's still there, else a
+worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
+installed, opens the browser on the branch's open PR, or else on GitHub's
+compare page to open one (`…/compare/<base>...<branch>?expand=1`), where you
+write and create it. Cortland never pushes, creates a PR or merges: a branch
+that isn't on GitHub yet gets "push it first (git push -u origin <branch>)".
+**Dismiss** hides the card (the stack stays); the stack file records the
+branch it was dismissed for (`dismissed:`), so it stays gone after a
+restart, until a fix moves the branch. Once the branch is merged into main
+the card goes by itself.
+
+The card comes with one desktop notification, "Queue: stack <title> is
+ready for a PR" (with `[notifications] needs_input` on). Loose items (no
+stack) have no such card: their own review is the whole review.
+
 ## When a phase surfaces a bug
 
 The rule: **fix in place while nothing is built on top yet. Once something
@@ -281,8 +321,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `--remove-worktree`. Branches always stay.
 - **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
-  `reason`, `finished` and `worktree_note`, and the review's fields (The
-  reviewer). `queue show` and `queue list`
+  `reason`, `finished`, `worktree_note` and `accepted_by` (you or agent),
+  and the review's fields (The reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
 
 ## The reviewer
@@ -395,8 +435,9 @@ https://claude.ai/artifact/33Mqj3RX37fQ9bdjgnDym1 (Catppuccin colours, taken
 from the Omarchy theme). Build to that mock. It replaces the list layout
 sketched below where they differ.
 
-- **Needs you** strip at the top: review and blocked items as a few large
-  cards with their actions (Accept, Send back, Diff / Answer).
+- **Needs you** strip at the top: a ready stack's card first (Stack
+  ready), then review and blocked items as a few large cards with their
+  actions (Accept, Send back, Diff / Answer).
 - **Tracks:** one quiet line per stack, with stations for items. A filled
   green dot is done, a ring is review or blocked, a pulsing blue dot is
   running, a hollow dot is waiting or ready, and a dashed dot is draft. A fix

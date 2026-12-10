@@ -1444,6 +1444,177 @@ private slots:
         QCOMPARE(statusOf(off, "qbbbb"), QStringLiteral("Waits for Free to be accepted"));
         QCOMPARE(statusOf(off, "qcccc"), QStringLiteral("Blocked · at a prompt"));
     }
+
+    // ---- Stack ready ----
+
+    // A stack of three phases with a fix: ready once every phase is done,
+    // with the newest done item's branch (which holds the whole stack) onto
+    // the first phase's base. An open fix doesn't hold it back: it's listed
+    // open, and the branch stays the last phase's until the fix is done.
+    void stackReadyOnceEveryPhaseIsDone() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa", "qbbbb", "qcccc", "qfixa"};
+        auto phase = [&](const QString& id, State s, const QString& branch) {
+            Item it = make(id, s, {}, branch);
+            it.stack = st.id;
+            return it;
+        };
+        QList<Item> items{phase("qaaaa", State::Done, "queue/qaaaa-a"), phase("qbbbb", State::Done, "queue/qbbbb-b"),
+                          phase("qcccc", State::Review, "queue/qcccc-c"), phase("qfixa", State::Draft, {})};
+        items[0].base = QStringLiteral("main");
+        items[0].title = QStringLiteral("Phase 1: tokens");
+        items[0].verdict = QStringLiteral("accept");
+        items[0].verdictText = QStringLiteral("Tokens covered.");
+        items[0].acceptedBy = QStringLiteral("agent");
+        items[1].base = QStringLiteral("queue/qaaaa-a");
+        items[1].acceptedBy = QStringLiteral("you");
+        items[1].followups = {"qfixa"};
+        items[3].fixOf = QStringLiteral("qbbbb");
+        // A loose done item (no stack) never counts.
+        items << make("qlose", State::Done, {}, QStringLiteral("queue/qlose-x"));
+
+        // Phase 3 in review: not ready.
+        QVERIFY(!stackReady(st, items, "main").ready);
+        items[2].state = State::Done;
+        StackReady r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qcccc-c"));
+        QCOMPARE(r.base, QStringLiteral("main"));
+        QCOMPARE(r.phases, (QStringList{"qaaaa", "qbbbb", "qcccc"}));
+        QCOMPARE(r.fixes, QStringList{"qfixa"});
+        QCOMPARE(r.openFixes, QStringList{"qfixa"});
+        QVERIFY(!r.dismissed);
+
+        const QJsonObject j = stackReadyJson(r, items);
+        QCOMPARE(j["branch"].toString(), QStringLiteral("queue/qcccc-c"));
+        QCOMPARE(j["open_fixes"].toInt(), 1);
+        const QJsonArray phases = j["phases"].toArray();
+        QCOMPARE(phases.size(), 3);
+        QCOMPARE(phases[0].toObject()["label"].toString(), QStringLiteral("1 · tokens"));
+        QCOMPARE(phases[0].toObject()["verdict_label"].toString(), QStringLiteral("accepted"));
+        QCOMPARE(phases[0].toObject()["verdict_text"].toString(), QStringLiteral("Tokens covered."));
+        QCOMPARE(phases[0].toObject()["accepted_by"].toString(), QStringLiteral("agent"));
+        QCOMPARE(phases[1].toObject()["accepted_by"].toString(), QStringLiteral("you"));
+        const QJsonObject fix = j["fixes"].toArray().first().toObject();
+        QCOMPARE(fix["id"].toString(), QStringLiteral("qfixa"));
+        QCOMPARE(fix["state"].toString(), QStringLiteral("draft"));
+        QCOMPARE(fix["fix_of"].toString(), QStringLiteral("qbbbb"));
+        QVERIFY(fix["open"].toBool());
+        QVERIFY(fix["from_review"].toBool());
+
+        // The fix accepted: its branch (built on phase 3's) is the PR's.
+        items[3].state = State::Done;
+        items[3].branch = QStringLiteral("queue/qfixa-f");
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qfixa-f"));
+        QVERIFY(r.openFixes.isEmpty());
+
+        // Dismissed for that branch; a newer branch brings it back.
+        st.dismissed = QStringLiteral("queue/qfixa-f");
+        QVERIFY(stackReady(st, items, "main").dismissed);
+        st.dismissed = QStringLiteral("queue/qcccc-c");
+        QVERIFY(!stackReady(st, items, "main").dismissed);
+
+        // A dropped phase doesn't count; with none left there's nothing to review.
+        items[2].state = State::Dropped;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.phases, (QStringList{"qaaaa", "qbbbb"}));
+        for (Item& it : items) if (it.stack == st.id) it.state = State::Dropped;
+        QVERIFY(!stackReady(st, items, "main").ready);
+
+        // No base recorded: the default branch.
+        QList<Item> one{phase("qaaaa", State::Done, "queue/qaaaa-a")};
+        Stack s1;
+        s1.id = st.id;
+        s1.items = {"qaaaa"};
+        QCOMPARE(stackReady(s1, one, "trunk").base, QStringLiteral("trunk"));
+    }
+
+    // The stack file keeps `dismissed`, the item file `accepted_by`; a retry
+    // clears who accepted it.
+    void stackDismissedAndAcceptedByPersist() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa"};
+        st.dismissed = QStringLiteral("queue/qaaaa-a");
+        const auto back = parseStackFile(renderStack(st), st.id);
+        QVERIFY(back);
+        QCOMPARE(back->dismissed, QStringLiteral("queue/qaaaa-a"));
+        QVERIFY(!parseStackFile(renderStack(Stack{st.id, "T", {"qaaaa"}, {}, {}, {}}), st.id)->dismissed.size());
+
+        Item it = make("qaaaa", State::Done);
+        it.acceptedBy = QStringLiteral("agent");
+        const auto parsed = parseItem(renderItem(it), it.id);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->acceptedBy, QStringLiteral("agent"));
+        QCOMPARE(toJson(*parsed)["accepted_by"].toString(), QStringLiteral("agent"));
+        Item r = make("qaaaa", State::Review);
+        r.acceptedBy = QStringLiteral("you");
+        QVERIFY(apply(r, Event::Retry));
+        QVERIFY(r.acceptedBy.isEmpty());
+    }
+
+    // The panel: one Stack ready card first in Needs you, from stacks[].ready,
+    // until it's dismissed or merged; loose items never get one.
+    void panelShowsStackReadyCard() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa", "qbbbb", "qfixa"};
+        QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
+                          make("qfixa", State::Draft), make("qrevw", State::Review, {}, "queue/qrevw-r")};
+        for (int i = 0; i < 3; ++i) items[i].stack = st.id;
+        items[2].fixOf = QStringLiteral("qbbbb");
+        QJsonObject ready = stackReadyJson(stackReady(st, items, "main"), items);
+        ready["evidence"] = 3;
+        QJsonArray rows;
+        for (const Item& it : items) rows << toJson(it);
+        auto stacks = [&](const QJsonObject& r) {
+            return QJsonArray{QJsonObject{{"id", st.id}, {"title", st.title},
+                                          {"items", QJsonArray::fromStringList(st.items)}, {"ready", r}}};
+        };
+        QJsonObject v = panelView(rows, stacks(ready), 0);
+        const QJsonArray needs = v["needs"].toArray();
+        QCOMPARE(needs.size(), 2);
+        const QJsonObject card = needs[0].toObject();
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_ready"));
+        QCOMPARE(card["id"].toString(), QStringLiteral("sstak"));
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Stack ready"));
+        QCOMPARE(card["title"].toString(), QStringLiteral("Parser"));
+        QCOMPARE(card["where"].toString(), QStringLiteral("one PR onto main"));
+        QCOMPARE(card["meta"].toString(), QStringLiteral("2 phases accepted · 1 fix (1 open) · 3 evidence files"));
+        QCOMPARE(card["ready"].toObject()["branch"].toString(), QStringLiteral("queue/qbbbb-b"));
+        QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qrevw"));
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 1);
+        // The open fix keeps its track.
+        QCOMPARE(v["tracks"].toArray().size(), 1);
+
+        for (const char* gone : {"dismissed", "merged"}) {
+            QJsonObject r = ready;
+            r[gone] = true;
+            const QJsonObject w = panelView(rows, stacks(r), 0);
+            QCOMPARE(w["needs"].toArray().size(), 1);
+            QCOMPARE(w["counts"].toObject()["stack_ready"].toInt(), 0);
+        }
+        // No ready: no card. Loose done items: none either.
+        QCOMPARE(panelView(rows, stacks({}), 0)["needs"].toArray().size(), 1);
+        const QJsonObject loose = panelView({toJson(make("qlose", State::Done, {}, "queue/qlose-x"))}, {}, 0);
+        QVERIFY(loose["needs"].toArray().isEmpty());
+    }
+
+    void compareUrlForAPullRequest() {
+        QCOMPARE(compareUrl("https://github.com/o/r", "main", "queue/qaaaa-a b"),
+                 QStringLiteral("https://github.com/o/r/compare/main...queue/qaaaa-a%20b?expand=1"));
+        QCOMPARE(compareUrl("https://github.com/o/r.git/", "main", "x"),
+                 QStringLiteral("https://github.com/o/r/compare/main...x?expand=1"));
+        QVERIFY(compareUrl("git@github.com:o/r.git", "main", "x").isEmpty());
+        QVERIFY(compareUrl("https://github.com/o/r", "", "x").isEmpty());
+    }
 };
 
 QTEST_GUILESS_MAIN(QueueTests)

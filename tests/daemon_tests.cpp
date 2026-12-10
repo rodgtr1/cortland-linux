@@ -4613,6 +4613,178 @@ private slots:
         QCOMPARE(e.value(QStringLiteral("size")).toInt(), 4);
     }
 
+    // Stack ready (docs/queue.md): accepting a stack's last phase raises one
+    // stack_ready needs event and queue_list's stacks[].ready (each phase's
+    // sign-off and who accepted it, the fix items, the branch for one PR);
+    // nothing else raises it again. Dismiss persists in the stack file, past a
+    // restart, until a fix accepted later moves the branch. Open diff checks
+    // the branch out; Open PR names GitHub's page (never pushing), or the open PR.
+    void queueStackReadyOnLastAccept() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        QList<QJsonObject> ready;
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("needs")).toObject().value(QStringLiteral("kind")).toString() == QLatin1String("stack_ready"))
+                ready << e.value(QStringLiteral("needs")).toObject();
+        });
+        auto ipc = [&](const char* action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id},
+                              {QStringLiteral("cwd"), q.root}});
+        };
+        auto readyOf = [&]() {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == QLatin1String("sstkq"))
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        // Phase 1 accepted by the agent; phase 2, on its branch, in review.
+        // Each branch a commit on the one before (not merged into main).
+        auto branchOn = [&](const QString& name, const QString& parent) {
+            const QString tree = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent,
+                                                           QStringLiteral("-m"), name})).trimmed();
+            q.rig.git({QStringLiteral("branch"), name, c});
+        };
+        branchOn(QStringLiteral("queue/qsraa-a"), QStringLiteral("main"));
+        branchOn(QStringLiteral("queue/qsrab-b"), QStringLiteral("queue/qsraa-a"));
+        queue::Stack st;
+        st.id = QStringLiteral("sstkq");
+        st.title = QStringLiteral("Parser");
+        st.items = {QStringLiteral("qsraa"), QStringLiteral("qsrab")};
+        QVERIFY(queue::createStack(q.qdir, st));
+        auto phase = [&](const QString& id, queue::State s, const QString& branch, const QString& base) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Phase ") + id;
+            it.state = s;
+            it.stack = st.id;
+            it.branch = branch;
+            it.base = base;
+            return it;
+        };
+        queue::Item p1 = phase(QStringLiteral("qsraa"), queue::State::Done, QStringLiteral("queue/qsraa-a"), QStringLiteral("main"));
+        p1.verdict = QStringLiteral("accept");
+        p1.verdictText = QStringLiteral("Tokens covered.");
+        p1.acceptedBy = QStringLiteral("agent");
+        QVERIFY(queue::saveItem(q.qdir, p1));
+        QVERIFY(queue::saveItem(q.qdir, phase(QStringLiteral("qsrab"), queue::State::Review, QStringLiteral("queue/qsrab-b"),
+                                              QStringLiteral("queue/qsraa-a"))));
+        QVERIFY(readyOf().isEmpty());
+        QVERIFY(!ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
+
+        QVERIFY(ipc("queue_accept", QStringLiteral("qsrab")).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
+        QCOMPARE(ready[0].value(QStringLiteral("stack")).toString(), st.id);
+        QCOMPARE(ready[0].value(QStringLiteral("title")).toString(), QStringLiteral("Parser"));
+        QCOMPARE(ready[0].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
+        QCOMPARE(ready[0].value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrab"))->acceptedBy, QStringLiteral("you"));
+
+        QJsonObject r = readyOf();
+        QCOMPARE(r.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
+        QVERIFY(r.value(QStringLiteral("exists")).toBool());
+        QVERIFY(!r.value(QStringLiteral("merged")).toBool());
+        QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(r.value(QStringLiteral("behind")).toInt(), 0);
+        QJsonArray phases = r.value(QStringLiteral("phases")).toArray();
+        QCOMPARE(phases.size(), 2);
+        QCOMPARE(phases[0].toObject().value(QStringLiteral("accepted_by")).toString(), QStringLiteral("agent"));
+        QCOMPARE(phases[0].toObject().value(QStringLiteral("verdict_text")).toString(), QStringLiteral("Tokens covered."));
+        QCOMPARE(phases[1].toObject().value(QStringLiteral("accepted_by")).toString(), QStringLiteral("you"));
+        QCOMPARE(phases[1].toObject().value(QStringLiteral("evidence")).toInt(), 0);
+
+        // Open diff: a checkout of the branch, against the stack's base.
+        const QJsonObject diff = ipc("queue_stack_diff", st.id);
+        QVERIFY2(diff.value(QStringLiteral("ok")).toBool(), qPrintable(diff.value(QStringLiteral("error")).toString()));
+        const QString wt = diff.value(QStringLiteral("result")).toObject().value(QStringLiteral("worktree")).toString();
+        QCOMPARE(diff.value(QStringLiteral("result")).toObject().value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QVERIFY(QFileInfo(wt).isDir());
+        {
+            QProcess g;
+            g.setWorkingDirectory(wt);
+            g.start(QStringLiteral("git"), {QStringLiteral("branch"), QStringLiteral("--show-current")});
+            QVERIFY(g.waitForFinished(5000));
+            QCOMPARE(QString::fromUtf8(g.readAllStandardOutput()).trimmed(), QStringLiteral("queue/qsrab-b"));
+        }
+
+        // Open PR: a fake gh; never a push.
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') if [ -e \"$d/pr-open\" ]; then echo '{\"url\":\"https://github.com/o/r/pull/7\",\"state\":\"OPEN\"}'; "
+                    "exit 0; fi; echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'repo view') echo '{\"url\":\"https://github.com/o/r\"}';;\n"
+                    "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        QVERIFY(q.status().value(QStringLiteral("gh")).toBool());
+        const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        QJsonObject pr = ipc("queue_stack_pr", st.id);
+        QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(pr.value(QStringLiteral("error")).toString().contains(QStringLiteral("push it first")),
+                 qPrintable(pr.value(QStringLiteral("error")).toString()));
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("queue/qsrab-b")});
+        pr = ipc("queue_stack_pr", st.id);
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
+                 QStringLiteral("https://github.com/o/r/compare/main...queue/qsrab-b?expand=1"));
+        q.rig.write(QStringLiteral("bin/pr-open"), "");
+        pr = ipc("queue_stack_pr", st.id).value(QStringLiteral("result")).toObject();
+        QCOMPARE(pr.value(QStringLiteral("url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
+        QVERIFY(pr.value(QStringLiteral("existing")).toBool());
+        const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
+        QVERIFY2(!log.contains("create") && !log.contains("merge"), log.constData());
+
+        // Dismiss: in the stack file, and no event.
+        QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->dismissed, QStringLiteral("queue/qsrab-b"));
+        QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
+
+        // A fix accepted later moves the branch: the card and the event come back.
+        branchOn(QStringLiteral("queue/qsrfx-f"), QStringLiteral("queue/qsrab-b"));
+        queue::Item fix = phase(QStringLiteral("qsrfx"), queue::State::Review, QStringLiteral("queue/qsrfx-f"),
+                                QStringLiteral("queue/qsrab-b"));
+        fix.fixOf = QStringLiteral("qsrab");
+        QVERIFY(queue::saveItem(q.qdir, fix));
+        st = *queue::loadStack(q.qdir, st.id);
+        st.items << fix.id;
+        QVERIFY(queue::saveStack(q.qdir, st));
+        r = readyOf();
+        QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 1);
+        QVERIFY(r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(ready.size(), 1);
+        QVERIFY(ipc("queue_accept", fix.id).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 2, 5000);
+        QCOMPARE(ready[1].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrfx-f"));
+        r = readyOf();
+        QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 0);
+        QCOMPARE(r.value(QStringLiteral("fixes")).toArray().first().toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("done"));
+        QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
+
+        // Other queue changes raise nothing more.
+        q.add(QStringLiteral("qsrzz"));
+        QVERIFY(ipc("queue_drop", QStringLiteral("qsrzz")).value(QStringLiteral("ok")).toBool());
+        QTest::qWait(300);
+        QCOMPARE(ready.size(), 2);
+
+        // Dismissed stays dismissed after a restart.
+        DaemonPty::killAllSessions(q.rig.sock);
+        q.win.detach();
+        q.rig.daemon.reset();
+        QVERIFY(q.rig.listen());
+        QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
+    }
+
     // review: send_back sends the feedback itself, the worker's next report
     // gets a fresh review, and after max_review_rounds it's yours.
     void queueReviewerSendsBackUpToMaxRounds() {

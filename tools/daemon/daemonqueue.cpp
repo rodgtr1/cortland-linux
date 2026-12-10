@@ -35,6 +35,7 @@
 #include <QCryptographicHash>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QJsonDocument>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentRun>
@@ -135,6 +136,37 @@ int behind(const QString& root, const QString& branch, const QString& into) {
     bool ok = false;
     const int n = g.out.trimmed().toInt(&ok);
     return g.ok && ok ? n : -1;
+}
+
+// The GitHub CLI, with no prompts, colour or update notices; not ok when
+// there's no gh.
+Git gh(const QString& dir, const QStringList& args) {
+    const QString program = QStandardPaths::findExecutable(QStringLiteral("gh"));
+    if (program.isEmpty()) return {false, {}, QStringLiteral("no gh")};
+    QProcess p;
+    p.setWorkingDirectory(dir);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    for (const char* k : {"GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "NO_COLOR"}) env.insert(QLatin1String(k), QStringLiteral("1"));
+    env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+    p.setProcessEnvironment(env);
+    p.start(program, args);
+    if (!p.waitForFinished(60000)) {
+        p.kill();
+        p.waitForFinished(1000);
+        return {false, {}, QStringLiteral("gh timed out")};
+    }
+    return {p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0, QString::fromUtf8(p.readAllStandardOutput()),
+            QString::fromUtf8(p.readAllStandardError())};
+}
+
+// "+12 −3" for base...branch, or empty.
+QString shortDiff(const QString& root, const QString& base, const QString& branch) {
+    const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--shortstat"), base + QStringLiteral("...") + branch});
+    if (!g.ok) return {};
+    static const QRegularExpression ins(QStringLiteral("(\\d+) insertion")), del(QStringLiteral("(\\d+) deletion"));
+    const auto a = ins.match(g.out), d = del.match(g.out);
+    return QStringLiteral("+%1 \u2212%2")
+        .arg(a.hasMatch() ? a.captured(1) : QStringLiteral("0"), d.hasMatch() ? d.captured(1) : QStringLiteral("0"));
 }
 
 QString readText(const QString& path) {
@@ -367,6 +399,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                       {QStringLiteral("max_running"), m_config->queueMaxRunning()},
                       {QStringLiteral("counts"), counts},
                       {QStringLiteral("has_checks"), repoHasChecks(root, m_config)},
+                      // Open PR on a Stack ready card needs the GitHub CLI.
+                      {QStringLiteral("gh"), !QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty()},
                       {QStringLiteral("default_worker"), m_config->queueWorker()},
                       {QStringLiteral("review"), queue::reviewModeName(queue::reviewModeOf({}, m_config->queueReview()))},
                       {QStringLiteral("reviewer"), m_config->queueReviewer().trimmed().isEmpty()
@@ -462,9 +496,37 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     const QString sid = v.toObject().value(QStringLiteral("stack")).toString();
                     if (sid.isEmpty() || seen.contains(sid)) continue;
                     seen.insert(sid);
-                    if (const auto st = queue::loadStack(qdir, sid))
-                        stacks << QJsonObject{{QStringLiteral("id"), st->id}, {QStringLiteral("title"), st->title},
-                                              {QStringLiteral("items"), QJsonArray::fromStringList(st->items)}};
+                    const auto st = queue::loadStack(qdir, sid);
+                    if (!st) continue;
+                    QJsonObject so{{QStringLiteral("id"), st->id}, {QStringLiteral("title"), st->title},
+                                   {QStringLiteral("items"), QJsonArray::fromStringList(st->items)}};
+                    // Every phase accepted: the stack's review, with what git
+                    // and the evidence folders know.
+                    if (const queue::StackReady rd = queue::stackReady(*st, items, def); rd.ready) {
+                        QJsonObject ro = queue::stackReadyJson(rd, items);
+                        const bool exists = branchExists(root, rd.branch);
+                        ro[QStringLiteral("exists")] = exists;
+                        ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
+                        if (const int n = behind(root, rd.branch, def); n >= 0) {
+                            ro[QStringLiteral("behind")] = n;
+                            ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
+                        }
+                        if (exists && !rd.base.isEmpty())
+                            if (const QString d = shortDiff(root, rd.base, rd.branch); !d.isEmpty()) ro[QStringLiteral("diff")] = d;
+                        QJsonArray phases;
+                        int evidence = 0;
+                        for (const QJsonValue& p : ro.value(QStringLiteral("phases")).toArray()) {
+                            QJsonObject po = p.toObject();
+                            const int n = int(queue::evidence(qdir, po.value(QStringLiteral("id")).toString()).size());
+                            po[QStringLiteral("evidence")] = n;
+                            evidence += n;
+                            phases << po;
+                        }
+                        ro[QStringLiteral("phases")] = phases;
+                        ro[QStringLiteral("evidence")] = evidence;
+                        so[QStringLiteral("ready")] = ro;
+                    }
+                    stacks << so;
                 }
                 res[QStringLiteral("stacks")] = stacks;
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
@@ -574,6 +636,78 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return fail(QStringLiteral("Couldn't write a new item template in %1").arg(qdir));
     }
 
+    // A Stack ready card's actions: Dismiss, Open diff (the whole stack in a
+    // checkout of its branch), Open PR (GitHub's page for it; never pushes,
+    // creates or merges anything).
+    if (action == QLatin1String("queue_stack_dismiss") || action == QLatin1String("queue_stack_diff") ||
+        action == QLatin1String("queue_stack_pr")) {
+        const QString sid = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+        if (!queue::isStackId(sid)) return fail(QStringLiteral("%1 needs a stack id (s…)").arg(action));
+        QString why;
+        auto st = queue::loadStack(qdir, sid, &why);
+        if (!st) return fail(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(sid) : why);
+        const queue::StackReady rd = queue::stackReady(*st, queue::loadItems(qdir), defaultBranch(root));
+        if (!rd.ready) return fail(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
+        if (action == QLatin1String("queue_stack_dismiss")) {
+            st->dismissed = rd.branch;
+            QString error;
+            if (!queue::saveStack(qdir, *st, &error)) return fail(error);
+            queueChanged(root);
+            return reply(qOk({{QStringLiteral("id"), sid}, {QStringLiteral("dismissed"), rd.branch}}));
+        }
+        const bool pr = action == QLatin1String("queue_stack_pr");
+        const QString branch = rd.branch, base = rd.base;
+        inBackground(
+            this,
+            [root, branch, base, pr]() -> QJsonObject {
+                if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
+                if (!pr) {
+                    // Its worktree if it's still there, else one made for it.
+                    const auto wt = worktree::ensure(branch, root);
+                    if (!wt.value) return {{QStringLiteral("error"), wt.error}};
+                    return {{QStringLiteral("worktree"), *wt.value}, {QStringLiteral("base"), base},
+                            {QStringLiteral("branch"), branch}};
+                }
+                if (QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty())
+                    return {{QStringLiteral("error"), QStringLiteral("Open PR needs the GitHub CLI (gh)")}};
+                QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), base}};
+                // A PR already open for the branch: that one.
+                const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch, QStringLiteral("--json"),
+                                           QStringLiteral("url,state")});
+                const QJsonObject existing = QJsonDocument::fromJson(view.out.toUtf8()).object();
+                if (view.ok && existing.value(QStringLiteral("state")).toString() == QLatin1String("OPEN")) {
+                    out[QStringLiteral("url")] = existing.value(QStringLiteral("url")).toString();
+                    out[QStringLiteral("existing")] = true;
+                    return out;
+                }
+                // Else GitHub's page for opening one, which needs the branch there.
+                const Git remote = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
+                                              QStringLiteral("refs/heads/") + branch});
+                if (!remote.ok || remote.out.trimmed().isEmpty())
+                    return {{QStringLiteral("error"),
+                             QStringLiteral("%1 isn't on GitHub yet: push it first (git push -u origin %1), then Open PR "
+                                            "again. Cortland doesn't push it for you.")
+                                 .arg(branch)}};
+                const Git repo = gh(root, {QStringLiteral("repo"), QStringLiteral("view"), QStringLiteral("--json"),
+                                           QStringLiteral("url")});
+                const QString url = queue::compareUrl(
+                    QJsonDocument::fromJson(repo.out.toUtf8()).object().value(QStringLiteral("url")).toString(), base, branch);
+                if (url.isEmpty())
+                    return {{QStringLiteral("error"),
+                             QStringLiteral("gh couldn't name this repository on GitHub: %1")
+                                 .arg(repo.err.trimmed().isEmpty() ? QStringLiteral("no URL") : repo.err.trimmed())}};
+                out[QStringLiteral("url")] = url;
+                out[QStringLiteral("existing")] = false;
+                return out;
+            },
+            [c](const QJsonObject& res) {
+                if (!c || c->closed()) return;
+                if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
+                c->reply(qOk(res));
+            });
+        return;
+    }
+
     // The rest name an item (or, for ready and drop, a stack).
     const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
     QList<queue::Item> targets;
@@ -657,6 +791,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         const bool removeWorktree = r.value(QStringLiteral("remove_worktree")).toBool();
         QJsonArray dropped;
         const bool single = targets.size() == 1 && !queue::isStackId(id);
+        // Dropping a stack's last open phase can leave it ready.
+        QHash<QString, QString> readyBefore;
+        for (const queue::Item& x : targets)
+            if (!x.stack.isEmpty() && !readyBefore.contains(x.stack))
+                readyBefore.insert(x.stack, queueStackReadyBranch(root, x.stack));
         for (queue::Item& x : targets) {
             if (!single && (x.state == queue::State::Done || x.state == queue::State::Dropped)) continue;
             const queue::Item was = x;
@@ -667,6 +806,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             queueMarkStale(root, x.id);
             dropped << x.id;
         }
+        for (auto s = readyBefore.cbegin(); s != readyBefore.cend(); ++s) queueStackReadyCheck(root, s.key(), s.value());
         queueTick(root);
         return reply(qOk({{QStringLiteral("dropped"), dropped}}));
     }
@@ -1605,8 +1745,10 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
 QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, const QString& by, const QString& text) {
     const QString qdir = queue::queueDir(root);
     QString error;
+    const QString readyBefore = it.stack.isEmpty() ? QString() : queueStackReadyBranch(root, it.stack);
     if (!queue::apply(it, queue::Event::Accept, &error)) return error;
     it.finished = now();
+    it.acceptedBy = by == QLatin1String("you") ? QStringLiteral("you") : QStringLiteral("agent");
     if (!queue::saveItem(qdir, it, &error)) return error;
     if (m_tasks.contains(it.task)) {
         taskboard::Task& t = m_tasks[it.task];
@@ -1617,8 +1759,39 @@ QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, cons
         }
     }
     queueEndRun(root, it, true, false);
+    if (!it.stack.isEmpty()) queueStackReadyCheck(root, it.stack, readyBefore);
     queueTick(root);
     return {};
+}
+
+QString DaemonServer::queueStackReadyBranch(const QString& root, const QString& stack) {
+    const QString qdir = queue::queueDir(root);
+    const auto st = queue::loadStack(qdir, stack);
+    if (!st) return {};
+    const queue::StackReady rd = queue::stackReady(*st, queue::loadItems(qdir), defaultBranch(root));
+    return rd.ready ? rd.branch : QString();
+}
+
+void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stack, const QString& branchBefore) {
+    const QString qdir = queue::queueDir(root);
+    const auto st = queue::loadStack(qdir, stack);
+    if (!st) return;
+    const queue::StackReady rd = queue::stackReady(*st, queue::loadItems(qdir), defaultBranch(root));
+    if (!rd.ready || rd.dismissed || rd.branch == branchBefore) return;
+    QString reason = QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
+    if (!rd.openFixes.isEmpty())
+        reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
+    queueChanged(root, {},
+                 {{QStringLiteral("kind"), QStringLiteral("stack_ready")},
+                  {QStringLiteral("id"), stack},
+                  {QStringLiteral("stack"), stack},
+                  {QStringLiteral("title"), st->title.isEmpty() ? stack : st->title},
+                  {QStringLiteral("state"), QStringLiteral("done")},
+                  {QStringLiteral("branch"), rd.branch},
+                  {QStringLiteral("base"), rd.base},
+                  {QStringLiteral("open_fixes"), int(rd.openFixes.size())},
+                  {QStringLiteral("reason"), reason},
+                  {QStringLiteral("repo"), QFileInfo(root).fileName()}});
 }
 
 QString DaemonServer::queueSendBackItem(const QString& root, queue::Item& it, const QString& by, const QString& text) {

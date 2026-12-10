@@ -42,12 +42,19 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
 
     // A queue item that needs you: a worker's question, a prompt, a limit, a
     // sandbox denial, a stale base, a stop, or the reviewer's verdict handed
-    // to you. Like an agent at a prompt.
+    // to you; or a stack ready for its PR. Like an agent at a prompt.
     connect(QueueEvents::instance(), &QueueEvents::needsYou, this, [this](const QVariantMap& n) {
         const QString pane = n.value("pane").toString();
         if (!inForeground()) emit wantAttention();
         if (!allowed("needs_input", false)) return;
         const QString kind = n.value("kind").toString();
+        // A stack whose phases are all accepted: one notification, for its PR.
+        if (kind == "stack_ready") {
+            send(QStringLiteral("queue:") + n.value("stack").toString(), Kind::NeedsInput,
+                 tr("Queue: stack %1 is ready for a PR").arg(n.value("title").toString()),
+                 n.value("reason").toString());
+            return;
+        }
         const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
                               : kind == "review"  ? tr("Queue: %1 is yours to review").arg(n.value("id").toString())
                               : n.value("state") == "stale" ? tr("Queue: %1 is stale").arg(n.value("id").toString())

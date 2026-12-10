@@ -77,7 +77,7 @@ Rectangle {
 
     function tone(role) {
         if (role === "done") return cDone
-        if (role === "review") return cNeeds
+        if (role === "review" || role === "stack_ready") return cNeeds
         if (role === "blocked" || role === "stale") return cBlocked
         if (role === "running") return cRunning
         return cSub
@@ -175,6 +175,40 @@ Rectangle {
         act("queue_send_back", id, { text: text }, (res) => { field.text = ""; if (then) then(res) })
     }
     function openItemDiff(item) { openDiff(item.worktree, item.base || qm.defaultBranch) }
+
+    // --- Stack ready: the stack's one PR -------------------------------------------------------
+    // Its branch (the newest accepted item's) holds every phase. Open diff
+    // opens it against its base in a checkout of it (cortlandd reuses the
+    // item's worktree or makes one); Open PR opens GitHub's page (the PR, or
+    // the compare page to open one), never pushing, creating or merging.
+    function copyBranch(branch) {
+        desktop.copyText(branch)
+        say(qsTr("Copied %1").arg(branch), false)
+    }
+    function openStackDiff(stack) {
+        act("queue_stack_diff", stack, {}, (res) => openDiff(res.worktree, res.base || qm.defaultBranch))
+    }
+    function openStackPr(stack) {
+        act("queue_stack_pr", stack, {}, (res) => {
+            Qt.openUrlExternally(res.url)
+            say(res.existing ? qsTr("Opened its pull request on GitHub.")
+                             : qsTr("Opened GitHub's page for a pull request of %1 onto %2.").arg(res.branch).arg(res.base), false)
+        })
+    }
+    function dismissStack(stack) { act("queue_stack_dismiss", stack) }
+    // "1 · Parser · review: accepted · accepted by agent · 2 evidence files"
+    function phaseLine(p) {
+        const parts = [p.label]
+        if (p.verdict_label) parts.push(qsTr("review: %1").arg(p.verdict_label))
+        parts.push(p.accepted_by === "agent" ? qsTr("accepted by agent")
+                   : p.accepted_by === "you" ? qsTr("accepted by you") : qsTr("accepted"))
+        if (p.evidence) parts.push(p.evidence === 1 ? qsTr("1 evidence file") : qsTr("%1 evidence files").arg(p.evidence))
+        return parts.join(" · ")
+    }
+    function fixLine(f) {
+        return qsTr("Fix: %1").arg(f.title) + " · " + (f.open ? qsTr("%1, not on this branch yet").arg(f.state) : f.state)
+              + (f.from_review ? " · " + qsTr("from the review") : "")
+    }
 
     // --- stacks: what's next, counts, Mark ready ------------------------------------------------
     // The stack's next phase after `id` (a phase, or a fix: after the phase
@@ -863,6 +897,7 @@ Rectangle {
                         elide: Text.ElideRight
                         text: {
                             const c = view.counts, parts = []
+                            if (c.stack_ready) parts.push(qsTr("%1 ready for a PR").arg(c.stack_ready))
                             if (c.review) parts.push(qsTr("%1 to review").arg(c.review))
                             if (c.blocked) parts.push(qsTr("%1 blocked").arg(c.blocked))
                             if (c.stale) parts.push(qsTr("%1 stale").arg(c.stale))
@@ -901,6 +936,7 @@ Rectangle {
                             border.color: view.selected === n.id ? t : view.cLine
                             // A review card opens the review box; the rest, the drawer.
                             function open() {
+                                if (n.role === "stack_ready") return
                                 if (n.role === "review") view.openReview(n.id)
                                 else view.select(n.id)
                             }
@@ -974,10 +1010,106 @@ Rectangle {
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
                                 }
+                                // Stack ready: the branch for one PR, each phase's
+                                // sign-off, and the fix items with their state.
+                                Column {
+                                    objectName: "queueStackReady:" + card.n.id
+                                    visible: card.n.role === "stack_ready"
+                                    readonly property var r: card.n.ready || ({})
+                                    width: parent.width
+                                    spacing: view.px(6)
+                                    Text {
+                                        objectName: "queueStackBranch:" + card.n.id
+                                        width: parent.width
+                                        text: parent.r.branch || ""
+                                        color: view.cText
+                                        font.family: view.mono
+                                        font.pixelSize: view.px(12)
+                                        elide: Text.ElideMiddle
+                                    }
+                                    Text {
+                                        objectName: "queueStackBase:" + card.n.id
+                                        width: parent.width
+                                        wrapMode: Text.WordWrap
+                                        text: [qsTr("onto %1").arg(parent.r.base || qm.defaultBranch), parent.r.behind_text || "",
+                                               parent.r.diff || ""].filter(x => x).join(" · ")
+                                        color: view.cSub
+                                        font.pixelSize: view.px(12)
+                                    }
+                                    Repeater {
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
+                                        delegate: Column {
+                                            required property var modelData
+                                            width: parent.width
+                                            spacing: 2
+                                            Text {
+                                                objectName: "queueStackPhase:" + modelData.id
+                                                width: parent.width
+                                                text: view.phaseLine(modelData)
+                                                color: view.cText
+                                                elide: Text.ElideRight
+                                                font.pixelSize: view.px(12)
+                                                font.weight: Font.Medium
+                                            }
+                                            Text {
+                                                objectName: "queueStackSignoff:" + modelData.id
+                                                width: parent.width
+                                                visible: text.length > 0
+                                                text: modelData.verdict_text || ""
+                                                color: view.cSub
+                                                wrapMode: Text.WordWrap
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                                font.pixelSize: view.px(12)
+                                            }
+                                        }
+                                    }
+                                    Repeater {
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []) : []
+                                        delegate: Text {
+                                            required property var modelData
+                                            objectName: "queueStackFix:" + modelData.id
+                                            width: parent.width
+                                            text: view.fixLine(modelData)
+                                            // An open fix: the stack isn't really finished.
+                                            color: modelData.open ? view.cBlocked : view.cSub
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: view.px(12)
+                                        }
+                                    }
+                                }
                                 Flow {
                                     width: parent.width
                                     spacing: view.px(8)
                                     topPadding: 2
+                                    QueueButton {
+                                        objectName: "queueStackCopy:" + card.n.id
+                                        qv: view
+                                        visible: card.n.role === "stack_ready"
+                                        text: qsTr("Copy branch"); size: 32
+                                        onClicked: view.copyBranch(card.n.ready.branch)
+                                    }
+                                    QueueButton {
+                                        objectName: "queueStackDiff:" + card.n.id
+                                        qv: view
+                                        visible: card.n.role === "stack_ready"
+                                        text: qsTr("Open diff"); size: 32
+                                        onClicked: view.openStackDiff(card.n.id)
+                                    }
+                                    QueueButton {
+                                        objectName: "queueStackPr:" + card.n.id
+                                        qv: view
+                                        visible: card.n.role === "stack_ready" && !!view.status.gh
+                                        text: qsTr("Open PR"); primary: true; size: 32
+                                        onClicked: view.openStackPr(card.n.id)
+                                    }
+                                    QueueButton {
+                                        objectName: "queueStackDismiss:" + card.n.id
+                                        qv: view
+                                        visible: card.n.role === "stack_ready"
+                                        text: qsTr("Dismiss"); size: 32
+                                        onClicked: view.dismissStack(card.n.id)
+                                    }
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review"

@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QRegularExpression>
 #include <QSet>
+#include <QUrl>
 
 #include <algorithm>
 #include <climits>
@@ -41,9 +42,9 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"),
 };
-const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items")};
+const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed")};
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
@@ -266,6 +267,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("followups")) it.followups = listOf(value);
     else if (key == QLatin1String("review_head")) it.reviewHead = v;
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
+    else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
     return true;
 }
 
@@ -310,6 +312,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("followups")) return formatList(it.followups);
     if (key == QLatin1String("review_head")) return formatString(it.reviewHead);
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
+    if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
     return {};
 }
 
@@ -477,6 +480,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
+        it.acceptedBy.clear();
         break;
     case Event::Ask: it.reason = reason; break;
     case Event::Answer:
@@ -543,6 +547,7 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
     for (const Field& f : st.fields) {
         if (f.key == QLatin1String("title")) st.title = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("items")) st.items = listOf(valueOf(f.raw));
+        else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
     }
     return st;
 }
@@ -551,11 +556,13 @@ QString renderStack(const Stack& st) {
     auto current = [&](const Stack& s, const QString& k) {
         if (k == QLatin1String("title")) return formatString(s.title);
         if (k == QLatin1String("items")) return formatList(s.items);
+        if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
         return QString();
     };
     auto normalize = [&](const QString& k, const QString& raw) {
         Stack tmp;
         if (k == QLatin1String("title")) tmp.title = unquote(valueOf(raw));
+        else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
         else tmp.items = listOf(valueOf(raw));
         return current(tmp, k);
     };
@@ -1053,6 +1060,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("verdict_label", verdictLabel(it.verdict));
     put("verdict_text", it.verdictText);
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
+    put("accepted_by", it.acceptedBy);
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
     return o;
@@ -1342,6 +1350,96 @@ QString withoutPhase(const QString& title) {
 
 }  // namespace
 
+// ---- Stack ready ----
+
+StackReady stackReady(const Stack& stack, const QList<Item>& items, const QString& defaultBranch) {
+    StackReady r;
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    // The stack's items in its order: those it lists, then others naming it.
+    QList<const Item*> chain;
+    for (const QString& id : stack.items)
+        if (const Item* it = byId.value(id); it && it->stack == stack.id) chain << it;
+    for (const Item* it : panelOrder(items))
+        if (it->stack == stack.id && !chain.contains(it)) chain << it;
+    auto inStack = [&](const QString& id) {
+        const Item* o = byId.value(id);
+        return o && o->stack == stack.id;
+    };
+    const Item* newest = nullptr;
+    for (const Item* it : chain) {
+        if (it->state == State::Dropped) continue;
+        const bool fix = !it->fixOf.isEmpty() && inStack(it->fixOf);
+        if (fix) {
+            r.fixes << it->id;
+            if (it->state != State::Done) r.openFixes << it->id;
+        } else {
+            r.phases << it->id;
+        }
+        if (it->state == State::Done && !it->branch.isEmpty()) newest = it;
+    }
+    bool allDone = !r.phases.isEmpty();
+    for (const QString& id : r.phases)
+        if (byId.value(id)->state != State::Done) allDone = false;
+    if (!allDone || !newest) return r;
+    r.ready = true;
+    r.branch = newest->branch;
+    const Item* first = byId.value(r.phases.first());
+    r.base = first->base.isEmpty() ? defaultBranch : first->base;
+    r.dismissed = !stack.dismissed.isEmpty() && stack.dismissed == r.branch;
+    return r;
+}
+
+QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    QJsonArray phases, fixes;
+    QSet<QString> fromReview;
+    for (const Item& it : items)
+        for (const QString& f : it.followups) fromReview.insert(f);
+    int n = 0;
+    for (const QString& id : r.phases) {
+        const Item* it = byId.value(id);
+        QJsonObject o{{QStringLiteral("id"), id},
+                      {QStringLiteral("title"), it->title},
+                      {QStringLiteral("label"), QStringLiteral("%1 · %2").arg(++n).arg(withoutPhase(it->title))}};
+        auto put = [&](const char* k, const QString& v) {
+            if (!v.isEmpty()) o[QLatin1String(k)] = v;
+        };
+        put("branch", it->branch);
+        put("verdict", it->verdict);
+        put("verdict_label", verdictLabel(it->verdict));
+        put("verdict_text", it->verdictText);
+        put("accepted_by", it->acceptedBy);
+        put("finished", it->finished);
+        phases << o;
+    }
+    for (const QString& id : r.fixes) {
+        const Item* it = byId.value(id);
+        fixes << QJsonObject{{QStringLiteral("id"), id},
+                             {QStringLiteral("title"), it->title},
+                             {QStringLiteral("state"), stateName(it->state)},
+                             {QStringLiteral("fix_of"), it->fixOf},
+                             {QStringLiteral("from_review"), fromReview.contains(id)},
+                             {QStringLiteral("open"), r.openFixes.contains(id)}};
+    }
+    return {{QStringLiteral("branch"), r.branch},
+            {QStringLiteral("base"), r.base},
+            {QStringLiteral("dismissed"), r.dismissed},
+            {QStringLiteral("open_fixes"), int(r.openFixes.size())},
+            {QStringLiteral("phases"), phases},
+            {QStringLiteral("fixes"), fixes}};
+}
+
+QString compareUrl(const QString& repoUrl, const QString& base, const QString& branch) {
+    QString url = repoUrl.trimmed();
+    if (!url.startsWith(QLatin1String("https://")) || base.isEmpty() || branch.isEmpty()) return {};
+    while (url.endsWith(QLatin1Char('/'))) url.chop(1);
+    if (url.endsWith(QLatin1String(".git"))) url.chop(4);
+    auto enc = [](const QString& ref) { return QString::fromUtf8(QUrl::toPercentEncoding(ref, "/")); };
+    return QStringLiteral("%1/compare/%2...%3?expand=1").arg(url, enc(base), enc(branch));
+}
+
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
                       bool runnerOn) {
     QHash<QString, QJsonObject> byId;
@@ -1478,7 +1576,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
-                       {QStringLiteral("startable"), 0}};
+                       {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
@@ -1530,8 +1628,40 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         card[QStringLiteral("meta")] = meta;
         needs << card;
     }
-    // Review first, then blocked, then stale; panel order within each.
+    // A stack whose phases are all accepted: one card for its PR (the review
+    // that matters, what lands on main), until you dismiss it or it's merged.
     QJsonArray sortedNeeds;
+    for (const QJsonValue& v : stacks) {
+        const QJsonObject st = v.toObject();
+        const QJsonObject ready = st.value(QStringLiteral("ready")).toObject();
+        if (ready.isEmpty() || ready.value(QStringLiteral("dismissed")).toBool() ||
+            ready.value(QStringLiteral("merged")).toBool())
+            continue;
+        const QString sid = str(st, "id");
+        const int phases = int(ready.value(QStringLiteral("phases")).toArray().size());
+        const int fixes = int(ready.value(QStringLiteral("fixes")).toArray().size());
+        const int open = ready.value(QStringLiteral("open_fixes")).toInt();
+        QStringList parts{phases == 1 ? QStringLiteral("1 phase accepted")
+                                      : QStringLiteral("%1 phases accepted").arg(phases)};
+        if (fixes) {
+            QString f = fixes == 1 ? QStringLiteral("1 fix") : QStringLiteral("%1 fixes").arg(fixes);
+            if (open) f += QStringLiteral(" (%1 open)").arg(open);
+            parts << f;
+        }
+        if (const int ev = ready.value(QStringLiteral("evidence")).toInt())
+            parts << (ev == 1 ? QStringLiteral("1 evidence file") : QStringLiteral("%1 evidence files").arg(ev));
+        sortedNeeds << QJsonObject{{QStringLiteral("id"), sid},
+                                   {QStringLiteral("stack"), sid},
+                                   {QStringLiteral("title"), stackTitle(sid)},
+                                   {QStringLiteral("role"), QStringLiteral("stack_ready")},
+                                   {QStringLiteral("kind"), QStringLiteral("Stack ready")},
+                                   {QStringLiteral("where"),
+                                    QStringLiteral("one PR onto %1").arg(str(ready, "base"))},
+                                   {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
+                                   {QStringLiteral("ready"), ready}};
+        counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
+    }
+    // Then review, blocked, stale; panel order within each.
     for (const char* want : {"review", "blocked", "stale"})
         for (const QJsonValue& v : needs)
             if (v.toObject().value(QStringLiteral("role")).toString() == QLatin1String(want)) sortedNeeds << v;
