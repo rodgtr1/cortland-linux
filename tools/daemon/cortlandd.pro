@@ -43,6 +43,7 @@ HEADERS += \
     ../../src/textdiff.h \
     ../../src/turncoordinator.h \
     ../../src/turnsnapshots.h \
+    ../../src/proof.h \
     ../../src/verify.h \
     ../../src/worktrees.h \
     ../telemetrycore.h
@@ -81,6 +82,7 @@ SOURCES += \
     ../../src/textdiff.cpp \
     ../../src/turncoordinator.cpp \
     ../../src/turnsnapshots.cpp \
+    ../../src/proof.cpp \
     ../../src/verify.cpp \
     ../../src/worktrees.cpp \
     ../telemetrycore.cpp

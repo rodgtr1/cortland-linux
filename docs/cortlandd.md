@@ -332,7 +332,7 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 |---|---|---|---|
 | `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?}` |
 | `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
-| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released", ...}`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
+| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released"\|"proof", ...}`. `proof` (`paneId`, `proof`) carries what a pane that is not a task's worker sent with `task_proof` (a worker's is on the worker, in `tasks`). A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
 | `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered"\|"risk_warnings"\|"risk_ignore"\|"risk_unignore"\|"risk_ignores"\|"risk_ignores_changed"\|"risk_recheck", ...}` |
 | `ForwardRequest` | `0x24` | S → W | UTF-8 JSON: `{reqId, restricted, peerPid, callerPane?, request: <IPC JSON object>}` |
 | `ForwardResponse` | `0x25` | W → S | UTF-8 JSON: `{reqId, response: <IPC JSON object>}` |
@@ -576,7 +576,7 @@ headless worker spawning, and replay-backed `pane_read` / `wait_output` into
 
 | Component / Command | Owner in Step 2b | Behavior with No Window Attached |
 |---|---|---|
-| `task_new`, `task_spawn`, `task_ask`, `task_report`, `task_note`, `task_status`, `task_accept`, `task_close`, `task_done` | `cortlandd` | Full lifecycle works headlessly; task `.md` files in `.cortland/tasks/` keep the same format |
+| `task_new`, `task_spawn`, `task_ask`, `task_report`, `task_proof`, `task_note`, `task_status`, `task_accept`, `task_close`, `task_done` | `cortlandd` | Full lifecycle works headlessly; task `.md` files in `.cortland/tasks/` keep the same format |
 | `pane_message`, `wait_children`, worker exit reports (`onSessionExited`) | `cortlandd` | Envelopes delivered to PTY via per-pane outbox; `wait_children` wakes on message/question/report/exit |
 | `worktree_list`, `worktree_remove`, `worktree_prune` | `cortlandd` (background thread) | Runs git off the daemon event loop; enforces sandbox `gitConfigProtected` and confinement rules |
 | `pane_split` (headless fallback) & `task_spawn` | `cortlandd` (forwards visual split when window attached) | Spawns a daemon session directly with no tab yet; when a window attaches it reopens as a tab |

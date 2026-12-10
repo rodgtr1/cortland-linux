@@ -96,6 +96,7 @@ RepoFile parseRepoFile(const QByteArray& content) {
                   ? top.value(QStringLiteral("verify")).toMap()
                   : top;
     f.settings = settingsFrom(f.table);
+    f.proof = proof::configFrom(top.value(QStringLiteral("proof")).toMap());
     return f;
 }
 
@@ -128,6 +129,12 @@ QString repoFileRoot(const QString& root, const QString& repository) {
     // A dangling link is still the worktree's own.
     if (own.exists() || own.isSymLink() || !QFileInfo::exists(repoFilePath(repository))) return root;
     return repository;
+}
+
+proof::Config proofConfig(const QString& root) {
+    if (root.isEmpty()) return {};
+    const RepoFile f = readRepoFile(repoFileRoot(root, mainRepository(root)));
+    return f.error.isEmpty() ? f.proof : proof::Config{};
 }
 
 // --- trust ---------------------------------------------------------------------------

@@ -227,6 +227,47 @@ commands = [
 Each command has `timeout_seconds` (600 by default). Panes on a remote host
 don't run checks; workers there with no pane do.
 
+## Proof
+
+When an agent finishes, Cortland shows *that it works* instead of asking you to
+read the diff: the agent sends a short checklist mapping each part of your
+request to its proof. Cortland, not the agent, decides how loudly to show it
+on the agent's row in the Agents panel:
+
+- **Nothing** when no files changed.
+- **One line** by default: `Fixed RSS dates · checks passed`.
+- **Proof ready**, with the summary and each part (✓ proved, ✗ not), when the
+  change touched interface files (`*.html *.css *.scss *.tsx *.jsx *.vue
+  *.svelte *.qml` and templates), the project says so, your request asked
+  ("show me", "prove it"), the risky change alarm flagged it, or the agent
+  asked for it. The agent can raise the level, never lower it.
+
+A task's worker that changed files and reports without proof is asked once to
+send it; if it still doesn't, its row gets the line from its report and the
+checks. Which files call for a card is set per repository in
+`.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
+cards off for changed files and risky changes alike:
+
+```toml
+[proof]
+always = ["migrations/**"]   # these call for a card too
+never = ["docs/**"]          # these don't, even when they're interface files
+```
+
+Agents send proof with `cortland-ctl proof`, as JSON on stdin:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Fixed RSS dates",
+ "parts": [{"asked": "dates in RFC 822", "proof": "test feed_dates passes", "kind": "test"},
+           {"asked": "old links keep working", "proof": "", "kind": "note"}]}
+JSON
+```
+
+`kind` is `test`, `command`, `note` or `screenshot`; `"proof": ""` marks a part
+it couldn't prove, and `"want": "card"` asks for the full card. It works from a
+task's worker (kept with the worker, in the task file) and from any other pane.
+
 ## Risky changes
 
 When an agent's turn ends, Cortland scans what it changed and puts a line on

@@ -734,6 +734,8 @@ int main(int argc, char* argv[]) {
     // Turn snapshots: each pane's working tree as its agent starts a turn,
     // for the changes pane's This turn / This session scopes and Rewind.
     TurnCoordinator turnCoordinator;
+    automation.setTurnFiles([&turnCoordinator](const QString& paneId) { return turnCoordinator.turnFiles(paneId); });
+    QObject::connect(&turnCoordinator, &TurnCoordinator::changedFilesChanged, &automation, &Automation::agentRowsChanged);
     automation.setDaemonRunsChecks([&daemonControl] {
         return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("headless_checks"));
     });

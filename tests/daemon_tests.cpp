@@ -4116,7 +4116,9 @@ private slots:
                   "say() { printf '\\033]666;vte.ext.cortland.agent=%s\\033\\\\' \"$1\"; }\n"
                   "say busy; sleep 1; echo worse > code.txt; say done\n"
                   "while [ ! -e ../go ]; do sleep 0.1; done\n"
-                  "say busy; sleep 1; echo bad > code.txt; \"$CTL\" report 'all done' >/dev/null; say done\n"
+                  // Proof first, as its brief says, so the first mail is the checks'.
+                  "say busy; sleep 1; echo bad > code.txt; echo '{\"summary\": \"s\", \"parts\": [{\"asked\": \"a\"}]}' "
+                  "| \"$CTL\" proof >/dev/null; \"$CTL\" report 'all done' >/dev/null; say done\n"
                   "while read -r line; do echo \"$line\" >> ../inbox.log; case $line in *'</cortland>'*) break;; esac; done\n"
                   "say busy; sleep 1; echo good > code.txt; say done\n"
                   "exec sleep 60\n");
@@ -4973,6 +4975,79 @@ private slots:
         QFile::rename(rig.dir.filePath(name + QStringLiteral(".new")), rig.dir.filePath(name + QStringLiteral(".cmd")));
         (void)QTest::qWaitFor([&] { return QFileInfo::exists(rig.dir.filePath(name + QStringLiteral(".out"))); }, 20000);
         return rig.read(name + QStringLiteral(".out"));
+    }
+
+    // Proof (src/proof.h) with no window: a worker's is kept with it, one
+    // that changed files and sent none is asked once (never twice), and a
+    // pane that isn't a worker can send one too. Bad input is refused.
+    void headlessProofIsKeptAndAskedForOnce() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        auto workers = [&] {
+            QJsonArray out;
+            const QByteArray md = rig.read(file);
+            const int at = md.indexOf("<!-- cortland-task:");
+            if (at < 0) return out;
+            const int end = md.indexOf(" -->", at);
+            const QByteArray raw = md.mid(at + 19, end - at - 19).replace("--\\u003e", "-->");
+            return QJsonDocument::fromJson(raw).object().value(QStringLiteral("workers")).toArray();
+        };
+        auto proofMails = [&] { return int(rig.read(QStringLiteral("inbox.log")).count("kind=\"proof\"")); };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Moved the button", "parts": [{"asked": "button left", "proof": "tst passes", "kind": "test"},)"
+                  R"( {"asked": "same colour", "proof": ""}]})");
+
+        // Bad input is refused before anything is sent.
+        const QByteArray bad = tell(rig, "w1", QStringLiteral("echo '{\"summary\": \"x\"}' | %1 proof; echo exit=$?").arg(ctl));
+        QVERIFY2(bad.contains("\"parts\" must be a list") && bad.contains("exit=1"), bad.constData());
+
+        // w1 changes an interface file and sends proof before reporting.
+        rig.pane = w[0];
+        int before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/Main.qml"), "Item {}\n");
+        QVERIFY(tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json")).contains("Proof saved with task " + task.toUtf8()));
+        tell(rig, "w1", ctl + QStringLiteral(" report done"));
+        rig.report("done");
+        QTRY_VERIFY_WITH_TIMEOUT(workers()[0].toObject().value(QStringLiteral("changed")).toArray().contains(QStringLiteral("Main.qml")),
+                                 10000);
+        QJsonObject w1 = workers()[0].toObject();
+        QCOMPARE(w1.value(QStringLiteral("proof")).toObject().value(QStringLiteral("summary")).toString(),
+                 QStringLiteral("Moved the button"));
+        QCOMPARE(w1.value(QStringLiteral("proof")).toObject().value(QStringLiteral("parts")).toArray().size(), 2);
+        QVERIFY(!w1.value(QStringLiteral("proofAsked")).toBool());
+        QVERIFY(rig.read(file).contains("✓ button left: tst passes (test)"));
+        QTest::qWait(500);
+        QCOMPARE(proofMails(), 0);
+
+        // w2 changes a file and reports with no proof: asked once.
+        rig.pane = w[1];
+        before = rig.snapshots();
+        rig.report("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(rig.snapshots() > before, 10000);
+        rig.write(QStringLiteral("repo/README.md"), "docs\n");
+        tell(rig, "w2", ctl + QStringLiteral(" report 'Wrote the docs'"));
+        rig.report("done");
+        QTRY_COMPARE_WITH_TIMEOUT(proofMails(), 1, 10000);
+        QVERIFY(rig.read(QStringLiteral("inbox.log")).contains("cortland-ctl proof"));
+        QTRY_VERIFY_WITH_TIMEOUT(workers()[1].toObject().value(QStringLiteral("proofAsked")).toBool(), 5000);
+        QVERIFY(workers()[1].toObject().value(QStringLiteral("changed")).toArray().contains(QStringLiteral("README.md")));
+        QVERIFY(rig.read(file).contains("Asked once for proof"));
+        // It reports again, still without proof: never asked twice.
+        tell(rig, "w2", ctl + QStringLiteral(" report 'Wrote the docs, again'"));
+        QTest::qWait(1500);
+        QCOMPARE(proofMails(), 1);
+        QVERIFY(workers()[1].toObject().value(QStringLiteral("proof")).toObject().isEmpty());
+
+        // The lead isn't a worker: its proof is kept for its pane.
+        QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
     }
 
     // Two workers in one checkout: both rows and the log get the one run's

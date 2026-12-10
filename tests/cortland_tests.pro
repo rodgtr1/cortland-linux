@@ -35,6 +35,7 @@ HEADERS += \
     ../src/streamscanner.h \
     ../src/shellintegration.h \
     ../src/config.h \
+    ../src/proof.h \
     ../src/verify.h \
     ../src/handoff.h \
     ../src/panelayout.h \
@@ -43,6 +44,7 @@ HEADERS += \
     ../src/agentmail.h \
     ../src/agentinbox.h \
     ../src/taskboard.h \
+    ../src/turnsnapshots.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
     ../src/terminalcore.h \
@@ -93,6 +95,7 @@ SOURCES += \
     ../src/streamscanner.cpp \
     ../src/shellintegration.cpp \
     ../src/config.cpp \
+    ../src/proof.cpp \
     ../src/verify.cpp \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \
@@ -101,6 +104,7 @@ SOURCES += \
     ../src/agentmail.cpp \
     ../src/agentinbox.cpp \
     ../src/taskboard.cpp \
+    ../src/turnsnapshots.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \

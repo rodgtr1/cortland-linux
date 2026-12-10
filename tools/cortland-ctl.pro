@@ -6,5 +6,5 @@ TEMPLATE = app
 DESTDIR = $$OUT_PWD
 OBJECTS_DIR = obj/ctl
 MOC_DIR = moc/ctl
-HEADERS += ipcclient.h barstatus.h
-SOURCES += cortland-ctl.cpp ipcclient.cpp barstatus.cpp
+HEADERS += ipcclient.h barstatus.h ../src/proof.h
+SOURCES += cortland-ctl.cpp ipcclient.cpp barstatus.cpp ../src/proof.cpp

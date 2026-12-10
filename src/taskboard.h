@@ -23,6 +23,14 @@ struct Worker {
     QString doneWhen;
     QString command; // what it runs, for the record
     QString status;  // working, waiting on lead, reported, accepted, exited N, closed
+    // Proof (proof.h): what `cortland-ctl proof` sent (proof::toJson), empty
+    // for none; whether Cortland asked for it (it asks once, never twice);
+    // and the files it changed, repository-relative, as looked at when it
+    // reported or sent proof (`changedKnown`).
+    QJsonObject proof;
+    bool proofAsked = false;
+    QStringList changed;
+    bool changedKnown = false;
 };
 
 struct Entry {

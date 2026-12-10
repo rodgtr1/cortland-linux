@@ -1,5 +1,8 @@
 #include "daemonserver.h"
 
+#include "proof.h"
+#include "turnsnapshots.h"
+
 #include "agentmail.h"
 #include "agentstate.h"
 #include "config.h"
@@ -273,10 +276,44 @@ void DaemonServer::forgetPaneTaskState(const QString& paneId) {
     }
     m_childEvents.remove(paneId);
     m_outbox.remove(paneId);  // mail held for a pane that is gone
+    m_paneProofs.remove(paneId);
     for (const taskboard::Task& t : std::as_const(m_tasks)) {
         if (t.done && t.workerForPane(paneId)) scheduleTaskEviction(t.id);
     }
     if (changed) pushTaskChange(nullptr);
+}
+
+void DaemonServer::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
+    const DaemonSession* s = findSessionByPaneId(paneId);
+    if (!s || s->exited) return;
+    QString root = s->repoRoot();
+    if (s->isSandboxed()) {
+        // git runs out here: only on a repository whose config the sandbox
+        // can't write, and only on its own workspace (as for turn snapshots).
+        if (s->sandboxRoot().isEmpty() || !s->sandboxGitConfigProtected()) return;
+        root = s->sandboxRoot();
+    }
+    if (root.isEmpty()) return;
+    inBackground(
+        this, [root, paneId] { return turns::paneChangedFiles(turns::SnapshotService(), root, paneId); },
+        [this, paneId, mayAsk](const git::Result<QStringList>& files) {
+            taskboard::Worker* w = nullptr;
+            taskboard::Task* t = taskOfWorker(paneId, &w);
+            if (!t || !files.ok()) return;
+            w->changed = *files;
+            w->changedKnown = true;
+            const DaemonSession* s = findSessionByPaneId(paneId);
+            // Asked once, never twice; after that the inbox line stands in.
+            if (mayAsk && !w->changed.isEmpty() && w->proof.isEmpty() && !w->proofAsked && s && !s->exited) {
+                w->proofAsked = true;
+                deliverMail(paneId, agentmail::wrap(QString(), proof::askText(),
+                                                    {{QStringLiteral("kind"), QStringLiteral("proof")}}));
+                logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
+                          QStringLiteral("Asked once for proof (cortland-ctl proof)."));
+                return;
+            }
+            markTaskDirty(*t);
+        });
 }
 
 void DaemonServer::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
@@ -612,6 +649,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         logToTask(*t, taskboard::label(*w), QStringLiteral("lead"), kind, text);
         workerEvent(caller, {{QStringLiteral("type"), kind}});
+        if (!ask) lookAtWorkerFiles(caller, true);
         // Reported after its turn ended (from a background process): nothing
         // else starts the checks that waited for it.
         if (DaemonSession* s = findSessionByPaneId(caller);
@@ -625,6 +663,34 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                 QStringLiteral("No agent is running in the lead's pane: the message is queued until one is");
         }
         conn->reply(ipcOk(result));
+        return;
+    }
+
+    if (action == QLatin1String("task_proof")) {
+        proof::Proof p;
+        QString error;
+        if (!proof::fromJson(r.value(QStringLiteral("proof")).toObject(), &p, &error)) {
+            conn->reply(ipcFail(error));
+            return;
+        }
+        if (caller.isEmpty()) {
+            conn->reply(ipcFail(QStringLiteral("proof works only from a pane Cortland runs")));
+            return;
+        }
+        taskboard::Worker* w = nullptr;
+        if (taskboard::Task* t = taskOfWorker(caller, &w)) {
+            w->proof = proof::toJson(p);
+            logToTask(*t, taskboard::label(*w), QString(), QStringLiteral("proof"), proof::cardText(p));
+            // Once it has reported, what it changed is looked at again.
+            if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
+            conn->reply(ipcOk({{QStringLiteral("task"), t->id}, {QStringLiteral("stored"), true}}));
+            return;
+        }
+        m_paneProofs.insert(caller, proof::toJson(p));
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), caller},
+                        {QStringLiteral("proof"), m_paneProofs.value(caller)}});
+        conn->reply(ipcOk({{QStringLiteral("stored"), true}}));
         return;
     }
 

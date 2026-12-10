@@ -48,6 +48,7 @@ HEADERS += \
     src/riskalarm.h \
     src/riskcenter.h \
     src/riskscan.h \
+    src/proof.h \
     src/verify.h \
     src/gitdiff.h \
     src/turnsnapshots.h \
@@ -136,6 +137,7 @@ SOURCES += \
     src/riskalarm.cpp \
     src/riskcenter.cpp \
     src/riskscan.cpp \
+    src/proof.cpp \
     src/verify.cpp \
     src/gitdiff.cpp \
     src/turnsnapshots.cpp \

@@ -373,6 +373,10 @@ private:
                                         bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
                                         const QString& worktreeBranch, QString* error);
     void reloadOpenTasksFromSessions();
+    // Proof (src/proof.h): looks at the files a task's worker changed, stores
+    // them on it, and, with `mayAsk`, asks it once for proof when it changed
+    // some and sent none.
+    void lookAtWorkerFiles(const QString& paneId, bool mayAsk);
     void handleWorktree(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                         const DaemonSession* callerSession);
     void handlePaneRead(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
@@ -540,6 +544,9 @@ private:
     QList<EvictedTask> m_evictedTasks;
     static constexpr int kMaxEvictedTasks = 64;
     QHash<QString, QString> m_parentOf;
+    // The last proof each pane that isn't a task's worker sent (proof::toJson);
+    // windows get it as a `proof` state event.
+    QHash<QString, QJsonObject> m_paneProofs;
     QHash<QString, QStringList> m_outbox;
     QSet<QString> m_flushing;
     QHash<QString, QList<QJsonObject>> m_childEvents;

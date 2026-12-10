@@ -36,6 +36,7 @@ HEADERS += \
     ../src/turnsnapshots.h \
     ../src/turncoordinator.h \
     ../src/config.h \
+    ../src/proof.h \
     ../src/verify.h \
     ../src/sandbox.h \
     ../src/worktrees.h
@@ -68,6 +69,7 @@ SOURCES += \
     ../src/turnsnapshots.cpp \
     ../src/turncoordinator.cpp \
     ../src/config.cpp \
+    ../src/proof.cpp \
     ../src/verify.cpp \
     ../src/sandbox.cpp \
     ../src/worktrees.cpp

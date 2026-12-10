@@ -390,6 +390,48 @@ Rectangle {
                     font.italic: true
                     elide: Text.ElideRight
                 }
+                // Proof (proof.h): a line ("Fixed RSS dates · checks passed"),
+                // or, when Cortland calls for a card, "Proof ready" with the
+                // summary and each part as plain text.
+                Text {
+                    objectName: "proofLine"
+                    visible: rowItem.row.proofLevel === "line"
+                    width: parent.width
+                    text: rowItem.row.proofLine || ""
+                    textFormat: Text.PlainText
+                    color: appTheme.subtext0
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                    elide: Text.ElideRight
+                }
+                Column {
+                    objectName: "proofCard"
+                    visible: rowItem.row.proofLevel === "card"
+                    width: parent.width
+                    spacing: 1
+                    Text {
+                        width: parent.width
+                        text: rowItem.row.proofTitle || ""
+                        textFormat: Text.PlainText
+                        color: appTheme.accent
+                        font.bold: true
+                        font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                        elide: Text.ElideRight
+                        HoverHandler { id: proofHover }
+                        ToolTip.visible: proofHover.hovered && (rowItem.row.proofWhy || "").length > 0
+                        ToolTip.delay: 600
+                        ToolTip.text: rowItem.row.proofWhy || ""
+                    }
+                    Text {
+                        width: parent.width
+                        text: rowItem.row.proofText || ""
+                        textFormat: Text.PlainText
+                        color: appTheme.subtext0
+                        font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 12
+                        elide: Text.ElideRight
+                    }
+                }
                 // "N files changed" by its agent this turn: opens the turn.
                 // Not on a compact worker row.
                 Text {

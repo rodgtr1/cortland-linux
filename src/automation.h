@@ -13,6 +13,7 @@
 
 #include "agentinbox.h"
 #include "panenames.h"
+#include "proof.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 
@@ -138,6 +139,9 @@ public:
     void setDaemonRunsChecks(std::function<bool()> answer) { m_daemonRunsChecks = std::move(answer); }
     // The risky change alarm's warnings for a row (RiskCenter::summary).
     void setRiskSummary(std::function<QVariantMap(const QString& paneId)> summary) { m_riskSummary = std::move(summary); }
+    // The files a pane's last turn changed, repository-relative (the
+    // TurnCoordinator's), for proof on a pane that isn't a task's worker.
+    void setTurnFiles(std::function<QStringList(const QString& paneId)> files) { m_turnFiles = std::move(files); }
     // A headless session's id in cortlandd, or empty.
     QString headlessSession(const QString& paneId) const { return m_headless.value(paneId).sessionId; }
     // cortlandd, not this window, snapshots and checks this pane's turns: a
@@ -284,6 +288,13 @@ private:
     void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                    const QString& text);
     void saveTask(const taskboard::Task& task);
+    // As DaemonServer::lookAtWorkerFiles, for when no cortlandd runs.
+    void lookAtWorkerFiles(const QString& paneId, bool mayAsk);
+    // A row's proof fields (proofLevel, proofLine, proofTitle, proofText,
+    // proofWhy), from what Cortland knows (proof::decide).
+    void addProof(QVariantMap& row, const taskboard::Task* task, const taskboard::Worker* worker,
+                  const QString& root, const QVariantMap& risk, const QString& checksText) const;
+    proof::Config proofConfig(const QString& root) const;
     QJsonObject taskJson(const taskboard::Task& task) const;
     // A worker's status as its header and the Agents panel show it:
     // {status, tone}. "needs you" when its agent stopped for the person.
@@ -361,6 +372,11 @@ private:
     QHash<QString, QDateTime> m_fromHeadless;
     std::function<bool()> m_daemonRunsChecks;
     std::function<QVariantMap(const QString&)> m_riskSummary;
+    std::function<QStringList(const QString&)> m_turnFiles;
+    // The last proof each pane that isn't a task's worker sent (proof::toJson).
+    QHash<QString, QJsonObject> m_paneProofs;
+    // `[proof]` by checkout, with the verify.toml's modification time it was read at.
+    mutable QHash<QString, std::pair<qint64, proof::Config>> m_proofConfigs;
     QHash<QString, Headless> m_headless;
     QHash<QString, QVariantMap> m_releasedChecks;  // whose pane hasn't attached yet
     void passOnReleasedChecks(const QString& paneId);

@@ -1952,12 +1952,45 @@ any pane that isn't some task's worker (the person).
 |---|---|---|
 | `task_new` | `text` (the request, verbatim, required), `name` (title) | Makes the calling pane the lead; replies `{task, file}`. |
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
-| `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. |
+| `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
+| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot` (the last two kept as text for now); `want` may only be `"card"`. Other keys are ignored. Bad input fails with what's wrong. From a task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). |
 | `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane. Worktrees stay. |
+
+### Proof
+
+Cortland decides how loudly a worker's finished work is shown, from its own
+signals, once the worker has reported (or, for any other pane, once its turn
+is done and it sent proof):
+
+- **nothing**: no files changed (the agent's proof raises it to a line);
+- **line** (default): the proof's summary, else the report's first line, then
+  the checks;
+- **card**: the changed files include interface files (`*.html *.htm *.css
+  *.scss *.tsx *.jsx *.vue *.svelte *.qml`, `**/templates/**` and template
+  extensions: `src/proof.cpp`, `interfaceGlobs`), the repository's `[proof]`
+  `always` globs match one, the request or the worker's part asks for proof
+  ("show me", "prove it"), the risky change alarm has a warning on the pane, or
+  the proof has `want: "card"`. A card without proof sent falls back to the line.
+
+The agent can raise the level, never lower it. Files changed are the worker's
+working tree against its oldest turn snapshot (committed changes count), kept
+on the worker as `changed` once looked at. `[proof]` in `.cortland/verify.toml`
+(beside `[verify]`; read whether or not its commands were allowed) has
+`always = [globs]` and `never = [globs]`: `always` beats `never`; `never` takes
+files off the interface list, and when it covers every changed file the risky
+change signal is off too (`never = ["**"]` turns cards off for changed files).
+Globs: `*` and `?` within a folder, `**` across; one without `/` matches a
+file name anywhere.
+
+When a worker reports with files changed and no proof, Cortland asks it once,
+as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
+worker; it never asks again. Inbox rows carry `proofLevel` (`line`/`card`),
+`proofLine`, `proofWhy`, and for a card `proofTitle` ("Proof ready") and
+`proofText` (the summary, then `✓ asked: proof (kind)` / `✗ asked: not proved`).
 
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
 `pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or

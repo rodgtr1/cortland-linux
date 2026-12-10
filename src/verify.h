@@ -1,5 +1,7 @@
 #pragma once
 
+#include "proof.h"
+
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QHash>
@@ -83,6 +85,10 @@ struct RepoFile {
     QString error;  // a parse error; nothing from the file is used then
     QVariantMap table;  // the [verify] table, or the top level
     Settings settings;
+    // `[proof]`: which changed files call for a full proof card (proof.h).
+    // Only what's shown depends on it, so it's read whether or not the file's
+    // commands were allowed to run.
+    proof::Config proof;
 };
 QString repoFilePath(const QString& root);
 RepoFile parseRepoFile(const QByteArray& content);
@@ -94,6 +100,9 @@ QString mainRepository(const QString& root);
 // The checkout whose verify.toml a root uses: its own, or the main checkout's
 // for a worktree without one (an ignored .cortland isn't in a new worktree).
 QString repoFileRoot(const QString& root, const QString& repository);
+// The `[proof]` settings a checkout uses: its verify.toml's, or the main
+// checkout's (repoFileRoot); empty when there's none or it doesn't parse.
+proof::Config proofConfig(const QString& root);
 
 // Where a repository's verify.toml content came from.
 //
