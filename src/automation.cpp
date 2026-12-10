@@ -1351,7 +1351,8 @@ QVariantMap Automation::paneTags() const {
                 int waiting = 0, open = 0, busy = 0;
                 for (const taskboard::Worker& w : t.workers) {
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
-                    if (taskboard::atWork(w)) ++busy;
+                    // Busy = still working; a worker waiting on the lead isn't.
+                    if (w.status == "starting" || w.status == "working") ++busy;
                     // Its workers with a pane, and those with none (headless).
                     if (pane(w.paneId) || (m_headless.contains(w.paneId) && !m_headless[w.paneId].exited)) ++open;
                 }
