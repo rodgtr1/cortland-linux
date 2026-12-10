@@ -3,8 +3,10 @@ import QtQuick.Controls
 
 // The compact review box (QueueView.qml), opened from a Needs you review
 // card: a decision, not the details. Over the dimmed panel: the item's
-// title and where it sits, its checks' result (Check output on demand), what
-// it's done when, the worker's report in a line, a feedback box, and Accept,
+// title and where it sits, its checks' result (Check output on demand), the
+// agent review's verdict and sign-off (its feedback fills the feedback box
+// when it would send it back), what it's done when, the worker's report in a
+// line, a feedback box, and Accept,
 // Send back and View diff (the drawer's own actions: QueueView.accept,
 // sendBack, openItemDiff). Full details opens the drawer on it; a tap
 // outside, the X or Escape closes it.
@@ -57,10 +59,25 @@ Item {
         target: box.v
         function onSelectedChanged() {
             feedback.text = ""
+            box.prefilledFor = ""
             box.showOutput = false
             flick.contentY = 0
         }
     }
+    // The reviewer would send it back (review: suggest): its feedback fills
+    // Send back, once per review, for you to edit and send.
+    property string prefilledFor: ""
+    function prefill() {
+        const key = (it.id || "") + ":" + (it.review_round || 0)
+        // With the item's detail: its reviews hold the whole feedback.
+        if (it.state !== "review" || it.verdict !== "send_back" || prefilledFor === key || d.id !== it.id) return
+        const text = v.verdictText(it, d)
+        if (!text) return
+        prefilledFor = key
+        if (!feedback.text.trim()) feedback.text = text
+    }
+    onItChanged: prefill()
+    onDChanged: prefill()
 
     // The dimmed panel: a tap on it closes the box (and acts on nothing under it).
     Rectangle {
@@ -209,6 +226,35 @@ Item {
                         item: box.it
                         checks: box.checks
                         showOutput: true
+                    }
+                }
+
+                // The agent review: running, or its verdict and sign-off.
+                Column {
+                    objectName: "queueReviewAgent"
+                    visible: box.v.reviewLine(box.it).length > 0
+                    width: parent.width
+                    spacing: box.v.px(6)
+                    Text {
+                        objectName: "queueReviewVerdict"
+                        width: parent.width
+                        text: box.v.reviewLine(box.it)
+                        color: box.it.verdict === "send_back" || box.it.verdict === "needs_you" ? box.v.cNeeds : box.v.cText
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: box.v.px(13)
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        objectName: "queueReviewSignoff"
+                        visible: text.length > 0
+                        width: parent.width
+                        text: box.v.verdictText(box.it, box.d)
+                        color: box.v.cText
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 6
+                        elide: Text.ElideRight
+                        lineHeight: 1.15
+                        font.pixelSize: box.v.px(13)
                     }
                 }
 

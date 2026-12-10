@@ -4,7 +4,8 @@ import QtQuick.Controls
 // The queue's detail drawer (QueueView.qml), sliding in from the right: id
 // and where, title and status, worker, branch, base and after, the worker's
 // question with an answer box when blocked, the spec, in review what it's
-// done when, the report and each check with its output, and the actions for
+// done when, the report, the agent review's verdicts, and each check with its
+// output, and the actions for
 // the item's state (a feedback box for Send back).
 Rectangle {
     id: drawer
@@ -41,12 +42,16 @@ Rectangle {
     }
     // The whole question arrives with the detail, after the tap: keep the
     // box in view if it has the focus.
-    onDChanged: if (answer.activeFocus) Qt.callLater(drawer.scrollToAnswer)
+    onDChanged: {
+        if (answer.activeFocus) Qt.callLater(drawer.scrollToAnswer)
+        prefill()
+    }
 
     Connections {
         target: drawer.v
         function onSelectedChanged() {
             feedback.text = ""
+            drawer.prefilledFor = ""
             answer.text = ""
             allowPath.text = ""
             drawer.showOutput = false
@@ -55,6 +60,19 @@ Rectangle {
         }
     }
     Timer { id: dropTimer; interval: 3000; onTriggered: drawer.confirmDrop = false }
+    // As the review box: the reviewer's feedback fills Send back, once per review.
+    property string prefilledFor: ""
+    function prefill() {
+        const key = (it.id || "") + ":" + (it.review_round || 0)
+        // With the item's detail: its reviews hold the whole feedback.
+        if (state_ !== "review" || it.verdict !== "send_back" || prefilledFor === key || d.id !== it.id) return
+        const text = v.verdictText(it, d)
+        if (!text) return
+        prefilledFor = key
+        if (!feedback.text.trim()) feedback.text = text
+    }
+    onItChanged: prefill()
+    readonly property var reviews: d.reviews || []
 
     function afterOf() {
         const ids = it.after || []
@@ -438,6 +456,44 @@ Rectangle {
                 spacing: drawer.v.px(8)
                 Heading { text: qsTr("Report") }
                 Markdown { objectName: "queueReport"; text: (drawer.d.report || "").trim() }
+            }
+
+            // The agent review: what it's doing now, and each verdict so far.
+            Column {
+                objectName: "queueDrawerAgentReview"
+                visible: drawer.v.reviewLine(drawer.it).length > 0 || drawer.reviews.length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Agent review") }
+                Text {
+                    objectName: "queueDrawerVerdict"
+                    visible: text.length > 0
+                    width: parent.width
+                    text: drawer.v.reviewLine(drawer.it)
+                    color: drawer.v.cText
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(13)
+                    font.weight: Font.Medium
+                }
+                Repeater {
+                    objectName: "queueDrawerReviews"
+                    model: drawer.reviews
+                    delegate: Column {
+                        required property var modelData
+                        width: parent.width
+                        spacing: drawer.v.px(4)
+                        Text {
+                            width: parent.width
+                            text: qsTr("Review %1 · %2 · %3").arg(modelData.round || 1).arg(modelData.label || modelData.verdict)
+                                  .arg(drawer.v.reviewActionText(modelData))
+                                  + ((modelData.followups || []).length ? " · " + qsTr("follow-ups %1").arg(modelData.followups.join(", ")) : "")
+                            color: drawer.v.cSub
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        Markdown { width: parent.width; text: String(modelData.text || "").trim() }
+                    }
+                }
             }
 
             // Checks: each one's result; Check output shows what it printed.

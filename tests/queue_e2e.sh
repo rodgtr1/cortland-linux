@@ -1,7 +1,8 @@
 #!/bin/bash
 # End-to-end run of the queue's runner and CLI (docs/queue.md, phases 2 and 3)
 # against the dev build, offscreen, on its own socket, with fake workers
-# (tests/fixtures/fake-queue-worker.sh) in a throwaway repository.
+# (tests/fixtures/fake-queue-worker.sh) and reviewers
+# (tests/fixtures/fake-queue-reviewer.sh) in a throwaway repository.
 #
 #   tests/queue_e2e.sh [testbed]       (default ~/Repos/queue-testbed)
 #
@@ -16,6 +17,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 testbed=$(cd "${1:-$HOME/Repos/queue-testbed}" && pwd) || exit 1
 ctl_bin=$here/build/tools/cortland-ctl
 fake=$here/tests/fixtures/fake-queue-worker.sh
+reviewer=$here/tests/fixtures/fake-queue-reviewer.sh
 [ -x "$here/build/cortland" ] && [ -x "$ctl_bin" ] || { echo "build first: bin/build"; exit 1; }
 [ -z "$(git -C "$testbed" status --porcelain)" ] || { echo "$testbed isn't clean"; exit 1; }
 [ "$(git -C "$testbed" branch --show-current)" = main ] || { echo "$testbed isn't on main"; exit 1; }
@@ -37,6 +39,7 @@ cat >"$scratch/home/.config/cortland/config.toml" <<EOF
 enabled = true
 max_running = 2
 worker = "$fake pass $ctl_bin"
+reviewer = "$reviewer accept $ctl_bin"
 
 [sandbox]
 # The fake worker and the dev cortland-ctl, inside sandboxed workers.
@@ -71,8 +74,19 @@ wait_state() {
     echo "  $1 is $(field "$1" state), not $2: $(ctl queue show "$1" | jq -c '{state,reason,checks,checks_detail,waiting}')"
     return 1
 }
+# Waits until item $1's field $2 is $3 (60 s).
+wait_for_field() {
+    local i
+    for i in $(seq 1 240); do
+        [ "$(field "$1" "$2")" = "$3" ] && return 0
+        sleep 0.25
+    done
+    echo "  $1's $2 is $(field "$1" "$2"), not $3: $(ctl queue show "$1" | jq -c '{state,verdict,verdict_text,review_round,agent_review}')"
+    return 1
+}
 add() { ctl queue add "$@" | jq -r '.id'; }
 worker_pane() { ctl task status "$(field "$1" task)" | jq -r '.workers[0].pane_id'; }
+pane_open() { ctl pane list | jq -e --arg p "$1" '.result.panes[] | select(.pane_id == $p)' >/dev/null; }
 
 cleanup() {
     if [ -n "${app_pid:-}" ]; then
@@ -100,6 +114,9 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 2' INT TERM
+
+# Waits until the shell test $1 holds (10 s).
+wait_for() { local i; for i in $(seq 1 40); do eval "$1" && return 0; sleep 0.25; done; return 1; }
 
 # --- the dev app -------------------------------------------------------------------
 "${env_dev[@]}" QT_QPA_PLATFORM=offscreen "$here/build/cortland" >"$scratch/app.log" 2>&1 &
@@ -142,15 +159,30 @@ pane_a=$(worker_pane "$a")
 check "workers are sandboxed by default" '[ "$(ctl pane sandbox-info "$pane_a" | jq -r .sandboxed)" = true ]'
 tab_a=$(ctl pane list | jq -r --arg p "$pane_a" '.result.panes[] | select(.pane_id == $p) | .tab_id')
 tab_panes() { ctl pane list | jq --arg t "$1" '[.result.panes[] | select(.tab_id == $t)] | length'; }
-check "the first worker opens the Queue · <repo> tab as its only pane" \
+# Panes in tab $1 that aren't item $2's (its worker, or its reviewer below it).
+others_in_tab() {
+    ctl pane list | jq --arg t "$1" --argjson w "$(ctl task status "$(field "$2" task)" | jq '[.workers[].pane_id]')" \
+        '[.result.panes[] | select(.tab_id == $t) | select(.pane_id as $p | $w | index($p) | not)] | length'
+}
+check "the first worker opens the Queue · <repo> tab, with no other pane" \
     '[ -n "$tab_a" ] && [ "$tab_a" != "$(ctl pane list | jq -r --arg p "$host" ".result.panes[] | select(.pane_id == \$p) | .tab_id")" ] &&
-     [ "$(tab_panes "$tab_a")" = 1 ] && [ -z "$(ctl queue status | jq -r ".anchor_pane // empty")" ]'
+     [ "$(others_in_tab "$tab_a" "$a")" = 0 ] && [ -z "$(ctl queue status | jq -r ".anchor_pane // empty")" ]'
+
+check "checks pass: the reviewer accepts, with a sign-off, and leaves it for you (review: suggest)" \
+    'wait_for_field "$a" verdict accept && [ "$(field "$a" state)" = review ] && [[ "$(field "$a" verdict_text)" == *"queue-$a.txt"* ]] &&
+     [ "$(ctl queue show "$a" | jq -r ".reviews[0].action")" = for_you ]'
+check "the reviewer is a second worker of the item's task, its pane closed after its verdict" \
+    'rp=$(ctl task status "$(field "$a" task)" | jq -r ".workers[1] | select(.role == \"reviewer\") | .pane_id") && [ -n "$rp" ] &&
+     wait_for "! pane_open $rp"'
+check "the verdict is in the task file" 'grep -q "Verdict, review 1 (review: suggest): accepted" "$(ctl task status "$(field "$a" task)" | jq -r .file)"'
+check "a verdict from outside the reviewer's pane is refused" '! ctl queue verdict "$a" accept "Me too." >/dev/null 2>&1'
 
 # --- send back, accept with worktree cleanup ---------------------------------------
 ctl queue send-back "$a" "Add one more line, please." >/dev/null
 check "send back: review → running" '[ "$(field "$a" state)" = running ] || [ "$(field "$a" state)" = checking ]'
 check "send back reaches the same worker, which reports again" \
     'wait_state "$a" review && ctl queue show "$a" | jq -r .report | grep -q "Round 2"'
+check "its next report gets a fresh review (round 2)" 'wait_for_field "$a" verdict accept && [ "$(field "$a" review_round)" = 2 ]'
 wt_a=$(field "$a" worktree)
 ctl queue accept "$a" >/dev/null
 check "accept: review → done" '[ "$(field "$a" state)" = done ]'
@@ -326,6 +358,38 @@ check "retrying a dependency leaves the started dependent stale, and tells its w
      grep -q "Stop: $c1" "$(ctl task status "$(field "$c2" task)" | jq -r .file)"'
 ctl queue drop "$(jq -r .stack <<<"$chain")" >/dev/null
 
+# --- the agent review: send_back and accept modes, follow-ups, needs you, you first -----------
+spec_with() {  # title, review_by mode, review mode → a spec file's path
+    local f="$scratch/review-$1.md"
+    printf -- '---\ntitle: %s\nreview_by: %s %s %s\nreview: %s\n---\nWrite a file and commit it.\n' \
+        "$1" "$reviewer" "$2" "$ctl_bin" "$3" >"$f"
+    echo "$f"
+}
+rb=$(ctl queue add --file "$(spec_with "Sent back by the reviewer" send-back-once send_back)" --ready | jq -r .id)
+check "review: send_back sends the feedback itself; the next review accepts, and that's left for you" \
+    'wait_for_field "$rb" review_round 2 && wait_for_field "$rb" verdict accept && [ "$(field "$rb" state)" = review ] &&
+     ctl queue show "$rb" | jq -r .report | grep -q "Round 2" &&
+     [ "$(ctl queue show "$rb" | jq -r "[.reviews[].action] | join(\",\")")" = "sent_back,for_you" ]'
+check "the reviewer's feedback is in the task file, from the reviewer" \
+    'grep -q "Write one more line in queue-$rb.txt" "$(ctl task status "$(field "$rb" task)" | jq -r .file)"'
+ctl queue drop "$rb" >/dev/null
+ra=$(ctl queue add --file "$(spec_with "Accepted with a follow-up" follow-ups accept)" --ready | jq -r .id)
+check "review: accept accepts by itself (never merging), with the reviewer's follow-up as a draft fix item" \
+    'wait_state "$ra" done && [ "$(field "$ra" verdict)" = follow_ups ] && fx2=$(ctl queue show "$ra" | jq -r ".followups[0]") &&
+     [ "$(field "$fx2" state)" = draft ] && [ "$(field "$fx2" fix_of)" = "$ra" ] && [[ "$(field "$ra" verdict_text)" == *"$fx2"* ]] &&
+     [ -z "$(git -C "$testbed" branch --merged main --list "queue/$ra*")" ]'
+ctl queue drop "$(ctl queue show "$ra" | jq -r ".followups[0]")" >/dev/null
+rn=$(ctl queue add --file "$(spec_with "Needs the person" needs-you accept)" --ready | jq -r .id)
+check "needs_you is the person's, even with review: accept" \
+    'wait_for_field "$rn" verdict needs_you && sleep 1 && [ "$(field "$rn" state)" = review ]'
+ctl queue drop "$rn" >/dev/null
+rs=$(ctl queue add --file "$(spec_with "You first" silent suggest)" --ready | jq -r .id)
+check "while the agent reviews, the item says so" 'wait_for_field "$rs" agent_review reviewing'
+ctl queue accept "$rs" >/dev/null
+check "accepting first stops the review" \
+    '[ "$(field "$rs" state)" = done ] && [ -z "$(field "$rs" verdict)" ] &&
+     wait_for "grep -q \"Review stopped: you accepted it first\" \"$(ctl task status "$(field "$rs" task)" | jq -r .file)\""'
+
 # --- sandbox: false; agent panes only add drafts -------------------------------------------
 cat >"$scratch/open.md" <<'EOF'
 ---
@@ -353,8 +417,6 @@ check "stop: the runner is off" '[ "$(ctl queue status | jq -r .running)" = fals
 
 # --- phase 3: the folder watcher, the template, edits, reorder -----------------------------
 qdir=$testbed/.cortland/queue
-# Waits until the shell test $1 holds (10 s).
-wait_for() { local i; for i in $(seq 1 40); do eval "$1" && return 0; sleep 0.25; done; return 1; }
 id_titled() { ctl queue list | jq -r --arg t "$1" '[.[] | select(.title == $t)][0].id // empty'; }
 wait_titled() { wait_for '[ -n "$(id_titled "'"$1"'")" ]'; }
 

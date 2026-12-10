@@ -303,6 +303,36 @@ Rectangle {
         if (!c) return qsTr("Not checked yet.")
         return item.checks_detail || qsTr("Checks failed.")
     }
+    // The agent review in a line (docs/queue.md, "The reviewer"):
+    // "Checks passed · reviewed by agent: accepted", or while it runs,
+    // "Checks passed · agent reviewing…". Empty without one.
+    function reviewLine(item) {
+        if (!item) return ""
+        const c = item.checks || ""
+        const head = c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
+        let tail = ""
+        if (item.agent_review === "reviewing") tail = qsTr("agent reviewing\u2026")
+        else if (item.verdict_label) tail = qsTr("reviewed by agent: %1").arg(item.verdict_label)
+        if (!tail) return ""
+        return head ? head + " \u00b7 " + tail : tail.charAt(0).toUpperCase() + tail.slice(1)
+    }
+    // The verdict's whole text: its entry in the item's reviews (queue_show),
+    // else the line the item keeps.
+    function verdictText(item, detail) {
+        if (!item || !item.verdict) return ""
+        const reviews = (detail && detail.id === item.id && detail.reviews) || []
+        const last = reviews.length ? reviews[reviews.length - 1] : null
+        if (last && last.verdict === item.verdict && (!item.review_round || last.round === item.review_round))
+            return String(last.text || "")
+        return String(item.verdict_text || "")
+    }
+    // What a review history entry's runner did, in words.
+    function reviewActionText(entry) {
+        const a = (entry && entry.action) || ""
+        if (a === "sent_back") return qsTr("sent back by itself")
+        if (a === "accepted") return qsTr("accepted by itself")
+        return qsTr("left for you")
+    }
     function checksTone(item) {
         const c = (item && item.checks) || ""
         return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
@@ -890,10 +920,24 @@ Rectangle {
                                     Tap { onTapped: card.open() }
                                 }
                                 Text {
+                                    objectName: "queueNeedsMeta:" + card.n.id
                                     width: parent.width
                                     visible: text.length > 0
                                     text: card.n.meta || ""
                                     color: view.cSub
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                    lineHeight: 1.15
+                                    font.pixelSize: view.px(12)
+                                }
+                                // The reviewer's sign-off or feedback.
+                                Text {
+                                    objectName: "queueNeedsSignoff:" + card.n.id
+                                    width: parent.width
+                                    visible: text.length > 0
+                                    text: card.n.signoff || ""
+                                    color: view.cText
                                     wrapMode: Text.WordWrap
                                     maximumLineCount: 3
                                     elide: Text.ElideRight

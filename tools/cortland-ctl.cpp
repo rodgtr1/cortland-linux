@@ -378,6 +378,17 @@ QJsonObject queueRequest(const QStringList& args) {
         r["text"] = textArg(args.mid(2));
         return r;
     }
+    if (sub == "verdict") {
+        // The item's reviewer's, from its pane: accept | follow_ups | send_back | needs_you.
+        r["action"] = "queue_verdict";
+        needId("an item id, a verdict and its text");
+        if (args.size() < 4)
+            throw CliError{"queue verdict requires the verdict (accept | follow_ups | send_back | needs_you) and its "
+                           "text (or - to read it from stdin)"};
+        r["verdict"] = args[2];
+        r["text"] = textArg(args.mid(3));
+        return r;
+    }
     if (sub == "drop") {
         r["action"] = "queue_drop";
         needId("an item or stack id");
@@ -407,7 +418,7 @@ QJsonObject queueRequest(const QStringList& args) {
         return r;
     }
     throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | retry | drop | "
-                   "order | new | start | stop | status"};
+                   "order | new | start | stop | status | verdict"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -626,6 +637,8 @@ QJsonObject makeRequest(const QStringList& args) {
   queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
   queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
+  queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
+                          from the item's reviewer only: its one verdict, with a sign-off or feedback
   queue drop <id|stack> [--remove-worktree] | queue start | stop | status
   queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
   queue new               write a new spec from the template into the queue folder and print its

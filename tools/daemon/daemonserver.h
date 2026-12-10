@@ -8,6 +8,7 @@
 #include "telemetrycore.h"
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QFileSystemWatcher>
 #include <QHash>
 #include <QJsonArray>
@@ -428,6 +429,10 @@ private:
         QSet<QString> checking;  // items whose checks are running
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
+        QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
+        QSet<QString> reviewStarting;  // items whose review is starting (the worktree's snapshot)
+        QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
+        bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
     };
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -446,7 +451,10 @@ private:
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.
     void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
-    void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId);
+    // `kind` and `reason` override the item's (a review's: "review" and the
+    // verdict).
+    void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
+                       const QString& reason = {});
     // A worker's turn ended without a report: a usage limit pauses the
     // runner, a sandbox denial blocks the item (never silent).
     void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);
@@ -477,7 +485,41 @@ private:
     void queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force);
     // Items started on `id`'s work go stale (it was retried or dropped).
     void queueMarkStale(const QString& root, const QString& id);
+    // Accept and send back, as you (queue_accept, queue_send_back) or the
+    // reviewer (its verdict, as far as [queue] review lets it): the item is
+    // saved, its task logged, and the worker's run ended or messaged. Empty
+    // when done, else why not (the item is left as it was).
+    QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    // Closes a queue pane (a worker's or reviewer's) in its window, its tab
+    // too when it's the last there.
+    void queueClosePane(const QString& paneId);
+    // The agent review (docs/queue.md, "The reviewer"): once checks pass, a
+    // reviewer worker in the item's task, beside its worker; its verdict
+    // (queue_verdict, from its pane only) goes as far as [queue] review lets.
+    // It snapshots the branch and worktree first (off the event loop), so a
+    // verdict from a reviewer that changed them isn't acted on.
+    void queueStartReview(const QString& root, const QString& id);
+    void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
+    // Reviews started before this cortlandd whose reviewer is gone become
+    // the person's ("the reviewer stopped: Cortland restarted"). Once per
+    // repository, from queueWatch.
+    void queueRecoverReviews(const QString& root);
+    void queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane);
+    // Records `verdict` (and its whole text) on the item, in its reviews
+    // file and its task, closes the reviewer's pane, and acts on it.
+    // `forYou`: not acted on whatever the mode, for this reason (the
+    // reviewer changed the worktree, or it stopped).
+    QJsonObject queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict, const QString& text,
+                                  const QString& by, const QString& forYou = QString());
+    // What the item's reviewer sends its lead: a report or question isn't a
+    // verdict, an exit or a second turn without one hands it to you.
+    void queueReviewerEvent(const QString& root, taskboard::Task& task, taskboard::Worker& reviewer,
+                            const QJsonObject& event);
+    // Stops the item's running review (you acted first): its pane closes.
+    void queueStopReview(const QString& root, queue::Item& item, const QString& why);
     QHash<QString, QueueRunner> m_queues;
+    const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 
     // Checks for sessions with no pane (daemonchecks.cpp): the project's
     // commands after a turn that changed files, as a window runs them for its

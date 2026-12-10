@@ -35,6 +35,8 @@ stack: s9qd2            # set when the item belongs to a stack
 done_when: verify       # default; or a sentence the worker reports against
 timeout: 2h             # phase 4
 budget_usd: 10          # phase 4
+review_by: claude --model sonnet   # optional: who reviews it (The reviewer)
+review: suggest         # optional: suggest | send_back | accept | off
 ---
 <the spec, verbatim: what to build, files it may touch, what not to touch,
 how to tell it's done, what to do if stuck>
@@ -164,7 +166,7 @@ is, fix on top.**
 
 ```
 draft ──ready──▶ ready ──(slot free, deps met)──▶ running
-running ──worker reports──▶ checking ──pass──▶ review ──accept──▶ done
+running ──worker reports──▶ checking ──pass──▶ review (agent review, then you) ──accept──▶ done
                                     └─fail──▶ running (failure sent back, max 1 automatic round)
                                               └─fails again──▶ review (marked failing)
 review ──send back (your feedback)──▶ running
@@ -176,14 +178,16 @@ any ──drop──▶ dropped
 ```
 
 - **Review gate:** passing checks only gets an item to `review`. Only you
-  move it to `done`. Done means accepted, and it doesn't merge. Merging
+  move it to `done`, unless you let the reviewer accept (`review: accept`,
+  see The reviewer). Done means accepted, and it doesn't merge. Merging
   stays an ordinary git step (the Changes panel already has one for a
   worktree).
 - **No checks configured:** an item can't be marked ready unless its
   `done_when` is a sentence. In that case review shows the worker's report
   and no check result, and the panel notes that this repo has no checks.
-- **Send back count:** there's no limit, because you're the one sending.
-  The automatic round on failed checks is limited to one.
+- **Send back count:** there's no limit when you're the one sending. The
+  reviewer's own send backs stop at `max_review_rounds`, and the automatic
+  round on failed checks is limited to one.
 
 ## The runner
 
@@ -263,8 +267,84 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `--remove-worktree`. Branches always stay.
 - **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
   `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
-  `reason`, `finished` and `worktree_note`. `queue show` and `queue list`
+  `reason`, `finished` and `worktree_note`, and the review's fields (The
+  reviewer). `queue show` and `queue list`
   add "behind main by N" from git.
+
+## The reviewer
+
+Delegating usually means another agent reviews; the queue's runner does too.
+Once an item's checks pass (or the repo has none), the runner starts a
+**reviewer**: a second worker in the item's task (role `reviewer`), in a pane
+below the item's worker in the queue's tab, sandboxed like it and in the
+same worktree. Its brief is the spec (the task's request) and what it's done
+when, the base and branch, the checks' result, and how to give a verdict. It
+reads `git diff <base>...<branch>` and the code, not the worker's report, and
+mustn't change anything. While it works, the item stays in `review` and says
+"agent reviewing…".
+
+- **Who reviews:** the item's `review_by:` (or the stack plan's, as for
+  `worker:`), else `[queue] reviewer`, else a model other than the worker's:
+  `claude --model sonnet`, or `claude --model opus` when the worker is
+  already sonnet. Set `[queue] reviewer` to change it for every item.
+- **One verdict,** with `cortland-ctl queue verdict <id> <verdict> "<text>"`,
+  accepted only from that item's current reviewer's pane:
+  - `accept`, with a short sign-off: what it checked, why it passes.
+  - `follow_ups`: it passes, and what's left becomes fix items the reviewer
+    adds itself first (`queue add --fix-of <id>`), named in the sign-off.
+    They start as drafts, or ready with `[queue] followups = "ready"`.
+    `follow_ups` with no fix item added since the review started is refused.
+  - `send_back`, with its feedback to the worker.
+  - `needs_you`: only for a change of scope, a product choice, something it
+    can't judge, or an interface change it can't see (no screenshots).
+  A question from the reviewer counts as `needs_you`; a report isn't a
+  verdict (it's told so). If its turn ends without one it's reminded once,
+  and the second time, or if it exits, the item is yours (`needs_you`).
+- **How far it goes on its own:** the item's `review:`, else `[queue]
+  review`:
+  - `suggest` (default): the verdict is shown, and a send back's feedback
+    fills the Send back box; you click.
+  - `send_back`: a send back goes to the worker by itself (from the
+    reviewer, logged as feedback) up to `[queue] max_review_rounds` reviews
+    (default 2); the next one is yours. Accepting stays yours.
+  - `accept`: also accepts on `accept` and `follow_ups`. Accept never
+    merges: it lets the next phase start, so a stack can run overnight.
+  - `off`: no reviewer.
+  `needs_you` is always yours, with a desktop notification ("is yours to
+  review").
+- **Read-only, checked:** its sandbox is the item's worktree, which it could
+  write to, so as the review starts Cortland records the branch's commit
+  (`review_head`) and the worktree's state (`review_tree`: `clean`, or a
+  hash of each changed or untracked file the worker left; the files are in
+  `reports/<id>.review-state.json`). If either differs when the verdict
+  comes (new commits, a moved branch, files changed, added or removed,
+  another checkout), the verdict isn't acted on in any mode: the item is
+  yours (`needs_you`), its sign-off starts "The reviewer changed the worktree
+  (1 new commit; modified: notes.txt), so its verdict (accepted) isn't acted
+  on.", followed by what it said, and the task file says "For you: the
+  reviewer changed the worktree (…)". Files git ignores (build output) don't
+  count; anything else it leaves does.
+- **After a restart:** the first queue action for a repository after
+  `cortlandd` starts finds reviews started before it whose reviewer's pane
+  is gone and makes them yours: "The reviewer stopped: Cortland restarted
+  before its verdict." Send it back for a fresh review, or review it
+  yourself.
+- **After the verdict** the reviewer's pane closes. A send back (yours or
+  its) starts the worker's next round, and its next report gets checks and
+  a fresh review (`review_round` counts on). Accepting or sending back
+  while the agent still reviews stops it (its pane closes).
+- **Kept:** the item records `reviewer` (its worker id), `review_started`,
+  `review_round`, `review_head`, `review_tree`, `verdict`, `verdict_text`
+  (the sign-off or feedback on one line) and `followups`; a send back clears the verdict, retry clears them
+  all, and a done item keeps its sign-off. Every verdict, whole, with its
+  round, mode, follow-ups and what the runner did with it (`accepted`,
+  `sent_back`, or `for_you` and why), goes in
+  `.cortland/queue/reports/<id>.reviews.json` (`queue show`'s `reviews`) and
+  in the task file: the review's start, the verdict with its text, the
+  feedback it sent, and "For you: …".
+- **Shown:** the review card says "Checks passed · reviewed by agent:
+  accepted" (or "agent reviewing…") with the sign-off under it; the review
+  box shows the same; the drawer's Agent review lists every verdict.
 
 ## cortland-ctl
 
@@ -280,6 +360,8 @@ cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
 cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
 cortland-ctl queue drop <id|stack> [--remove-worktree]
 cortland-ctl queue start | stop | status
+cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
+                                           # the item's reviewer only, from its pane
 ```
 
 The protocol actions (`queue_add`, `queue_list`, …) go into `docs/protocol.md`

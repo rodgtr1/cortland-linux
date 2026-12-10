@@ -130,6 +130,18 @@ public:
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
     // [queue] worker: the command an item without `worker:` runs.
     QString queueWorker() const { return str("queue", "worker", QStringLiteral("claude")); }
+    // [queue] reviewer: the command that reviews an item once its checks
+    // pass (an item's or stack's review_by: wins); empty, a model other than
+    // the worker's (queue::defaultReviewer). review: how far its verdict goes
+    // (suggest | send_back | accept | off); max_review_rounds: send backs it
+    // makes by itself before the item is yours; followups: draft | ready, what
+    // the fix items it adds start as.
+    QString queueReviewer() const { return str("queue", "reviewer", QString()); }
+    QString queueReview() const { return str("queue", "review", QStringLiteral("suggest")); }
+    int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
+    bool queueFollowupsReady() const {
+        return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");
+    }
     bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }
     bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
     QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }

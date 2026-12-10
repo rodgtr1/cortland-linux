@@ -7347,6 +7347,81 @@ private slots:
         }
     }
 
+    // The agent review on the review card, the review box and the drawer:
+    // the verdict in a line ("Checks passed · reviewed by agent: …") and its
+    // sign-off or feedback; a send back fills Send back with the reviewer's
+    // whole feedback, once; the drawer lists every verdict; while it runs,
+    // "agent reviewing…".
+    void queueReviewShowsTheAgentVerdict() {
+        const QString feedback = "The empty case isn't handled.\n\nAdd it to `parse()` and a test for it.";
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
+                                 {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"meta", "Checks passed · reviewed by agent: send back"},
+                                 {"signoff", "The empty case isn't handled. Add it to parse() and a test for it."},
+                                 {"checks", "pass"}, {"verdict", "send_back"}, {"verdict_label", "send back"},
+                                 {"verdict_text", "The empty case isn't handled. Add it to parse() and a test for it."},
+                                 {"review_round", 2}, {"worktree", "/tmp/wt-q8"}, {"base", "main"}};
+        FakeQueueModel::s_loose = {review};
+        FakeQueueModel::s_needs = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        const QVariantMap detail{
+            {"id", "q8"}, {"state", "review"}, {"spec", "## Goal\n\nA box.\n"}, {"checks", "pass"},
+            {"reviews", QVariantList{QVariantMap{{"round", 1}, {"verdict", "send_back"}, {"label", "send back"},
+                                                 {"action", "sent_back"}, {"text", "First: no tests."}},
+                                     QVariantMap{{"round", 2}, {"verdict", "send_back"}, {"label", "send back"},
+                                                 {"action", "for_you"}, {"text", feedback}}}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* signoff = nullptr;
+        QTRY_VERIFY((signoff = h.find("queueNeedsSignoff:q8")) && signoff->isVisible());
+        QCOMPARE(signoff->property("text").toString(), review.value("signoff").toString());
+        QCOMPARE(h.find("queueNeedsMeta:q8")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
+
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QCOMPARE(h.find("queueReviewVerdict")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
+        QTRY_COMPARE(h.find("queueReviewSignoff")->property("text").toString(), feedback);
+        // Send back is filled with the whole feedback, to edit and send.
+        QQuickItem* box = h.find("queueReviewFeedback");
+        QTRY_COMPARE(box->property("text").toString(), feedback);
+        box->setProperty("text", "Edited.");
+        h.view->setProperty("detail", QVariantMap(detail));  // a refresh doesn't fill it again
+        QCOMPARE(box->property("text").toString(), QString("Edited."));
+        FakeQueueModel::s_requests.clear();
+        h.tap(h.find("queueReviewSendBack"));
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("text").toString(), QString("Edited."));
+
+        // The drawer: the verdict, and each review with what was done.
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
+        QQuickItem* reviews = h.find("queueDrawerReviews");
+        QCOMPARE(reviews->property("count").toInt(), 2);
+        QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), feedback);
+
+        // While the agent reviews: said so, no sign-off, nothing filled.
+        QVariantMap running = review;
+        for (const char* k : {"verdict", "verdict_label", "verdict_text", "signoff"}) running.remove(k);
+        running["agent_review"] = "reviewing";
+        QCOMPARE(h.view->property("detail").toMap().value("id").toString(), QString("q8"));
+        QVariant line;
+        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, running));
+        QCOMPARE(line.toString(), QString("Checks passed · agent reviewing…"));
+        QVariant text;
+        QMetaObject::invokeMethod(h.view, "verdictText", Q_RETURN_ARG(QVariant, text), Q_ARG(QVariant, running),
+                                  Q_ARG(QVariant, detail));
+        QVERIFY(text.toString().isEmpty());
+        // No agent review (checks failing): no line.
+        const QVariantMap failing{{"checks", "fail"}};
+        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, failing));
+        QVERIFY(line.toString().isEmpty());
+    }
+
     // The review box's report line: the first sentence of prose, without
     // markup, cut at a word.
     void queueReviewReportSummary() {

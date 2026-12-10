@@ -1,14 +1,15 @@
 ---
 name: cortland-queue
-description: Write specs and stacks for Cortland's work queue and add them as drafts, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue, turn a plan or a discussion into queue items, split a feature into phases, or when your brief says you are working on a queue item (the text "Do queue item q…"). Experimental: needs [queue] enabled = true.
+description: Write specs and stacks for Cortland's work queue and add them as drafts, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue, turn a plan or a discussion into queue items, split a feature into phases, or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
 ---
 
 # Cortland Queue
 
 The queue is a per-repository backlog of specs in `<repo>/.cortland/queue/`. Cortland
 runs each ready item as a task with one worker in its own worktree and branch, runs the
-repository's checks when the worker reports, and holds the result for the person to
-review. Nothing is merged, pushed or accepted automatically.
+repository's checks when the worker reports, has a reviewer agent (another model) read
+the diff, and holds the result for the person to review. Nothing is merged or pushed
+automatically, and nothing is accepted unless the person set `review: accept`.
 
 Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fails with
 "the queue is experimental and off", tell the person; don't work around it.
@@ -55,6 +56,8 @@ worker: claude --model sonnet
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
 sandbox: false       # only when it truly needs the host (sandboxed is the default)
+review_by: claude --model opus   # who reviews it once checks pass (default: another model)
+review: suggest      # suggest (default) | send_back | accept | off: the person's call
 ---
 <the spec>
 ```
@@ -88,7 +91,8 @@ Order phases so each one leaves the repository working and reviewable.
 ## Working on a queue item
 
 Your brief says "Do queue item q…". You are in your own worktree on your own branch;
-Cortland leads your task, and the person reviews.
+Cortland leads your task, and a reviewer agent and the person review it. Feedback from
+either arrives in your input.
 
 - Commit on your branch. Never merge, rebase or push.
 - Commits are the person's: Cortland gives git their name and email. If a commit fails
@@ -121,3 +125,31 @@ Cortland leads your task, and the person reviews.
   the person answers in your pane.
 - Told to stop because your base changed (a dependency was retried or dropped): stop;
   don't commit more.
+
+## Reviewing a queue item
+
+Your brief says "Review queue item q…": a worker did it, its checks passed, and you
+judge it with fresh eyes. You are in its worktree, on its branch.
+
+- Read the change: `git diff <base>...<branch>` (your brief names both), `git log`, and
+  the code around it. Judge it against the spec and its done-when. Don't go by the
+  worker's report or commit messages.
+- Change nothing: no edits, commits, checkouts, merges or pushes, and leave no new
+  files. Reading and running the tests are fine. Cortland records the branch and the
+  worktree as your review starts; if either changed by your verdict, the verdict isn't
+  acted on and the item goes to the person.
+- Give exactly one verdict, which ends your review (your pane closes):
+
+  ```sh
+  cortland-ctl queue verdict <id> accept "<what you checked, why it passes>"
+  cortland-ctl queue add --fix-of <id> "<what's left, where, how to tell it's fixed>"   # each, first
+  cortland-ctl queue verdict <id> follow_ups "<sign-off naming the fix items>"
+  cortland-ctl queue verdict <id> send_back "<what's wrong, where, what done looks like>"
+  cortland-ctl queue verdict <id> needs_you "<what the person must decide>"
+  ```
+
+- `follow_ups` when it passes but something is left; `send_back` when it doesn't do
+  what the spec asks yet. `needs_you` only for what isn't yours: a change of scope, a
+  product choice, something you can't judge, or a change to the interface you can't
+  see (no screenshots of it).
+- Don't `cortland-ctl report` or `ask`: a question counts as `needs_you`.

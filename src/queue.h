@@ -98,6 +98,21 @@ struct Item {
     // Paths you allowed this item's sandbox to write (Allow for this item,
     // after a "sandbox denied"), mounted read-write on its next run.
     QStringList sandboxAllow;
+    // The agent review (docs/queue.md, "The reviewer"). Set by you (or a
+    // stack plan's front matter): who reviews and how far its verdict goes.
+    QString reviewBy;  // review_by: the reviewer's command
+    QString review;    // review: suggest | send_back | accept | off
+    // Added by Cortland: the review of this run.
+    QString reviewer;       // the reviewer's worker id ("tk3f9.2")
+    QString reviewStarted;  // when the current review started
+    int reviewRound = 0;    // reviews of this run so far (the current one included)
+    QString verdict;        // accept | follow_ups | send_back | needs_you, once given
+    QString verdictText;    // its sign-off or feedback, on one line (whole in the reviews file)
+    QStringList followups;  // fix items the reviewer added with the verdict
+    // The branch's commit and the worktree's state ("clean", or a hash of its
+    // changes) when the review started: a reviewer must leave both as they were.
+    QString reviewHead;  // review_head
+    QString reviewTree;  // review_tree
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -254,6 +269,64 @@ QString failureMessage(const QString& checksDetail, const QString& outputTail);
 // An item as queue_list / queue_show return it. `body` adds the spec.
 QJsonObject toJson(const Item& item, bool body = false);
 
+// ---- The reviewer (docs/queue.md, "The reviewer") ----
+
+// How far the reviewer's verdict goes on its own: suggest (it's drafted for
+// you), send_back (feedback goes back to the worker by itself, up to
+// max_review_rounds), accept (also accepts; never merges), or off (no agent
+// review).
+enum class ReviewMode { Suggest, SendBack, Accept, Off };
+std::optional<ReviewMode> reviewModeFromName(const QString& name);
+QString reviewModeName(ReviewMode m);
+// The item's review:, else `configured` ([queue] review), else suggest.
+ReviewMode reviewModeOf(const Item& item, const QString& configured);
+
+enum class Verdict { Accept, FollowUps, SendBack, NeedsYou };
+// "accept", "follow_ups", "send_back", "needs_you" (dashes for underscores too).
+std::optional<Verdict> verdictFromName(const QString& name);
+QString verdictName(Verdict v);
+// As the cards say it: "accepted", "accepted with follow-ups", "send back",
+// "needs you"; empty for an unknown name.
+QString verdictLabel(const QString& verdictName);
+
+// What the runner does with a verdict: leave it for you (drafted, with the
+// feedback in Send back), send the feedback back to the worker, or accept.
+enum class ReviewAction { ForYou, SendBack, Accept };
+struct ReviewDecision {
+    ReviewAction action = ReviewAction::ForYou;
+    QString why;  // for you: why it's yours
+};
+// `round` is the review that gave the verdict (1 for the first); a send back
+// goes by itself only while round <= maxRounds. needs_you is always yours.
+ReviewDecision decideReview(Verdict verdict, ReviewMode mode, int round, int maxRounds);
+
+// The agent review is running: in review, started, no verdict yet.
+bool reviewing(const Item& item);
+
+// The reviewer's command: the item's review_by, else `configured` ([queue]
+// reviewer), else defaultReviewer of the worker's command. As argv.
+QStringList reviewerArgv(const Item& item, const QString& configured, const QString& workerCommand);
+// A model other than the worker's: "claude --model sonnet", or "claude
+// --model opus" when the worker is already sonnet.
+QString defaultReviewer(const QString& workerCommand);
+
+// The reviewer's part and done-when (its brief): read the diff against the
+// spec and the code, not the worker's report; the checks' result; the
+// verdicts and how to give one; follow-ups as fix items. `checks` is the
+// checks' result in a line.
+QString reviewerPart(const Item& item, const QString& checks);
+QString reviewerDoneWhen(const Item& item);
+// Whether the reviewer changed what it reviews: the branch's commit or the
+// worktree's state differ from when the review started. Empty when nothing
+// changed (or nothing was recorded); else the reason, "the reviewer changed
+// the worktree (2 new commits; modified: a.txt, b.txt)". `newCommits` and
+// `files` say what changed, for the summary.
+QString reviewerChange(const QString& headBefore, const QString& headNow, const QString& treeBefore,
+                       const QString& treeNow, int newCommits, const QStringList& files);
+// The fix items the reviewer added in this review: `item`'s fixes created
+// since its review started (`created` of each looked up).
+QStringList followupsOf(const Item& item, const Lookup& lookup);
+
 // ---- The panel and the folder (phase 3) ----
 
 // The spec "+ Add" and "Queue: Add item" open in the editor, for the
@@ -279,7 +352,8 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 
 // The tracks view (docs/queue.md, the approved mock), shaped from what
 // queue_list returns: `items` in panel order and their `stacks`. Returns
-//   needs:  review, blocked and stale items as cards {id, title, kind, role, where, meta}
+//   needs:  review, blocked and stale items as cards {id, title, kind, role, where, meta,
+//           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
 //   loose:  items in no stack, not done or dropped, as stations
 //   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
@@ -329,6 +403,7 @@ QString sandboxDenialLine(const QString& screen);
 
 // Whether an action may come from an agent's pane (a sandboxed pane, a task
 // worker, or one with an agent running): only adding drafts and reading.
+// (queue_verdict is the item's own reviewer's, checked by cortlandd.)
 bool agentMay(const QString& action);
 
 }  // namespace queue

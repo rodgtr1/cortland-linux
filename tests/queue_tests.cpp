@@ -831,10 +831,238 @@ private slots:
         QCOMPARE(toJson(it, true).value(QStringLiteral("spec")).toString(), QStringLiteral("spec\n"));
     }
 
+    // ---- The reviewer (docs/queue.md, "The reviewer") ----
+
+    // verdict × mode × round → what the runner does.
+    void reviewer_decideReview() {
+        struct Row {
+            Verdict v;
+            ReviewMode m;
+            int round;
+            ReviewAction want;
+        };
+        const Row rows[] = {
+            // suggest: every verdict is yours to act on.
+            {Verdict::Accept, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            {Verdict::FollowUps, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            {Verdict::SendBack, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            {Verdict::NeedsYou, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            // send_back: feedback goes by itself up to max rounds; accepting stays yours.
+            {Verdict::Accept, ReviewMode::SendBack, 1, ReviewAction::ForYou},
+            {Verdict::FollowUps, ReviewMode::SendBack, 1, ReviewAction::ForYou},
+            {Verdict::SendBack, ReviewMode::SendBack, 1, ReviewAction::SendBack},
+            {Verdict::SendBack, ReviewMode::SendBack, 2, ReviewAction::SendBack},
+            {Verdict::SendBack, ReviewMode::SendBack, 3, ReviewAction::ForYou},
+            {Verdict::NeedsYou, ReviewMode::SendBack, 1, ReviewAction::ForYou},
+            // accept: also accepts (with or without follow-ups).
+            {Verdict::Accept, ReviewMode::Accept, 1, ReviewAction::Accept},
+            {Verdict::FollowUps, ReviewMode::Accept, 2, ReviewAction::Accept},
+            {Verdict::SendBack, ReviewMode::Accept, 2, ReviewAction::SendBack},
+            {Verdict::SendBack, ReviewMode::Accept, 3, ReviewAction::ForYou},
+            {Verdict::NeedsYou, ReviewMode::Accept, 1, ReviewAction::ForYou},
+        };
+        for (const Row& r : rows) {
+            const ReviewDecision d = decideReview(r.v, r.m, r.round, 2);
+            QVERIFY2(d.action == r.want, qPrintable(QStringLiteral("%1 / %2 / round %3")
+                                                        .arg(verdictName(r.v), reviewModeName(r.m))
+                                                        .arg(r.round)));
+            QCOMPARE(d.why.isEmpty(), d.action != ReviewAction::ForYou);
+        }
+        // Past the rounds, it says so; with none allowed, nothing goes by itself.
+        QVERIFY(decideReview(Verdict::SendBack, ReviewMode::SendBack, 3, 2).why.contains(QStringLiteral("2 times")));
+        QVERIFY(decideReview(Verdict::SendBack, ReviewMode::SendBack, 1, 0).action == ReviewAction::ForYou);
+    }
+
+    void reviewer_namesAndModes() {
+        for (const char* n : {"accept", "follow_ups", "send_back", "needs_you"}) {
+            const auto v = verdictFromName(QLatin1String(n));
+            QVERIFY2(v, n);
+            QCOMPARE(verdictName(*v), QLatin1String(n));
+        }
+        QCOMPARE(verdictFromName(QStringLiteral("Follow-Ups")), std::optional<Verdict>(Verdict::FollowUps));
+        QVERIFY(!verdictFromName(QStringLiteral("maybe")));
+        QCOMPARE(verdictLabel(QStringLiteral("accept")), QStringLiteral("accepted"));
+        QCOMPARE(verdictLabel(QStringLiteral("follow_ups")), QStringLiteral("accepted with follow-ups"));
+        QCOMPARE(verdictLabel(QStringLiteral("send_back")), QStringLiteral("send back"));
+        QCOMPARE(verdictLabel(QStringLiteral("needs_you")), QStringLiteral("needs you"));
+        QVERIFY(verdictLabel(QString()).isEmpty());
+
+        // review: the item's, else the config's, else suggest.
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        QVERIFY(reviewModeOf(it, {}) == ReviewMode::Suggest);
+        QVERIFY(reviewModeOf(it, QStringLiteral("accept")) == ReviewMode::Accept);
+        QVERIFY(reviewModeOf(it, QStringLiteral("nonsense")) == ReviewMode::Suggest);
+        it.review = QStringLiteral("send_back");
+        QVERIFY(reviewModeOf(it, QStringLiteral("accept")) == ReviewMode::SendBack);
+        QVERIFY(reviewModeFromName(QStringLiteral("off")) == ReviewMode::Off);
+        QVERIFY(reviewModeFromName(QStringLiteral("send-back")) == ReviewMode::SendBack);
+    }
+
+    // review_by: the item's, else [queue] reviewer, else a model other than the worker's.
+    void reviewer_command() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude")),
+                 QStringList({QStringLiteral("claude"), QStringLiteral("--model"), QStringLiteral("sonnet")}));
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude --model sonnet")).last(), QStringLiteral("opus"));
+        it.worker = QStringLiteral("claude --model sonnet");  // the item's own worker counts
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude")).last(), QStringLiteral("opus"));
+        QCOMPARE(reviewerArgv(it, QStringLiteral("codex -m gpt-6"), QStringLiteral("claude")),
+                 QStringList({QStringLiteral("codex"), QStringLiteral("-m"), QStringLiteral("gpt-6")}));
+        it.reviewBy = QStringLiteral("claude --model haiku");
+        QCOMPARE(reviewerArgv(it, QStringLiteral("codex"), QStringLiteral("claude")).last(), QStringLiteral("haiku"));
+    }
+
+    // The brief: the diff against the spec, not the report; how to give each verdict.
+    void reviewer_partAndDoneWhen() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        it.branch = QStringLiteral("queue/q7k2m-x");
+        it.base = QStringLiteral("main");
+        const QString part = reviewerPart(it, QStringLiteral("the repository's checks passed (build, tests)"));
+        QVERIFY(part.startsWith(QStringLiteral("Review queue item q7k2m")));  // the fake reviewer reads the id from here
+        QVERIFY(part.contains(QStringLiteral("git diff main...queue/q7k2m-x")));
+        QVERIFY(part.contains(QStringLiteral("Don't go by the worker's report")));
+        QVERIFY(part.contains(QStringLiteral("checks passed (build, tests)")));
+        QVERIFY(part.contains(QStringLiteral("Don't change anything")));
+        for (const char* v : {"- accept:", "- follow_ups:", "- send_back:", "- needs_you:"}) QVERIFY2(part.contains(QLatin1String(v)), v);
+        QVERIFY(part.contains(QStringLiteral("cortland-ctl queue verdict q7k2m <verdict>")));
+        QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of q7k2m")));
+        QVERIFY(part.contains(QStringLiteral("no screenshots")));
+        QVERIFY(part.size() < 8000);  // task_spawn's limit
+        QVERIFY(reviewerDoneWhen(it).contains(QStringLiteral("queue verdict")));
+    }
+
+    // The review's fields round-trip, send back starts a fresh review (its
+    // round counts on), retry clears them all.
+    // What the reviewer changed: nothing (or nothing recorded) is empty.
+    void reviewer_change() {
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("a"), QStringLiteral("clean"), QStringLiteral("clean"), 0, {}),
+                 QString());
+        QCOMPARE(reviewerChange({}, QStringLiteral("b"), {}, QStringLiteral("x"), 0, {}), QString());  // nothing recorded
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("clean"), QStringLiteral("clean"), 2, {}),
+                 QStringLiteral("the reviewer changed the worktree (2 new commits)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("clean"), QStringLiteral("clean"), 0, {}),
+                 QStringLiteral("the reviewer changed the worktree (the branch moved)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("clean"), QStringLiteral("f00"), 1,
+                                {QStringLiteral("a.txt")}),
+                 QStringLiteral("the reviewer changed the worktree (1 new commit; modified: a.txt)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("a"), QStringLiteral("f00"), QStringLiteral("ba5"), 0,
+                                {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3"), QStringLiteral("4"),
+                                 QStringLiteral("5"), QStringLiteral("6"), QStringLiteral("7")}),
+                 QStringLiteral("the reviewer changed the worktree (modified: 1, 2, 3, 4, 5, 2 more)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("a"), QStringLiteral("f00"), QStringLiteral("ba5"), 0, {}),
+                 QStringLiteral("the reviewer changed the worktree (changes in the worktree)"));
+        // The brief tells it so.
+        Item it;
+        it.id = QStringLiteral("q7k2m");
+        QVERIFY(reviewerPart(it, QStringLiteral("all pass")).contains(QStringLiteral("isn't acted on")));
+    }
+
+    void reviewer_fieldsAndEvents() {
+        const QString text = QStringLiteral(
+            "---\ntitle: Reviewed\nstate: review\nreview_by: claude --model haiku\nreview: accept\nreviewer: tq.2\n"
+            "review_started: 2026-12-10T10:00:00.000Z\nreview_round: 2\nverdict: follow_ups\n"
+            "verdict_text: \"Accepted. Added q2222: a gap.\"\nfollowups: [q2222]\nreview_head: abc123\n"
+            "review_tree: clean\n---\nSpec.\n");
+        auto it = parseItem(text, QStringLiteral("q7k2m"));
+        QVERIFY(it);
+        QCOMPARE(it->reviewBy, QStringLiteral("claude --model haiku"));
+        QCOMPARE(it->review, QStringLiteral("accept"));
+        QCOMPARE(it->reviewer, QStringLiteral("tq.2"));
+        QCOMPARE(it->reviewRound, 2);
+        QCOMPARE(it->verdict, QStringLiteral("follow_ups"));
+        QCOMPARE(it->verdictText, QStringLiteral("Accepted. Added q2222: a gap."));
+        QCOMPARE(it->followups, QStringList{QStringLiteral("q2222")});
+        QCOMPARE(it->reviewHead, QStringLiteral("abc123"));
+        QCOMPARE(it->reviewTree, QStringLiteral("clean"));
+        QCOMPARE(renderItem(*it), text);  // unchanged, as it was
+        const QJsonObject o = toJson(*it);
+        QCOMPARE(o.value(QStringLiteral("verdict_label")).toString(), QStringLiteral("accepted with follow-ups"));
+        QVERIFY(!o.contains(QStringLiteral("agent_review")));  // it has its verdict
+        QString why;
+        QVERIFY(!parseItem(QStringLiteral("---\nreview: sometimes\n---\n"), QStringLiteral("q7k2m"), &why));
+        QVERIFY(why.contains(QStringLiteral("suggest, send_back, accept or off")));
+
+        // Reviewing: in review, started, no verdict.
+        Item r = *it;
+        r.verdict.clear();
+        QVERIFY(reviewing(r));
+        QCOMPARE(toJson(r).value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        r.state = State::Done;
+        QVERIFY(!reviewing(r));
+
+        Item back = *it;
+        QVERIFY(apply(back, Event::SendBack));
+        QVERIFY(back.verdict.isEmpty() && back.verdictText.isEmpty() && back.reviewStarted.isEmpty() &&
+                back.reviewer.isEmpty() && back.followups.isEmpty() && back.reviewHead.isEmpty() &&
+                back.reviewTree.isEmpty());
+        QCOMPARE(back.reviewRound, 2);
+        QCOMPARE(back.reviewBy, QStringLiteral("claude --model haiku"));  // yours, kept
+        Item again = *it;
+        QVERIFY(apply(again, Event::Retry));
+        QCOMPARE(again.reviewRound, 0);
+        QVERIFY(again.verdict.isEmpty() && again.reviewStarted.isEmpty());
+        QCOMPARE(again.review, QStringLiteral("accept"));
+        Item done = *it;
+        QVERIFY(apply(done, Event::Accept));
+        QCOMPARE(done.verdictText, QStringLiteral("Accepted. Added q2222: a gap."));  // the sign-off stays on the item
+
+        // A stack plan's review_by and review are every phase's, and a phase may set its own.
+        const QString plan = QStringLiteral(
+            "---\ntitle: P\nstack: true\nreview_by: codex\nreview: send_back\n---\n## One\nA.\n## Two\nreview: accept\nB.\n");
+        const auto ps = parseStackPlan(plan, [](const QString&) { return false; });
+        QVERIFY(ps);
+        QCOMPARE(ps->items.at(0).reviewBy, QStringLiteral("codex"));
+        QCOMPARE(ps->items.at(0).review, QStringLiteral("send_back"));
+        QCOMPARE(ps->items.at(1).review, QStringLiteral("accept"));
+        QCOMPARE(ps->items.at(1).body.trimmed(), QStringLiteral("B."));
+    }
+
+    // Follow-ups: the item's fixes made since its review started.
+    void reviewer_followupsOf() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        it.reviewStarted = QStringLiteral("2026-12-10T10:00:00.000Z");
+        it.fixes = {QStringLiteral("qold1"), QStringLiteral("qnew1"), QStringLiteral("qgone")};
+        Item older = make(QStringLiteral("qold1"), State::Draft);
+        older.created = QStringLiteral("2026-12-10T09:59:59.000Z");
+        Item newer = make(QStringLiteral("qnew1"), State::Draft);
+        newer.created = QStringLiteral("2026-12-10T10:00:05.123Z");
+        const QList<Item> items{older, newer};
+        QCOMPARE(followupsOf(it, lookupIn(items)), QStringList{QStringLiteral("qnew1")});
+        it.reviewStarted.clear();
+        QVERIFY(followupsOf(it, lookupIn(items)).isEmpty());
+    }
+
+    // The review card and the station: "Agent reviewing…", then the verdict
+    // and its sign-off.
+    void panelView_showsTheVerdict() {
+        QJsonObject item{{"id", "qrevb"}, {"title", "Reviewed"}, {"state", "review"}, {"checks", "pass"},
+                         {"agent_review", "reviewing"}};
+        auto card = [](const QJsonObject& it) {
+            return panelView({it}, {}, 0, QStringLiteral("claude"))["needs"].toArray().first().toObject();
+        };
+        auto status = [](const QJsonObject& it) {
+            return panelView({it}, {}, 0, QStringLiteral("claude"))["loose"].toArray().first().toObject()["status"].toString();
+        };
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · Agent reviewing… · claude"));
+        QCOMPARE(status(item), QStringLiteral("Review · agent reviewing"));
+        item.remove("agent_review");
+        item["verdict"] = "accept";
+        item["verdict_text"] = "Accepted. Tests cover pass and fail.";
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · reviewed by agent: accepted · claude"));
+        QCOMPARE(card(item)["signoff"].toString(), QStringLiteral("Accepted. Tests cover pass and fail."));
+        QCOMPARE(status(item), QStringLiteral("Review · agent: accepted"));
+        item["verdict"] = "send_back";
+        QCOMPARE(status(item), QStringLiteral("Review · agent: send back"));
+        // No agent review (checks failing): as before.
+        QJsonObject failing{{"id", "qrev2"}, {"title", "F"}, {"state", "review"}, {"checks", "fail"}};
+        QCOMPARE(card(failing)["meta"].toString(), QStringLiteral("Checks failing · claude"));
+        QVERIFY(!card(failing).contains("signoff"));
+    }
+
     void agentMay_onlyDraftsAndReads() {
         for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
-                              "queue_stop", "queue_order", "queue_template"})
+                              "queue_stop", "queue_order", "queue_template", "queue_verdict"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }
 

@@ -41,13 +41,15 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
             [this](const QString& paneId, bool marked) { onFailureMark(paneId, marked); }, Qt::QueuedConnection);
 
     // A queue item that needs you: a worker's question, a prompt, a limit, a
-    // sandbox denial, a stale base or a stop. Like an agent at a prompt.
+    // sandbox denial, a stale base, a stop, or the reviewer's verdict handed
+    // to you. Like an agent at a prompt.
     connect(QueueEvents::instance(), &QueueEvents::needsYou, this, [this](const QVariantMap& n) {
         const QString pane = n.value("pane").toString();
         if (!inForeground()) emit wantAttention();
         if (!allowed("needs_input", false)) return;
         const QString kind = n.value("kind").toString();
         const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
+                              : kind == "review"  ? tr("Queue: %1 is yours to review").arg(n.value("id").toString())
                               : n.value("state") == "stale" ? tr("Queue: %1 is stale").arg(n.value("id").toString())
                               : n.value("state") == "review" ? tr("Queue: %1 was stopped").arg(n.value("id").toString())
                                                              : tr("Queue: %1 needs you").arg(n.value("id").toString());
