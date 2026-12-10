@@ -50,6 +50,8 @@
 #include "changesselection.h"
 #include "github.h"
 #include "verify.h"
+#include "proofcard.h"
+#include "gitbranch.h"
 #include "riskcenter.h"
 #include "sandbox.h"
 #include "handoffcoordinator.h"
@@ -1064,9 +1066,50 @@ int main(int argc, char* argv[]) {
     // Search follows the tree's root: the repository, or the folder outside one.
     QObject::connect(&fileTree, &FileTreeModel::rootChanged, &searchModel,
                      [&] { searchModel.setDirectory(fileTree.root()); });
+    // The proof card (proofcard.h): a "Proof ready" row, or a proof line,
+    // opens it in the main area. Declared before the engine so it outlives
+    // every binding that reads it.
+    ProofCard proofCard;
+    proofCard.setEnvironment({
+        [&automation](const QString& paneId) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == paneId) return v.toMap();
+            return QVariantMap();
+        },
+        [&verifyModel](const QString& paneId, const QVariantMap& row) {
+            proofcard::Checks c;
+            c.state = row.value("checks").toString();
+            if (c.state.isEmpty()) c.state = verifyModel.paneChecks().value(paneId).toString();
+            const QString root = row.value("proofRoot").toString();
+            if (!root.isEmpty()) {
+                const QVariantMap vs = verifyModel.stateFor(root);
+                if (vs.value("pane").toString() == paneId && vs.value("status").toString() == "done") {
+                    c.passed = vs.value("passed").toInt();
+                    c.failed = vs.value("failed").toInt();
+                    c.total = int(vs.value("checks").toList().size());
+                }
+            }
+            return c;
+        },
+        [](const QString& directory, bool* linked, QString* branch) {
+            const git::HeadInfo h = git::headAt(directory);
+            *linked = h.linkedWorktree && h.root == QDir::cleanPath(directory);
+            *branch = h.branch;
+        },
+        [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+        [&proofCard](const QJsonObject& request, ProofCard::Reply reply) {
+            controlRequest(Automation::socketPath(), request, &proofCard, reply);
+        },
+    });
+    QObject::connect(&automation, &Automation::agentRowsChanged, &proofCard, &ProofCard::refresh);
+    QObject::connect(&verifyModel, &VerifyModel::changed, &proofCard, &ProofCard::refresh);
+    QObject::connect(&worktreeModel, &WorktreeModel::mergeSucceeded, &proofCard,
+                     [&proofCard](const QString&, const QString& path) { proofCard.worktreeMerged(path); });
+
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
+    engine.rootContext()->setContextProperty("proofCard", &proofCard);
     engine.rootContext()->setContextProperty("appTheme", &theme);
     engine.rootContext()->setContextProperty("config", &config);
     engine.rootContext()->setContextProperty("paneLayout", &paneLayout);

@@ -85,6 +85,26 @@ Item {
     readonly property string target: mainRow && mainRow.branch.length > 0 ? mainRow.branch : "HEAD"
     // Merging and removing need a branch of its own.
     function canFinish(r) { return !!r && !r.primary && r.branch.length > 0 }
+    // The proof card's Merge it: this panel's Merge dialog for the worktree
+    // at `path`, once the list has it.
+    property string pendingMerge: ""
+    function askMerge(path) {
+        const r = rows.find(w => w.path === path)
+        if (canFinish(r)) {
+            pendingMerge = ""
+            mergeDialog.ask(r)
+            return
+        }
+        pendingMerge = path
+        worktreeModel.refresh(path)
+    }
+    onRowsChanged: {
+        if (pendingMerge.length === 0) return
+        const r = rows.find(w => w.path === pendingMerge)
+        if (!canFinish(r)) return
+        pendingMerge = ""
+        mergeDialog.ask(r)
+    }
 
     function rowName(r) { return r.branch.length > 0 ? r.branch : qsTr("(detached)") }
     // What to call the worktree at `path` in a message about it.

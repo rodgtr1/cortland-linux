@@ -718,6 +718,9 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
     row["proofLevel"] = proof::levelName(d.level);
     row["proofLine"] = proof::line(sent, report, checksText);
     row["proofWhy"] = d.why.join(QStringLiteral("; "));
+    // For the proof card (proofcard.h): what was sent, and the checkout.
+    row["proof"] = proof::toJson(sent).toVariantMap();
+    row["proofRoot"] = root;
     if (d.level == proof::Level::Card) {
         // Skipping proof doesn't lower the level: the card says none came,
         // over what the report and checks say.
@@ -860,9 +863,13 @@ QVariantList Automation::agentInbox() const {
             row["risk"] = risk.value("text").toString();
             row["riskMore"] = more > 0 ? tr("+%1 more").arg(more) : QString();
             row["riskCounts"] = risk.value("counts");
+            row["riskCount"] = 1 + more;
         }
         addProof(row, task, w, f.repoRoot.isEmpty() ? f.cwd : f.repoRoot, risk, agentinbox::checksText(f.checks));
-        if (task) row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
+        if (task) {
+            row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
+            row["taskTitle"] = task->title;
+        }
         if (w) {
             row["worker"] = w->id;
             // Listed under its lead (agentinbox::sort), when the lead is listed.

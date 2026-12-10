@@ -268,6 +268,32 @@ JSON
 it couldn't prove, and `"want": "card"` asks for the full card. It works from a
 task's worker (kept with the worker, in the task file) and from any other pane.
 
+### The proof card
+
+Click a **Proof ready** row, or a proof line, and the proof card opens over
+the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
+
+- **The summary** the agent sent.
+- **A verdict** from the checks and the risky change alarm: `Works. All 3 checks
+  passed, no risky changes found.`, or `Needs a look.` when the alarm found
+  something or a part has no proof, `Doesn't work.` when the checks failed.
+  Click the ⚠ line to see what the alarm found.
+- **The checklist**: each part you asked for beside its proof. A part the agent
+  couldn't prove says **No proof**, in red, so nothing that doesn't work slips
+  by. `command` and `screenshot` proof show as text for now.
+- **Merge it**, by the path that already finishes that agent's work: a linked
+  worktree opens the Changes panel's Merge dialog for its branch (and a task's
+  worker is accepted once the merge lands); a task's worker in the main
+  checkout is accepted (`cortland-ctl task accept`). A queue item's worker shows
+  **Accept** instead, the queue's own Accept, which never merges. An agent in the
+  main checkout that isn't a worker has nothing to merge.
+- **Send it back**, with your note. It's typed into the agent's pane the way
+  review comments and failed checks are, with the parts that have no proof
+  listed under it. A queue item's goes through the queue's send-back.
+
+Once the agent starts its next turn the card says its proof is out of date, and
+both actions are off.
+
 ## Risky changes
 
 When an agent's turn ends, Cortland scans what it changed and puts a line on

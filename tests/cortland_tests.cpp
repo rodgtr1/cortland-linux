@@ -51,6 +51,7 @@
 #include "agentmail.h"
 #include "taskboard.h"
 #include "proof.h"
+#include "proofcard.h"
 #include "sessionstore.h"
 #include "keymap.h"
 #include "terminalcore.h"
@@ -1132,6 +1133,207 @@ private slots:
                                           {"agentState", QJsonObject{{"state", "done"}, {"changedAtMs", nowMs}}}});
         QVERIFY(rows().contains("plain"));
         QVERIFY(!rows()["plain"].contains("proofLevel"));
+    }
+
+    void proofCardVerdictAndChecklist() {
+        using proofcard::Checks;
+        using proofcard::Risk;
+        auto v = [](Checks c, Risk r, int unproven, bool sent = true) { return proofcard::verdict(c, r, unproven, sent); };
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, 0).text, QStringLiteral("Works. All 3 checks passed, no risky changes found."));
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, 0).tone, QStringLiteral("good"));
+        QCOMPARE(v({"passed", 1, 0, 1}, {}, 0).text, QStringLiteral("Works. The check passed, no risky changes found."));
+        // A headless worker's checks: no counts, just the state.
+        QCOMPARE(v({"passed"}, {}, 0).text, QStringLiteral("Works. Checks passed, no risky changes found."));
+        QCOMPARE(v({"failed", 2, 1, 3}, {}, 0).text, QStringLiteral("Doesn't work. 1 of 3 checks failed, no risky changes found."));
+        QCOMPARE(v({"failed", 2, 1, 3}, {}, 0).tone, QStringLiteral("bad"));
+        QCOMPARE(v({"fixing"}, {}, 0).text, QStringLiteral("Doesn't work. Checks failed, no risky changes found."));
+        // What the alarm found.
+        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, 0).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, 2 risky changes found."));
+        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, 0).tone, QStringLiteral("warn"));
+        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, 0).tone, QStringLiteral("bad"));
+        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, 0).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, 1 risky change found."));
+        // Unproven parts, and no proof at all.
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, 1).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, 1 part has no proof."));
+        QCOMPARE(v({}, {}, 2).text, QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
+        QCOMPARE(v({}, {}, 0, false).text, QStringLiteral("Needs a look. No checks ran, no risky changes found, no proof sent."));
+        QCOMPARE(v({}, {}, 0).text, QStringLiteral("Looks done. No checks ran, no risky changes found."));
+        QCOMPARE(v({"running"}, {}, 0).text, QStringLiteral("Not checked yet. Checks are still running, no risky changes found."));
+
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "same colour", "proof": "  "},
+                                   {"asked": "run it", "proof": "cortland --version", "kind": "command"}]})",
+                             &p, nullptr));
+        const QVariantList parts = proofcard::checklist(p);
+        QCOMPARE(parts.size(), 3);
+        QCOMPARE(parts[0].toMap().value("proof").toString(), QStringLiteral("tst_main passes"));
+        QVERIFY(parts[0].toMap().value("proved").toBool());
+        // A part with no proof is marked plainly.
+        QCOMPARE(parts[1].toMap().value("asked").toString(), QStringLiteral("same colour"));
+        QCOMPARE(parts[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
+        QVERIFY(!parts[1].toMap().value("proved").toBool());
+        QCOMPARE(parts[2].toMap().value("kind").toString(), QStringLiteral("command"));
+        QCOMPARE(proofcard::unproven(p), 1);
+        const QString back = proofcard::sendBackText("Make it blue", p);
+        QVERIFY(back.contains("Make it blue"));
+        QVERIFY(back.contains("No proof yet for:\n- same colour"));
+
+        QCOMPARE(proofcard::queueItemOf("Queue qjnch: Phase 2: the proof card"), QStringLiteral("qjnch"));
+        QCOMPARE(proofcard::queueItemOf("Fix the feed"), QString());
+        QCOMPARE(proofcard::queueRootOf("queue:/home/me/repo"), QStringLiteral("/home/me/repo"));
+        QCOMPARE(proofcard::queueRootOf("lead-pane"), QString());
+        using W = proofcard::MergeWay;
+        QCOMPARE(proofcard::mergeWay(true, true, true, "b"), W::Queue);
+        QCOMPARE(proofcard::mergeWay(false, true, true, "b"), W::Worktree);
+        QCOMPARE(proofcard::mergeWay(false, false, true, "b"), W::Worktree);
+        QCOMPARE(proofcard::mergeWay(false, true, false, "main"), W::Accept);
+        QCOMPARE(proofcard::mergeWay(false, false, false, "main"), W::None);
+    }
+
+    void proofCardMergesAndSendsBackThroughTheExistingPaths() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        Automation automation;
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+
+        // A task with one worker (no pane here) that reported with proof.
+        const QString pane = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e5f";
+        QTemporaryDir repo;
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "same colour", "proof": ""}]})",
+                             &p, nullptr));
+        taskboard::Task task;
+        task.id = "tcard";
+        task.title = "card";
+        task.leadPane = "lead-pane";
+        task.request = "Move the button";
+        taskboard::Worker w{"tcard.1", pane, "impl", "part", {}, "claude", "reported"};
+        w.changed = {"src/Main.qml"};
+        w.changedKnown = true;
+        w.proof = proof::toJson(p);
+        task.workers << w;
+        task.nextWorker = 2;
+        task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), taskboard::label(w), "lead", "report", "Moved it."};
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QJsonObject sessions{{"sid1", QJsonObject{{"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs}, {"headless", true},
+                                                       {"meta", QJsonObject{{"paneId", pane}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                                                            {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs - 60000}}}}}};
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        automation.applyDaemonStateEvent({{"kind", "headless_checks"}, {"paneId", pane},
+                                          {"checks", QJsonObject{{"state", "passed"}, {"root", repo.path()}}}});
+
+        QList<QJsonObject> requests;
+        QStringList pasted;
+        bool linked = false;
+        QString branch = "main";
+        auto rowFor = [&](const QString& id) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == id) return v.toMap();
+            return QVariantMap();
+        };
+        ProofCard card;
+        card.setEnvironment({
+            rowFor,
+            [](const QString&, const QVariantMap&) { return proofcard::Checks{}; },
+            [&](const QString&, bool* l, QString* b) {
+                *l = linked;
+                *b = branch;
+            },
+            [&](const QString&, const QString& text) {
+                pasted << text;
+                return true;
+            },
+            [&](const QJsonObject& r, ProofCard::Reply reply) {
+                requests << r;
+                controlRequest(server.path(), r, &card, reply);
+            },
+        });
+        card.show(pane);
+        QVERIFY(card.shown());
+        QVERIFY(!card.stale());
+        QCOMPARE(card.title(), QStringLiteral("Proof ready"));
+        QCOMPARE(card.summary(), QStringLiteral("Moved the button"));
+        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, 1 part has no proof."));
+        QCOMPARE(card.parts().size(), 2);
+        QCOMPARE(card.parts()[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
+        // A worker in the main checkout: Merge it accepts it (task_accept).
+        QCOMPARE(card.mergeWayName(), QStringLiteral("accept"));
+        QCOMPARE(card.mergeLabel(), QStringLiteral("Merge it"));
+        card.merge();
+        QTRY_VERIFY(!card.busy());
+        QCOMPARE(card.messageKind(), QStringLiteral("ok"));
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_accept"));
+        QJsonObject status;
+        controlRequest(server.path(), {{"action", "task_status"}, {"task", "tcard"}}, &card,
+                       [&](bool, const QJsonObject& result, const QString&) { status = result; });
+        QTRY_VERIFY(!status.isEmpty());
+        QCOMPARE(status.value("workers").toArray().first().toObject().value("status").toString(), QStringLiteral("accepted"));
+
+        // Send it back: pasted to the agent, as review comments are, with the
+        // parts that have no proof.
+        QVERIFY(!card.sendBack("  "));
+        QVERIFY(card.sendBack("Make it the same colour"));
+        QCOMPARE(pasted.size(), 1);
+        QVERIFY(pasted[0].contains("Make it the same colour"));
+        QVERIFY(pasted[0].contains("- same colour"));
+
+        // In a linked worktree: Merge it opens the Changes panel's Merge dialog,
+        // then accepts the worker once the merge lands.
+        linked = true;
+        branch = "fix-button";
+        card.refresh();
+        QCOMPARE(card.mergeWayName(), QStringLiteral("worktree"));
+        QSignalSpy wantsMerge(&card, &ProofCard::mergeWorktree);
+        const int before = int(requests.size());
+        card.merge();
+        QCOMPARE(wantsMerge.size(), 1);
+        QCOMPARE(wantsMerge.first().at(0).toString(), repo.path());
+        QCOMPARE(wantsMerge.first().at(1).toString(), QStringLiteral("fix-button"));
+        QCOMPARE(requests.size(), before);
+        card.worktreeMerged("/elsewhere");
+        QCOMPARE(requests.size(), before);
+        card.worktreeMerged(repo.path());
+        QCOMPARE(requests.size(), before + 1);
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_accept"));
+        QTRY_VERIFY(!card.busy());
+
+        // A queue item's worker: the queue's Accept and send-back, never a merge.
+        task.leadPane = "queue:" + repo.path();
+        task.title = "Queue qcard: Move the button";
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        card.refresh();
+        QCOMPARE(card.mergeWayName(), QStringLiteral("queue"));
+        QCOMPARE(card.mergeLabel(), QStringLiteral("Accept"));
+        card.merge();
+        QCOMPARE(wantsMerge.size(), 1);
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("queue_accept"));
+        QCOMPARE(requests.last().value("id").toString(), QStringLiteral("qcard"));
+        QCOMPARE(requests.last().value("cwd").toString(), repo.path());
+        QTRY_VERIFY(!card.busy());  // this Automation has no queue: it fails, and says so
+        QCOMPARE(card.messageKind(), QStringLiteral("error"));
+        QVERIFY(card.sendBack("Make it blue"));
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("queue_send_back"));
+        QCOMPARE(requests.last().value("id").toString(), QStringLiteral("qcard"));
+        QVERIFY(requests.last().value("text").toString().contains("Make it blue"));
+        QCOMPARE(pasted.size(), 1);
+        QTRY_VERIFY(!card.busy());
+
+        // A new turn drops the proof: the card stays, out of date, its actions off.
+        task.workers[0].status = "working";
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        card.refresh();
+        QVERIFY(card.stale());
+        QVERIFY(!card.canSendBack());
+        QVERIFY(!card.sendBack("again"));
+        card.close();
+        QVERIFY(!card.shown());
     }
 
     void taskFileAndBriefKeepTheRequest() {
