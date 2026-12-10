@@ -103,7 +103,11 @@ Rectangle {
     property string notice: ""
     property bool noticeIsError: false
     readonly property var sel: itemById(selected)
-    readonly property bool drawerOpen: selected.length > 0 && sel !== null
+    // The selection opened as the compact review box (a Needs you review
+    // card) rather than the drawer; once it's no longer in review, the drawer.
+    property bool reviewing: false
+    readonly property bool reviewOpen: reviewing && selected.length > 0 && sel !== null && sel.state === "review"
+    readonly property bool drawerOpen: selected.length > 0 && sel !== null && !reviewOpen
 
     function itemById(id) {
         if (!id) return null
@@ -117,13 +121,25 @@ Rectangle {
         return null
     }
     function select(id) {
+        reviewing = false
+        show(id)
+    }
+    function show(id) {
         if (selected === id) { loadDetail(); return }
         selected = id
         detail = ({})
         notice = ""
         loadDetail()
     }
-    function closeDrawer() { selected = ""; detail = ({}); notice = "" }
+    function closeDrawer() { selected = ""; detail = ({}); notice = ""; reviewing = false }
+    // A review card: the compact review box, its feedback box focused with
+    // `feedback`. Full details (fullDetails) opens the drawer on it.
+    function openReview(id, feedback) {
+        reviewing = true
+        show(id)
+        if (feedback) reviewBox.focusFeedback()
+    }
+    function fullDetails() { reviewing = false }
     function loadDetail() {
         const id = selected
         if (!id) return
@@ -149,6 +165,73 @@ Rectangle {
             if (then) then(res)
         })
     }
+    // Review's actions, the drawer's and the review box's alike. Send back
+    // takes its feedback from `field` (a text box), which it empties when
+    // sent, or focuses when there's none.
+    function accept(id, then) { act("queue_accept", id, {}, then) }
+    function sendBack(id, field, then) {
+        const text = field.text.trim()
+        if (!text) { say(qsTr("Write the feedback first."), true); field.forceActiveFocus(); return }
+        act("queue_send_back", id, { text: text }, (res) => { field.text = ""; if (then) then(res) })
+    }
+    function openItemDiff(item) { openDiff(item.worktree, item.base || qm.defaultBranch) }
+
+    // What an item is done when, as Markdown: the spec's own "Done when" or
+    // "How to tell it's done" section if it has one, else its done_when
+    // field (a sentence, or "verify": the repository's checks).
+    function doneWhenOf(item, detail) {
+        const spec = String((detail && detail.spec) || "")
+        const lines = spec.split("\n")
+        let level = 0, out = [], fence = false
+        for (const line of lines) {
+            if (/^\s*(```|~~~)/.test(line)) fence = !fence
+            const h = fence ? null : /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line)
+            if (level > 0) {
+                if (h && h[1].length <= level) break
+                out.push(line)
+            } else if (h && /^(done when|how to tell (it'?|it\u2019)s done|definition of done)\b/i.test(h[2])) {
+                level = h[1].length
+            }
+        }
+        const section = out.join("\n").trim()
+        if (section) return section
+        const dw = String((detail && detail.done_when) || (item && item.done_when) || "").trim()
+        if (!dw || dw.toLowerCase() === "verify") return qsTr("The repository's checks pass.")
+        return dw
+    }
+    // A report in one line: its first sentence (or line) of prose, without
+    // the markup, cut at a word.
+    function reportSummary(report, max) {
+        max = max || 160
+        let fence = false
+        for (let line of String(report || "").split("\n")) {
+            if (/^\s*(```|~~~)/.test(line)) { fence = !fence; continue }
+            if (fence || /^\s*#/.test(line)) continue
+            line = line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/^\s*>\s?/, "")
+                       .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`]+/g, "").trim()
+            if (!line) continue
+            const end = /[.!?](\s|$)/.exec(line)
+            if (end) line = line.slice(0, end.index + 1)
+            if (line.length <= max) return line
+            const cut = line.slice(0, max)
+            const sp = cut.lastIndexOf(" ")
+            return (sp > max / 2 ? cut.slice(0, sp) : cut).replace(/[\s,;:.]+$/, "") + "\u2026"
+        }
+        return ""
+    }
+    // The checks' result in a line, and its tone.
+    function checksLine(item) {
+        const c = (item && item.checks) || ""
+        if (c === "pass") return qsTr("All checks pass.")
+        if (c === "none") return qsTr("No checks in this repo.")
+        if (!c) return qsTr("Not checked yet.")
+        return item.checks_detail || qsTr("Checks failed.")
+    }
+    function checksTone(item) {
+        const c = (item && item.checks) || ""
+        return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
+    }
+
     function addItem() {
         qm.request({ action: "queue_template" }, (ok, res) => {
             if (ok) view.openFile(res.file)
@@ -205,13 +288,15 @@ Rectangle {
         qm.reorder(ids, (ok, res) => { if (!ok) view.say(String(res), true) })
     }
 
-    Keys.onEscapePressed: if (drawerOpen) closeDrawer()
+    Keys.onEscapePressed: if (drawerOpen || reviewOpen) closeDrawer()
 
     // --- pieces ------------------------------------------------------------------------------------
     // The header's runner button and its count (QueueView's header): "Start
     // runner" when it's off, "Pause runner" when it's on.
     // A tap target's handler: it takes the press (ReleaseWithinBounds), so a
     // handler on what's under it (a track line) doesn't also act, and says so.
+    // Never put it on a Text: the Text takes the press back and the tap is
+    // cancelled. Put the Text in an Item and the handler on the Item.
     component Tap: TapHandler {
         gesturePolicy: TapHandler.ReleaseWithinBounds
         onPressedChanged: if (pressed) view.activated()
@@ -313,12 +398,18 @@ Rectangle {
         info: true
         text: "<font color='" + view.cText + "'>" + qsTr("No checks set up.") + "</font> "
               + qsTr("Results come back with the worker's report only.")
-        Text {
+        // Its handlers on an Item around the Text (as every tappable text here).
+        Item {
             objectName: "queueSetUpChecks"
-            text: qsTr("Set up checks →")
-            color: setUpHover.hovered ? appTheme.foreground : view.cRunning
-            font.pixelSize: view.px(12)
-            font.weight: Font.Medium
+            width: setUpText.implicitWidth
+            height: setUpText.implicitHeight
+            Text {
+                id: setUpText
+                text: qsTr("Set up checks →")
+                color: setUpHover.hovered ? appTheme.foreground : view.cRunning
+                font.pixelSize: view.px(12)
+                font.weight: Font.Medium
+            }
             HoverHandler { id: setUpHover; cursorShape: Qt.PointingHandCursor }
             Tap { onTapped: view.setUpChecks() }
             ToolTip.visible: setUpHover.hovered
@@ -531,7 +622,7 @@ Rectangle {
                 readonly property bool showWhy: view.hasItems && view.runnerOn && (view.status.why || "").length > 0
                     && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
                 readonly property bool showChecks: view.noChecks && view.hasItems
-                readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.empty
+                readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
                 visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks
                          || qm.errors.length > 0 || showNotice
                 Text {
@@ -657,6 +748,15 @@ Rectangle {
                             color: view.cCard
                             border.width: 1
                             border.color: view.selected === n.id ? t : view.cLine
+                            // A review card opens the review box; the rest, the drawer.
+                            function open() {
+                                if (n.role === "review") view.openReview(n.id)
+                                else view.select(n.id)
+                            }
+                            objectName: "queueNeedsCard:" + n.id
+                            // Anywhere on a review card (its buttons keep their own taps).
+                            HoverHandler { enabled: card.n.role === "review"; cursorShape: Qt.PointingHandCursor }
+                            Tap { enabled: card.n.role === "review"; onTapped: card.open() }
                             Column {
                                 id: cardCol
                                 x: view.px(view.narrow ? 14 : 18)
@@ -682,16 +782,21 @@ Rectangle {
                                         font.weight: Font.Medium
                                     }
                                 }
-                                Text {
+                                Item {
                                     width: parent.width
-                                    text: card.n.title
-                                    color: view.cText
-                                    wrapMode: Text.WordWrap
-                                    lineHeight: 1.1
-                                    font.pixelSize: view.px(view.narrow ? 14 : 15)
-                                    font.weight: Font.DemiBold
+                                    height: cardTitle.implicitHeight
+                                    Text {
+                                        id: cardTitle
+                                        width: parent.width
+                                        text: card.n.title
+                                        color: view.cText
+                                        wrapMode: Text.WordWrap
+                                        lineHeight: 1.1
+                                        font.pixelSize: view.px(view.narrow ? 14 : 15)
+                                        font.weight: Font.DemiBold
+                                    }
                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                    Tap { onTapped: view.select(card.n.id) }
+                                    Tap { onTapped: card.open() }
                                 }
                                 Text {
                                     width: parent.width
@@ -712,19 +817,19 @@ Rectangle {
                                         qv: view
                                         visible: card.n.role === "review"
                                         text: qsTr("Accept"); primary: true; size: 32
-                                        onClicked: view.act("queue_accept", card.n.id)
+                                        onClicked: view.accept(card.n.id)
                                     }
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review"
                                         text: qsTr("Send back"); size: 32
-                                        onClicked: { view.select(card.n.id); drawer.focusFeedback() }
+                                        onClicked: view.openReview(card.n.id, true)
                                     }
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review" && !!card.n.worktree
                                         text: qsTr("Diff"); size: 32
-                                        onClicked: view.openDiff(card.n.worktree, card.n.base || qm.defaultBranch)
+                                        onClicked: view.openItemDiff(card.n)
                                     }
                                     QueueButton {
                                         qv: view
@@ -1292,7 +1397,7 @@ Rectangle {
                 visible: text.length > 0
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
-                text: view.drawerOpen ? "" : view.notice
+                text: view.drawerOpen || view.reviewOpen ? "" : view.notice
                 color: view.noticeIsError ? view.cDanger : view.cSub
                 font.pixelSize: view.px(12)
             }
@@ -1436,5 +1541,12 @@ Rectangle {
         visible: opacity > 0
         Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
         Behavior on opacity { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+    }
+
+    // --- the review box ----------------------------------------------------------------------------
+    QueueReviewBox {
+        id: reviewBox
+        queueView: view
+        anchors.fill: parent
     }
 }

@@ -3,9 +3,9 @@ import QtQuick.Controls
 
 // The queue's detail drawer (QueueView.qml), sliding in from the right: id
 // and where, title and status, worker, branch, base and after, the worker's
-// question with an answer box when blocked, the spec, the report and each
-// check with its output, and the actions for the item's state (a feedback
-// box for Send back).
+// question with an answer box when blocked, the spec, in review what it's
+// done when, the report and each check with its output, and the actions for
+// the item's state (a feedback box for Send back).
 Rectangle {
     id: drawer
     objectName: "queueDrawer"
@@ -417,6 +417,21 @@ Rectangle {
                 }
             }
 
+            // In review: what it was asked to be done when, beside the
+            // report and checks it's judged by.
+            Column {
+                objectName: "queueDrawerDoneWhen"
+                visible: drawer.state_ === "review"
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Done when") }
+                Markdown {
+                    objectName: "queueDoneWhen"
+                    text: drawer.v.doneWhenOf(drawer.it, drawer.d)
+                    color: drawer.v.cText
+                }
+            }
+
             Column {
                 visible: (drawer.d.report || "").length > 0
                 width: parent.width
@@ -433,67 +448,12 @@ Rectangle {
                 Heading {
                     text: qsTr("Checks") + (drawer.it.diff ? " · " + drawer.it.diff : "")
                 }
-                Repeater {
-                    model: drawer.checks
-                    delegate: Column {
-                        required property var modelData
-                        readonly property bool passed: modelData.state === "passed"
-                        width: parent.width
-                        spacing: 4
-                        Row {
-                            width: parent.width
-                            spacing: drawer.v.px(10)
-                            Rectangle {
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: drawer.v.px(7); height: width; radius: width / 2
-                                color: passed ? drawer.v.cDone : drawer.v.cDanger
-                            }
-                            Text {
-                                width: parent.width - drawer.v.px(60)
-                                elide: Text.ElideRight
-                                text: modelData.name || ""
-                                color: drawer.v.cText
-                                font.family: drawer.v.mono
-                                font.pixelSize: drawer.v.px(12)
-                            }
-                            Text {
-                                text: passed ? qsTr("pass") : qsTr("fail")
-                                color: passed ? drawer.v.cDone : drawer.v.cDanger
-                                font.family: drawer.v.mono
-                                font.pixelSize: drawer.v.px(12)
-                            }
-                        }
-                        Rectangle {
-                            visible: drawer.showOutput && (modelData.output_tail || "").length > 0
-                            width: parent.width
-                            height: visible ? outText.implicitHeight + 16 : 0
-                            radius: 8
-                            color: appTheme.background
-                            TextEdit {
-                                id: outText
-                                x: 8; y: 8
-                                width: parent.width - 16
-                                readOnly: true
-                                selectByMouse: true
-                                wrapMode: TextEdit.WrapAnywhere
-                                text: (modelData.output_tail || "").trim()
-                                color: drawer.v.cSub
-                                font.family: drawer.v.mono
-                                font.pixelSize: drawer.v.px(11)
-                            }
-                        }
-                    }
-                }
-                Text {
-                    visible: drawer.checks.length === 0
+                QueueChecks {
                     width: parent.width
-                    wrapMode: Text.WordWrap
-                    text: drawer.it.checks === "none" ? qsTr("No checks in this repo.")
-                          : drawer.it.checks === "pass" ? qsTr("All checks pass.")
-                          : (drawer.it.checks_detail || qsTr("Checks failed."))
-                    color: drawer.it.checks === "fail" ? drawer.v.cDanger : drawer.v.cSub
-                    font.family: drawer.v.mono
-                    font.pixelSize: drawer.v.px(12)
+                    qv: drawer.v
+                    item: drawer.it
+                    checks: drawer.checks
+                    showOutput: drawer.showOutput
                 }
             }
 
@@ -521,14 +481,10 @@ Rectangle {
                     width: parent.width
                     spacing: drawer.v.px(8)
                     // review
-                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Accept"); primary: true
-                        onClicked: drawer.v.act("queue_accept", drawer.it.id) }
-                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Send back")
-                        onClicked: {
-                            const text = feedback.text.trim()
-                            if (!text) { drawer.v.say(qsTr("Write the feedback first."), true); feedback.forceActiveFocus(); return }
-                            drawer.v.act("queue_send_back", drawer.it.id, { text: text }, () => { feedback.text = "" })
-                        } }
+                    QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Accept"); primary: true
+                        onClicked: drawer.v.accept(drawer.it.id) }
+                    QueueButton { objectName: "queueDrawerSendBack"; qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Send back")
+                        onClicked: drawer.v.sendBack(drawer.it.id, feedback) }
                     QueueButton { qv: drawer.v; shown: drawer.state_ === "review" || drawer.state_ === "done"; text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
@@ -543,7 +499,7 @@ Rectangle {
                     // the worker and its work
                     QueueButton { qv: drawer.v; text: qsTr("Open diff")
                         shown: !!drawer.it.worktree && ["running", "checking", "review", "blocked", "stale"].indexOf(drawer.state_) >= 0
-                        onClicked: drawer.v.openDiff(drawer.it.worktree, drawer.it.base || drawer.v.model.defaultBranch) }
+                        onClicked: drawer.v.openItemDiff(drawer.it) }
                     QueueButton { qv: drawer.v; text: drawer.showOutput ? qsTr("Hide check output") : qsTr("Check output")
                         shown: drawer.checks.some(c => (c.output_tail || "").length > 0)
                         onClicked: drawer.showOutput = !drawer.showOutput }

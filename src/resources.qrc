@@ -15,6 +15,8 @@
         <file alias="ChangesPane.qml">ChangesPane.qml</file>
         <file alias="QueueView.qml">QueueView.qml</file>
         <file alias="QueueDrawer.qml">QueueDrawer.qml</file>
+        <file alias="QueueChecks.qml">QueueChecks.qml</file>
+        <file alias="QueueReviewBox.qml">QueueReviewBox.qml</file>
         <file alias="QueueButton.qml">QueueButton.qml</file>
         <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>
         <file alias="QueuePane.qml">QueuePane.qml</file>

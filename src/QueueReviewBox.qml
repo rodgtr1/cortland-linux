@@ -1,0 +1,308 @@
+import QtQuick
+import QtQuick.Controls
+
+// The compact review box (QueueView.qml), opened from a Needs you review
+// card: a decision, not the details. Over the dimmed panel: the item's
+// title and where it sits, its checks' result (Check output on demand), what
+// it's done when, the worker's report in a line, a feedback box, and Accept,
+// Send back and View diff (the drawer's own actions: QueueView.accept,
+// sendBack, openItemDiff). Full details opens the drawer on it; a tap
+// outside, the X or Escape closes it.
+Item {
+    id: box
+    objectName: "queueReviewBox"
+    property var queueView
+    readonly property var v: queueView
+    readonly property var it: v.sel || ({})
+    readonly property var d: v.detail || ({})
+    readonly property var checks: d.checks_results || []
+    property bool showOutput: false
+
+    visible: v.reviewOpen || opacity > 0
+    opacity: v.reviewOpen ? 1 : 0
+    Behavior on opacity { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+    function focusFeedback() { Qt.callLater(() => { feedback.forceActiveFocus(); box.scrollToFeedback() }) }
+    function scrollToFeedback() {
+        const bottom = feedback.mapToItem(col, 0, 0).y + col.y + feedback.height + v.px(56)
+        if (bottom > flick.contentY + flick.height)
+            flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), bottom - flick.height)
+    }
+
+    // A text link. Its handlers sit on an Item around the Text: a Text
+    // takes the press from a TapHandler on itself, which then never taps.
+    component Link: Item {
+        id: link
+        property alias text: label.text
+        signal tapped()
+        implicitWidth: label.implicitWidth
+        implicitHeight: label.implicitHeight
+        width: implicitWidth
+        height: implicitHeight
+        Text {
+            id: label
+            color: linkHover.hovered ? box.v.cText : box.v.cRunning
+            font.pixelSize: box.v.px(12)
+            font.weight: Font.Medium
+        }
+        HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
+        TapHandler {
+            gesturePolicy: TapHandler.ReleaseWithinBounds
+            onPressedChanged: if (pressed) box.v.activated()
+            onTapped: link.tapped()
+        }
+    }
+
+    Connections {
+        target: box.v
+        function onSelectedChanged() {
+            feedback.text = ""
+            box.showOutput = false
+            flick.contentY = 0
+        }
+    }
+
+    // The dimmed panel: a tap on it closes the box (and acts on nothing under it).
+    Rectangle {
+        anchors.fill: parent
+        color: Qt.rgba(0, 0, 0, appTheme.dark ? 0.45 : 0.25)
+        MouseArea {
+            objectName: "queueReviewScrim"
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+            hoverEnabled: true
+            onPressed: box.v.activated()
+            onClicked: box.v.closeDrawer()
+            onWheel: (wheel) => wheel.accepted = true
+        }
+    }
+
+    Rectangle {
+        id: card
+        objectName: "queueReviewCard"
+        readonly property real margin: box.v.px(box.v.narrow ? 12 : 32)
+        width: box.v.narrow ? parent.width - 2 * margin : Math.min(box.v.px(560), parent.width - 2 * margin)
+        height: Math.min(col.implicitHeight + 2 * col.y, parent.height - 2 * margin)
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: box.v.narrow ? margin : Math.max(margin, (parent.height - height) * 0.35)
+        radius: box.v.px(14)
+        color: appTheme.mantle
+        border.width: 1
+        border.color: box.v.cBorder
+        scale: box.v.reviewOpen ? 1 : 0.98
+        Behavior on scale { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+        // Under the content: a tap on the card stays on it (not the scrim's).
+        MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+            hoverEnabled: true
+            onPressed: box.v.activated()
+        }
+
+        Flickable {
+            id: flick
+            anchors.fill: parent
+            contentWidth: width
+            contentHeight: col.implicitHeight + 2 * col.y
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            Column {
+                id: col
+                x: box.v.px(box.v.narrow ? 16 : 22)
+                y: box.v.px(box.v.narrow ? 14 : 20)
+                width: flick.width - 2 * x
+                spacing: box.v.px(16)
+
+                // Review · where, the title; and the X.
+                Item {
+                    width: parent.width
+                    height: Math.max(head.implicitHeight, close.height)
+                    Column {
+                        id: head
+                        width: parent.width - close.width - 12
+                        spacing: box.v.px(6)
+                        Text {
+                            width: parent.width
+                            elide: Text.ElideRight
+                            textFormat: Text.StyledText
+                            text: qsTr("Review") + "<font color='" + box.v.cSub + "'> · "
+                                  + box.v.esc(box.it.id || "") + (box.it.where ? " · " + box.v.esc(box.it.where) : "") + "</font>"
+                            color: box.v.cNeeds
+                            font.pixelSize: box.v.px(12)
+                            font.weight: Font.Medium
+                        }
+                        Text {
+                            objectName: "queueReviewTitle"
+                            width: parent.width
+                            text: box.it.title || ""
+                            color: box.v.cText
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: box.v.px(box.v.narrow ? 16 : 18)
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                    Rectangle {
+                        id: close
+                        objectName: "queueReviewClose"
+                        anchors.right: parent.right
+                        width: 32; height: 32; radius: 16
+                        color: closeHover.hovered ? box.v.cLine : "transparent"
+                        VectorIcon {
+                            anchors.centerIn: parent
+                            width: 14; height: 14
+                            svg: '<path d="M6 6l12 12M18 6L6 18"/>'
+                            color: box.v.cSub
+                            strokeWidth: 2.2
+                        }
+                        HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler {  // as QueueView's Tap
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onPressedChanged: if (pressed) box.v.activated()
+                            onTapped: box.v.closeDrawer()
+                        }
+                    }
+                }
+
+                // Checks: the result in a line; Check output lists each one.
+                Column {
+                    width: parent.width
+                    spacing: box.v.px(8)
+                    Item {
+                        width: parent.width
+                        height: Math.max(checksText.implicitHeight, outputLink.visible ? outputLink.implicitHeight : 0)
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: box.v.px(7); height: width; radius: width / 2
+                            color: box.v.checksTone(box.it)
+                        }
+                        Text {
+                            id: checksText
+                            objectName: "queueReviewChecks"
+                            x: box.v.px(15)
+                            width: parent.width - x - (outputLink.visible ? outputLink.implicitWidth + box.v.px(12) : 0)
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: box.v.checksLine(box.it) + (box.it.diff ? "  ·  " + box.it.diff : "")
+                            color: box.it.checks === "fail" ? box.v.cDanger : box.v.cText
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            font.pixelSize: box.v.px(13)
+                        }
+                        Link {
+                            id: outputLink
+                            objectName: "queueReviewCheckOutput"
+                            visible: box.checks.length > 0
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: box.showOutput ? qsTr("Hide output") : qsTr("Check output")
+                            onTapped: box.showOutput = !box.showOutput
+                        }
+                    }
+                    QueueChecks {
+                        objectName: "queueReviewCheckList"
+                        visible: box.showOutput
+                        width: parent.width
+                        qv: box.v
+                        item: box.it
+                        checks: box.checks
+                        showOutput: true
+                    }
+                }
+
+                // What was asked, to judge the result against.
+                Column {
+                    width: parent.width
+                    spacing: box.v.px(6)
+                    Text {
+                        text: qsTr("Done when")
+                        color: box.v.cSub
+                        font.pixelSize: box.v.px(12)
+                        font.weight: Font.DemiBold
+                    }
+                    QueueMarkdown {
+                        objectName: "queueReviewDoneWhen"
+                        qv: box.v
+                        text: box.v.doneWhenOf(box.it, box.d)
+                        color: box.v.cText
+                        directories: [box.v.model.root]
+                        onOpenUrl: (url) => Qt.openUrlExternally(url)
+                        onOpenFile: (path) => box.v.openFile(path)
+                        onUnresolved: (link) => box.v.say(qsTr("Can't open %1: no such file.").arg(link), true)
+                    }
+                }
+
+                // The worker's report, in a line.
+                Column {
+                    width: parent.width
+                    spacing: box.v.px(6)
+                    Text {
+                        text: qsTr("Report")
+                        color: box.v.cSub
+                        font.pixelSize: box.v.px(12)
+                        font.weight: Font.DemiBold
+                    }
+                    Text {
+                        objectName: "queueReviewSummary"
+                        width: parent.width
+                        text: box.v.reportSummary(box.d.report)
+                              || (box.d.id ? qsTr("No report.") : "…")
+                        color: box.v.cText
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 3
+                        elide: Text.ElideRight
+                        lineHeight: 1.15
+                        font.pixelSize: box.v.px(13)
+                    }
+                }
+
+                ThemedTextArea {
+                    id: feedback
+                    objectName: "queueReviewFeedback"
+                    width: parent.width
+                    implicitHeight: box.v.px(64)
+                    radius: 8
+                    placeholderText: qsTr("Feedback for the worker, to send it back…")
+                }
+
+                Item {
+                    width: parent.width
+                    height: Math.max(actions.height, details.height)
+                    Flow {
+                        id: actions
+                        width: parent.width - details.width - box.v.px(12)
+                        spacing: box.v.px(8)
+                        QueueButton { objectName: "queueReviewAccept"; qv: box.v; text: qsTr("Accept"); primary: true
+                            onClicked: box.v.accept(box.it.id, () => box.v.closeDrawer()) }
+                        QueueButton { objectName: "queueReviewSendBack"; qv: box.v; text: qsTr("Send back")
+                            onClicked: box.v.sendBack(box.it.id, feedback, () => box.v.closeDrawer()) }
+                        QueueButton { objectName: "queueReviewDiff"; qv: box.v; text: qsTr("View diff")
+                            shown: !!box.it.worktree
+                            onClicked: box.v.openItemDiff(box.it) }
+                    }
+                    Link {
+                        id: details
+                        objectName: "queueReviewFullDetails"
+                        anchors.right: parent.right
+                        // Level with the first row of buttons.
+                        y: (box.v.px(box.v.narrow ? 28 : 36) - height) / 2
+                        text: qsTr("Full details →")
+                        onTapped: box.v.fullDetails()
+                    }
+                }
+
+                Text {
+                    objectName: "queueReviewNotice"
+                    visible: box.v.notice.length > 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: box.v.notice
+                    color: box.v.noticeIsError ? box.v.cDanger : box.v.cSub
+                    font.pixelSize: box.v.px(12)
+                }
+            }
+        }
+    }
+}
