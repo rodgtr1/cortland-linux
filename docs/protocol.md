@@ -1954,7 +1954,7 @@ any pane that isn't some task's worker (the person).
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
 | `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
-| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot` (the last kept as text for now); `run` (only with `command`) is a shell command Cortland runs itself (see "Command proof" below); `want` may only be `"card"`. Other keys, and a part's `result`, are ignored. Bad input fails with what's wrong. From a task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit. See "Proof" below. |
+| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, and a part's `result`, are ignored. Bad input fails with what's wrong. From a task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). |
@@ -2012,6 +2012,39 @@ a newer proof from the pane replaces the run), the worker's task log gets
 "Ran the proof's commands:" with a `✓`/`✗ $ command → exit N` line each, and a
 plain pane's `proof` StateEvent is pushed again. `proofText` shows such a part
 as `✓ asked: $ command → exit 0`.
+
+**Screenshot proof.** A part with `kind: "screenshot"` and `steps` is run by
+whoever handles `task_proof`, through `VerifyModel::runProofShots` and
+`src/proofsite.h`. `steps` is 1–30 objects, each one of `{"open": "/path"}`
+(a path on the site: no scheme, host or `//`), `{"click": sel}`, `{"type":
+text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
+caption}`; a selector is CSS or `text=…`. With `[proof] serve` and `url` set,
+the first 5 such parts run (the rest `skipped`): `serve` starts in the
+caller's checkout as a proof command would (its sandbox, refused when that
+sandbox has no network; the checks' environment plus `CORTLAND_PROOF=1`, its
+own process group), after checking nothing answers at `url` already;
+`[proof] serve_timeout` (default 60 s, 1–600) bounds the wait for `url` to
+answer any HTTP response. A headless Chrome, Chromium, Brave or Edge (first
+found on PATH; `CORTLAND_PROOF_BROWSER` names one, or `none`) is driven over
+`--remote-debugging-pipe` with a fresh profile at 1280×800; each step has 10 s.
+One pane's parts run at a time. Then the browser, the server and their process
+groups are killed; groups are recorded in `$XDG_RUNTIME_DIR/cortland/proof-procs`
+while they run, and ones whose Cortland died are killed the next time. Stored,
+each such part has `steps` and `result: {state, durationMs?, note?, output?,
+shots?: [{label, path, failure?}], failedStep?}`: `state` `passed`, `failed`
+(`failedStep` from 0 and `note` the error; its last shot, `failure: true`, is
+the page then), `error` (no serve/url, no browser, the site didn't start:
+`note`), `skipped` or `running`; `output` lists errors thrown on the page.
+Screenshots are PNGs under `$XDG_CACHE_HOME/cortland/proof-shots/` (removed
+after 14 days). The stored proof gets `site` (the `[proof] url`, when `serve`
+and `url` are set), for Try it. The task log gets "Took the proof's
+screenshots:" with a `✓`/`✗ asked → result` line each.
+
+`task_proof_try` (`pane_id`, `stop?`; not from a sandboxed pane) is the proof
+card's **Try it**: it starts that pane's site the same way and replies `{url}`
+once it answers (or fails with why); with `stop` it stops it and replies
+`{stopped}`. A site left running is stopped after two hours, or when its pane
+closes or Cortland quits.
 
 A pane that isn't a task's worker keeps only its latest proof, for the turn it
 was sent in: when its next turn starts (working from done or idle, by hooks)

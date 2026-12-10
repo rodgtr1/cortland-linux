@@ -322,12 +322,19 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
     const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
     const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
+    const QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
     QJsonObject result{{QStringLiteral("stored"), true}};
     if (!commands.isEmpty()) result[QStringLiteral("commands")] = int(commands.size());
     if (const int skipped = proof::skippedCommands(p); skipped > 0) {
         result[QStringLiteral("skipped")] = skipped;
         result[QStringLiteral("maxCommands")] = config.maxCommands;
     }
+    if (!shots.isEmpty()) result[QStringLiteral("screenshots")] = int(shots.size());
+    for (const proof::Part& part : std::as_const(p.parts))
+        if (proof::shoots(part) && part.ran.state == QLatin1String("error")) {
+            result[QStringLiteral("screenshotsNote")] = part.ran.note;
+            break;
+        }
     taskboard::Worker* w = nullptr;
     if (taskboard::Task* t = taskOfWorker(caller, &w)) {
         w->proof = proof::toJson(p);
@@ -341,28 +348,37 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
                         {QStringLiteral("paneId"), caller},
                         {QStringLiteral("proof"), m_paneProofs.value(caller)}});
     }
+    const qint64 at = p.at.toMSecsSinceEpoch();
     if (!commands.isEmpty()) {
         initChecks();
-        const qint64 at = p.at.toMSecsSinceEpoch();
         m_verify->runProofCommands(caller, root, commands, config.commandTimeout,
                                    [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
                                        if (guard) proofRan(caller, at, results);
                                    });
     }
+    if (!shots.isEmpty()) {
+        initChecks();
+        m_verify->runProofShots(caller, root, shots, config,
+                                [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
+                                    if (guard) proofRan(caller, at, results, true);
+                                });
+    }
     return result;
 }
 
-void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results) {
+void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots) {
     taskboard::Worker* w = nullptr;
     taskboard::Task* t = taskOfWorker(caller, &w);
     QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
     // A newer proof, or none any more: these results are for nothing shown.
     if (!stored || qint64(stored->value(QStringLiteral("atMs")).toInteger(0)) != atMs) return;
     proof::Proof p = proof::stored(*stored);
-    proof::applyRan(&p, results);
+    if (shots) proof::applyShots(&p, results);
+    else proof::applyRan(&p, results);
     *stored = proof::toJson(p);
     if (t) {
-        logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"), proof::ranLog(p));
+        logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
+                  shots ? proof::shotLog(p) : proof::ranLog(p));
         return;
     }
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
@@ -732,6 +748,34 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             return;
         }
         conn->reply(ipcOk(takeProof(caller, std::move(p))));
+        return;
+    }
+
+    // Try it, from the proof card: the agent's site, started as its
+    // screenshots are, left running until the card stops it (`stop`).
+    if (action == QLatin1String("task_proof_try")) {
+        if (conn->restricted()) {
+            conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: %1").arg(action)));
+            return;
+        }
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("No such pane: the agent's session has closed")));
+            return;
+        }
+        const QString root = !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+        initChecks();
+        if (r.value(QStringLiteral("stop")).toBool()) {
+            m_verify->stopProofSite(paneId);
+            conn->reply(ipcOk({{QStringLiteral("stopped"), true}}));
+            return;
+        }
+        QPointer<IpcConnection> c(conn);
+        m_verify->startProofSite(paneId, root, verify::proofConfig(root),
+                                 [c](bool ok, const QString& url, const QString& error) {
+                                     if (!c || c->closed()) return;
+                                     c->reply(ok ? ipcOk({{QStringLiteral("url"), url}}) : ipcFail(error));
+                                 });
         return;
     }
 

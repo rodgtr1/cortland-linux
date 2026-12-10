@@ -187,7 +187,9 @@ QString brief(const Task& t, const Worker& w) {
                "\"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
                "\"test|command|note|screenshot\"}]}. List every part of the request, including ones you couldn't "
                "prove; nothing more. For a command part, add \"run\": \"<shell command>\": Cortland runs it in your "
-               "checkout and shows its real output.\n"
+               "checkout and shows its real output. For a screenshot of a website, add \"steps\": [{\"open\": \"/\"}, "
+               "{\"click\": \"text=Save\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, {\"wait\": \"text=Saved\"}, "
+               "{\"shot\": \"Saved\"}]: Cortland starts the site and takes them.\n"
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n")
                .arg(t.file);

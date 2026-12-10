@@ -118,6 +118,16 @@ public:
     using ProofRunner = std::function<void(const QString& paneId, const QString& root, const QStringList& commands,
                                            int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done)>;
     void setProofRunner(ProofRunner runner) { m_runProof = std::move(runner); }
+    // A proof's screenshot parts (VerifyModel::runProofShots), and Try it's
+    // site (VerifyModel::startProofSite / stopProofSite, `stop`); without
+    // them, they can't run, and the parts say so.
+    using ShotRunner = std::function<void(const QString& paneId, const QString& root,
+                                          const QList<QList<proof::Step>>& parts, const proof::Config& config,
+                                          std::function<void(const QList<proof::Ran>&)> done)>;
+    void setShotRunner(ShotRunner runner) { m_runShots = std::move(runner); }
+    using SiteRunner = std::function<void(const QString& paneId, const QString& root, const proof::Config& config,
+                                          bool stop, std::function<void(bool ok, const QString& url, const QString& error)> done)>;
+    void setSiteRunner(SiteRunner runner) { m_runSite = std::move(runner); }
     // The pane a worker reports to (it was started with `report`), or empty.
     Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
@@ -348,11 +358,14 @@ private:
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     VerifyHandler m_verify;
     ProofRunner m_runProof;
+    ShotRunner m_runShots;
+    SiteRunner m_runSite;
     // Stores a proof that arrived, and starts its commands; the reply's
     // {commands, skipped, maxCommands}.
     QJsonObject takeProof(const QString& caller, proof::Proof p);
     // Their results, onto the caller's proof if it's still the one sent at `atMs`.
-    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results);
+    // `shots`: they're a screenshot parts' (applyShots), not commands'.
+    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to

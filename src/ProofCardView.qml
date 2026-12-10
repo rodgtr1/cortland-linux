@@ -5,9 +5,11 @@ import QtQuick.Controls
 // ready" row in the Agents panel opens it, and so does a proof line. Top to
 // bottom: the summary, the verdict (checks and the risky change alarm), each
 // part asked for beside its proof ("No proof" when there is none; a command
-// Cortland ran with its exit status and output), then Merge
-// it (Accept for a queue item) and Send it back with a note. Escape or ✕
-// closes it.
+// Cortland ran with its exit status and output; screenshots Cortland took
+// of the site, to flip through, captioned), then Merge it (Accept for a
+// queue item), Send it back with a note, and Try it (the site, started in
+// the agent's checkout, in the person's browser; it stops when the card
+// closes). Escape or ✕ closes it.
 Rectangle {
     id: view
     color: appTheme.background
@@ -205,7 +207,8 @@ Rectangle {
                         border.width: 1
                         border.color: modelData.proved || pending ? appTheme.surface0 : Qt.alpha(appTheme.error, 0.6)
                         readonly property bool command: (modelData.run || "").length > 0
-                        readonly property bool pending: command && modelData.ranState === "running"
+                        readonly property bool shooting: (modelData.steps || []).length > 0
+                        readonly property bool pending: (command || shooting) && modelData.ranState === "running"
                         Text {
                             id: mark
                             x: 12
@@ -253,15 +256,15 @@ Rectangle {
                                 }
                             }
                             Text {
-                                objectName: partRow.command ? "commandNote"
+                                objectName: partRow.command || partRow.shooting ? "commandNote"
                                                             : partRow.modelData.proved ? "proofText" : "noProof"
-                                visible: !partRow.command || text.length > 0
+                                visible: !(partRow.command || partRow.shooting) || text.length > 0
                                 width: partColumn.width
                                 text: partRow.modelData.proof
                                 textFormat: Text.PlainText
-                                color: partRow.modelData.proved || partRow.command ? appTheme.subtext0 : view.bad
+                                color: partRow.modelData.proved || partRow.command || partRow.shooting ? appTheme.subtext0 : view.bad
                                 font.pixelSize: 13
-                                font.weight: partRow.modelData.proved || partRow.command ? Font.Normal : Font.DemiBold
+                                font.weight: partRow.modelData.proved || partRow.command || partRow.shooting ? Font.Normal : Font.DemiBold
                                 font.family: partRow.modelData.proved && partRow.modelData.kind === "command" ? "monospace" : Qt.application.font.family
                                 wrapMode: Text.Wrap
                             }
@@ -346,6 +349,157 @@ Rectangle {
                                     TapHandler { onTapped: detail.expanded = !detail.expanded }
                                 }
                             }
+                            // Screenshots Cortland took of the site: the
+                            // steps, how they went, and the pictures to flip
+                            // through, each with its caption. A failed part
+                            // opens on the page as it was when it failed.
+                            Column {
+                                id: shotsBox
+                                objectName: "partShots"
+                                visible: partRow.shooting
+                                width: partColumn.width
+                                spacing: 6
+                                topPadding: 2
+                                property int index: -1
+                                readonly property var list: partRow.modelData.shots || []
+                                readonly property int current: list.length === 0 ? -1
+                                    : index < 0 ? (partRow.modelData.ranState === "failed" ? list.length - 1 : 0)
+                                    : Math.min(index, list.length - 1)
+                                readonly property var shown: current >= 0 ? list[current] : null
+                                onListChanged: index = -1
+                                Text {
+                                    objectName: "shotStatus"
+                                    width: parent.width
+                                    text: partRow.modelData.proved ? qsTr("Passed · %1").arg(partRow.modelData.status)
+                                        : partRow.pending ? qsTr("Taking screenshots…")
+                                        : partRow.modelData.ranState === "failed" ? qsTr("Failed · step %1").arg(partRow.modelData.failedStep + 1)
+                                        : qsTr("No screenshots")
+                                    textFormat: Text.PlainText
+                                    color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                    wrapMode: Text.Wrap
+                                }
+                                Text {
+                                    objectName: "shotError"
+                                    visible: (partRow.modelData.error || "").length > 0
+                                    width: parent.width
+                                    text: (partRow.modelData.error || "").charAt(0).toUpperCase() + (partRow.modelData.error || "").slice(1)
+                                    textFormat: Text.PlainText
+                                    color: view.bad
+                                    font.pixelSize: 12
+                                    wrapMode: Text.Wrap
+                                }
+                                Rectangle {
+                                    width: parent.width
+                                    height: stepsText.implicitHeight + 10
+                                    radius: Math.min(4, appTheme.radius)
+                                    color: appTheme.crust
+                                    Text {
+                                        id: stepsText
+                                        objectName: "shotSteps"
+                                        x: 8
+                                        y: 5
+                                        width: parent.width - 16
+                                        text: (partRow.modelData.steps || []).map(function(step, i) {
+                                            return (i === partRow.modelData.failedStep ? "✗ " : (i + 1) + ". ") + step
+                                        }).join("\n")
+                                        textFormat: Text.PlainText
+                                        color: appTheme.subtext0
+                                        font.family: "monospace"
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WrapAnywhere
+                                    }
+                                }
+                                Rectangle {
+                                    visible: shotsBox.shown !== null
+                                    width: parent.width
+                                    height: shotImage.height + 2
+                                    radius: Math.min(4, appTheme.radius)
+                                    color: appTheme.crust
+                                    border.width: 1
+                                    border.color: shotsBox.shown && shotsBox.shown.failure ? Qt.alpha(appTheme.error, 0.6) : appTheme.surface0
+                                    Image {
+                                        id: shotImage
+                                        objectName: "shotImage"
+                                        x: 1
+                                        y: 1
+                                        width: parent.width - 2
+                                        height: sourceSize.width > 0 ? width * sourceSize.height / sourceSize.width : 0
+                                        source: shotsBox.shown ? shotsBox.shown.source : ""
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: false
+                                        smooth: true
+                                        mipmap: true
+                                        HoverHandler { id: shotHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler { onTapped: if (shotsBox.shown) Qt.openUrlExternally(shotsBox.shown.source) }
+                                        ToolTip.visible: shotHover.hovered
+                                        ToolTip.delay: 700
+                                        ToolTip.text: qsTr("Open full size")
+                                    }
+                                    Text {
+                                        anchors.centerIn: parent
+                                        visible: shotImage.status === Image.Error
+                                        text: qsTr("The screenshot is gone from disk.")
+                                        color: appTheme.subtext0
+                                        font.pixelSize: 12
+                                    }
+                                }
+                                Item {
+                                    visible: shotsBox.shown !== null
+                                    width: parent.width
+                                    height: Math.max(caption.implicitHeight, prevShot.height)
+                                    CardButton {
+                                        id: prevShot
+                                        objectName: "previousShot"
+                                        anchors.left: parent.left
+                                        visible: shotsBox.list.length > 1
+                                        label: "‹"
+                                        enabled: shotsBox.current > 0
+                                        tip: qsTr("Previous screenshot")
+                                        onClicked: shotsBox.index = shotsBox.current - 1
+                                    }
+                                    Text {
+                                        id: caption
+                                        objectName: "shotCaption"
+                                        anchors.left: prevShot.visible ? prevShot.right : parent.left
+                                        anchors.leftMargin: prevShot.visible ? 10 : 0
+                                        anchors.right: nextShot.visible ? nextShot.left : parent.right
+                                        anchors.rightMargin: nextShot.visible ? 10 : 0
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: !shotsBox.shown ? ""
+                                            : shotsBox.list.length > 1 ? qsTr("%1 · %2 of %3").arg(shotsBox.shown.label).arg(shotsBox.current + 1).arg(shotsBox.list.length)
+                                            : shotsBox.shown.label
+                                        textFormat: Text.PlainText
+                                        color: shotsBox.shown && shotsBox.shown.failure ? view.bad : appTheme.foreground
+                                        font.pixelSize: 13
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.Wrap
+                                    }
+                                    CardButton {
+                                        id: nextShot
+                                        objectName: "nextShot"
+                                        anchors.right: parent.right
+                                        visible: shotsBox.list.length > 1
+                                        label: "›"
+                                        enabled: shotsBox.current < shotsBox.list.length - 1
+                                        tip: qsTr("Next screenshot")
+                                        onClicked: shotsBox.index = shotsBox.current + 1
+                                    }
+                                }
+                                Text {
+                                    objectName: "pageErrors"
+                                    visible: (partRow.modelData.output || "").length > 0
+                                    width: parent.width
+                                    text: partRow.modelData.output || ""
+                                    textFormat: Text.PlainText
+                                    color: view.warn
+                                    font.family: "monospace"
+                                    font.pixelSize: 11
+                                    wrapMode: Text.WrapAnywhere
+                                }
+                            }
                         }
                     }
                 }
@@ -365,6 +519,15 @@ Rectangle {
                     onClicked: proofCard.merge()
                 }
                 CardButton {
+                    objectName: "tryButton"
+                    visible: proofCard.trySet
+                    label: proofCard.tryState === "starting" ? qsTr("Starting the site…")
+                         : proofCard.tryState === "running" ? qsTr("Open the site again") : qsTr("Try it")
+                    enabled: proofCard.canTry
+                    tip: proofCard.tryHint
+                    onClicked: proofCard.tryIt()
+                }
+                CardButton {
                     objectName: "sendBackButton"
                     label: qsTr("Send it back")
                     enabled: proofCard.canSendBack
@@ -377,6 +540,16 @@ Rectangle {
             Text {
                 width: page.width
                 text: proofCard.mergeHint
+                color: appTheme.overlay0
+                font.pixelSize: 12
+                wrapMode: Text.Wrap
+            }
+            Text {
+                objectName: "tryHint"
+                visible: proofCard.trySet
+                width: page.width
+                text: proofCard.tryHint
+                textFormat: Text.PlainText
                 color: appTheme.overlay0
                 font.pixelSize: 12
                 wrapMode: Text.Wrap

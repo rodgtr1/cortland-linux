@@ -563,11 +563,23 @@ struct VerifyModel::ProofRun {
     std::unique_ptr<Job> job;
 };
 
+// A proof's screenshot parts for one pane, waiting or running.
+struct VerifyModel::ShotRun {
+    QString paneId;
+    proofsite::ShootOptions options;
+    QList<QList<proof::Step>> parts;
+    ProofDone done;
+    std::unique_ptr<proofsite::Shoot> shoot;
+};
+
 VerifyModel::VerifyModel(QObject* parent, const QString& trustPath)
     : QObject(parent), m_trust(std::make_unique<TrustStore>(trustPath)) {}
 
 VerifyModel::~VerifyModel() {
     for (Root* r : std::as_const(m_roots)) delete r;
+    // Servers and browsers go with it, everything they started too.
+    m_shotRuns.clear();
+    for (const QPointer<proofsite::Server>& site : std::as_const(m_sites)) delete site.data();
 }
 
 void VerifyModel::bump() {
@@ -1259,6 +1271,173 @@ void VerifyModel::endProofRun(const QString& paneId, const QString& why) {
     if (run->done) run->done(run->results);
 }
 
+// --- a proof's screenshots ------------------------------------------------------------
+
+bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
+                               proofsite::ServeOptions* out, QString* error) const {
+    auto fail = [error](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (config.serve.isEmpty())
+        return fail(tr("no [proof] serve in .cortland/verify.toml, so Cortland can't start the site"));
+    if (config.url.isEmpty())
+        return fail(tr("no [proof] url in .cortland/verify.toml, so Cortland doesn't know where the site answers"));
+    if (m_env.isRemote && m_env.isRemote())
+        return fail(tr("this window works on a remote host, and its files aren't here"));
+    if (root.isEmpty() || !QFileInfo(root).isDir()) return fail(tr("the agent's checkout isn't here"));
+    // Only for an agent still here: its sandbox decides how the site runs.
+    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
+    if (std::none_of(panes.cbegin(), panes.cend(), [&](const PaneInfo& p) { return p.id == paneId; }))
+        return fail(tr("the agent's session has closed"));
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, root, &launch, &why)) return fail(why);
+    if (launch.sandboxArgs.contains(QStringLiteral("--unshare-net")))
+        return fail(tr("the agent's sandbox has no network, so a browser couldn't reach its site (allow_network)"));
+    out->program = launch.program;
+    out->args = launch.sandboxArgs.isEmpty()
+                    ? QStringList{QStringLiteral("-c"), config.serve}
+                    : sandboxedArgs(launch.sandboxArgs, launch.sandboxRoot, QDir::cleanPath(root), config.serve);
+    out->workDir = QDir::cleanPath(root);
+    out->env = commandEnvironment();
+    out->env.insert(QStringLiteral("CORTLAND_PROOF"), QStringLiteral("1"));
+    out->url = QUrl(config.url);
+    out->readyTimeoutSeconds = config.serveTimeout;
+    return true;
+}
+
+void VerifyModel::runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
+                                const proof::Config& config, ProofDone done) {
+    // A newer proof from the pane replaces what its last one was taking.
+    for (qsizetype i = m_shotRuns.size() - 1; i >= 0; --i)
+        if (m_shotRuns[i]->paneId == paneId) m_shotRuns.removeAt(i);
+    auto unable = [&](const QString& why) {
+        QList<proof::Ran> out;
+        for (qsizetype i = 0; i < parts.size(); ++i) {
+            proof::Ran r;
+            r.state = QStringLiteral("error");
+            r.note = why;
+            out << r;
+        }
+        if (done) QTimer::singleShot(0, this, [done, out] { done(out); });
+    };
+    if (parts.isEmpty()) {
+        unable({});
+        startShots();
+        return;
+    }
+    auto run = std::make_shared<ShotRun>();
+    QString why;
+    if (!serveOptions(paneId, root, config, &run->options.serve, &why)) {
+        unable(why);
+        startShots();
+        return;
+    }
+    run->paneId = paneId;
+    run->options.browser = proofsite::findBrowser(run->options.serve.env);
+    const QString shots = proof::shotsDirectory();
+    proofsite::pruneShots(shots);
+    QString name = paneId;
+    name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+    run->options.outDir =
+        QDir(shots).filePath(name.left(60) + QLatin1Char('-') + QString::number(QDateTime::currentMSecsSinceEpoch()));
+    run->parts = parts;
+    run->done = std::move(done);
+    m_shotRuns << run;
+    startShots();
+}
+
+void VerifyModel::startShots() {
+    if (m_shotRuns.isEmpty() || m_shotRuns.first()->shoot) return;
+    const std::shared_ptr<ShotRun> run = m_shotRuns.first();
+    // Whatever a Cortland killed outright left behind goes first.
+    proofsite::sweepOrphans(run->options.serve.registry);
+    run->shoot = std::make_unique<proofsite::Shoot>();
+    ShotRun* raw = run.get();
+    connect(run->shoot.get(), &proofsite::Shoot::finished, this, [this, raw](const QList<proof::Ran>& results) {
+        if (m_shotRuns.isEmpty() || m_shotRuns.first().get() != raw) return;
+        const std::shared_ptr<ShotRun> run = m_shotRuns.takeFirst();
+        run->shoot.release()->deleteLater();
+        if (run->done) run->done(results);
+        QTimer::singleShot(0, this, [this] { startShots(); });
+    });
+    run->shoot->start(run->options, run->parts);
+}
+
+void VerifyModel::endShots(const QString& paneId, const QString& why) {
+    QList<std::shared_ptr<ShotRun>> ended;
+    for (qsizetype i = m_shotRuns.size() - 1; i >= 0; --i)
+        if (paneId.isEmpty() || m_shotRuns[i]->paneId == paneId) ended.prepend(m_shotRuns.takeAt(i));
+    for (const std::shared_ptr<ShotRun>& run : ended) {
+        run->shoot.reset();  // stops its server and browser now
+        QList<proof::Ran> out;
+        for (qsizetype i = 0; i < run->parts.size(); ++i) {
+            proof::Ran r;
+            r.state = QStringLiteral("error");
+            r.note = why;
+            out << r;
+        }
+        if (run->done) run->done(out);
+    }
+    if (!ended.isEmpty()) QTimer::singleShot(0, this, [this] { startShots(); });
+}
+
+bool VerifyModel::runningShots(const QString& paneId) const {
+    return std::any_of(m_shotRuns.cbegin(), m_shotRuns.cend(),
+                       [&](const std::shared_ptr<ShotRun>& r) { return r->paneId == paneId; });
+}
+
+void VerifyModel::startProofSite(const QString& paneId, const QString& root, const proof::Config& config,
+                                 SiteDone done) {
+    if (proofsite::Server* site = m_sites.value(paneId); site && site->isReady()) {
+        const QString url = site->url().toString();
+        QTimer::singleShot(0, this, [done, url] { done(true, url, {}); });
+        return;
+    }
+    stopProofSite(paneId);
+    proofsite::ServeOptions options;
+    QString why;
+    if (!serveOptions(paneId, root, config, &options, &why)) {
+        QTimer::singleShot(0, this, [done, why] { done(false, {}, why); });
+        return;
+    }
+    proofsite::sweepOrphans(options.registry);
+    auto* site = new proofsite::Server(this);
+    m_sites.insert(paneId, site);
+    const QString url = options.url.toString();
+    auto gone = [this, paneId, site] {
+        if (m_sites.value(paneId) == site) m_sites.remove(paneId);
+        site->deleteLater();
+    };
+    connect(site, &proofsite::Server::ready, this, [done, url] { done(true, url, {}); });
+    connect(site, &proofsite::Server::failed, this, [done, gone](const QString& why) {
+        gone();
+        done(false, {}, why);
+    });
+    connect(site, &proofsite::Server::ended, this, gone);
+    // It doesn't run for ever if nobody stops it.
+    QTimer::singleShot(2 * 60 * 60 * 1000, site, [this, paneId, site] {
+        if (m_sites.value(paneId) == site) stopProofSite(paneId);
+    });
+    site->start(options);
+}
+
+bool VerifyModel::stopProofSite(const QString& paneId) {
+    const QPointer<proofsite::Server> site = m_sites.take(paneId);
+    if (!site) return false;
+    site->disconnect(this);
+    site->stop();
+    // Its group gets a moment to stop cleanly; deleting it kills what's left.
+    QTimer::singleShot(2000, site, &QObject::deleteLater);
+    return true;
+}
+
+bool VerifyModel::proofSiteRunning(const QString& paneId) const {
+    const QPointer<proofsite::Server> site = m_sites.value(paneId);
+    return site && !site.isNull();
+}
+
 void VerifyModel::complete(Root& r) {
     const int seq = r.run ? r.run->seq : r.changeSeq;
     const QString tree = r.run ? r.run->tree : QString();
@@ -1494,6 +1673,8 @@ QVariantMap VerifyModel::paneStatus(const QString& paneId) const {
 void VerifyModel::paneClosed(const QString& paneId) {
     if (paneId.isEmpty()) return;
     endProofRun(paneId, tr("its pane closed"));
+    endShots(paneId, tr("its pane closed"));
+    stopProofSite(paneId);
     m_held.remove(paneId);
     m_autoRounds.remove(paneId);
     m_tries.remove(paneId);
@@ -1520,6 +1701,11 @@ void VerifyModel::paneClosed(const QString& paneId) {
 
 void VerifyModel::stopAll(const QString& why) {
     for (const QString& pane : m_proofRuns.keys()) endProofRun(pane, why);
+    endShots({}, why);
+    for (const QString& pane : m_sites.keys()) {
+        // Killed now: the process is ending.
+        if (proofsite::Server* site = m_sites.take(pane)) delete site;
+    }
     for (Root* r : std::as_const(m_roots)) {
         cancel(*r);
         r->pendingTurn = false;

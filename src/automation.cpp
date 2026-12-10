@@ -680,12 +680,19 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
     const proof::Config config = proofConfig(root);
     const QStringList commands = proof::prepareCommands(&p, config);
+    const QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
     QJsonObject result{{"stored", true}};
     if (!commands.isEmpty()) result["commands"] = int(commands.size());
     if (const int skipped = proof::skippedCommands(p); skipped > 0) {
         result["skipped"] = skipped;
         result["maxCommands"] = config.maxCommands;
     }
+    if (!shots.isEmpty()) result["screenshots"] = int(shots.size());
+    for (const proof::Part& part : std::as_const(p.parts))
+        if (proof::shoots(part) && part.ran.state == "error") {
+            result["screenshotsNote"] = part.ran.note;
+            break;
+        }
     taskboard::Worker* w = nullptr;
     if (taskboard::Task* t = taskOfWorker(caller, &w)) {
         w->proof = proof::toJson(p);
@@ -696,33 +703,40 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
         m_paneProofs.insert(caller, proof::toJson(p));
         emit agentRowsChanged();
     }
+    const qint64 at = p.at.toMSecsSinceEpoch();
+    auto unable = [this](qsizetype n, std::function<void(const QList<proof::Ran>&)> done) {
+        QList<proof::Ran> none;
+        for (qsizetype i = 0; i < n; ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+        QTimer::singleShot(0, this, [done, none] { done(none); });
+    };
     if (!commands.isEmpty()) {
-        const qint64 at = p.at.toMSecsSinceEpoch();
         auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
             if (guard) proofRan(caller, at, results);
         };
-        if (m_runProof) {
-            m_runProof(caller, root, commands, config.commandTimeout, done);
-        } else {
-            QList<proof::Ran> none;
-            for (qsizetype i = 0; i < commands.size(); ++i)
-                none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run commands here"};
-            QTimer::singleShot(0, this, [done, none] { done(none); });
-        }
+        if (m_runProof) m_runProof(caller, root, commands, config.commandTimeout, done);
+        else unable(commands.size(), done);
+    }
+    if (!shots.isEmpty()) {
+        auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
+            if (guard) proofRan(caller, at, results, true);
+        };
+        if (m_runShots) m_runShots(caller, root, shots, config, done);
+        else unable(shots.size(), done);
     }
     return result;
 }
 
-void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results) {
+void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots) {
     taskboard::Worker* w = nullptr;
     taskboard::Task* t = taskOfWorker(caller, &w);
     QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
     // A newer proof, or none any more: these results are for nothing shown.
     if (!stored || qint64(stored->value("atMs").toInteger(0)) != atMs) return;
     proof::Proof p = proof::stored(*stored);
-    proof::applyRan(&p, results);
+    if (shots) proof::applyShots(&p, results);
+    else proof::applyRan(&p, results);
     *stored = proof::toJson(p);
-    if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", proof::ranLog(p));
+    if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", shots ? proof::shotLog(p) : proof::ranLog(p));
     emit agentRowsChanged();
 }
 
@@ -1694,6 +1708,24 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         }
         if (!t) return c->reply(fail(taskId.isEmpty() ? QStringLiteral("Name the task") : "No task " + taskId));
         return c->reply(ok(taskJson(*t)));
+    }
+
+    // Try it, from the proof card: the agent's site, started as its
+    // screenshots are, left running until the card stops it (`stop`).
+    if (action == "task_proof_try") {
+        if (c->restricted()) return c->reply(fail("Not allowed from a sandboxed pane: " + action));
+        const TerminalView* v = isUuid(paneId) ? pane(paneId) : nullptr;
+        if (!v) return c->reply(fail("No such pane: the agent's session has closed"));
+        const QString root = !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+        if (!m_runSite) return c->reply(fail("Cortland can't start sites here"));
+        const bool stop = r.value("stop").toBool();
+        QPointer<IpcConnection> conn(c);
+        m_runSite(paneId, root, proofConfig(root), stop, [conn, stop](bool done, const QString& url, const QString& error) {
+            if (!conn) return;
+            if (!done) return conn->reply(fail(error));
+            conn->reply(ok(stop ? QJsonObject{{"stopped", true}} : QJsonObject{{"url", url}}));
+        });
+        return;
     }
 
     if (action == "task_accept" || action == "task_close") {

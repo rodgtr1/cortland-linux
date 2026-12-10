@@ -1,6 +1,8 @@
 #include "proof.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QUrl>
 #include <algorithm>
 #include <QHash>
 #include <QJsonArray>
@@ -83,6 +85,13 @@ bool fromJson(const QJsonObject& o, Proof* out, QString* error) {
         if (!stringField(po, QStringLiteral("run"), where, &part.run, error, kMaxField)) return false;
         if (!part.run.isEmpty() && part.kind != QLatin1String("command"))
             return fail(error, where + QStringLiteral("\"run\" goes only with \"kind\": \"command\""));
+        const QJsonValue steps = po.value(QStringLiteral("steps"));
+        if (!steps.isUndefined() && !steps.isNull()) {
+            if (part.kind != QLatin1String("screenshot"))
+                return fail(error, where + QStringLiteral("\"steps\" go only with \"kind\": \"screenshot\""));
+            QString why;
+            if (!parseSteps(steps, &part.steps, &why)) return fail(error, where + why);
+        }
         p.parts << part;
     }
     const QJsonValue want = o.value(QStringLiteral("want"));
@@ -102,14 +111,25 @@ QJsonObject toJson(const Proof& p) {
         QJsonObject po{{QStringLiteral("asked"), part.asked},
                        {QStringLiteral("proof"), part.proof},
                        {QStringLiteral("kind"), part.kind}};
-        if (runs(part)) {
-            po[QStringLiteral("run")] = part.run;
+        if (runs(part) || shoots(part)) {
+            if (runs(part)) po[QStringLiteral("run")] = part.run;
+            else po[QStringLiteral("steps")] = stepsToJson(part.steps);
             QJsonObject ran{{QStringLiteral("state"), part.ran.state}};
             if (part.ran.exitCode >= 0) ran[QStringLiteral("exitCode")] = part.ran.exitCode;
             if (part.ran.durationMs > 0) ran[QStringLiteral("durationMs")] = part.ran.durationMs;
             if (part.ran.timeoutSeconds > 0) ran[QStringLiteral("timeoutSeconds")] = part.ran.timeoutSeconds;
             if (!part.ran.output.isEmpty()) ran[QStringLiteral("output")] = part.ran.output;
             if (!part.ran.note.isEmpty()) ran[QStringLiteral("note")] = part.ran.note;
+            if (!part.ran.shots.isEmpty()) {
+                QJsonArray shots;
+                for (const Shot& shot : part.ran.shots) {
+                    QJsonObject so{{QStringLiteral("label"), shot.label}, {QStringLiteral("path"), shot.path}};
+                    if (shot.failure) so[QStringLiteral("failure")] = true;
+                    shots.append(so);
+                }
+                ran[QStringLiteral("shots")] = shots;
+            }
+            if (part.ran.failedStep >= 0) ran[QStringLiteral("failedStep")] = part.ran.failedStep;
             po[QStringLiteral("result")] = ran;
         }
         parts.append(po);
@@ -117,6 +137,7 @@ QJsonObject toJson(const Proof& p) {
     QJsonObject o{{QStringLiteral("summary"), p.summary}, {QStringLiteral("parts"), parts}};
     if (p.wantCard) o[QStringLiteral("want")] = QStringLiteral("card");
     if (p.at.isValid()) o[QStringLiteral("atMs")] = p.at.toMSecsSinceEpoch();
+    if (!p.site.isEmpty()) o[QStringLiteral("site")] = p.site;
     return o;
 }
 
@@ -131,7 +152,8 @@ Proof stored(const QJsonObject& o) {
         part.proof = po.value(QStringLiteral("proof")).toString();
         part.kind = po.value(QStringLiteral("kind")).toString();
         part.run = po.value(QStringLiteral("run")).toString();
-        if (runs(part)) {
+        if (part.kind == QLatin1String("screenshot")) parseSteps(po.value(QStringLiteral("steps")), &part.steps, nullptr);
+        if (runs(part) || shoots(part)) {
             const QJsonObject ran = po.value(QStringLiteral("result")).toObject();
             part.ran.state = ran.value(QStringLiteral("state")).toString();
             part.ran.exitCode = ran.value(QStringLiteral("exitCode")).toInt(-1);
@@ -139,12 +161,20 @@ Proof stored(const QJsonObject& o) {
             part.ran.timeoutSeconds = ran.value(QStringLiteral("timeoutSeconds")).toInt(0);
             part.ran.output = ran.value(QStringLiteral("output")).toString();
             part.ran.note = ran.value(QStringLiteral("note")).toString();
+            for (const QJsonValue& sv : ran.value(QStringLiteral("shots")).toArray()) {
+                const QJsonObject so = sv.toObject();
+                part.ran.shots << Shot{so.value(QStringLiteral("label")).toString(),
+                                       so.value(QStringLiteral("path")).toString(),
+                                       so.value(QStringLiteral("failure")).toBool()};
+            }
+            part.ran.failedStep = ran.value(QStringLiteral("failedStep")).toInt(-1);
         }
         p.parts << part;
     }
     p.wantCard = o.value(QStringLiteral("want")).toString() == QLatin1String("card");
     const qint64 ms = qint64(o.value(QStringLiteral("atMs")).toInteger(0));
     if (ms > 0) p.at = QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::utc());
+    p.site = o.value(QStringLiteral("site")).toString();
     return p;
 }
 
@@ -244,6 +274,16 @@ Config configFrom(const QVariantMap& table) {
     };
     number("command_timeout", 1, 3600, &c.commandTimeout);
     number("max_commands", 0, 20, &c.maxCommands);
+    number("serve_timeout", 1, 600, &c.serveTimeout);
+    auto text = [&](const char* key) {
+        const QVariant v = table.value(QLatin1String(key));
+        return v.typeId() == QMetaType::QString ? v.toString().trimmed() : QString();
+    };
+    c.serve = text("serve");
+    const QUrl url(text("url"));
+    if (url.isValid() && (url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https")) &&
+        !url.host().isEmpty())
+        c.url = url.toString();
     return c;
 }
 
@@ -309,7 +349,7 @@ bool startsTurn(const QString& previous, const QString& next, bool hookAuthorita
 QString cardTitle(bool proofSent) { return proofSent ? tr("Proof ready") : tr("Proof ready — no proof sent"); }
 
 bool proved(const Part& part) {
-    if (runs(part)) return part.ran.state == QLatin1String("passed");
+    if (runs(part) || shoots(part)) return part.ran.state == QLatin1String("passed");
     return !part.proof.trimmed().isEmpty();
 }
 
@@ -358,6 +398,20 @@ QString capOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped
 
 QString ranText(const Part& part) {
     const Ran& r = part.ran;
+    if (shoots(part)) {
+        int taken = 0;
+        for (const Shot& shot : r.shots)
+            if (!shot.failure) ++taken;
+        if (r.state == QLatin1String("passed")) return taken == 1 ? tr("1 screenshot") : tr("%1 screenshots").arg(taken);
+        if (r.state == QLatin1String("failed"))
+            return r.failedStep >= 0 && r.failedStep < part.steps.size()
+                       ? tr("step %1 failed (%2): %3").arg(r.failedStep + 1).arg(stepText(part.steps[r.failedStep]), r.note)
+                       : tr("failed: %1").arg(r.note);
+        if (r.state == QLatin1String("skipped") || r.state == QLatin1String("error"))
+            return tr("no screenshots: %1").arg(r.note);
+        if (r.state == QLatin1String("running")) return tr("taking screenshots");
+        return tr("not run yet");
+    }
     if (r.state == QLatin1String("passed")) return tr("exit 0");
     if (r.state == QLatin1String("failed"))
         return r.exitCode >= 0 ? tr("exit %1").arg(r.exitCode) : tr("failed: %1").arg(r.note.isEmpty() ? tr("killed") : r.note);
@@ -414,11 +468,158 @@ QString ranLog(const Proof& p) {
     return tr("Ran the proof's commands:") + QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
 }
 
+QList<QList<Step>> prepareShots(Proof* p, const Config& config) {
+    QList<QList<Step>> out;
+    p->site = !config.serve.isEmpty() && !config.url.isEmpty() ? config.url : QString();
+    const QString missing = config.serve.isEmpty()
+                                ? tr("no [proof] serve in .cortland/verify.toml, so Cortland can't start the site")
+                            : config.url.isEmpty()
+                                ? tr("no [proof] url in .cortland/verify.toml, so Cortland doesn't know where the site answers")
+                                : QString();
+    for (Part& part : p->parts) {
+        if (!shoots(part)) continue;
+        part.ran = Ran{};
+        if (!missing.isEmpty()) {
+            part.ran.state = QStringLiteral("error");
+            part.ran.note = missing;
+        } else if (out.size() < kMaxShotParts) {
+            part.ran.state = QStringLiteral("running");
+            out << part.steps;
+        } else {
+            part.ran.state = QStringLiteral("skipped");
+            part.ran.note = tr("Cortland takes screenshots for at most %1 parts per proof").arg(kMaxShotParts);
+        }
+    }
+    return out;
+}
+
+void applyShots(Proof* p, const QList<Ran>& results) {
+    qsizetype next = 0;
+    for (Part& part : p->parts) {
+        if (!shoots(part) || part.ran.state != QLatin1String("running")) continue;
+        if (next >= results.size()) break;
+        part.ran = results[next++];
+    }
+}
+
+QString shotLog(const Proof& p) {
+    QStringList lines;
+    for (const Part& part : p.parts)
+        if (shoots(part))
+            lines << QStringLiteral("%1 %2 → %3")
+                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), part.asked.simplified(),
+                              ranText(part));
+    if (lines.isEmpty()) return {};
+    return tr("Took the proof's screenshots:") + QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
+}
+
+QString shotsDirectory() {
+    QString cache = qEnvironmentVariable("XDG_CACHE_HOME");
+    if (cache.isEmpty() || !QDir::isAbsolutePath(cache)) cache = QDir::homePath() + QStringLiteral("/.cache");
+    return QDir::cleanPath(cache + QStringLiteral("/cortland/proof-shots"));
+}
+
+namespace {
+const QStringList kActions = {QStringLiteral("open"), QStringLiteral("click"), QStringLiteral("type"),
+                              QStringLiteral("wait"), QStringLiteral("shot")};
+}  // namespace
+
+bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
+    if (!value.isArray())
+        return fail(error, QStringLiteral("\"steps\" must be a list such as [{\"open\": \"/\"}, {\"shot\": \"Home\"}]"));
+    const QJsonArray list = value.toArray();
+    if (list.isEmpty()) return fail(error, QStringLiteral("\"steps\" is empty"));
+    if (list.size() > kMaxSteps) return fail(error, QStringLiteral("Too many steps: at most %1").arg(kMaxSteps));
+    QList<Step> steps;
+    for (int i = 0; i < list.size(); ++i) {
+        const QString where = QStringLiteral("steps[%1]: ").arg(i);
+        if (!list[i].isObject())
+            return fail(error, where + QStringLiteral("must be an object, such as {\"click\": \"text=Save\"}"));
+        const QJsonObject o = list[i].toObject();
+        Step step;
+        for (auto it = o.begin(); it != o.end(); ++it) {
+            if (it.key() == QLatin1String("into")) continue;
+            if (!kActions.contains(it.key()))
+                return fail(error, where + QStringLiteral("\"%1\" isn't a step; use one of %2")
+                                               .arg(it.key(), kActions.join(QStringLiteral(", "))));
+            if (!step.action.isEmpty())
+                return fail(error, where + QStringLiteral("one step per object (\"%1\" and \"%2\")").arg(step.action, it.key()));
+            step.action = it.key();
+        }
+        if (step.action.isEmpty())
+            return fail(error, where + QStringLiteral("names no step; use one of %1").arg(kActions.join(QStringLiteral(", "))));
+        if (o.contains(QStringLiteral("into")) && step.action != QLatin1String("type"))
+            return fail(error, where + QStringLiteral("\"into\" goes only with \"type\""));
+        const QJsonValue v = o.value(step.action);
+        if (step.action == QLatin1String("wait") && v.isDouble()) {
+            const double ms = v.toDouble();
+            if (ms < 0 || ms > kMaxWaitMs)
+                return fail(error, where + QStringLiteral("\"wait\" in milliseconds is 0 to %1").arg(kMaxWaitMs));
+            step.ms = int(ms);
+        } else {
+            if (!v.isString())
+                return fail(error, where + QStringLiteral("\"%1\" must be a string").arg(step.action));
+            step.value = v.toString().trimmed();
+            if (step.value.size() > kMaxStepText)
+                return fail(error, where + QStringLiteral("\"%1\" is too long: keep it under %2 characters")
+                                               .arg(step.action).arg(kMaxStepText));
+            if (step.value.isEmpty() && step.action != QLatin1String("shot") && step.action != QLatin1String("open"))
+                return fail(error, where + QStringLiteral("\"%1\" is empty").arg(step.action));
+        }
+        if (step.action == QLatin1String("open")) {
+            // A path on the site: never another site, nor a file.
+            const QUrl u(step.value.isEmpty() ? QStringLiteral("/") : step.value);
+            if (!u.isValid() || !u.scheme().isEmpty() || !u.host().isEmpty() || step.value.startsWith(QStringLiteral("//")) ||
+                step.value.contains(QLatin1Char('\\')))
+                return fail(error, where + QStringLiteral("\"open\" takes a path on the site, such as \"/settings\", "
+                                                          "not \"%1\"").arg(step.value));
+        }
+        if (step.action == QLatin1String("type")) {
+            const QJsonValue into = o.value(QStringLiteral("into"));
+            if (!into.isUndefined() && !into.isNull()) {
+                if (!into.isString()) return fail(error, where + QStringLiteral("\"into\" must be a selector"));
+                step.into = into.toString().trimmed();
+                if (step.into.size() > kMaxStepText)
+                    return fail(error, where + QStringLiteral("\"into\" is too long"));
+            }
+        }
+        steps << step;
+    }
+    if (out) *out = steps;
+    return true;
+}
+
+QJsonArray stepsToJson(const QList<Step>& steps) {
+    QJsonArray out;
+    for (const Step& s : steps) {
+        QJsonObject o;
+        if (s.action == QLatin1String("wait") && s.ms >= 0) o[s.action] = s.ms;
+        else o[s.action] = s.value;
+        if (!s.into.isEmpty()) o[QStringLiteral("into")] = s.into;
+        out.append(o);
+    }
+    return out;
+}
+
+QString stepText(const Step& s) {
+    if (s.action == QLatin1String("wait") && s.ms >= 0) return tr("wait %1 ms").arg(s.ms);
+    if (s.action == QLatin1String("type"))
+        return s.into.isEmpty() ? QStringLiteral("type \"%1\"").arg(s.value)
+                                : QStringLiteral("type \"%1\" into %2").arg(s.value, s.into);
+    if (s.action == QLatin1String("shot")) return s.value.isEmpty() ? QStringLiteral("shot") : QStringLiteral("shot \"%1\"").arg(s.value);
+    if (s.action == QLatin1String("open") && s.value.isEmpty()) return QStringLiteral("open /");
+    return s.action + QLatin1Char(' ') + s.value;
+}
+
 QString cardText(const Proof& p) {
     QStringList lines{p.summary.simplified()};
     for (const Part& part : p.parts) {
         const QString asked = part.asked.simplified();
-        if (runs(part)) {
+        if (shoots(part)) {
+            lines << QStringLiteral("%1 %2: %3 → %4")
+                         .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), asked,
+                              part.steps.size() == 1 ? tr("1 step in a browser") : tr("%1 steps in a browser").arg(part.steps.size()), ranText(part));
+        } else if (runs(part)) {
             lines << QStringLiteral("%1 %2: $ %3 → %4")
                          .arg(proved(part) ? QStringLiteral("✓") : QStringLiteral("✗"), asked, part.run.simplified(),
                               ranText(part));
@@ -437,7 +638,9 @@ QString askText() {
         "{\"summary\": \"<one sentence: what you did>\", \"parts\": [{\"asked\": \"<a part of the request, in the "
         "person's words>\", \"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
         "\"test|command|note|screenshot\"}]}. For a command, add \"run\": \"<shell command>\" and Cortland runs it "
-        "in your checkout and shows its real output. List every part of the request, including ones you couldn't prove. "
+        "in your checkout and shows its real output. For a screenshot of a website, add \"steps\": [{\"open\": \"/\"}, "
+        "{\"click\": \"text=Save\"}, {\"wait\": \"text=Saved\"}, {\"shot\": \"Saved\"}] and Cortland starts the site "
+        "and takes them. List every part of the request, including ones you couldn't prove. "
         "This is the only time Cortland asks.");
 }
 

@@ -36,6 +36,7 @@ HEADERS += \
     ../src/shellintegration.h \
     ../src/config.h \
     ../src/proof.h \
+    ../src/proofsite.h \
     ../src/proofcard.h \
     ../src/verify.h \
     ../src/handoff.h \
@@ -97,6 +98,7 @@ SOURCES += \
     ../src/shellintegration.cpp \
     ../src/config.cpp \
     ../src/proof.cpp \
+    ../src/proofsite.cpp \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/handoff.cpp \

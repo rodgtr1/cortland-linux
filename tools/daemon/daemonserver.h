@@ -379,7 +379,8 @@ private:
     // reply's {stored, task, commands, skipped, maxCommands}.
     QJsonObject takeProof(const QString& caller, proof::Proof p);
     // Their results, onto the caller's proof if it's still the one sent at `atMs`.
-    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results);
+    // `shots`: a screenshot parts' (applyShots), not commands'.
+    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
     // Proof (src/proof.h): looks at the files a task's worker changed, stores
     // them on it, and, with `mayAsk`, asks it once for proof when it changed
     // some and sent none.

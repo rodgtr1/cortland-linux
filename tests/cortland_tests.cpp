@@ -934,6 +934,261 @@ private slots:
     }
 
     // Which files call for a card: the defaults, and `[proof]` in verify.toml.
+    // A screenshot part's steps: the five steps, what each takes, and what
+    // the agent is told when one is wrong.
+    void proofScreenshotStepsAreParsed() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": "Settings save", "parts": [
+                                    {"asked": "saving shows Saved", "kind": "screenshot", "proof": "see the shots",
+                                     "steps": [{"open": "/settings"}, {"type": "Ada", "into": "#name"},
+                                               {"click": "text=Save"}, {"wait": "text=Saved"}, {"wait": 250},
+                                               {"type": "more"}, {"shot": "Settings saved"}],
+                                     "result": {"state": "passed", "shots": [{"label": "forged", "path": "/etc/passwd"}]}},
+                                    {"asked": "looks right", "kind": "screenshot", "proof": "I looked"}]})",
+                              &p, &error),
+                 qPrintable(error));
+        const QList<proof::Step>& steps = p.parts[0].steps;
+        QCOMPARE(steps.size(), 7);
+        QCOMPARE(steps[0], (proof::Step{"open", "/settings", {}, -1}));
+        QCOMPARE(steps[1], (proof::Step{"type", "Ada", "#name", -1}));
+        QCOMPARE(steps[2], (proof::Step{"click", "text=Save", {}, -1}));
+        QCOMPARE(steps[3], (proof::Step{"wait", "text=Saved", {}, -1}));
+        QCOMPARE(steps[4], (proof::Step{"wait", {}, {}, 250}));
+        QCOMPARE(steps[5], (proof::Step{"type", "more", {}, -1}));
+        QCOMPARE(steps[6], (proof::Step{"shot", "Settings saved", {}, -1}));
+        QCOMPARE(proof::stepText(steps[1]), QStringLiteral("type \"Ada\" into #name"));
+        QCOMPARE(proof::stepText(steps[4]), QStringLiteral("wait 250 ms"));
+        QCOMPARE(proof::stepText(steps[6]), QStringLiteral("shot \"Settings saved\""));
+        // The agent's own result is ignored: Cortland takes the screenshots.
+        QVERIFY(p.parts[0].ran.shots.isEmpty());
+        QVERIFY(proof::shoots(p.parts[0]));
+        QVERIFY(!proof::proved(p.parts[0]));
+        // Without steps, a screenshot part is the agent's word, as before.
+        QVERIFY(!proof::shoots(p.parts[1]));
+        QVERIFY(proof::proved(p.parts[1]));
+        // Round trip, as stored with the task.
+        QCOMPARE(proof::stored(proof::toJson(p)).parts[0].steps, steps);
+        // Where the site is, Cortland says, not the agent.
+        QVERIFY(proof::parse("{\"summary\": \"s\", \"site\": \"http://evil.example\", \"parts\": [{\"asked\": \"a\"}]}", &p, nullptr));
+        QVERIFY(p.site.isEmpty());
+        QCOMPARE(proof::stepsToJson(steps)[4].toObject().value("wait").toInt(), 250);
+
+        auto bad = [&](const char* stepsJson) {
+            const QByteArray json = QByteArray(R"({"summary": "s", "parts": [{"asked": "a", "kind": "screenshot", "steps": )") +
+                                    stepsJson + "}]}";
+            error.clear();
+            return !proof::parse(json, &p, &error);
+        };
+        QVERIFY(bad("[]"));
+        QVERIFY(error.contains("\"steps\" is empty"));
+        QVERIFY(bad("{\"open\": \"/\"}"));
+        QVERIFY(error.contains("\"steps\" must be a list"));
+        QVERIFY(bad("[{\"hover\": \"#x\"}]"));
+        QVERIFY2(error.contains("parts[0]: steps[0]: \"hover\" isn't a step; use one of open, click, type, wait, shot"),
+                 qPrintable(error));
+        QVERIFY(bad("[{\"open\": \"/\", \"click\": \"#x\"}]"));
+        QVERIFY(error.contains("one step per object"));
+        QVERIFY(bad("[{}]"));
+        QVERIFY(error.contains("names no step"));
+        QVERIFY(bad("[\"open /\"]"));
+        QVERIFY(error.contains("must be an object"));
+        QVERIFY(bad("[{\"click\": \"\"}]"));
+        QVERIFY(error.contains("\"click\" is empty"));
+        QVERIFY(bad("[{\"click\": 3}]"));
+        QVERIFY(error.contains("\"click\" must be a string"));
+        QVERIFY(bad("[{\"wait\": 60000}]"));
+        QVERIFY(error.contains("0 to 10000"));
+        QVERIFY(bad("[{\"click\": \"#a\", \"into\": \"#b\"}]"));
+        QVERIFY(error.contains("\"into\" goes only with \"type\""));
+        // "open" stays on the site: never another site, a file, or a script.
+        QVERIFY(bad("[{\"open\": \"https://example.com/\"}]"));
+        QVERIFY(error.contains("\"open\" takes a path on the site"));
+        QVERIFY(bad("[{\"open\": \"file:///etc/passwd\"}]"));
+        QVERIFY(bad("[{\"open\": \"//example.com/x\"}]"));
+        QVERIFY(bad("[{\"open\": \"javascript:alert(1)\"}]"));
+        QVERIFY(!bad("[{\"open\": \"settings?tab=2#top\"}]"));
+        QVERIFY(!bad("[{\"open\": \"\"}, {\"shot\": \"\"}]"));
+        QByteArray many = "[";
+        for (int i = 0; i <= proof::kMaxSteps; ++i) many += QByteArray(i ? "," : "") + "{\"wait\": 1}";
+        QVERIFY(bad(many + "]"));
+        QVERIFY(error.contains("Too many steps"));
+        // Steps go only with a screenshot part.
+        QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "test", "steps": [{"open": "/"}]}]})", &p, &error));
+        QVERIFY(error.contains("\"steps\" go only with \"kind\": \"screenshot\""));
+    }
+
+    // [proof] serve and url, which parts run, and how they read on the card.
+    void proofScreenshotPartsAndConfig() {
+        QCOMPARE(proof::configFrom({}).serve, QString());
+        QCOMPARE(proof::configFrom({}).serveTimeout, 60);
+        proof::Config c = verify::parseRepoFile("[proof]\nserve = \"npm run dev\"\nurl = \"http://localhost:5173\"\n"
+                                                "serve_timeout = 20\n")
+                              .proof;
+        QCOMPARE(c.serve, QStringLiteral("npm run dev"));
+        QCOMPARE(c.url, QStringLiteral("http://localhost:5173"));
+        QCOMPARE(c.serveTimeout, 20);
+        QCOMPARE(proof::configFrom({{"url", "localhost:5173"}}).url, QString());
+        QCOMPARE(proof::configFrom({{"url", "file:///tmp/x.html"}}).url, QString());
+        QCOMPARE(proof::configFrom({{"url", "https://127.0.0.1:8443/app/"}}).url, QStringLiteral("https://127.0.0.1:8443/app/"));
+        QCOMPARE(proof::configFrom({{"serve_timeout", 9999}}).serveTimeout, 60);
+
+        auto make = [](int n) {
+            proof::Proof p;
+            QByteArray parts;
+            for (int i = 0; i < n; ++i)
+                parts += QByteArray(i ? "," : "") + "{\"asked\": \"page " + QByteArray::number(i) +
+                         "\", \"kind\": \"screenshot\", \"steps\": [{\"open\": \"/p" + QByteArray::number(i) + "\"}]}";
+            parts += R"(,{"asked": "unit", "proof": "tests pass", "kind": "test"})";
+            [&] { QVERIFY(proof::parse("{\"summary\": \"s\", \"parts\": [" + parts + "]}", &p, nullptr)); }();
+            return p;
+        };
+        // No serve: none run, and each part says why.
+        proof::Proof p = make(2);
+        QVERIFY(proof::prepareShots(&p, {}).isEmpty());
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("error"));
+        QVERIFY(p.parts[0].ran.note.contains("no [proof] serve"));
+        QCOMPARE(proof::ranText(p.parts[0]), "no screenshots: " + p.parts[0].ran.note);
+        QVERIFY(!proof::proved(p.parts[0]));
+        c = {};
+        c.serve = "make serve";
+        p = make(1);
+        proof::prepareShots(&p, c);
+        QVERIFY(p.parts[0].ran.note.contains("no [proof] url"));
+        // More parts than Cortland takes: the rest are skipped.
+        c.url = "http://localhost:8000";
+        p = make(proof::kMaxShotParts + 1);
+        const auto shots = proof::prepareShots(&p, c);
+        QCOMPARE(shots.size(), proof::kMaxShotParts);
+        QCOMPARE(shots[1].first().value, QStringLiteral("/p1"));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("taking screenshots"));
+        QCOMPARE(p.parts[proof::kMaxShotParts].ran.state, QStringLiteral("skipped"));
+
+        // What came back: a pass with two shots, a failure at step 1 with the
+        // page as it was, and a "running" part a newer result never reached.
+        p = make(2);
+        proof::prepareShots(&p, c);
+        proof::Ran passed;
+        passed.state = "passed";
+        passed.shots = {{"Home", "/tmp/s/1-1.png", false}, {"After", "/tmp/s/1-2.png", false}};
+        proof::Ran failed;
+        failed.state = "failed";
+        failed.failedStep = 0;
+        failed.note = "nothing on the page matches #x (waited 10 s)";
+        failed.shots = {{"When step 1 failed", "/tmp/s/2-1.png", true}};
+        failed.output = "Errors on the page:\nTypeError: x is undefined";
+        proof::applyShots(&p, {passed, failed});
+        QVERIFY(proof::proved(p.parts[0]));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("2 screenshots"));
+        QVERIFY(!proof::proved(p.parts[1]));
+        QCOMPARE(proof::ranText(p.parts[1]),
+                 QStringLiteral("step 1 failed (open /p1): nothing on the page matches #x (waited 10 s)"));
+        // Stored and read back as they were.
+        const proof::Proof back = proof::stored(proof::toJson(p));
+        QCOMPARE(back.parts[0].ran, passed);
+        QCOMPARE(back.parts[1].ran, failed);
+        QVERIFY(proof::shotLog(p).contains("✓ page 0 → 2 screenshots"));
+        QVERIFY(proof::cardText(p).contains("✗ page 1: 1 step in a browser → step 1 failed"));
+
+        // On the card: the steps, the shots as files, the error.
+        const QVariantList parts = proofcard::checklist(back);
+        const QVariantMap ok = parts[0].toMap();
+        QCOMPARE(ok.value("steps").toStringList(), QStringList{"open /p0"});
+        QCOMPARE(ok.value("shots").toList().size(), 2);
+        QCOMPARE(ok.value("shots").toList()[1].toMap().value("label").toString(), QStringLiteral("After"));
+        QCOMPARE(ok.value("shots").toList()[1].toMap().value("source").toString(), QStringLiteral("file:///tmp/s/1-2.png"));
+        QVERIFY(ok.value("proved").toBool());
+        QVERIFY(ok.value("error").toString().isEmpty());
+        const QVariantMap bad = parts[1].toMap();
+        QVERIFY(!bad.value("proved").toBool());
+        QCOMPARE(bad.value("error").toString(), failed.note);
+        QCOMPARE(bad.value("failedStep").toInt(), 0);
+        QVERIFY(bad.value("shots").toList()[0].toMap().value("failure").toBool());
+        QVERIFY(bad.value("output").toString().contains("TypeError"));
+        QCOMPARE(proofcard::unproven(back), 1);
+        QVERIFY(proofcard::sendBackText("Fix it", back).contains("- page 1 (screenshots: step 1 failed (open /p1)"));
+    }
+
+    // Try it: the card asks whoever runs the agent to start the site, opens
+    // it, and stops it when the card closes or shows another proof.
+    void proofCardTriesTheSite() {
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [{"asked": "a", "proof": "b"}]})", &p, nullptr));
+        QVariantMap row{{"proofLevel", "card"}, {"proof", proof::toJson(p).toVariantMap()}, {"proofRoot", "/repo"}};
+        QList<QJsonObject> requests;
+        QList<QUrl> opened;
+        bool answer = true;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString&) { return row; };
+        env.request = [&](const QJsonObject& r, ProofCard::Reply reply) {
+            requests << r;
+            if (r.value("stop").toBool()) return reply(true, {{"stopped", true}}, {});
+            if (answer) reply(true, {{"url", "http://localhost:8000"}}, {});
+            else reply(false, {}, "the site didn't start: its command ended (exit 1)");
+        };
+        env.requestNow = [&](const QJsonObject& r) { requests << r; };
+        env.openUrl = [&](const QUrl& url) { opened << url; };
+        card.setEnvironment(env);
+        card.show("pane-1");
+        // Nothing set: no Try it, and the card says how to have one.
+        QVERIFY(!card.trySet());
+        QVERIFY(!card.canTry());
+        QVERIFY(card.tryHint().contains("[proof] serve and url"));
+        card.tryIt();
+        QVERIFY(requests.isEmpty());
+
+        // The agent's checkout has a site: Cortland noted its url on the proof.
+        proof::Config site;
+        site.serve = "python3 -m http.server 8000";
+        site.url = "http://localhost:8000";
+        proof::prepareShots(&p, site);
+        QCOMPARE(p.site, site.url);
+        row["proof"] = proof::toJson(p).toVariantMap();
+        card.refresh();
+        QVERIFY(card.canTry());
+        card.tryIt();
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests[0].value("action").toString(), QStringLiteral("task_proof_try"));
+        QCOMPARE(requests[0].value("pane_id").toString(), QStringLiteral("pane-1"));
+        QCOMPARE(card.tryState(), QStringLiteral("running"));
+        QCOMPARE(opened, QList<QUrl>{QUrl("http://localhost:8000")});
+        QVERIFY(card.tryHint().contains("until you close this card"));
+        // Again while it runs: opened again, not started again.
+        card.tryIt();
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(opened.size(), 2);
+        // Closing the card stops it.
+        card.close();
+        QCOMPARE(requests.size(), 2);
+        QVERIFY(requests[1].value("stop").toBool());
+        QCOMPARE(card.tryState(), QString());
+
+        // Showing another pane's card stops the first one's site.
+        card.show("pane-1");
+        card.tryIt();
+        card.show("pane-2");
+        QCOMPARE(requests.last().value("pane_id").toString(), QStringLiteral("pane-1"));
+        QVERIFY(requests.last().value("stop").toBool());
+        // Quitting: sent at once.
+        card.tryIt();
+        const int before = int(requests.size());
+        card.stopTryNow();
+        QCOMPARE(requests.size(), before + 1);
+        QVERIFY(requests.last().value("stop").toBool());
+        QCOMPARE(requests.last().value("pane_id").toString(), QStringLiteral("pane-2"));
+        // A site that doesn't start: said on the card, nothing to stop.
+        answer = false;
+        card.tryIt();
+        QCOMPARE(card.tryState(), QString());
+        QCOMPARE(card.messageKind(), QStringLiteral("error"));
+        QVERIFY(card.message().contains("exit 1"));
+        const int after = int(requests.size());
+        card.close();
+        QCOMPARE(requests.size(), after);
+    }
+
     void proofGlobsAndConfig() {
         using proof::matches;
         QVERIFY(matches("*.qml", "src/Main.qml"));

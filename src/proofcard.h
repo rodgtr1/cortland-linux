@@ -4,6 +4,7 @@
 
 #include <QJsonObject>
 #include <QObject>
+#include <QUrl>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -44,6 +45,9 @@ struct Verdict {
 Verdict verdict(const Checks& checks, const Risk& risk, int unproven, bool proofSent);
 
 // Each part asked for, beside its proof: [{asked, proof, kind, proved, run}],
+// A screenshot part Cortland ran also has {ranState, status, steps (as
+// text), shots [{label, source (a file URL), failure}], error, failedStep,
+// output (errors on the page)}.
 // `proof` "No proof" for a part with none (proved false). A command part
 // Cortland ran also has {ranState, status ("exit 0", "timed out after 60 s",
 // …), exitCode, output, outputLines}, and its `proof` is the agent's own
@@ -98,6 +102,12 @@ class ProofCard : public QObject {
     // What the last action did: `messageKind` "ok" or "error".
     Q_PROPERTY(QString message READ message NOTIFY changed)
     Q_PROPERTY(QString messageKind READ messageKind NOTIFY changed)
+    // Try it: the site started in the agent's checkout and opened in the
+    // person's browser. `tryState` "", "starting" or "running".
+    Q_PROPERTY(bool canTry READ canTry NOTIFY changed)
+    Q_PROPERTY(bool trySet READ trySet NOTIFY changed)
+    Q_PROPERTY(QString tryState READ tryState NOTIFY changed)
+    Q_PROPERTY(QString tryHint READ tryHint NOTIFY changed)
 
 public:
     using Reply = std::function<void(bool ok, const QJsonObject& result, const QString& error)>;
@@ -113,6 +123,10 @@ public:
         std::function<bool(const QString& paneId, const QString& text)> sendToAgent;
         // One control-socket request, as the person (Automation::socketPath).
         std::function<void(const QJsonObject& request, Reply reply)> request;
+        // The same, sent before Cortland quits, without waiting for a reply.
+        std::function<void(const QJsonObject& request)> requestNow;
+        // Opens a URL in the person's browser.
+        std::function<void(const QUrl& url)> openUrl;
     };
 
     explicit ProofCard(QObject* parent = nullptr) : QObject(parent) {}
@@ -142,6 +156,11 @@ public:
     QString messageKind() const { return m_messageKind; }
     QString worktreePath() const { return m_root; }
     QString worktreeBranch() const { return m_branch; }
+    bool canTry() const;
+    // The agent's checkout had a site when the proof came (proof::Proof::site).
+    bool trySet() const { return !m_proof.site.isEmpty(); }
+    QString tryState() const { return m_tryState; }
+    QString tryHint() const;
 
     // Opens the card for a row's proof.
     Q_INVOKABLE void show(const QString& paneId);
@@ -155,6 +174,13 @@ public:
     Q_INVOKABLE void worktreeMerged(const QString& path);
     // Send it back with `note`; false when there's no note.
     Q_INVOKABLE bool sendBack(const QString& note);
+    // Try it: asks whoever runs the agent (task_proof_try) to start its site,
+    // then opens it; again while it runs, opens it again. Closing the card,
+    // or showing another, stops it.
+    Q_INVOKABLE void tryIt();
+    Q_INVOKABLE void stopTry();
+    // Cortland is quitting: stops the site without waiting for an answer.
+    void stopTryNow();
 
 signals:
     void changed();
@@ -186,9 +212,15 @@ private:
     bool m_awaitingMerge = false;
     QString m_message;
     QString m_messageKind;
+    QString m_tryState;
+    QString m_tryPane;
+    QString m_tryUrl;
 };
 
 // One request on Cortland's control socket, off the GUI thread's way: the
 // reply goes to `reply` (ok, result, error). Used by ProofCard in the app.
 void controlRequest(const QString& socketPath, const QJsonObject& request, QObject* context,
-                    const ProofCard::Reply& reply);
+                    const ProofCard::Reply& reply, int timeoutMs = 15000);
+// One request sent at once, blocking briefly, without waiting for the reply
+// (for when Cortland is quitting).
+void controlRequestNow(const QString& socketPath, const QJsonObject& request);

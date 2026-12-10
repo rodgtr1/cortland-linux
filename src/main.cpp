@@ -930,6 +930,21 @@ int main(int argc, char* argv[]) {
                                              int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done) {
         verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done));
     });
+    // Its "screenshot" parts, and Try it's site (proofsite.h).
+    automation.setShotRunner([&verifyModel](const QString& paneId, const QString& root,
+                                            const QList<QList<proof::Step>>& parts, const proof::Config& config,
+                                            std::function<void(const QList<proof::Ran>&)> done) {
+        verifyModel.runProofShots(paneId, root, parts, config, std::move(done));
+    });
+    automation.setSiteRunner([&verifyModel](const QString& paneId, const QString& root, const proof::Config& config,
+                                            bool stop, std::function<void(bool, const QString&, const QString&)> done) {
+        if (stop) {
+            verifyModel.stopProofSite(paneId);
+            done(true, {}, {});
+            return;
+        }
+        verifyModel.startProofSite(paneId, root, config, std::move(done));
+    });
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
@@ -1103,9 +1118,15 @@ int main(int argc, char* argv[]) {
         },
         [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
         [&proofCard](const QJsonObject& request, ProofCard::Reply reply) {
-            controlRequest(Automation::socketPath(), request, &proofCard, reply);
+            // Try it waits for the site to answer ([proof] serve_timeout, at most 600 s).
+            const bool site = request.value("action").toString() == "task_proof_try" && !request.value("stop").toBool();
+            controlRequest(Automation::socketPath(), request, &proofCard, reply, site ? 620000 : 15000);
         },
+        [](const QJsonObject& request) { controlRequestNow(Automation::socketPath(), request); },
+        [](const QUrl& url) { QDesktopServices::openUrl(url); },
     });
+    // Try it's site doesn't outlive the window.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &proofCard, &ProofCard::stopTryNow);
     QObject::connect(&automation, &Automation::agentRowsChanged, &proofCard, &ProofCard::refresh);
     QObject::connect(&verifyModel, &VerifyModel::changed, &proofCard, &ProofCard::refresh);
     QObject::connect(&worktreeModel, &WorktreeModel::mergeSucceeded, &proofCard,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proof.h"
+#include "proofsite.h"
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -356,6 +357,30 @@ public:
                           int timeoutSeconds, ProofDone done);
     bool runningProof(const QString& paneId) const { return m_proofRuns.contains(paneId); }
 
+    // A proof's screenshot parts (proof.h: a "screenshot" part's `steps`),
+    // through proofsite::Shoot: the repository's `[proof] serve` starts in
+    // `root` as a proof command would (its sandbox, its environment, plus
+    // CORTLAND_PROOF=1), `[proof] url` is waited for, and a headless
+    // Chromium-family browser runs the steps. One pane's at a time (sites
+    // share a port): the rest wait their turn. `done` gets one Ran per part;
+    // "error" ones, with `note`, when there's no browser, the site doesn't
+    // start, or it can't run here. A newer call for the same pane replaces
+    // this one, and `done` isn't called for it; a pane closing or stopAll
+    // ends it with "error".
+    void runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
+                       const proof::Config& config, ProofDone done);
+    bool runningShots(const QString& paneId) const;
+
+    // Try it, on the proof card: the site started the same way and left
+    // running for the person; `done` once `url` answers (ok, the URL) or
+    // it can't (the error). Stopped by stopProofSite, the pane closing,
+    // stopAll, or after two hours.
+    using SiteDone = std::function<void(bool ok, const QString& url, const QString& error)>;
+    void startProofSite(const QString& paneId, const QString& root, const proof::Config& config, SiteDone done);
+    // False when none ran for the pane.
+    bool stopProofSite(const QString& paneId);
+    bool proofSiteRunning(const QString& paneId) const;
+
     // For tests.
     bool isRunning(const QString& root) const;
     int autoRounds(const QString& paneId) const { return m_autoRounds.value(paneId); }
@@ -389,6 +414,13 @@ private:
     // checkout; plain sh otherwise. False, with `error`, when it can't run.
     bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error) const;
     void startProofCommand(const QString& paneId);
+    struct ShotRun;
+    // How `[proof] serve` starts for a pane: false, with `error`, when it can't.
+    bool serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
+                      proofsite::ServeOptions* out, QString* error) const;
+    void startShots();
+    // Ends a pane's screenshots (every pane's when empty): "error" with `why`.
+    void endShots(const QString& paneId, const QString& why);
     // Ends a pane's proof run: what hasn't run is "error" with `why`.
     void endProofRun(const QString& paneId, const QString& why);
     // What the commands run with ("KEY=VALUE" from the environment, or this
@@ -482,6 +514,8 @@ private:
     std::unique_ptr<verify::TrustStore> m_trust;
     QHash<QString, Root*> m_roots;
     QHash<QString, std::shared_ptr<ProofRun>> m_proofRuns;  // by pane
+    QList<std::shared_ptr<ShotRun>> m_shotRuns;  // in turn; the first may be running
+    QHash<QString, QPointer<proofsite::Server>> m_sites;  // Try it, by pane
     QHash<QString, QString> m_held;    // roots with checks to run, by the pane they wait for
     QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
     quint64 m_nextRunId = 0;

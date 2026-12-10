@@ -29,6 +29,11 @@
 #include "daemoncontrolclient.h"
 #include "daemonprotocol.h"
 #include "proof.h"
+#include "proofsite.h"
+#include <QScopeGuard>
+#include <QStandardPaths>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include "daemonpty.h"
 #include "daemonserver.h"
 #include "multiwindow.h"
@@ -5117,6 +5122,71 @@ private slots:
         // The lead's log says what came of them.
         QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("✗ $ echo nope >&2; exit 4 → exit 4"), 5000);
         QVERIFY(rig.read(file).contains("✓ $ pwd; echo hello from proof → exit 0"));
+    }
+
+    // A worker's screenshot part: cortlandd starts the project's site from
+    // [proof] serve, drives a headless browser through the steps, and puts
+    // the screenshots on the worker's proof. Skipped without a browser or python3.
+    void headlessProofScreenshotsOfTheWorkersSite() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        if (proofsite::findBrowser(QProcessEnvironment::systemEnvironment()).isEmpty())
+            QSKIP("no Chromium-family browser (Chrome, Chromium, Brave or Edge) is installed");
+        if (QStandardPaths::findExecutable(QStringLiteral("python3")).isEmpty()) QSKIP("python3 isn't installed");
+        HeadlessChecksRig rig;
+        QTcpServer probe;
+        probe.listen(QHostAddress::LocalHost, 0);
+        const quint16 port = probe.serverPort();
+        probe.close();
+        QTemporaryDir cache;
+        qputenv("XDG_CACHE_HOME", cache.path().toLocal8Bit());
+        auto unset = qScopeGuard([] { qunsetenv("XDG_CACHE_HOME"); });
+        rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                  QStringLiteral("[proof]\nserve = \"python3 -m http.server %1 --bind 127.0.0.1\"\n"
+                                 "url = \"http://127.0.0.1:%1\"\nserve_timeout = 20\n")
+                      .arg(port)
+                      .toUtf8());
+        rig.write(QStringLiteral("repo/index.html"), "<!doctype html><h1>Hello from the site</h1>");
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        const QString file = QStringLiteral("repo/.cortland/tasks/%1.md").arg(task);
+        auto worker = [&] {
+            const QByteArray md = rig.read(file);
+            const int at = md.indexOf("<!-- cortland-task:");
+            if (at < 0) return QJsonObject();
+            const int end = md.indexOf(" -->", at);
+            const QByteArray raw = md.mid(at + 19, end - at - 19).replace("--\\u003e", "-->");
+            return QJsonDocument::fromJson(raw).object().value(QStringLiteral("workers")).toArray().at(0).toObject();
+        };
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "The site says hello", "parts": [)"
+                  R"({"asked": "says hello", "kind": "screenshot", "steps": [{"open": "/"}, {"wait": "text=Hello"}, {"shot": "Home"}]}]})");
+        const QByteArray said = tell(rig, "w1", ctl + QStringLiteral(" proof < ../proof.json"));
+        QVERIFY2(said.contains("Proof saved with task " + task.toUtf8()), said.constData());
+        QVERIFY2(said.contains("taking its screenshots"), said.constData());
+        auto result = [&] {
+            return worker().value(QStringLiteral("proof")).toObject().value(QStringLiteral("parts")).toArray().at(0)
+                .toObject().value(QStringLiteral("result")).toObject();
+        };
+        auto state = [&] { return result().value(QStringLiteral("state")).toString(); };
+        QTRY_VERIFY2_WITH_TIMEOUT(!state().isEmpty() && state() != QStringLiteral("running"), rig.read(file).constData(), 60000);
+        QVERIFY2(result().value(QStringLiteral("state")).toString() == QStringLiteral("passed"), rig.read(file).constData());
+        const QJsonArray shots = result().value(QStringLiteral("shots")).toArray();
+        QCOMPARE(shots.size(), 1);
+        QCOMPARE(shots[0].toObject().value(QStringLiteral("label")).toString(), QStringLiteral("Home"));
+        const QString png = shots[0].toObject().value(QStringLiteral("path")).toString();
+        QVERIFY2(png.startsWith(cache.path()) && QFileInfo(png).size() > 1000, qPrintable(png));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.read(file).contains("✓ says hello → 1 screenshot"), 5000);
+        // The site is stopped once they're taken.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                QTcpSocket s;
+                s.connectToHost(QHostAddress::LocalHost, port);
+                return !s.waitForConnected(500);
+            }(),
+            10000);
     }
 
     // Two workers in one checkout: both rows and the log get the one run's

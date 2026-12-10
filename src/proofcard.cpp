@@ -6,6 +6,7 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QTimer>
+#include <QUrl>
 
 #include <algorithm>
 #include <memory>
@@ -78,7 +79,31 @@ QVariantList checklist(const proof::Proof& p) {
         QVariantMap m{{QStringLiteral("asked"), part.asked.trimmed()},
                       {QStringLiteral("kind"), part.kind.isEmpty() ? QStringLiteral("note") : part.kind},
                       {QStringLiteral("proved"), proof::proved(part)}};
-        if (proof::runs(part)) {
+        if (proof::shoots(part)) {
+            // The steps Cortland ran in a browser, and the screenshots.
+            m[QStringLiteral("proof")] = text;
+            m[QStringLiteral("run")] = QString();
+            m[QStringLiteral("ranState")] = part.ran.state;
+            m[QStringLiteral("status")] = proof::ranText(part);
+            QStringList steps;
+            for (const proof::Step& step : part.steps) steps << proof::stepText(step);
+            m[QStringLiteral("steps")] = steps;
+            QVariantList shots;
+            for (const proof::Shot& shot : part.ran.shots)
+                shots << QVariantMap{{QStringLiteral("label"), shot.label},
+                                     {QStringLiteral("source"), QUrl::fromLocalFile(shot.path).toString()},
+                                     {QStringLiteral("failure"), shot.failure}};
+            m[QStringLiteral("shots")] = shots;
+            const QString& st = part.ran.state;
+            m[QStringLiteral("error")] = st == QLatin1String("failed") || st == QLatin1String("error") ||
+                                                 st == QLatin1String("skipped")
+                                             ? part.ran.note
+                                             : QString();
+            m[QStringLiteral("failedStep")] = part.ran.failedStep;
+            m[QStringLiteral("output")] = part.ran.output;
+            m[QStringLiteral("outputLines")] =
+                part.ran.output.isEmpty() ? 0 : int(part.ran.output.count(QLatin1Char('\n'))) + 1;
+        } else if (proof::runs(part)) {
             // What Cortland ran, and what came of it; the agent's own words,
             // if any, above it.
             m[QStringLiteral("proof")] = text;
@@ -107,7 +132,9 @@ QString sendBackText(const QString& note, const proof::Proof& p) {
     QStringList lines{tr("Sent back from the proof card:"), note.trimmed()};
     QStringList missing;
     for (const proof::Part& part : p.parts)
-        if (proof::runs(part) && !proof::proved(part))
+        if (proof::shoots(part) && !proof::proved(part))
+            missing << QStringLiteral("- %1 (screenshots: %2)").arg(part.asked.simplified(), proof::ranText(part));
+        else if (proof::runs(part) && !proof::proved(part))
             missing << QStringLiteral("- %1 ($ %2: %3)").arg(part.asked.simplified(), part.run.simplified(),
                                                             proof::ranText(part));
         else if (!proof::proved(part)) missing << QStringLiteral("- ") + part.asked.simplified();
@@ -151,6 +178,7 @@ using namespace proofcard;
 void ProofCard::show(const QString& paneId) {
     if (paneId.isEmpty()) return;
     if (paneId != m_paneId) {
+        stopTry();
         m_message.clear();
         m_messageKind.clear();
         m_awaitingMerge = false;
@@ -165,6 +193,7 @@ void ProofCard::show(const QString& paneId) {
 
 void ProofCard::close() {
     if (m_paneId.isEmpty()) return;
+    stopTry();
     m_paneId.clear();
     m_awaitingMerge = false;
     m_busy = false;
@@ -238,6 +267,68 @@ QString ProofCard::mergeHint() const {
     case MergeWay::None: break;
     }
     return tr("Nothing to merge: this agent works in the main checkout.");
+}
+
+bool ProofCard::canTry() const {
+    return !m_stale && !m_paneId.isEmpty() && trySet() && m_tryState != QLatin1String("starting");
+}
+
+QString ProofCard::tryHint() const {
+    if (!trySet()) return tr("To try the site, set [proof] serve and url in .cortland/verify.toml.");
+    if (m_tryState == QLatin1String("running"))
+        return tr("The site runs at %1 until you close this card.").arg(m_tryUrl);
+    return tr("Try it starts the site in the agent's checkout and opens %1 in your browser; it stops when you "
+              "close this card.")
+        .arg(m_proof.site);
+}
+
+void ProofCard::tryIt() {
+    if (!canTry() || !m_env.request) return;
+    // Already up: open it again.
+    if (m_tryState == QLatin1String("running") && m_tryPane == m_paneId) {
+        if (m_env.openUrl) m_env.openUrl(QUrl(m_tryUrl));
+        return;
+    }
+    m_tryState = QStringLiteral("starting");
+    m_tryPane = m_paneId;
+    m_message.clear();
+    emit changed();
+    const QString pane = m_paneId;
+    QPointer<ProofCard> self(this);
+    m_env.request({{"action", "task_proof_try"}, {"pane_id", pane}},
+                  [self, pane](bool ok, const QJsonObject& result, const QString& error) {
+                      if (!self || self->m_tryPane != pane || self->m_tryState != QLatin1String("starting")) return;
+                      if (!ok) {
+                          self->m_tryState.clear();
+                          self->m_tryPane.clear();
+                          self->say(tr("Couldn't start the site: %1").arg(error), QStringLiteral("error"));
+                          return;
+                      }
+                      self->m_tryState = QStringLiteral("running");
+                      self->m_tryUrl = result.value(QStringLiteral("url")).toString();
+                      if (self->m_env.openUrl) self->m_env.openUrl(QUrl(self->m_tryUrl));
+                      self->say(tr("Opened %1. The site stops when you close this card.").arg(self->m_tryUrl),
+                                QStringLiteral("ok"));
+                  });
+}
+
+void ProofCard::stopTry() {
+    if (m_tryState.isEmpty() || m_tryPane.isEmpty()) return;
+    const QJsonObject r{{"action", "task_proof_try"}, {"pane_id", m_tryPane}, {"stop", true}};
+    m_tryState.clear();
+    m_tryPane.clear();
+    m_tryUrl.clear();
+    if (m_env.request) m_env.request(r, [](bool, const QJsonObject&, const QString&) {});
+    emit changed();
+}
+
+void ProofCard::stopTryNow() {
+    if (m_tryState.isEmpty() || m_tryPane.isEmpty()) return;
+    const QJsonObject r{{"action", "task_proof_try"}, {"pane_id", m_tryPane}, {"stop", true}};
+    m_tryState.clear();
+    m_tryPane.clear();
+    m_tryUrl.clear();
+    if (m_env.requestNow) m_env.requestNow(r);
 }
 
 void ProofCard::say(const QString& text, const QString& kind) {
@@ -337,8 +428,17 @@ bool ProofCard::sendBack(const QString& note) {
 
 // --- the control socket --------------------------------------------------------------
 
+void controlRequestNow(const QString& socketPath, const QJsonObject& request) {
+    QLocalSocket sock;
+    sock.connectToServer(socketPath);
+    if (!sock.waitForConnected(500)) return;
+    sock.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    sock.waitForBytesWritten(500);
+    sock.disconnectFromServer();
+}
+
 void controlRequest(const QString& socketPath, const QJsonObject& request, QObject* context,
-                    const ProofCard::Reply& reply) {
+                    const ProofCard::Reply& reply, int timeoutMs) {
     auto* sock = new QLocalSocket(context);
     auto* timeout = new QTimer(sock);
     auto buffer = std::make_shared<QByteArray>();
@@ -374,6 +474,6 @@ void controlRequest(const QString& socketPath, const QJsonObject& request, QObje
     QObject::connect(timeout, &QTimer::timeout, sock, [finish] {
         finish(false, {}, QCoreApplication::translate("ProofCard", "Cortland didn't answer in time"));
     });
-    timeout->start(15000);
+    timeout->start(timeoutMs);
     sock->connectToServer(socketPath);
 }

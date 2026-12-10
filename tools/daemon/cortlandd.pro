@@ -1,4 +1,4 @@
-QT = core concurrent
+QT = core concurrent network
 CONFIG += c++20 console release force_debug_info
 DEFINES += CORTLANDD_DAEMON
 !include(../../cortland_build_id.pri): error("cortland_build_id.pri is missing")
@@ -44,6 +44,7 @@ HEADERS += \
     ../../src/turncoordinator.h \
     ../../src/turnsnapshots.h \
     ../../src/proof.h \
+    ../../src/proofsite.h \
     ../../src/verify.h \
     ../../src/worktrees.h \
     ../telemetrycore.h
@@ -83,6 +84,7 @@ SOURCES += \
     ../../src/turncoordinator.cpp \
     ../../src/turnsnapshots.cpp \
     ../../src/proof.cpp \
+    ../../src/proofsite.cpp \
     ../../src/verify.cpp \
     ../../src/worktrees.cpp \
     ../telemetrycore.cpp
