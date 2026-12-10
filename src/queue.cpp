@@ -1293,6 +1293,15 @@ QString blockedKind(const Item& it) {
     return QStringLiteral("question");
 }
 
+QString shortReason(const QString& text, int max) {
+    const QString t = text.trimmed();
+    if (t.size() <= max) return t;
+    QString cut = t.left(max - 1);
+    const int space = cut.lastIndexOf(QRegularExpression(QStringLiteral("\\s")));
+    if (space > max / 2) cut.truncate(space);
+    return cut.trimmed() + QChar(0x2026);
+}
+
 std::optional<qint64> durationSeconds(const QString& text) {
     const QString t = text.trimmed().toLower().remove(QLatin1Char(' '));
     if (t.isEmpty()) return std::nullopt;

@@ -386,11 +386,33 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (w && !w->paneId.isEmpty() && findSessionByPaneId(w->paneId)) o[QStringLiteral("pane")] = w->paneId;
                     return o;
                 };
+                // The task's latest question, when the item's reason is cut from it
+                // (an older one, or a reason from elsewhere, isn't what it waits on).
+                auto latestQuestion = [this](const QJsonObject& o) {
+                    const QString task = o.value(QStringLiteral("task")).toString();
+                    if (task.isEmpty() || !m_tasks.contains(task)) return QString();
+                    const auto& log = m_tasks[task].log;
+                    for (auto e = log.crbegin(); e != log.crend(); ++e) {
+                        if (e->kind != QLatin1String("question")) continue;
+                        // The item file keeps the reason on one line.
+                        const QString full = e->text.trimmed();
+                        QString reason = o.value(QStringLiteral("reason")).toString().simplified();
+                        if (reason.endsWith(QChar(0x2026))) reason.chop(1);
+                        return full.simplified().startsWith(reason.trimmed()) ? full : QString();
+                    }
+                    return QString();
+                };
                 if (res.contains(QStringLiteral("item"))) {
                     QJsonObject item = withPane(res.value(QStringLiteral("item")).toObject());
                     // Blocked on something in the pane (a prompt, a limit, a denial):
                     // what the pane shows now, since an answer can't pick a menu option.
                     const QString kind = item.value(QStringLiteral("blocked_kind")).toString();
+                    // Blocked on the worker's question (or a denial it asked
+                    // about): the whole latest question, which the reason cuts short.
+                    if (kind == QLatin1String("question") || kind == QLatin1String("sandbox")) {
+                        const QString question = latestQuestion(item);
+                        if (!question.isEmpty()) item[QStringLiteral("question")] = question;
+                    }
                     if (!kind.isEmpty() && kind != QLatin1String("question")) {
                         if (const DaemonSession* s = findSessionByPaneId(item.value(QStringLiteral("pane")).toString()))
                             item[QStringLiteral("screen")] =
@@ -1231,7 +1253,7 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     }
     if (type == QLatin1String("question")) {
         // "sandbox denied: …" as the question makes it a denial (blockedKind).
-        if (queue::apply(*item, queue::Event::Ask, nullptr, lastLog(QStringLiteral("question")).left(500))) {
+        if (queue::apply(*item, queue::Event::Ask, nullptr, queue::shortReason(lastLog(QStringLiteral("question"))))) {
             queue::saveItem(qdir, *item);
             queueNeedsYou(root, *item, childId);
         }

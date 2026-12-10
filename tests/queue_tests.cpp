@@ -1041,6 +1041,22 @@ private slots:
         QCOMPARE(toJson(it)["blocked_kind"].toString(), QStringLiteral("question"));
     }
 
+    // A long question becomes a short reason cut at a word, with an
+    // ellipsis; a short one stays as it is.
+    void shortReason_cutsAtAWord() {
+        QCOMPARE(shortReason(QStringLiteral("  Should I touch the README?\n")), QStringLiteral("Should I touch the README?"));
+        QString long_;
+        for (int i = 1; i <= 20; ++i) long_ += QStringLiteral("%1. Should thing%1 keep its behaviour?\n").arg(i);
+        QVERIFY(long_.size() > 500);
+        const QString r = shortReason(long_);
+        QVERIFY(r.size() <= 500);
+        QVERIFY(r.endsWith(QChar(0x2026)));
+        const QString kept = r.chopped(1);
+        QVERIFY(long_.startsWith(kept));
+        QVERIFY2(long_.at(kept.size()).isSpace(), qPrintable(r.right(20)));  // not mid-word
+        QCOMPARE(shortReason(long_, 40).size() <= 40, true);
+    }
+
     void durationsAndBudgets() {
         QCOMPARE(durationSeconds(QStringLiteral("2h")), std::optional<qint64>(7200));
         QCOMPARE(durationSeconds(QStringLiteral("90m")), std::optional<qint64>(5400));

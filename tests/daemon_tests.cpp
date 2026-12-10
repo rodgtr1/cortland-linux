@@ -4186,6 +4186,70 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // A blocked item's question comes back whole from queue_show (its
+    // "question"), though the reason is cut short: a long question of several
+    // numbered points, the latest one the worker asked.
+    void queueShowReturnsTheWholeQuestion() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\n");
+        QVERIFY(rig.listen());
+
+        QString question = QStringLiteral("Before I go on, I need you to decide:\n\n");
+        for (int i = 1; i <= 8; ++i)
+            question += QStringLiteral("%1. **Point %1**: keep `thing%1` as it is, or move it to the new layout the "
+                                       "spec describes?\n").arg(i);
+        question += QStringLiteral("\nWhich for each?");
+        QVERIFY(question.size() > 500);
+
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        taskboard::Task t;
+        t.id = QStringLiteral("tqask");
+        t.title = QStringLiteral("Queue qfk3m: ask me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqask.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqask.1");
+        w.status = QStringLiteral("waiting on lead");
+        t.workers << w;
+        const QDateTime at = QDateTime::currentDateTimeUtc();
+        t.log << taskboard::Entry{at, QStringLiteral("tqask.1"), QString(), QStringLiteral("question"),
+                                  QStringLiteral("An earlier question, answered.")};
+        t.log << taskboard::Entry{at, QStringLiteral("tqask.1"), QString(), QStringLiteral("question"), question};
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qfk3m");
+        it.title = QStringLiteral("ask me");
+        it.state = queue::State::Blocked;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.reason = queue::shortReason(question);
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject shown = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")},
+                                           {QStringLiteral("id"), it.id},
+                                           {QStringLiteral("cwd"), root}});
+        QVERIFY2(shown.value(QStringLiteral("ok")).toBool(), qPrintable(shown.value(QStringLiteral("error")).toString()));
+        const QJsonObject item = shown.value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+        QCOMPARE(item.value(QStringLiteral("blocked_kind")).toString(), QStringLiteral("question"));
+        QCOMPARE(item.value(QStringLiteral("question")).toString(), question);
+        const QString reason = item.value(QStringLiteral("reason")).toString();
+        QVERIFY(reason.size() <= 500 && reason.endsWith(QChar(0x2026)));
+
+        // Not blocked on that question any more (another reason): no question.
+        it.reason = QStringLiteral("usage limit: You've hit your limit");
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+        const QJsonObject limited = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")},
+                                             {QStringLiteral("id"), it.id},
+                                             {QStringLiteral("cwd"), root}});
+        QVERIFY(!limited.value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                     .contains(QStringLiteral("question")));
+    }
+
     // The runner's task for an item carries the item and its repository as
     // fields (task_status's queue_item and queue_root, and the task file),
     // so nothing has to read them from its title.

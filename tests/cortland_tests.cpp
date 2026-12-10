@@ -96,6 +96,7 @@ public:
     static inline QVariantMap s_view;
     static inline QStringList s_actions;  // each request's action, in order
     static inline QStringList s_order;    // the last reorder's ids
+    static inline QVariantList s_loose;   // loose items the next harness shows
 
     using QObject::QObject;
     QString root() const { return QStringLiteral("/tmp/fake-queue-repo"); }
@@ -154,7 +155,7 @@ struct QueueHarness {
                                     station("q3", "running", "running", "filled")};
         // A second stack, one item ready, to drag the first one past.
         FakeQueueModel::s_view = {
-            {"needs", QVariantList{}}, {"loose", QVariantList{}}, {"counts", QVariantMap{}},
+            {"needs", QVariantList{}}, {"loose", FakeQueueModel::s_loose}, {"counts", QVariantMap{}},
             {"units", QVariantList{QVariantMap{{"stack", "s"}, {"items", QStringList{"q1", "q2", "q3"}}},
                                    QVariantMap{{"stack", "t"}, {"items", QStringList{"q4"}}}}},
             {"tracks", QVariantList{QVariantMap{{"stack", "s"}, {"title", "Stack"}, {"done", 2}, {"total", 3},
@@ -6866,6 +6867,57 @@ private slots:
             QVERIFY(at.y() > 0 && at.y() < h.window.height());
             QTest::mouseClick(&h.window, Qt::LeftButton, {}, at.toPoint());
             QTRY_COMPARE(opened.count(), 2);
+        }
+    }
+
+    // A blocked item's question is shown whole in the drawer, rendered (no
+    // raw markdown, every numbered point, past the reason's 500 characters),
+    // and the answer box below it is still reachable: Answer scrolls to it.
+    void queueDrawerShowsTheWholeQuestion() {
+        QString question = "I need a decision before I go on:\n\n";
+        for (int i = 1; i <= 12; ++i)
+            question += QString("%1. **Point %1**: should `thing%1` keep its old behaviour, or move to the new "
+                                "one the spec describes in its second section, with the migration?\n")
+                            .arg(i);
+        question += "\nWhich do you want for each?";
+        QVERIFY(question.size() > 600);
+        const QString reason = question.left(480) + QChar(0x2026);
+        FakeQueueModel::s_loose = {QVariantMap{{"id", "q9"}, {"title", "ask me"}, {"state", "blocked"},
+                                               {"status", "blocked"}, {"role", "blocked"}, {"dot", "filled"}, {"reason", reason},
+                                               {"blocked_kind", "question"}, {"pane", "p9"}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.requestActivate();
+            QVERIFY(QTest::qWaitForWindowActive(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q9"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q9"}, {"state", "blocked"}, {"reason", reason},
+                                                     {"blocked_kind", "question"}, {"question", question},
+                                                     {"spec", "## Goal\n\nA long spec.\n" + QString("More.\n\n").repeated(40)}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QQuickItem* md = h.find("queueQuestion");
+            QVERIFY(md);
+            QTRY_VERIFY(md->isVisible() && md->height() > 0);
+            QString shown;
+            QTRY_VERIFY((shown = md->property("edit").value<QQuickItem*>()->property("textDocument")
+                                     .value<QQuickTextDocument*>()->textDocument()->toPlainText()).contains("Which do you want"));
+            for (int i = 1; i <= 12; ++i) QVERIFY2(shown.contains(QString("Point %1").arg(i)), qPrintable(shown));
+            QVERIFY2(!shown.contains("**") && !shown.contains('`'), qPrintable(shown));
+            QVERIFY(!shown.contains(QChar(0x2026)));
+
+            // Answer (the needs-you card's tap) focuses the box and scrolls it,
+            // and Send answer, into the drawer's view.
+            QQuickItem* drawer = h.find("queueDrawer");
+            QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
+            QMetaObject::invokeMethod(drawer, "focusAnswer");
+            QQuickItem* answer = h.find("queueAnswer");
+            QVERIFY(answer && answer->isVisible());
+            QTRY_VERIFY(answer->property("textArea").value<QQuickItem*>()->hasActiveFocus());
+            QTRY_VERIFY2([&] {
+                const QRectF r = answer->mapRectToItem(drawer, QRectF(0, 0, answer->width(), answer->height()));
+                return r.top() >= 0 && r.bottom() <= drawer->height();
+            }(), "the answer box is out of the drawer's view");
         }
     }
 

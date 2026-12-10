@@ -308,6 +308,10 @@ inline constexpr char kPromptReason[] = "waiting on a prompt";
 inline constexpr char kSandboxReason[] = "sandbox denied";
 inline constexpr char kLimitReason[] = "usage limit";
 QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "question" | ""
+// A worker's question cut to the short reason the item file and the cards
+// keep: at most max characters, at a word, with an ellipsis when cut. The
+// whole question is in the task log; queue_show returns it as "question".
+QString shortReason(const QString& text, int max = 500);
 
 // "2h", "90m", "1h30m", "45s" → seconds; nullopt for anything else.
 std::optional<qint64> durationSeconds(const QString& text);

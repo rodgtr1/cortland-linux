@@ -28,7 +28,20 @@ Rectangle {
     Rectangle { width: 1; height: parent.height; color: v.cLine; visible: !v.narrow }
 
     function focusFeedback() { Qt.callLater(() => { feedback.forceActiveFocus(); flick.contentY = Math.max(0, flick.contentHeight - flick.height) }) }
-    function focusAnswer() { Qt.callLater(() => answer.forceActiveFocus()) }
+    // Focus the answer box and scroll it (and Send answer) into view, below
+    // however long the question is.
+    function focusAnswer() { Qt.callLater(() => { answer.forceActiveFocus(); drawer.scrollToAnswer() }) }
+    function scrollToAnswer() {
+        const top = answer.mapToItem(col, 0, 0).y + col.y
+        const bottom = top + answer.height + drawer.v.px(56)
+        if (bottom > flick.contentY + flick.height)
+            flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), bottom - flick.height)
+        else if (top < flick.contentY)
+            flick.contentY = Math.max(0, top - drawer.v.px(16))
+    }
+    // The whole question arrives with the detail, after the tap: keep the
+    // box in view if it has the focus.
+    onDChanged: if (answer.activeFocus) Qt.callLater(drawer.scrollToAnswer)
 
     Connections {
         target: drawer.v
@@ -261,7 +274,19 @@ Rectangle {
                         font.pixelSize: drawer.v.px(12)
                         font.weight: Font.DemiBold
                     }
+                    // A question (or a denial the worker asked about): the
+                    // whole of it, rendered (queue_show's question; the reason
+                    // is cut short). The drawer scrolls; the answer box follows.
+                    Markdown {
+                        objectName: "queueQuestion"
+                        visible: drawer.blockedKind === "question" || drawer.blockedKind === "sandbox"
+                        height: visible ? implicitHeight : 0
+                        text: (drawer.d.question || drawer.it.reason || "").trim()
+                        color: drawer.v.cText
+                        pixelSize: drawer.v.px(14)
+                    }
                     Text {
+                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "limit"
                         width: parent.width
                         text: drawer.it.reason || ""
                         color: drawer.v.cText
