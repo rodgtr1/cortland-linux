@@ -629,6 +629,36 @@ struct LeadRig {
     }
 };
 
+// A question asked of a lead before a restart (a fresh cortlandd, the
+// item file on disk), on a LeadRig. The test sets r.q.rig.ipc (wire).
+struct AskedRig {
+    LeadRig r;
+    QString root;
+    bool ready() {
+        if (!r.ready("")) return false;
+        root = r.q.root;
+        return true;
+    }
+    // A lead pane that waits for `go`, then sends `verb` for `id`.
+    QString lead(const QString& verb, const QString& id) {
+        return r.pane(QStringLiteral("d=%1; while [ ! -e $d/go ]; do sleep 0.1; done; "
+                                     "\"$CTL\" queue %2 %3 'Use the stack.' >$d/lead.out 2>&1; sleep 60")
+                          .arg(r.q.rig.dir.path(), verb, id));
+    }
+    void asked(const QString& id, const QString& leadPane, const QString& task = {}, const QString& workerId = {}) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Blocked;
+        it.reason = QStringLiteral("Should it merge phase 1?");
+        it.lead = leadPane;
+        it.leadAsked = QStringLiteral("2026-01-02T03:04:05.000Z");
+        it.task = task;
+        it.workerId = workerId;
+        queue::saveItem(r.q.qdir, it);
+    }
+};
+
 // A window's risky change alarm, on a HeadlessChecksRig's cortlandd.
 struct RiskWindow {
     DaemonControlClient client;
@@ -5273,6 +5303,86 @@ private slots:
             QVERIFY2(!r.q.rig.read(QStringLiteral("lead-got")).contains("kind=\"question\""),
                      r.q.rig.read(QStringLiteral("lead-got")).constData());
         }
+    }
+
+    // After a restart (a fresh cortlandd, the item files on disk): a
+    // question asked of a lead before it. The lead answers or escalates
+    // before any queue action has loaded the repository; one whose lead's
+    // pane is gone is yours, one whose lead is open still waits on it.
+    void queueLeadAnswersRightAfterARestart() {
+        AskedRig a;
+        wire(a.r.q.rig);
+        if (!QFileInfo(a.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QVERIFY(a.ready());
+        const QString lead = a.lead(QStringLiteral("answer"), QStringLiteral("qrsta"));
+        const QString worker = a.r.pane(QStringLiteral("sleep 60"));
+        QVERIFY(!lead.isEmpty() && !worker.isEmpty());
+        // Its task, as a takeover hands it over (after the panes, so no pane
+        // spawn has loaded the queue from it).
+        taskboard::Task t;
+        t.id = QStringLiteral("trsta");
+        t.title = QStringLiteral("Queue qrsta");
+        t.leadPane = QStringLiteral("queue:") + a.root;
+        t.queueItem = QStringLiteral("qrsta");
+        t.file = a.r.q.rig.dir.filePath(QStringLiteral("trsta.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("trsta.1");
+        w.paneId = worker;
+        w.status = QStringLiteral("waiting on lead");
+        t.workers << w;
+        QMetaObject::invokeMethod(a.r.q.rig.daemon->server, [&] { a.r.q.rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        a.asked(QStringLiteral("qrsta"), lead, t.id, w.id);
+        a.r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!a.r.q.rig.read(QStringLiteral("lead.out")).isEmpty(), 10000);
+        QVERIFY2(a.r.q.rig.read(QStringLiteral("lead.out")).contains("\"answered\": true"),
+                 a.r.q.rig.read(QStringLiteral("lead.out")).constData());
+        // (It reaches the worker and runs the item again as in
+        // queueQuestionGoesToTheLeadFirst.)
+        const QJsonArray answers = a.r.show(QStringLiteral("qrsta")).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("text")).toString(), QStringLiteral("Use the stack."));
+    }
+
+    void queueLeadEscalatesRightAfterARestart() {
+        AskedRig a;
+        wire(a.r.q.rig);
+        if (!QFileInfo(a.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QVERIFY(a.ready());
+        // No task names its queue: found from the lead's own repository.
+        const QString lead = a.lead(QStringLiteral("escalate"), QStringLiteral("qrstb"));
+        QVERIFY(!lead.isEmpty());
+        a.asked(QStringLiteral("qrstb"), lead);
+        // A stranger's pane still can't.
+        a.r.pane(QStringLiteral("d=%1; \"$CTL\" queue escalate qrstb 'Stranger.' >$d/stranger.out 2>&1; sleep 60")
+                     .arg(a.r.q.rig.dir.path()));
+        QTRY_VERIFY2_WITH_TIMEOUT(a.r.q.rig.read(QStringLiteral("stranger.out")).contains("Only qrstb's lead"),
+                                  a.r.q.rig.read(QStringLiteral("stranger.out")).constData(), 5000);
+        QVERIFY(!a.r.item(QStringLiteral("qrstb"))->leadAsked.isEmpty());
+        a.r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY2_WITH_TIMEOUT(a.r.item(QStringLiteral("qrstb"))->leadAsked.isEmpty(),
+                                  a.r.q.rig.read(QStringLiteral("lead.out")).constData(), 10000);
+        QCOMPARE(a.r.item(QStringLiteral("qrstb"))->leadNote, QStringLiteral("The lead escalated: Use the stack."));
+        QTRY_VERIFY_WITH_TIMEOUT(a.r.needsYou(QStringLiteral("qrstb")), 5000);
+    }
+
+    void queueLeadGoneAtARestartIsYours() {
+        AskedRig a;
+        wire(a.r.q.rig);
+        QVERIFY(a.ready());
+        const QString open = a.r.pane(QStringLiteral("sleep 60"));
+        QVERIFY(!open.isEmpty());
+        a.asked(QStringLiteral("qrstc"), QUuid::createUuid().toString(QUuid::WithoutBraces));  // its pane is gone
+        a.asked(QStringLiteral("qrstd"), open);
+        QVERIFY(a.r.q.status().contains(QStringLiteral("running")));  // the first queue action
+        QTRY_VERIFY_WITH_TIMEOUT(a.r.item(QStringLiteral("qrstc"))->leadAsked.isEmpty(), 5000);
+        const queue::Item it = *a.r.item(QStringLiteral("qrstc"));
+        QCOMPARE(it.state, queue::State::Blocked);
+        QCOMPARE(it.leadNote, QStringLiteral("The lead stopped: Cortland restarted before it answered"));
+        QTRY_VERIFY_WITH_TIMEOUT(a.r.needsYou(QStringLiteral("qrstc")), 5000);
+        QVERIFY(!a.r.item(QStringLiteral("qrstd"))->leadAsked.isEmpty());
+        QVERIFY(!a.r.needsYou(QStringLiteral("qrstd")));
     }
 
     void queueReviewFromBeforeARestartIsYours() {

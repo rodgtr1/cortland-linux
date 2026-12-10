@@ -1732,6 +1732,7 @@ void DaemonServer::reloadOpenTasksFromSessions() {
         }
     }
     if (added) pushTasksState();
+    queueLoadTaskRoots();
 }
 
 } // namespace cortlandd

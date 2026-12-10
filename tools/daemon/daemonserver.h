@@ -513,7 +513,11 @@ private:
     // Reviews started before this cortlandd whose reviewer is gone become
     // the person's ("the reviewer stopped: Cortland restarted"). Once per
     // repository, from queueWatch.
+    // Also a question asked of a lead before it, whose lead's pane is gone.
     void queueRecoverReviews(const QString& root);
+    // After a restart: the queues open queue tasks name are loaded, so
+    // their timeouts and lead_timeout run before any queue action.
+    void queueLoadTaskRoots();
     void queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane);
     // Records `verdict` (and its whole text) on the item, in its reviews
     // file and its task, closes the reviewer's pane, and acts on it.
@@ -537,6 +541,9 @@ private:
                            const QString& by, const QString& text = {});
     // queue_answer and queue_escalate, from the item's lead's pane only.
     void queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane);
+    // The rest, once the item and its repository are found (and loaded).
+    void queueLeadReplyIn(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
+                          const QString& root, queue::Item item);
     // The item's worker's pane, if it's open.
     QString queueWorkerPane(const queue::Item& item) const;
     QHash<QString, QueueRunner> m_queues;

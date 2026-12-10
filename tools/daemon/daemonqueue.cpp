@@ -1101,6 +1101,26 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
                                          "yourself, or send it back for a fresh review."),
                           QStringLiteral("Cortland"), why);
     }
+    // A question asked of a lead before this cortlandd, whose pane is gone:
+    // yours. (One whose lead is still open waits on lead_timeout.)
+    for (queue::Item& it : queue::loadItems(qdir)) {
+        if (it.state != queue::State::Blocked || it.leadAsked.isEmpty()) continue;
+        const QDateTime asked = QDateTime::fromString(it.leadAsked, Qt::ISODateWithMs);
+        if (asked.isValid() && asked.toMSecsSinceEpoch() >= m_queueSinceMs) continue;
+        const DaemonSession* lead = findSessionByPaneId(queue::leadOf(it));
+        if (lead && !lead->exited) continue;
+        queueLeadFallback(root, it, QStringLiteral("The lead stopped: Cortland restarted before it answered"),
+                          QStringLiteral("fallback"), QStringLiteral("Cortland"));
+    }
+}
+
+void DaemonServer::queueLoadTaskRoots() {
+    if (!m_config || !m_config->queueEnabled()) return;
+    QStringList roots;
+    for (const taskboard::Task& t : std::as_const(m_tasks))
+        if (const QString root = queueRootOf(t.leadPane); !t.done && !root.isEmpty() && !roots.contains(root)) roots << root;
+    for (const QString& root : roots)
+        if (!m_queues.contains(root) && QFileInfo(queue::queueDir(root)).isDir()) queueWatch(root);
 }
 
 void DaemonServer::queueFolderChanged(const QString& root) {
@@ -2397,20 +2417,46 @@ void DaemonServer::queueLeadReply(IpcConnection* conn, const QString& action, co
         return conn->reply(qFail(answer ? QStringLiteral("queue answer needs the answer for the worker")
                                         : QStringLiteral("queue escalate needs why it's the person's to decide")));
     if (text.size() > 20000) return conn->reply(qFail(QStringLiteral("Keep it under 20000 characters")));
-    // The item, in whichever queue it's in, led by the caller's pane.
-    QString root;
-    std::optional<queue::Item> item;
-    for (auto q = m_queues.cbegin(); q != m_queues.cend() && !item; ++q) {
-        auto it = queue::loadItem(queue::queueDir(q.key()), id);
-        if (it && !callerPane.isEmpty() && queue::leadOf(*it).compare(callerPane, Qt::CaseInsensitive) == 0) {
-            root = q.key();
-            item = it;
-        }
-    }
-    if (!item)
-        return conn->reply(qFail(QStringLiteral("Only %1's lead answers or escalates its questions, from its own pane "
-                                                "(the planning agent's pane that added it)")
-                                     .arg(id)));
+    // The item, in whichever queue it's in, led by the caller's pane: a
+    // queue this cortlandd has loaded, one an open queue task names, else
+    // the caller's own repository (right after a restart, nothing may have
+    // loaded it yet).
+    auto ledHere = [id, callerPane](const QString& root) -> std::optional<queue::Item> {
+        if (root.isEmpty() || callerPane.isEmpty()) return std::nullopt;
+        auto it = queue::loadItem(queue::queueDir(root), id);
+        if (it && queue::leadOf(*it).compare(callerPane, Qt::CaseInsensitive) == 0) return it;
+        return std::nullopt;
+    };
+    QStringList roots = m_queues.keys();
+    for (const taskboard::Task& t : std::as_const(m_tasks))
+        if (const QString root = queueRootOf(t.leadPane); !t.done && !root.isEmpty() && !roots.contains(root)) roots << root;
+    for (const QString& root : roots)
+        if (auto item = ledHere(root)) return queueLeadReplyIn(conn, action, id, text, root, *item);
+    const DaemonSession* caller = callerPane.isEmpty() ? nullptr : findSessionByPaneId(callerPane);
+    // A sandboxed pane's queue is its workspace's, as for every queue action.
+    const QString cwd = !caller || caller->exited ? QString()
+                        : conn->restricted()      ? caller->sandboxRoot()
+                                                  : caller->currentCwd();
+    auto refuse = [id](IpcConnection* c) {
+        c->reply(qFail(QStringLiteral("Only %1's lead answers or escalates its questions, from its own pane "
+                                      "(the planning agent's pane that added it)")
+                           .arg(id)));
+    };
+    if (!cwd.startsWith(QLatin1Char('/'))) return refuse(conn);
+    QPointer<IpcConnection> c(conn);
+    inBackground(this, [cwd] { return mainRoot(cwd); }, [this, c, action, id, text, refuse, ledHere](const QString& root) {
+        if (!c || c->closed()) return;
+        if (auto item = ledHere(root)) return queueLeadReplyIn(c, action, id, text, root, *item);
+        refuse(c);
+    });
+}
+
+void DaemonServer::queueLeadReplyIn(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
+                                    const QString& root, queue::Item found) {
+    const bool answer = action == QLatin1String("queue_answer");
+    // Its queue, loaded if it wasn't: watched, timed, and recovered.
+    if (!m_queues.contains(root)) queueWatch(root);
+    std::optional<queue::Item> item = std::move(found);
     if (item->state != queue::State::Blocked || queue::blockedKind(*item) != QLatin1String("question"))
         return conn->reply(qFail(QStringLiteral("%1 isn't waiting on a question (it's %2)").arg(id, queue::stateName(item->state))));
     if (item->leadAsked.isEmpty())
