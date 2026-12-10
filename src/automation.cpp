@@ -1398,8 +1398,11 @@ QJsonObject Automation::taskJson(const taskboard::Task& t) const {
         }
         workers << o;
     }
-    return {{"task", t.id}, {"title", t.title}, {"file", t.file}, {"done", t.done}, {"lead", t.leadPane},
-            {"workers", workers}};
+    QJsonObject out{{"task", t.id}, {"title", t.title}, {"file", t.file}, {"done", t.done}, {"lead", t.leadPane},
+                    {"workers", workers}};
+    if (!t.queueItem.isEmpty()) out["queue_item"] = t.queueItem;
+    if (const QString root = taskboard::queueRoot(t); !root.isEmpty()) out["queue_root"] = root;
+    return out;
 }
 
 QString Automation::closeBlocker(const taskboard::Worker& w) const {

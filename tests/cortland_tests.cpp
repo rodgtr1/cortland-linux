@@ -942,6 +942,41 @@ private slots:
         QVERIFY(taskboard::render(t).contains(QString(50000, 'x')));
     }
 
+    // A queue run's task carries its item as a field, kept in the file's
+    // trailer, so a renamed task still knows its item.
+    void queueTaskKeepsItsItemInTheTrailer() {
+        taskboard::Task t;
+        t.id = "tq7aa";
+        t.title = "Renamed by hand";
+        t.leadPane = "queue:/repo";
+        t.queueItem = "q2b3c";
+        t.file = "/repo/.cortland/tasks/tq7aa.md";
+        t.created = QDateTime::currentDateTimeUtc();
+        const auto back = taskboard::parse(taskboard::render(t));
+        QVERIFY(back);
+        QCOMPARE(back->queueItem, QStringLiteral("q2b3c"));
+        QCOMPARE(taskboard::queueRoot(*back), QStringLiteral("/repo"));
+        QCOMPARE(taskboard::fromJson(taskboard::toJson(t)).queueItem, QStringLiteral("q2b3c"));
+
+        // A file from before the field: it loads, with no item.
+        const QString old =
+            "# tq7aa · Queue q2b3c: old\n\n<!-- cortland-task:{\"createdMs\":1796920350668,\"done\":false,"
+            "\"file\":\"/repo/.cortland/tasks/tq7aa.md\",\"id\":\"tq7aa\",\"leadPane\":\"queue:/repo\",\"log\":[],"
+            "\"nextWorker\":1,\"request\":\"r\",\"summary\":\"\",\"title\":\"Queue q2b3c: old\",\"workers\":[]} -->\n";
+        const auto legacy = taskboard::parse(old);
+        QVERIFY(legacy);
+        QCOMPARE(legacy->id, QStringLiteral("tq7aa"));
+        QVERIFY(legacy->queueItem.isEmpty());
+        QCOMPARE(taskboard::queueRoot(*legacy), QStringLiteral("/repo"));
+
+        // Any other task: no item, no root, and no new key in its file.
+        taskboard::Task plain = t;
+        plain.leadPane = "71717171-7171-4717-8717-717171717001";
+        plain.queueItem.clear();
+        QVERIFY(taskboard::queueRoot(plain).isEmpty());
+        QVERIFY(!taskboard::toJson(plain).contains("queueItem"));
+    }
+
     void workerIdsResolveAndSignMessages() {
         const QString a = "0b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b", b = "1b6f3c1e-2d4a-4e8b-9f3a-5c7d1e2f3a4b";
         const QList<panenames::Pane> panes = {{a, "", "t1", "proj", ""}, {b, "reviewer", "t1", "proj", "tk3f9.2"}};

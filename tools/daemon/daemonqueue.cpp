@@ -1020,6 +1020,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             t.request = queue::taskRequest(planned, deps);
             t.title = QStringLiteral("Queue %1: %2").arg(item.id, item.title).left(80);
             t.leadPane = kLeadPrefix + root;
+            t.queueItem = item.id;  // clients read it, not the title
             t.created = QDateTime::currentDateTimeUtc();
             const QString dir = taskboard::tasksDir(root, root);
             QString error;

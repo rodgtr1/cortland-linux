@@ -189,6 +189,11 @@ QString brief(const Task& t, const Worker& w) {
     return out;
 }
 
+QString queueRoot(const Task& task) {
+    static const QString prefix = QStringLiteral("queue:");
+    return task.leadPane.startsWith(prefix) ? task.leadPane.mid(prefix.size()) : QString();
+}
+
 QJsonObject toJson(const Task& task) {
     QJsonArray workers;
     for (const Worker& w : task.workers) {
@@ -212,7 +217,7 @@ QJsonObject toJson(const Task& task) {
             {QStringLiteral("text"), e.text},
         });
     }
-    return {
+    QJsonObject out{
         {QStringLiteral("id"), task.id},
         {QStringLiteral("title"), task.title},
         {QStringLiteral("request"), task.request},
@@ -225,6 +230,9 @@ QJsonObject toJson(const Task& task) {
         {QStringLiteral("workers"), workers},
         {QStringLiteral("log"), log},
     };
+    // Only on a queue run's task, so other task files stay as they were.
+    if (!task.queueItem.isEmpty()) out[QStringLiteral("queueItem")] = task.queueItem;
+    return out;
 }
 
 Task fromJson(const QJsonObject& obj) {
@@ -233,6 +241,7 @@ Task fromJson(const QJsonObject& obj) {
     t.title = obj.value(QStringLiteral("title")).toString();
     t.request = obj.value(QStringLiteral("request")).toString();
     t.leadPane = obj.value(QStringLiteral("leadPane")).toString();
+    t.queueItem = obj.value(QStringLiteral("queueItem")).toString();  // absent in older files
     t.file = obj.value(QStringLiteral("file")).toString();
     const qint64 createdMs = qint64(obj.value(QStringLiteral("createdMs")).toInteger(0));
     t.created = createdMs > 0 ? QDateTime::fromMSecsSinceEpoch(createdMs, QTimeZone::utc())

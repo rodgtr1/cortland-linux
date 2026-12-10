@@ -37,7 +37,8 @@ struct Task {
     QString id;
     QString title;
     QString request;  // verbatim
-    QString leadPane;
+    QString leadPane;   // a pane id, or "queue:<root>" for a queue run's task
+    QString queueItem;  // the queue item a queue run's task is for ("q1a2b"), else empty
     QString file;
     QDateTime created;
     QList<Worker> workers;
@@ -86,6 +87,10 @@ bool atWork(const Worker& worker);
 
 // How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
 QString label(const Worker& worker);
+
+// The repository whose queue leads the task (its lead is "queue:<root>"), else
+// empty.
+QString queueRoot(const Task& task);
 
 // Serialization for daemon/window sync, task file persistence, and live takeover handoff.
 QJsonObject toJson(const Task& task);

@@ -4186,6 +4186,72 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // The runner's task for an item carries the item and its repository as
+    // fields (task_status's queue_item and queue_root, and the task file),
+    // so nothing has to read them from its title.
+    void queueTaskCarriesItsItemAndRoot() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+
+        DaemonControlClient win;
+        QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        // The window opens the queue's tab (its pane's session) and answers
+        // the rest.
+        std::vector<std::unique_ptr<DaemonPty>> panes;
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &win,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             if (req.value(QStringLiteral("action")).toString() == QLatin1String("new_tab")) {
+                                 auto pty = std::make_unique<DaemonPty>();
+                                 pty->setWindowToken(win.windowToken());
+                                 pty->setSpawnMetadata(
+                                     QJsonObject{{QStringLiteral("paneId"), req.value(QStringLiteral("queue_pane_id"))},
+                                                 {QStringLiteral("cwd"), rig.repo}});
+                                 pty->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                                            rig.repo, {}, 80, 24, 0, 0);
+                                 panes.push_back(std::move(pty));
+                             }
+                             win.sendForwardResponse(reqId, QJsonObject{{QStringLiteral("ok"), true}});
+                         });
+        auto cleanup = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString qdir = queue::queueDir(root);
+        queue::Item it;
+        it.id = QStringLiteral("qfab7");
+        it.title = QStringLiteral("field me");
+        it.state = queue::State::Ready;
+        QString error;
+        QVERIFY(QDir().mkpath(qdir));
+        QVERIFY2(queue::saveItem(qdir, it, &error), qPrintable(error));
+
+        const QJsonObject started = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_start")},
+                                             {QStringLiteral("cwd"), root}});
+        QVERIFY2(started.value(QStringLiteral("ok")).toBool(), qPrintable(started.value(QStringLiteral("error")).toString()));
+
+        auto taskId = [&] {
+            const auto item = queue::loadItem(qdir, it.id);
+            return item ? item->task : QString();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!taskId().isEmpty(), 15000);
+
+        const QJsonObject shown = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                           {QStringLiteral("task"), taskId()}});
+        QVERIFY2(shown.value(QStringLiteral("ok")).toBool(), qPrintable(shown.value(QStringLiteral("error")).toString()));
+        const QJsonObject task = shown.value(QStringLiteral("result")).toObject();
+        QCOMPARE(task.value(QStringLiteral("queue_item")).toString(), it.id);
+        QCOMPARE(task.value(QStringLiteral("queue_root")).toString(), root);
+
+        // In its file too, for a daemon that loads it after a restart.
+        QFile f(task.value(QStringLiteral("file")).toString());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const auto parsed = taskboard::parse(QString::fromUtf8(f.readAll()));
+        QVERIFY(parsed);
+        QCOMPARE(parsed->queueItem, it.id);
+    }
+
     // No window at any point: a task's worker breaks the check, reports, is
     // told, fixes it, and the checks pass. They wait for its report.
     void headlessWorkerFixesItsFailingCheck() {

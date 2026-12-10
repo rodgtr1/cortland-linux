@@ -306,7 +306,7 @@ QJsonObject DaemonServer::taskJson(const taskboard::Task& t) const {
         }
         workers.append(o);
     }
-    return {
+    QJsonObject out{
         {QStringLiteral("task"), t.id},
         {QStringLiteral("title"), t.title},
         {QStringLiteral("file"), t.file},
@@ -314,6 +314,10 @@ QJsonObject DaemonServer::taskJson(const taskboard::Task& t) const {
         {QStringLiteral("lead"), t.leadPane},
         {QStringLiteral("workers"), workers},
     };
+    // A queue run's task: its item and repository, so nothing parses the title.
+    if (!t.queueItem.isEmpty()) out[QStringLiteral("queue_item")] = t.queueItem;
+    if (const QString root = taskboard::queueRoot(t); !root.isEmpty()) out[QStringLiteral("queue_root")] = root;
+    return out;
 }
 
 QString DaemonServer::closeBlocker(const taskboard::Worker& w) const {
