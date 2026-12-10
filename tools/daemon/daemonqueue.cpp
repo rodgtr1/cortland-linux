@@ -233,6 +233,11 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     } else {
         dir = r.value(QStringLiteral("cwd")).toString();
         if (dir.isEmpty() && callerSession) dir = callerSession->currentCwd();
+        // The panel names the focused pane: a queue worker's is its queue's,
+        // even once Accept has removed the worktree it sits in.
+        if (const taskboard::Task* t = taskOfWorkerConst(r.value(QStringLiteral("pane_id")).toString());
+            t && isQueueLead(t->leadPane))
+            dir = queueRootOf(t->leadPane);
     }
     if (!dir.startsWith(QLatin1Char('/')) || !QFileInfo(dir).isDir()) {
         conn->reply(qFail(QStringLiteral("Invalid arguments for command: %1 (cwd: an absolute directory in the "
@@ -1111,10 +1116,22 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
         if (const taskboard::Worker* w = t.worker(run.workerId)) {
             if (DaemonSession* s = findSessionByPaneId(w->paneId); s && !s->exited) {
                 if (DaemonClient* win = windowForSession(s)) {
+                    // close_tab: a worker left alone in its tab (the queue's
+                    // shell closed) goes with its tab; the window otherwise
+                    // won't close a tab's last pane.
+                    const QString pane = w->paneId;
                     forwardToWindow(nullptr,
                                     {{QStringLiteral("action"), QStringLiteral("pane_close")},
-                                     {QStringLiteral("pane_id"), w->paneId}},
-                                    QString(), [](const QJsonObject&) {}, win);
+                                     {QStringLiteral("pane_id"), pane},
+                                     {QStringLiteral("close_tab"), true}},
+                                    QString(),
+                                    [pane](const QJsonObject& resp) {
+                                        if (!resp.value(QStringLiteral("ok")).toBool())
+                                            qWarning("cortlandd: queue: couldn't close worker pane %s: %s",
+                                                     qPrintable(pane),
+                                                     qPrintable(resp.value(QStringLiteral("error")).toString()));
+                                    },
+                                    win);
                 } else {
                     destroySession(s->id, true);
                 }

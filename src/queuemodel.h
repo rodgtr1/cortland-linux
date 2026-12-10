@@ -42,6 +42,9 @@ class QueueModel : public QObject {
     Q_OBJECT
     // Any directory in the repository (a worktree's is its main checkout's queue).
     Q_PROPERTY(QString directory READ directory WRITE setDirectory NOTIFY directoryChanged)
+    // The focused pane, if any: a queue worker's pane shows its queue, even
+    // after Accept removed the worktree it sits in.
+    Q_PROPERTY(QString paneId READ paneId WRITE setPaneId NOTIFY paneIdChanged)
     // Shown: refreshes only while true.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(QString root READ root NOTIFY changed)
@@ -66,6 +69,8 @@ public:
 
     QString directory() const { return m_directory; }
     void setDirectory(const QString& dir);
+    QString paneId() const { return m_paneId; }
+    void setPaneId(const QString& id);
     bool active() const { return m_active; }
     void setActive(bool on);
     QString root() const { return m_root; }
@@ -98,6 +103,7 @@ public:
 
 signals:
     void directoryChanged();
+    void paneIdChanged();
     void activeChanged();
     void changed();
     void loadingChanged();
@@ -107,8 +113,12 @@ private:
     void scheduleRefresh();
     void finish(const QJsonObject& list, const QJsonObject& status, int generation);
     void call(const QJsonObject& request, const QJSValue& callback);
+    // The directory to ask about: `directory`, or the last root shown when
+    // that folder is gone (a worktree Accept removed).
+    QString askDirectory() const;
 
     QString m_directory;
+    QString m_paneId;
     bool m_active = false;
     bool m_dirty = true;
     bool m_loaded = false;

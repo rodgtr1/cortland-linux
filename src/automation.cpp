@@ -61,7 +61,7 @@ bool typesValid(const QJsonObject& r) {
                                         "type", "telemetry", "url", "name", "task", "role", "part",
                                         "done_when", "exec", "log_path", "agent", "remember"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
-                                      "raise", "accepted", "wait", "sandbox_trust"};
+                                      "raise", "accepted", "wait", "sandbox_trust", "close_tab"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -2219,7 +2219,10 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
     if (action == "pane_close") {
         if (!isUuid(paneId)) return invalid();
         TerminalView* v = pane(paneId);
-        if (!v || tabPaneCount(v->tabId()) <= 1)
+        // close_tab (cortlandd, ending a queue item's run): a tab's last pane
+        // goes with its tab. Never from the sandbox socket.
+        const bool closeTab = !restricted && r.value("close_tab").toBool();
+        if (!v || (tabPaneCount(v->tabId()) <= 1 && !closeTab))
             return c->reply(fail("Pane not found or cannot close the last pane"));
         emit closeRequested(paneId);
         return c->reply(ok());

@@ -55,6 +55,19 @@ void QueueModel::setDirectory(const QString& dir) {
     scheduleRefresh();
 }
 
+void QueueModel::setPaneId(const QString& id) {
+    if (id == m_paneId) return;
+    m_paneId = id;
+    emit paneIdChanged();
+    m_dirty = true;
+    scheduleRefresh();
+}
+
+QString QueueModel::askDirectory() const {
+    if (!m_root.isEmpty() && !QFileInfo(m_directory).isDir()) return m_root;
+    return m_directory;
+}
+
 void QueueModel::setActive(bool on) {
     if (on == m_active) return;
     m_active = on;
@@ -98,7 +111,8 @@ void QueueModel::refresh() {
         emit loadingChanged();
         finish(results->first, results->second, generation);
     };
-    const QJsonObject cwd{{QStringLiteral("cwd"), m_directory}};
+    QJsonObject cwd{{QStringLiteral("cwd"), askDirectory()}};
+    if (!m_paneId.isEmpty()) cwd[QStringLiteral("pane_id")] = m_paneId;
     QJsonObject list = cwd, status = cwd;
     list[QStringLiteral("action")] = QStringLiteral("queue_list");
     status[QStringLiteral("action")] = QStringLiteral("queue_status");
@@ -118,6 +132,11 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status, int 
     if (!list.value(QStringLiteral("ok")).toBool()) {
         m_error = list.value(QStringLiteral("error")).toString();
         if (m_error.isEmpty()) m_error = tr("Cortland's daemon didn't answer.");
+        // The daemon's wording for a request it can't take ("Invalid
+        // arguments for command: queue_list (cwd: …)") is for scripts: here
+        // the folder asked about is gone or isn't one.
+        else if (m_error.startsWith(QLatin1String("Invalid arguments")))
+            m_error = tr("This pane's folder is gone. Focus a pane in a git repository to see its queue.");
         m_items = {};
         m_stacks = {};
         m_status.clear();

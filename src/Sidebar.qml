@@ -181,6 +181,7 @@ Rectangle {
         QueueView {
             id: queuePanel
             directory: !remoteHelper.isRemote ? sidebar.directory : ""
+            paneId: !remoteHelper.isRemote ? sidebar.paneId : ""
             shown: config.queueEnabled && sidebar.shown && sidebar.panel === "queue"
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onGoToPane: (paneId) => sidebar.activated(paneId)

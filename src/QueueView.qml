@@ -29,6 +29,8 @@ Rectangle {
 
     // Any directory in the repository.
     property string directory: ""
+    // The focused pane: a queue worker's shows its queue (QueueModel.paneId).
+    property string paneId: ""
     // On screen: the model only asks cortlandd while it is.
     property bool shown: true
     readonly property bool narrow: width < 620
@@ -48,6 +50,7 @@ Rectangle {
     QueueModel {
         id: qm
         directory: view.directory
+        paneId: view.paneId
         active: view.shown && config.queueEnabled && view.visible
     }
 

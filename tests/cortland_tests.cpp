@@ -31,6 +31,7 @@
 #include "agentstate.h"
 #include "approvals.h"
 #include "automation.h"
+#include "queuemodel.h"
 #include "daemonprotocol.h"
 #include "sessionrecall.h"
 #include "terminalview.h"
@@ -75,6 +76,7 @@
 class FakeQueueModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString directory MEMBER m_directory NOTIFY changed)
+    Q_PROPERTY(QString paneId MEMBER m_paneId NOTIFY changed)
     Q_PROPERTY(bool active MEMBER m_active NOTIFY changed)
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
@@ -117,6 +119,7 @@ signals:
 
 private:
     QString m_directory;
+    QString m_paneId;
     bool m_active = false;
 };
 
@@ -6581,6 +6584,105 @@ private slots:
         QFile::remove(b + "/.complete");
         QCOMPARE(portableruntime::stage(bundle, root, "0.1.3-bbb"), b);
         QVERIFY(QFileInfo::exists(b + "/.complete"));
+    }
+
+    // After Accept the panel keeps showing the queue: the focused worker's
+    // pane is left in a worktree Accept removed, so the panel asks with the
+    // last root it showed (and names the pane, whose queue cortlandd knows),
+    // and the daemon's wording for a folder that's gone never shows.
+    void queueModelOutlivesRemovedWorktree() {
+        QTemporaryDir dir;
+        const QString root = dir.path() + "/repo";
+        const QString worktree = dir.path() + "/repo.worktrees/queue-q1abc";
+        const QString pane = "4bdeee50-b73d-4274-a640-e9004d48c047";
+        QVERIFY(QDir().mkpath(root) && QDir().mkpath(worktree));
+        // cortlandd, as far as the panel sees it: a folder that's gone is
+        // "Invalid arguments" (daemonqueue.cpp), any other is the repo's.
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        QList<QJsonObject> asked;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray& line) {
+            const QJsonObject r = QJsonDocument::fromJson(line).object();
+            asked << r;
+            const QString action = r.value("action").toString();
+            if (!QFileInfo(r.value("cwd").toString()).isDir())
+                return c->reply({{"ok", false},
+                                 {"error", QString("Invalid arguments for command: %1 (cwd: an absolute directory in "
+                                                   "the repository)").arg(action)}});
+            if (action == "queue_list")
+                return c->reply({{"ok", true},
+                                 {"result", QJsonObject{{"root", root}, {"default_branch", "main"},
+                                                        {"items", QJsonArray{}}, {"stacks", QJsonArray{}}}}});
+            c->reply({{"ok", true}, {"result", QJsonObject{{"running", true}}}});
+        });
+        const QString savedSocket = QueueModel::socketPath();
+        QueueModel::setSocketPath(server.path());
+        auto restore = qScopeGuard([&] { QueueModel::setSocketPath(savedSocket); });
+
+        QueueModel model;
+        model.setActive(true);
+        model.setPaneId(pane);
+        model.setDirectory(worktree);
+        QTRY_COMPARE(model.root(), root);
+        QVERIFY(model.error().isEmpty());
+
+        // Accept removes the worktree; the worker's pane is still focused.
+        QVERIFY(QDir(worktree).removeRecursively());
+        asked.clear();
+        model.refresh();
+        QTRY_VERIFY(asked.size() == 2 && !model.loading());
+        for (const QJsonObject& r : asked) {
+            QCOMPARE(r.value("cwd").toString(), root);
+            QCOMPARE(r.value("pane_id").toString(), pane);
+        }
+        QCOMPARE(model.root(), root);
+        QVERIFY2(model.error().isEmpty(), qPrintable(model.error()));
+
+        // A panel that never showed a queue there: a plain message, not the daemon's.
+        QueueModel fresh;
+        fresh.setActive(true);
+        fresh.setDirectory(worktree);
+        QTRY_VERIFY(fresh.loaded() && !fresh.loading());
+        QVERIFY(!fresh.error().isEmpty());
+        QVERIFY2(!fresh.error().contains("Invalid arguments"), qPrintable(fresh.error()));
+    }
+
+    // Ending a queue item's run closes its worker's pane even when it's the
+    // last in its tab (the queue's shell was closed): cortlandd asks with
+    // close_tab, and the tab goes with it. Without, a last pane stays.
+    void paneCloseTakesLastPaneOnlyWithCloseTab() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        Automation automation;
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        const QString paneA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        TerminalView alone;
+        alone.setPaneId(paneA);
+        alone.setTabId("11111111-1111-1111-1111-111111111111");
+        automation.registerPane(&alone);
+        QSignalSpy closing(&automation, &Automation::closeRequested);
+        auto sendReq = [&](const QJsonObject& req) -> QJsonObject {
+            const int fd = connectTo(server.path());
+            if (fd < 0) return {};
+            const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+            if (::send(fd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL) != payload.size()) {
+                ::close(fd);
+                return {};
+            }
+            const QByteArray raw = drain(fd, 5000);
+            ::close(fd);
+            return QJsonDocument::fromJson(raw.trimmed()).object();
+        };
+
+        const QJsonObject refused = sendReq({{"action", "pane_close"}, {"pane_id", paneA}});
+        QVERIFY(!refused.value("ok").toBool());
+        QCOMPARE(closing.count(), 0);
+
+        const QJsonObject closed = sendReq({{"action", "pane_close"}, {"pane_id", paneA}, {"close_tab", true}});
+        QVERIFY2(closed.value("ok").toBool(), qPrintable(closed.value("error").toString()));
+        QCOMPARE(closing.count(), 1);
+        QCOMPARE(closing.first().at(0).toString(), paneA);
     }
 
     // The queue panel's controls take their own tap: one under another

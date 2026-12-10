@@ -47,6 +47,7 @@
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
+#include "queue.h"
 #include "taskboard.h"
 #include "turncoordinator.h"
 #include "verify.h"
@@ -4099,6 +4100,90 @@ private slots:
 
     static void wire(HeadlessChecksRig& rig) {
         rig.ipc = [&rig](const QJsonObject& r) { return sendIpcSync(rig.ctrl, r, 15000); };
+    }
+
+    // Accepting a queue item closes its worker's pane, and its tab when it's
+    // the tab's last (the queue's shell was closed): cortlandd asks the window
+    // with close_tab, which a window otherwise refuses for a last pane. And
+    // the panel, naming that pane once Accept removed its worktree, gets the
+    // queue's own list rather than "Invalid arguments".
+    void queueAcceptClosesWorkerPaneWithItsTab() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\n");
+        QVERIFY(rig.listen());
+
+        DaemonControlClient win;
+        QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        QList<QJsonObject> forwarded;
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &win,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             forwarded << req;
+                             win.sendForwardResponse(reqId, QJsonObject{{QStringLiteral("ok"), true}});
+                         });
+
+        // The worker's session, open in the window.
+        const QString workerPane = QStringLiteral("4bdeee50-b73d-4274-a640-e9004d48c047");
+        DaemonPty worker;
+        worker.setWindowToken(win.windowToken());
+        worker.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerPane}, {QStringLiteral("cwd"), rig.repo}});
+        QVERIFY2(worker.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, rig.repo,
+                              {}, 80, 24, 0, 0),
+                 qPrintable(worker.lastError()));
+
+        // Its task, led by the queue, and the item in review.
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        taskboard::Task t;
+        t.id = QStringLiteral("tqacc");
+        t.title = QStringLiteral("Queue qacce: accept me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqacc.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqacc.1");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("reported");
+        t.workers << w;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qacce");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.branch = QStringLiteral("queue/qacce-accept-me");
+        it.base = QStringLiteral("main");
+        it.worktree = rig.dir.filePath(QStringLiteral("repo.worktrees/gone"));
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        // The panel, focused on the worker whose folder is gone.
+        const QJsonObject listed = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                            {QStringLiteral("cwd"), it.worktree},
+                                            {QStringLiteral("pane_id"), workerPane}});
+        QVERIFY2(listed.value(QStringLiteral("ok")).toBool(), qPrintable(listed.value(QStringLiteral("error")).toString()));
+        QCOMPARE(QFileInfo(listed.value(QStringLiteral("result")).toObject().value(QStringLiteral("root")).toString())
+                     .canonicalFilePath(),
+                 root);
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        auto closeAsked = [&] {
+            for (const QJsonObject& r : forwarded)
+                if (r.value(QStringLiteral("action")).toString() == QLatin1String("pane_close") &&
+                    r.value(QStringLiteral("pane_id")).toString() == workerPane)
+                    return r;
+            return QJsonObject();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!closeAsked().isEmpty(), 5000);
+        QVERIFY(closeAsked().value(QStringLiteral("close_tab")).toBool());
+        DaemonPty::killAllSessions(rig.sock);
     }
 
     // No window at any point: a task's worker breaks the check, reports, is

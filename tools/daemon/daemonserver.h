@@ -225,6 +225,7 @@ public:
     QJsonObject riskForTest(const QString& sessionId) const;
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
+    void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
     void flushDirtyTasks();
