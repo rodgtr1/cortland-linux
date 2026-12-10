@@ -911,6 +911,70 @@ private slots:
                  QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
     }
 
+    // Commands that wait for the checkout's checks say so, and go back to
+    // running when they start; what's left pending when Cortland restarts
+    // (or the window running them goes) is not run, unproven.
+    void proofCommandsWaitAndAreAbandoned() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": "s", "parts": [
+                                    {"asked": "a", "kind": "command", "run": "make test"},
+                                    {"asked": "b", "kind": "command", "run": "make lint"},
+                                    {"asked": "c", "proof": "words"},
+                                    {"asked": "d", "kind": "screenshot", "steps": [{"open": "/"}, {"shot": "home"}]}]})",
+                              &p, &error),
+                 qPrintable(error));
+        QCOMPARE(proof::prepareCommands(&p, {}), (QStringList{"make test", "make lint"}));
+        QVERIFY(proof::setWaiting(&p, true));
+        QVERIFY(!proof::setWaiting(&p, true));  // already
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("waiting"));
+        QCOMPARE(p.parts[1].ran.state, QStringLiteral("waiting"));
+        QVERIFY(proof::pending(p.parts[0]));
+        QVERIFY(!proof::pending(p.parts[2]));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("waiting for the checks"));
+        QVERIFY(proof::cardText(p).contains("$ make test → waiting for the checks"));
+        QVariantList parts = proofcard::checklist(p);
+        QCOMPARE(parts[0].toMap().value("ranState").toString(), QStringLiteral("waiting"));
+        QVERIFY(!parts[0].toMap().value("proved").toBool());
+        // Kept so, and read back.
+        QCOMPARE(proof::stored(proof::toJson(p)).parts, p.parts);
+        // Results onto waiting parts too (they ended before they started).
+        proof::Proof ended = p;
+        proof::applyRan(&ended, {proof::Ran{"error", -1, 0, 60, {}, "its pane closed"},
+                                 proof::Ran{"error", -1, 0, 60, {}, "its pane closed"}});
+        QCOMPARE(ended.parts[1].ran.note, QStringLiteral("its pane closed"));
+        // They start.
+        QVERIFY(proof::setWaiting(&p, false));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("running"));
+
+        // A restart with one done, one running, and a screenshot part taking pictures.
+        proof::applyRan(&p, {proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QCOMPARE(p.parts[1].ran.state, QStringLiteral("running"));
+        p.parts[3].ran.state = QStringLiteral("running");
+        QVERIFY(proof::abandonRuns(&p));
+        QVERIFY(!proof::abandonRuns(&p));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("passed"));
+        QVERIFY(proof::proved(p.parts[0]));
+        for (int i : {1, 3}) {
+            QCOMPARE(p.parts[i].ran.state, QStringLiteral("error"));
+            QCOMPARE(p.parts[i].ran.note, QStringLiteral("Cortland restarted before it finished"));
+            QVERIFY(!proof::proved(p.parts[i]));
+        }
+        QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("not run: Cortland restarted before it finished"));
+        QCOMPARE(proof::ranText(p.parts[3]), QStringLiteral("no screenshots: Cortland restarted before it finished"));
+        QVERIFY(proof::proved(p.parts[2]));
+        // Another reason, when given.
+        proof::Proof gone;
+        gone.parts << proof::Part{"x", {}, "command", "true", {}, proof::Ran{"waiting", -1, 0, 60, {}, {}}};
+        QVERIFY(proof::abandonRuns(&gone, proof::windowGoneText()));
+        QCOMPARE(gone.parts[0].ran.note, proof::windowGoneText());
+
+        // A run's results go between processes whole.
+        const proof::Ran r{"failed", 2, 1234, 60, "boom\nbang", "a note", {proof::Shot{"home", "/tmp/x.png", true}}, 1};
+        QCOMPARE(proof::ranFromJson(proof::ranToJson(r)), r);
+    }
+
     // Output over the cap keeps its head and tail, at line ends, and says
     // how much was cut.
     void proofCommandOutputIsCapped() {

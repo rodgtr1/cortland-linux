@@ -654,8 +654,10 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     client->setWindowClient(true);
     client->setWindowToken(assignedToken);
-    if (WindowAttachment* w = findWindowByToken(assignedToken))
+    if (WindowAttachment* w = findWindowByToken(assignedToken)) {
         w->headlessChecks = obj.value(QStringLiteral("headlessChecks")).toBool(false);
+        w->proofRuns = obj.value(QStringLiteral("proofRuns")).toBool(false);
+    }
 
     // Seed sessionAutoApprove only when no other window was already attached (or
     // on takeover), so a joining window never overwrites daemon state passively.
@@ -942,6 +944,13 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
             m_explicitModeChange = false;
             pushApprovalModeEvent(win->label, /*force=*/true, client);
         }
+        return;
+    }
+
+    // A pane's proof commands it runs for us (proof_run) wait for its checks, or start.
+    if (kind == QLatin1String("proof_waiting")) {
+        proofWaiting(obj.value(QStringLiteral("paneId")).toString(), qint64(obj.value(QStringLiteral("atMs")).toInteger(0)),
+                     obj.value(QStringLiteral("waiting")).toBool());
         return;
     }
 

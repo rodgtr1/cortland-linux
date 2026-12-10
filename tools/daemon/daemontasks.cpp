@@ -357,12 +357,42 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
                         {QStringLiteral("proof"), m_paneProofs.value(caller)}});
     }
     const qint64 at = p.at.toMSecsSinceEpoch();
-    if (!commands.isEmpty()) {
-        initChecks();
-        m_verify->runProofCommands(caller, root, commands, config.commandTimeout,
-                                   [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
-                                       if (guard) proofRan(caller, at, results);
-                                   });
+    if (!commands.isEmpty()) initChecks();
+    if (DaemonClient* window = commands.isEmpty() ? nullptr : proofWindow(s)) {
+        // Results come back as the answer; a window that goes first leaves
+        // them not run, so nothing stays "running".
+        const QJsonObject run{{QStringLiteral("action"), QStringLiteral("proof_run")},
+                              {QStringLiteral("pane_id"), caller},
+                              {QStringLiteral("commands"), QJsonArray::fromStringList(commands)},
+                              {QStringLiteral("timeout"), config.commandTimeout},
+                              {QStringLiteral("atMs"), at}};
+        const qsizetype n = commands.size();
+        forwardToWindow(
+            nullptr, run, caller,
+            [this, guard = QPointer<DaemonServer>(this), caller, at, n](const QJsonObject& resp) {
+                if (!guard) return;
+                QList<proof::Ran> results;
+                if (resp.value(QStringLiteral("ok")).toBool())
+                    for (const QJsonValue& v :
+                         resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray())
+                        results << proof::ranFromJson(v.toObject());
+                if (results.size() != n) {
+                    results.clear();
+                    for (qsizetype i = 0; i < n; ++i)
+                        results << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, proof::windowGoneText()};
+                }
+                proofRan(caller, at, results);
+            },
+            window);
+    } else if (!commands.isEmpty()) {
+        m_verify->runProofCommands(
+            caller, root, commands, config.commandTimeout,
+            [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
+                if (guard) proofRan(caller, at, results);
+            },
+            [this, guard = QPointer<DaemonServer>(this), caller, at](bool waiting) {
+                if (guard) proofWaiting(caller, at, waiting);
+            });
     }
     if (!shots.isEmpty()) {
         initChecks();
@@ -392,6 +422,49 @@ void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proo
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
                     {QStringLiteral("paneId"), caller},
                     {QStringLiteral("proof"), *stored}});
+}
+
+void DaemonServer::proofWaiting(const QString& caller, qint64 atMs, bool waiting) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    if (!stored || qint64(stored->value(QStringLiteral("atMs")).toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    if (!proof::setWaiting(&p, waiting)) return;
+    *stored = proof::toJson(p);
+    if (t) {
+        markTaskDirty(*t);
+        return;
+    }
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                    {QStringLiteral("paneId"), caller},
+                    {QStringLiteral("proof"), *stored}});
+}
+
+DaemonClient* DaemonServer::proofWindow(const DaemonSession* s) const {
+    if (!s || s->exited || ownsChecks(s)) return nullptr;
+    DaemonClient* client = windowForSession(s, false);
+    if (!client) return nullptr;
+    for (const WindowAttachment& w : m_windows)
+        if (w.client == client) return !w.remote && w.proofRuns ? client : nullptr;
+    return nullptr;
+}
+
+bool DaemonServer::abandonProofRuns(taskboard::Task& t) {
+    bool changed = false;
+    for (taskboard::Worker& w : t.workers) {
+        if (w.proof.isEmpty()) continue;
+        if (m_verify && !w.paneId.isEmpty() && m_verify->runningProof(w.paneId)) continue;
+        proof::Proof p = proof::stored(w.proof);
+        if (!proof::abandonRuns(&p)) continue;
+        w.proof = proof::toJson(p);
+        changed = true;
+    }
+    if (changed) {
+        m_dirtyTasks.insert(t.id);
+        if (!m_taskSaveTimer.isActive()) m_taskSaveTimer.start();
+    }
+    return changed;
 }
 
 void DaemonServer::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
@@ -1692,8 +1765,10 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
     const bool loadTasks = !onlyIfEmpty || m_tasks.isEmpty();
     if (loadTasks && state.value(QStringLiteral("tasks")).isArray()) {
         for (const QJsonValue& v : state.value(QStringLiteral("tasks")).toArray()) {
-            const taskboard::Task t = taskboard::fromJson(v.toObject());
-            if (!t.id.isEmpty()) m_tasks.insert(t.id, t);
+            taskboard::Task t = taskboard::fromJson(v.toObject());
+            if (t.id.isEmpty()) continue;
+            abandonProofRuns(t);
+            m_tasks.insert(t.id, t);
         }
     }
     if ((!onlyIfEmpty || m_parentOf.isEmpty()) && state.value(QStringLiteral("parentOf")).isObject()) {
@@ -1808,7 +1883,9 @@ void DaemonServer::reloadOpenTasksFromSessions() {
                                .arg(t.id, dir));
                 continue;
             }
-            m_tasks.insert(t.id, t);
+            taskboard::Task loaded = t;
+            abandonProofRuns(loaded);
+            m_tasks.insert(t.id, loaded);
             for (const taskboard::Worker& w : t.workers) {
                 if (!w.paneId.isEmpty() && !t.leadPane.isEmpty()) m_parentOf.insert(w.paneId, t.leadPane);
             }

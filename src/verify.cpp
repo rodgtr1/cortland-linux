@@ -560,6 +560,8 @@ struct VerifyModel::ProofRun {
     int timeoutSeconds = proof::kDefaultCommandTimeout;
     QList<proof::Ran> results;
     ProofDone done;
+    ProofWaiting waiting;
+    bool held = false;  // waiting for the checkout's checks
     std::unique_ptr<Job> job;
 };
 
@@ -1111,6 +1113,7 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
 void VerifyModel::cancel(Root& r) {
     if (!r.run) return;
     r.run.reset();
+    checksEnded(r.root);
     for (CheckResult& c : r.checks)
         if (c.state == State::Queued || c.state == State::Running) c.state = State::Cancelled;
     r.status = r.checks.isEmpty() ? "idle" : "done";
@@ -1121,6 +1124,9 @@ void VerifyModel::startNext(const QString& root) {
     if (!r || !r->run) return;
     Run* run = r->run.get();
     if (run->job || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
+    // A proof run is going here: they'd share the build output. It starts
+    // these when it ends (proofRunEnded).
+    if (run->index < 0 && proofRunGoing(root)) return;
     if (run->index < 0) {
         // Commands run from here: what passed before may not hold any more,
         // and verify without --wait has its answer.
@@ -1210,9 +1216,9 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
 // --- a proof's commands -------------------------------------------------------------
 
 void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
-                                   int timeoutSeconds, ProofDone done) {
+                                   int timeoutSeconds, ProofDone done, ProofWaiting waiting) {
     // A newer proof from the pane replaces what its last one ran.
-    m_proofRuns.remove(paneId);
+    if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
     auto unable = [&](const QString& why) {
         QList<proof::Ran> out;
         for (qsizetype i = 0; i < commands.size(); ++i) out << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, why};
@@ -1232,16 +1238,62 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
     run->commands = commands;
     run->timeoutSeconds = std::max(1, timeoutSeconds);
     run->done = std::move(done);
+    run->waiting = std::move(waiting);
     m_proofRuns.insert(paneId, run);
+    if (checksRunning(run->root)) {
+        // checksEnded starts it.
+        run->held = true;
+        if (run->waiting) QTimer::singleShot(0, this, [cb = run->waiting] { cb(true); });
+        return;
+    }
     startProofCommand(paneId);
+}
+
+bool VerifyModel::proofWaiting(const QString& paneId) const {
+    const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+    return run && run->held;
+}
+
+bool VerifyModel::checksRunning(const QString& root) const {
+    const Root* r = m_roots.value(root);
+    return r && r->run;
+}
+
+bool VerifyModel::proofRunGoing(const QString& root) const {
+    for (const std::shared_ptr<ProofRun>& run : m_proofRuns)
+        if (run->root == root && !run->held) return true;
+    return false;
+}
+
+void VerifyModel::checksEnded(const QString& root) {
+    QTimer::singleShot(0, this, [this, root] {
+        if (checksRunning(root)) return;  // another run started meanwhile
+        QStringList panes;
+        for (auto it = m_proofRuns.cbegin(); it != m_proofRuns.cend(); ++it)
+            if (it.value()->root == root && it.value()->held) panes << it.key();
+        for (const QString& paneId : std::as_const(panes)) {
+            const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+            if (!run || !run->held) continue;
+            run->held = false;
+            if (run->waiting) run->waiting(false);
+            startProofCommand(paneId);
+        }
+    });
+}
+
+void VerifyModel::proofRunEnded(const QString& root) {
+    QTimer::singleShot(0, this, [this, root] {
+        if (!proofRunGoing(root)) startNext(root);
+    });
 }
 
 void VerifyModel::startProofCommand(const QString& paneId) {
     const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
-    if (!run || run->job) return;
+    if (!run || run->job || run->held) return;
     const int index = int(run->results.size());
     if (index >= run->commands.size()) {
         m_proofRuns.remove(paneId);
+        proofRunEnded(run->root);
         if (run->done) run->done(run->results);
         return;
     }
@@ -1272,6 +1324,7 @@ void VerifyModel::endProofRun(const QString& paneId, const QString& why) {
     const std::shared_ptr<ProofRun> run = m_proofRuns.take(paneId);
     if (!run) return;
     run->job.reset();
+    proofRunEnded(run->root);
     while (run->results.size() < run->commands.size())
         run->results << proof::Ran{QStringLiteral("error"), -1, 0, run->timeoutSeconds, {}, why};
     if (run->done) run->done(run->results);
@@ -1495,6 +1548,7 @@ void VerifyModel::complete(Root& r) {
     const QString tree = r.run ? r.run->tree : QString();
     const QList<Command> commands = r.run ? r.run->commands : QList<Command>{};
     r.run.reset();
+    checksEnded(r.root);
     r.ranSeq = seq;
     r.finishedMs = QDateTime::currentMSecsSinceEpoch();
     r.status = "done";

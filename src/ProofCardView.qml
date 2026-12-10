@@ -208,7 +208,7 @@ Rectangle {
                         border.color: modelData.proved || pending ? appTheme.surface0 : Qt.alpha(appTheme.error, 0.6)
                         readonly property bool command: (modelData.run || "").length > 0
                         readonly property bool shooting: (modelData.steps || []).length > 0
-                        readonly property bool pending: (command || shooting) && modelData.ranState === "running"
+                        readonly property bool pending: (command || shooting) && (modelData.ranState === "running" || modelData.ranState === "waiting")
                         Text {
                             id: mark
                             x: 12
@@ -305,6 +305,7 @@ Rectangle {
                                     objectName: "commandStatus"
                                     width: parent.width
                                     text: partRow.modelData.ranState === "passed" ? qsTr("Passed · %1").arg(partRow.modelData.status)
+                                        : partRow.modelData.ranState === "waiting" ? qsTr("Waiting for the checks")
                                         : partRow.pending ? qsTr("Running…")
                                         : partRow.modelData.ranState === "failed" || partRow.modelData.ranState === "timedOut"
                                           ? qsTr("Failed · %1").arg(partRow.modelData.status)

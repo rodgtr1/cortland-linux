@@ -352,10 +352,19 @@ public:
     // "error" ones, with `note` saying why, when they can't run here. A newer
     // call for the same pane stops this one, and `done` isn't called for it;
     // a pane closing or stopAll ends it with "error".
+    // A proof run and the checks never run at once in one checkout (they
+    // share its build output): a run that comes while that checkout's checks
+    // run waits, and starts when they finish (passed, failed or stopped);
+    // `waiting` gets true then, and false as its commands start. Checks that
+    // start while a run is going wait for it the same way. Other checkouts
+    // aren't held up.
     using ProofDone = std::function<void(const QList<proof::Ran>& results)>;
+    using ProofWaiting = std::function<void(bool waiting)>;
     void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
-                          int timeoutSeconds, ProofDone done);
+                          int timeoutSeconds, ProofDone done, ProofWaiting waiting = {});
+    // Running or waiting.
     bool runningProof(const QString& paneId) const { return m_proofRuns.contains(paneId); }
+    bool proofWaiting(const QString& paneId) const;
 
     // A proof's screenshot parts (proof.h: a "screenshot" part's `steps`),
     // through proofsite::Shoot: the repository's `[proof] serve` starts in
@@ -421,6 +430,14 @@ private:
     // checkout; plain sh otherwise. False, with `error`, when it can't run.
     bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error) const;
     void startProofCommand(const QString& paneId);
+    // Whether `root`'s checks have a run (started or queued), or a proof run
+    // there is going (not waiting).
+    bool checksRunning(const QString& root) const;
+    bool proofRunGoing(const QString& root) const;
+    // After `root`'s checks or a proof run there ended: what waited for it
+    // starts, later in the event loop (a new run may start first).
+    void checksEnded(const QString& root);
+    void proofRunEnded(const QString& root);
     struct ShotRun;
     // How `[proof] serve` starts for a pane: false, with `error`, when it can't.
     bool serveOptions(const QString& paneId, const QString& root, const proof::Config& config,

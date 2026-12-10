@@ -2808,6 +2808,98 @@ private slots:
         leadPty.closeSession();
     }
 
+    // cortlandd restarted while a worker's proof commands ran (or waited for
+    // the checks): nothing will finish them, so the new one marks them not
+    // run, unproven, instead of leaving them "running" for good. Parts that
+    // finished keep what came of them.
+    void proofLeftRunningIsMarkedNotRunAfterARestart() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-proof-restart-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+
+        const QString leadUuid = QStringLiteral("77777777-7777-4777-8777-777777777101");
+        const QString workerUuid = QStringLiteral("77777777-7777-4777-8777-777777777102");
+        proof::Proof sent;
+        sent.summary = QStringLiteral("Builds");
+        sent.at = QDateTime::currentDateTimeUtc();
+        auto command = [](const QString& run, const QString& state) {
+            proof::Part part{QStringLiteral("it works"), QString(), QStringLiteral("command"), run, {}, {}};
+            part.ran.state = state;
+            if (state == QLatin1String("passed")) part.ran.exitCode = 0;
+            return part;
+        };
+        sent.parts << command(QStringLiteral("true"), QStringLiteral("passed"))
+                   << command(QStringLiteral("make test"), QStringLiteral("running"))
+                   << command(QStringLiteral("make lint"), QStringLiteral("waiting"));
+        const QString tasksFolder = taskboard::tasksDir({}, dir.path());
+        taskboard::Task persisted;
+        persisted.id = QStringLiteral("tp7rs");
+        persisted.title = QStringLiteral("proof across a restart");
+        persisted.request = QStringLiteral("prove it");
+        persisted.leadPane = leadUuid;
+        persisted.file = QDir(tasksFolder).filePath(QStringLiteral("tp7rs.md"));
+        persisted.created = QDateTime::currentDateTimeUtc();
+        persisted.workers << taskboard::Worker{QStringLiteral("tp7rs.1"), workerUuid, QStringLiteral("impl"),
+                                               QStringLiteral("implement it"), QStringLiteral("tests pass"),
+                                               QStringLiteral("worker"), QStringLiteral("working")};
+        persisted.workers[0].proof = proof::toJson(sent);
+        persisted.nextWorker = 2;
+        QString writeErr;
+        QVERIFY2(taskboard::createNew(persisted.file, taskboard::render(persisted), &writeErr), qPrintable(writeErr));
+
+        // A new cortlandd, with the task's panes still there.
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock);
+        QVERIFY(server.listen());
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty leadPty;
+        leadPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), leadUuid}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(leadPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 15")},
+                               dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(leadPty.lastError()));
+        DaemonPty workerPty;
+        workerPty.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerUuid}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(workerPty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 15")},
+                                 dir.path(), {}, 80, 24, 0, 0),
+                 qPrintable(workerPty.lastError()));
+
+        auto check = [&](const QJsonObject& stored) {
+            const proof::Proof p = proof::stored(stored);
+            QCOMPARE(p.parts.size(), 3);
+            QCOMPARE(p.parts[0].ran.state, QStringLiteral("passed"));
+            QVERIFY(proof::proved(p.parts[0]));
+            for (int i : {1, 2}) {
+                QCOMPARE(p.parts[i].ran.state, QStringLiteral("error"));
+                QCOMPARE(p.parts[i].ran.note, QStringLiteral("Cortland restarted before it finished"));
+                QVERIFY(!proof::proved(p.parts[i]));
+                QCOMPARE(proof::ranText(p.parts[i]), QStringLiteral("not run: Cortland restarted before it finished"));
+            }
+        };
+        // What a window sees.
+        DaemonControlClient win;
+        QVERIFY2(win.attach(sock, ctrlSock, false, 2000), qPrintable(win.lastError()));
+        QJsonObject task;
+        for (const QJsonValue& v : win.snapshot().value(QStringLiteral("tasks")).toArray())
+            if (v.toObject().value(QStringLiteral("id")).toString() == persisted.id) task = v.toObject();
+        QVERIFY(!task.isEmpty());
+        check(taskboard::fromJson(task).workers.value(0).proof);
+        win.detach();
+        // And the task file, written again.
+        auto rewritten = [&] {
+            for (const taskboard::Task& t : taskboard::loadOpenTasks(tasksFolder))
+                if (t.id == persisted.id && !t.workers.isEmpty())
+                    return proof::stored(t.workers[0].proof).parts.value(1).ran.state == QLatin1String("error");
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(rewritten(), 3000);
+        for (const taskboard::Task& t : taskboard::loadOpenTasks(tasksFolder))
+            if (t.id == persisted.id) check(t.workers[0].proof);
+
+        workerPty.closeSession();
+        leadPty.closeSession();
+    }
+
     void paneReadAndWaitOutputNoWindow() {
         QTemporaryDir dir(QStringLiteral("/tmp/cd-read-headless-XXXXXX"));
         QVERIFY(dir.isValid());
@@ -5132,6 +5224,99 @@ private slots:
         QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
         osc("done");
         QVERIFY(kept());
+    }
+
+    // A pane a window shows has its checks run by that window, so its proof
+    // commands are run there too (proof_run), where the two take turns: the
+    // window says when they wait for the checks, and answers with what came
+    // of them. A window that goes before answering leaves them not run.
+    void windowPaneProofCommandsRunInTheWindow() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        rig.write(QStringLiteral("proof.json"),
+                  R"({"summary": "Tests pass", "parts": [{"asked": "tests", "proof": "", "kind": "command", "run": "echo hi"}]})");
+
+        DaemonControlClient window;
+        QList<QPair<int, QJsonObject>> forwarded;
+        QJsonObject shown;  // the lead's proof, as the window last heard
+        connect(&window, &DaemonControlClient::forwardRequest, this,
+                [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) { forwarded << qMakePair(reqId, req); });
+        connect(&window, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("proof") &&
+                e.value(QStringLiteral("paneId")).toString() == rig.leadPane)
+                shown = e.value(QStringLiteral("proof")).toObject();
+        });
+        QVERIFY(window.attach(rig.sock, rig.ctrl, false, 2000));
+        QString leadSession;
+        const QJsonObject sessions = window.snapshot().value(QStringLiteral("sessions")).toObject();
+        for (auto it = sessions.begin(); it != sessions.end(); ++it)
+            if (it.value().toObject().value(QStringLiteral("paneId")).toString() == rig.leadPane) leadSession = it.key();
+        QVERIFY(!leadSession.isEmpty());
+        // The window shows the lead.
+        DaemonPty::setDefaultWindowToken(window.windowToken());
+        DaemonPty view;
+        QVERIFY(view.attach(leadSession, 80, 24, 0, 0));
+        auto state = [&] { return proof::stored(shown).parts.value(0).ran; };
+
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).startsWith("Proof saved."));
+        QTRY_COMPARE_WITH_TIMEOUT(forwarded.size(), 1, 5000);
+        const QJsonObject req = forwarded[0].second;
+        QCOMPARE(req.value(QStringLiteral("action")).toString(), QStringLiteral("proof_run"));
+        QCOMPARE(req.value(QStringLiteral("pane_id")).toString(), rig.leadPane);
+        QCOMPARE(req.value(QStringLiteral("commands")).toArray(), QJsonArray{QStringLiteral("echo hi")});
+        const qint64 atMs = qint64(req.value(QStringLiteral("atMs")).toInteger());
+        QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("running"), 5000);
+        // cortlandd ran nothing itself.
+        QTest::qWait(300);
+        QCOMPARE(state().state, QStringLiteral("running"));
+
+        // Waiting for the window's checks, then running.
+        auto waiting = [&](bool on) {
+            window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("proof_waiting")},
+                                     {QStringLiteral("paneId"), rig.leadPane},
+                                     {QStringLiteral("atMs"), atMs},
+                                     {QStringLiteral("waiting"), on}});
+        };
+        waiting(true);
+        QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("waiting"), 5000);
+        waiting(false);
+        QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("running"), 5000);
+        // The answer is what the card shows.
+        window.sendForwardResponse(
+            forwarded[0].first,
+            {{QStringLiteral("ok"), true},
+             {QStringLiteral("result"),
+              QJsonObject{{QStringLiteral("results"),
+                           QJsonArray{proof::ranToJson(proof::Ran{QStringLiteral("passed"), 0, 7, 60, QStringLiteral("hi"), {}})}}}}});
+        QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("passed"), 5000);
+        QCOMPARE(state().output, QStringLiteral("hi"));
+
+        // Sent again, and the window goes while they wait.
+        QVERIFY(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).startsWith("Proof saved."));
+        QTRY_COMPARE_WITH_TIMEOUT(forwarded.size(), 2, 5000);
+        window.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("proof_waiting")},
+                                 {QStringLiteral("paneId"), rig.leadPane},
+                                 {QStringLiteral("atMs"), qint64(forwarded[1].second.value(QStringLiteral("atMs")).toInteger())},
+                                 {QStringLiteral("waiting"), true}});
+        QTRY_COMPARE_WITH_TIMEOUT(state().state, QStringLiteral("waiting"), 5000);
+        window.detach();
+        DaemonPty::setDefaultWindowToken(QString());
+        auto after = [&] {
+            DaemonControlClient again;
+            again.setMultiAttach(true);
+            if (!again.attach(rig.sock, rig.ctrl, false, 2000)) return proof::Ran{};
+            return proof::stored(again.snapshot().value(QStringLiteral("proofs")).toObject().value(rig.leadPane).toObject())
+                .parts.value(0)
+                .ran;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(after().state, QStringLiteral("error"), 5000);
+        QCOMPARE(after().note, proof::windowGoneText());
+        QVERIFY(!proof::proved(proof::Part{"tests", {}, "command", "echo hi", {}, after()}));
     }
 
     // A worker's proof with "command" parts: cortlandd runs each itself in

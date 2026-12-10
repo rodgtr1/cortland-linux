@@ -66,7 +66,8 @@ struct Shot {
 
 // What came of running a command part's `run`, or a screenshot part's steps.
 struct Ran {
-    // "" (not run yet), "running", "passed", "failed", "timedOut",
+    // "" (not run yet), "waiting" (a command part, until the checkout's
+    // checks finish), "running", "passed", "failed", "timedOut",
     // "skipped" (over the limit of commands), "error" (couldn't run: `note`).
     QString state;
     int exitCode = -1;
@@ -146,6 +147,10 @@ QString stepText(const Step& step);
 // head and tail (cut at line ends) and a line saying how much was cut.
 // `dropped` is what was discarded before (the runner keeps only so much).
 QString capOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap = kMaxCommandOutput);
+
+// A Ran as toJson keeps it (a part's "result"), and back.
+QJsonObject ranToJson(const Ran& r);
+Ran ranFromJson(const QJsonObject& o);
 
 // Parses what `cortland-ctl proof` reads on stdin. False with `error` saying
 // what's wrong (for the agent to fix) on bad input.
@@ -229,7 +234,7 @@ QString cardTitle(bool proofSent);
 QString cardText(const Proof& p);
 
 // What came of a command part, for a line: "passed", "exit 2", "timed out
-// after 60 s", "not run: …", "running".
+// after 60 s", "not run: …", "waiting for the checks", "running".
 QString ranText(const Part& part);
 
 // Before a proof's commands run: the first `config.maxCommands` command
@@ -238,8 +243,22 @@ QString ranText(const Part& part);
 QStringList prepareCommands(Proof* p, const Config& config);
 // How many parts prepareCommands skipped.
 int skippedCommands(const Proof& p);
-// What ran, in prepareCommands' order, onto the parts still "running".
+// Whether a part Cortland runs hasn't finished: "running" or "waiting".
+bool pending(const Part& part);
+// The commands wait while the checkout's checks run (`waiting`), and start
+// when they finish: the parts prepareCommands made "running" become
+// "waiting", or back. False when no part changed.
+bool setWaiting(Proof* p, bool waiting);
+// What ran, in prepareCommands' order, onto the parts still pending.
 void applyRan(Proof* p, const QList<Ran>& results);
+// Cortland restarted (cortlandd) while the proof's commands or screenshots
+// were pending: they never finish, so they become "error", not run, with
+// `why` (restartedText() when empty). False when nothing was pending.
+bool abandonRuns(Proof* p, const QString& why = {});
+QString restartedText();
+// cortlandd had a window run a pane's commands (where its checks run), and
+// the window went before answering.
+QString windowGoneText();
 // For the task log once they've run: "Ran its commands: ✓ $ make test → exit 0 …".
 QString ranLog(const Proof& p);
 

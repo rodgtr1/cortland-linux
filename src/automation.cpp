@@ -719,7 +719,10 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
         auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
             if (guard) proofRan(caller, at, results);
         };
-        if (m_runProof) m_runProof(caller, root, commands, config.commandTimeout, done);
+        auto waiting = [this, guard = QPointer<Automation>(this), caller, at](bool waiting) {
+            if (guard) proofWaiting(caller, at, waiting);
+        };
+        if (m_runProof) m_runProof(caller, root, commands, config.commandTimeout, done, waiting);
         else unable(commands.size(), done);
     }
     if (!shots.isEmpty()) {
@@ -743,6 +746,28 @@ void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof:
     else proof::applyRan(&p, results);
     *stored = proof::toJson(p);
     if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", shots ? proof::shotLog(p) : proof::ranLog(p));
+    emit agentRowsChanged();
+}
+
+void Automation::runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
+                              std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting) {
+    const TerminalView* v = pane(paneId);
+    const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+    if (m_runProof && !commands.isEmpty()) return m_runProof(paneId, root, commands, timeoutSeconds, done, waiting);
+    QList<proof::Ran> none;
+    for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+    QTimer::singleShot(0, this, [done, none] { done(none); });
+}
+
+void Automation::proofWaiting(const QString& caller, qint64 atMs, bool waiting) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    if (!stored || qint64(stored->value("atMs").toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    if (!proof::setWaiting(&p, waiting)) return;
+    *stored = proof::toJson(p);
+    if (t) saveTask(*t);
     emit agentRowsChanged();
 }
 

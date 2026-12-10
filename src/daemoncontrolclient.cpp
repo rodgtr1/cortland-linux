@@ -253,7 +253,9 @@ ControlAttachResult performControlAttachWorker(const QString& daemonSocketPath, 
     // 2. WindowAttach with bounded timeout.
     QJsonObject req{{QStringLiteral("sessionAutoApprove"), sessionAutoApprove},
                     // Leaves a headless session's checks to cortlandd, even while showing it.
-                    {QStringLiteral("headlessChecks"), true}};
+                    {QStringLiteral("headlessChecks"), true},
+                    // Runs its panes' proof commands where their checks run (proof_run).
+                    {QStringLiteral("proofRuns"), true}};
     if (remote) {
         req[QStringLiteral("remote")] = true;
         if (!approvalMode.isEmpty()) req[QStringLiteral("approvalMode")] = approvalMode;

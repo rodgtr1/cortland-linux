@@ -114,9 +114,11 @@ public:
                                              std::function<void(const QVariantMap& result)> done)>;
     void setVerifyHandler(VerifyHandler handler) { m_verify = std::move(handler); }
     // A proof's commands (VerifyModel::runProofCommands); without one, they
-    // can't run, and the parts say so.
+    // can't run, and the parts say so. `waiting`: true while they wait for
+    // the checkout's checks, false as they start.
     using ProofRunner = std::function<void(const QString& paneId, const QString& root, const QStringList& commands,
-                                           int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done)>;
+                                           int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
+                                           std::function<void(bool waiting)> waiting)>;
     void setProofRunner(ProofRunner runner) { m_runProof = std::move(runner); }
     // A proof's screenshot parts (VerifyModel::runProofShots), and Try it's
     // site (VerifyModel::startProofSite / stopProofSite, `stop`); without
@@ -369,6 +371,17 @@ private:
     // Their results, onto the caller's proof if it's still the one sent at `atMs`.
     // `shots`: they're a screenshot parts' (applyShots), not commands'.
     void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
+    // Its commands wait for the checkout's checks, or start (proof::setWaiting).
+    void proofWaiting(const QString& caller, qint64 atMs, bool waiting);
+
+public:
+    // cortlandd's proof_run: a pane's proof commands, run here (the proof
+    // runner), where its checks run, in its checkout; the proof itself stays
+    // with cortlandd. `done` gets one Ran per command.
+    void runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
+                      std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting);
+
+private:
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to

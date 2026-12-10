@@ -105,6 +105,43 @@ bool fromJson(const QJsonObject& o, Proof* out, QString* error) {
     return true;
 }
 
+QJsonObject ranToJson(const Ran& r) {
+    QJsonObject ran{{QStringLiteral("state"), r.state}};
+    if (r.exitCode >= 0) ran[QStringLiteral("exitCode")] = r.exitCode;
+    if (r.durationMs > 0) ran[QStringLiteral("durationMs")] = r.durationMs;
+    if (r.timeoutSeconds > 0) ran[QStringLiteral("timeoutSeconds")] = r.timeoutSeconds;
+    if (!r.output.isEmpty()) ran[QStringLiteral("output")] = r.output;
+    if (!r.note.isEmpty()) ran[QStringLiteral("note")] = r.note;
+    if (!r.shots.isEmpty()) {
+        QJsonArray shots;
+        for (const Shot& shot : r.shots) {
+            QJsonObject so{{QStringLiteral("label"), shot.label}, {QStringLiteral("path"), shot.path}};
+            if (shot.failure) so[QStringLiteral("failure")] = true;
+            shots.append(so);
+        }
+        ran[QStringLiteral("shots")] = shots;
+    }
+    if (r.failedStep >= 0) ran[QStringLiteral("failedStep")] = r.failedStep;
+    return ran;
+}
+
+Ran ranFromJson(const QJsonObject& ran) {
+    Ran r;
+    r.state = ran.value(QStringLiteral("state")).toString();
+    r.exitCode = ran.value(QStringLiteral("exitCode")).toInt(-1);
+    r.durationMs = qint64(ran.value(QStringLiteral("durationMs")).toInteger(0));
+    r.timeoutSeconds = ran.value(QStringLiteral("timeoutSeconds")).toInt(0);
+    r.output = ran.value(QStringLiteral("output")).toString();
+    r.note = ran.value(QStringLiteral("note")).toString();
+    for (const QJsonValue& sv : ran.value(QStringLiteral("shots")).toArray()) {
+        const QJsonObject so = sv.toObject();
+        r.shots << Shot{so.value(QStringLiteral("label")).toString(), so.value(QStringLiteral("path")).toString(),
+                        so.value(QStringLiteral("failure")).toBool()};
+    }
+    r.failedStep = ran.value(QStringLiteral("failedStep")).toInt(-1);
+    return r;
+}
+
 QJsonObject toJson(const Proof& p) {
     QJsonArray parts;
     for (const Part& part : p.parts) {
@@ -114,23 +151,7 @@ QJsonObject toJson(const Proof& p) {
         if (runs(part) || shoots(part)) {
             if (runs(part)) po[QStringLiteral("run")] = part.run;
             else po[QStringLiteral("steps")] = stepsToJson(part.steps);
-            QJsonObject ran{{QStringLiteral("state"), part.ran.state}};
-            if (part.ran.exitCode >= 0) ran[QStringLiteral("exitCode")] = part.ran.exitCode;
-            if (part.ran.durationMs > 0) ran[QStringLiteral("durationMs")] = part.ran.durationMs;
-            if (part.ran.timeoutSeconds > 0) ran[QStringLiteral("timeoutSeconds")] = part.ran.timeoutSeconds;
-            if (!part.ran.output.isEmpty()) ran[QStringLiteral("output")] = part.ran.output;
-            if (!part.ran.note.isEmpty()) ran[QStringLiteral("note")] = part.ran.note;
-            if (!part.ran.shots.isEmpty()) {
-                QJsonArray shots;
-                for (const Shot& shot : part.ran.shots) {
-                    QJsonObject so{{QStringLiteral("label"), shot.label}, {QStringLiteral("path"), shot.path}};
-                    if (shot.failure) so[QStringLiteral("failure")] = true;
-                    shots.append(so);
-                }
-                ran[QStringLiteral("shots")] = shots;
-            }
-            if (part.ran.failedStep >= 0) ran[QStringLiteral("failedStep")] = part.ran.failedStep;
-            po[QStringLiteral("result")] = ran;
+            po[QStringLiteral("result")] = ranToJson(part.ran);
         }
         parts.append(po);
     }
@@ -154,20 +175,7 @@ Proof stored(const QJsonObject& o) {
         part.run = po.value(QStringLiteral("run")).toString();
         if (part.kind == QLatin1String("screenshot")) parseSteps(po.value(QStringLiteral("steps")), &part.steps, nullptr);
         if (runs(part) || shoots(part)) {
-            const QJsonObject ran = po.value(QStringLiteral("result")).toObject();
-            part.ran.state = ran.value(QStringLiteral("state")).toString();
-            part.ran.exitCode = ran.value(QStringLiteral("exitCode")).toInt(-1);
-            part.ran.durationMs = qint64(ran.value(QStringLiteral("durationMs")).toInteger(0));
-            part.ran.timeoutSeconds = ran.value(QStringLiteral("timeoutSeconds")).toInt(0);
-            part.ran.output = ran.value(QStringLiteral("output")).toString();
-            part.ran.note = ran.value(QStringLiteral("note")).toString();
-            for (const QJsonValue& sv : ran.value(QStringLiteral("shots")).toArray()) {
-                const QJsonObject so = sv.toObject();
-                part.ran.shots << Shot{so.value(QStringLiteral("label")).toString(),
-                                       so.value(QStringLiteral("path")).toString(),
-                                       so.value(QStringLiteral("failure")).toBool()};
-            }
-            part.ran.failedStep = ran.value(QStringLiteral("failedStep")).toInt(-1);
+            part.ran = ranFromJson(po.value(QStringLiteral("result")).toObject());
         }
         p.parts << part;
     }
@@ -418,6 +426,7 @@ QString ranText(const Part& part) {
     if (r.state == QLatin1String("timedOut")) return tr("timed out after %n s", nullptr, r.timeoutSeconds);
     if (r.state == QLatin1String("skipped") || r.state == QLatin1String("error"))
         return tr("not run: %1").arg(r.note);
+    if (r.state == QLatin1String("waiting")) return tr("waiting for the checks");
     if (r.state == QLatin1String("running")) return tr("running");
     return tr("not run yet");
 }
@@ -448,10 +457,41 @@ int skippedCommands(const Proof& p) {
     }));
 }
 
+bool pending(const Part& part) {
+    return (runs(part) || shoots(part)) &&
+           (part.ran.state == QLatin1String("running") || part.ran.state == QLatin1String("waiting"));
+}
+
+bool setWaiting(Proof* p, bool waiting) {
+    const QLatin1String from = waiting ? QLatin1String("running") : QLatin1String("waiting");
+    bool changed = false;
+    for (Part& part : p->parts) {
+        if (!runs(part) || part.ran.state != from) continue;
+        part.ran.state = waiting ? QStringLiteral("waiting") : QStringLiteral("running");
+        changed = true;
+    }
+    return changed;
+}
+
+QString restartedText() { return tr("Cortland restarted before it finished"); }
+
+QString windowGoneText() { return tr("the window running it closed before it finished"); }
+
+bool abandonRuns(Proof* p, const QString& why) {
+    bool changed = false;
+    for (Part& part : p->parts) {
+        if (!pending(part)) continue;
+        part.ran.state = QStringLiteral("error");
+        part.ran.note = why.isEmpty() ? restartedText() : why;
+        changed = true;
+    }
+    return changed;
+}
+
 void applyRan(Proof* p, const QList<Ran>& results) {
     qsizetype next = 0;
     for (Part& part : p->parts) {
-        if (!runs(part) || part.ran.state != QLatin1String("running")) continue;
+        if (!runs(part) || !pending(part)) continue;
         if (next >= results.size()) break;
         part.ran = results[next++];
     }

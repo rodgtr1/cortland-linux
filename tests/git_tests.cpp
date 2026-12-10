@@ -6168,6 +6168,112 @@ max_auto_rounds = 3
         QVERIFY(!QFile::exists(marker));
     }
 
+    // A proof run and the checks never run at once in one checkout (they'd
+    // share its build output): a proof run waits for running checks, and
+    // checks wait for a running proof run. Another checkout isn't held up.
+    void proofCommandsAndChecksTakeTurnsInOneCheckout() {
+        VerifyRig rig;
+        QTemporaryDir flags;
+        const QString f = flags.path();
+        auto flag = [&](const QString& name) { return QFileInfo::exists(f + "/" + name); };
+        auto raise = [&](const QString& name) { QVERIFY(QFile(f + "/" + name).open(QIODevice::WriteOnly)); };
+        auto lower = [&](const QString& name) { QFile::remove(f + "/" + name); };
+        // The checks: mark the checkout started, wait for `go`, mark it ended.
+        rig.setCommands({QStringLiteral("b=$(basename \"$PWD\"); touch %1/checks-$b; "
+                                        "while [ ! -e %1/go ]; do sleep 0.02; done; touch %1/checked-$b")
+                             .arg(f)});
+        const QString here = QFileInfo(rig.repo.path).fileName();
+        QList<proof::Ran> got;
+        bool done = false;
+        QList<bool> waits;
+        auto prove = [&](const QString& pane, const QString& root, const QString& command) {
+            got.clear();
+            done = false;
+            waits.clear();
+            rig.model->runProofCommands(
+                pane, root, {command}, 60,
+                [&](const QList<proof::Ran>& r) {
+                    got = r;
+                    done = true;
+                },
+                [&](bool waiting) { waits << waiting; });
+        };
+
+        // 1. Checks running: the proof waits, and says so; it starts when
+        //    they pass, and sees what they left.
+        QVERIFY(rig.model->run(rig.repo.path));
+        QTRY_VERIFY_WITH_TIMEOUT(flag("checks-" + here), 5000);
+        prove("p1", rig.repo.path, QStringLiteral("test -e %1/checked-%2").arg(f, here));
+        QTRY_COMPARE_WITH_TIMEOUT(waits, QList<bool>{true}, 2000);
+        QVERIFY(rig.model->runningProof("p1"));
+        QVERIFY(rig.model->proofWaiting("p1"));
+        QTest::qWait(300);
+        QVERIFY(!done);
+        raise("go");
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QCOMPARE(waits, (QList<bool>{true, false}));
+        QCOMPARE(got.size(), 1);
+        QCOMPARE(got[0].state, QStringLiteral("passed"));
+        QVERIFY(!rig.model->runningProof("p1"));
+
+        // 2. A proof running: checks that start wait for it, then run.
+        lower("go");
+        lower("checks-" + here);
+        lower("checked-" + here);
+        prove("p1", rig.repo.path,
+              QStringLiteral("while [ ! -e %1/proof-go ]; do sleep 0.02; done; touch %1/proved").arg(f));
+        QVERIFY(!rig.model->proofWaiting("p1"));
+        rig.model->runForPane("p1", false, [](const QVariantMap&) {});
+        QCOMPARE(rig.state_().value("status").toString(), QString("running"));
+        QTest::qWait(400);
+        QVERIFY(!flag("checks-" + here));
+        raise("proof-go");
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QCOMPARE(got[0].state, QStringLiteral("passed"));
+        QVERIFY(waits.isEmpty());  // it never waited
+        QTRY_VERIFY_WITH_TIMEOUT(flag("checks-" + here), 5000);
+        QVERIFY(flag("proved"));
+
+        // 3. Stopped checks count as finished: the checks are p1's, and its
+        //    pane closing stops them; p2's waiting proof then runs.
+        rig.panes << VerifyModel::PaneInfo{"p2", rig.repo.path, rig.repo.path, false, {}, {}, true, "Two"};
+        prove("p2", rig.repo.path, QStringLiteral("true"));
+        QTRY_COMPARE_WITH_TIMEOUT(waits, QList<bool>{true}, 2000);
+        rig.model->paneClosed("p1");
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QCOMPARE(got[0].state, QStringLiteral("passed"));
+        QCOMPARE(waits, (QList<bool>{true, false}));
+        QVERIFY(!rig.model->isRunning(rig.repo.path));
+        lower("checks-" + here);
+
+        // 4. Two checkouts: checks in one hold up neither a proof run nor
+        //    checks in the other.
+        QTemporaryDir parent;
+        const QString wt = QFileInfo(parent.path()).canonicalFilePath() + "/wt";
+        rig.repo.git({"worktree", "add", "-q", "-b", "side", wt});
+        rig.panes << VerifyModel::PaneInfo{"p3", wt, wt, false, {}, {}, true, "Three"};
+        rig.model->runForPane("p2", false, [](const QVariantMap&) {});
+        QTRY_VERIFY_WITH_TIMEOUT(flag("checks-" + here), 5000);
+        prove("p3", wt, QStringLiteral("true"));
+        QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
+        QCOMPARE(got[0].state, QStringLiteral("passed"));
+        QVERIFY(waits.isEmpty());
+        // A proof running in the first checkout: checks in the other start.
+        lower("proof-go");
+        lower("proved");
+        rig.model->paneClosed("p2");  // stop the first checkout's checks
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(rig.repo.path), 5000);
+        rig.panes << VerifyModel::PaneInfo{"p4", rig.repo.path, rig.repo.path, false, {}, {}, true, "Four"};
+        prove("p4", rig.repo.path, QStringLiteral("while [ ! -e %1/proof-go ]; do sleep 0.02; done").arg(f));
+        QVERIFY(rig.model->run(wt));
+        QTRY_VERIFY_WITH_TIMEOUT(flag("checks-wt"), 5000);
+        QVERIFY(!done);
+        raise("go");
+        raise("proof-go");
+        QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(wt), 10000);
+    }
+
     // --- screenshots for websites (proofsite.h) -------------------------------------------
 
     // The readiness wait: gives up after its time when nothing answers, and

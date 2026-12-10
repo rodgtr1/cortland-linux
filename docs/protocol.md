@@ -2003,8 +2003,22 @@ sandboxed pane works in that checkout; never outside it, and not at all
 without bubblewrap). The first `[proof] max_commands` (default 5) run one after
 another, each stopped after `[proof] command_timeout` seconds (default 60); the
 rest are `skipped`. Stored, each such part has `run` and `result: {state,
-exitCode?, durationMs?, timeoutSeconds?, output?, note?}`; `state` is `running`,
-`passed`, `failed`, `timedOut`, `skipped` or `error` (couldn't run: `note`).
+exitCode?, durationMs?, timeoutSeconds?, output?, note?}`; `state` is `waiting`,
+`running`, `passed`, `failed`, `timedOut`, `skipped` or `error` (couldn't run:
+`note`). A proof run and the checks never run at once in one checkout: a run
+that comes while that checkout's checks run is `waiting` ("Waiting for the
+checks" on the card) until they finish, passed, failed or stopped, and checks
+that start while a run is going wait for it. Other checkouts aren't held up.
+So that both are in one process, cortlandd has a pane a local window shows
+(whose checks that window runs) run its commands in that window: a
+ForwardRequest `{action: "proof_run", pane_id, commands, timeout, atMs}`,
+sent only to a window that attached with `proofRuns: true`. The window says
+`{kind: "proof_waiting", paneId, atMs, waiting}` as a WindowUpdate when they
+start waiting and when they start, and answers with `{results: [result…]}`.
+A window that goes before answering leaves the parts `error`, "the window
+running it closed before it finished". Parts still `running` or `waiting`
+in a task cortlandd loads when it starts again (it restarted mid-run) become
+`error`, "Cortland restarted before it finished".
 `output` is at most 16 KB: its head and tail at line ends, with a
 `[… N KB cut …]` line between. A part with `run` is proved only when `state` is
 `passed`. Results land on the proof they were started for (matched by `atMs`;

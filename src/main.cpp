@@ -659,8 +659,42 @@ int main(int argc, char* argv[]) {
             automation.applyDaemonStateEvent(ev);
         });
         QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &riskCenter, &RiskCenter::disconnected);
+        // cortlandd's proof_run requests going, by pane.
+        static QHash<QString, int> proofForwards;
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                             // cortlandd's: a pane's proof commands, run here where
+                             // its checks run so the two take turns (VerifyModel).
+                             if (req.value(QStringLiteral("action")).toString() == QLatin1String("proof_run")) {
+                                 const QString paneId = req.value(QStringLiteral("pane_id")).toString();
+                                 const qint64 atMs = qint64(req.value(QStringLiteral("atMs")).toInteger(0));
+                                 QStringList commands;
+                                 for (const QJsonValue& v : req.value(QStringLiteral("commands")).toArray())
+                                     commands << v.toString();
+                                 // A newer proof from the pane replaces the run, which then never answers.
+                                 if (const auto it = proofForwards.constFind(paneId); it != proofForwards.cend())
+                                     daemonControl.sendForwardResponse(
+                                         it.value(), {{QStringLiteral("ok"), false},
+                                                      {QStringLiteral("error"), QStringLiteral("A newer proof replaced it")}});
+                                 proofForwards.insert(paneId, reqId);
+                                 automation.runPaneProof(
+                                     paneId, commands, req.value(QStringLiteral("timeout")).toInt(),
+                                     [&daemonControl, paneId, reqId](const QList<proof::Ran>& results) {
+                                         if (proofForwards.value(paneId) == reqId) proofForwards.remove(paneId);
+                                         QJsonArray out;
+                                         for (const proof::Ran& r : results) out << proof::ranToJson(r);
+                                         daemonControl.sendForwardResponse(
+                                             reqId, {{QStringLiteral("ok"), true},
+                                                     {QStringLiteral("result"), QJsonObject{{QStringLiteral("results"), out}}}});
+                                     },
+                                     [&daemonControl, paneId, atMs](bool waiting) {
+                                         daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("proof_waiting")},
+                                                                         {QStringLiteral("paneId"), paneId},
+                                                                         {QStringLiteral("atMs"), atMs},
+                                                                         {QStringLiteral("waiting"), waiting}});
+                                     });
+                                 return;
+                             }
                              auto* conn = new IpcConnection(
                                  [&daemonControl, reqId](const QJsonObject& resp) {
                                      daemonControl.sendForwardResponse(reqId, resp);
@@ -927,8 +961,9 @@ int main(int argc, char* argv[]) {
     });
     // A proof's "command" parts run as the checks do (proof.h).
     automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
-                                             int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done) {
-        verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done));
+                                             int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
+                                             std::function<void(bool)> waiting) {
+        verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done), std::move(waiting));
     });
     // Its "screenshot" parts, and Try it's site (proofsite.h).
     automation.setShotRunner([&verifyModel](const QString& paneId, const QString& root,
