@@ -504,7 +504,7 @@ Rectangle {
 
             // What stops things: the runner paused with work it would start,
             // why nothing starts, no checks (here once there are items; on an
-            // empty queue it sits at the bottom), files that couldn't be read
+            // empty queue it sits under the empty message), files that couldn't be read
             // or adopted, or why there's nothing to show at all.
             Column {
                 width: parent.width
@@ -1189,9 +1189,10 @@ Rectangle {
         }
     }
 
-    // Nothing queued: one calm message in the middle, with + Add item and
-    // the other ways in; no runner, no counts, no sections. In the wide view
-    // it sits under the header.
+    // Nothing queued: one calm message near the top, like the other sidebar
+    // panels' content, with + Add item and the other ways in, and the
+    // no-checks note right under it; no runner, no counts, no sections. In
+    // the wide view it sits under the header.
     Item {
         id: emptyState
         objectName: "queueEmptyState"
@@ -1199,10 +1200,12 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.bottom: emptyChecks.visible ? emptyChecks.top : parent.bottom
+        anchors.bottom: parent.bottom
         anchors.topMargin: view.narrow ? 0 : mainCol.y + header.height
         Column {
-            anchors.centerIn: parent
+            anchors.top: parent.top
+            anchors.topMargin: view.px(view.narrow ? 40 : 48)
+            anchors.horizontalCenter: parent.horizontalCenter
             width: Math.min(parent.width - 2 * view.px(view.narrow ? 32 : 40), view.px(400))
             spacing: view.px(16)
             Item {  // three stops on a line, the last two still to come
@@ -1275,15 +1278,12 @@ Rectangle {
                 color: view.noticeIsError ? view.cDanger : view.cSub
                 font.pixelSize: view.px(12)
             }
+            ChecksNote {
+                id: emptyChecks
+                visible: view.empty && view.noChecks
+                width: parent.width
+            }
         }
-    }
-    ChecksNote {
-        id: emptyChecks
-        visible: view.empty && view.noChecks
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: view.px(14)
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: Math.min(parent.width - 2 * view.px(14), view.px(520))
     }
 
     // A station: its dot and the line on to the next, its title and status,
