@@ -216,6 +216,20 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   title, branch, spec file and report); the report is kept in
   `.cortland/queue/reports/<id>.md` because a sandboxed worker can't read the
   main checkout. The worker's role is the item id.
+- **Evidence:** each item has an evidence folder,
+  `.cortland/queue/reports/<id>/`, made when its run starts. The worker's
+  brief says to save screenshots, recordings and other evidence there (not in
+  a scratch folder, which is gone by review) and to cite them in the report
+  by that path. Its sandbox gets that folder read-write (and no more of the
+  main checkout than that and the task folder); the reviewer's gets it
+  read-only, and its brief points at it for interface changes. A retry keeps
+  what's there: the new run adds to it. `queue show` lists the files
+  (`evidence`), the drawer shows them under Evidence (pictures as thumbnails,
+  other files as links; a tap opens one in the editor). A sandboxed agent
+  wrote them, so they never open in the system's apps, where a `.desktop` or
+  a script would run outside the sandbox; only a video does (its kind and its
+  extension both say so: mp4, webm, mkv, mov, avi), and the review box links to them ("3
+  screenshots", which opens the drawer at Evidence).
 - **Cortland as lead:** the task's `leadPane` is the sentinel
   `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
   runner instead of into a pane:
@@ -296,7 +310,8 @@ mustn't change anything. While it works, the item stays in `review` and says
     `follow_ups` with no fix item added since the review started is refused.
   - `send_back`, with its feedback to the worker.
   - `needs_you`: only for a change of scope, a product choice, something it
-    can't judge, or an interface change it can't see (no screenshots).
+    can't judge, or an interface change it can't see (no screenshots in the
+    item's evidence folder, which its brief names).
   A question from the reviewer counts as `needs_you`; a report isn't a
   verdict (it's told so). If its turn ends without one it's reminded once,
   and the second time, or if it exits, the item is yours (`needs_you`).
@@ -388,7 +403,7 @@ sketched below where they differ.
   item branches off the station it fixes on a dashed spur. Each track's
   header has a progress bar. Loose items get their own row.
 - **Detail drawer** slides in from the right (no modal): id, stack, status,
-  worker, branch, base, after, spec, report, checks, and actions by state
+  worker, branch, base, after, spec, report, evidence, checks, and actions by state
   (feedback box for Send back, answer box for Blocked).
 - No boxes or gridlines on the tracks. The accent colour appears only on
   what needs you. Small motion: running pulses, the drawer slides.

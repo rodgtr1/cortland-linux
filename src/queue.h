@@ -237,6 +237,17 @@ std::optional<Stack> loadStack(const QString& queueDir, const QString& id, QStri
 // The worker's report, kept beside the item (reports/<id>.md) so the brief of
 // an item built on it can carry it: the item file's body never changes.
 QString reportPath(const QString& queueDir, const QString& id);
+// The item's evidence folder (reports/<id>, beside its report): screenshots,
+// recordings and other files its worker saves to show the work. Its worker's
+// sandbox may write it, its reviewer's read it; a retry keeps what's there.
+QString evidenceDir(const QString& queueDir, const QString& id);
+// What an evidence file is, by its extension: "image" (png, jpg, jpeg, gif,
+// webp), "video", "text", or "file".
+QString evidenceKind(const QString& name);
+// The files in an item's evidence folder, its subfolders too, by name, at
+// most `max`: {path, name (relative to the folder), kind, size}. Regular
+// files only: a link (to anything) isn't listed.
+QJsonArray evidence(const QString& queueDir, const QString& id, int max = 200);
 
 // "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
 // characters, "item" when nothing is left.
@@ -260,7 +271,9 @@ struct Handoff {
     QString report;  // the worker's report, or empty
 };
 QString taskRequest(const Item& item, const QList<Handoff>& deps);
-QString workerPart(const Item& item);
+// `evidence` is the item's evidence folder, named in the brief (omitted when
+// empty).
+QString workerPart(const Item& item, const QString& evidence = {});
 QString workerDoneWhen(const Item& item);
 
 // The failure sent back to the worker on its automatic round.
@@ -314,7 +327,7 @@ QString defaultReviewer(const QString& workerCommand);
 // spec and the code, not the worker's report; the checks' result; the
 // verdicts and how to give one; follow-ups as fix items. `checks` is the
 // checks' result in a line.
-QString reviewerPart(const Item& item, const QString& checks);
+QString reviewerPart(const Item& item, const QString& checks, const QString& evidence = {});
 QString reviewerDoneWhen(const Item& item);
 // Whether the reviewer changed what it reviews: the branch's commit or the
 // worktree's state differ from when the review started. Empty when nothing

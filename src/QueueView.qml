@@ -333,6 +333,36 @@ Rectangle {
         if (a === "accepted") return qsTr("accepted by itself")
         return qsTr("left for you")
     }
+    // The item's evidence (queue_show's evidence): what its worker saved in
+    // its evidence folder to show the work. A sandboxed agent wrote them, so
+    // nothing but a video goes to the system's own app (xdg-open would run a
+    // .desktop or a script outside the sandbox): the rest opens in the editor,
+    // which shows pictures too. Both the daemon's kind and the extension must
+    // say video.
+    function evidenceImages(detail) { return ((detail && detail.evidence) || []).filter(e => e.kind === "image") }
+    function evidenceFiles(detail) { return ((detail && detail.evidence) || []).filter(e => e.kind !== "image") }
+    function fileUrl(path) { return "file://" + String(path).split("/").map(encodeURIComponent).join("/") }
+    function isVideo(e) {
+        return !!e && e.kind === "video" && /\.(mp4|webm|mkv|mov|avi)$/i.test(String(e.path || ""))
+    }
+    function openEvidence(e) {
+        if (!e || !e.path) return
+        if (isVideo(e)) Qt.openUrlExternally(fileUrl(e.path))
+        else view.openFile(e.path)
+    }
+    // "3 screenshots", "1 screenshot and 2 files", "2 files": the review box's link.
+    function evidenceLine(detail) {
+        const n = evidenceImages(detail).length, f = evidenceFiles(detail).length
+        const shots = n === 1 ? qsTr("1 screenshot") : qsTr("%1 screenshots").arg(n)
+        const files = f === 1 ? qsTr("1 file") : qsTr("%1 files").arg(f)
+        if (n && f) return qsTr("%1 and %2").arg(shots).arg(files)
+        return n ? shots : f ? files : ""
+    }
+    // From the review box: the drawer, at its Evidence.
+    function showEvidence() {
+        reviewing = false
+        drawer.scrollToEvidence()
+    }
     function checksTone(item) {
         const c = (item && item.checks) || ""
         return c === "pass" ? cDone : c === "fail" ? cDanger : cSub

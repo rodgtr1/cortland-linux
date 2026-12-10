@@ -806,6 +806,78 @@ private slots:
         QCOMPARE(workerDoneWhen(it), it.doneWhen);
     }
 
+    // The evidence folder (reports/<id>/): named in both briefs, with where it
+    // is; without one, neither brief mentions it.
+    void briefsNameTheEvidenceFolder() {
+        QCOMPARE(evidenceDir(QStringLiteral("/r/.cortland/queue"), QStringLiteral("q7k2m")),
+                 QStringLiteral("/r/.cortland/queue/reports/q7k2m"));
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        it.branch = QStringLiteral("queue/q7k2m-x");
+        it.base = QStringLiteral("main");
+        const QString dir = QStringLiteral("/r/.cortland/queue/reports/q7k2m");
+        const QString part = workerPart(it, dir);
+        QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));
+        QVERIFY2(part.contains(QStringLiteral("save screenshots, recordings and other evidence of your work in ") + dir),
+                 qPrintable(part));
+        QVERIFY(part.contains(QStringLiteral("cite each in your report by that path")));
+        QVERIFY(!workerPart(it).contains(QStringLiteral("Evidence")));
+        const QString review = reviewerPart(it, QStringLiteral("all pass"), dir);
+        QVERIFY2(review.contains(QStringLiteral("evidence are in ") + dir), qPrintable(review));
+        QVERIFY(review.contains(QStringLiteral("you can read it, not change it")));
+        // No screenshots there of an interface change: needs_you.
+        QVERIFY(review.contains(QStringLiteral("(no screenshots of it in %1)").arg(dir)));
+        const QString without = reviewerPart(it, QStringLiteral("all pass"));
+        QVERIFY(!without.contains(QStringLiteral("Evidence")));
+        QVERIFY(without.contains(QStringLiteral("(no screenshots of it)")));
+    }
+
+    // What's in it, as queue_show lists it: its files and its subfolders',
+    // by name, with their kind and size; no links; at most `max`.
+    void evidenceListsTheFolder() {
+        QTemporaryDir tmp;
+        const QString qdir = tmp.path();
+        QVERIFY(evidence(qdir, QStringLiteral("q7k2m")).isEmpty());  // no folder
+        const QString dir = evidenceDir(qdir, QStringLiteral("q7k2m"));
+        QVERIFY(QDir().mkpath(dir + QStringLiteral("/more")));
+        QVERIFY(evidence(qdir, QStringLiteral("q7k2m")).isEmpty());  // empty
+        auto write = [&](const QString& name, const QByteArray& bytes) {
+            QFile f(dir + QLatin1Char('/') + name);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(bytes);
+        };
+        write(QStringLiteral("b-after.PNG"), "12345");
+        write(QStringLiteral("a-before.jpg"), "1");
+        write(QStringLiteral("run.webm"), "");
+        write(QStringLiteral("notes.md"), "hi");
+        write(QStringLiteral("trace.bin"), "x");
+        write(QStringLiteral("more/c.webp"), "xy");
+        QFile outside(tmp.filePath(QStringLiteral("secret.png")));
+        QVERIFY(outside.open(QIODevice::WriteOnly));
+        outside.write("s");
+        outside.close();
+        QVERIFY(QFile::link(outside.fileName(), dir + QStringLiteral("/link.png")));
+        QVERIFY(QFile::link(tmp.path(), dir + QStringLiteral("/linkdir")));
+        // Not the report beside it, nor another item's.
+        write(QStringLiteral("../q7k2m.md"), "report");
+
+        const QJsonArray ev = evidence(qdir, QStringLiteral("q7k2m"));
+        QStringList names, kinds;
+        for (const QJsonValue& v : ev) {
+            names << v[QStringLiteral("name")].toString();
+            kinds << v[QStringLiteral("kind")].toString();
+        }
+        QCOMPARE(names, (QStringList{QStringLiteral("a-before.jpg"), QStringLiteral("b-after.PNG"),
+                                     QStringLiteral("more/c.webp"), QStringLiteral("notes.md"),
+                                     QStringLiteral("run.webm"), QStringLiteral("trace.bin")}));
+        QCOMPARE(kinds, (QStringList{QStringLiteral("image"), QStringLiteral("image"), QStringLiteral("image"),
+                                     QStringLiteral("text"), QStringLiteral("video"), QStringLiteral("file")}));
+        QCOMPARE(ev[1][QStringLiteral("path")].toString(), dir + QStringLiteral("/b-after.PNG"));
+        QCOMPARE(ev[1][QStringLiteral("size")].toInt(), 5);
+        QCOMPARE(evidence(qdir, QStringLiteral("q7k2m"), 2).size(), 2);
+        QCOMPARE(evidenceKind(QStringLiteral("x.gif")), QStringLiteral("image"));
+        QVERIFY(evidence(qdir, QStringLiteral("../x")).isEmpty());  // not an item id
+    }
+
     void failureMessage_detailAndTail() {
         const QString m = failureMessage(QStringLiteral("tests: failed (exit 1)"), QStringLiteral("boom\n"));
         QVERIFY(m.contains(QStringLiteral("tests: failed (exit 1)")));

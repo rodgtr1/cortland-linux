@@ -24,13 +24,16 @@
 # Commits use whatever identity git has (Cortland passes the person's in), and
 # each report says what the worker could see at its start: whether its
 # worktree was trusted in its ~/.claude.json, whether its task file could be
-# read, and who its commits are by.
+# read, and who its commits are by; and the evidence it saved each round (a
+# round-N.png in the evidence folder its brief names, or none).
 mode=${1:-pass}
 ctl=${2:-cortland-ctl}
 brief=${!#}
 item=$(grep -o 'Do queue item q[a-z0-9]*' <<<"$brief" | head -1 | awk '{print $4}')
 [ -n "$item" ] || item=unknown
 taskfile=$(grep -o 'The task file [^ ]* has' <<<"$brief" | head -1 | awk '{print $4}')
+# The item's evidence folder, from the brief: each round saves a "screenshot" there.
+evidence=$(grep -o 'other evidence of your work in [^ ]*' <<<"$brief" | head -1 | awk '{print $7}')
 
 agent() { printf '\033]666;vte.ext.cortland.agent=%s\033\\' "$1"; }
 commit() { git commit -qam "$1" >/dev/null 2>&1 || { git add -A && git commit -qm "$1"; }; }
@@ -57,8 +60,12 @@ work() {
         fail-once) if [ $round -eq 1 ]; then touch FAIL; git add FAIL; else git rm -q -f FAIL 2>/dev/null; rm -f FAIL; fi ;;
     esac
     commit "$item: round $round"
+    shot=none
+    if [ -n "$evidence" ] && printf 'PNG round %s\n' "$round" >"$evidence/round-$round.png" 2>/dev/null; then
+        shot=$evidence/round-$round.png
+    fi
     author=$(git log -1 --format='%an <%ae>')
-    "$ctl" report "Round $round of $item done: wrote queue-$item.txt and committed. $seen author=$author" >/dev/null
+    "$ctl" report "Round $round of $item done: wrote queue-$item.txt and committed. $seen author=$author evidence=$shot" >/dev/null
     echo "reported round $round"
 }
 

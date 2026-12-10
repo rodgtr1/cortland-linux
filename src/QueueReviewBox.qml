@@ -280,15 +280,29 @@ Item {
                     }
                 }
 
-                // The worker's report, in a line.
+                // The worker's report, in a line; and its evidence, a link
+                // to the drawer's Evidence ("3 screenshots").
                 Column {
                     width: parent.width
                     spacing: box.v.px(6)
-                    Text {
-                        text: qsTr("Report")
-                        color: box.v.cSub
-                        font.pixelSize: box.v.px(12)
-                        font.weight: Font.DemiBold
+                    Item {
+                        width: parent.width
+                        height: Math.max(reportLabel.implicitHeight, evidenceLink.visible ? evidenceLink.implicitHeight : 0)
+                        Text {
+                            id: reportLabel
+                            text: qsTr("Report")
+                            color: box.v.cSub
+                            font.pixelSize: box.v.px(12)
+                            font.weight: Font.DemiBold
+                        }
+                        Link {
+                            id: evidenceLink
+                            objectName: "queueReviewEvidence"
+                            visible: text.length > 0
+                            anchors.right: parent.right
+                            text: box.v.evidenceLine(box.d)
+                            onTapped: box.v.showEvidence()
+                        }
                     }
                     Text {
                         objectName: "queueReviewSummary"

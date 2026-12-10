@@ -100,6 +100,11 @@ either arrives in your input.
   `git config user.*`, no `--author`, no `-c user.*`).
 - Report with `cortland-ctl report "<what you did, against done-when>"`. Cortland runs
   the checks; if they fail you get the failure once to fix.
+- Save evidence (screenshots, recordings, logs that show the work) in the item's
+  evidence folder, `.cortland/queue/reports/<id>/` in the main checkout (your brief gives
+  the full path; your sandbox can write it). Not a scratch or temp folder: it's gone by
+  review. Cite each file in your report by that path. The reviewer and the person look
+  there; a change to the interface needs a screenshot of it.
 
 **Ask or add a fix item?**
 
@@ -151,5 +156,6 @@ judge it with fresh eyes. You are in its worktree, on its branch.
 - `follow_ups` when it passes but something is left; `send_back` when it doesn't do
   what the spec asks yet. `needs_you` only for what isn't yours: a change of scope, a
   product choice, something you can't judge, or a change to the interface you can't
-  see (no screenshots of it).
+  see (no screenshots of it in the item's evidence folder, which your brief names; you
+  can read it, not change it).
 - Don't `cortland-ctl report` or `ask`: a question counts as `needs_you`.

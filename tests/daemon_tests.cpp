@@ -4552,6 +4552,67 @@ private slots:
         QVERIFY(!closed(workerPane));
     }
 
+    // The item's evidence folder (reports/<id>/): made as its run starts,
+    // named in the worker's brief and mounted read-write in its sandbox (with
+    // nothing more of the main checkout than that and the task folder, read
+    // only), named in the reviewer's brief and mounted read-only in its; and
+    // queue_show lists what's in it.
+    void queueEvidenceFolderForWorkerAndReviewer() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        const QString allowed = r.q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(allowed));
+        r.add(QStringLiteral("qevd2"));
+        auto it0 = r.item(QStringLiteral("qevd2"));
+        it0->sandboxAllow = {allowed};
+        QVERIFY(queue::saveItem(r.q.qdir, *it0));
+        const QString evidence = queue::evidenceDir(r.q.qdir, QStringLiteral("qevd2"));
+        QCOMPARE(evidence, r.q.qdir + QStringLiteral("/reports/qevd2"));
+        QVERIFY(!QFileInfo::exists(evidence));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qevd2"))->verdict.isEmpty(), 30000);
+        QVERIFY(QFileInfo(evidence).isDir());
+
+        const QString tasks = taskboard::tasksDir(r.q.root, r.q.root);
+        auto strings = [](const QJsonValue& v) {
+            QStringList out;
+            for (const QJsonValue& x : v.toArray()) out << x.toString();
+            return out;
+        };
+        QJsonObject workerSplit;
+        for (const QJsonObject& sp : r.q.splits())
+            if (QJsonDocument(sp.value(QStringLiteral("command")).toArray()).toJson().contains("worker.sh")) workerSplit = sp;
+        QVERIFY(!workerSplit.isEmpty());
+        QCOMPARE(strings(workerSplit.value(QStringLiteral("sandbox_rw"))), (QStringList{allowed, evidence}));
+        QCOMPARE(strings(workerSplit.value(QStringLiteral("sandbox_ro"))), QStringList{tasks});
+        const QString workerBrief = strings(workerSplit.value(QStringLiteral("command"))).join(QLatin1Char(' '));
+        QVERIFY2(workerBrief.contains(QStringLiteral("other evidence of your work in ") + evidence), qPrintable(workerBrief.right(1500)));
+
+        const QList<QJsonObject> reviewers = r.reviewerSplits();
+        QCOMPARE(reviewers.size(), 1);
+        QCOMPARE(strings(reviewers.first().value(QStringLiteral("sandbox_ro"))), (QStringList{tasks, evidence}));
+        QVERIFY(strings(reviewers.first().value(QStringLiteral("sandbox_rw"))).isEmpty());
+        const QString brief = QString::fromUtf8(r.q.rig.read(QStringLiteral("brief-qevd2.txt")));
+        QVERIFY2(brief.contains(QStringLiteral("evidence are in ") + evidence), qPrintable(brief.left(1500)));
+
+        // queue_show: nothing until there's a file; then each one.
+        QVERIFY(!r.show(QStringLiteral("qevd2")).contains(QStringLiteral("evidence")));
+        QFile shot(evidence + QStringLiteral("/after.png"));
+        QVERIFY(shot.open(QIODevice::WriteOnly));
+        shot.write("png!");
+        shot.close();
+        const QJsonArray listed = r.show(QStringLiteral("qevd2")).value(QStringLiteral("evidence")).toArray();
+        QCOMPARE(listed.size(), 1);
+        const QJsonObject e = listed.first().toObject();
+        QCOMPARE(e.value(QStringLiteral("path")).toString(), shot.fileName());
+        QCOMPARE(e.value(QStringLiteral("name")).toString(), QStringLiteral("after.png"));
+        QCOMPARE(e.value(QStringLiteral("kind")).toString(), QStringLiteral("image"));
+        QCOMPARE(e.value(QStringLiteral("size")).toInt(), 4);
+    }
+
     // review: send_back sends the feedback itself, the worker's next report
     // gets a fresh review, and after max_review_rounds it's yours.
     void queueReviewerSendsBackUpToMaxRounds() {

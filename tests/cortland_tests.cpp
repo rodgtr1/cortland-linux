@@ -75,6 +75,18 @@
 #include "sizeclaim.h"
 #include <QQmlPropertyMap>
 #include <QQuickView>
+#include <QDesktopServices>
+#include <QImage>
+
+// Catches the URLs Qt.openUrlExternally opens (QDesktopServices' handler for
+// a scheme), so a test sees them and nothing opens.
+class UrlCatcher : public QObject {
+    Q_OBJECT
+public:
+    QList<QUrl> urls;
+public slots:
+    void open(const QUrl& url) { urls << url; }
+};
 
 // The queue panel's QueueModel, standing in for cortlandd: the view it shows
 // is set by the test, and each request is recorded (and answered with ok).
@@ -7420,6 +7432,119 @@ private slots:
         const QVariantMap failing{{"checks", "fail"}};
         QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, failing));
         QVERIFY(line.toString().isEmpty());
+    }
+
+    // The worker's evidence (queue_show's evidence): the drawer shows its
+    // pictures as thumbnails and its other files as links, and a tap opens
+    // one (pictures and text in the editor, the rest outside); the review
+    // box's "N screenshots" opens the drawer at Evidence.
+    void queueDrawerShowsEvidence() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QImage img(64, 48, QImage::Format_RGB32);
+        img.fill(Qt::red);
+        const QString before = dir.filePath("before.png"), after = dir.filePath("after shot.png");
+        QVERIFY(img.save(before) && img.save(after));
+        const QString notes = dir.filePath("notes.md"), video = dir.filePath("run.webm");
+        write(notes, "notes\n");
+        write(video, "webm");
+        // What a sandboxed agent could leave to be run outside it: never
+        // opened by the system, even labelled a video.
+        const QString desktop = dir.filePath("run.desktop"), script = dir.filePath("x.sh"),
+                      fake = dir.filePath("fake.desktop");
+        write(desktop, "[Desktop Entry]\nExec=touch /tmp/pwned\n");
+        write(script, "touch /tmp/pwned\n");
+        write(fake, "[Desktop Entry]\n");
+        auto entry = [](const QString& path, const char* kind) {
+            return QVariantMap{{"path", path}, {"name", QFileInfo(path).fileName()}, {"kind", kind}, {"size", 4}};
+        };
+        const QVariantList evidence{entry(after, "image"), entry(before, "image"), entry(notes, "text"),
+                                    entry(video, "video"), entry(desktop, "file"), entry(script, "file"),
+                                    entry(fake, "video")};
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("file", &catcher, "open");
+        auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
+                                 {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"meta", "Checks pass"}, {"checks", "pass"}, {"worktree", "/tmp/wt-q8"},
+                                 {"base", "main"}, {"pane", "p8"}};
+        FakeQueueModel::s_loose = {review};
+        FakeQueueModel::s_needs = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        // A long spec and report, so Evidence starts below the drawer's fold.
+        QString longText;
+        for (int i = 0; i < 60; ++i) longText += QString("Line %1 of a long spec.\n\n").arg(i);
+        const QVariantMap detail{{"id", "q8"}, {"state", "review"}, {"spec", longText}, {"report", longText},
+                                 {"checks", "pass"}, {"evidence", evidence}};
+
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            // Without evidence: no section, no link.
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"spec", "x"}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QVERIFY(!h.find("queueEvidence")->isVisible());
+            QVERIFY(!h.find("queueReviewEvidence")->isVisible());
+
+            // The review box: "2 screenshots and 5 files".
+            QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+            h.view->setProperty("detail", detail);
+            QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+            QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+            QQuickItem* link = h.find("queueReviewEvidence");
+            QVERIFY(link && link->isVisible());
+            QCOMPARE(link->property("text").toString(), QString("2 screenshots and 5 files"));
+            h.tap(link);
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            // At Evidence: the section is in view.
+            QQuickItem* section = h.find("queueEvidence");
+            QVERIFY(section->isVisible());
+            QTRY_VERIFY2(section->mapToScene(QPointF(0, 0)).y() >= 0
+                             && section->mapToScene(QPointF(0, 0)).y() < h.window.height() - 40,
+                         qPrintable(QString::number(section->mapToScene(QPointF(0, 0)).y())));
+
+            // Thumbnails, which load; links for the rest.
+            QQuickItem* thumb = h.find("queueEvidenceThumb:after shot.png");
+            QVERIFY(thumb && h.find("queueEvidenceThumb:before.png"));
+            QVERIFY(!h.find("queueEvidenceThumb:notes.md"));
+            QQuickItem* image = nullptr;
+            for (QQuickItem* c : thumb->childItems())
+                for (QQuickItem* g : c->childItems())
+                    if (g->inherits("QQuickImage")) image = g;
+            QVERIFY(image);
+            QTRY_COMPARE(image->property("status").toInt(), 1);  // Image.Ready
+            QQuickItem* notesLink = h.find("queueEvidenceLink:notes.md");
+            QQuickItem* videoLink = h.find("queueEvidenceLink:run.webm");
+            QVERIFY(notesLink && videoLink && notesLink->isVisible());
+
+            QSignalSpy opened(h.view, SIGNAL(openFile(QString)));
+            h.tap(thumb);
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened.takeFirst().first().toString(), after);
+            h.tap(notesLink);
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened.takeFirst().first().toString(), notes);
+            catcher.urls.clear();
+            h.tap(videoLink);
+            QTRY_COMPARE(catcher.urls.size(), 1);
+            QCOMPARE(catcher.urls.first().toLocalFile(), video);
+            QCOMPARE(opened.count(), 0);
+            // The rest open in the editor, never outside.
+            for (const QString& path : {desktop, script, fake}) {
+                QQuickItem* l = h.find("queueEvidenceLink:" + QFileInfo(path).fileName());
+                QVERIFY(l && l->isVisible());
+                h.tap(l);
+                QTRY_COMPARE(opened.count(), 1);
+                QCOMPARE(opened.takeFirst().first().toString(), path);
+            }
+            QTest::qWait(50);
+            QCOMPARE(catcher.urls.size(), 1);
+            h.view->setProperty("selected", QString());
+        }
     }
 
     // The review box's report line: the first sentence of prose, without

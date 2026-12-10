@@ -438,6 +438,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         // Each agent review's verdict, its whole text.
                         if (const QJsonArray reviews = readReviews(qdir, it.id); !reviews.isEmpty())
                             o[QStringLiteral("reviews")] = reviews;
+                        // What the worker saved to show its work.
+                        if (const QJsonArray ev = queue::evidence(qdir, it.id); !ev.isEmpty())
+                            o[QStringLiteral("evidence")] = ev;
                         return {{QStringLiteral("item"), o}};
                     }
                     return {{QStringLiteral("error"), QStringLiteral("No queue item %1 in %2").arg(id, root)}};
@@ -1116,6 +1119,12 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 made = taskboard::createNew(t.file, taskboard::render(t), &error);
             }
             if (!made) return giveUp(error.isEmpty() ? QStringLiteral("couldn't create its task") : error);
+            // Its evidence folder: the one folder of the main checkout its
+            // sandbox may write (its task file only read), so screenshots
+            // outlive the worker's scratch folder. A retry keeps what's there.
+            const QString evidence = queue::evidenceDir(qdir, item.id);
+            if (!QDir().mkpath(evidence) || QFileInfo(evidence).isSymLink())
+                return giveUp(QStringLiteral("couldn't make its evidence folder %1").arg(evidence));
             m_tasks.insert(t.id, t);
             pushTaskChange(&m_tasks[t.id]);
             const QString taskId = t.id;
@@ -1123,7 +1132,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             QJsonObject spawn{{QStringLiteral("action"), QStringLiteral("task_spawn")},
                               {QStringLiteral("task"), taskId},
                               {QStringLiteral("role"), item.id},
-                              {QStringLiteral("text"), queue::workerPart(planned)},
+                              {QStringLiteral("text"), queue::workerPart(planned, evidence)},
                               {QStringLiteral("done_when"), queue::workerDoneWhen(planned)},
                               {QStringLiteral("command"), QJsonArray::fromStringList(argv)},
                               {QStringLiteral("brief"), true},
@@ -1135,7 +1144,8 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                               // and the task file is in the main checkout.
                               {QStringLiteral("sandbox_trust"), true},
                               {QStringLiteral("sandbox_ro"), QJsonArray{dir}},
-                              {QStringLiteral("sandbox_rw"), QJsonArray::fromStringList(item.sandboxAllow)}};
+                              {QStringLiteral("sandbox_rw"),
+                               QJsonArray::fromStringList(QStringList(item.sandboxAllow) << evidence)}};
             if (!prepared.identity.isEmpty()) spawn[QStringLiteral("env")] = QJsonArray::fromStringList(prepared.identity);
             if (opensTab) {
                 spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root);
@@ -1671,6 +1681,10 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     if (!worker) return;
     const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker());
     if (argv.isEmpty()) return;
+    // The worker's evidence folder, read-only (made now for a run from before
+    // there was one: a mount needs a folder). Never a link's target.
+    QString evidence = queue::evidenceDir(qdir, id);
+    if (!QDir().mkpath(evidence) || QFileInfo(evidence).isSymLink()) evidence.clear();
 
     // A fresh round: its verdict comes with queue_verdict.
     it->reviewRound += 1;
@@ -1698,7 +1712,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     QJsonObject spawn{{QStringLiteral("action"), QStringLiteral("task_spawn")},
                       {QStringLiteral("task"), t.id},
                       {QStringLiteral("role"), QStringLiteral("reviewer")},
-                      {QStringLiteral("text"), queue::reviewerPart(*it, checksSummary(qdir, *it))},
+                      {QStringLiteral("text"), queue::reviewerPart(*it, checksSummary(qdir, *it), evidence)},
                       {QStringLiteral("done_when"), queue::reviewerDoneWhen(*it)},
                       {QStringLiteral("command"), QJsonArray::fromStringList(argv)},
                       {QStringLiteral("brief"), true},
@@ -1706,7 +1720,10 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                       {QStringLiteral("direction"), QStringLiteral("down")},
                       {QStringLiteral("sandbox"), it->sandbox},
                       {QStringLiteral("sandbox_trust"), true},
-                      {QStringLiteral("sandbox_ro"), QJsonArray{taskboard::tasksDir(root, root)}}};
+                      // The worker's evidence, to look at, not change.
+                      {QStringLiteral("sandbox_ro"),
+                       evidence.isEmpty() ? QJsonArray{taskboard::tasksDir(root, root)}
+                                          : QJsonArray{taskboard::tasksDir(root, root), evidence}}};
     if (splitFrom.isEmpty()) {
         spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root);
         spawn[QStringLiteral("cwd")] = root;

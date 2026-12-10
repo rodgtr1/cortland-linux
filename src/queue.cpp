@@ -3,6 +3,7 @@
 #include "taskboard.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -869,6 +870,58 @@ QString reportPath(const QString& dir, const QString& id) {
     return QDir(dir).filePath(QStringLiteral("reports/") + id + QStringLiteral(".md"));
 }
 
+QString evidenceDir(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("reports/") + id);
+}
+
+QString evidenceKind(const QString& name) {
+    const QString ext = QFileInfo(name).suffix().toLower();
+    static const QSet<QString> images{QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
+                                      QStringLiteral("gif"), QStringLiteral("webp")};
+    static const QSet<QString> videos{QStringLiteral("mp4"), QStringLiteral("webm"), QStringLiteral("mkv"),
+                                      QStringLiteral("mov"), QStringLiteral("avi")};
+    static const QSet<QString> texts{QStringLiteral("txt"),  QStringLiteral("md"),   QStringLiteral("log"),
+                                     QStringLiteral("json"), QStringLiteral("csv"),  QStringLiteral("diff"),
+                                     QStringLiteral("patch"), QStringLiteral("yaml"), QStringLiteral("yml"),
+                                     QStringLiteral("toml"), QStringLiteral("xml"),  QStringLiteral("svg")};
+    if (images.contains(ext)) return QStringLiteral("image");
+    if (videos.contains(ext)) return QStringLiteral("video");
+    if (texts.contains(ext)) return QStringLiteral("text");
+    return QStringLiteral("file");
+}
+
+QJsonArray evidence(const QString& dir, const QString& id, int max) {
+    const QString folder = evidenceDir(dir, id);
+    QFileInfo top(folder);
+    if (!isItemId(id) || top.isSymLink() || !top.isDir()) return {};
+    struct File {
+        QString name;
+        QString path;
+        qint64 size;
+    };
+    QList<File> files;
+    // A link isn't followed, nor listed: what's listed is in the folder.
+    QDirIterator walk(folder, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden,
+                      QDirIterator::Subdirectories);
+    const QDir base(folder);
+    while (walk.hasNext() && files.size() < 10000) {
+        walk.next();
+        const QFileInfo f = walk.fileInfo();
+        if (f.isSymLink() || !f.isFile()) continue;
+        files << File{base.relativeFilePath(f.filePath()), f.filePath(), f.size()};
+    }
+    std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.name < b.name; });
+    QJsonArray out;
+    for (const File& f : files) {
+        if (out.size() >= max) break;
+        out << QJsonObject{{QStringLiteral("path"), f.path},
+                           {QStringLiteral("name"), f.name},
+                           {QStringLiteral("kind"), evidenceKind(f.name)},
+                           {QStringLiteral("size"), double(f.size)}};
+    }
+    return out;
+}
+
 QString slug(const QString& title) {
     QString out;
     bool dash = false;
@@ -920,7 +973,7 @@ QString taskRequest(const Item& it, const QList<Handoff>& deps) {
     return out;
 }
 
-QString workerPart(const Item& it) {
+QString workerPart(const Item& it, const QString& evidence) {
     QString part = QStringLiteral("Do queue item %1, as the request above describes, in this worktree").arg(it.id);
     if (!it.branch.isEmpty()) part += QStringLiteral(" (branch %1").arg(it.branch);
     if (!it.base.isEmpty()) part += QStringLiteral(", started from %1").arg(it.base);
@@ -934,6 +987,12 @@ QString workerPart(const Item& it) {
                            "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one "
                            "in the handoff> \"<what's wrong, where, how to tell it's fixed>\" (it waits as a "
                            "draft), say so in your report, and carry on with your own item.");
+    if (!evidence.isEmpty())
+        part += QStringLiteral("\nEvidence: save screenshots, recordings and other evidence of your work in %1 (not a "
+                               "scratch folder, which is gone by review) and cite each in your report by that path. "
+                               "The reviewer and the person look there; a change to the interface needs a "
+                               "screenshot of it.")
+                    .arg(evidence);
     return part;
 }
 
@@ -1097,7 +1156,7 @@ QStringList reviewerArgv(const Item& it, const QString& configured, const QStrin
     return QProcess::splitCommand(cmd);
 }
 
-QString reviewerPart(const Item& it, const QString& checks) {
+QString reviewerPart(const Item& it, const QString& checks, const QString& evidence) {
     const QString base = it.base.isEmpty() ? QStringLiteral("<base>") : it.base;
     const QString branch = it.branch.isEmpty() ? QStringLiteral("HEAD") : it.branch;
     QString part = QStringLiteral(
@@ -1108,6 +1167,11 @@ QString reviewerPart(const Item& it, const QString& checks) {
                        "or its commit messages: check the work, with fresh eyes.\n")
                        .arg(it.id, branch, base);
     part += QStringLiteral("Checks: %1\n").arg(checks.trimmed().isEmpty() ? QStringLiteral("none ran") : checks.trimmed());
+    if (!evidence.isEmpty())
+        part += QStringLiteral("Evidence: the worker's screenshots, recordings and other evidence are in %1 (you can "
+                               "read it, not change it). For a change to the interface, look at them: they're how you "
+                               "see it.\n")
+                    .arg(evidence);
     part += QStringLiteral(
         "Don't change anything: no edits, commits, checkouts, merges or pushes. You may run read-only "
         "commands and the tests, leaving no new files. Cortland records the branch and the worktree as your "
@@ -1121,11 +1185,11 @@ QString reviewerPart(const Item& it, const QString& checks) {
         "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
         "wrong, where, and what done looks like.\n"
         "- needs_you: only for what isn't yours to decide or judge: a change of scope, a product choice, "
-        "something you can't judge; and a change to the interface you can't see (no screenshots of it). The "
+        "something you can't judge; and a change to the interface you can't see (no screenshots of it%2). The "
         "text says what the person must decide.\n"
         "The verdict ends your review (your pane closes): don't report with cortland-ctl report, and don't ask "
         "questions (a question is a needs_you).")
-                .arg(it.id);
+                .arg(it.id, evidence.isEmpty() ? QString() : QStringLiteral(" in %1").arg(evidence));
     return part;
 }
 

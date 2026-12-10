@@ -155,6 +155,10 @@ check "commits are the person's: git identity passed into the sandbox" \
     '[ "$(git -C "$testbed" log -1 --format="%an <%ae>" "$(field "$a" branch)")" = "Queue Person <person@example.test>" ] &&
      [[ "$report_a" == *"author=Queue Person"* ]]'
 check "the task file is readable from the sandbox" '[[ "$report_a" == *taskfile=readable* ]]'
+evidence_a=$testbed/.cortland/queue/reports/$a
+check "the worker saves evidence from its sandbox in the item's evidence folder, listed by queue show" \
+    '[[ "$report_a" == *"evidence=$evidence_a/round-1.png"* ]] && [ -f "$evidence_a/round-1.png" ] &&
+     [ "$(ctl queue show "$a" | jq -r ".evidence[0].name + \" \" + .evidence[0].kind")" = "round-1.png image" ]'
 pane_a=$(worker_pane "$a")
 check "workers are sandboxed by default" '[ "$(ctl pane sandbox-info "$pane_a" | jq -r .sandboxed)" = true ]'
 tab_a=$(ctl pane list | jq -r --arg p "$pane_a" '.result.panes[] | select(.pane_id == $p) | .tab_id')
@@ -174,6 +178,8 @@ check "checks pass: the reviewer accepts, with a sign-off, and leaves it for you
 check "the reviewer is a second worker of the item's task, its pane closed after its verdict" \
     'rp=$(ctl task status "$(field "$a" task)" | jq -r ".workers[1] | select(.role == \"reviewer\") | .pane_id") && [ -n "$rp" ] &&
      wait_for "! pane_open $rp"'
+check "the reviewer sees the evidence, read-only" \
+    '[[ "$(field "$a" verdict_text)" == *"evidence: round-1.png (read-only)"* ]]'
 check "the verdict is in the task file" 'grep -q "Verdict, review 1 (review: suggest): accepted" "$(ctl task status "$(field "$a" task)" | jq -r .file)"'
 check "a verdict from outside the reviewer's pane is refused" '! ctl queue verdict "$a" accept "Me too." >/dev/null 2>&1'
 

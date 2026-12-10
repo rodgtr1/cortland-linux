@@ -4,7 +4,8 @@ import QtQuick.Controls
 // The queue's detail drawer (QueueView.qml), sliding in from the right: id
 // and where, title and status, worker, branch, base and after, the worker's
 // question with an answer box when blocked, the spec, in review what it's
-// done when, the report, the agent review's verdicts, and each check with its
+// done when, the report, the worker's evidence (its pictures as thumbnails,
+// other files as links), the agent review's verdicts, and each check with its
 // output, and the actions for
 // the item's state (a feedback box for Send back).
 Rectangle {
@@ -32,6 +33,17 @@ Rectangle {
     // Focus the answer box and scroll it (and Send answer) into view, below
     // however long the question is.
     function focusAnswer() { Qt.callLater(() => { answer.forceActiveFocus(); drawer.scrollToAnswer() }) }
+    // To the Evidence section (the review box's "N screenshots").
+    function scrollToEvidence() {
+        Qt.callLater(() => {
+            // Not evidenceCol.visible: false while the drawer fades in.
+            if (drawer.evidenceImages.length + drawer.evidenceFiles.length === 0) return
+            const top = evidenceCol.mapToItem(col, 0, 0).y + col.y - drawer.v.px(16)
+            flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
+        })
+    }
+    readonly property var evidenceImages: v.evidenceImages(d)
+    readonly property var evidenceFiles: v.evidenceFiles(d)
     function scrollToAnswer() {
         const top = answer.mapToItem(col, 0, 0).y + col.y
         const bottom = top + answer.height + drawer.v.px(56)
@@ -456,6 +468,91 @@ Rectangle {
                 spacing: drawer.v.px(8)
                 Heading { text: qsTr("Report") }
                 Markdown { objectName: "queueReport"; text: (drawer.d.report || "").trim() }
+            }
+
+            // The worker's evidence (its evidence folder): pictures as
+            // thumbnails in a wrapping row, other files as links; a tap opens one.
+            Column {
+                id: evidenceCol
+                objectName: "queueEvidence"
+                visible: drawer.evidenceImages.length + drawer.evidenceFiles.length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Evidence") }
+                Flow {
+                    visible: drawer.evidenceImages.length > 0
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    Repeater {
+                        model: drawer.evidenceImages
+                        delegate: Column {
+                            id: thumb
+                            required property var modelData
+                            objectName: "queueEvidenceThumb:" + modelData.name
+                            width: drawer.v.px(120)
+                            spacing: drawer.v.px(4)
+                            Rectangle {
+                                width: parent.width
+                                height: drawer.v.px(80)
+                                radius: 6
+                                color: drawer.v.cLine
+                                border.width: 1
+                                border.color: thumbHover.hovered ? drawer.v.cRunning : drawer.v.cLine
+                                clip: true
+                                Image {
+                                    anchors.fill: parent
+                                    anchors.margins: 1
+                                    source: drawer.v.fileUrl(thumb.modelData.path)
+                                    sourceSize.width: drawer.v.px(240)
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                    cache: false
+                                }
+                            }
+                            Text {
+                                width: parent.width
+                                text: thumb.modelData.name
+                                color: drawer.v.cSub
+                                elide: Text.ElideMiddle
+                                font.pixelSize: drawer.v.px(11)
+                            }
+                            HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
+                            TapHandler {
+                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                onPressedChanged: if (pressed) drawer.v.activated()
+                                onTapped: drawer.v.openEvidence(thumb.modelData)
+                            }
+                            ToolTip.visible: thumbHover.hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: thumb.modelData.path
+                        }
+                    }
+                }
+                Repeater {
+                    model: drawer.evidenceFiles
+                    delegate: Item {
+                        id: fileLink
+                        required property var modelData
+                        objectName: "queueEvidenceLink:" + modelData.name
+                        width: parent.width
+                        height: fileText.implicitHeight
+                        Text {
+                            id: fileText
+                            width: parent.width
+                            text: fileLink.modelData.name
+                            color: linkHover.hovered ? drawer.v.cText : drawer.v.cRunning
+                            elide: Text.ElideMiddle
+                            font.family: drawer.v.mono
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onPressedChanged: if (pressed) drawer.v.activated()
+                            onTapped: drawer.v.openEvidence(fileLink.modelData)
+                        }
+                    }
+                }
             }
 
             // The agent review: what it's doing now, and each verdict so far.
