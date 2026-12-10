@@ -497,14 +497,15 @@ Item {
                     if (tone === "bad") return appTheme.error
                     return appTheme.overlay0
                 }
-                // The avatar's pose: needs you first, then a failure, then
-                // its own work, then a lead waiting on busy workers.
+                // The avatar's pose: needs you first, then a failure, then a
+                // lead waiting on busy workers (even while its own turn runs,
+                // as it usually waits inside one), then its own work.
                 readonly property string avatarPose: {
                     const st = view.agentState
                     if (view.running && st === "ready") return "ready"
                     if (tag.tone === "bad" || tag.failed) return "failed"
-                    if (st === "working") return "working"
                     if (tag.lead && (tag.busyWorkers || 0) > 0) return "lead"
+                    if (st === "working") return "working"
                     if (st === "done" || tag.tone === "good") return "done"
                     return "idle"
                 }
