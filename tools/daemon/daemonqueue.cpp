@@ -20,6 +20,7 @@
 #include "sandbox.h"
 #include "queue.h"
 #include "taskboard.h"
+#include "verify.h"
 #include "worktrees.h"
 
 #include <QDateTime>
@@ -186,9 +187,11 @@ QStringList gitIdentityEnv(const QString& root) {
             QStringLiteral("GIT_COMMITTER_NAME=") + name, QStringLiteral("GIT_COMMITTER_EMAIL=") + email};
 }
 
+// Checks to run: a command from the repository's verify.toml or config.toml's
+// [verify] (verify::hasCommands). A starter with every command commented out
+// is no checks.
 bool repoHasChecks(const QString& root, const Config* config) {
-    if (QFileInfo::exists(QDir(root).filePath(QStringLiteral(".cortland/verify.toml")))) return true;
-    return config && !config->section(QStringLiteral("verify")).value(QStringLiteral("commands")).toList().isEmpty();
+    return verify::hasCommands(root, config ? config->section(QStringLiteral("verify")) : QVariantMap{});
 }
 
 }  // namespace
@@ -318,11 +321,20 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     return mergedCache.value(b);
                 };
                 const queue::Pick pick = queue::pickNext(items, max, isMerged, def);
+                // Every ready item's own wait (pick-next stops at the first it
+                // starts), and whether it would start now, slots aside: what a
+                // paused runner holds back.
+                const QHash<QString, QString> held = queue::readyButWaiting(items, isMerged, def);
+                auto annotate = [&](QJsonObject& o, const queue::Item& it) {
+                    const QString why = pick.waiting.value(it.id, held.value(it.id));
+                    if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
+                    if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
+                };
                 if (show) {
                     for (const queue::Item& it : items) {
                         if (it.id != id) continue;
                         QJsonObject o = itemWithGit(root, it, def, true);
-                        if (pick.waiting.contains(it.id)) o[QStringLiteral("waiting")] = pick.waiting.value(it.id);
+                        annotate(o, it);
                         const QString report = readText(queue::reportPath(qdir, it.id));
                         if (!report.isEmpty()) o[QStringLiteral("report")] = report;
                         // The last checks, one entry each (name, state, exit_code, output_tail).
@@ -338,7 +350,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!wantState.isEmpty() && queue::stateName(it->state) != wantState) continue;
                     if (!wantStack.isEmpty() && it->stack != wantStack) continue;
                     QJsonObject o = itemWithGit(root, *it, def, false);
-                    if (pick.waiting.contains(it->id)) o[QStringLiteral("waiting")] = pick.waiting.value(it->id);
+                    annotate(o, *it);
                     out << o;
                 }
                 QJsonObject res{{QStringLiteral("root"), root}, {QStringLiteral("default_branch"), def},

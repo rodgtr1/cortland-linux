@@ -189,6 +189,12 @@ struct Pick {
     QHash<QString, QString> waiting;
 };
 Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch);
+// Pick-next's rule for every ready item, slots aside: why each one that
+// couldn't start now waits (dependencies not met, or no base yet). A ready
+// item not in it would start if the runner were on with a free slot: what a
+// paused runner holds back.
+QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
+                                        const QString& defaultBranch);
 
 // Stale rule: the ids of items after `depId` that have started, which a
 // retry or drop of `depId` leaves stale.
@@ -283,7 +289,8 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a
 // running item's elapsed time.
 // `runnerOn` false: a ready item with nothing else to wait for says "Waiting
-// for the runner"; counts.startable is how many of those there are.
+// for the runner"; counts.startable is how many ready items would start now
+// (an item's `startable`, from cortlandd's queue::readyButWaiting).
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
                       const QString& defaultWorker = {}, bool runnerOn = true);
 // "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.

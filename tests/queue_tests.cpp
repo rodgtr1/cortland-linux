@@ -564,6 +564,40 @@ private slots:
         QVERIFY(!p.waiting.contains("qgggg"));  // never looked at: qffff came first
     }
 
+    // What a paused runner holds back (the panel's "N ready items won't
+    // start"): pick-next's rule for every ready item, slots aside.
+    void readyButWaiting_countsOnlyWhatWouldStart() {
+        // The empty-states mock's state 3: a two-phase stack, a loose item, a draft.
+        QList<Item> items{make("qaaaa", State::Ready), make("qbbbb", State::Ready, {"qaaaa"}),
+                          make("qcccc", State::Ready), make("qdddd", State::Draft)};
+        for (int i = 0; i < items.size(); ++i) items[i].order = i;
+        QHash<QString, QString> held = readyButWaiting(items, {}, "main");
+        QCOMPARE(held.size(), 1);  // phase two waits for phase one
+        QCOMPARE(held.value("qbbbb"), QStringLiteral("waits for qaaaa to be accepted"));
+        // Pick-next stops at qaaaa, so it never says why qbbbb waits.
+        QVERIFY(!pickNext(items, 2, {}, "main").waiting.contains("qbbbb"));
+        // Slots don't count: with every slot taken the same two would start.
+        items << make("qeeee", State::Running) << make("qffff", State::Running);
+        QCOMPARE(pickNext(items, 2, {}, "main").waiting.size(), 3);  // all "no free slot"
+        held = readyButWaiting(items, {}, "main");
+        QCOMPARE(held.keys(), QStringList{"qbbbb"});
+        // A base that can't be decided holds an item back too.
+        const QList<Item> merges{make("qaaaa", State::Done, {}, "queue/a"), make("qbbbb", State::Done, {}, "queue/b"),
+                                 make("qcccc", State::Ready, {"qaaaa", "qbbbb"})};
+        QCOMPARE(readyButWaiting(merges, [](const QString&) { return false; }, "main").value("qcccc"),
+                 QStringLiteral("merge qaaaa or qbbbb first"));
+
+        // The panel counts the items cortlandd marks startable.
+        const QJsonArray rows{
+            QJsonObject{{"id", "qaaaa"}, {"title", "Add multiply"}, {"state", "ready"}, {"startable", true}},
+            QJsonObject{{"id", "qbbbb"}, {"title", "Document"}, {"state", "ready"},
+                        {"waiting", "waits for qaaaa to be accepted"}},
+            QJsonObject{{"id", "qcccc"}, {"title", "Subtract"}, {"state", "ready"}, {"startable", true}},
+            QJsonObject{{"id", "qdddd"}, {"title", "Divide"}, {"state", "draft"}},
+        };
+        QCOMPARE(panelView(rows, {}, 0, {}, false)["counts"].toObject()["startable"].toInt(), 2);
+    }
+
     void pickNext_underMaxRunning() {
         QList<Item> items{make("qaaaa", State::Running), make("qbbbb", State::Checking), make("qcccc", State::Ready)};
         Pick p = pickNext(items, 2, {}, "main");

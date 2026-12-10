@@ -607,8 +607,9 @@ bool canMarkReady(const Item& it, bool repoHasChecks, QString* why) {
                               dw.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size() >= 2;
         if (!sentence) {
             if (why)
-                *why = QStringLiteral("this repo has no checks: done_when must be a sentence the worker reports "
-                                      "against");
+                *why = QStringLiteral("this repo has no checks, so its done_when must be a sentence saying what "
+                                      "done looks like, for the worker to report against (or set up checks in "
+                                      ".cortland/verify.toml)");
             return false;
         }
     }
@@ -678,6 +679,35 @@ QList<const Item*> panelOrder(const QList<Item>& items) {
     return out;
 }
 
+namespace {
+// A ready item could start now (slots aside): its dependencies are met and
+// its base can be decided. Else `why` says what it waits for.
+bool canStart(const Item& it, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch,
+              Base* base, QString* why) {
+    if (!depsMet(it, lookup, why)) return false;
+    const Base b = decideBase(it, lookup, isMerged, defaultBranch);
+    if (b.kind == Base::Wait) {
+        if (why) *why = b.waitReason;
+        return false;
+    }
+    if (base) *base = b;
+    return true;
+}
+}  // namespace
+
+QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
+                                        const QString& defaultBranch) {
+    QHash<QString, QString> out;
+    const auto byId = index(items);
+    const Lookup lookup = [&](const QString& id) { return byId.value(id, nullptr); };
+    for (const Item& it : items) {
+        if (it.state != State::Ready) continue;
+        QString why;
+        if (!canStart(it, lookup, isMerged, defaultBranch, nullptr, &why)) out.insert(it.id, why);
+    }
+    return out;
+}
+
 Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch) {
     Pick pick;
     const auto byId = index(items);
@@ -695,13 +725,9 @@ Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged
     for (const Item* it : ordered) {
         if (it->state != State::Ready) continue;
         QString why;
-        if (!depsMet(*it, lookup, &why)) {
+        Base base;
+        if (!canStart(*it, lookup, isMerged, defaultBranch, &base, &why)) {
             pick.waiting.insert(it->id, why);
-            continue;
-        }
-        const Base base = decideBase(*it, lookup, isMerged, defaultBranch);
-        if (base.kind == Base::Wait) {
-            pick.waiting.insert(it->id, base.waitReason);
             continue;
         }
         pick.id = it->id;
@@ -1170,8 +1196,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             counts[st] = counts.value(st).toInt() + 1;
         if (r != QLatin1String("done") && str(o, "state") != QLatin1String("dropped"))
             counts[QStringLiteral("open")] = counts.value(QStringLiteral("open")).toInt() + 1;
-        // Ready with nothing to wait for: what a paused runner holds back.
-        if (st == QLatin1String("ready") && str(o, "waiting").isEmpty())
+        // What a paused runner holds back: ready items that would start now
+        // (cortlandd's `startable`, pick-next's rule with slots aside; from
+        // an older one, ready with nothing to wait for).
+        if (st == QLatin1String("ready")
+            && (o.contains(QStringLiteral("startable")) ? o.value(QStringLiteral("startable")).toBool()
+                                                         : str(o, "waiting").isEmpty()))
             counts[QStringLiteral("startable")] = counts.value(QStringLiteral("startable")).toInt() + 1;
         if (r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) continue;
         counts[r] = counts.value(r).toInt() + 1;

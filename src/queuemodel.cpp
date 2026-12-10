@@ -1,8 +1,11 @@
 #include "queuemodel.h"
 
 #include "queue.h"
+#include "verify.h"
 
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJSEngine>
 #include <QJsonDocument>
@@ -168,6 +171,20 @@ void QueueModel::request(const QVariantMap& request, const QJSValue& callback) {
     QJsonObject r = QJsonObject::fromVariantMap(request);
     if (!r.contains(QStringLiteral("cwd"))) r[QStringLiteral("cwd")] = m_root.isEmpty() ? m_directory : m_root;
     call(r, callback);
+}
+
+QString QueueModel::checksFile() {
+    if (m_root.isEmpty()) return {};
+    const QString dir = QDir(m_root).filePath(QStringLiteral(".cortland"));
+    const QString path = QDir(dir).filePath(QStringLiteral("verify.toml"));
+    if (QFileInfo::exists(path)) return path;
+    if (!QDir().mkpath(dir)) return {};
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::NewOnly)) return QFileInfo::exists(path) ? path : QString();
+    f.write(verify::starterFile());
+    f.close();
+    scheduleRefresh();
+    return path;
 }
 
 void QueueModel::message(const QString& paneId, const QString& text, const QJSValue& callback) {

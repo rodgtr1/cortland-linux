@@ -181,7 +181,7 @@ any ──drop──▶ dropped
   worktree).
 - **No checks configured:** an item can't be marked ready unless its
   `done_when` is a sentence. In that case review shows the worker's report
-  and no check result, and the panel warns that this repo has no checks.
+  and no check result, and the panel notes that this repo has no checks.
 - **Send back count:** there's no limit, because you're the one sending.
   The automatic round on failed checks is limited to one.
 
@@ -311,6 +311,16 @@ sketched below where they differ.
   what needs you. Small motion: running pulses, the drawer slides.
 - The same component in the sidebar at narrow width (tracks shrink to one
   line per stack) and full width as a pane.
+- **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
+  an empty queue shows one centred message with "+ Add item" and the other
+  ways in (ask Claude, drop a .md), and no runner control or counts. The
+  runner, the counts and the Needs you and Tracks sections appear only once
+  there's something in them. The sidebar's title bar is one row (QUEUE ·
+  repo, and the icon that opens it full width); with items, one row holds
+  Start/Pause runner and + Add. A repo without checks gets one muted note,
+  "No checks set up", with "Set up checks →" (opens `.cortland/verify.toml`,
+  writing a starter when there's none); the `done_when` rule is explained
+  only when marking an item ready is refused for it.
 
 Earlier list layout, kept for its action list:
 

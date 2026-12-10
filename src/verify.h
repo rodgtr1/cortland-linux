@@ -88,6 +88,17 @@ QString repoFilePath(const QString& root);
 RepoFile parseRepoFile(const QByteArray& content);
 RepoFile readRepoFile(const QString& root);
 
+// A starter .cortland/verify.toml (the queue's "Set up checks"): what the
+// file is for and examples, every command commented out, so it has none.
+QByteArray starterFile();
+
+// Whether `root` has checks to run: at least one command from its
+// verify.toml (its own, or the main checkout's for a worktree) over
+// config.toml's `[verify]` table, merged as a run merges them. Trust aside:
+// a fetched file's commands count. A file that doesn't parse yields none, as
+// does one whose commands are all commented out or an explicit empty list.
+bool hasCommands(const QString& root, const QVariantMap& globalTable);
+
 // The main repository a worktree belongs to (its .git file's gitdir, up to
 // the `.git` directory's parent); the root itself otherwise.
 QString mainRepository(const QString& root);

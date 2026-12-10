@@ -97,6 +97,34 @@ Rectangle {
             ToolTip.delay: 600
             ToolTip.text: tip
         }
+        // The queue's repository and its way to the full-width view, in one
+        // row (docs/design/queue-empty-states-mock.html).
+        Text {
+            objectName: "sidebarQueueRepo"
+            visible: sidebar.panel === "queue" && queuePanel.model.repoName.length > 0
+            anchors.left: headerTitle.right
+            anchors.leftMargin: 5
+            anchors.right: queueTools.visible ? queueTools.left : parent.right
+            anchors.rightMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideMiddle
+            text: "· " + queuePanel.model.repoName
+            color: appTheme.subtext0
+            font.pixelSize: Math.round(11 * config.sidebarTextScale)
+        }
+        Row {
+            id: queueTools
+            visible: sidebar.panel === "queue" && queuePanel.model.root.length > 0
+            anchors.right: parent.right
+            anchors.rightMargin: 6
+            height: parent.height
+            HeaderIcon {
+                objectName: "sidebarQueueExpand"
+                svg: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'
+                tip: qsTr("Open the queue full width")
+                onClicked: sidebar.openQueue(queuePanel.model.root || sidebar.directory)
+            }
+        }
         Row {
             id: changesTools
             visible: sidebar.panel === "changes" && changesPanel.hasRepository && !remoteNotice.visible
@@ -154,11 +182,9 @@ Rectangle {
             id: queuePanel
             directory: !remoteHelper.isRemote ? sidebar.directory : ""
             shown: config.queueEnabled && sidebar.shown && sidebar.panel === "queue"
-            showExpand: true
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onGoToPane: (paneId) => sidebar.activated(paneId)
             onOpenDiff: (worktree, base) => sidebar.queueOpenDiff(worktree, base)
-            onExpand: (root) => sidebar.openQueue(root || sidebar.directory)
         }
     }
 

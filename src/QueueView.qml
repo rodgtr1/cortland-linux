@@ -11,9 +11,15 @@ import Cortland
 // Wide (a pane): the header with the runner, the Needs you cards, one track
 // per stack with a station per item and fix items on dashed spurs, the loose
 // items' row, and the detail drawer sliding in on the right. Narrow (the
-// sidebar): the same, with each stack on one line (title, dots, n/m) and the
-// drawer over the panel. Drag a track (or a loose item) to reorder what
-// starts first.
+// sidebar, whose title bar names the repository and opens this full width):
+// the runner and + Add in one row, then the same, with each stack on one line
+// (title, dots, n/m) and the drawer over the panel. Drag a track (or a loose
+// item) to reorder what starts first.
+//
+// Empty and first-item states (docs/design/queue-empty-states-mock.html): an
+// empty queue is one calm message with + Add item, and no runner or counts;
+// those, and the Needs you and Tracks sections, show once there's something
+// in them. A repository without checks gets one muted note with Set up checks.
 //
 // Everything goes through QueueModel to cortlandd as you, so Ready, Accept
 // and Send back work here; the view refreshes when cortlandd says the queue
@@ -26,15 +32,12 @@ Rectangle {
     // On screen: the model only asks cortlandd while it is.
     property bool shown: true
     readonly property bool narrow: width < 620
-    // The sidebar's view offers the full-width one.
-    property bool showExpand: false
     property alias model: qm
     readonly property alias drawerItem: drawer  // scripts and screenshots
 
     signal openFile(string path)
     signal goToPane(string paneId)
     signal openDiff(string worktree, string base)
-    signal expand(string root)
 
     color: narrow ? appTheme.mantle : appTheme.background
     clip: true
@@ -61,6 +64,8 @@ Rectangle {
     readonly property color cLine: appTheme.surface0
     readonly property color cBorder: appTheme.surface1
     readonly property color cCard: narrow ? appTheme.background : appTheme.mantle
+    // A quiet note's card: a step darker than the panel, as in the mock.
+    readonly property color cNote: narrow ? appTheme.crust : appTheme.mantle
     // Text on a filled (primary) button.
     readonly property color cOnFill: appTheme.dark ? appTheme.background : "white"
 
@@ -81,6 +86,11 @@ Rectangle {
     readonly property var counts: vd.counts || ({})
     readonly property var status: qm.status || ({})
     readonly property bool runnerOn: !!status.running
+    readonly property bool hasRoot: qm.root.length > 0
+    readonly property bool hasItems: needs.length > 0 || tracks.length > 0 || loose.length > 0
+    // Nothing queued: the one empty message, no runner, no sections.
+    readonly property bool empty: hasRoot && qm.loaded && !hasItems
+    readonly property bool noChecks: hasRoot && qm.loaded && status.has_checks === false
 
     property string selected: ""
     property var detail: ({})
@@ -154,6 +164,13 @@ Rectangle {
             if (then) then(res)
         })
     }
+    // "Set up checks →": the repository's verify.toml (a starter when it has
+    // none), in the editor.
+    function setUpChecks() {
+        const file = qm.checksFile()
+        if (file) view.openFile(file)
+        else view.say(qsTr("Couldn't write .cortland/verify.toml in %1").arg(qm.root), true)
+    }
     function toggleRunner() {
         qm.request({ action: runnerOn ? "queue_stop" : "queue_start" }, (ok, res) => {
             if (!ok) view.say(String(res), true)
@@ -193,8 +210,9 @@ Rectangle {
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
         primary: !view.runnerOn
         fill: view.cRunning
-        text: view.narrow ? (view.runnerOn ? qsTr("Pause") : qsTr("Start"))
-                          : (view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner"))
+        size: view.narrow ? 34 : 36
+        glyph: view.runnerOn ? "pause" : "play"
+        text: view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner")
         onClicked: view.toggleRunner()
         ToolTip.visible: hovered
         ToolTip.delay: 600
@@ -223,6 +241,80 @@ Rectangle {
         font.letterSpacing: view.px(12) * 0.08
         font.capitalization: Font.AllUppercase
     }
+
+    // A quiet note on a card: a dot (or the info icon) and a line, the mock's
+    // "Runner paused." and "No checks set up." notes.
+    component Note: Rectangle {
+        id: note
+        property color dot: view.cMuted
+        property bool info: false
+        property string text
+        default property alias extra: noteCol.data
+        width: parent ? parent.width : 0
+        height: noteCol.implicitHeight + 2 * view.px(11)
+        radius: view.px(10)
+        color: view.cNote
+        Item {
+            id: noteMark
+            x: view.px(12)
+            y: view.px(11)
+            width: view.px(note.info ? 16 : 7)
+            height: view.px(18)
+            Rectangle {
+                visible: !note.info
+                anchors.verticalCenter: parent.verticalCenter
+                width: view.px(7); height: width; radius: width / 2
+                color: note.dot
+            }
+            Rectangle {  // the info icon: a ring with an i
+                visible: note.info
+                anchors.verticalCenter: parent.verticalCenter
+                width: view.px(14); height: width; radius: width / 2
+                color: "transparent"
+                border.width: 1.5
+                border.color: view.cSub
+                Rectangle { x: (parent.width - width) / 2; y: parent.height * 0.25; width: 1.5; height: 1.5; color: view.cSub }
+                Rectangle { x: (parent.width - width) / 2; y: parent.height * 0.42; width: 1.5; height: parent.height * 0.34; color: view.cSub }
+            }
+        }
+        Column {
+            id: noteCol
+            x: noteMark.x + noteMark.width + view.px(10)
+            y: view.px(11)
+            width: note.width - x - view.px(14)
+            spacing: view.px(4)
+            Text {
+                width: parent.width
+                text: note.text
+                textFormat: Text.StyledText
+                wrapMode: Text.WordWrap
+                lineHeight: 1.15
+                color: view.cSub
+                font.pixelSize: view.px(12)
+            }
+        }
+    }
+    // The repository has no checks: say what that means, once, and offer
+    // to set them up.
+    component ChecksNote: Note {
+        objectName: "queueChecksNote"
+        info: true
+        text: "<font color='" + view.cText + "'>" + qsTr("No checks set up.") + "</font> "
+              + qsTr("Results come back with the worker's report only.")
+        Text {
+            objectName: "queueSetUpChecks"
+            text: qsTr("Set up checks →")
+            color: setUpHover.hovered ? appTheme.foreground : view.cRunning
+            font.pixelSize: view.px(12)
+            font.weight: Font.Medium
+            HoverHandler { id: setUpHover; cursorShape: Qt.PointingHandCursor }
+            TapHandler { onTapped: view.setUpChecks() }
+            ToolTip.visible: setUpHover.hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("Open .cortland/verify.toml (a starter if there's none) to list the commands that check work")
+        }
+    }
+    function esc(t) { return String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;") }
 
     // A station's dot: filled (done, running), a ring with a halo (review,
     // blocked, stale), a ring (ready, waiting) or a dashed ring (draft).
@@ -342,20 +434,26 @@ Rectangle {
             width: mainFlick.width - 2 * x
             spacing: view.narrow ? view.px(20) : view.px(36)
 
-            // Header: the repository on the left; the runner, how many run
-            // and + Add on the right (below, when they don't fit beside it).
+            // Header. Wide: the repository on the left; the runner, how many
+            // run and + Add on the right (those only once there are items).
+            // Narrow (the sidebar's title bar names the repository): one row,
+            // the runner on the left and + Add on the right, once there are items.
             Item {
                 id: header
+                visible: !view.narrow || (view.hasRoot && view.hasItems)
                 width: parent.width
-                readonly property bool stacked: headLeft.width + headRight.width + view.px(16) > width
-                height: stacked ? headLeft.height + view.px(10) + headRight.height : Math.max(headLeft.height, headRight.height)
+                readonly property bool stacked: !view.narrow && headRight.visible
+                                                && headLeft.width + headRight.width + view.px(16) > width
+                height: view.narrow ? narrowHead.height
+                        : stacked ? headLeft.height + view.px(10) + headRight.height
+                        : Math.max(headLeft.height, headRight.visible ? headRight.height : 0)
                 Row {
                     id: headLeft
+                    visible: !view.narrow
                     y: header.stacked ? 0 : (header.height - height) / 2
-                    spacing: view.px(view.narrow ? 8 : 14)
+                    spacing: view.px(14)
                     Text {
                         id: headTitle
-                        visible: !view.narrow
                         text: qsTr("Queue")
                         color: view.cText
                         font.pixelSize: view.px(22)
@@ -363,59 +461,65 @@ Rectangle {
                         font.letterSpacing: -0.2
                     }
                     Text {
-                        visible: !view.narrow && qm.repoName.length > 0
+                        visible: qm.repoName.length > 0
                         anchors.baseline: headTitle.baseline
                         text: qm.repoName + (qm.defaultBranch ? " · " + qm.defaultBranch : "")
                         color: view.cSub
                         font.family: view.mono
                         font.pixelSize: view.px(13)
                     }
-                    // Narrow: the runner and the count lead.
-                    RunnerPill { visible: view.narrow && qm.root.length > 0 }
-                    RunningCount { visible: view.narrow && qm.root.length > 0 }
                 }
                 Row {
                     id: headRight
+                    visible: !view.narrow && view.hasRoot && view.hasItems
                     x: header.width - width
                     y: header.stacked ? headLeft.height + view.px(10) : (header.height - height) / 2
-                    spacing: view.px(view.narrow ? 6 : 10)
-                    RunnerPill { visible: !view.narrow && qm.root.length > 0 }
-                    RunningCount { visible: !view.narrow && qm.root.length > 0 }
+                    spacing: view.px(10)
+                    RunnerPill {}
+                    RunningCount {}
                     QueueButton {
                         qv: view
-                        visible: qm.root.length > 0
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("+ Add")
                         primary: true
                         onClicked: view.addItem()
                     }
-                    Rectangle {  // the sidebar's way to the full-width view
-                        visible: view.showExpand && qm.root.length > 0
+                }
+                Item {
+                    id: narrowHead
+                    visible: view.narrow
+                    width: parent.width
+                    height: narrowRunner.height
+                    RunnerPill { id: narrowRunner; anchors.left: parent.left }
+                    QueueButton {
+                        qv: view
+                        size: 34
+                        anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        width: view.px(28); height: width; radius: width / 2
-                        color: expandHover.hovered ? view.cLine : "transparent"
-                        VectorIcon {
-                            anchors.centerIn: parent
-                            width: 14; height: 14
-                            svg: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'
-                            color: expandHover.hovered ? view.cText : view.cSub
-                            strokeWidth: 2
-                        }
-                        HoverHandler { id: expandHover; cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: view.expand(qm.root) }
-                        ToolTip.visible: expandHover.hovered
-                        ToolTip.delay: 600
-                        ToolTip.text: qsTr("Open the queue full width")
+                        text: qsTr("+ Add")
+                        onClicked: view.addItem()
                     }
                 }
             }
 
-            // What stops things: no checks, why nothing starts, files that
-            // couldn't be read or adopted, or nothing to show at all.
+            // What stops things: the runner paused with work it would start,
+            // why nothing starts, no checks (here once there are items; on an
+            // empty queue it sits at the bottom), files that couldn't be read
+            // or adopted, or why there's nothing to show at all.
             Column {
                 width: parent.width
-                spacing: view.px(6)
-                visible: children.length > 0
+                spacing: view.px(8)
+                readonly property bool showPaused: view.hasItems && !view.runnerOn
+                    && ((view.counts.startable || 0) > 0 || (view.status.paused_why || "").length > 0)
+                readonly property bool showMoving: view.narrow && view.hasItems && view.runnerOn
+                    && (view.counts.running || 0) > 0
+                // Items waiting their turn say so on their stations.
+                readonly property bool showWhy: view.hasItems && view.runnerOn && (view.status.why || "").length > 0
+                    && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
+                readonly property bool showChecks: view.noChecks && view.hasItems
+                readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.empty
+                visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks
+                         || qm.errors.length > 0 || showNotice
                 Text {
                     width: parent.width
                     visible: qm.error.length > 0
@@ -424,56 +528,37 @@ Rectangle {
                     wrapMode: Text.WordWrap
                     font.pixelSize: view.px(13)
                 }
-                Text {
-                    width: parent.width
-                    visible: qm.root.length > 0 && view.status.has_checks === false
-                    text: qsTr("No checks in this repo: review shows only the worker's report, and an item needs a sentence as its done_when to be ready. Add .cortland/verify.toml to check work.")
-                    color: view.cBlocked
-                    wrapMode: Text.WordWrap
-                    font.pixelSize: view.px(12)
-                }
-                // The runner is off with work it would start: say so, with a Start.
-                Row {
+                // The runner is off with work it would start.
+                Note {
                     objectName: "queuePausedLine"
-                    width: parent.width
-                    spacing: view.px(8)
-                    visible: qm.root.length > 0 && !view.runnerOn
-                             && ((view.counts.startable || 0) > 0 || (view.status.paused_why || "").length > 0)
-                    Text {
-                        id: pausedText
-                        width: Math.min(implicitWidth, parent.width - pausedStart.width - parent.spacing)
-                        anchors.verticalCenter: parent.verticalCenter
-                        wrapMode: Text.WordWrap
-                        text: {
-                            const n = view.counts.startable || 0
-                            let t = qsTr("Runner paused")
-                            if (view.status.paused_why) t += ": " + view.status.paused_why
-                            if (n > 0) t += " · " + (n === 1 ? qsTr("1 ready item won't start")
-                                                             : qsTr("%1 ready items won't start").arg(n))
-                            return t
-                        }
-                        color: view.status.paused_why ? view.cBlocked : view.cSub
-                        font.pixelSize: view.px(12)
-                    }
-                    QueueButton {
-                        id: pausedStart
-                        qv: view
-                        size: 28
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: qsTr("Start")
-                        onClicked: view.toggleRunner()
+                    visible: parent.showPaused
+                    dot: view.status.paused_why ? view.cBlocked : view.cMuted
+                    text: {
+                        const n = view.counts.startable || 0
+                        let t = "<font color='" + view.cText + "'>"
+                        t += view.status.paused_why ? qsTr("Runner paused:") + "</font> " + view.esc(view.status.paused_why)
+                                                    : qsTr("Runner paused.") + "</font>"
+                        if (n > 0) t += (view.status.paused_why ? ". " : " ")
+                                        + (n === 1 ? qsTr("1 ready item won't start until you start it.")
+                                                   : qsTr("%1 ready items won't start until you start it.").arg(n))
+                        return t
                     }
                 }
-                Text {
-                    width: parent.width
-                    // Items waiting their turn say so on their stations.
-                    visible: view.runnerOn && (view.status.why || "").length > 0
-                             && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
-                    text: qsTr("Nothing starts: %1").arg(view.status.why || "")
-                    color: view.cSub
-                    wrapMode: Text.WordWrap
-                    font.pixelSize: view.px(12)
+                // Running (the sidebar, whose header has no count): what runs.
+                Note {
+                    objectName: "queueMovingLine"
+                    visible: parent.showMoving
+                    dot: view.cRunning
+                    text: "<font color='" + view.cText + "'>" + qsTr("The queue is moving.") + "</font> "
+                          + qsTr("%1 running, up to %2 at once.").arg(view.counts.running || 0)
+                                                               .arg(view.status.max_running || config.queueMaxRunning)
                 }
+                Note {
+                    visible: parent.showWhy
+                    dot: view.cMuted
+                    text: "<font color='" + view.cText + "'>" + qsTr("Nothing starts:") + "</font> " + view.esc(view.status.why || "")
+                }
+                ChecksNote { visible: parent.showChecks }
                 Repeater {
                     model: qm.errors
                     Text {
@@ -487,7 +572,7 @@ Rectangle {
                 }
                 Text {
                     width: parent.width
-                    visible: view.notice.length > 0 && !view.drawerOpen
+                    visible: parent.showNotice
                     text: view.notice
                     color: view.noticeIsError ? view.cDanger : view.cSub
                     wrapMode: Text.WordWrap
@@ -496,36 +581,45 @@ Rectangle {
             }
 
             // --- Needs you ---------------------------------------------------------------------------
+            // Hidden while nothing needs you. Its counts sit after the title
+            // on the same line, held clear of it (and elided) in the sidebar.
             Column {
-                visible: qm.root.length > 0
+                objectName: "queueNeedsSection"
+                visible: view.hasRoot && view.needs.length > 0
                 width: parent.width
                 spacing: view.px(14)
                 Item {
                     width: parent.width
-                    height: needsTitle.implicitHeight
-                    SectionTitle { id: needsTitle; text: qsTr("Needs you") }
+                    height: Math.max(needsTitle.implicitHeight, needsCount.implicitHeight)
+                    SectionTitle {
+                        id: needsTitle
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: qsTr("Needs you")
+                    }
                     Text {
-                        anchors.right: parent.right
-                        anchors.baseline: needsTitle.baseline
+                        id: needsCount
+                        objectName: "queueNeedsCount"
+                        // Letter spacing isn't in a Text's width: measure the title's ink.
+                        x: needsTitleMetrics.advanceWidth + view.px(12)
+                        width: Math.max(0, parent.width - x)
+                        anchors.verticalCenter: parent.verticalCenter
+                        horizontalAlignment: Text.AlignRight
+                        elide: Text.ElideRight
                         text: {
-                            const parts = [qsTr("%1 to review").arg(view.counts.review || 0),
-                                           qsTr("%1 blocked").arg(view.counts.blocked || 0)]
-                            if (view.counts.stale) parts.push(qsTr("%1 stale").arg(view.counts.stale))
+                            const c = view.counts, parts = []
+                            if (c.review) parts.push(qsTr("%1 to review").arg(c.review))
+                            if (c.blocked) parts.push(qsTr("%1 blocked").arg(c.blocked))
+                            if (c.stale) parts.push(qsTr("%1 stale").arg(c.stale))
                             return parts.join(" · ")
                         }
                         color: view.cSub
                         font.pixelSize: view.px(12)
                     }
-                }
-                Text {
-                    visible: view.needs.length === 0
-                    topPadding: view.px(view.narrow ? 4 : 18)
-                    bottomPadding: topPadding
-                    text: qsTr("Nothing waiting on you. The queue is moving.")
-                    color: view.cSub
-                    font.pixelSize: view.px(14)
-                    width: parent.width
-                    wrapMode: Text.WordWrap
+                    TextMetrics {
+                        id: needsTitleMetrics
+                        font: needsTitle.font
+                        text: needsTitle.text.toLocaleUpperCase(Qt.locale())
+                    }
                 }
                 Grid {
                     id: needsGrid
@@ -640,21 +734,13 @@ Rectangle {
             // --- Tracks ----------------------------------------------------------------------------------
             Column {
                 id: tracksSection
-                visible: qm.root.length > 0
+                objectName: "queueTracksSection"
+                visible: view.hasRoot && (view.tracks.length > 0 || view.loose.length > 0)
                 width: parent.width
                 spacing: view.px(6)
                 SectionTitle {
                     text: qsTr("Tracks")
                     bottomPadding: view.px(view.narrow ? 4 : 10)
-                }
-                Text {
-                    visible: view.tracks.length === 0 && view.loose.length === 0
-                    text: qsTr("No items yet. + Add writes a spec, or drop a .md file into .cortland/queue/.")
-                    color: view.cSub
-                    font.pixelSize: view.px(13)
-                    width: parent.width
-                    wrapMode: Text.WordWrap
-                    bottomPadding: view.px(12)
                 }
 
                 // Wide: a track per stack, then the loose items' row.
@@ -1101,6 +1187,103 @@ Rectangle {
                 }
             }
         }
+    }
+
+    // Nothing queued: one calm message in the middle, with + Add item and
+    // the other ways in; no runner, no counts, no sections. In the wide view
+    // it sits under the header.
+    Item {
+        id: emptyState
+        objectName: "queueEmptyState"
+        visible: view.empty
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: emptyChecks.visible ? emptyChecks.top : parent.bottom
+        anchors.topMargin: view.narrow ? 0 : mainCol.y + header.height
+        Column {
+            anchors.centerIn: parent
+            width: Math.min(parent.width - 2 * view.px(view.narrow ? 32 : 40), view.px(400))
+            spacing: view.px(16)
+            Item {  // three stops on a line, the last two still to come
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: view.px(48); height: view.px(14)
+                readonly property real d: view.px(14)
+                Rectangle {
+                    x: 0; y: (parent.height - height) / 2
+                    width: parent.d; height: width; radius: width / 2
+                    color: "transparent"; border.width: 2; border.color: view.cMuted
+                }
+                Rectangle { x: parent.d + view.px(1); y: (parent.height - height) / 2; width: view.px(3); height: 2; color: view.cBorder }
+                Dot {
+                    x: parent.d + view.px(5); y: (parent.height - height) / 2
+                    width: parent.d; height: parent.d  // the core is centred in these
+                    role: "draft"; kind: "dashed"; scaleBy: parent.d / 14
+                }
+                Rectangle { x: 2 * parent.d + view.px(6); y: (parent.height - height) / 2; width: view.px(3); height: 2; color: view.cBorder }
+                Dot {
+                    x: 2 * parent.d + view.px(10); y: (parent.height - height) / 2
+                    width: parent.d; height: parent.d
+                    role: "draft"; kind: "dashed"; scaleBy: parent.d / 14
+                }
+            }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                text: qsTr("Nothing queued here yet")
+                color: view.cText
+                font.pixelSize: view.px(17)
+                font.weight: Font.DemiBold
+            }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                lineHeight: 1.2
+                text: qsTr("Queue work and Cortland runs it in the background, one worktree per item, then brings each result back for your review.")
+                color: view.cSub
+                font.pixelSize: view.px(13)
+            }
+            QueueButton {
+                objectName: "queueEmptyAdd"
+                qv: view
+                anchors.horizontalCenter: parent.horizontalCenter
+                size: 38
+                primary: true
+                text: qsTr("+ Add item")
+                onClicked: view.addItem()
+            }
+            Text {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                lineHeight: 1.2
+                textFormat: Text.StyledText
+                text: qsTr("or ask Claude to %1,<br>or drop a .md file into %2")
+                        .arg("<font color='" + view.cText + "'>“" + qsTr("queue this") + "”</font>")
+                        .arg("<font face='" + view.mono + "'>.cortland/queue/</font>")
+                color: view.cSub
+                font.pixelSize: view.px(12)
+            }
+            Text {  // what went wrong, if something did
+                width: parent.width
+                visible: text.length > 0
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                text: view.drawerOpen ? "" : view.notice
+                color: view.noticeIsError ? view.cDanger : view.cSub
+                font.pixelSize: view.px(12)
+            }
+        }
+    }
+    ChecksNote {
+        id: emptyChecks
+        visible: view.empty && view.noChecks
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: view.px(14)
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(parent.width - 2 * view.px(14), view.px(520))
     }
 
     // A station: its dot and the line on to the next, its title and status,

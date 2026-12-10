@@ -87,6 +87,10 @@ public:
     Q_INVOKABLE void message(const QString& paneId, const QString& text, const QJSValue& callback = QJSValue());
     // Items in a new panel order (drag to reorder): queue_order.
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& callback = QJSValue());
+    // "Set up checks": the repository's .cortland/verify.toml, written from a
+    // starter (every command commented out) when there's none. Its path, or
+    // empty when it couldn't be written.
+    Q_INVOKABLE QString checksFile();
 
     // One request on the control socket; `done` gets the reply, or
     // {ok: false, error} when there's none.

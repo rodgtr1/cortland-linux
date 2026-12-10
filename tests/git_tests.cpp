@@ -5221,6 +5221,39 @@ max_auto_rounds = 3
         QVERIFY(verify::parseRepoFile("a = 1\n").hash != verify::parseRepoFile("a = 2\n").hash);
     }
 
+    // The queue's has_checks: a command to run, not just a verify.toml.
+    void verifyHasCommandsNeedsACommand() {
+        QTemporaryDir dir;
+        const QString root = dir.path();
+        QVERIFY(QDir().mkpath(root + "/.cortland"));
+        const auto write = [&](const QByteArray& text) {
+            QFile f(root + "/.cortland/verify.toml");
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(text);
+        };
+        const QVariantMap noGlobal;
+        const QVariantMap global = tomlTable("commands = [\"make test\"]\n");
+        // No file: the global list decides.
+        QVERIFY(!verify::hasCommands(root, noGlobal));
+        QVERIFY(verify::hasCommands(root, global));
+        // The starter Set up checks writes: every command commented out.
+        write(verify::starterFile());
+        QVERIFY(verify::parseRepoFile(verify::starterFile()).error.isEmpty());
+        QVERIFY(!verify::hasCommands(root, noGlobal));
+        // ...and its explicit empty list replaces the global one.
+        QVERIFY(!verify::hasCommands(root, global));
+        // One command uncommented.
+        write("commands = [\n  \"make test\",\n]\n");
+        QVERIFY(verify::hasCommands(root, noGlobal));
+        // Settings but no commands of its own: the global list stays.
+        write("timeout_seconds = 5\n");
+        QVERIFY(!verify::hasCommands(root, noGlobal));
+        QVERIFY(verify::hasCommands(root, global));
+        // A broken file runs nothing.
+        write("commands = [\n");
+        QVERIFY(!verify::hasCommands(root, global));
+    }
+
     void verifyTrustStoreAllowsExactContent() {
         QTemporaryDir state;
         verify::TrustStore store(state.filePath("cortland/verify-trust.json"));

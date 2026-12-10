@@ -106,6 +106,27 @@ RepoFile readRepoFile(const QString& root) {
     return parseRepoFile(file.read(256 * 1024));
 }
 
+QByteArray starterFile() {
+    return QByteArrayLiteral(
+        "# Checks: the commands Cortland runs on an agent's work, after each turn\n"
+        "# that changes files and on every queue item before it comes back for\n"
+        "# review. Each runs in the item's worktree and passes when it exits 0.\n"
+        "# Uncomment the ones this project uses, or write your own.\n"
+        "commands = [\n"
+        "  # \"make test\",\n"
+        "  # { name = \"tests\", run = \"npm test\" },\n"
+        "  # { name = \"lint\", run = \"cargo clippy -- -D warnings\" },\n"
+        "]\n");
+}
+
+bool hasCommands(const QString& root, const QVariantMap& globalTable) {
+    const Settings global = settingsFrom(globalTable);
+    const RepoFile file = readRepoFile(repoFileRoot(root, mainRepository(root)));
+    if (!file.exists) return !global.commands.isEmpty();
+    if (!file.error.isEmpty()) return false;
+    return !merge(global, file.settings, file.table).commands.isEmpty();
+}
+
 QString mainRepository(const QString& root) {
     const QString dotGit = QDir(root).filePath(QStringLiteral(".git"));
     const QFileInfo info(dotGit);
