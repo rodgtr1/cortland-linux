@@ -38,6 +38,8 @@ FocusScope {
         onOpenFile: (path) => pane.openFile(path)
         onGoToPane: (id) => pane.goToPane(id)
         onOpenDiff: (worktree, base) => pane.openDiff(worktree, base)
+        // Its buttons, dots and drawer keep their press from the TapHandler below.
+        onActivated: pane.forceActiveFocus()
     }
     Rectangle {
         anchors.fill: parent

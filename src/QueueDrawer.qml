@@ -8,6 +8,7 @@ import QtQuick.Controls
 // box for Send back).
 Rectangle {
     id: drawer
+    objectName: "queueDrawer"
     property var queueView
     readonly property var v: queueView
     readonly property var it: v.sel || ({})
@@ -103,6 +104,17 @@ Rectangle {
         clip: true
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+        // Under the content, the whole drawer: over the panel (narrow, the
+        // drawer covers it) a tap on it stops here, so nothing under it (+ Add
+        // under the X, a track line) also acts, and the pane becomes active.
+        MouseArea {
+            width: flick.contentWidth
+            height: flick.contentHeight
+            acceptedButtons: Qt.AllButtons
+            hoverEnabled: true
+            onPressed: drawer.v.activated()
+        }
+
         Column {
             id: col
             x: drawer.v.px(drawer.v.narrow ? 16 : 28)
@@ -153,6 +165,7 @@ Rectangle {
                 }
                 Rectangle {
                     id: close
+                    objectName: "queueDrawerClose"
                     anchors.right: parent.right
                     width: 36; height: 36; radius: 18
                     color: closeHover.hovered ? drawer.v.cLine : "transparent"
@@ -164,7 +177,11 @@ Rectangle {
                         strokeWidth: 2.2
                     }
                     HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: drawer.v.closeDrawer() }
+                    TapHandler {  // as QueueView's Tap
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onPressedChanged: if (pressed) drawer.v.activated()
+                        onTapped: drawer.v.closeDrawer()
+                    }
                 }
             }
 

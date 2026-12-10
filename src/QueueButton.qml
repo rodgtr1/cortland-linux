@@ -70,5 +70,13 @@ Rectangle {
         }
     }
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
-    TapHandler { id: tap; onTapped: pill.clicked() }
+    // ReleaseWithinBounds takes the press for itself, so a tap on the button
+    // never also reaches a handler on what's under it (a line, a card); the
+    // view says it was pressed instead (QueueView.activated).
+    TapHandler {
+        id: tap
+        gesturePolicy: TapHandler.ReleaseWithinBounds
+        onPressedChanged: if (pressed) pill.qv.activated()
+        onTapped: pill.clicked()
+    }
 }

@@ -67,6 +67,132 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include "sizeclaim.h"
+#include <QQmlPropertyMap>
+#include <QQuickView>
+
+// The queue panel's QueueModel, standing in for cortlandd: the view it shows
+// is set by the test, and each request is recorded (and answered with ok).
+class FakeQueueModel : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString directory MEMBER m_directory NOTIFY changed)
+    Q_PROPERTY(bool active MEMBER m_active NOTIFY changed)
+    Q_PROPERTY(QString root READ root NOTIFY changed)
+    Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
+    Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
+    Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
+    Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
+    Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
+    Q_PROPERTY(QString error READ error NOTIFY changed)
+    Q_PROPERTY(bool loading READ loading NOTIFY changed)
+    Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+
+public:
+    static inline QVariantMap s_view;
+    static inline QStringList s_actions;  // each request's action, in order
+    static inline QStringList s_order;    // the last reorder's ids
+
+    using QObject::QObject;
+    QString root() const { return QStringLiteral("/tmp/fake-queue-repo"); }
+    QString repoName() const { return QStringLiteral("fake"); }
+    QString defaultBranch() const { return QStringLiteral("main"); }
+    QVariantMap view() const { return s_view; }
+    QVariantMap status() const { return {{"running", false}, {"has_checks", true}}; }
+    QStringList errors() const { return {}; }
+    QString error() const { return {}; }
+    bool loading() const { return false; }
+    bool loaded() const { return true; }
+
+    Q_INVOKABLE void refresh() {}
+    Q_INVOKABLE void request(const QVariantMap& request, const QJSValue& callback = QJSValue()) {
+        s_actions << request.value("action").toString();
+        QJSValue cb = callback;
+        if (cb.isCallable()) cb.call({QJSValue(false), QJSValue(QStringLiteral("fake"))});
+    }
+    Q_INVOKABLE void message(const QString&, const QString&, const QJSValue& = QJSValue()) {}
+    Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& = QJSValue()) { s_order = ids; }
+    Q_INVOKABLE QString checksFile() { return {}; }
+
+signals:
+    void changed();
+
+private:
+    QString m_directory;
+    bool m_active = false;
+};
+
+// The queue panel in a window, over a stack of three with phase 3 running.
+struct QueueHarness {
+    QTemporaryDir themeDir;
+    Theme theme{themeDir.path()};
+    QQmlPropertyMap config;
+    QQuickView window;
+    QObject* view = nullptr;
+    QQuickItem* pane = nullptr;  // with inPane: the QueuePane around the view
+    // inPane: the view in a QueuePane (the full-width pane), beside an item
+    // that has the focus first.
+    explicit QueueHarness(int width, bool inPane = false) {
+        static const bool registered = [] {
+            qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        auto station = [](const char* id, const char* role, const char* state, const char* dot) {
+            return QVariantMap{{"id", id}, {"role", role}, {"state", state}, {"dot", dot},
+                               {"label", QString("Phase ") + id[1]}, {"title", id}, {"status", state},
+                               {"file", QString("/tmp/fake-queue-repo/") + id + ".md"}};
+        };
+        const QVariantList stations{station("q1", "done", "done", "filled"),
+                                    station("q2", "done", "done", "filled"),
+                                    station("q3", "running", "running", "filled")};
+        // A second stack, one item ready, to drag the first one past.
+        FakeQueueModel::s_view = {
+            {"needs", QVariantList{}}, {"loose", QVariantList{}}, {"counts", QVariantMap{}},
+            {"units", QVariantList{QVariantMap{{"stack", "s"}, {"items", QStringList{"q1", "q2", "q3"}}},
+                                   QVariantMap{{"stack", "t"}, {"items", QStringList{"q4"}}}}},
+            {"tracks", QVariantList{QVariantMap{{"stack", "s"}, {"title", "Stack"}, {"done", 2}, {"total", 3},
+                                                {"progress", 0.66}, {"stations", stations}},
+                                    QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
+                                                {"progress", 0.0},
+                                                {"stations", QVariantList{station("q4", "waiting", "ready", "ring")}}}}}};
+        FakeQueueModel::s_actions.clear();
+        FakeQueueModel::s_order.clear();
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("queueEnabled", true);
+        config.insert("queueMaxRunning", 2);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(width, 700);
+        if (inPane) {
+            const QUrl url("qrc:/QueueFocusHarness.qml");
+            auto* c = new QQmlComponent(window.engine(), &window);
+            c->setData("import QtQuick\n"
+                       "Item { Item { objectName: \"other\"; focus: true }\n"
+                       "  QueuePane { objectName: \"pane\"; anchors.fill: parent; root: \"/tmp/fake-queue-repo\" } }",
+                       url);
+            window.setContent(url, c, c->create());
+            pane = window.rootObject()->findChild<QQuickItem*>("pane");
+            view = pane ? pane->property("view").value<QObject*>() : nullptr;
+        } else {
+            window.setSource(QUrl("qrc:/QueueView.qml"));
+            view = window.rootObject();
+        }
+        window.show();
+    }
+    // By object name, through the item tree (a Repeater's rows aren't QObject children).
+    QQuickItem* find(const QString& name, QQuickItem* in = nullptr) {
+        if (!in) in = qobject_cast<QQuickItem*>(view);
+        if (in->objectName() == name) return in;
+        for (QQuickItem* c : in->childItems())
+            if (QQuickItem* hit = find(name, c)) return hit;
+        return nullptr;
+    }
+    void tap(QQuickItem* item) {
+        const QPointF c = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        QTest::mouseClick(&window, Qt::LeftButton, {}, c.toPoint());
+    }
+};
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -6455,6 +6581,103 @@ private slots:
         QFile::remove(b + "/.complete");
         QCOMPARE(portableruntime::stage(bundle, root, "0.1.3-bbb"), b);
         QVERIFY(QFileInfo::exists(b + "/.complete"));
+    }
+
+    // The queue panel's controls take their own tap: one under another
+    // (a dot on a track's line, the drawer's X over + Add) never also acts.
+    void queueDrawerCloseDoesNotAddItem() {
+        QueueHarness h(400);
+        QVERIFY2(h.view, qPrintable(h.window.errors().isEmpty() ? QString() : h.window.errors().first().toString()));
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QVERIFY(h.view->property("narrow").toBool());
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* close = h.find("queueDrawerClose");
+        QQuickItem* add = h.find("queueNarrowAdd");
+        QVERIFY(close && add);
+        QTRY_COMPARE(close->window(), &h.window);
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        // The X sits over + Add, so the tap would reach both.
+        const QPointF c = close->mapToScene(QPointF(close->width() / 2, close->height() / 2));
+        QVERIFY(add->contains(add->mapFromScene(c)));
+        FakeQueueModel::s_actions.clear();
+        // The drawer's blank space over + Add (beside the X) doesn't add either.
+        const QPointF beside = add->mapToScene(QPointF(4, add->height() / 2));
+        QVERIFY(!close->contains(close->mapFromScene(beside)));
+        QTest::mouseClick(&h.window, Qt::LeftButton, {}, beside.toPoint());
+        QTest::qWait(50);
+        QVERIFY(h.view->property("drawerOpen").toBool());
+        QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
+        h.tap(close);
+        QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+        QTest::qWait(50);
+        QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
+    }
+
+    void queueCompactTrackDotOpensItsPhase() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* dot = nullptr;
+        QTRY_VERIFY((dot = h.find("queueTrackDot:q1")) && dot->isVisible() && dot->width() > 0);
+        h.tap(dot);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q1"));
+        QTest::qWait(50);
+        QCOMPARE(h.view->property("selected").toString(), QString("q1"));
+        // The line around the dots still opens its running phase.
+        QQuickItem* title = h.find("queueTrackTitle:s");
+        QVERIFY(title);
+        QMetaObject::invokeMethod(h.view, "closeDrawer");
+        QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+        h.tap(title);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q3"));
+    }
+
+    // A drag on a compact line that starts on a dot still moves the line:
+    // the line's DragHandler takes over from the dot's tap.
+    void queueCompactTrackDragFromDotReorders() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* dot = nullptr;
+        QTRY_VERIFY((dot = h.find("queueTrackDot:q1")) && dot->isVisible() && dot->width() > 0);
+        QQuickItem* other = h.find("queueTrackTitle:t");
+        QVERIFY(other);
+        const QPoint from = dot->mapToScene(QPointF(dot->width() / 2, dot->height() / 2)).toPoint();
+        const int toY = int(other->mapToScene(QPointF(0, other->height())).y()) + 20;
+        QTest::mousePress(&h.window, Qt::LeftButton, {}, from);
+        for (int y = from.y() + 4; y <= toY; y += 4) QTest::mouseMove(&h.window, QPoint(from.x(), y), 5);
+        QTest::mouseRelease(&h.window, Qt::LeftButton, {}, QPoint(from.x(), toY));
+        QTRY_COMPARE(FakeQueueModel::s_order, QStringList({"q4", "q1", "q2", "q3"}));
+        QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // In the full-width pane, a tap on a queue button or on the drawer still
+    // makes the pane the active one, though the control keeps the tap.
+    void queueTapsMakeThePaneActive() {
+        QueueHarness h(1000, true);
+        QVERIFY(h.pane && h.view);
+        h.window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&h.window));
+        QQuickItem* other = h.window.rootObject()->findChild<QQuickItem*>("other");
+        QVERIFY(other && other->hasActiveFocus());
+
+        QQuickItem* add = nullptr;
+        QTRY_VERIFY((add = h.find("queueAdd")) && add->isVisible() && add->width() > 0);
+        h.tap(add);
+        QTRY_VERIFY(h.pane->hasActiveFocus());
+        QVERIFY(FakeQueueModel::s_actions.contains("queue_template"));
+
+        other->forceActiveFocus();
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+        QQuickItem* drawer = h.find("queueDrawer");
+        QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
+        QVERIFY(!h.pane->hasActiveFocus());
+        // Low in the drawer, under its content.
+        const QPoint blank = drawer->mapToScene(QPointF(drawer->width() / 2, drawer->height() - 10)).toPoint();
+        QTest::mouseClick(&h.window, Qt::LeftButton, {}, blank);
+        QTRY_VERIFY(h.pane->hasActiveFocus());
+        QVERIFY(h.view->property("drawerOpen").toBool());
     }
 };
 

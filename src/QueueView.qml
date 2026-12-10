@@ -38,6 +38,9 @@ Rectangle {
     signal openFile(string path)
     signal goToPane(string paneId)
     signal openDiff(string worktree, string base)
+    // A press on one of its controls, which keep the press to themselves:
+    // QueuePane makes itself the active pane on it.
+    signal activated()
 
     color: narrow ? appTheme.mantle : appTheme.background
     clip: true
@@ -204,6 +207,12 @@ Rectangle {
     // --- pieces ------------------------------------------------------------------------------------
     // The header's runner button and its count (QueueView's header): "Start
     // runner" when it's off, "Pause runner" when it's on.
+    // A tap target's handler: it takes the press (ReleaseWithinBounds), so a
+    // handler on what's under it (a track line) doesn't also act, and says so.
+    component Tap: TapHandler {
+        gesturePolicy: TapHandler.ReleaseWithinBounds
+        onPressedChanged: if (pressed) view.activated()
+    }
     component RunnerPill: QueueButton {
         objectName: "queueRunnerButton"
         qv: view
@@ -308,7 +317,7 @@ Rectangle {
             font.pixelSize: view.px(12)
             font.weight: Font.Medium
             HoverHandler { id: setUpHover; cursorShape: Qt.PointingHandCursor }
-            TapHandler { onTapped: view.setUpChecks() }
+            Tap { onTapped: view.setUpChecks() }
             ToolTip.visible: setUpHover.hovered
             ToolTip.delay: 600
             ToolTip.text: qsTr("Open .cortland/verify.toml (a starter if there's none) to list the commands that check work")
@@ -478,6 +487,7 @@ Rectangle {
                     RunnerPill {}
                     RunningCount {}
                     QueueButton {
+                        objectName: "queueAdd"
                         qv: view
                         anchors.verticalCenter: parent.verticalCenter
                         text: qsTr("+ Add")
@@ -492,6 +502,7 @@ Rectangle {
                     height: narrowRunner.height
                     RunnerPill { id: narrowRunner; anchors.left: parent.left }
                     QueueButton {
+                        objectName: "queueNarrowAdd"
                         qv: view
                         size: 34
                         anchors.right: parent.right
@@ -677,7 +688,7 @@ Rectangle {
                                     font.pixelSize: view.px(view.narrow ? 14 : 15)
                                     font.weight: Font.DemiBold
                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                    TapHandler { onTapped: view.select(card.n.id) }
+                                    Tap { onTapped: view.select(card.n.id) }
                                 }
                                 Text {
                                     width: parent.width
@@ -984,6 +995,7 @@ Rectangle {
                                 anchors.fill: parent
                                 Text {
                                     id: stackTitle
+                                    objectName: line.isStack ? "queueTrackTitle:" + line.r.t.stack : ""
                                     anchors.left: parent.left
                                     anchors.verticalCenter: parent.verticalCenter
                                     width: Math.max(0, Math.min(implicitWidth, dots.x - view.px(8)))
@@ -1006,6 +1018,7 @@ Rectangle {
                                             required property int index
                                             anchors.verticalCenter: parent.verticalCenter
                                             Dot {
+                                                objectName: "queueTrackDot:" + modelData.id
                                                 anchors.verticalCenter: parent.verticalCenter
                                                 role: modelData.role
                                                 kind: modelData.dot
@@ -1020,7 +1033,9 @@ Rectangle {
                                                     visible: view.selected === modelData.id
                                                 }
                                                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                                TapHandler { onTapped: view.select(modelData.id) }
+                                                // Its own tap (as each dot and fix tick here): the
+                                                // line's handler below would open the current phase.
+                                                Tap { onTapped: view.select(modelData.id) }
                                                 ToolTip.visible: dotHover.hovered
                                                 ToolTip.delay: 300
                                                 ToolTip.text: modelData.label + " · " + modelData.status
@@ -1036,7 +1051,7 @@ Rectangle {
                                                     kind: modelData.dot
                                                     scaleBy: 0.5
                                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                                    TapHandler { onTapped: view.select(modelData.id) }
+                                                    Tap { onTapped: view.select(modelData.id) }
                                                 }
                                             }
                                             Rectangle {
@@ -1327,7 +1342,7 @@ Rectangle {
                         strong: station.item.state === "ready" && !station.item.waiting
                     }
                     HoverHandler { id: dotHover; cursorShape: Qt.PointingHandCursor }
-                    TapHandler { onTapped: view.select(station.item.id) }
+                    Tap { onTapped: view.select(station.item.id) }
                 }
                 Rectangle {
                     visible: !station.last
@@ -1361,7 +1376,7 @@ Rectangle {
                     font.pixelSize: view.px(12)
                 }
                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: view.select(station.item.id) }
+                Tap { onTapped: view.select(station.item.id) }
             }
             Repeater {
                 model: station.item.fixes || []
@@ -1399,7 +1414,7 @@ Rectangle {
                             font.pixelSize: view.px(11)
                         }
                         HoverHandler { cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: view.select(modelData.id) }
+                        Tap { onTapped: view.select(modelData.id) }
                     }
                 }
             }
