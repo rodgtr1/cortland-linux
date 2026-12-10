@@ -5073,6 +5073,67 @@ private slots:
                                  5000);
     }
 
+    // An agent that reports its state from pane output (OSC 666 on its tty,
+    // as Pi and agy do) rather than the socket: its turn-1 proof is gone once
+    // turn 2 starts, while proof sent mid-turn (around a prompt) is kept.
+    void headlessPaneProofClearsOnAnOscStatusTurn() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        QString task;
+        QStringList w;
+        QVERIFY(startTask(rig, ctl, &task, &w));
+        rig.write(QStringLiteral("proof.json"), R"({"summary": "Moved the button", "parts": [{"asked": "left", "proof": "ok"}]})");
+        auto proofs = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject{{QStringLiteral("attach"), false}};
+            return window.snapshot().value(QStringLiteral("proofs")).toObject();
+        };
+        auto agentState = [&] {
+            DaemonControlClient window;
+            window.setMultiAttach(true);
+            if (!window.attach(rig.sock, rig.ctrl, false, 2000)) return QJsonObject();
+            const QJsonObject all = window.snapshot().value(QStringLiteral("sessions")).toObject();
+            for (auto it = all.begin(); it != all.end(); ++it)
+                if (it.value().toObject().value(QStringLiteral("paneId")).toString() == rig.leadPane)
+                    return it.value().toObject();
+            return QJsonObject();
+        };
+        // The lead prints the status on its own terminal; nothing goes over the socket.
+        auto osc = [&](const char* status) {
+            tell(rig, "lead", QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=%1\\033\\\\' > /dev/tty")
+                                  .arg(QString::fromLatin1(status)));
+            QTRY_COMPARE_WITH_TIMEOUT(agentState().value(QStringLiteral("state")).toString(),
+                                      QString::fromLatin1(status == QByteArrayLiteral("busy") ? "working" : status), 5000);
+        };
+        auto kept = [&] {
+            const QJsonObject seen = proofs();
+            return seen.value(rig.leadPane).toObject().value(QStringLiteral("summary")).toString() ==
+                   QLatin1String("Moved the button");
+        };
+
+        osc("busy");
+        QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
+        QVERIFY(kept());
+        // Mid-turn: it stops for input and goes on. Same turn, proof kept.
+        osc("ready");
+        osc("busy");
+        QTest::qWait(300);
+        QVERIFY(kept());
+        osc("done");
+        QVERIFY(kept());
+        // Turn 2 starts: turn 1's proof is gone.
+        osc("busy");
+        QTRY_VERIFY_WITH_TIMEOUT(!proofs().contains(rig.leadPane), 5000);
+        QVERIFY(!proofs().contains(QStringLiteral("attach")));
+        // Proof sent in turn 2 is kept through the rest of turn 2.
+        QCOMPARE(tell(rig, "lead", ctl + QStringLiteral(" proof < ../proof.json")).trimmed(), QByteArray("Proof saved."));
+        osc("done");
+        QVERIFY(kept());
+    }
+
     // A worker's proof with "command" parts: cortlandd runs each itself in
     // the worker's checkout and keeps the real output on the worker; one
     // that fails is unproven, and one over [proof] max_commands isn't run.

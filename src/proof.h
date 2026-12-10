@@ -197,7 +197,9 @@ bool asksForProof(const QString& text);
 
 // A pane's agent began a new turn (`next` is "working", from "done", "idle"
 // or no state yet, and its hooks say so): a plain pane's proof from the turn
-// before is stale.
+// before is stale. "Hooks" includes agents that print their status as OSC 666
+// on their own terminal (Pi, agy): a token from the pane output makes the
+// detector hook-authoritative too. Text heuristics never start a turn.
 bool startsTurn(const QString& previous, const QString& next, bool hookAuthoritative);
 
 // What Cortland knows when a task or turn finishes.

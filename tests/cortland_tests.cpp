@@ -1321,6 +1321,26 @@ private slots:
         QVERIFY(!proof::startsTurn("ready", "working", true));
         QVERIFY(!proof::startsTurn("working", "done", true));
         QVERIFY(!proof::startsTurn("done", "working", false));
+        // An agent that reports from its pane output (OSC 666, Pi and agy)
+        // counts as hooks too: the pane's detector, fed what the window
+        // scans, starts turn 2 but not a resume after a prompt.
+        {
+            AgentStateDetector d;
+            StreamScanner scanner;
+            QString last;
+            auto osc = [&](const char* token) {
+                last = d.stateName();
+                for (const StreamScanner::Event& ev :
+                     scanner.feed(QByteArray("out\x1b]666;vte.ext.cortland.agent=") + token + "\x1b\\more"))
+                    if (ev.kind == StreamScanner::Event::AgentToken) d.handleToken(ev.value);
+                return proof::startsTurn(last, d.stateName(), d.hookAuthoritative());
+            };
+            QVERIFY(osc("busy"));   // turn 1
+            QVERIFY(!osc("ready"));
+            QVERIFY(!osc("busy"));  // resumed after input: same turn
+            QVERIFY(!osc("done"));
+            QVERIFY(osc("busy"));   // turn 2
+        }
 
         // The agent can't lower it: proof that doesn't ask for a card leaves a
         // card a card, and there's no way to ask for less (parse rejects it).
