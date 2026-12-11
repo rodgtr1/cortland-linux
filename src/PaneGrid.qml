@@ -204,6 +204,22 @@ Item {
 
     function hasPane(paneId) { return paneLayout.panes(tree).indexOf(paneId) >= 0 }
 
+    // The changes panes that go with pane `paneId` when Cortland closes it
+    // with its tab (PaneLayout::closingWith): beside a queue worker, its
+    // turn's diff, bound to a worktree Accept removes, would otherwise keep
+    // the tab.
+    function panesClosingWith(paneId) {
+        const list = []
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (!v) continue
+            const kind = v.isTerminal ? "terminal" : v.isChangesPane ? "changes" : v.isEditorPane ? "editor" : "queue"
+            list.push({ id: id, kind: kind, followed: v.isChangesPane ? v.model.followedPane : "",
+                        comments: v.isChangesPane ? v.model.commentCount : 0 })
+        }
+        return paneLayout.closingWith(paneId, list)
+    }
+
     function removePane(paneId, userInitiated) {
         const closing = views[paneId]
         if (closing && closing.isTerminal) closing.closeSession()

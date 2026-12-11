@@ -1567,7 +1567,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
             if (const QString why = closeBlocker(*w); !why.isEmpty())
                 return c->reply(fail(QStringLiteral("%1 is %2; pass --force to close it anyway").arg(w->id, why)));
         // A worker alone in its tab goes with its tab.
-        if (pane(w->paneId)) emit closeRequested(w->paneId);
+        if (pane(w->paneId)) emit closeRequested(w->paneId, true);
         return c->reply(ok());
     }
 
@@ -1590,7 +1590,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         QStringList closing;
         for (const taskboard::Worker& w : task->workers)
             if (pane(w.paneId)) closing << w.paneId;
-        for (const QString& p : closing) emit closeRequested(p);
+        for (const QString& p : closing) emit closeRequested(p, true);
         return c->reply(ok({{"task", id}, {"file", m_tasks.value(id).file}}));
     }
 
@@ -2286,7 +2286,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         const bool closeTab = !restricted && r.value("close_tab").toBool();
         if (!v || (tabPaneCount(v->tabId()) <= 1 && !closeTab))
             return c->reply(fail("Pane not found or cannot close the last pane"));
-        emit closeRequested(paneId);
+        emit closeRequested(paneId, closeTab);
         return c->reply(ok());
     }
 
@@ -2799,7 +2799,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     if (kind == QLatin1String("close_pane")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
         // task done's: a worker alone in its tab goes with its tab.
-        if (pane(paneId)) emit closeRequested(paneId);
+        if (pane(paneId)) emit closeRequested(paneId, true);
         return;
     }
 }

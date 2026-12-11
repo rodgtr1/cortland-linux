@@ -55,6 +55,7 @@ class ChangesModel : public QAbstractListModel {
     // What the pane says when it has no files: loading, no changes, no turn.
     Q_PROPERTY(QString message READ message NOTIFY contentChanged)
     Q_PROPERTY(QString error READ error NOTIFY contentChanged)
+    Q_PROPERTY(bool gone READ gone NOTIFY contentChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY contentChanged)
     Q_PROPERTY(bool allCollapsed READ allCollapsed NOTIFY contentChanged)
     Q_PROPERTY(bool allowsStaging READ allowsStaging NOTIFY configChanged)
@@ -154,6 +155,12 @@ public:
     int fileCount() const { return m_sections.size(); }
     QString message() const;
     QString error() const { return m_error; }
+    // Its folder was removed (a queue item's worktree, after Accept): the
+    // binding is dropped, and it says so instead of a git error.
+    bool gone() const { return m_gone; }
+    // Tests: runs on the load's thread just before git is asked, after the
+    // folder was found (to remove it mid-load).
+    static void setBeforeGitForTest(std::function<void(const QString& root)> hook);
     bool loading() const { return m_inFlight; }
     bool allCollapsed() const;
     bool allowsStaging() const { return shownSource().allowsStaging(); }
@@ -256,6 +263,7 @@ private:
         git::Result<changes::Load> load;
         QHash<QString, gitdiff::Rows> rows;
         QHash<QString, changes::ImagePreview> images;
+        bool gone = false;  // the folder is gone (a worktree Accept removed)
     };
 
     changes::Source shownSource() const { return changes::shownSource(m_created, m_scope); }
@@ -291,6 +299,7 @@ private:
     changes::SectionStates m_states;
     bool m_loadedOnce = false;
     bool m_noSnapshot = false;
+    bool m_gone = false;
     std::optional<turns::Snapshot> m_snapshot;
     bool m_hasRewindUndo = false;
     QString m_error;

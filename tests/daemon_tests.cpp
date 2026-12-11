@@ -7,6 +7,7 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
+#include <QSemaphore>
 #include <QTimer>
 #include <QUuid>
 #include <QtConcurrent>
@@ -985,6 +986,55 @@ private slots:
         QCOMPARE(server.sessionCount(), 1);
 
         client.closeSession();
+        QTRY_COMPARE_WITH_TIMEOUT(server.sessionCount(), 0, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(!processAlive(pid), 2000);
+    }
+
+    // A window closing a pane sends Kill and hangs up, sometimes before the
+    // daemon reads either: the Kill and the hang-up then come in one read.
+    // The Kill still counts (it was dropped, leaving the closed pane's shell
+    // running, detached, about one close in two).
+    void killThenHangUpInOneReadStillKills() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-test-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        TestDaemon server(sock, 30000);
+        QVERIFY(server.listen());
+
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty pane;
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 60")},
+                           dir.path(), {}, 80, 24, 0, 0));
+        const pid_t pid = pane.pid();
+        const QByteArray sid = pane.sessionId().toUtf8();
+        QVERIFY(!sid.isEmpty());
+
+        const QByteArray b = QFile::encodeName(sock);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, b.constData(), size_t(b.size()));
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(fd >= 0);
+        QCOMPARE(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
+        QVERIFY(cortlandd::writeAllFd(fd, hello.constData(), hello.size(), 2000));
+        cortlandd::Frame f;
+        QVERIFY(cortlandd::readFrameExactFd(fd, f, 2000) && f.type == cortlandd::FrameType::HelloAck);
+
+        // Hold the daemon's thread while the Kill goes out and the socket
+        // closes, so it reads both at once.
+        QSemaphore held, release;
+        QMetaObject::invokeMethod(server.server, [&] {
+            held.release();
+            release.acquire();
+        });
+        held.acquire();
+        const QByteArray kill = cortlandd::encodeFrame(cortlandd::FrameType::Kill, sid);
+        const bool wrote = cortlandd::writeAllFd(fd, kill.constData(), kill.size(), 2000);
+        ::close(fd);
+        release.release();
+        QVERIFY(wrote);
+
         QTRY_COMPARE_WITH_TIMEOUT(server.sessionCount(), 0, 2000);
         QTRY_VERIFY_WITH_TIMEOUT(!processAlive(pid), 2000);
     }
@@ -4537,6 +4587,177 @@ private slots:
         DaemonPty::killAllSessions(rig.sock);
     }
 
+    // Accept & start next left a dead "Queue · <repo>" tab: when the worker
+    // finished a turn, the window split a changes pane beside it showing that
+    // turn ([changes] show_on_agent_done = "split"). Accept closed the
+    // worker's pane, but the changes pane kept the tab open, bound to the
+    // worktree Accept then removed. In the real window: the worker (and its
+    // reviewer, when it's still there) and the changes pane all go, and so
+    // does the tab; the window's first tab stays. Their sessions end too
+    // (cortlandd dropped a Kill that came in one read with the window's
+    // hang-up, so the worker's shell often outlived its closed pane).
+    void queueAcceptClosesTheWorkersTabWithItsChangesPane_data() {
+        QTest::addColumn<bool>("reviewer");
+        QTest::addColumn<bool>("follows");  // the changes pane follows the worker
+        QTest::newRow("worker alone") << false << true;
+        QTest::newRow("reviewer still there") << true << true;
+        // One the person opened, following no one, stays: so does its tab.
+        QTest::newRow("person's changes pane") << false << false;
+    }
+    void queueAcceptClosesTheWorkersTabWithItsChangesPane() {
+        QFETCH(bool, reviewer);
+        QFETCH(bool, follows);
+        const QString guiBin = findBuiltCortlandGuiBin();
+        if (guiBin.isEmpty()) QSKIP("built cortland GUI binary not found");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"),
+                  "[queue]\nenabled = true\n\n[behavior]\nconfirm_close = false\nrestore_session = false\n");
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        QVERIFY(QDir().mkpath(rig.dir.filePath(QStringLiteral("repo.worktrees/qtabx"))));
+        const QString wt = QFileInfo(rig.dir.filePath(QStringLiteral("repo.worktrees/qtabx"))).canonicalFilePath();
+        QVERIFY(QDir().mkpath(rig.dir.filePath(QStringLiteral("home"))));
+        rig.write(QStringLiteral("home/.bashrc"), ": # the test's\n");
+
+        // The queue's tab as the window makes it: the worker, the reviewer
+        // split below it, and the changes pane showing the worker's turn.
+        // Then each tab's panes, as JSON, until the test is done.
+        const QString first = QStringLiteral("paneLayout.panes(currentGrid.tree)[0]");
+        QByteArray script = "sleep 2500\n";
+        script += QStringLiteral("eval win.openTab(null, \"%1\", \"\")\nsleep 1500\n").arg(wt).toUtf8();
+        if (reviewer)
+            script += QStringLiteral("eval currentGrid.splitPane(%1, \"column\", newPaneId(), \"%2\", [], false)\nsleep 1000\n")
+                          .arg(first, wt)
+                          .toUtf8();
+        script += QStringLiteral("eval currentGrid.splitWithChanges(%1, \"row\", newPaneId(), \"%2\", "
+                                 "{ followedPane: %3 }, false)\n")
+                      .arg(first, wt, follows ? first : QStringLiteral("\"\""))
+                      .toUtf8();
+        const QByteArray dump =
+            "eval 'TABS ' + JSON.stringify(Array.from({ length: grids.count }, (_, i) => grids.itemAt(i)).map(g => "
+            "paneLayout.panes(g.tree).map(id => ({ id: id, kind: g.views[id] ? (g.views[id].isTerminal ? 'terminal' "
+            ": g.views[id].isChangesPane ? 'changes' : 'other') : 'none' }))))\n";
+        for (int i = 0; i < 120; ++i) script += dump + "sleep 250\n";
+        rig.write(QStringLiteral("script.txt"), script);
+
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& key : env.keys())
+            if (key.startsWith(QLatin1String("CORTLAND_"))) env.remove(key);
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QString());
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        env.insert(QStringLiteral("CORTLAND_SKIP_AGENT_REFRESH"), QStringLiteral("1"));
+        env.insert(QStringLiteral("CORTLAND_CONFIG_FILE"), rig.dir.filePath(QStringLiteral("config.toml")));
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), rig.ctrl);
+        env.insert(QStringLiteral("CORTLAND_DAEMON_SOCKET"), rig.sock);
+        // The rig's cortlandd as the window's own build: no takeover.
+        env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), cortlandd::buildId());
+        env.insert(QStringLiteral("HOME"), rig.dir.filePath(QStringLiteral("home")));
+        env.insert(QStringLiteral("XDG_STATE_HOME"), rig.dir.filePath(QStringLiteral("state")));
+        QProcess gui;
+        gui.setProcessEnvironment(env);
+        gui.setProcessChannelMode(QProcess::MergedChannels);
+        QByteArray out;
+        connect(&gui, &QProcess::readyRead, this, [&] { out += gui.readAll(); });
+        gui.start(guiBin, {QStringLiteral("--script"), rig.dir.filePath(QStringLiteral("script.txt"))});
+        QVERIFY2(gui.waitForStarted(5000), qPrintable(gui.errorString()));
+        auto stop = qScopeGuard([&] {
+            if (gui.state() != QProcess::NotRunning) {
+                gui.kill();
+                gui.waitForFinished(3000);
+            }
+            DaemonPty::killAllSessions(rig.sock);
+        });
+        // The latest dump: each tab, its panes' ids and kinds.
+        auto tabs = [&] {
+            const int at = int(out.lastIndexOf("=> TABS "));
+            if (at < 0) return QJsonArray();
+            const int end = int(out.indexOf('\n', at));
+            return QJsonDocument::fromJson(out.mid(at + 8, end < 0 ? -1 : end - at - 8)).array();
+        };
+        auto kinds = [](const QJsonValue& tab) {
+            QStringList k;
+            for (const QJsonValue& p : tab.toArray()) k << p.toObject().value(QStringLiteral("kind")).toString();
+            k.sort();
+            return k.join(QLatin1Char(','));
+        };
+        const QString queueTab = reviewer ? QStringLiteral("changes,terminal,terminal") : QStringLiteral("changes,terminal");
+        QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 2 && kinds(tabs().at(1)) == queueTab, out.right(2000).constData(), 30000);
+        QString workerPane, reviewerPane;
+        for (const QJsonValue& p : tabs().at(1).toArray()) {
+            const QJsonObject o = p.toObject();
+            if (o.value(QStringLiteral("kind")).toString() != QLatin1String("terminal")) continue;
+            (workerPane.isEmpty() ? workerPane : reviewerPane) = o.value(QStringLiteral("id")).toString();
+        }
+        // Their sessions, in cortlandd.
+        auto live = [&](const QString& pane) {
+            bool on = false;
+            QMetaObject::invokeMethod(rig.daemon->server, [&] { on = rig.daemon->server->paneLiveForTest(pane); },
+                                      Qt::BlockingQueuedConnection);
+            return on;
+        };
+        // Not there: the window's sessions, and its log (a takeover, a failed attach).
+        auto sessions = [&] {
+            QJsonArray list;
+            DaemonPty::listSessions(list, rig.sock);
+            return QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact) + "\n" +
+                                     rig.read(QStringLiteral("state/cortland/cortlandd.log")).right(2000));
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(live(workerPane) && (!reviewer || live(reviewerPane)), qPrintable(sessions()), 10000);
+
+        taskboard::Task t;
+        t.id = QStringLiteral("tqtab");
+        t.title = QStringLiteral("Queue qtabx: accept me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqtab.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqtab.1");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("reported");
+        t.workers << w;
+        if (reviewer) {
+            taskboard::Worker rw;
+            rw.id = QStringLiteral("tqtab.2");
+            rw.role = QStringLiteral("reviewer");
+            rw.paneId = reviewerPane;
+            rw.status = QStringLiteral("reviewed");
+            t.workers << rw;
+        }
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qtabx");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.branch = QStringLiteral("queue/qtabx-accept-me");
+        it.base = QStringLiteral("main");
+        it.worktree = wt;
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        if (follows) {
+            // The queue's tab is gone, changes pane and all; the first tab stays.
+            QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 1, out.right(2000).constData(), 10000);
+            QCOMPARE(kinds(tabs().at(0)), QStringLiteral("terminal"));
+        } else {
+            // The worker goes; the person's changes pane keeps its tab.
+            QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 2 && kinds(tabs().at(1)) == QLatin1String("changes"),
+                                      out.right(2000).constData(), 10000);
+        }
+        // Their sessions end (a loaded machine can take a while to reap them).
+        QTRY_VERIFY2_WITH_TIMEOUT(!live(workerPane) && (!reviewer || !live(reviewerPane)), qPrintable(sessions()), 15000);
+    }
+
     // A blocked item's question comes back whole from queue_show (its
     // "question"), though the reason is cut short: a long question of several
     // numbered points, the latest one the worker asked.
@@ -6686,9 +6907,13 @@ private slots:
         QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(), qPrintable(accepted.value(QStringLiteral("error")).toString()));
         QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(wt), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(list(), (QJsonArray{"/elsewhere", root}), 5000);
-        QFile ledger(agytrust::ledgerPath());
-        QVERIFY(ledger.open(QIODevice::ReadOnly));
-        QVERIFY(QJsonDocument::fromJson(ledger.readAll()).object().value(QStringLiteral("entries")).toArray().isEmpty());
+        // forgetGone saves agy's settings before the ledger: wait for the ledger too.
+        auto ledgerEntries = [] {
+            QFile ledger(agytrust::ledgerPath());
+            if (!ledger.open(QIODevice::ReadOnly)) return QJsonArray{QStringLiteral("unreadable")};
+            return QJsonDocument::fromJson(ledger.readAll()).object().value(QStringLiteral("entries")).toArray();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(ledgerEntries().isEmpty(), 5000);
     }
 
     // (a) The first worker opens the "Queue · <repo>" tab itself, as its only

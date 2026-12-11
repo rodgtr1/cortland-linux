@@ -692,6 +692,31 @@ private slots:
 
     // --- pane layout -------------------------------------------------------------------
 
+    // Cortland closing a worker's pane with its tab takes the changes pane
+    // following its turns, so the tab empties and closes. Not one the person
+    // opened (following no one), one following another pane, one holding
+    // unsent review comments, nor an editor.
+    void layoutChangesPanesCloseWithTheirWorker() {
+        auto pane = [](const QString& id, const QString& kind, const QString& followed = {}, int comments = 0) {
+            return QVariantMap{{"id", id}, {"kind", kind}, {"followed", followed}, {"comments", comments}};
+        };
+        // The worker alone with its turn's diff: the diff goes too.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes", "w")}), QStringList({"c"}));
+        // With the reviewer still there, the same: the reviewer's close next
+        // takes the tab.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("r", "terminal"), pane("c", "changes", "w")}),
+                 QStringList({"c"}));
+        // The person's own changes pane, on the same checkout, stays.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes")}), QStringList());
+        // One following another pane stays.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes", "r")}), QStringList());
+        // One with unsent review comments stays.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes", "w", 2)}), QStringList());
+        // An editor, a queue pane: stay.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("e", "editor"), pane("q", "queue")}),
+                 QStringList());
+    }
+
     void layoutSplitsAndNests() {
         QVariantMap t = PaneLayout::leaf("a");
         t = PaneLayout::split(t, "a", "row", "b");
@@ -6913,6 +6938,20 @@ private slots:
         QVERIFY2(closed.value("ok").toBool(), qPrintable(closed.value("error").toString()));
         QCOMPARE(closing.count(), 1);
         QCOMPARE(closing.first().at(0).toString(), paneA);
+        // With its tab: the changes pane following it goes too.
+        QCOMPARE(closing.first().at(1).toBool(), true);
+
+        // A plain close (cortland-ctl pane close) of a pane not alone in its
+        // tab takes only that pane.
+        TerminalView other;
+        other.setPaneId("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        other.setTabId("11111111-1111-1111-1111-111111111111");
+        automation.registerPane(&other);
+        const QJsonObject plain = sendReq({{"action", "pane_close"}, {"pane_id", paneA}});
+        QVERIFY2(plain.value("ok").toBool(), qPrintable(plain.value("error").toString()));
+        QCOMPARE(closing.count(), 2);
+        QCOMPARE(closing.last().at(0).toString(), paneA);
+        QCOMPARE(closing.last().at(1).toBool(), false);
     }
 
     // The queue panel's controls take their own tap: one under another

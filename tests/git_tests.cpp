@@ -1615,6 +1615,76 @@ private slots:
         QCOMPARE(rig.status(rig.at("one")), QString(" M src/a.txt\n"));
     }
 
+    // A changes pane whose folder is removed under it (a queue worktree
+    // Accept removed): no git error, and nothing of it to act on.
+    void changesPaneOnARemovedFolderShowsNoGitError() {
+        WorktreeRig rig({"gone"});
+        rig.write(rig.at("gone") + "/src/a.txt", "changed\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(rig.at("gone"));
+        m.setFollowedPane("11111111-1111-1111-1111-111111111111");
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        QVERIFY(QDir(rig.at("gone")).removeRecursively());
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QCOMPARE(m.error(), QString());
+        QCOMPARE(m.fileCount(), 0);
+        QCOMPARE(m.followedPane(), QString());
+        QVERIFY2(!m.message().contains("git") && !m.message().contains("Couldn't"), qPrintable(m.message()));
+        // Each scope the same, "this turn" included.
+        m.setScope(1);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), 5000);
+        QVERIFY(m.gone());
+        QCOMPARE(m.error(), QString());
+    }
+
+    // Removed while git was reading it (the folder was there when the load
+    // began): gone as well, not git's "cannot change to" error.
+    void changesPaneOnAFolderRemovedMidLoadIsGone() {
+        WorktreeRig rig({"mid"});
+        rig.write(rig.at("mid") + "/src/a.txt", "changed\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(rig.at("mid"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), 5000);
+        ChangesModel::setBeforeGitForTest([](const QString& root) { QDir(root).removeRecursively(); });
+        auto unhook = qScopeGuard([] { ChangesModel::setBeforeGitForTest({}); });
+        // Never an error along the way, not just once a later load saw it gone.
+        QStringList errors;
+        connect(&m, &ChangesModel::contentChanged, this, [&] {
+            if (!m.error().isEmpty()) errors << m.error();
+        });
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join('\n')));
+        QCOMPARE(m.error(), QString());
+        QVERIFY2(!m.message().contains("git") && !m.message().contains("Couldn't"), qPrintable(m.message()));
+    }
+
+    // A folder briefly missing (moved away and back): once it's back, the
+    // pane loads it and follows its changes again without being asked.
+    void changesPaneWatchesAFolderThatComesBack() {
+        WorktreeRig rig({"back"});
+        const QString path = rig.at("back");
+        rig.write(path + "/src/a.txt", "changed\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        QVERIFY(QDir().rename(path, path + ".away"));
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QVERIFY(QDir().rename(path + ".away", path));
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(!m.gone() && m.fileCount() == 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), 5000);
+        // A change it's told of only by its watcher.
+        rig.write(path + "/src/b.txt", "new\n");
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 10000);
+    }
+
     // MARK: - Turn coordinator
 
     void coordinatorSnapshotsHookedTurnStarts() {

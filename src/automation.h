@@ -210,7 +210,9 @@ signals:
     // nowhere in particular when it is empty; `approvals` says edits are
     // waiting for review.
     void attentionRequested(const QString& paneId, bool approvals);
-    void closeRequested(const QString& paneId);
+    // withTab: Cortland's own close of a run's pane (queue close_tab, task
+    // close or done), which takes the changes pane following it too.
+    void closeRequested(const QString& paneId, bool withTab);
     // `options` as for splitRequested.
     void newTabRequested(const QString& cwd, const QVariantMap& options);
     // show_diff with empty old and new: open the file for reading.

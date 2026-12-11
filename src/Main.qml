@@ -2581,9 +2581,18 @@ ApplicationWindow {
             else if (paneId.length > 0) win.showAgentView(paneId)  // a worker with no pane
             if (approvals) win.showPanel("agents")
         }
-        function onCloseRequested(paneId) {
+        // Cortland closing a pane. With its tab (a queue item's run ending,
+        // task close or done), the changes pane following its turns goes
+        // too, so a worker alone in its tab with its turn's diff takes the
+        // tab with it.
+        function onCloseRequested(paneId, withTab) {
             const i = win.gridIndexFor(paneId)
-            if (i >= 0) grids.itemAt(i).removePane(paneId)
+            if (i < 0) return
+            const g = grids.itemAt(i)
+            const companions = withTab && !g.agentView ? g.panesClosingWith(paneId) : []
+            g.removePane(paneId)
+            // The last of them empties the tab, which closes it.
+            for (const id of companions) if (g.hasPane(id)) g.removePane(id)
         }
         // cortland-ctl open-diff: read the file in the person's editor.
         function onOpenFileRequested(path) { win.openInEditor(path) }
