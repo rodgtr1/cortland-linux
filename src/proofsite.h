@@ -3,6 +3,7 @@
 #include "proof.h"
 
 #include <QElapsedTimer>
+#include <QDir>
 #include <QHash>
 #include <QJsonObject>
 #include <QList>
@@ -21,6 +22,7 @@
 class QNetworkAccessManager;
 class QNetworkReply;
 class QSocketNotifier;
+class QTemporaryDir;
 
 // Screenshots for websites (proof.h, a "screenshot" part's `steps`): the
 // site's server and the browser, kept apart from the card. Cortland starts
@@ -62,8 +64,13 @@ QUrl siteUrl(const QUrl& base, const QString& path);
 // (/tmp/cortland-<uid>/proof-procs without it).
 QString registryDirectory();
 // Kills the groups in `dir` whose owner (the Cortland that started them) is
-// gone, and forgets them. Returns how many it killed.
-int sweepOrphans(const QString& dir = registryDirectory());
+// gone, and forgets them; and removes the browser profile folders in
+// `profiles` whose Cortland is gone. Returns how many groups it killed.
+int sweepOrphans(const QString& dir = registryDirectory(), const QString& profiles = QDir::tempPath());
+// The start of this Cortland's browser profile folders' names:
+// "cortland-browser-<pid>-<its start time>-", so sweepOrphans can tell
+// whose a folder is.
+QString profilePrefix();
 
 // A program in its own process group. stop() (and the destructor) kill the
 // whole group.
@@ -185,6 +192,8 @@ public:
     void start(const QString& path, const QString& profileDir, const QProcessEnvironment& env,
                int width = 1280, int height = 800, const QString& registry = registryDirectory());
     void stop();
+    // It has stopped or failed: nothing more will be answered.
+    bool stopped() const { return m_done; }
     // A command to the page (Page.navigate, Runtime.evaluate, …).
     void call(const QString& method, const QJsonObject& params, Reply reply);
     // Runtime.evaluate of `expression`, its value back (or the exception).
@@ -198,6 +207,9 @@ signals:
 
 private:
     void send(const QString& method, const QJsonObject& params, const QString& session, Reply reply);
+    // Writes what's waiting in m_outbox, as much as its side takes now; the
+    // rest when it has read some (m_writeNotifier).
+    void flush();
     void readMore();
     void received(const QByteArray& message);
     void fail(const QString& why);
@@ -209,6 +221,9 @@ private:
     int m_childIn = -1;      // the browser's ends, closed here once it's started
     int m_childOut = -1;
     QSocketNotifier* m_notifier = nullptr;
+    QSocketNotifier* m_writeNotifier = nullptr;
+    QByteArray m_outbox;      // commands not yet written
+    qsizetype m_outSent = 0;  // how much of m_outbox has been
     QByteArray m_buffer;
     int m_nextId = 1;
     QHash<int, Reply> m_pending;
@@ -219,6 +234,8 @@ private:
 };
 
 // --- running the steps ---------------------------------------------------------------
+
+constexpr int kShotTimeoutMs = 15000;
 
 // Runs each part's steps on an open browser, saving screenshots under
 // `outDir`. finished gives one Ran per part: "passed" with its shots;
@@ -231,6 +248,12 @@ public:
     void run(const QList<QList<proof::Step>>& parts);
     // How long one step may take (tests shorten it).
     int stepTimeoutMs = proof::kStepTimeoutMs;
+    // How long a screenshot may take; a page that doesn't give one by then
+    // ends the run (abort).
+    int shotTimeoutMs = kShotTimeoutMs;
+    // Ends the run now: the part that's running fails with `why`, the parts
+    // after it don't run, and finished follows (once).
+    void abort(const QString& why);
 
 signals:
     void finished(const QList<proof::Ran>& results);
@@ -250,6 +273,7 @@ private:
     // its centre, or an error.
     void locate(const QString& selector, bool focus, std::function<void(double x, double y, const QString& error)> done);
     void settle(std::function<void(const QString& error)> done);
+    bool browserGone() const { return !m_browser || m_browser->stopped(); }
 
     QPointer<Browser> m_browser;
     QUrl m_base;
@@ -263,6 +287,9 @@ private:
     QElapsedTimer m_partClock;
     QStringList m_pageErrors;
     quint64 m_generation = 0;  // bumps per step, so late replies are dropped
+    quint64 m_shotSeq = 0;
+    quint64 m_shotWaiting = 0;  // the screenshot being waited for (0: none)
+    bool m_finished = false;
 };
 
 // --- all of it -------------------------------------------------------------------------
@@ -272,6 +299,7 @@ struct ShootOptions {
     QString browser;  // findBrowser(); empty: none, and nothing starts
     QString outDir;   // where the screenshots go (made if needed)
     int stepTimeoutMs = proof::kStepTimeoutMs;
+    int shotTimeoutMs = kShotTimeoutMs;
 };
 
 // Starts the server, then the browser, runs the parts' steps, stops both,
@@ -294,7 +322,7 @@ private:
     std::unique_ptr<Server> m_server;
     std::unique_ptr<Browser> m_browser;
     std::unique_ptr<Capture> m_capture;
-    QString m_profile;
+    std::unique_ptr<QTemporaryDir> m_profile;  // the browser's, gone with it
     bool m_done = false;
 };
 

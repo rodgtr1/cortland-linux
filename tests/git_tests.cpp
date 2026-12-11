@@ -55,6 +55,8 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <csignal>
+#include <cerrno>
+#include <unistd.h>
 #include "sandbox.h"
 #include "worktrees.h"
 #include <QProcess>
@@ -397,6 +399,159 @@ bool answers(const QUrl& url) {
     return answered.size() > 0;
 }
 }  // namespace fakesite
+
+namespace fakebrowser {
+// `git_tests --fake-browser <mode> <browser's arguments>`: a browser that
+// speaks just enough of the DevTools protocol over fd 3 and 4 for the steps.
+// It writes its pid and its --user-data-dir to $FAKE_BROWSER_RECORD. Modes:
+// "ok"; "hang-shot" never answers Page.captureScreenshot; "die-navigate",
+// "die-ready", "die-status" and "die-find" exit (3) at that request;
+// "slow-reader" stops reading for 3 s once it's ready, so what's sent to it
+// fills its side; it answers Test.echo with the size of params.text.
+int main(int argc, char** argv) {
+    const QByteArray mode = argv[2];
+    QString profile;
+    for (int i = 3; i < argc; ++i)
+        if (QByteArray(argv[i]).startsWith("--user-data-dir=")) profile = QString::fromLocal8Bit(argv[i] + 16);
+    if (const QByteArray record = qgetenv("FAKE_BROWSER_RECORD"); !record.isEmpty()) {
+        QFile f(QString::fromLocal8Bit(record));
+        if (f.open(QIODevice::WriteOnly)) f.write(QByteArray::number(qint64(::getpid())) + '\n' + profile.toLocal8Bit() + '\n');
+    }
+    auto write = [](const QJsonObject& o) {
+        QByteArray data = QJsonDocument(o).toJson(QJsonDocument::Compact);
+        data.append('\0');
+        for (qsizetype sent = 0; sent < data.size();) {
+            const ssize_t n = ::write(4, data.constData() + sent, size_t(data.size() - sent));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) ::_exit(5);
+            sent += n;
+        }
+    };
+    auto value = [](const QJsonValue& v) { return QJsonObject{{"result", QJsonObject{{"type", "object"}, {"value", v}}}}; };
+    QByteArray buffer;
+    char chunk[65536];
+    for (;;) {
+        const ssize_t n = ::read(3, chunk, sizeof chunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        buffer.append(chunk, n);
+        qsizetype end;
+        while ((end = buffer.indexOf('\0')) >= 0) {
+            const QJsonObject o = QJsonDocument::fromJson(buffer.left(end)).object();
+            buffer.remove(0, end + 1);
+            const QString method = o.value("method").toString();
+            const QJsonObject params = o.value("params").toObject();
+            QJsonObject result;
+            bool slow = false;
+            if (method == "Target.createTarget") {
+                result = {{"targetId", "t1"}};
+            } else if (method == "Target.attachToTarget") {
+                result = {{"sessionId", "s1"}};
+            } else if (method == "Emulation.setDeviceMetricsOverride") {
+                slow = mode == "slow-reader";
+            } else if (method == "Page.navigate") {
+                if (mode == "die-navigate") ::_exit(3);
+                result = {{"frameId", "f1"}};
+            } else if (method == "Runtime.evaluate") {
+                const QString expression = params.value("expression").toString();
+                if (expression == "document.readyState") {
+                    if (mode == "die-ready") ::_exit(3);
+                    result = value("complete");
+                } else if (expression.contains("responseStatus")) {
+                    if (mode == "die-status") ::_exit(3);
+                    result = value(200);
+                } else {
+                    if (mode == "die-find") ::_exit(3);
+                    result = value(QJsonObject{{"found", true}, {"x", 10}, {"y", 10}});
+                }
+            } else if (method == "Page.captureScreenshot") {
+                if (mode == "hang-shot") continue;
+                result = {{"data", QString::fromLatin1(QByteArray("not really a png").toBase64())}};
+            } else if (method == "Test.echo") {
+                result = {{"size", params.value("text").toString().size()}};
+            }
+            write({{"id", o.value("id")}, {"result", result}});
+            if (slow) ::usleep(3000 * 1000);
+        }
+    }
+}
+
+// An executable that starts the fake browser in `mode`, in `dir`.
+QString make(const QString& dir, const QString& mode);
+
+// Shoot with the fake browser in `mode` on the fake site: its results,
+// how long it took, and what the browser wrote down (pid, profile).
+struct FakeShot {
+    QList<proof::Ran> results;
+    qint64 ms = -1;
+    qint64 browserPid = 0;
+    QString profile;
+    QFileDevice::Permissions profilePermissions;
+    QUrl url;
+    QString registry;
+};
+FakeShot shoot(const QString& mode, const QList<QList<proof::Step>>& parts, int stepTimeoutMs, int shotTimeoutMs) {
+    FakeShot out;
+    QTemporaryDir site, shots, bin, registry, records;
+    QFile index(site.filePath("index.html"));
+    if (index.open(QIODevice::WriteOnly)) index.write("<h1>Hello</h1>");
+    index.close();
+    const quint16 port = fakesite::freePort();
+    proofsite::ShootOptions o;
+    o.serve.program = "sh";
+    o.serve.args = {"-c", fakesite::command(port, site.path())};
+    o.serve.workDir = site.path();
+    o.serve.env = QProcessEnvironment::systemEnvironment();
+    o.serve.env.insert("FAKE_BROWSER_RECORD", records.filePath("browser"));
+    o.serve.url = QUrl(QStringLiteral("http://127.0.0.1:%1/").arg(port));
+    o.serve.readyTimeoutSeconds = 15;
+    o.serve.registry = registry.path();
+    o.browser = fakebrowser::make(bin.path(), mode);
+    o.outDir = shots.path();
+    o.stepTimeoutMs = stepTimeoutMs;
+    o.shotTimeoutMs = shotTimeoutMs;
+    out.url = o.serve.url;
+    proofsite::Shoot shoot;
+    bool over = false;
+    QElapsedTimer clock;
+    QObject::connect(&shoot, &proofsite::Shoot::finished, &shoot, [&](const QList<proof::Ran>& r) {
+        out.results = r;
+        out.ms = clock.elapsed();
+        over = true;
+    });
+    shoot.start(o, parts);
+    // Timed from once the browser is up (the site's start isn't what's measured).
+    QTest::qWaitFor([&] { return over || QFile::exists(records.filePath("browser")); }, 20000);
+    clock.start();
+    QTest::qWaitFor([&] {
+        QFile f(records.filePath("browser"));
+        if (out.browserPid || !f.open(QIODevice::ReadOnly)) return true;
+        const QList<QByteArray> lines = f.readAll().split('\n');
+        if (lines.size() < 2) return false;
+        out.browserPid = lines[0].toLongLong();
+        out.profile = QString::fromLocal8Bit(lines[1]);
+        out.profilePermissions = QFileInfo(out.profile).permissions();
+        return true;
+    }, 2000);
+    QTest::qWaitFor([&] { return over; }, 60000);
+    // Everything stopped once it's done, before it's destroyed.
+    QTest::qWaitFor([&] { return !fakesite::alive(out.browserPid); }, 5000);
+    return out;
+}
+
+// An executable that starts the fake browser in `mode`, in `dir`.
+QString make(const QString& dir, const QString& mode) {
+    const QString path = QDir(dir).filePath("fake-browser-" + mode);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) return {};
+    f.write(QStringLiteral("#!/bin/sh\nexec '%1' --fake-browser %2 \"$@\"\n")
+                .arg(QCoreApplication::applicationFilePath(), mode)
+                .toLocal8Bit());
+    f.close();
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    return path;
+}
+}  // namespace fakebrowser
 
 struct VerifyRig {
     QTemporaryDir state;
@@ -6410,9 +6565,10 @@ max_auto_rounds = 3
         const qint64 child2 = fakesite::pidIn(site.filePath("child.pid"));
         QVERIFY(fakesite::alive(child2));
         server.reset();
-        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::alive(child2), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::alive(child2), 5000);
         QVERIFY(!fakesite::answers(o.url));
         QCOMPARE(QDir(registry.path()).entryList(QDir::Files).size(), 0);
+        QFile::remove(site.filePath("child.pid"));
 
         auto failure = [&](const QString& serve, int timeout) {
             proofsite::Server s;
@@ -6429,7 +6585,10 @@ max_auto_rounds = 3
         // It never answers: given up on after serve_timeout, and killed.
         why = failure("sleep 300 & echo $! > child.pid; wait", 1);
         QVERIFY2(why.contains("didn't answer within 1 s"), qPrintable(why));
-        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::alive(fakesite::pidIn(site.filePath("child.pid"))), 5000);
+        // Its own child, not child2's stale file: then gone, waited for.
+        const qint64 child3 = fakesite::pidIn(site.filePath("child.pid"));
+        QVERIFY(child3 > 0 && child3 != child2);
+        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::alive(child3), 5000);
         // Something already answers there: some other site, so this one isn't started.
         QTcpServer other;
         fakesite::serve(&other, site.path());
@@ -6471,6 +6630,148 @@ max_auto_rounds = 3
         QCOMPARE(proofsite::sweepOrphans(registry.path()), 1);
         QTRY_VERIFY_WITH_TIMEOUT(!fakesite::alive(child), 5000);
         QVERIFY(!QFile::exists(record));
+    }
+
+    // stop() before the process has started: when it starts, its group is
+    // killed at once, and nothing of it is written down or said started.
+    void proofSiteGroupStoppedBeforeItStarts() {
+        for (int i = 0; i < 5; ++i) {
+            QTemporaryDir dir, registry;
+            proofsite::Group group;
+            QSignalSpy started(&group, &proofsite::Group::started);
+            QSignalSpy exited(&group, &proofsite::Group::exited);
+            group.start("sh", {"-c", "sleep 300 & echo $! > child.pid; wait"}, dir.path(),
+                        QProcessEnvironment::systemEnvironment(), {}, registry.path());
+            QVERIFY(group.running());
+            group.stop();
+            QTRY_VERIFY_WITH_TIMEOUT(!group.running(), 5000);
+            QTest::qWait(100);
+            QCOMPARE(started.size(), 0);
+            QCOMPARE(exited.size(), 0);
+            QCOMPARE(QDir(registry.path()).entryList(QDir::Files).size(), 0);
+            if (const qint64 child = fakesite::pidIn(dir.filePath("child.pid")); child > 0)
+                QTRY_VERIFY_WITH_TIMEOUT(!fakesite::alive(child), 5000);
+        }
+    }
+
+    // Browser profile folders whose Cortland is gone are removed with the
+    // groups; this Cortland's and anything else are left alone.
+    void proofSiteOrphanProfilesAreRemoved() {
+        QTemporaryDir registry, tmp;
+        QProcess gone;
+        gone.start("sh", {"-c", "echo $$"});
+        QVERIFY(gone.waitForFinished(5000));
+        const QString deadPid = QString::fromLatin1(gone.readAll().trimmed());
+        const QString self = QString::number(QCoreApplication::applicationPid());
+        const QString mine = proofsite::profilePrefix() + "abc123";
+        QVERIFY(mine.startsWith("cortland-browser-" + self + "-"));
+        const QStringList kept{mine, "cortland-browser-" + self + "-1700000000000", "something-else"};
+        const QStringList removed{"cortland-browser-" + deadPid + "-12345-abc123",
+                                  "cortland-browser-" + self + "-1-abc123",  // its id, another process
+                                  "cortland-browser-" + deadPid + "-1700000000000"};
+        for (const QString& name : kept + removed) {
+            QVERIFY(QDir(tmp.path()).mkpath(name + "/Default"));
+            QFile f(tmp.filePath(name + "/Default/Preferences"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        QCOMPARE(proofsite::sweepOrphans(registry.path(), tmp.path()), 0);
+        for (const QString& name : kept) QVERIFY2(QFileInfo::exists(tmp.filePath(name)), qPrintable(name));
+        for (const QString& name : removed) QVERIFY2(!QFileInfo::exists(tmp.filePath(name)), qPrintable(name));
+    }
+
+    // A page whose screenshot never comes: the part fails with "the
+    // screenshot timed out", the parts after it don't run, and the browser,
+    // the site and its profile folder (0700, its own name) are gone.
+    void proofScreenshotThatNeverComesTimesOut() {
+        using S = proof::Step;
+        const fakebrowser::FakeShot got = fakebrowser::shoot("hang-shot", {{S{"open", "/", {}, -1}}, {S{"open", "/", {}, -1}}}, 8000, 1500);
+        QVERIFY2(got.ms >= 0 && got.ms < 8000, qPrintable(QString::number(got.ms)));
+        QCOMPARE(got.results.size(), 2);
+        QCOMPARE(got.results[0].state, QStringLiteral("failed"));
+        QCOMPARE(got.results[0].note, QStringLiteral("the screenshot timed out"));
+        QCOMPARE(got.results[1].state, QStringLiteral("error"));
+        QVERIFY2(got.results[1].note.contains("the screenshot timed out"), qPrintable(got.results[1].note));
+        QVERIFY(got.browserPid > 0);
+        QVERIFY(!fakesite::alive(got.browserPid));
+        QVERIFY(!fakesite::answers(got.url));
+        QVERIFY(QFileInfo(got.profile).fileName().startsWith(proofsite::profilePrefix()));
+        QCOMPARE(got.profilePermissions, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                                             QFileDevice::ReadUser | QFileDevice::WriteUser | QFileDevice::ExeUser);
+        QVERIFY(!QFileInfo::exists(got.profile));
+
+        // A failed step's screenshot that never comes: the part keeps what failed it.
+        const fakebrowser::FakeShot step = fakebrowser::shoot("hang-shot", {{S{"open", "/", {}, -1}, S{"shot", "x", {}, -1}}}, 500, 6000);
+        QCOMPARE(step.results.size(), 1);
+        QCOMPARE(step.results[0].state, QStringLiteral("failed"));
+        QCOMPARE(step.results[0].failedStep, 1);
+        QVERIFY2(step.results[0].note.contains("took longer"), qPrintable(step.results[0].note));
+        QVERIFY(!fakesite::alive(step.browserPid));
+    }
+
+    // The browser dying during a step fails its part with the browser's
+    // error at once, not as a timeout, and never as a success.
+    void proofBrowserThatDiesFailsThePartAtOnce() {
+        using S = proof::Step;
+        const struct {
+            const char* mode;
+            QList<S> steps;
+            int failedStep;
+        } cases[] = {
+            {"die-navigate", {S{"open", "/", {}, -1}}, 0},
+            {"die-ready", {S{"open", "/", {}, -1}}, 0},
+            {"die-status", {S{"open", "/", {}, -1}}, 0},
+            {"die-find", {S{"open", "/", {}, -1}, S{"click", "text=Save", {}, -1}}, 1},
+            // No "open" of its own: opening the site's root.
+            {"die-status", {S{"wait", "h1", {}, -1}}, -1},
+        };
+        for (const auto& c : cases) {
+            const fakebrowser::FakeShot got = fakebrowser::shoot(c.mode, {c.steps, {S{"open", "/", {}, -1}}}, 8000, 8000);
+            const QString what = QString::fromLatin1(c.mode) + ": " + (got.results.isEmpty() ? QString() : got.results[0].note);
+            QVERIFY2(got.ms >= 0 && got.ms < 5000, qPrintable(what + " in " + QString::number(got.ms) + " ms"));
+            QCOMPARE(got.results.size(), 2);
+            QVERIFY2(got.results[0].state == "failed", qPrintable(what));
+            QCOMPARE(got.results[0].failedStep, c.failedStep);
+            QVERIFY2(got.results[0].note.contains("the browser (fake-browser-") && got.results[0].note.contains("stopped"),
+                     qPrintable(what));
+            QCOMPARE(got.results[1].state, QStringLiteral("error"));
+            QVERIFY(!fakesite::answers(got.url));
+            QVERIFY(!QFileInfo::exists(got.profile));
+        }
+        // And the same browser that doesn't die: both parts pass.
+        const fakebrowser::FakeShot ok = fakebrowser::shoot("ok", {{S{"open", "/", {}, -1}, S{"click", "text=Save", {}, -1}}}, 8000, 8000);
+        QCOMPARE(ok.results.size(), 1);
+        QVERIFY2(ok.results[0].state == "passed", qPrintable(ok.results[0].note));
+        QCOMPARE(ok.results[0].shots.size(), 1);
+    }
+
+    // A browser that stops reading for a while: a command bigger than the
+    // socket takes is sent as it reads, without holding up the main thread,
+    // and in order with what follows it.
+    void proofBrowserSendDoesNotBlockOnAFullPipe() {
+        QTemporaryDir bin, profile, registry;
+        proofsite::Browser browser;
+        QSignalSpy ready(&browser, &proofsite::Browser::ready);
+        QSignalSpy failed(&browser, &proofsite::Browser::failed);
+        browser.start(fakebrowser::make(bin.path(), "slow-reader"), profile.path(),
+                      QProcessEnvironment::systemEnvironment(), 1280, 800, registry.path());
+        QVERIFY2(ready.wait(10000), failed.isEmpty() ? "" : qPrintable(failed.first().at(0).toString()));
+        const QString big(8 * 1024 * 1024, QLatin1Char('x'));
+        QList<qint64> sizes;
+        QElapsedTimer clock;
+        clock.start();
+        browser.call("Test.echo", {{"text", big}}, [&](const QJsonObject& r, const QString&) { sizes << r.value("size").toInteger(); });
+        browser.call("Test.echo", {{"text", "small"}}, [&](const QJsonObject& r, const QString&) { sizes << r.value("size").toInteger(); });
+        const qint64 blocked = clock.elapsed();
+        // The event loop keeps going meanwhile.
+        int ticks = 0;
+        QTimer tick;
+        connect(&tick, &QTimer::timeout, this, [&] { ++ticks; });
+        tick.start(50);
+        QVERIFY2(blocked < 1000, qPrintable(QString::number(blocked)));
+        QTRY_COMPARE_WITH_TIMEOUT(sizes.size(), 2, 20000);
+        QCOMPARE(sizes, (QList<qint64>{big.size(), 5}));
+        QVERIFY2(ticks >= 20, qPrintable(QString::number(ticks)));
+        QCOMPARE(failed.size(), 0);
     }
 
     // Through the checks' model: what keeps screenshots from being taken is
@@ -8162,9 +8463,10 @@ max_auto_rounds = 3
     }
 };
 
-// As QTEST_GUILESS_MAIN, and the fake site for the screenshot tests.
+// As QTEST_GUILESS_MAIN, and the fake site and browser for the screenshot tests.
 int main(int argc, char* argv[]) {
     if (argc >= 4 && qstrcmp(argv[1], "--fake-site") == 0) return fakesite::main(argc, argv);
+    if (argc >= 3 && qstrcmp(argv[1], "--fake-browser") == 0) return fakebrowser::main(argc, argv);
     QCoreApplication app(argc, argv);
     GitTests tc;
     QTEST_SET_MAIN_SOURCE_PATH

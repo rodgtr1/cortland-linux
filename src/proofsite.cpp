@@ -15,6 +15,7 @@
 #include <QSaveFile>
 #include <QSocketNotifier>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 
 #include <algorithm>
 #include <cerrno>
@@ -93,7 +94,7 @@ QString registryDirectory() {
     return QDir::cleanPath(runtime + QStringLiteral("/cortland/proof-procs"));
 }
 
-int sweepOrphans(const QString& dir) {
+int sweepOrphans(const QString& dir, const QString& profiles) {
     int killed = 0;
     const QDir d(dir);
     for (const QString& name : d.entryList(QDir::Files)) {
@@ -117,7 +118,28 @@ int sweepOrphans(const QString& dir) {
         if (!reused && ::kill(-pid_t(pgid), SIGKILL) == 0) ++killed;
         QFile::remove(d.filePath(name));
     }
+    // Browser profiles: "cortland-browser-<pid>-<start time>-<random>", or
+    // "cortland-browser-<pid>-<ms>" from before start times were in the name.
+    const QDir p(profiles);
+    for (const QFileInfo& f : p.entryInfoList({QStringLiteral("cortland-browser-*")},
+                                              QDir::Dirs | QDir::NoSymLinks | QDir::NoDotAndDotDot | QDir::Hidden)) {
+        if (f.isSymLink() || f.ownerId() != ::getuid()) continue;
+        const QStringList words = f.fileName().split(QLatin1Char('-'));
+        bool ok = false;
+        const qint64 owner = words.value(2).toLongLong(&ok);
+        if (!ok || owner <= 0) continue;
+        const QByteArray running = startTime(owner);
+        // Its Cortland is still running (for the old names: something with its id is).
+        const bool wanted = words.size() >= 5 ? running == words[3].toLatin1() : !running.isEmpty();
+        if (!wanted) QDir(f.absoluteFilePath()).removeRecursively();
+    }
     return killed;
+}
+
+QString profilePrefix() {
+    return QStringLiteral("cortland-browser-%1-%2-")
+        .arg(::getpid())
+        .arg(QString::fromLatin1(startTime(::getpid())));
 }
 
 Group::Group(QObject* parent) : QObject(parent) {}
@@ -154,6 +176,13 @@ void Group::start(const QString& program, const QStringList& args, const QString
     });
     connect(p, &QProcess::started, this, [this, p, registry] {
         m_pgid = p->processId();
+        if (m_stopping) {
+            // stop() came before it had started: nothing is kept, and it doesn't run.
+            if (m_pgid > 0) ::kill(-pid_t(m_pgid), SIGKILL);
+            p->kill();
+            m_pgid = 0;
+            return;
+        }
         if (!registry.isEmpty() && m_pgid > 0 && QDir().mkpath(registry)) {
             QFile::setPermissions(registry, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
             m_record = QDir(registry).filePath(QString::number(m_pgid));
@@ -187,6 +216,7 @@ void Group::stop() {
     if (m_stopping) return;
     m_stopping = true;
     if (m_pgid <= 0) {
+        // Not started yet: started kills its group once it has one.
         if (m_process) m_process->kill();
         return;
     }
@@ -366,11 +396,14 @@ Browser::~Browser() {
 }
 
 void Browser::closePipes() {
-    if (m_notifier) {
-        m_notifier->setEnabled(false);
-        m_notifier->deleteLater();
-        m_notifier = nullptr;
+    for (QSocketNotifier** n : {&m_notifier, &m_writeNotifier}) {
+        if (!*n) continue;
+        (*n)->setEnabled(false);
+        (*n)->deleteLater();
+        *n = nullptr;
     }
+    m_outbox.clear();
+    m_outSent = 0;
     for (int* fd : {&m_toBrowser, &m_childIn}) {
         if (*fd >= 0) ::close(*fd);
         *fd = -1;
@@ -478,16 +511,19 @@ void Browser::fail(const QString& why) {
     if (m_done) return;
     m_done = true;
     m_startTimer.stop();
-    // Whoever waits for a reply hears it won't come.
     const auto pending = std::exchange(m_pending, {});
     closePipes();
     if (m_group) {
         m_group->disconnect(this);
         m_group->stop();
     }
+    // Said first, so what's running ends with this error; then whoever waits
+    // for a reply hears it won't come.
+    QPointer<Browser> self(this);
+    emit failed(why);
+    if (!self) return;
     for (const Reply& r : pending)
         if (r) r({}, why);
-    emit failed(why);
 }
 
 void Browser::call(const QString& method, const QJsonObject& params, Reply reply) {
@@ -505,21 +541,38 @@ void Browser::send(const QString& method, const QJsonObject& params, const QStri
     QByteArray data = QJsonDocument(msg).toJson(QJsonDocument::Compact);
     data.append('\0');
     m_pending.insert(id, std::move(reply));
-    qsizetype sent = 0;
-    while (sent < data.size()) {
-        const ssize_t n = ::send(m_toBrowser, data.constData() + sent, size_t(data.size() - sent), MSG_NOSIGNAL);
+    // After whatever is still waiting to go, in order.
+    m_outbox.append(data);
+    flush();
+}
+
+void Browser::flush() {
+    if (m_done || m_toBrowser < 0) return;
+    while (m_outSent < m_outbox.size()) {
+        const ssize_t n = ::send(m_toBrowser, m_outbox.constData() + m_outSent, size_t(m_outbox.size() - m_outSent),
+                                 MSG_NOSIGNAL);
         if (n > 0) {
-            sent += n;
+            m_outSent += n;
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            // Its side is full: wait for it to read (small messages; rare).
-            ::usleep(2000);
+            // Its side is full: the rest goes once it has read some.
+            if (!m_writeNotifier) {
+                m_writeNotifier = new QSocketNotifier(m_toBrowser, QSocketNotifier::Write, this);
+                connect(m_writeNotifier, &QSocketNotifier::activated, this, &Browser::flush);
+            }
+            m_writeNotifier->setEnabled(true);
+            return;
         } else {
+            m_outbox.clear();
+            m_outSent = 0;
             QTimer::singleShot(0, this, [this] { fail(tr("its pipe closed")); });
             return;
         }
     }
+    m_outbox.clear();
+    m_outSent = 0;
+    if (m_writeNotifier) m_writeNotifier->setEnabled(false);
 }
 
 void Browser::evaluate(const QString& expression, std::function<void(const QJsonValue&, const QString&)> done) {
@@ -647,14 +700,18 @@ void Capture::run(const QList<QList<proof::Step>>& parts) {
     m_parts = parts;
     m_results.clear();
     m_part = -1;
+    m_finished = false;
+    m_shotWaiting = 0;
     QDir().mkpath(m_outDir);
     nextPart();
 }
 
 void Capture::nextPart() {
+    if (m_finished) return;
     ++m_part;
     ++m_generation;
     if (m_part >= m_parts.size()) {
+        m_finished = true;
         emit finished(m_results);
         return;
     }
@@ -673,6 +730,34 @@ void Capture::nextPart() {
     }
     arm();
     open(proof::Step{QStringLiteral("open"), QStringLiteral("/"), {}, -1});
+}
+
+void Capture::abort(const QString& why) {
+    if (m_finished) return;
+    m_finished = true;
+    ++m_generation;  // nothing that was waiting goes on
+    m_shotWaiting = 0;
+    if (m_part >= 0 && m_part < m_parts.size() && m_results.size() == m_part + 1) {
+        proof::Ran& ran = m_results.last();
+        // A part already failing (its screenshot of the failure was being
+        // taken) keeps what failed it.
+        if (ran.state == QLatin1String("running")) {
+            ran.state = QStringLiteral("failed");
+            if (m_step < m_parts[m_part].size()) ran.failedStep = m_step;
+            ran.note = m_step < 0 ? tr("couldn't open the site: %1").arg(why) : why;
+        }
+        ran.durationMs = m_partClock.elapsed();
+        if (!m_pageErrors.isEmpty())
+            ran.output = tr("Errors on the page:") + QLatin1Char('\n') + m_pageErrors.join(QLatin1Char('\n'));
+    }
+    while (m_results.size() < m_parts.size()) {
+        proof::Ran r;
+        r.state = QStringLiteral("error");
+        r.note = tr("it didn't run: %1").arg(why);
+        m_results << r;
+    }
+    m_part = int(m_parts.size());
+    emit finished(m_results);
 }
 
 void Capture::arm() {
@@ -765,8 +850,12 @@ void Capture::open(const proof::Step& step) {
                             m_browser->evaluate(
                                 QStringLiteral("(() => { const n = performance.getEntriesByType('navigation')[0]; "
                                                "return n && n.responseStatus || 0; })()"),
-                                [this, gen, url](const QJsonValue& v, const QString&) {
+                                [this, gen, url](const QJsonValue& v, const QString& error) {
                                     if (gen != m_generation) return;
+                                    // The browser gone is a failure; the page's own
+                                    // trouble reading it (a script that navigated
+                                    // away) isn't: its status is unknown.
+                                    if (!error.isEmpty() && browserGone()) return stepDone(error);
                                     const int status = v.toInt();
                                     if (status >= 400)
                                         return stepDone(tr("%1 answered HTTP %2").arg(url.toString()).arg(status));
@@ -779,17 +868,23 @@ void Capture::open(const proof::Step& step) {
 void Capture::settle(std::function<void(const QString& error)> done) {
     const quint64 gen = m_generation;
     if (!m_browser) return done(tr("the browser has stopped"));
-    m_browser->evaluate(QStringLiteral("document.readyState"), [this, gen, done](const QJsonValue& v, const QString&) {
+    m_browser->evaluate(QStringLiteral("document.readyState"), [this, gen, done](const QJsonValue& v,
+                                                                              const QString& error) {
         if (gen != m_generation) return;
-        if (v.toString() == QLatin1String("complete")) {
+        if (!error.isEmpty() && browserGone()) return done(error);
+        if (error.isEmpty() && v.toString() == QLatin1String("complete")) {
             // A moment for scripts to draw what they draw on load.
             QTimer::singleShot(200, this, [this, gen, done] {
                 if (gen == m_generation) done({});
             });
             return;
         }
-        if (m_stepClock.elapsed() > stepTimeoutMs)
-            return done(tr("the page didn't finish loading within %n s", nullptr, stepTimeoutMs / 1000));
+        // Otherwise (a page between documents can't be asked) it's asked again.
+        if (m_stepClock.elapsed() > stepTimeoutMs) {
+            QString why = tr("the page didn't finish loading within %n s", nullptr, stepTimeoutMs / 1000);
+            if (!error.isEmpty()) why += QStringLiteral(" (") + error + QLatin1Char(')');
+            return done(why);
+        }
         QTimer::singleShot(100, this, [this, gen, done] {
             if (gen == m_generation) settle(done);
         });
@@ -800,15 +895,19 @@ void Capture::locate(const QString& selector, bool focus, std::function<void(dou
     const quint64 gen = m_generation;
     if (!m_browser) return done(0, 0, tr("the browser has stopped"));
     m_browser->evaluate(findScript(selector, focus ? 2 : 1), [this, gen, selector, focus, done](const QJsonValue& v,
-                                                                                               const QString&) {
+                                                                                               const QString& error) {
         if (gen != m_generation) return;
+        if (!error.isEmpty() && browserGone()) return done(0, 0, error);
         const QJsonObject o = v.toObject();
         if (o.contains(QStringLiteral("error")))
             return done(0, 0, tr("%1 is %2").arg(selector, o.value(QStringLiteral("error")).toString()));
         if (o.value(QStringLiteral("found")).toBool())
             return done(o.value(QStringLiteral("x")).toDouble(), o.value(QStringLiteral("y")).toDouble(), {});
-        if (m_stepClock.elapsed() > stepTimeoutMs)
-            return done(0, 0, tr("nothing on the page matches %1 (waited %n s)", nullptr, stepTimeoutMs / 1000).arg(selector));
+        if (m_stepClock.elapsed() > stepTimeoutMs) {
+            QString why = tr("nothing on the page matches %1 (waited %n s)", nullptr, stepTimeoutMs / 1000).arg(selector);
+            if (!error.isEmpty()) why += QStringLiteral(" (") + error + QLatin1Char(')');
+            return done(0, 0, why);
+        }
         QTimer::singleShot(150, this, [this, gen, selector, focus, done] {
             if (gen == m_generation) locate(selector, focus, done);
         });
@@ -880,8 +979,17 @@ void Capture::wait(const proof::Step& step) {
 void Capture::shot(const QString& label, bool failure, std::function<void(const QString&)> done) {
     if (!m_browser) return done(tr("the browser has stopped"));
     const int part = m_part;
+    // A page whose renderer hangs never gives one: the run ends, as the
+    // browser is no use to the parts after it either.
+    const quint64 id = ++m_shotSeq;
+    m_shotWaiting = id;
+    QTimer::singleShot(shotTimeoutMs, this, [this, id] {
+        if (id == m_shotWaiting) abort(tr("the screenshot timed out"));
+    });
     m_browser->call(QStringLiteral("Page.captureScreenshot"), {{QStringLiteral("format"), QStringLiteral("png")}},
-                    [this, part, label, failure, done](const QJsonObject& r, const QString& error) {
+                    [this, id, part, label, failure, done](const QJsonObject& r, const QString& error) {
+                        if (id != m_shotWaiting) return;
+                        m_shotWaiting = 0;
                         if (part != m_part) return;
                         if (!error.isEmpty()) return done(error);
                         const QByteArray png = QByteArray::fromBase64(r.value(QStringLiteral("data")).toString().toLatin1());
@@ -908,7 +1016,7 @@ Shoot::~Shoot() {
     m_capture.reset();
     m_browser.reset();
     m_server.reset();
-    if (!m_profile.isEmpty()) QDir(m_profile).removeRecursively();
+    m_profile.reset();  // after the browser that used it
 }
 
 void Shoot::start(const ShootOptions& options, const QList<QList<proof::Step>>& parts) {
@@ -922,21 +1030,26 @@ void Shoot::start(const ShootOptions& options, const QList<QList<proof::Step>>& 
     connect(m_server.get(), &Server::failed, this,
             [this](const QString& why) { failAll(tr("the site didn't start: %1").arg(why)); });
     connect(m_server.get(), &Server::ready, this, [this] {
-        m_profile = QDir(QDir::tempPath()).filePath(
-            QStringLiteral("cortland-browser-%1-%2").arg(::getpid()).arg(QDateTime::currentMSecsSinceEpoch()));
-        QDir().mkpath(m_profile);
+        // Its own folder (0700, a name no one can guess); one a killed
+        // Cortland left behind goes in sweepOrphans.
+        m_profile = std::make_unique<QTemporaryDir>(QDir(QDir::tempPath()).filePath(profilePrefix() + QStringLiteral("XXXXXX")));
+        if (!m_profile->isValid())
+            return failAll(tr("Cortland couldn't make a folder for the browser's profile: %1").arg(m_profile->errorString()));
         m_browser = std::make_unique<Browser>();
         connect(m_browser.get(), &Browser::failed, this, [this](const QString& why) {
-            if (m_capture) return;  // the steps say what failed
-            failAll(tr("the browser (%1) didn't start: %2").arg(QFileInfo(m_options.browser).fileName(), why));
+            const QString name = QFileInfo(m_options.browser).fileName();
+            // During the steps: the part that's running fails with it, now.
+            if (m_capture) return m_capture->abort(tr("the browser (%1) stopped: %2").arg(name, why));
+            failAll(tr("the browser (%1) didn't start: %2").arg(name, why));
         });
         connect(m_browser.get(), &Browser::ready, this, [this] {
             m_capture = std::make_unique<Capture>(m_browser.get(), m_options.serve.url, m_options.outDir);
             m_capture->stepTimeoutMs = m_options.stepTimeoutMs;
+            m_capture->shotTimeoutMs = m_options.shotTimeoutMs;
             connect(m_capture.get(), &Capture::finished, this, &Shoot::finish);
             m_capture->run(m_parts);
         });
-        m_browser->start(m_options.browser, m_profile, m_options.serve.env, 1280, 800, m_options.serve.registry);
+        m_browser->start(m_options.browser, m_profile->path(), m_options.serve.env, 1280, 800, m_options.serve.registry);
     });
     m_server->start(options.serve);
 }

@@ -2052,10 +2052,15 @@ own process group), after checking nothing answers at `url` already;
 `[proof] serve_timeout` (default 60 s, 1–600) bounds the wait for `url` to
 answer any HTTP response. A headless Chrome, Chromium, Brave or Edge (first
 found on PATH; `CORTLAND_PROOF_BROWSER` names one, or `none`) is driven over
-`--remote-debugging-pipe` with a fresh profile at 1280×800; each step has 10 s.
+`--remote-debugging-pipe` with a fresh profile (a private temporary folder,
+`cortland-browser-<pid>-<start>-…`) at 1280×800; each step has 10 s and each
+screenshot 15 s. A screenshot that doesn't come in time fails its part with
+"the screenshot timed out", and the browser dying fails the running part with
+its error at once; either way the parts after it are `error` and don't run.
 One pane's parts run at a time. Then the browser, the server and their process
 groups are killed; groups are recorded in `$XDG_RUNTIME_DIR/cortland/proof-procs`
-while they run, and ones whose Cortland died are killed the next time. Stored,
+while they run, and ones whose Cortland died are killed the next time, and
+their profile folders removed. Stored,
 each such part has `steps` and `result: {state, durationMs?, note?, output?,
 shots?: [{label, path, failure?}], failedStep?}`: `state` `passed`, `failed`
 (`failedStep` from 0 and `note` the error; its last shot, `failure: true`, is
