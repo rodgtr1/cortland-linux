@@ -50,6 +50,8 @@
 #include "panenames.h"
 #include "agentmail.h"
 #include "taskboard.h"
+#include "proof.h"
+#include "proofcard.h"
 #include "sessionstore.h"
 #include "keymap.h"
 #include "terminalcore.h"
@@ -755,6 +757,1140 @@ private slots:
         f.close();
         QVERIFY(f.open(QIODevice::ReadOnly));
         QCOMPARE(f.readAll(), QByteArray("updated"));
+    }
+
+    // `cortland-ctl proof` input (proof.h): the documented shape, and what
+    // the agent is told when it's wrong.
+    void proofParsesInputAndRejectsBadInput() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": " Fixed RSS dates ", "parts": [
+                                    {"asked": "dates in RFC 822", "proof": "test feed_dates passes", "kind": "test"},
+                                    {"asked": "old links work", "proof": ""},
+                                    {"asked": "looks right", "proof": "shot.png", "kind": "screenshot"},
+                                    {"asked": "runs", "proof": "make run", "kind": "command"}],
+                                  "later": {"ignored": true}})",
+                              &p, &error),
+                 qPrintable(error));
+        QCOMPARE(p.summary, QStringLiteral("Fixed RSS dates"));
+        QCOMPARE(p.parts.size(), 4);
+        QCOMPARE(p.parts[0], (proof::Part{"dates in RFC 822", "test feed_dates passes", "test"}));
+        // No kind is a note; an empty proof is a part it couldn't prove.
+        QCOMPARE(p.parts[1], (proof::Part{"old links work", "", "note"}));
+        QCOMPARE(p.parts[2].kind, QStringLiteral("screenshot"));
+        QCOMPARE(p.parts[3].kind, QStringLiteral("command"));
+        QVERIFY(!p.wantCard);
+        QVERIFY(p.at.isValid());
+        QVERIFY(proof::parse(R"({"summary": "s", "parts": [{"asked": "a"}], "want": "card"})", &p, &error));
+        QVERIFY(p.wantCard);
+        // Stored and read back.
+        const proof::Proof back = proof::stored(proof::toJson(p));
+        QCOMPARE(back.summary, p.summary);
+        QCOMPARE(back.parts, p.parts);
+        QVERIFY(back.wantCard);
+        QCOMPARE(back.at.toMSecsSinceEpoch(), p.at.toMSecsSinceEpoch());
+
+        const QList<std::pair<QByteArray, QString>> bad = {
+            {"not json", "Not JSON"},
+            {"[1, 2]", "JSON object"},
+            {R"({"parts": [{"asked": "a"}]})", "\"summary\" is missing"},
+            {R"({"summary": "  ", "parts": [{"asked": "a"}]})", "\"summary\" is missing"},
+            {R"({"summary": 3, "parts": [{"asked": "a"}]})", "must be a string"},
+            {R"({"summary": "s"})", "\"parts\" must be a list"},
+            {R"({"summary": "s", "parts": {"asked": "a"}})", "\"parts\" must be a list"},
+            {R"({"summary": "s", "parts": []})", "\"parts\" is empty"},
+            {R"({"summary": "s", "parts": ["a"]})", "parts[0]: must be an object"},
+            {R"({"summary": "s", "parts": [{"asked": "a"}, {"proof": "p"}]})", "parts[1]: \"asked\" is missing"},
+            {R"({"summary": "s", "parts": [{"asked": "a", "proof": 1}]})", "parts[0]: \"proof\" must be a string"},
+            {R"({"summary": "s", "parts": [{"asked": "a", "kind": "video"}]})", "\"kind\" must be one of"},
+            // The agent can't ask for less than Cortland decides.
+            {R"({"summary": "s", "parts": [{"asked": "a"}], "want": "line"})", "\"want\" can only be \"card\""},
+            {R"({"summary": "s", "parts": [{"asked": "a"}], "want": true})", "\"want\" can only be \"card\""},
+        };
+        for (const auto& [json, why] : bad) {
+            error.clear();
+            QVERIFY2(!proof::parse(json, &p, &error), json.constData());
+            QVERIFY2(error.contains(why), qPrintable(json + " -> " + error));
+        }
+        QByteArray many = R"({"summary": "s", "parts": [)";
+        for (int i = 0; i <= proof::kMaxParts; ++i) many += QByteArray(i ? "," : "") + R"({"asked": "a"})";
+        QVERIFY(!proof::parse(many + "]}", &p, &error));
+        QVERIFY(error.contains("Too many parts"));
+        QVERIFY(!proof::parse(R"({"summary": ")" + QByteArray(proof::kMaxSummary + 1, 'x') +
+                                  R"(", "parts": [{"asked": "a"}]})",
+                              &p, &error));
+        QVERIFY(error.contains("too long"));
+    }
+
+    // A "command" part's `run` (proof.h): read from the agent, never its
+    // `result`; the limits from `[proof]`; what ran, stored and read back;
+    // and a command that didn't pass is a part with no proof.
+    void proofCommandPartsAreRunByCortland() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": "CLI works", "parts": [
+                                    {"asked": "prints the version", "proof": "", "kind": "command", "run": "tool --version",
+                                     "result": {"state": "passed", "output": "forged"}},
+                                    {"asked": "lists", "proof": "tool ls", "kind": "command"},
+                                    {"asked": "fails cleanly", "kind": "command", "run": "tool bad"},
+                                    {"asked": "a note", "proof": "said so"}]})",
+                              &p, &error),
+                 qPrintable(error));
+        QCOMPARE(p.parts[0].run, QStringLiteral("tool --version"));
+        // What the agent says came of it is ignored.
+        QVERIFY(p.parts[0].ran.state.isEmpty());
+        QVERIFY(p.parts[0].ran.output.isEmpty());
+        QVERIFY(!proof::proved(p.parts[0]));
+        // Without `run`, a command part is the agent's word, as before.
+        QVERIFY(!proof::runs(p.parts[1]));
+        QVERIFY(proof::proved(p.parts[1]));
+        QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "test", "run": "x"}]})", &p, &error));
+        QVERIFY(error.contains("\"run\" goes only with \"kind\": \"command\""));
+        QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "command", "run": 3}]})", &p, &error));
+        QVERIFY(error.contains("\"run\" must be a string"));
+
+        // [proof] command_timeout and max_commands, with defaults and bounds.
+        QCOMPARE(proof::configFrom({}).commandTimeout, 60);
+        QCOMPARE(proof::configFrom({}).maxCommands, 5);
+        proof::Config c = proof::configFrom({{"command_timeout", 5}, {"max_commands", 2}});
+        QCOMPARE(c.commandTimeout, 5);
+        QCOMPARE(c.maxCommands, 2);
+        c = proof::configFrom({{"command_timeout", 0}, {"max_commands", 99}});
+        QCOMPARE(c.commandTimeout, 60);
+        QCOMPARE(c.maxCommands, 5);
+        QCOMPARE(proof::configFrom({{"command_timeout", "30"}}).commandTimeout, 60);
+        QCOMPARE(verify::parseRepoFile("[proof]\ncommand_timeout = 7\nmax_commands = 1\n").proof.commandTimeout, 7);
+        QCOMPARE(verify::parseRepoFile("[proof]\ncommand_timeout = 7\nmax_commands = 1\n").proof.maxCommands, 1);
+
+        // More commands than the limit: the rest are skipped, unproven.
+        QVERIFY(proof::parse(R"({"summary": "s", "parts": [
+                                   {"asked": "a", "kind": "command", "run": "one"},
+                                   {"asked": "b", "kind": "command", "run": "two"},
+                                   {"asked": "c", "kind": "command", "run": "three"},
+                                   {"asked": "d", "proof": "words"}]})",
+                             &p, &error));
+        c = proof::Config{};
+        c.maxCommands = 2;
+        c.commandTimeout = 9;
+        QCOMPARE(proof::prepareCommands(&p, c), (QStringList{"one", "two"}));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
+        QCOMPARE(p.parts[0].ran.timeoutSeconds, 9);
+        QCOMPARE(p.parts[2].ran.state, QStringLiteral("skipped"));
+        QVERIFY(p.parts[2].ran.note.contains("at most 2 commands"));
+        QCOMPARE(proof::skippedCommands(p), 1);
+        QCOMPARE(proofcard::unproven(p), 3);  // two running, one skipped
+        proof::applyRan(&p, {proof::Ran{"passed", 0, 12, 9, "hello", {}}, proof::Ran{"failed", 3, 5, 9, "boom", {}}});
+        QVERIFY(proof::proved(p.parts[0]));
+        QVERIFY(!proof::proved(p.parts[1]));
+        QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("exit 3"));
+        QCOMPARE(proofcard::unproven(p), 2);
+        p.parts[1].ran = proof::Ran{"timedOut", -1, 9000, 9, "slow", {}};
+        QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("timed out after 9 s"));
+        QCOMPARE(proof::ranText(p.parts[2]), QStringLiteral("not run: ") + p.parts[2].ran.note);
+
+        // Stored with the worker, and read back whole.
+        const proof::Proof back = proof::stored(proof::toJson(p));
+        QCOMPARE(back.parts, p.parts);
+        QCOMPARE(proof::cardText(back).section('\n', 1, 3),
+                 QStringLiteral("✓ a: $ one → exit 0\n✗ b: $ two → timed out after 9 s\n✗ c: $ three → not run: ") +
+                     p.parts[2].ran.note);
+        QVERIFY(proof::ranLog(back).startsWith("Ran the proof's commands:\n✓ $ one → exit 0"));
+
+        // On the card: the command, its status and output; unproven when it failed.
+        const QVariantList parts = proofcard::checklist(back);
+        QCOMPARE(parts[0].toMap().value("run").toString(), QStringLiteral("one"));
+        QCOMPARE(parts[0].toMap().value("ranState").toString(), QStringLiteral("passed"));
+        QCOMPARE(parts[0].toMap().value("output").toString(), QStringLiteral("hello"));
+        QCOMPARE(parts[0].toMap().value("outputLines").toInt(), 1);
+        QVERIFY(parts[0].toMap().value("proved").toBool());
+        QVERIFY(!parts[1].toMap().value("proved").toBool());
+        QCOMPARE(parts[1].toMap().value("status").toString(), QStringLiteral("timed out after 9 s"));
+        QCOMPARE(parts[3].toMap().value("run").toString(), QString());
+        QVERIFY(proofcard::sendBackText("fix it", back).contains("- b ($ two: timed out after 9 s)"));
+        QCOMPARE(proofcard::verdict({}, {}, proofcard::unproven(back), true).text,
+                 QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
+    }
+
+    // Commands that wait for the checkout's checks say so, and go back to
+    // running when they start; what's left pending when Cortland restarts
+    // (or the window running them goes) is not run, unproven.
+    void proofCommandsWaitAndAreAbandoned() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": "s", "parts": [
+                                    {"asked": "a", "kind": "command", "run": "make test"},
+                                    {"asked": "b", "kind": "command", "run": "make lint"},
+                                    {"asked": "c", "proof": "words"},
+                                    {"asked": "d", "kind": "screenshot", "steps": [{"open": "/"}, {"shot": "home"}]}]})",
+                              &p, &error),
+                 qPrintable(error));
+        QCOMPARE(proof::prepareCommands(&p, {}), (QStringList{"make test", "make lint"}));
+        QVERIFY(proof::setWaiting(&p, true));
+        QVERIFY(!proof::setWaiting(&p, true));  // already
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("waiting"));
+        QCOMPARE(p.parts[1].ran.state, QStringLiteral("waiting"));
+        QVERIFY(proof::pending(p.parts[0]));
+        QVERIFY(!proof::pending(p.parts[2]));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("waiting for the checks"));
+        QVERIFY(proof::cardText(p).contains("$ make test → waiting for the checks"));
+        QVariantList parts = proofcard::checklist(p);
+        QCOMPARE(parts[0].toMap().value("ranState").toString(), QStringLiteral("waiting"));
+        QVERIFY(!parts[0].toMap().value("proved").toBool());
+        // Kept so, and read back.
+        QCOMPARE(proof::stored(proof::toJson(p)).parts, p.parts);
+        // Results onto waiting parts too (they ended before they started).
+        proof::Proof ended = p;
+        proof::applyRan(&ended, {proof::Ran{"error", -1, 0, 60, {}, "its pane closed"},
+                                 proof::Ran{"error", -1, 0, 60, {}, "its pane closed"}});
+        QCOMPARE(ended.parts[1].ran.note, QStringLiteral("its pane closed"));
+        // They start.
+        QVERIFY(proof::setWaiting(&p, false));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("running"));
+
+        // A restart with one done, one running, and a screenshot part taking pictures.
+        proof::applyRan(&p, {proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QCOMPARE(p.parts[1].ran.state, QStringLiteral("running"));
+        p.parts[3].ran.state = QStringLiteral("running");
+        QVERIFY(proof::abandonRuns(&p));
+        QVERIFY(!proof::abandonRuns(&p));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("passed"));
+        QVERIFY(proof::proved(p.parts[0]));
+        for (int i : {1, 3}) {
+            QCOMPARE(p.parts[i].ran.state, QStringLiteral("error"));
+            QCOMPARE(p.parts[i].ran.note, QStringLiteral("Cortland restarted before it finished"));
+            QVERIFY(!proof::proved(p.parts[i]));
+        }
+        QCOMPARE(proof::ranText(p.parts[1]), QStringLiteral("not run: Cortland restarted before it finished"));
+        QCOMPARE(proof::ranText(p.parts[3]), QStringLiteral("no screenshots: Cortland restarted before it finished"));
+        QVERIFY(proof::proved(p.parts[2]));
+        // Another reason, when given.
+        proof::Proof gone;
+        gone.parts << proof::Part{"x", {}, "command", "true", {}, proof::Ran{"waiting", -1, 0, 60, {}, {}}};
+        QVERIFY(proof::abandonRuns(&gone, proof::windowGoneText()));
+        QCOMPARE(gone.parts[0].ran.note, proof::windowGoneText());
+
+        // A run's results go between processes whole.
+        const proof::Ran r{"failed", 2, 1234, 60, "boom\nbang", "a note", {proof::Shot{"home", "/tmp/x.png", true}}, 1};
+        QCOMPARE(proof::ranFromJson(proof::ranToJson(r)), r);
+    }
+
+    // cortlandd's proof_run, forwarded to the window (main.cpp hands it to
+    // Automation::forwardedProofRun): run only when cortlandd itself sent it,
+    // a newer one for the pane answers the one before, and after the
+    // connection drops the runs from before answer no one.
+    void proofRunIsTakenOnlyFromCortlandd() {
+        Automation automation;
+        struct Run {
+            QString paneId;
+            QStringList commands;
+            std::function<void(const QList<proof::Ran>&)> done;
+            std::function<void(bool)> waiting;
+        };
+        QList<Run> runs;
+        automation.setProofRunner([&runs](const QString& paneId, const QString&, const QStringList& commands, int,
+                                          std::function<void(const QList<proof::Ran>&)> done,
+                                          std::function<void(bool)> waiting) {
+            runs << Run{paneId, commands, std::move(done), std::move(waiting)};
+        });
+        QList<QPair<int, QJsonObject>> answers;
+        QList<QJsonObject> updates;
+        auto answer = [&answers](int id, const QJsonObject& resp) { answers << qMakePair(id, resp); };
+        auto update = [&updates](const QJsonObject& u) { updates << u; };
+        const QJsonObject req{{"action", "proof_run"},
+                              {"pane_id", "p1"},
+                              {"commands", QJsonArray{"make test"}},
+                              {"timeout", 60},
+                              {"atMs", 42}};
+
+        // Anything else goes on to the usual handling.
+        QVERIFY(!automation.forwardedProofRun(1, false, 0, {{"action", "list"}}, answer, update));
+        QVERIFY(answers.isEmpty());
+
+        // A client's request cortlandd passed on: refused, and nothing runs.
+        QVERIFY(automation.forwardedProofRun(2, true, 0, req, answer, update));
+        QVERIFY(automation.forwardedProofRun(3, false, 4242, req, answer, update));
+        QVERIFY(automation.forwardedProofRun(4, true, 4242, req, answer, update));
+        QVERIFY(runs.isEmpty());
+        QCOMPARE(answers.size(), 3);
+        for (int i = 0; i < 3; ++i) {
+            QCOMPARE(answers[i].first, i + 2);
+            QVERIFY(!answers[i].second.value("ok").toBool());
+            QCOMPARE(answers[i].second.value("error").toString(), QStringLiteral("proof_run comes only from cortlandd"));
+        }
+        answers.clear();
+
+        // cortlandd's own: run, with its waiting updates.
+        QVERIFY(automation.forwardedProofRun(5, false, 0, req, answer, update));
+        QCOMPARE(runs.size(), 1);
+        QCOMPARE(runs[0].paneId, QStringLiteral("p1"));
+        QCOMPARE(runs[0].commands, QStringList{"make test"});
+        runs[0].waiting(true);
+        QCOMPARE(updates.size(), 1);
+        QCOMPARE(updates[0].value("kind").toString(), QStringLiteral("proof_waiting"));
+        QCOMPARE(updates[0].value("paneId").toString(), QStringLiteral("p1"));
+        QCOMPARE(updates[0].value("atMs").toInteger(), 42);
+        QVERIFY(updates[0].value("waiting").toBool());
+        QVERIFY(answers.isEmpty());
+        runs[0].done({proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers[0].first, 5);
+        QVERIFY(answers[0].second.value("ok").toBool());
+        QCOMPARE(answers[0].second.value("result").toObject().value("results").toArray().size(), 1);
+        answers.clear();
+
+        // A newer proof from the pane answers the one going; the old one's
+        // results then answer no one.
+        QVERIFY(automation.forwardedProofRun(6, false, 0, req, answer, update));
+        QVERIFY(automation.forwardedProofRun(7, false, 0, req, answer, update));
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers[0].first, 6);
+        QCOMPARE(answers[0].second.value("error").toString(), QStringLiteral("A newer proof replaced it"));
+        runs[1].done({proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QCOMPARE(answers.size(), 1);
+        answers.clear();
+
+        // The connection drops with run 7 going; on the new one ids start
+        // again, and a proof_run with id 1 replaces nothing.
+        automation.dropProofForwards();
+        QVERIFY(automation.forwardedProofRun(1, false, 0, req, answer, update));
+        QVERIFY(answers.isEmpty());
+        // Run 7's results don't go to the new connection's request 7.
+        runs[2].done({proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QVERIFY(answers.isEmpty());
+        runs[3].done({proof::Ran{"failed", 1, 5, 60, "no", {}}});
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers[0].first, 1);
+        QVERIFY(answers[0].second.value("ok").toBool());
+    }
+
+    // Output over the cap keeps its head and tail, at line ends, and says
+    // how much was cut.
+    void proofCommandOutputIsCapped() {
+        QCOMPARE(proof::capOutput("a\nb\n", "", 0), QStringLiteral("a\nb\n"));
+        QCOMPARE(proof::capOutput("head\n", "tail\n", 0, 100), QStringLiteral("head\ntail\n"));
+        QByteArray head;
+        for (int i = 0; head.size() < 600; ++i) head += "head line " + QByteArray::number(i) + "\n";
+        QByteArray tail;
+        for (int i = 0; tail.size() < 600; ++i) tail += "tail line " + QByteArray::number(i) + "\n";
+        const QString out = proof::capOutput(head.left(500), tail, 10000, 1000);
+        QVERIFY(out.startsWith("head line 0\n"));
+        QVERIFY(out.trimmed().endsWith(tail.trimmed().split('\n').last()));
+        QVERIFY(out.contains(QRegularExpression("\\[… \\d+ KB cut …\\]")));
+        QVERIFY(out.toUtf8().size() < 1100);
+        // No half lines either side of the mark.
+        const QStringList lines = out.split('\n');
+        const int mark = int(lines.indexOf(QRegularExpression("^\\[… .* cut …\\]$")));
+        QVERIFY(mark > 0);
+        QVERIFY(lines[mark - 1].startsWith("head line "));
+        QVERIFY(lines[mark + 1].startsWith("tail line "));
+    }
+
+    // Which files call for a card: the defaults, and `[proof]` in verify.toml.
+    // A screenshot part's steps: the five steps, what each takes, and what
+    // the agent is told when one is wrong.
+    void proofScreenshotStepsAreParsed() {
+        proof::Proof p;
+        QString error;
+        QVERIFY2(proof::parse(R"({"summary": "Settings save", "parts": [
+                                    {"asked": "saving shows Saved", "kind": "screenshot", "proof": "see the shots",
+                                     "steps": [{"open": "/settings"}, {"type": "Ada", "into": "#name"},
+                                               {"click": "text=Save"}, {"wait": "text=Saved"}, {"wait": 250},
+                                               {"type": "more"}, {"shot": "Settings saved"}],
+                                     "result": {"state": "passed", "shots": [{"label": "forged", "path": "/etc/passwd"}]}},
+                                    {"asked": "looks right", "kind": "screenshot", "proof": "I looked"}]})",
+                              &p, &error),
+                 qPrintable(error));
+        const QList<proof::Step>& steps = p.parts[0].steps;
+        QCOMPARE(steps.size(), 7);
+        QCOMPARE(steps[0], (proof::Step{"open", "/settings", {}, -1}));
+        QCOMPARE(steps[1], (proof::Step{"type", "Ada", "#name", -1}));
+        QCOMPARE(steps[2], (proof::Step{"click", "text=Save", {}, -1}));
+        QCOMPARE(steps[3], (proof::Step{"wait", "text=Saved", {}, -1}));
+        QCOMPARE(steps[4], (proof::Step{"wait", {}, {}, 250}));
+        QCOMPARE(steps[5], (proof::Step{"type", "more", {}, -1}));
+        QCOMPARE(steps[6], (proof::Step{"shot", "Settings saved", {}, -1}));
+        QCOMPARE(proof::stepText(steps[1]), QStringLiteral("type \"Ada\" into #name"));
+        QCOMPARE(proof::stepText(steps[4]), QStringLiteral("wait 250 ms"));
+        QCOMPARE(proof::stepText(steps[6]), QStringLiteral("shot \"Settings saved\""));
+        // The agent's own result is ignored: Cortland takes the screenshots.
+        QVERIFY(p.parts[0].ran.shots.isEmpty());
+        QVERIFY(proof::shoots(p.parts[0]));
+        QVERIFY(!proof::proved(p.parts[0]));
+        // Without steps, a screenshot part is the agent's word, as before.
+        QVERIFY(!proof::shoots(p.parts[1]));
+        QVERIFY(proof::proved(p.parts[1]));
+        // Round trip, as stored with the task.
+        QCOMPARE(proof::stored(proof::toJson(p)).parts[0].steps, steps);
+        // Where the site is, Cortland says, not the agent.
+        QVERIFY(proof::parse("{\"summary\": \"s\", \"site\": \"http://evil.example\", \"parts\": [{\"asked\": \"a\"}]}", &p, nullptr));
+        QVERIFY(p.site.isEmpty());
+        QCOMPARE(proof::stepsToJson(steps)[4].toObject().value("wait").toInt(), 250);
+
+        auto bad = [&](const char* stepsJson) {
+            const QByteArray json = QByteArray(R"({"summary": "s", "parts": [{"asked": "a", "kind": "screenshot", "steps": )") +
+                                    stepsJson + "}]}";
+            error.clear();
+            return !proof::parse(json, &p, &error);
+        };
+        QVERIFY(bad("[]"));
+        QVERIFY(error.contains("\"steps\" is empty"));
+        QVERIFY(bad("{\"open\": \"/\"}"));
+        QVERIFY(error.contains("\"steps\" must be a list"));
+        QVERIFY(bad("[{\"hover\": \"#x\"}]"));
+        QVERIFY2(error.contains("parts[0]: steps[0]: \"hover\" isn't a step; use one of open, click, type, wait, shot"),
+                 qPrintable(error));
+        QVERIFY(bad("[{\"open\": \"/\", \"click\": \"#x\"}]"));
+        QVERIFY(error.contains("one step per object"));
+        QVERIFY(bad("[{}]"));
+        QVERIFY(error.contains("names no step"));
+        QVERIFY(bad("[\"open /\"]"));
+        QVERIFY(error.contains("must be an object"));
+        QVERIFY(bad("[{\"click\": \"\"}]"));
+        QVERIFY(error.contains("\"click\" is empty"));
+        QVERIFY(bad("[{\"click\": 3}]"));
+        QVERIFY(error.contains("\"click\" must be a string"));
+        QVERIFY(bad("[{\"wait\": 60000}]"));
+        QVERIFY(error.contains("0 to 10000"));
+        QVERIFY(bad("[{\"click\": \"#a\", \"into\": \"#b\"}]"));
+        QVERIFY(error.contains("\"into\" goes only with \"type\""));
+        // "open" stays on the site: never another site, a file, or a script.
+        QVERIFY(bad("[{\"open\": \"https://example.com/\"}]"));
+        QVERIFY(error.contains("\"open\" takes a path on the site"));
+        QVERIFY(bad("[{\"open\": \"file:///etc/passwd\"}]"));
+        QVERIFY(bad("[{\"open\": \"//example.com/x\"}]"));
+        QVERIFY(bad("[{\"open\": \"javascript:alert(1)\"}]"));
+        QVERIFY(!bad("[{\"open\": \"settings?tab=2#top\"}]"));
+        QVERIFY(!bad("[{\"open\": \"\"}, {\"shot\": \"\"}]"));
+        QByteArray many = "[";
+        for (int i = 0; i <= proof::kMaxSteps; ++i) many += QByteArray(i ? "," : "") + "{\"wait\": 1}";
+        QVERIFY(bad(many + "]"));
+        QVERIFY(error.contains("Too many steps"));
+        // Steps go only with a screenshot part.
+        QVERIFY(!proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "test", "steps": [{"open": "/"}]}]})", &p, &error));
+        QVERIFY(error.contains("\"steps\" go only with \"kind\": \"screenshot\""));
+    }
+
+    // [proof] serve and url, which parts run, and how they read on the card.
+    void proofScreenshotPartsAndConfig() {
+        QCOMPARE(proof::configFrom({}).serve, QString());
+        QCOMPARE(proof::configFrom({}).serveTimeout, 60);
+        proof::Config c = verify::parseRepoFile("[proof]\nserve = \"npm run dev\"\nurl = \"http://localhost:5173\"\n"
+                                                "serve_timeout = 20\n")
+                              .proof;
+        QCOMPARE(c.serve, QStringLiteral("npm run dev"));
+        QCOMPARE(c.url, QStringLiteral("http://localhost:5173"));
+        QCOMPARE(c.serveTimeout, 20);
+        QCOMPARE(proof::configFrom({{"url", "localhost:5173"}}).url, QString());
+        QCOMPARE(proof::configFrom({{"url", "file:///tmp/x.html"}}).url, QString());
+        QCOMPARE(proof::configFrom({{"url", "https://127.0.0.1:8443/app/"}}).url, QStringLiteral("https://127.0.0.1:8443/app/"));
+        QCOMPARE(proof::configFrom({{"serve_timeout", 9999}}).serveTimeout, 60);
+
+        auto make = [](int n) {
+            proof::Proof p;
+            QByteArray parts;
+            for (int i = 0; i < n; ++i)
+                parts += QByteArray(i ? "," : "") + "{\"asked\": \"page " + QByteArray::number(i) +
+                         "\", \"kind\": \"screenshot\", \"steps\": [{\"open\": \"/p" + QByteArray::number(i) + "\"}]}";
+            parts += R"(,{"asked": "unit", "proof": "tests pass", "kind": "test"})";
+            [&] { QVERIFY(proof::parse("{\"summary\": \"s\", \"parts\": [" + parts + "]}", &p, nullptr)); }();
+            return p;
+        };
+        // No serve: none run, and each part says why.
+        proof::Proof p = make(2);
+        QVERIFY(proof::prepareShots(&p, {}).isEmpty());
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("error"));
+        QVERIFY(p.parts[0].ran.note.contains("no [proof] serve"));
+        QCOMPARE(proof::ranText(p.parts[0]), "no screenshots: " + p.parts[0].ran.note);
+        QVERIFY(!proof::proved(p.parts[0]));
+        c = {};
+        c.serve = "make serve";
+        p = make(1);
+        proof::prepareShots(&p, c);
+        QVERIFY(p.parts[0].ran.note.contains("no [proof] url"));
+        // More parts than Cortland takes: the rest are skipped.
+        c.url = "http://localhost:8000";
+        p = make(proof::kMaxShotParts + 1);
+        const auto shots = proof::prepareShots(&p, c);
+        QCOMPARE(shots.size(), proof::kMaxShotParts);
+        QCOMPARE(shots[1].first().value, QStringLiteral("/p1"));
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("running"));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("taking screenshots"));
+        QCOMPARE(p.parts[proof::kMaxShotParts].ran.state, QStringLiteral("skipped"));
+        QCOMPARE(p.site, c.url);
+        // Its verify.toml isn't allowed yet: none run, no Try it.
+        proof::refuseShots(&p, "Approve this repository's checks to let Cortland start its site");
+        QCOMPARE(p.parts[0].ran.state, QStringLiteral("error"));
+        QCOMPARE(p.parts[0].ran.note, QStringLiteral("Approve this repository's checks to let Cortland start its site"));
+        QCOMPARE(p.parts[proof::kMaxShotParts].ran.state, QStringLiteral("skipped"));
+        QVERIFY(p.site.isEmpty());
+        // Refused once the lookup ended (the proof came in while it ran): the same.
+        proof::Proof late;
+        QVERIFY(proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "kind": "screenshot", "steps": [{"shot": "x"}]}]})", &late, nullptr));
+        QCOMPARE(proof::prepareShots(&late, c).size(), 1);
+        QCOMPARE(late.site, c.url);
+        proof::Ran refused;
+        refused.state = "error";
+        refused.note = proof::siteNotAllowedText();
+        proof::applyShots(&late, {refused});
+        QVERIFY(late.site.isEmpty());
+        QCOMPARE(late.parts[0].ran.note, proof::siteNotAllowedText());
+
+        // What came back: a pass with two shots, a failure at step 1 with the
+        // page as it was, and a "running" part a newer result never reached.
+        p = make(2);
+        proof::prepareShots(&p, c);
+        proof::Ran passed;
+        passed.state = "passed";
+        passed.shots = {{"Home", "/tmp/s/1-1.png", false}, {"After", "/tmp/s/1-2.png", false}};
+        proof::Ran failed;
+        failed.state = "failed";
+        failed.failedStep = 0;
+        failed.note = "nothing on the page matches #x (waited 10 s)";
+        failed.shots = {{"When step 1 failed", "/tmp/s/2-1.png", true}};
+        failed.output = "Errors on the page:\nTypeError: x is undefined";
+        proof::applyShots(&p, {passed, failed});
+        QVERIFY(proof::proved(p.parts[0]));
+        QCOMPARE(proof::ranText(p.parts[0]), QStringLiteral("2 screenshots"));
+        QVERIFY(!proof::proved(p.parts[1]));
+        QCOMPARE(proof::ranText(p.parts[1]),
+                 QStringLiteral("step 1 failed (open /p1): nothing on the page matches #x (waited 10 s)"));
+        // Stored and read back as they were.
+        const proof::Proof back = proof::stored(proof::toJson(p));
+        QCOMPARE(back.parts[0].ran, passed);
+        QCOMPARE(back.parts[1].ran, failed);
+        QVERIFY(proof::shotLog(p).contains("✓ page 0 → 2 screenshots"));
+        QVERIFY(proof::cardText(p).contains("✗ page 1: 1 step in a browser → step 1 failed"));
+
+        // On the card: the steps, the shots as files, the error.
+        const QVariantList parts = proofcard::checklist(back);
+        const QVariantMap ok = parts[0].toMap();
+        QCOMPARE(ok.value("steps").toStringList(), QStringList{"open /p0"});
+        QCOMPARE(ok.value("shots").toList().size(), 2);
+        QCOMPARE(ok.value("shots").toList()[1].toMap().value("label").toString(), QStringLiteral("After"));
+        QCOMPARE(ok.value("shots").toList()[1].toMap().value("source").toString(), QStringLiteral("file:///tmp/s/1-2.png"));
+        QVERIFY(ok.value("proved").toBool());
+        QVERIFY(ok.value("error").toString().isEmpty());
+        const QVariantMap bad = parts[1].toMap();
+        QVERIFY(!bad.value("proved").toBool());
+        QCOMPARE(bad.value("error").toString(), failed.note);
+        QCOMPARE(bad.value("failedStep").toInt(), 0);
+        QVERIFY(bad.value("shots").toList()[0].toMap().value("failure").toBool());
+        QVERIFY(bad.value("output").toString().contains("TypeError"));
+        QCOMPARE(proofcard::unproven(back), 1);
+        QVERIFY(proofcard::sendBackText("Fix it", back).contains("- page 1 (screenshots: step 1 failed (open /p1)"));
+    }
+
+    // Try it: the card asks whoever runs the agent to start the site, opens
+    // it, and stops it when the card closes or shows another proof.
+    void proofCardTriesTheSite() {
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [{"asked": "a", "proof": "b"}]})", &p, nullptr));
+        QVariantMap row{{"proofLevel", "card"}, {"proof", proof::toJson(p).toVariantMap()}, {"proofRoot", "/repo"}};
+        QList<QJsonObject> requests;
+        QList<QUrl> opened;
+        bool answer = true;
+        ProofCard card;
+        ProofCard::Environment env;
+        env.row = [&](const QString&) { return row; };
+        env.request = [&](const QJsonObject& r, ProofCard::Reply reply) {
+            requests << r;
+            if (r.value("stop").toBool()) return reply(true, {{"stopped", true}}, {});
+            if (answer) reply(true, {{"url", "http://localhost:8000"}}, {});
+            else reply(false, {}, "the site didn't start: its command ended (exit 1)");
+        };
+        env.requestNow = [&](const QJsonObject& r) { requests << r; };
+        env.openUrl = [&](const QUrl& url) { opened << url; };
+        card.setEnvironment(env);
+        card.show("pane-1");
+        // Nothing set: no Try it, and the card says how to have one.
+        QVERIFY(!card.trySet());
+        QVERIFY(!card.canTry());
+        QVERIFY(card.tryHint().contains("[proof] serve and url"));
+        card.tryIt();
+        QVERIFY(requests.isEmpty());
+
+        // The agent's checkout has a site: Cortland noted its url on the proof.
+        proof::Config site;
+        site.serve = "python3 -m http.server 8000";
+        site.url = "http://localhost:8000";
+        proof::prepareShots(&p, site);
+        QCOMPARE(p.site, site.url);
+        row["proof"] = proof::toJson(p).toVariantMap();
+        card.refresh();
+        QVERIFY(card.canTry());
+        card.tryIt();
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests[0].value("action").toString(), QStringLiteral("task_proof_try"));
+        QCOMPARE(requests[0].value("pane_id").toString(), QStringLiteral("pane-1"));
+        QCOMPARE(card.tryState(), QStringLiteral("running"));
+        QCOMPARE(opened, QList<QUrl>{QUrl("http://localhost:8000")});
+        QVERIFY(card.tryHint().contains("until you close this card"));
+        // Again while it runs: opened again, not started again.
+        card.tryIt();
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(opened.size(), 2);
+        // Closing the card stops it.
+        card.close();
+        QCOMPARE(requests.size(), 2);
+        QVERIFY(requests[1].value("stop").toBool());
+        QCOMPARE(card.tryState(), QString());
+
+        // Showing another pane's card stops the first one's site.
+        card.show("pane-1");
+        card.tryIt();
+        card.show("pane-2");
+        QCOMPARE(requests.last().value("pane_id").toString(), QStringLiteral("pane-1"));
+        QVERIFY(requests.last().value("stop").toBool());
+        // Quitting: sent at once.
+        card.tryIt();
+        const int before = int(requests.size());
+        card.stopTryNow();
+        QCOMPARE(requests.size(), before + 1);
+        QVERIFY(requests.last().value("stop").toBool());
+        QCOMPARE(requests.last().value("pane_id").toString(), QStringLiteral("pane-2"));
+        // A site that doesn't start: said on the card, nothing to stop.
+        answer = false;
+        card.tryIt();
+        QCOMPARE(card.tryState(), QString());
+        QCOMPARE(card.messageKind(), QStringLiteral("error"));
+        QVERIFY(card.message().contains("exit 1"));
+        const int after = int(requests.size());
+        card.close();
+        QCOMPARE(requests.size(), after);
+    }
+
+    void proofGlobsAndConfig() {
+        using proof::matches;
+        QVERIFY(matches("*.qml", "src/Main.qml"));
+        QVERIFY(matches("*.qml", "Main.qml"));
+        QVERIFY(!matches("*.qml", "src/Main.qml.orig"));
+        QVERIFY(matches("src/*.qml", "src/Main.qml"));
+        QVERIFY(!matches("src/*.qml", "src/ui/Main.qml"));
+        QVERIFY(matches("src/**/*.qml", "src/ui/deep/Main.qml"));
+        QVERIFY(matches("src/**/*.qml", "src/Main.qml"));
+        QVERIFY(matches("docs/**", "docs/a/b.md"));
+        QVERIFY(!matches("docs/**", "src/docs.md"));
+        QVERIFY(matches("**", "anything/at/all.txt"));
+        QVERIFY(matches("README.?d", "README.md"));
+        QVERIFY(!matches("", "a"));
+
+        // The defaults: pages, styles, components, templates; not code or docs.
+        const proof::Config none;
+        for (const char* f : {"web/index.html", "a.css", "b.scss", "App.tsx", "c.jsx", "d.vue", "e.svelte",
+                              "src/Main.qml", "app/views/templates/list.txt", "views/show.html.erb", "x.hbs",
+                              "site/_layouts/post.liquid", "t.jinja2"})
+            QVERIFY2(proof::cardFiles({f}, none) == QStringList{f}, f);
+        for (const char* f : {"README.md", "src/main.cpp", "tools/x.py", "docs/guide.md", "styles.cssx"})
+            QVERIFY2(proof::cardFiles({f}, none).isEmpty(), f);
+        QCOMPARE(proof::cardFiles({"README.md", "src/Main.qml", "a.cpp"}, none), QStringList{"src/Main.qml"});
+
+        // `never` takes files off the list, `always` adds them and beats never.
+        const proof::Config cfg{{"migrations/**", "src/Main.qml"}, {"**/*.css", "src/**"}};
+        QVERIFY(proof::cardFiles({"web/a.css"}, cfg).isEmpty());
+        QVERIFY(proof::cardFiles({"src/Other.qml"}, cfg).isEmpty());
+        QCOMPARE(proof::cardFiles({"src/Main.qml"}, cfg), QStringList{"src/Main.qml"});
+        QCOMPARE(proof::cardFiles({"migrations/001.sql"}, cfg), QStringList{"migrations/001.sql"});
+        QCOMPARE(proof::cardFiles({"web/page.html"}, cfg), QStringList{"web/page.html"});
+        // never = ["**"]: cards off for the repository.
+        const proof::Config off{{}, {"**"}};
+        QVERIFY(proof::cardFiles({"src/Main.qml", "a.css"}, off).isEmpty());
+        QVERIFY(proof::cardsOff({"src/Main.qml", "a.cpp"}, off));
+        QVERIFY(!proof::cardsOff({"src/Main.qml"}, none));
+        QVERIFY(!proof::cardsOff({"src/Main.qml", "x.sql"}, {{"*.sql"}, {"**"}}));
+
+        // Read from .cortland/verify.toml, beside [verify] or with its keys at the top.
+        verify::RepoFile f = verify::parseRepoFile("[verify]\ncommands = [\"make test\"]\n\n"
+                                                   "[proof]\nalways = [\"migrations/**\", 3]\nnever = [\"**\"]\n");
+        QVERIFY(f.error.isEmpty());
+        QCOMPARE(f.proof.always, QStringList{"migrations/**"});
+        QCOMPARE(f.proof.never, QStringList{"**"});
+        QCOMPARE(f.settings.commands.size(), 1);
+        f = verify::parseRepoFile("commands = [\"make\"]\n[proof]\nnever = \"docs/**\"\n");
+        QCOMPARE(f.proof.never, QStringList{"docs/**"});
+        QVERIFY(f.proof.always.isEmpty());
+        QCOMPARE(verify::parseRepoFile("commands = [\"make\"]\n").proof, proof::Config{});
+
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath(".cortland"));
+        QFile toml(dir.filePath(".cortland/verify.toml"));
+        QVERIFY(toml.open(QIODevice::WriteOnly));
+        toml.write("[proof]\nalways = [\"*.sql\"]\n");
+        toml.close();
+        QCOMPARE(verify::proofConfig(dir.path()).always, QStringList{"*.sql"});
+        QCOMPARE(verify::proofConfig(dir.filePath("nowhere")), proof::Config{});
+    }
+
+    // Cortland decides the level from its own signals, each enough on its
+    // own; the agent can raise it, never lower it.
+    void proofLevelDecision() {
+        using proof::Level;
+        auto level = [](const proof::Signals& s) { return proof::decide(s).level; };
+        proof::Signals docs;
+        docs.changed = {"README.md", "docs/guide.md"};
+
+        // No files changed: nothing.
+        QCOMPARE(level({}), Level::Nothing);
+        // A plain change: a line.
+        QCOMPARE(level(docs), Level::Line);
+        QVERIFY(proof::decide(docs).why.isEmpty());
+
+        // Each signal alone makes it a card.
+        proof::Signals ui = docs;
+        ui.changed << "src/Main.qml";
+        QCOMPARE(level(ui), Level::Card);
+        QVERIFY(proof::decide(ui).why.join(" ").contains("src/Main.qml"));
+        proof::Signals always = docs;
+        always.config.always = {"docs/**"};
+        QCOMPARE(level(always), Level::Card);
+        proof::Signals asks = docs;
+        asks.requestAsks = true;
+        QCOMPARE(level(asks), Level::Card);
+        proof::Signals risky = docs;
+        risky.risky = true;
+        QCOMPARE(level(risky), Level::Card);
+        proof::Signals wants = docs;
+        wants.hasProof = true;
+        wants.agentWantsCard = true;
+        QCOMPARE(level(wants), Level::Card);
+
+        // The request's words.
+        QVERIFY(proof::asksForProof("Fix the dates and show me it works"));
+        QVERIFY(proof::asksForProof("PROVE IT with a test"));
+        QVERIFY(proof::asksForProof("prove that the login works"));
+        QVERIFY(!proof::asksForProof("Fix the dates in the RSS feed"));
+        QVERIFY(!proof::asksForProof("showmen and proofreading"));
+        // A bare "show me" isn't asking for proof.
+        QVERIFY(!proof::asksForProof("show me the diff"));
+        QVERIFY(!proof::asksForProof("Show me where the parser lives, then fix it"));
+        QVERIFY(proof::asksForProof("show me that it works"));
+        QVERIFY(proof::asksForProof("ship it with proof"));
+
+        // A new turn makes a plain pane's proof stale; a turn resuming after
+        // input doesn't, nor do heuristics without hooks.
+        QVERIFY(proof::startsTurn("done", "working", true));
+        QVERIFY(proof::startsTurn("idle", "working", true));
+        QVERIFY(proof::startsTurn("", "working", true));
+        QVERIFY(!proof::startsTurn("ready", "working", true));
+        QVERIFY(!proof::startsTurn("working", "done", true));
+        QVERIFY(!proof::startsTurn("done", "working", false));
+        // An agent that reports from its pane output (OSC 666, Pi and agy)
+        // counts as hooks too: the pane's detector, fed what the window
+        // scans, starts turn 2 but not a resume after a prompt.
+        {
+            AgentStateDetector d;
+            StreamScanner scanner;
+            QString last;
+            auto osc = [&](const char* token) {
+                last = d.stateName();
+                for (const StreamScanner::Event& ev :
+                     scanner.feed(QByteArray("out\x1b]666;vte.ext.cortland.agent=") + token + "\x1b\\more"))
+                    if (ev.kind == StreamScanner::Event::AgentToken) d.handleToken(ev.value);
+                return proof::startsTurn(last, d.stateName(), d.hookAuthoritative());
+            };
+            QVERIFY(osc("busy"));   // turn 1
+            QVERIFY(!osc("ready"));
+            QVERIFY(!osc("busy"));  // resumed after input: same turn
+            QVERIFY(!osc("done"));
+            QVERIFY(osc("busy"));   // turn 2
+        }
+
+        // The agent can't lower it: proof that doesn't ask for a card leaves a
+        // card a card, and there's no way to ask for less (parse rejects it).
+        proof::Signals uiProof = ui;
+        uiProof.hasProof = true;
+        QCOMPARE(level(uiProof), Level::Card);
+        proof::Signals riskyProof = risky;
+        riskyProof.hasProof = true;
+        QCOMPARE(level(riskyProof), Level::Card);
+        // It can raise it: from nothing to a line, or a line to a card.
+        proof::Signals sentOnly;
+        sentOnly.hasProof = true;
+        QCOMPARE(level(sentOnly), Level::Line);
+        sentOnly.agentWantsCard = true;
+        QCOMPARE(level(sentOnly), Level::Card);
+        // want without proof sent means nothing.
+        proof::Signals wantNoProof = docs;
+        wantNoProof.agentWantsCard = true;
+        QCOMPARE(level(wantNoProof), Level::Line);
+
+        // never = ["**"] turns off the file and risk signals; the request
+        // and the agent can still ask.
+        proof::Signals off = ui;
+        off.config.never = {"**"};
+        off.risky = true;
+        QCOMPARE(level(off), Level::Line);
+        off.requestAsks = true;
+        QCOMPARE(level(off), Level::Card);
+        off.requestAsks = false;
+        off.hasProof = true;
+        off.agentWantsCard = true;
+        QCOMPARE(level(off), Level::Card);
+
+        // What the row shows.
+        proof::Proof p;
+        p.summary = "Fixed RSS dates";
+        p.parts = {{"dates in RFC 822", "test feed_dates", "test"}, {"old links", "", "note"}};
+        QCOMPARE(proof::line(p, "ignored", "checks passed"), QStringLiteral("Fixed RSS dates · checks passed"));
+        QCOMPARE(proof::line({}, "Done: all green.\nDetails", "checks failed"),
+                 QStringLiteral("Done: all green. · checks failed"));
+        QCOMPARE(proof::line({}, "", ""), QStringLiteral("Finished"));
+        QCOMPARE(proof::cardText(p), QStringLiteral("Fixed RSS dates\n✓ dates in RFC 822: test feed_dates (test)\n"
+                                                    "✗ old links: not proved"));
+        QVERIFY(proof::askText().contains("cortland-ctl proof"));
+    }
+
+    // Proof is kept with the worker, in the task file and the windows' copy.
+    void proofIsKeptWithTheWorker() {
+        taskboard::Task t;
+        t.id = "tprf1";
+        t.file = "/repo/.cortland/tasks/tprf1.md";
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w{"tprf1.1", "p1", "impl", "the part", "done", "claude", "reported"};
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "s", "parts": [{"asked": "a", "proof": "b", "kind": "test"}]})", &p, nullptr));
+        w.proof = proof::toJson(p);
+        w.proofAsked = true;
+        w.changed = {"src/Main.qml"};
+        w.changedKnown = true;
+        t.workers << w << taskboard::Worker{"tprf1.2", "p2", "", "other", "", "claude", "working"};
+        const auto parsed = taskboard::parse(taskboard::render(t));
+        QVERIFY(parsed);
+        QCOMPARE(parsed->workers[0].proof, w.proof);
+        QVERIFY(parsed->workers[0].proofAsked);
+        QVERIFY(parsed->workers[0].changedKnown);
+        QCOMPARE(parsed->workers[0].changed, QStringList{"src/Main.qml"});
+        QVERIFY(parsed->workers[1].proof.isEmpty());
+        QVERIFY(!parsed->workers[1].proofAsked);
+        QVERIFY(!parsed->workers[1].changedKnown);
+        // The brief says what to send.
+        const QString b = taskboard::brief(t, t.workers[1]);
+        QVERIFY(b.contains("cortland-ctl proof"));
+        QVERIFY(b.contains("including ones you couldn't prove"));
+    }
+
+    // The inbox row's proof: a card ("Proof ready") for an interface change
+    // with proof, a line for a docs-only change, the line from the report for
+    // a worker that sent none, and nothing when nothing changed.
+    void inboxShowsProofAtTheLevelCortlandPicks() {
+        Automation automation;
+        QTemporaryDir repo;
+        taskboard::Task task;
+        task.id = "tprf2";
+        task.title = "proof";
+        task.leadPane = "lead-pane";
+        task.request = "Fix the feed";
+        QJsonObject sessions;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "same colour", "proof": ""}]})",
+                             &p, nullptr));
+        struct W {
+            const char* pane;
+            QStringList changed;
+            bool proof;
+        };
+        const QList<W> workers = {{"w-ui", {"src/Main.qml"}, true},
+                                  {"w-docs", {"README.md"}, true},
+                                  {"w-none", {"src/feed.cpp"}, false},
+                                  {"w-nothing", {}, false},
+                                  {"w-busy", {"src/Main.qml"}, true},
+                                  {"w-uinone", {"src/Main.qml"}, false}};
+        for (int i = 0; i < workers.size(); ++i) {
+            taskboard::Worker w{QStringLiteral("tprf2.%1").arg(i + 1), workers[i].pane, "impl", "part", {}, "claude",
+                                i == 4 ? "working" : "reported"};
+            w.changed = workers[i].changed;
+            w.changedKnown = true;
+            w.proofAsked = !workers[i].proof;
+            if (workers[i].proof) w.proof = proof::toJson(p);
+            task.workers << w;
+            task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), taskboard::label(w), "lead", "report",
+                                         "Fixed the feed dates.\nMore."};
+            sessions[QStringLiteral("sid%1").arg(i)] = QJsonObject{
+                {"paneId", workers[i].pane},
+                {"state", "done"},
+                {"changedAtMs", nowMs - 1000},
+                {"headless", true},
+                {"meta", QJsonObject{{"paneId", workers[i].pane}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                     {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs - 60000}}}};
+        }
+        task.nextWorker = int(workers.size()) + 1;
+        automation.applyDaemonSnapshot({{"sessions", sessions},
+                                        {"tasks", QJsonArray{taskboard::toJson(task)}},
+                                        {"parentOf", QJsonObject{}}});
+        automation.applyDaemonStateEvent({{"kind", "headless_checks"}, {"paneId", "w-none"},
+                                          {"checks", QJsonObject{{"state", "passed"}, {"root", repo.path()}}}});
+        auto rows = [&] {
+            QHash<QString, QVariantMap> out;
+            for (const QVariant& v : automation.agentInbox()) out.insert(v.toMap().value("paneId").toString(), v.toMap());
+            return out;
+        };
+        QHash<QString, QVariantMap> r = rows();
+        QCOMPARE(r["w-ui"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["w-ui"].value("proofTitle").toString(), QStringLiteral("Proof ready"));
+        QCOMPARE(r["w-ui"].value("proofText").toString(),
+                 QStringLiteral("Moved the button\n✓ button on the left: tst_main passes (test)\n✗ same colour: not proved"));
+        QCOMPARE(r["w-docs"].value("proofLevel").toString(), QStringLiteral("line"));
+        QCOMPARE(r["w-docs"].value("proofLine").toString(), QStringLiteral("Moved the button"));
+        QVERIFY(!r["w-docs"].contains("proofTitle"));
+        // Asked once, sent nothing: the line from its report and checks.
+        QCOMPARE(r["w-none"].value("proofLevel").toString(), QStringLiteral("line"));
+        QCOMPARE(r["w-none"].value("proofLine").toString(), QStringLiteral("Fixed the feed dates. · checks passed"));
+        QVERIFY(!r["w-nothing"].contains("proofLevel"));
+        // Still at work: nothing yet.
+        QVERIFY(!r["w-busy"].contains("proofLevel"));
+        // Skipping proof doesn't lower the level: still a card, saying none came.
+        QCOMPARE(r["w-uinone"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(r["w-uinone"].value("proofTitle").toString(), QStringLiteral("Proof ready — no proof sent"));
+        QCOMPARE(r["w-uinone"].value("proofText").toString(), QStringLiteral("Fixed the feed dates."));
+        // The last thing it told its lead is its report, not the proof.
+        QCOMPARE(r["w-ui"].value("lastReply").toString(), QStringLiteral("Fixed the feed dates. More."));
+
+        // The repository turns cards off.
+        QVERIFY(QDir(repo.path()).mkpath(".cortland"));
+        QFile toml(repo.filePath(".cortland/verify.toml"));
+        QVERIFY(toml.open(QIODevice::WriteOnly));
+        toml.write("[proof]\nnever = [\"**\"]\n");
+        toml.close();
+        r = rows();
+        QCOMPARE(r["w-ui"].value("proofLevel").toString(), QStringLiteral("line"));
+
+        // A pane that isn't a worker: its proof, from cortlandd's `proof` event.
+        proof::Proof card;
+        QVERIFY(proof::parse(R"({"summary": "Tidied", "parts": [{"asked": "tidy"}], "want": "card"})", &card, nullptr));
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sidp"}, {"paneId", "plain"},
+                                          {"meta", QJsonObject{{"paneId", "plain"}, {"headless", true}, {"cwd", repo.path()}}}});
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "sidp"}, {"paneId", "plain"},
+                                          {"agentState", QJsonObject{{"state", "done"}, {"changedAtMs", nowMs}}}});
+        QVERIFY(!rows()["plain"].contains("proofLevel"));
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "plain"}, {"proof", proof::toJson(card)}});
+        QCOMPARE(rows()["plain"].value("proofLevel").toString(), QStringLiteral("card"));
+        QCOMPARE(rows()["plain"].value("proofText").toString(), QStringLiteral("Tidied\n✗ tidy: not proved"));
+        // cortlandd clears it when the pane's next turn starts.
+        automation.applyDaemonStateEvent({{"kind", "proof"}, {"paneId", "plain"}, {"proof", QJsonObject()}});
+        QVERIFY(!rows()["plain"].contains("proofLevel"));
+        // A window attaching later gets it in the snapshot.
+        QJsonObject snap{{"sessions", QJsonObject{{"sidp", QJsonObject{{"paneId", "plain"}, {"state", "done"},
+                                                                       {"changedAtMs", nowMs}, {"headless", true},
+                                                                       {"meta", QJsonObject{{"paneId", "plain"},
+                                                                                            {"cwd", repo.path()}}}}}}},
+                         {"tasks", QJsonArray{}},
+                         {"parentOf", QJsonObject{}},
+                         {"proofs", QJsonObject{{"plain", proof::toJson(card)}}}};
+        automation.applyDaemonSnapshot(snap);
+        QCOMPARE(rows()["plain"].value("proofLevel").toString(), QStringLiteral("card"));
+        // Closed: gone.
+        automation.applyDaemonStateEvent({{"kind", "session_closed"}, {"sessionId", "sidp"}, {"paneId", "plain"}});
+        // Its proof went with it: a session with that pane id has none.
+        automation.applyDaemonStateEvent({{"kind", "session_opened"}, {"sessionId", "sidq"}, {"paneId", "plain"},
+                                          {"meta", QJsonObject{{"paneId", "plain"}, {"headless", true}, {"cwd", repo.path()}}}});
+        automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", "sidq"}, {"paneId", "plain"},
+                                          {"agentState", QJsonObject{{"state", "done"}, {"changedAtMs", nowMs}}}});
+        QVERIFY(rows().contains("plain"));
+        QVERIFY(!rows()["plain"].contains("proofLevel"));
+    }
+
+    void proofCardVerdictAndChecklist() {
+        using proofcard::Checks;
+        using proofcard::Risk;
+        auto v = [](Checks c, Risk r, int unproven, bool sent = true) { return proofcard::verdict(c, r, unproven, sent); };
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, 0).text, QStringLiteral("Works. All 3 checks passed, no risky changes found."));
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, 0).tone, QStringLiteral("good"));
+        QCOMPARE(v({"passed", 1, 0, 1}, {}, 0).text, QStringLiteral("Works. The check passed, no risky changes found."));
+        // A headless worker's checks: no counts, just the state.
+        QCOMPARE(v({"passed"}, {}, 0).text, QStringLiteral("Works. Checks passed, no risky changes found."));
+        QCOMPARE(v({"failed", 2, 1, 3}, {}, 0).text, QStringLiteral("Doesn't work. 1 of 3 checks failed, no risky changes found."));
+        QCOMPARE(v({"failed", 2, 1, 3}, {}, 0).tone, QStringLiteral("bad"));
+        QCOMPARE(v({"fixing"}, {}, 0).text, QStringLiteral("Doesn't work. Checks failed, no risky changes found."));
+        // What the alarm found.
+        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, 0).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, 2 risky changes found."));
+        QCOMPARE(v({"passed", 3, 0, 3}, {2, false}, 0).tone, QStringLiteral("warn"));
+        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, 0).tone, QStringLiteral("bad"));
+        QCOMPARE(v({"passed", 3, 0, 3}, {1, true}, 0).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, 1 risky change found."));
+        // Unproven parts, and no proof at all.
+        QCOMPARE(v({"passed", 3, 0, 3}, {}, 1).text,
+                 QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, 1 part has no proof."));
+        QCOMPARE(v({}, {}, 2).text, QStringLiteral("Needs a look. No checks ran, no risky changes found, 2 parts have no proof."));
+        QCOMPARE(v({}, {}, 0, false).text, QStringLiteral("Needs a look. No checks ran, no risky changes found, no proof sent."));
+        QCOMPARE(v({}, {}, 0).text, QStringLiteral("Looks done. No checks ran, no risky changes found."));
+        QCOMPARE(v({"running"}, {}, 0).text, QStringLiteral("Not checked yet. Checks are still running, no risky changes found."));
+
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "same colour", "proof": "  "},
+                                   {"asked": "run it", "proof": "cortland --version", "kind": "command"}]})",
+                             &p, nullptr));
+        const QVariantList parts = proofcard::checklist(p);
+        QCOMPARE(parts.size(), 3);
+        QCOMPARE(parts[0].toMap().value("proof").toString(), QStringLiteral("tst_main passes"));
+        QVERIFY(parts[0].toMap().value("proved").toBool());
+        // A part with no proof is marked plainly.
+        QCOMPARE(parts[1].toMap().value("asked").toString(), QStringLiteral("same colour"));
+        QCOMPARE(parts[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
+        QVERIFY(!parts[1].toMap().value("proved").toBool());
+        QCOMPARE(parts[2].toMap().value("kind").toString(), QStringLiteral("command"));
+        QCOMPARE(proofcard::unproven(p), 1);
+        const QString back = proofcard::sendBackText("Make it blue", p);
+        QVERIFY(back.contains("Make it blue"));
+        QVERIFY(back.contains("No proof yet for:\n- same colour"));
+
+        QCOMPARE(proofcard::queueItemOf("Queue qjnch: Phase 2: the proof card"), QStringLiteral("qjnch"));
+        QCOMPARE(proofcard::queueItemOf("Fix the feed"), QString());
+        QCOMPARE(proofcard::queueRootOf("queue:/home/me/repo"), QStringLiteral("/home/me/repo"));
+        QCOMPARE(proofcard::queueRootOf("lead-pane"), QString());
+        using W = proofcard::MergeWay;
+        QCOMPARE(proofcard::mergeWay(true, true, true, "b"), W::Queue);
+        QCOMPARE(proofcard::mergeWay(false, true, true, "b"), W::Worktree);
+        QCOMPARE(proofcard::mergeWay(false, false, true, "b"), W::Worktree);
+        QCOMPARE(proofcard::mergeWay(false, true, false, "main"), W::Accept);
+        QCOMPARE(proofcard::mergeWay(false, false, false, "main"), W::None);
+    }
+
+    void proofCardMergesAndSendsBackThroughTheExistingPaths() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        Automation automation;
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+
+        // A task with one worker (no pane here) that reported with proof.
+        const QString pane = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e5f";
+        QTemporaryDir repo;
+        proof::Proof p;
+        QVERIFY(proof::parse(R"({"summary": "Moved the button", "parts": [
+                                   {"asked": "button on the left", "proof": "tst_main passes", "kind": "test"},
+                                   {"asked": "same colour", "proof": ""}]})",
+                             &p, nullptr));
+        taskboard::Task task;
+        task.id = "tcard";
+        task.title = "card";
+        task.leadPane = "lead-pane";
+        task.request = "Move the button";
+        taskboard::Worker w{"tcard.1", pane, "impl", "part", {}, "claude", "reported"};
+        w.changed = {"src/Main.qml"};
+        w.changedKnown = true;
+        w.proof = proof::toJson(p);
+        task.workers << w;
+        task.nextWorker = 2;
+        task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), taskboard::label(w), "lead", "report", "Moved it."};
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QJsonObject sessions{{"sid1", QJsonObject{{"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs}, {"headless", true},
+                                                       {"meta", QJsonObject{{"paneId", pane}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                                                            {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs - 60000}}}}}};
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        automation.applyDaemonStateEvent({{"kind", "headless_checks"}, {"paneId", pane},
+                                          {"checks", QJsonObject{{"state", "passed"}, {"root", repo.path()}}}});
+
+        QList<QJsonObject> requests;
+        QStringList pasted;
+        bool linked = false;
+        QString branch = "main";
+        auto rowFor = [&](const QString& id) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == id) return v.toMap();
+            return QVariantMap();
+        };
+        ProofCard card;
+        card.setEnvironment({
+            rowFor,
+            [](const QString&, const QVariantMap&) { return proofcard::Checks{}; },
+            [&](const QString&, bool* l, QString* b) {
+                *l = linked;
+                *b = branch;
+            },
+            [&](const QString&, const QString& text) {
+                pasted << text;
+                return true;
+            },
+            [&](const QJsonObject& r, ProofCard::Reply reply) {
+                requests << r;
+                controlRequest(server.path(), r, &card, reply);
+            },
+        });
+        card.show(pane);
+        QVERIFY(card.shown());
+        QVERIFY(!card.stale());
+        QCOMPARE(card.title(), QStringLiteral("Proof ready"));
+        QCOMPARE(card.summary(), QStringLiteral("Moved the button"));
+        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. Checks passed, no risky changes found, 1 part has no proof."));
+        QCOMPARE(card.parts().size(), 2);
+        QCOMPARE(card.parts()[1].toMap().value("proof").toString(), QStringLiteral("No proof"));
+        // A worker in the main checkout: Merge it accepts it (task_accept).
+        QCOMPARE(card.mergeWayName(), QStringLiteral("accept"));
+        QCOMPARE(card.mergeLabel(), QStringLiteral("Merge it"));
+        card.merge();
+        QTRY_VERIFY(!card.busy());
+        QCOMPARE(card.messageKind(), QStringLiteral("ok"));
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_accept"));
+        QJsonObject status;
+        controlRequest(server.path(), {{"action", "task_status"}, {"task", "tcard"}}, &card,
+                       [&](bool, const QJsonObject& result, const QString&) { status = result; });
+        QTRY_VERIFY(!status.isEmpty());
+        QCOMPARE(status.value("workers").toArray().first().toObject().value("status").toString(), QStringLiteral("accepted"));
+
+        // Send it back: pasted to the agent, as review comments are, with the
+        // parts that have no proof.
+        QVERIFY(!card.sendBack("  "));
+        QVERIFY(card.sendBack("Make it the same colour"));
+        QCOMPARE(pasted.size(), 1);
+        QVERIFY(pasted[0].contains("Make it the same colour"));
+        QVERIFY(pasted[0].contains("- same colour"));
+
+        // In a linked worktree: Merge it opens the Changes panel's Merge dialog,
+        // then accepts the worker once the merge lands.
+        linked = true;
+        branch = "fix-button";
+        card.refresh();
+        QCOMPARE(card.mergeWayName(), QStringLiteral("worktree"));
+        QSignalSpy wantsMerge(&card, &ProofCard::mergeWorktree);
+        const int before = int(requests.size());
+        card.merge();
+        QCOMPARE(wantsMerge.size(), 1);
+        QCOMPARE(wantsMerge.first().at(0).toString(), repo.path());
+        QCOMPARE(wantsMerge.first().at(1).toString(), QStringLiteral("fix-button"));
+        QCOMPARE(requests.size(), before);
+        card.worktreeMerged("/elsewhere");
+        QCOMPARE(requests.size(), before);
+        card.worktreeMerged(repo.path());
+        QCOMPARE(requests.size(), before + 1);
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_accept"));
+        QTRY_VERIFY(!card.busy());
+
+        // A queue item's worker: the queue's Accept and send-back, never a merge.
+        task.leadPane = "queue:" + repo.path();
+        task.title = "Queue qcard: Move the button";
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        card.refresh();
+        QCOMPARE(card.mergeWayName(), QStringLiteral("queue"));
+        QCOMPARE(card.mergeLabel(), QStringLiteral("Accept"));
+        card.merge();
+        QCOMPARE(wantsMerge.size(), 1);
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("queue_accept"));
+        QCOMPARE(requests.last().value("id").toString(), QStringLiteral("qcard"));
+        QCOMPARE(requests.last().value("cwd").toString(), repo.path());
+        QTRY_VERIFY(!card.busy());  // this Automation has no queue: it fails, and says so
+        QCOMPARE(card.messageKind(), QStringLiteral("error"));
+        QVERIFY(card.sendBack("Make it blue"));
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("queue_send_back"));
+        QCOMPARE(requests.last().value("id").toString(), QStringLiteral("qcard"));
+        QVERIFY(requests.last().value("text").toString().contains("Make it blue"));
+        QCOMPARE(pasted.size(), 1);
+        QTRY_VERIFY(!card.busy());
+
+        // A new turn drops the proof: the card stays, out of date, its actions off.
+        task.workers[0].status = "working";
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        card.refresh();
+        QVERIFY(card.stale());
+        QVERIFY(!card.canSendBack());
+        QVERIFY(!card.sendBack("again"));
+        card.close();
+        QVERIFY(!card.shown());
     }
 
     void taskFileAndBriefKeepTheRequest() {

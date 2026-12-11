@@ -227,6 +227,185 @@ commands = [
 Each command has `timeout_seconds` (600 by default). Panes on a remote host
 don't run checks; workers there with no pane do.
 
+## Proof
+
+When an agent finishes, Cortland shows *that it works* instead of asking you to
+read the diff: the agent sends a short checklist mapping each part of your
+request to its proof. Cortland, not the agent, decides how loudly to show it
+on the agent's row in the Agents panel:
+
+- **Nothing** when no files changed.
+- **One line** by default: `Fixed RSS dates · checks passed`.
+- **Proof ready**, with the summary and each part (✓ proved, ✗ not), when the
+  change touched interface files (`*.html *.css *.scss *.tsx *.jsx *.vue
+  *.svelte *.qml` and templates), the project says so, your request asked
+  ("show me it works", "prove it"), the risky change alarm flagged it, or the agent
+  asked for it. The agent can raise the level, never lower it.
+
+A task's worker that changed files and reports without proof is asked once to
+send it; if it still doesn't, its row gets the line from its report and the
+checks, as a "Proof ready — no proof sent" card when Cortland called for one. Which files call for a card is set per repository in
+`.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
+cards off for changed files and risky changes alike:
+
+```toml
+[proof]
+always = ["migrations/**"]   # these call for a card too
+never = ["docs/**"]          # these don't, even when they're interface files
+```
+
+Agents send proof with `cortland-ctl proof`, as JSON on stdin:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Fixed RSS dates",
+ "parts": [{"asked": "dates in RFC 822", "proof": "test feed_dates passes", "kind": "test"},
+           {"asked": "old links keep working", "proof": "", "kind": "note"}]}
+JSON
+```
+
+`kind` is `test`, `command`, `note` or `screenshot`; `"proof": ""` marks a part
+it couldn't prove, and `"want": "card"` asks for the full card. It works from a
+task's worker (kept with the worker, in the task file) and from any other pane.
+
+### Command proof
+
+For a command-line tool or an API, the strongest proof is the command and its
+real output. A `command` part can carry `run`, and Cortland runs it itself, in
+the agent's checkout, instead of taking the agent's word for what it printed:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Added --json to feed list",
+ "parts": [{"asked": "feed list prints JSON", "kind": "command", "run": "./feed list --json | head -5"}]}
+JSON
+```
+
+It runs the way the checks run, through the same code: `sh -c` in the agent's
+repository or worktree, with the checks' environment (plus `CORTLAND_PROOF=1`),
+in its own process group. The commands come from the agent, so they get the
+care a fetched `verify.toml` does: for a sandboxed agent they run inside its
+sandbox, with its own mounts, never on your machine outside it (and not at all
+without bubblewrap); for an agent that isn't sandboxed they run as its checks
+would, which is no more than the agent could run itself. The part counts as
+proved only when its command exits 0; one that fails, times out or can't run
+is unproven in the verdict. A `command` part without `run` is the agent's word,
+like any other part, and a `result` the agent sends is ignored.
+
+Limits, in `[proof]` in `.cortland/verify.toml`:
+
+```toml
+[proof]
+command_timeout = 60   # seconds per command (default 60, at most 3600)
+max_commands = 5       # commands run per proof (default 5, at most 20); the rest aren't run, and count as unproven
+```
+
+Each command's output is kept up to 16 KB: past that, its first and last 8 KB,
+with a `[… 93 KB cut …]` line between them. On the card each command shows
+under its part in a monospace block, with how it ended (`Passed · exit 0`,
+`Failed · exit 2`, `Failed · timed out after 60 s`) and its output, folded
+after 20 lines with **Show all**. The task's log gets a line per command once
+they've run.
+
+### Screenshot proof
+
+For an interface change, a picture is the proof people trust. An agent's
+sandbox often can't run a server or a browser, so Cortland takes the
+screenshots itself. A `screenshot` part can carry `steps`:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Settings save the display name",
+ "parts": [{"asked": "saving shows the new name", "kind": "screenshot",
+            "steps": [{"open": "/settings"}, {"type": "Ada", "into": "#name"},
+                      {"click": "text=Save"}, {"wait": "text=Saved"}, {"shot": "Settings saved"}]}]}
+JSON
+```
+
+Five steps: `open` a path on the site, `click` and `wait` for a selector
+(CSS, or `text=Save` for the smallest visible element with that text; `wait`
+also takes milliseconds), `type` text, into a field or wherever the focus is,
+and `shot` a screenshot with a caption. A part with no `shot` gets one after
+its last step. Each step has 10 seconds.
+
+Cortland needs to know how to start the site, once per project, in
+`.cortland/verify.toml`:
+
+```toml
+[proof]
+serve = "npm run dev"            # started in the agent's checkout
+url = "http://localhost:5173"    # where it answers
+serve_timeout = 60               # seconds to wait for url to answer (default 60, at most 600)
+```
+
+`serve` is a command from the repository, so it's treated like its checks: in
+a verify.toml that came with a cloned repository it starts nothing until you
+allow that file (it's listed in the same question as the checks' commands,
+and **Always allow** or **Allow once** covers both). Until then a screenshot
+part says "Approve this repository's checks to let Cortland start its site"
+and the card has no Try it.
+
+It starts `serve` in the agent's repository or worktree, the way proof
+commands run (in the agent's sandbox when it has one, and not at all when
+that sandbox has no network), waits until `url` answers, runs each part's
+steps in a headless browser, then stops the browser, the server and
+everything they started. If something already answers at `url` (your own
+dev server, say), it doesn't start a second one there. It's said on the card
+instead, so screenshots never come from another checkout. If Cortland is
+killed while they run, whatever was left is cleaned up the next time.
+
+The browser is an installed **Chrome, Chromium, Brave or Edge**, found on
+your PATH and driven headless over the Chrome DevTools Protocol. Only
+Chromium-family browsers work. With no browser, or no `serve` and `url`, the
+part has no screenshots and the card says why; nothing else changes.
+
+On the card, a part's screenshots sit under it to flip through, each with its
+caption; click one to open it full size. A step that fails (nothing matches,
+an error page, a page that doesn't load) ends that part: the card shows the
+steps with the failed one marked, the error, and a screenshot of the page as
+it was then, and the part counts as unproven. Errors thrown on the page are
+listed under it. Up to 5 screenshot parts run per proof.
+
+**Try it.** When the project has `serve` and `url`, the card has a **Try it**
+button. It starts the site in the agent's checkout the same way and opens
+`url` in your own browser. The site keeps running until you close the card
+(or open another one).
+
+Pages behind a login need a test account the steps can log in with (`type`
+into the login form, `click` its button). Cortland has no login handling of
+its own.
+
+### The proof card
+
+Click a **Proof ready** row, or a proof line, and the proof card opens over
+the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
+
+- **The summary** the agent sent.
+- **A verdict** from the checks and the risky change alarm: `Works. All 3 checks
+  passed, no risky changes found.`, or `Needs a look.` when the alarm found
+  something or a part has no proof, `Doesn't work.` when the checks failed.
+  Click the ⚠ line to see what the alarm found.
+- **The checklist**: each part you asked for beside its proof. A part the agent
+  couldn't prove says **No proof**, in red, so nothing that doesn't work slips
+  by. A command Cortland ran shows its command, exit status and output (see
+  Command proof), in red when it failed; screenshots Cortland took show under
+  their part (see Screenshot proof).
+- **Merge it**, by the path that already finishes that agent's work: a linked
+  worktree opens the Changes panel's Merge dialog for its branch (and a task's
+  worker is accepted once the merge lands); a task's worker in the main
+  checkout is accepted (`cortland-ctl task accept`). A queue item's worker shows
+  **Accept** instead, the queue's own Accept, which never merges. An agent in the
+  main checkout that isn't a worker has nothing to merge.
+- **Try it**, when the project sets `[proof] serve` and `url`: the site,
+  started in the agent's checkout, opens in your browser, and stops when the
+  card closes.
+- **Send it back**, with your note. It's typed into the agent's pane the way
+  review comments and failed checks are, with the parts that have no proof
+  listed under it. A queue item's goes through the queue's send-back.
+
+Once the agent starts its next turn the card says its proof is out of date, and
+both actions are off.
+
 ## Risky changes
 
 When an agent's turn ends, Cortland scans what it changed and puts a line on

@@ -1,4 +1,4 @@
-QT = core concurrent testlib
+QT = core concurrent testlib network
 CONFIG += c++20 testcase console
 include(../cortland_build_id.pri)
 TARGET = daemon_tests
@@ -55,6 +55,8 @@ HEADERS += \
     ../src/textdiff.h \
     ../src/turncoordinator.h \
     ../src/turnsnapshots.h \
+    ../src/proof.h \
+    ../src/proofsite.h \
     ../src/verify.h \
     ../src/worktrees.h \
     ../tools/telemetrycore.h \
@@ -105,6 +107,8 @@ SOURCES += \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
     ../src/turnsnapshots.cpp \
+    ../src/proof.cpp \
+    ../src/proofsite.cpp \
     ../src/verify.cpp \
     ../src/worktrees.cpp \
     ../tools/telemetrycore.cpp \

@@ -15,6 +15,7 @@
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QUrl>
 #include <QTimer>
 #include <algorithm>
@@ -96,6 +97,7 @@ RepoFile parseRepoFile(const QByteArray& content) {
                   ? top.value(QStringLiteral("verify")).toMap()
                   : top;
     f.settings = settingsFrom(f.table);
+    f.proof = proof::configFrom(top.value(QStringLiteral("proof")).toMap());
     return f;
 }
 
@@ -128,6 +130,12 @@ QString repoFileRoot(const QString& root, const QString& repository) {
     // A dangling link is still the worktree's own.
     if (own.exists() || own.isSymLink() || !QFileInfo::exists(repoFilePath(repository))) return root;
     return repository;
+}
+
+proof::Config proofConfig(const QString& root) {
+    if (root.isEmpty()) return {};
+    const RepoFile f = readRepoFile(repoFileRoot(root, mainRepository(root)));
+    return f.error.isEmpty() ? f.proof : proof::Config{};
 }
 
 // --- trust ---------------------------------------------------------------------------
@@ -436,31 +444,70 @@ QVariantMap toVariant(const CheckResult& c) {
 
 using namespace verify;
 
-struct VerifyModel::Run {
-    quint64 id = 0;
-    QList<Command> commands;
-    bool reuse = false;          // may take the last pass's results
-    bool fingerprinting = false; // the tree's fingerprint is being taken
-    QString tree;                // the fingerprint; empty without one
-    QString program;           // sh, or bwrap
-    QStringList sandboxArgs;   // the pane's, when sandboxed
-    QString sandboxRoot;
-    int index = -1;
-    int seq = 0;
-    bool timedOut = false;
-    QPointer<QProcess> process;
-    QTimer* timer = nullptr;
+// One command, as a check runs: `sh -c` (or bwrap with a sandboxed pane's
+// arguments) in the root, in its own process group so a timeout or a stop
+// ends what it started too, killed after the timeout. The checks and a
+// proof's commands both run through this.
+class VerifyModel::Job : public QObject {
+public:
+    // Called once, when it ends by itself or times out (not after stop()).
+    std::function<void(State state, int exitCode)> done;
+    int headCap = 0;  // bytes kept from the start of the output
+    QByteArray head;  // the first headCap bytes
+    QByteArray tail;  // the rest, its last kMaxOutputBytes
+    qint64 dropped = 0;  // cut from between them
     QElapsedTimer clock;
-    QByteArray output;
 
-    ~Run() {
-        delete timer;
-        stop();
+    ~Job() override { stop(); }
+
+    void start(const Launch& how, const QString& root, const QString& command, const QProcessEnvironment& env,
+               int timeoutSeconds) {
+        auto* p = new QProcess;
+        m_process = p;
+        p->setWorkingDirectory(root);
+        p->setProcessChannelMode(QProcess::MergedChannels);
+        p->setStandardInputFile(QProcess::nullDevice());
+        p->setProcessEnvironment(env);
+        // Its own process group, so a timeout or a restart stops what it started too.
+        p->setChildProcessModifier([] { ::setpgid(0, 0); });
+        QStringList args;
+        if (how.sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
+        else args = sandboxedArgs(how.sandboxArgs, how.sandboxRoot, root, command);
+        connect(p, &QProcess::readyRead, this, [this, p] {
+            if (m_process == p) take(p->readAll());
+        });
+        connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus status) {
+            if (m_process != p) return;
+            take(p->readAll());
+            const State s = m_timedOut ? State::TimedOut
+                            : status == QProcess::NormalExit && code == 0 ? State::Passed
+                                                                          : State::Failed;
+            finish(s, status == QProcess::NormalExit ? code : -1);
+        });
+        connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
+            if (e != QProcess::FailedToStart || m_process != p) return;
+            take(VerifyModel::tr("Couldn't start: %1").arg(p->errorString()).toUtf8());
+            finish(State::Failed, -1);
+        });
+        m_timer.setSingleShot(true);
+        connect(&m_timer, &QTimer::timeout, this, [this, p] {
+            if (m_process != p) return;
+            m_timedOut = true;
+            const qint64 pid = p->processId();
+            if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
+            p->kill();
+        });
+        clock.start();
+        p->start(how.program, args);
+        m_timer.start(timeoutSeconds * 1000);
     }
+
+    // Stops it (and what it started), without calling done.
     void stop() {
-        if (!process) return;
-        QProcess* p = process;
-        process = nullptr;
+        m_timer.stop();
+        if (!m_process) return;
+        QProcess* p = m_process;
+        m_process = nullptr;
         QObject::disconnect(p, nullptr, nullptr, nullptr);
         const qint64 pid = p->processId();
         if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
@@ -468,6 +515,64 @@ struct VerifyModel::Run {
         QObject::connect(p, &QProcess::finished, p, &QObject::deleteLater);
         if (p->state() == QProcess::NotRunning) p->deleteLater();
     }
+    bool running() const { return m_process; }
+
+private:
+    void take(QByteArray more) {
+        if (head.size() < headCap) {
+            const qsizetype n = std::min<qsizetype>(headCap - head.size(), more.size());
+            head += more.left(n);
+            more.remove(0, n);
+        }
+        tail += more;
+        if (tail.size() > kMaxOutputBytes) {
+            dropped += tail.size() - kMaxOutputBytes;
+            tail = tail.right(kMaxOutputBytes);
+        }
+    }
+    void finish(State s, int exitCode) {
+        // Whatever it left behind in its group goes with it.
+        stop();
+        if (done) done(s, exitCode);
+    }
+
+    QPointer<QProcess> m_process;
+    QTimer m_timer;
+    bool m_timedOut = false;
+};
+
+struct VerifyModel::Run {
+    quint64 id = 0;
+    QList<Command> commands;
+    bool reuse = false;          // may take the last pass's results
+    bool fingerprinting = false; // the tree's fingerprint is being taken
+    QString tree;                // the fingerprint; empty without one
+    Launch launch;               // sh, or bwrap with the pane's arguments
+    int index = -1;
+    int seq = 0;
+    std::unique_ptr<Job> job;
+};
+
+// A proof's commands for one pane, one after another.
+struct VerifyModel::ProofRun {
+    QString root;
+    Launch launch;
+    QStringList commands;
+    int timeoutSeconds = proof::kDefaultCommandTimeout;
+    QList<proof::Ran> results;
+    ProofDone done;
+    ProofWaiting waiting;
+    bool held = false;  // waiting for the checkout's checks
+    std::unique_ptr<Job> job;
+};
+
+// A proof's screenshot parts for one pane, waiting or running.
+struct VerifyModel::ShotRun {
+    QString paneId;
+    proofsite::ShootOptions options;
+    QList<QList<proof::Step>> parts;
+    ProofDone done;
+    std::unique_ptr<proofsite::Shoot> shoot;
 };
 
 VerifyModel::VerifyModel(QObject* parent, const QString& trustPath)
@@ -475,6 +580,9 @@ VerifyModel::VerifyModel(QObject* parent, const QString& trustPath)
 
 VerifyModel::~VerifyModel() {
     for (Root* r : std::as_const(m_roots)) delete r;
+    // Servers and browsers go with it, everything they started too.
+    m_shotRuns.clear();
+    for (const QPointer<proofsite::Server>& site : std::as_const(m_sites)) delete site.data();
 }
 
 void VerifyModel::bump() {
@@ -516,6 +624,7 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
     r.fileRoot = root;
     r.fileHash.clear();
     r.fileCommands.clear();
+    r.fileServe.clear();
     if (m_env.isRemote && m_env.isRemote()) {
         r.status = "off";
         r.settings = {};
@@ -532,35 +641,20 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
             status = "error";
             r.reason = tr(".cortland/verify.toml: %1").arg(file.error);
             r.settings = {};
-        } else if (file.settings.hasCommands && !file.settings.commands.isEmpty()) {
-            r.fromFile = true;
+        } else if ((file.settings.hasCommands && !file.settings.commands.isEmpty()) || !file.proof.serve.isEmpty()) {
+            // Its commands, or the command that starts its site for the
+            // proof's screenshots: either runs only once it's allowed.
+            r.fromFile = file.settings.hasCommands && !file.settings.commands.isEmpty();
             for (const Command& c : file.settings.commands) r.fileCommands << c.command;
-            const TrustStore::Answer answer = m_trust->answer(r.repository, file.hash);
-            bool trusted = answer == TrustStore::Answer::Allowed || r.onceHash == file.hash;
-            bool checking = false;
-            if (!trusted && answer == TrustStore::Answer::None) {
-                // Made here or fetched (verify::provenance)? Looked up once per
-                // content, off the GUI thread: git can take seconds to answer
-                // in a big repository. Nothing runs until it has.
-                if (r.checkedHash != file.hash) {
-                    checking = true;
-                    if (r.checkingHash != file.hash) {
-                        r.checkingHash = file.hash;
-                        const QString hash = file.hash;
-                        auto* watcher = new QFutureWatcher<Provenance>(this);
-                        connect(watcher, &QFutureWatcher<Provenance>::finished, this, [this, watcher, root, hash] {
-                            watcher->deleteLater();
-                            checked(root, hash, watcher->result());
-                        });
-                        watcher->setFuture(QtConcurrent::run([from = r.fileRoot] { return provenance(from); }));
-                    }
-                }
-                trusted = !checking && r.localHash == file.hash;
-            }
+            r.fileServe = file.proof.serve;
+            if (!r.fileServe.isEmpty())
+                r.fileCommands << r.fileServe + QStringLiteral("    # [proof] serve: starts the site for proof screenshots");
+            const QString trust = trustFor(r, file, r.fileRoot);
+            const bool trusted = trust == QLatin1String("trusted");
             if (trusted) {
                 r.settings = merge(global, file.settings, file.table);
             } else {
-                status = checking ? "checking" : answer == TrustStore::Answer::Denied ? "declined" : "untrusted";
+                status = trust;
                 r.settings = {};
             }
         } else {
@@ -578,6 +672,32 @@ VerifyModel::Root& VerifyModel::load(const QString& rootIn) {
         r.promptNote.clear();
     }
     return r;
+}
+
+QString VerifyModel::trustFor(Root& r, const RepoFile& file, const QString& fileRoot) {
+    const TrustStore::Answer answer = m_trust->answer(r.repository, file.hash);
+    if (answer == TrustStore::Answer::Allowed || r.onceHash == file.hash) return QStringLiteral("trusted");
+    if (answer == TrustStore::Answer::Denied) return QStringLiteral("declined");
+    // Made here or fetched (verify::provenance)? Looked up once per content,
+    // off the GUI thread: git can take seconds to answer in a big
+    // repository. Nothing runs until it has.
+    if (r.checkedHash != file.hash) {
+        if (r.checkingHash != file.hash) {
+            r.checkingHash = file.hash;
+            const QString root = r.root;
+            const QString hash = file.hash;
+            auto* watcher = new QFutureWatcher<Provenance>(this);
+            connect(watcher, &QFutureWatcher<Provenance>::finished, this, [this, watcher, root, hash] {
+                watcher->deleteLater();
+                checked(root, hash, watcher->result());
+            });
+            watcher->setFuture(QtConcurrent::run([from = fileRoot, lookup = m_env.provenance] {
+                return lookup ? lookup(from) : provenance(from);
+            }));
+        }
+        return QStringLiteral("checking");
+    }
+    return r.localHash == file.hash ? QStringLiteral("trusted") : QStringLiteral("untrusted");
 }
 
 void VerifyModel::refresh(const QString& root) {
@@ -941,34 +1061,13 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     };
     if (r.settings.commands.isEmpty()) return false;
 
-    // Code a sandboxed agent wrote runs in its sandbox: the turn's pane when
-    // it is sandboxed, else any sandboxed pane in this checkout.
-    std::optional<PaneInfo> sandbox;
-    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
-    for (const PaneInfo& p : panes)
-        if (p.id == paneId && p.sandboxed) sandbox = p;
-    if (!sandbox)
-        for (const PaneInfo& p : panes)
-            if (p.sandboxed && (QDir::cleanPath(p.root) == r.root || QDir::cleanPath(p.sandboxRoot) == r.root)) {
-                sandbox = p;
-                break;
-            }
-
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, r.root, &launch, &why)) return unavailable(why);
     auto run = std::make_unique<Run>();
     run->commands = r.settings.commands;
     run->seq = r.changeSeq;
-    run->program = QStringLiteral("sh");
-    if (sandbox) {
-        const QString bwrap = m_env.bwrapPath ? m_env.bwrapPath() : QString();
-        if (bwrap.isEmpty())
-            return unavailable(tr("Checks don't run for a sandboxed agent without bubblewrap installed."));
-        QString why;
-        if (sandboxedArgs(sandbox->sandboxArgs, sandbox->sandboxRoot, r.root, QStringLiteral("true"), &why).isEmpty())
-            return unavailable(tr("Checks don't run here: a sandboxed agent works in this repository, and %1.").arg(why));
-        run->program = bwrap;
-        run->sandboxArgs = sandbox->sandboxArgs;
-        run->sandboxRoot = sandbox->sandboxRoot;
-    }
+    run->launch = launch;
 
     r.reason.clear();
     r.reused = false;
@@ -981,7 +1080,7 @@ bool VerifyModel::start(Root& r, const QString& paneId, Trigger trigger, QString
     // Run checks always runs: the person asked. A sandboxed agent's checkout
     // isn't fingerprinted: git out here would read a config it can write.
     run->reuse = trigger != Trigger::Manual;
-    run->fingerprinting = bool(m_env.fingerprint) && run->sandboxArgs.isEmpty();
+    run->fingerprinting = bool(m_env.fingerprint) && run->launch.sandboxArgs.isEmpty();
     const quint64 id = run->id;
     const bool fingerprinting = run->fingerprinting;
     r.run = std::move(run);
@@ -1021,6 +1120,7 @@ void VerifyModel::fingerprinted(const QString& root, quint64 runId, const QStrin
 void VerifyModel::cancel(Root& r) {
     if (!r.run) return;
     r.run.reset();
+    checksEnded(r.root);
     for (CheckResult& c : r.checks)
         if (c.state == State::Queued || c.state == State::Running) c.state = State::Cancelled;
     r.status = r.checks.isEmpty() ? "idle" : "done";
@@ -1030,7 +1130,10 @@ void VerifyModel::startNext(const QString& root) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->process || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
+    if (run->job || run->fingerprinting) return;  // already started (a duplicate singleShot), or not yet
+    // A proof run is going here: they'd share the build output. It starts
+    // these when it ends (proofRunEnded).
+    if (run->index < 0 && proofRunGoing(root)) return;
     if (run->index < 0) {
         // Commands run from here: what passed before may not hold any more,
         // and verify without --wait has its answer.
@@ -1046,15 +1149,19 @@ void VerifyModel::startNext(const QString& root) {
         return;
     }
     run->index = index;
-    run->timedOut = false;
-    run->output.clear();
     r->checks[index].state = State::Running;
 
-    auto* p = new QProcess;
-    run->process = p;
-    p->setWorkingDirectory(root);
-    p->setProcessChannelMode(QProcess::MergedChannels);
-    p->setStandardInputFile(QProcess::nullDevice());
+    run->job = std::make_unique<Job>();
+    run->job->done = [this, root, run, index](State s, int exitCode) {
+        Root* r = m_roots.value(root);
+        if (!r || r->run.get() != run) return;
+        finishCommand(root, index, s, exitCode);
+    };
+    run->job->start(run->launch, root, run->commands[index].command, commandEnvironment(), r->settings.timeoutSeconds);
+    bump();
+}
+
+QProcessEnvironment VerifyModel::commandEnvironment() const {
     QProcessEnvironment env;
     const QStringList given = m_env.commandEnvironment ? m_env.commandEnvironment() : QStringList{};
     for (const QString& entry : given)
@@ -1062,72 +1169,447 @@ void VerifyModel::startNext(const QString& root) {
     if (given.isEmpty()) env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("NO_COLOR"), QStringLiteral("1"));
     env.insert(QStringLiteral("CORTLAND_VERIFY"), QStringLiteral("1"));
-    p->setProcessEnvironment(env);
-    // Its own process group, so a timeout or a restart stops what it started too.
-    p->setChildProcessModifier([] { ::setpgid(0, 0); });
-    const QString command = run->commands[index].command;
-    QStringList args;
-    if (run->sandboxArgs.isEmpty()) args = {QStringLiteral("-c"), command};
-    else args = sandboxedArgs(run->sandboxArgs, run->sandboxRoot, root, command);
+    return env;
+}
 
-    connect(p, &QProcess::readyRead, this, [run, p] {
-        if (run->process != p) return;
-        run->output += p->readAll();
-        if (run->output.size() > kMaxOutputBytes) run->output = run->output.right(kMaxOutputBytes);
-    });
-    connect(p, &QProcess::finished, this, [this, root, run, p, index](int code, QProcess::ExitStatus status) {
-        Root* r = m_roots.value(root);
-        if (!r || r->run.get() != run || run->process != p) return;
-        run->output += p->readAll();
-        const State s = run->timedOut ? State::TimedOut
-                        : status == QProcess::NormalExit && code == 0 ? State::Passed
-                                                                      : State::Failed;
-        finishCommand(root, index, s, status == QProcess::NormalExit ? code : -1);
-    });
-    connect(p, &QProcess::errorOccurred, this, [this, root, run, p, index](QProcess::ProcessError e) {
-        if (e != QProcess::FailedToStart) return;
-        Root* r = m_roots.value(root);
-        if (!r || r->run.get() != run || run->process != p) return;
-        run->output += tr("Couldn't start: %1").arg(p->errorString()).toUtf8();
-        finishCommand(root, index, State::Failed, -1);
-    });
-
-    delete run->timer;
-    run->timer = new QTimer;
-    run->timer->setSingleShot(true);
-    connect(run->timer, &QTimer::timeout, this, [run, p] {
-        if (run->process != p) return;
-        run->timedOut = true;
-        const qint64 pid = p->processId();
-        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
-        p->kill();
-    });
-    run->clock.start();
-    p->start(run->program, args);
-    run->timer->start(r->settings.timeoutSeconds * 1000);
-    bump();
+bool VerifyModel::launchFor(const QString& paneId, const QString& rootIn, Launch* out, QString* error) const {
+    const QString root = QDir::cleanPath(rootIn);
+    // Code a sandboxed agent wrote runs in its sandbox: the turn's pane when
+    // it is sandboxed, else any sandboxed pane in this checkout.
+    std::optional<PaneInfo> sandbox;
+    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
+    for (const PaneInfo& p : panes)
+        if (p.id == paneId && p.sandboxed) sandbox = p;
+    if (!sandbox)
+        for (const PaneInfo& p : panes)
+            if (p.sandboxed && (QDir::cleanPath(p.root) == root || QDir::cleanPath(p.sandboxRoot) == root)) {
+                sandbox = p;
+                break;
+            }
+    *out = Launch{QStringLiteral("sh"), {}, {}};
+    if (!sandbox) return true;
+    const QString bwrap = m_env.bwrapPath ? m_env.bwrapPath() : QString();
+    if (bwrap.isEmpty()) {
+        if (error) *error = tr("Checks don't run for a sandboxed agent without bubblewrap installed.");
+        return false;
+    }
+    QString why;
+    if (sandboxedArgs(sandbox->sandboxArgs, sandbox->sandboxRoot, root, QStringLiteral("true"), &why).isEmpty()) {
+        if (error) *error = tr("Checks don't run here: a sandboxed agent works in this repository, and %1.").arg(why);
+        return false;
+    }
+    *out = Launch{bwrap, sandbox->sandboxArgs, sandbox->sandboxRoot};
+    return true;
 }
 
 void VerifyModel::finishCommand(const QString& root, int index, State state, int exitCode) {
     Root* r = m_roots.value(root);
     if (!r || !r->run) return;
     Run* run = r->run.get();
-    if (run->timer) run->timer->stop();
     CheckResult& c = r->checks[index];
     c.state = state;
     c.exitCode = exitCode;
-    c.durationMs = run->clock.elapsed();
-    c.outputTail = tidyOutput(run->output, kTailLines);
-    // Kill whatever it left behind in its group, then let the process go.
-    if (QProcess* p = run->process) {
-        run->process = nullptr;
-        const qint64 pid = p->processId();
-        if (pid > 0) ::kill(-pid_t(pid), SIGKILL);
-        QObject::disconnect(p, nullptr, this, nullptr);
-        p->deleteLater();
+    if (run->job) {
+        c.durationMs = run->job->clock.elapsed();
+        c.outputTail = tidyOutput(run->job->tail, kTailLines);
+        // Let it go once its signal is over.
+        run->job->stop();
+        run->job.release()->deleteLater();
     }
     bump();
     QTimer::singleShot(0, this, [this, root] { startNext(root); });
+}
+
+// --- a proof's commands -------------------------------------------------------------
+
+void VerifyModel::runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
+                                   int timeoutSeconds, ProofDone done, ProofWaiting waiting) {
+    // A newer proof from the pane replaces what its last one ran.
+    if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
+    auto unable = [&](const QString& why) {
+        QList<proof::Ran> out;
+        for (qsizetype i = 0; i < commands.size(); ++i) out << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, why};
+        // Never from within the call: the caller stores the proof first.
+        if (done) QTimer::singleShot(0, this, [done, out] { done(out); });
+    };
+    if (commands.isEmpty()) return unable({});
+    if (m_env.isRemote && m_env.isRemote())
+        return unable(tr("this window works on a remote host, and its files aren't here"));
+    if (root.isEmpty() || !QFileInfo(root).isDir()) return unable(tr("the agent's checkout isn't here"));
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, root, &launch, &why)) return unable(why);
+    auto run = std::make_shared<ProofRun>();
+    run->root = QDir::cleanPath(root);
+    run->launch = launch;
+    run->commands = commands;
+    run->timeoutSeconds = std::max(1, timeoutSeconds);
+    run->done = std::move(done);
+    run->waiting = std::move(waiting);
+    m_proofRuns.insert(paneId, run);
+    if (checksRunning(run->root)) {
+        // checksEnded starts it.
+        run->held = true;
+        if (run->waiting) QTimer::singleShot(0, this, [cb = run->waiting] { cb(true); });
+        return;
+    }
+    startProofCommand(paneId);
+}
+
+bool VerifyModel::proofWaiting(const QString& paneId) const {
+    const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+    return run && run->held;
+}
+
+bool VerifyModel::checksRunning(const QString& root) const {
+    const Root* r = m_roots.value(root);
+    return r && r->run;
+}
+
+bool VerifyModel::proofRunGoing(const QString& root) const {
+    for (const std::shared_ptr<ProofRun>& run : m_proofRuns)
+        if (run->root == root && !run->held) return true;
+    return false;
+}
+
+void VerifyModel::checksEnded(const QString& root) {
+    QTimer::singleShot(0, this, [this, root] {
+        if (checksRunning(root)) return;  // another run started meanwhile
+        QStringList panes;
+        for (auto it = m_proofRuns.cbegin(); it != m_proofRuns.cend(); ++it)
+            if (it.value()->root == root && it.value()->held) panes << it.key();
+        for (const QString& paneId : std::as_const(panes)) {
+            const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+            if (!run || !run->held) continue;
+            run->held = false;
+            if (run->waiting) run->waiting(false);
+            startProofCommand(paneId);
+        }
+    });
+}
+
+void VerifyModel::proofRunEnded(const QString& root) {
+    QTimer::singleShot(0, this, [this, root] {
+        if (!proofRunGoing(root)) startNext(root);
+    });
+}
+
+void VerifyModel::startProofCommand(const QString& paneId) {
+    const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+    if (!run || run->job || run->held) return;
+    const int index = int(run->results.size());
+    if (index >= run->commands.size()) {
+        m_proofRuns.remove(paneId);
+        proofRunEnded(run->root);
+        if (run->done) run->done(run->results);
+        return;
+    }
+    run->job = std::make_unique<Job>();
+    run->job->headCap = proof::kMaxCommandOutput / 2;
+    ProofRun* raw = run.get();
+    run->job->done = [this, paneId, raw](State s, int exitCode) {
+        const std::shared_ptr<ProofRun> run = m_proofRuns.value(paneId);
+        if (run.get() != raw) return;
+        Job* job = run->job.release();
+        proof::Ran ran;
+        ran.state = stateName(s);
+        ran.exitCode = exitCode;
+        ran.durationMs = job->clock.elapsed();
+        ran.timeoutSeconds = run->timeoutSeconds;
+        // Capped first, so tidying never reads more than the card keeps.
+        ran.output = tidyOutput(proof::capOutput(job->head, job->tail, job->dropped).toUtf8(), 0);
+        job->deleteLater();
+        run->results << ran;
+        QTimer::singleShot(0, this, [this, paneId] { startProofCommand(paneId); });
+    };
+    QProcessEnvironment env = commandEnvironment();
+    env.insert(QStringLiteral("CORTLAND_PROOF"), QStringLiteral("1"));
+    run->job->start(run->launch, run->root, run->commands[index], env, run->timeoutSeconds);
+}
+
+void VerifyModel::endProofRun(const QString& paneId, const QString& why) {
+    const std::shared_ptr<ProofRun> run = m_proofRuns.take(paneId);
+    if (!run) return;
+    run->job.reset();
+    proofRunEnded(run->root);
+    while (run->results.size() < run->commands.size())
+        run->results << proof::Ran{QStringLiteral("error"), -1, 0, run->timeoutSeconds, {}, why};
+    if (run->done) run->done(run->results);
+}
+
+// --- a proof's screenshots ------------------------------------------------------------
+
+QString VerifyModel::siteRefusal(const QString& rootIn, bool* checking, proof::Config* approved) {
+    if (checking) *checking = false;
+    if (approved) *approved = {};
+    if (rootIn.isEmpty() || (m_env.isRemote && m_env.isRemote())) return {};
+    // The file as it is now: load() keeps a running check's settings as they
+    // started, and a pull meanwhile may have brought another serve.
+    Root& r = load(rootIn);
+    const QString fileRoot = repoFileRoot(r.root, r.repository);
+    const RepoFile file = readRepoFile(fileRoot);
+    if (!file.exists) return {};
+    if (!file.error.isEmpty()) return tr(".cortland/verify.toml: %1").arg(file.error);
+    if (file.proof.serve.isEmpty()) {
+        if (approved) *approved = file.proof;
+        return {};
+    }
+    const QString trust = trustFor(r, file, fileRoot);
+    if (trust == QLatin1String("checking")) {
+        if (checking) *checking = true;
+        return {};
+    }
+    if (trust != QLatin1String("trusted")) return proof::siteNotAllowedText();
+    if (approved) *approved = file.proof;
+    return {};
+}
+
+QString VerifyModel::checkTimedOutText() {
+    return tr("Cortland couldn't check this repository's settings in time");
+}
+
+void VerifyModel::whenChecked(const QString& key, const QString& root, std::function<void()> then,
+                              std::function<void(const QString& why)> timedOut) {
+    dropWait(key);
+    const quint64 generation = ++m_nextWait;
+    const qsizetype colon = key.indexOf(QLatin1Char(':'));
+    CheckWait wait;
+    wait.generation = generation;
+    wait.pane = key.mid(colon + 1);
+    wait.fail = std::move(timedOut);
+    wait.then = std::move(then);
+    m_checkWaits.insert(key, std::move(wait));
+    pollChecked(key, generation, root, m_checkWaitMs);
+}
+
+void VerifyModel::pollChecked(const QString& key, quint64 generation, const QString& root, int msLeft) {
+    const auto it = m_checkWaits.constFind(key);
+    if (it == m_checkWaits.cend() || it->generation != generation) return;  // replaced or dropped
+    bool checking = false;
+    siteRefusal(root, &checking);
+    if (!checking) {
+        const CheckWait wait = m_checkWaits.take(key);
+        if (wait.then) wait.then();
+        return;
+    }
+    if (msLeft <= 0) {
+        // The lookup goes on; a later proof or Try it waits for it again.
+        const CheckWait wait = m_checkWaits.take(key);
+        if (wait.fail) wait.fail(checkTimedOutText());
+        return;
+    }
+    const int step = std::min(200, msLeft);
+    QTimer::singleShot(step, this, [this, key, generation, root, msLeft, step] {
+        pollChecked(key, generation, root, msLeft - step);
+    });
+}
+
+void VerifyModel::dropWait(const QString& key, const QString& why) {
+    const auto it = m_checkWaits.find(key);
+    if (it == m_checkWaits.end()) return;
+    const CheckWait wait = std::move(*it);
+    m_checkWaits.erase(it);
+    if (!why.isEmpty() && wait.fail) wait.fail(why);
+}
+
+void VerifyModel::dropWaits(const QString& pane, const QString& why) {
+    QStringList keys;
+    for (auto it = m_checkWaits.cbegin(); it != m_checkWaits.cend(); ++it)
+        if (pane.isEmpty() || it->pane == pane) keys << it.key();
+    for (const QString& key : std::as_const(keys)) dropWait(key, why);
+}
+
+bool VerifyModel::serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
+                               proofsite::ServeOptions* out, QString* error) const {
+    auto fail = [error](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (config.serve.isEmpty())
+        return fail(tr("no [proof] serve in .cortland/verify.toml, so Cortland can't start the site"));
+    if (config.url.isEmpty())
+        return fail(tr("no [proof] url in .cortland/verify.toml, so Cortland doesn't know where the site answers"));
+    if (m_env.isRemote && m_env.isRemote())
+        return fail(tr("this window works on a remote host, and its files aren't here"));
+    if (root.isEmpty() || !QFileInfo(root).isDir()) return fail(tr("the agent's checkout isn't here"));
+    // Only for an agent still here: its sandbox decides how the site runs.
+    const QList<PaneInfo> panes = m_env.panes ? m_env.panes() : QList<PaneInfo>{};
+    if (std::none_of(panes.cbegin(), panes.cend(), [&](const PaneInfo& p) { return p.id == paneId; }))
+        return fail(tr("the agent's session has closed"));
+    Launch launch;
+    QString why;
+    if (!launchFor(paneId, root, &launch, &why)) return fail(why);
+    if (launch.sandboxArgs.contains(QStringLiteral("--unshare-net")))
+        return fail(tr("the agent's sandbox has no network, so a browser couldn't reach its site (allow_network)"));
+    out->program = launch.program;
+    out->args = launch.sandboxArgs.isEmpty()
+                    ? QStringList{QStringLiteral("-c"), config.serve}
+                    : sandboxedArgs(launch.sandboxArgs, launch.sandboxRoot, QDir::cleanPath(root), config.serve);
+    out->workDir = QDir::cleanPath(root);
+    out->env = commandEnvironment();
+    out->env.insert(QStringLiteral("CORTLAND_PROOF"), QStringLiteral("1"));
+    out->url = QUrl(config.url);
+    out->readyTimeoutSeconds = config.serveTimeout;
+    return true;
+}
+
+void VerifyModel::runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
+                                const proof::Config& callerConfig, ProofDone done) {
+    // A newer proof from the pane replaces what its last one was taking, or
+    // waiting to take.
+    const QString waitKey = QStringLiteral("shots:") + paneId;
+    dropWait(waitKey);
+    for (qsizetype i = m_shotRuns.size() - 1; i >= 0; --i)
+        if (m_shotRuns[i]->paneId == paneId) m_shotRuns.removeAt(i);
+    // Whichever way this goes, the queue moves on: the run just removed may
+    // have been the one going.
+    auto next = qScopeGuard([this] { startShots(); });
+    auto unable = [this, n = parts.size()](const ProofDone& done, const QString& why) {
+        QList<proof::Ran> out;
+        for (qsizetype i = 0; i < n; ++i) {
+            proof::Ran r;
+            r.state = QStringLiteral("error");
+            r.note = why;
+            out << r;
+        }
+        if (done) QTimer::singleShot(0, this, [done, out] { done(out); });
+    };
+    if (parts.isEmpty()) return unable(done, {});
+    // Only once its verify.toml may run: the checks' answer, for the file as
+    // it is now. What starts is that file's serve.
+    bool checking = false;
+    proof::Config config;
+    const QString refused = siteRefusal(root, &checking, &config);
+    if (checking) {
+        QPointer<VerifyModel> self(this);
+        whenChecked(
+            waitKey, root,
+            [self, paneId, root, parts, callerConfig, done] {
+                if (self) self->runProofShots(paneId, root, parts, callerConfig, done);
+            },
+            [unable, done](const QString& why) { unable(done, why); });
+        return;
+    }
+    if (!refused.isEmpty()) return unable(done, refused);
+    auto run = std::make_shared<ShotRun>();
+    QString why;
+    if (!serveOptions(paneId, root, config, &run->options.serve, &why)) return unable(done, why);
+    run->paneId = paneId;
+    run->options.browser = proofsite::findBrowser(run->options.serve.env);
+    const QString shots = proof::shotsDirectory();
+    proofsite::pruneShots(shots);
+    QString name = paneId;
+    name.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+    run->options.outDir =
+        QDir(shots).filePath(name.left(60) + QLatin1Char('-') + QString::number(QDateTime::currentMSecsSinceEpoch()));
+    run->parts = parts;
+    run->done = std::move(done);
+    m_shotRuns << run;
+}
+
+void VerifyModel::startShots() {
+    if (m_shotRuns.isEmpty() || m_shotRuns.first()->shoot) return;
+    const std::shared_ptr<ShotRun> run = m_shotRuns.first();
+    // Whatever a Cortland killed outright left behind goes first.
+    proofsite::sweepOrphans(run->options.serve.registry);
+    run->shoot = std::make_unique<proofsite::Shoot>();
+    ShotRun* raw = run.get();
+    connect(run->shoot.get(), &proofsite::Shoot::finished, this, [this, raw](const QList<proof::Ran>& results) {
+        if (m_shotRuns.isEmpty() || m_shotRuns.first().get() != raw) return;
+        const std::shared_ptr<ShotRun> run = m_shotRuns.takeFirst();
+        run->shoot.release()->deleteLater();
+        if (run->done) run->done(results);
+        QTimer::singleShot(0, this, [this] { startShots(); });
+    });
+    run->shoot->start(run->options, run->parts);
+}
+
+void VerifyModel::endShots(const QString& paneId, const QString& why) {
+    QList<std::shared_ptr<ShotRun>> ended;
+    for (qsizetype i = m_shotRuns.size() - 1; i >= 0; --i)
+        if (paneId.isEmpty() || m_shotRuns[i]->paneId == paneId) ended.prepend(m_shotRuns.takeAt(i));
+    for (const std::shared_ptr<ShotRun>& run : ended) {
+        run->shoot.reset();  // stops its server and browser now
+        QList<proof::Ran> out;
+        for (qsizetype i = 0; i < run->parts.size(); ++i) {
+            proof::Ran r;
+            r.state = QStringLiteral("error");
+            r.note = why;
+            out << r;
+        }
+        if (run->done) run->done(out);
+    }
+    if (!ended.isEmpty()) QTimer::singleShot(0, this, [this] { startShots(); });
+}
+
+bool VerifyModel::runningShots(const QString& paneId) const {
+    if (m_checkWaits.contains(QStringLiteral("shots:") + paneId)) return true;
+    return std::any_of(m_shotRuns.cbegin(), m_shotRuns.cend(),
+                       [&](const std::shared_ptr<ShotRun>& r) { return r->paneId == paneId; });
+}
+
+void VerifyModel::startProofSite(const QString& paneId, const QString& root, const proof::Config& callerConfig,
+                                 SiteDone done) {
+    if (proofsite::Server* site = m_sites.value(paneId); site && site->isReady()) {
+        const QString url = site->url().toString();
+        QTimer::singleShot(0, this, [done, url] { done(true, url, {}); });
+        return;
+    }
+    stopProofSite(paneId);
+    // Only once its verify.toml may run, and that file's serve.
+    bool checking = false;
+    proof::Config config;
+    QString why = siteRefusal(root, &checking, &config);
+    if (checking) {
+        QPointer<VerifyModel> self(this);
+        whenChecked(
+            QStringLiteral("site:") + paneId, root,
+            [self, paneId, root, callerConfig, done] {
+                if (self) self->startProofSite(paneId, root, callerConfig, done);
+            },
+            [this, done](const QString& why) { QTimer::singleShot(0, this, [done, why] { done(false, {}, why); }); });
+        return;
+    }
+    proofsite::ServeOptions options;
+    if (!why.isEmpty() || !serveOptions(paneId, root, config, &options, &why)) {
+        QTimer::singleShot(0, this, [done, why] { done(false, {}, why); });
+        return;
+    }
+    proofsite::sweepOrphans(options.registry);
+    auto* site = new proofsite::Server(this);
+    m_sites.insert(paneId, site);
+    const QString url = options.url.toString();
+    auto gone = [this, paneId, site] {
+        if (m_sites.value(paneId) == site) m_sites.remove(paneId);
+        site->deleteLater();
+    };
+    connect(site, &proofsite::Server::ready, this, [done, url] { done(true, url, {}); });
+    connect(site, &proofsite::Server::failed, this, [done, gone](const QString& why) {
+        gone();
+        done(false, {}, why);
+    });
+    connect(site, &proofsite::Server::ended, this, gone);
+    // It doesn't run for ever if nobody stops it.
+    QTimer::singleShot(2 * 60 * 60 * 1000, site, [this, paneId, site] {
+        if (m_sites.value(paneId) == site) stopProofSite(paneId);
+    });
+    site->start(options);
+}
+
+bool VerifyModel::stopProofSite(const QString& paneId) {
+    dropWait(QStringLiteral("site:") + paneId);  // not started yet: it won't be
+    const QPointer<proofsite::Server> site = m_sites.take(paneId);
+    if (!site) return false;
+    site->disconnect(this);
+    site->stop();
+    // Its group gets a moment to stop cleanly; deleting it kills what's left.
+    QTimer::singleShot(2000, site, &QObject::deleteLater);
+    return true;
+}
+
+bool VerifyModel::proofSiteRunning(const QString& paneId) const {
+    const QPointer<proofsite::Server> site = m_sites.value(paneId);
+    return site && !site.isNull();
 }
 
 void VerifyModel::complete(Root& r) {
@@ -1135,6 +1617,7 @@ void VerifyModel::complete(Root& r) {
     const QString tree = r.run ? r.run->tree : QString();
     const QList<Command> commands = r.run ? r.run->commands : QList<Command>{};
     r.run.reset();
+    checksEnded(r.root);
     r.ranSeq = seq;
     r.finishedMs = QDateTime::currentMSecsSinceEpoch();
     r.status = "done";
@@ -1364,6 +1847,10 @@ QVariantMap VerifyModel::paneStatus(const QString& paneId) const {
 
 void VerifyModel::paneClosed(const QString& paneId) {
     if (paneId.isEmpty()) return;
+    endProofRun(paneId, tr("its pane closed"));
+    dropWaits(paneId, tr("its pane closed"));
+    endShots(paneId, tr("its pane closed"));
+    stopProofSite(paneId);
     m_held.remove(paneId);
     m_autoRounds.remove(paneId);
     m_tries.remove(paneId);
@@ -1389,6 +1876,13 @@ void VerifyModel::paneClosed(const QString& paneId) {
 }
 
 void VerifyModel::stopAll(const QString& why) {
+    for (const QString& pane : m_proofRuns.keys()) endProofRun(pane, why);
+    dropWaits({}, why);
+    endShots({}, why);
+    for (const QString& pane : m_sites.keys()) {
+        // Killed now: the process is ending.
+        if (proofsite::Server* site = m_sites.take(pane)) delete site;
+    }
     for (Root* r : std::as_const(m_roots)) {
         cancel(*r);
         r->pendingTurn = false;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "daemonprotocol.h"
+#include "proof.h"
 #include "panenames.h"
 #include "streamscanner.h"
 #include "taskboard.h"
@@ -110,6 +111,8 @@ struct WindowAttachment {
     QStringList capabilities;
     // Leaves headless sessions' checks to cortlandd while it shows one.
     bool headlessChecks = false;
+    // Runs its panes' proof commands, where their checks run (proof_run).
+    bool proofRuns = false;
     // False between WindowAttach and its WindowAttachAck: the window reads the
     // ack as its first frame, so no StateEvent may reach it before then.
     bool acked = true;
@@ -373,6 +376,28 @@ private:
                                         bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
                                         const QString& worktreeBranch, QString* error);
     void reloadOpenTasksFromSessions();
+    // A proof that arrived (task_proof): stored on the worker or the pane,
+    // and its "command" parts started (VerifyModel::runProofCommands); the
+    // reply's {stored, task, commands, skipped, maxCommands}.
+    QJsonObject takeProof(const QString& caller, proof::Proof p);
+    // Their results, onto the caller's proof if it's still the one sent at `atMs`.
+    // `shots`: a screenshot parts' (applyShots), not commands'.
+    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
+    // Its commands wait for the checkout's checks, or start (proof::setWaiting).
+    void proofWaiting(const QString& caller, qint64 atMs, bool waiting);
+    // A pane a window shows has its checks run there, so its proof commands
+    // run there too, or they'd collide (VerifyModel keeps the two apart): the
+    // window it's forwarded to (proof_run), or null to run them here.
+    DaemonClient* proofWindow(const DaemonSession* s) const;
+    // A task loaded after cortlandd started: proof parts left running by the
+    // cortlandd before it never finish, so they're marked not run
+    // (proof::abandonRuns), unless this one is running them.
+    // True when it marked some, and the task file is to be written again.
+    bool abandonProofRuns(taskboard::Task& t);
+    // Proof (src/proof.h): looks at the files a task's worker changed, stores
+    // them on it, and, with `mayAsk`, asks it once for proof when it changed
+    // some and sent none.
+    void lookAtWorkerFiles(const QString& paneId, bool mayAsk);
     void handleWorktree(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                         const DaemonSession* callerSession);
     void handlePaneRead(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
@@ -540,6 +565,9 @@ private:
     QList<EvictedTask> m_evictedTasks;
     static constexpr int kMaxEvictedTasks = 64;
     QHash<QString, QString> m_parentOf;
+    // The last proof each pane that isn't a task's worker sent (proof::toJson);
+    // windows get it as a `proof` state event.
+    QHash<QString, QJsonObject> m_paneProofs;
     QHash<QString, QStringList> m_outbox;
     QSet<QString> m_flushing;
     QHash<QString, QList<QJsonObject>> m_childEvents;

@@ -955,10 +955,13 @@ ApplicationWindow {
                 }
             }
 
-            StackLayout {
-                id: stack
+            // The tabs, and over them the proof card while it shows.
+            Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+            StackLayout {
+                id: stack
+                anchors.fill: parent
 
                 Repeater {
                     id: grids
@@ -1059,6 +1062,13 @@ ApplicationWindow {
                         onPaneFinished: (paneId, userInitiated) => removePane(paneId, userInitiated)
                     }
                 }
+            }
+            ProofCardView {
+                id: proofCardView
+                anchors.fill: parent
+                visible: proofCard.shown
+                onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
+            }
             }
         }
     }
@@ -1498,6 +1508,14 @@ ApplicationWindow {
         onClosed: if (win.sidebarVisible && win.sidebarPanel === "agents") Qt.callLater(sidebar.focusPanel)
     }
     function showRisks(paneId, name) { riskDialog.show(paneId, name) }
+    // The proof card (ProofCardView) over the tabs: a "Proof ready" row or
+    // a proof line opens it. Its Merge it for a worktree is the Changes
+    // panel's Merge dialog.
+    function showProof(paneId) { proofCard.show(paneId); proofCardView.forceActiveFocus() }
+    Connections {
+        target: proofCard
+        function onMergeWorktree(path, branch) { sidebar.askMerge(path) }
+    }
 
     // An answer that couldn't be saved: said where it can't be missed.
     Connections {

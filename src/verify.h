@@ -1,5 +1,8 @@
 #pragma once
 
+#include "proof.h"
+#include "proofsite.h"
+
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QHash>
@@ -16,6 +19,7 @@
 #include <optional>
 
 class QProcess;
+class QProcessEnvironment;
 class QTimer;
 
 // Per-project checks: after an agent turn that changed files, Cortland runs
@@ -83,6 +87,10 @@ struct RepoFile {
     QString error;  // a parse error; nothing from the file is used then
     QVariantMap table;  // the [verify] table, or the top level
     Settings settings;
+    // `[proof]`: which changed files call for a full proof card (proof.h).
+    // Only what's shown depends on it, so it's read whether or not the file's
+    // commands were allowed to run.
+    proof::Config proof;
 };
 QString repoFilePath(const QString& root);
 RepoFile parseRepoFile(const QByteArray& content);
@@ -94,6 +102,9 @@ QString mainRepository(const QString& root);
 // The checkout whose verify.toml a root uses: its own, or the main checkout's
 // for a worktree without one (an ignored .cortland isn't in a new worktree).
 QString repoFileRoot(const QString& root, const QString& repository);
+// The `[proof]` settings a checkout uses: its verify.toml's, or the main
+// checkout's (repoFileRoot); empty when there's none or it doesn't parse.
+proof::Config proofConfig(const QString& root);
 
 // Where a repository's verify.toml content came from.
 //
@@ -245,6 +256,9 @@ public:
         // commands match the last run that passed reuses its results instead
         // of running anything. Unset: every run runs.
         std::function<QString(const QString& root)> fingerprint = {};
+        // Where a verify.toml came from (verify::provenance when unset).
+        // Called off the GUI thread. For tests.
+        std::function<verify::Provenance(const QString& fileRoot)> provenance = {};
     };
 
     explicit VerifyModel(QObject* parent = nullptr, const QString& trustPath = {});
@@ -329,8 +343,76 @@ public:
     QVariantMap savePane(const QString& paneId) const;
     void restorePane(const QString& paneId, const QVariantMap& saved);
 
+    // Commands from an agent's proof (proof.h: a "command" part's `run`),
+    // run as the checks run: in `root` through `sh -c`, with the checks'
+    // environment, in their own process group, in `paneId`'s sandbox when it
+    // is sandboxed (or another sandboxed pane works in that checkout), never
+    // outside it. One after another, each stopped after `timeoutSeconds`.
+    // They come from the agent, so they're treated like a fetched
+    // verify.toml's commands, but there's no question to ask: unsandboxed,
+    // the agent could run them itself; sandboxed, they run where it does.
+    // `done` gets one Ran per command (output capped by proof::capOutput);
+    // "error" ones, with `note` saying why, when they can't run here. A newer
+    // call for the same pane stops this one, and `done` isn't called for it;
+    // a pane closing or stopAll ends it with "error".
+    // A proof run and the checks never run at once in one checkout (they
+    // share its build output): a run that comes while that checkout's checks
+    // run waits, and starts when they finish (passed, failed or stopped);
+    // `waiting` gets true then, and false as its commands start. Checks that
+    // start while a run is going wait for it the same way. Other checkouts
+    // aren't held up.
+    using ProofDone = std::function<void(const QList<proof::Ran>& results)>;
+    using ProofWaiting = std::function<void(bool waiting)>;
+    void runProofCommands(const QString& paneId, const QString& root, const QStringList& commands,
+                          int timeoutSeconds, ProofDone done, ProofWaiting waiting = {});
+    // Running or waiting.
+    bool runningProof(const QString& paneId) const { return m_proofRuns.contains(paneId); }
+    bool proofWaiting(const QString& paneId) const;
+
+    // A proof's screenshot parts (proof.h: a "screenshot" part's `steps`),
+    // through proofsite::Shoot: the repository's `[proof] serve` starts in
+    // `root` as a proof command would (its sandbox, its environment, plus
+    // CORTLAND_PROOF=1), `[proof] url` is waited for, and a headless
+    // Chromium-family browser runs the steps. One pane's at a time (sites
+    // share a port): the rest wait their turn. `done` gets one Ran per part;
+    // "error" ones, with `note`, when there's no browser, the site doesn't
+    // start, or it can't run here. A newer call for the same pane replaces
+    // this one, and `done` isn't called for it; a pane closing or stopAll
+    // ends it with "error".
+    // The serve that starts, its url and serve_timeout are always the
+    // `[proof]` of the verify.toml whose answer was looked at (read when it
+    // was), never `config`'s: a file that changes on the way (a pull while
+    // the checks run) can't slip in a command nobody allowed. `config` only
+    // says what the caller read; it may be out of date.
+    void runProofShots(const QString& paneId, const QString& root, const QList<QList<proof::Step>>& parts,
+                       const proof::Config& config, ProofDone done);
+    // Running, waiting its turn, or waiting for the verify.toml's answer.
+    bool runningShots(const QString& paneId) const;
+
+    // Why `[proof] serve` can't start in `root` now: its verify.toml came
+    // from a remote and hasn't been allowed (or was declined), or doesn't
+    // parse; empty when it may (or there's no serve). It takes the checks'
+    // answer, as its commands do. `checking`, when given, is set while
+    // that's still being looked up (nothing is refused yet). The file is
+    // read as it is now, even while the checks run on what they started
+    // with. `approved`, when given, gets that file's `[proof]` (empty with
+    // no file), which is what may start when nothing is refused.
+    QString siteRefusal(const QString& root, bool* checking = nullptr, proof::Config* approved = nullptr);
+
+    // Try it, on the proof card: the site started the same way and left
+    // running for the person; `done` once `url` answers (ok, the URL) or
+    // it can't (the error). Stopped by stopProofSite, the pane closing,
+    // stopAll, or after two hours.
+    using SiteDone = std::function<void(bool ok, const QString& url, const QString& error)>;
+    void startProofSite(const QString& paneId, const QString& root, const proof::Config& config, SiteDone done);
+    // False when none ran for the pane.
+    bool stopProofSite(const QString& paneId);
+    bool proofSiteRunning(const QString& paneId) const;
+
     // For tests.
     bool isRunning(const QString& root) const;
+    // How long screenshots and Try it wait for a verify.toml's lookup.
+    void setCheckWaitMs(int ms) { m_checkWaitMs = ms; }
     int autoRounds(const QString& paneId) const { return m_autoRounds.value(paneId); }
 
     enum class Trigger { Turn, Manual, Control };
@@ -349,6 +431,52 @@ signals:
 
 private:
     struct Run;
+    class Job;
+    struct ProofRun;
+    // How code an agent wrote runs in a checkout: plain `sh`, or bwrap with
+    // a sandboxed pane's arguments.
+    struct Launch {
+        QString program;
+        QStringList sandboxArgs;
+        QString sandboxRoot;
+    };
+    // The turn's pane when it is sandboxed, else any sandboxed pane in this
+    // checkout; plain sh otherwise. False, with `error`, when it can't run.
+    bool launchFor(const QString& paneId, const QString& root, Launch* out, QString* error) const;
+    void startProofCommand(const QString& paneId);
+    // Whether `root`'s checks have a run (started or queued), or a proof run
+    // there is going (not waiting).
+    bool checksRunning(const QString& root) const;
+    bool proofRunGoing(const QString& root) const;
+    // After `root`'s checks or a proof run there ended: what waited for it
+    // starts, later in the event loop (a new run may start first).
+    void checksEnded(const QString& root);
+    void proofRunEnded(const QString& root);
+    struct ShotRun;
+    // How `[proof] serve` starts for a pane: false, with `error`, when it can't.
+    bool serveOptions(const QString& paneId, const QString& root, const proof::Config& config,
+                      proofsite::ServeOptions* out, QString* error) const;
+    void startShots();
+    // Runs `then` once root's verify.toml is no longer being looked up
+    // (provenance), or `timedOut` after m_checkWaitMs. One wait per `key`
+    // ("shots:<pane>", "site:<pane>"): a newer one drops the older, and so
+    // does dropWaits.
+    void whenChecked(const QString& key, const QString& root, std::function<void()> then,
+                     std::function<void(const QString& why)> timedOut);
+    void pollChecked(const QString& key, quint64 generation, const QString& root, int msLeft);
+    static QString checkTimedOutText();
+    // Drops a pending wait: with `why`, it's answered with that (as an
+    // error); without, quietly (it was replaced or stopped).
+    void dropWait(const QString& key, const QString& why = {});
+    // Every pending wait of a pane (every pane's when empty), answered with `why`.
+    void dropWaits(const QString& pane, const QString& why);
+    // Ends a pane's screenshots (every pane's when empty): "error" with `why`.
+    void endShots(const QString& paneId, const QString& why);
+    // Ends a pane's proof run: what hasn't run is "error" with `why`.
+    void endProofRun(const QString& paneId, const QString& why);
+    // What the commands run with ("KEY=VALUE" from the environment, or this
+    // process's), plus NO_COLOR and CORTLAND_VERIFY.
+    QProcessEnvironment commandEnvironment() const;
     struct Root {
         QString root;
         QString repository;
@@ -357,6 +485,7 @@ private:
         QString reason;
         QString fileHash;       // the verify.toml content the status is for
         QStringList fileCommands;  // for the prompt
+        QString fileServe;         // its [proof] serve, which needs the same answer as its commands
         bool fromFile = false;
         QString fileRoot;       // the checkout the verify.toml is in (repoFileRoot)
         QString remote;         // where a fetched file came from
@@ -403,6 +532,10 @@ private:
     };
 
     Root& load(const QString& root);
+    // What a verify.toml's answer is for this content: "trusted", "checking"
+    // (its provenance lookup is started if it isn't running), "untrusted"
+    // or "declined".
+    QString trustFor(Root& r, const verify::RepoFile& file, const QString& fileRoot);
     bool start(Root& r, const QString& paneId, Trigger trigger, QString* error = nullptr);
     void cancel(Root& r);
     void startNext(const QString& root);
@@ -436,6 +569,20 @@ private:
     Environment m_env;
     std::unique_ptr<verify::TrustStore> m_trust;
     QHash<QString, Root*> m_roots;
+    QHash<QString, std::shared_ptr<ProofRun>> m_proofRuns;  // by pane
+    QList<std::shared_ptr<ShotRun>> m_shotRuns;  // in turn; the first may be running
+    QHash<QString, QPointer<proofsite::Server>> m_sites;  // Try it, by pane
+    // Screenshots and Try it waiting for a verify.toml's lookup, by
+    // whenChecked's key: its generation, and how to answer it if it's dropped.
+    struct CheckWait {
+        quint64 generation = 0;
+        QString pane;
+        std::function<void()> then;
+        std::function<void(const QString& why)> fail;
+    };
+    QHash<QString, CheckWait> m_checkWaits;
+    quint64 m_nextWait = 0;
+    int m_checkWaitMs = 30000;
     QHash<QString, QString> m_held;    // roots with checks to run, by the pane they wait for
     QHash<QString, int> m_autoRounds;  // consecutive automatic sends per pane
     quint64 m_nextRunId = 0;

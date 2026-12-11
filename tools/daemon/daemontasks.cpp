@@ -1,5 +1,8 @@
 #include "daemonserver.h"
 
+#include "proof.h"
+#include "turnsnapshots.h"
+
 #include "agentmail.h"
 #include "agentstate.h"
 #include "config.h"
@@ -273,10 +276,195 @@ void DaemonServer::forgetPaneTaskState(const QString& paneId) {
     }
     m_childEvents.remove(paneId);
     m_outbox.remove(paneId);  // mail held for a pane that is gone
+    m_paneProofs.remove(paneId);
     for (const taskboard::Task& t : std::as_const(m_tasks)) {
         if (t.done && t.workerForPane(paneId)) scheduleTaskEviction(t.id);
     }
     if (changed) pushTaskChange(nullptr);
+}
+
+void DaemonServer::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
+    const DaemonSession* s = findSessionByPaneId(paneId);
+    if (!s || s->exited) return;
+    QString root = s->repoRoot();
+    if (s->isSandboxed()) {
+        // git runs out here: only on a repository whose config the sandbox
+        // can't write, and only on its own workspace (as for turn snapshots).
+        if (s->sandboxRoot().isEmpty() || !s->sandboxGitConfigProtected()) return;
+        root = s->sandboxRoot();
+    }
+    if (root.isEmpty()) return;
+    inBackground(
+        this, [root, paneId] { return turns::paneChangedFiles(turns::SnapshotService(), root, paneId); },
+        [this, paneId, mayAsk](const git::Result<QStringList>& files) {
+            taskboard::Worker* w = nullptr;
+            taskboard::Task* t = taskOfWorker(paneId, &w);
+            if (!t || !files.ok()) return;
+            w->changed = *files;
+            w->changedKnown = true;
+            const DaemonSession* s = findSessionByPaneId(paneId);
+            // Asked once, never twice; after that the inbox line stands in.
+            if (mayAsk && !w->changed.isEmpty() && w->proof.isEmpty() && !w->proofAsked && s && !s->exited) {
+                w->proofAsked = true;
+                deliverMail(paneId, agentmail::wrap(QString(), proof::askText(),
+                                                    {{QStringLiteral("kind"), QStringLiteral("proof")}}));
+                logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
+                          QStringLiteral("Asked once for proof (cortland-ctl proof)."));
+                return;
+            }
+            markTaskDirty(*t);
+        });
+}
+
+QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
+    // Its commands run in the agent's own checkout, as its checks do.
+    const DaemonSession* s = findSessionByPaneId(caller);
+    const QString root = !s ? QString() : !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+    const proof::Config config = root.isEmpty() ? proof::Config{} : verify::proofConfig(root);
+    const QStringList commands = proof::prepareCommands(&p, config);
+    QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
+    if (!p.site.isEmpty()) {
+        // serve runs only once its verify.toml may, as the checks decide.
+        initChecks();
+        if (const QString why = m_verify->siteRefusal(root); !why.isEmpty()) {
+            proof::refuseShots(&p, why);
+            shots.clear();
+        }
+    }
+    QJsonObject result{{QStringLiteral("stored"), true}};
+    if (!commands.isEmpty()) result[QStringLiteral("commands")] = int(commands.size());
+    if (const int skipped = proof::skippedCommands(p); skipped > 0) {
+        result[QStringLiteral("skipped")] = skipped;
+        result[QStringLiteral("maxCommands")] = config.maxCommands;
+    }
+    if (!shots.isEmpty()) result[QStringLiteral("screenshots")] = int(shots.size());
+    for (const proof::Part& part : std::as_const(p.parts))
+        if (proof::shoots(part) && part.ran.state == QLatin1String("error")) {
+            result[QStringLiteral("screenshotsNote")] = part.ran.note;
+            break;
+        }
+    taskboard::Worker* w = nullptr;
+    if (taskboard::Task* t = taskOfWorker(caller, &w)) {
+        w->proof = proof::toJson(p);
+        logToTask(*t, taskboard::label(*w), QString(), QStringLiteral("proof"), proof::cardText(p));
+        // Once it has reported, what it changed is looked at again.
+        if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
+        result[QStringLiteral("task")] = t->id;
+    } else {
+        m_paneProofs.insert(caller, proof::toJson(p));
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), caller},
+                        {QStringLiteral("proof"), m_paneProofs.value(caller)}});
+    }
+    const qint64 at = p.at.toMSecsSinceEpoch();
+    if (!commands.isEmpty()) initChecks();
+    if (DaemonClient* window = commands.isEmpty() ? nullptr : proofWindow(s)) {
+        // Results come back as the answer; a window that goes first leaves
+        // them not run, so nothing stays "running".
+        const QJsonObject run{{QStringLiteral("action"), QStringLiteral("proof_run")},
+                              {QStringLiteral("pane_id"), caller},
+                              {QStringLiteral("commands"), QJsonArray::fromStringList(commands)},
+                              {QStringLiteral("timeout"), config.commandTimeout},
+                              {QStringLiteral("atMs"), at}};
+        const qsizetype n = commands.size();
+        forwardToWindow(
+            nullptr, run, caller,
+            [this, guard = QPointer<DaemonServer>(this), caller, at, n](const QJsonObject& resp) {
+                if (!guard) return;
+                QList<proof::Ran> results;
+                if (resp.value(QStringLiteral("ok")).toBool())
+                    for (const QJsonValue& v :
+                         resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("results")).toArray())
+                        results << proof::ranFromJson(v.toObject());
+                if (results.size() != n) {
+                    results.clear();
+                    for (qsizetype i = 0; i < n; ++i)
+                        results << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, proof::windowGoneText()};
+                }
+                proofRan(caller, at, results);
+            },
+            window);
+    } else if (!commands.isEmpty()) {
+        m_verify->runProofCommands(
+            caller, root, commands, config.commandTimeout,
+            [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
+                if (guard) proofRan(caller, at, results);
+            },
+            [this, guard = QPointer<DaemonServer>(this), caller, at](bool waiting) {
+                if (guard) proofWaiting(caller, at, waiting);
+            });
+    }
+    if (!shots.isEmpty()) {
+        initChecks();
+        m_verify->runProofShots(caller, root, shots, config,
+                                [this, guard = QPointer<DaemonServer>(this), caller, at](const QList<proof::Ran>& results) {
+                                    if (guard) proofRan(caller, at, results, true);
+                                });
+    }
+    return result;
+}
+
+void DaemonServer::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    // A newer proof, or none any more: these results are for nothing shown.
+    if (!stored || qint64(stored->value(QStringLiteral("atMs")).toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    if (shots) proof::applyShots(&p, results);
+    else proof::applyRan(&p, results);
+    *stored = proof::toJson(p);
+    if (t) {
+        logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
+                  shots ? proof::shotLog(p) : proof::ranLog(p));
+        return;
+    }
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                    {QStringLiteral("paneId"), caller},
+                    {QStringLiteral("proof"), *stored}});
+}
+
+void DaemonServer::proofWaiting(const QString& caller, qint64 atMs, bool waiting) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    if (!stored || qint64(stored->value(QStringLiteral("atMs")).toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    if (!proof::setWaiting(&p, waiting)) return;
+    *stored = proof::toJson(p);
+    if (t) {
+        markTaskDirty(*t);
+        return;
+    }
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                    {QStringLiteral("paneId"), caller},
+                    {QStringLiteral("proof"), *stored}});
+}
+
+DaemonClient* DaemonServer::proofWindow(const DaemonSession* s) const {
+    if (!s || s->exited || ownsChecks(s)) return nullptr;
+    DaemonClient* client = windowForSession(s, false);
+    if (!client) return nullptr;
+    for (const WindowAttachment& w : m_windows)
+        if (w.client == client) return !w.remote && w.proofRuns ? client : nullptr;
+    return nullptr;
+}
+
+bool DaemonServer::abandonProofRuns(taskboard::Task& t) {
+    bool changed = false;
+    for (taskboard::Worker& w : t.workers) {
+        if (w.proof.isEmpty()) continue;
+        if (m_verify && !w.paneId.isEmpty() && m_verify->runningProof(w.paneId)) continue;
+        proof::Proof p = proof::stored(w.proof);
+        if (!proof::abandonRuns(&p)) continue;
+        w.proof = proof::toJson(p);
+        changed = true;
+    }
+    if (changed) {
+        m_dirtyTasks.insert(t.id);
+        if (!m_taskSaveTimer.isActive()) m_taskSaveTimer.start();
+    }
+    return changed;
 }
 
 void DaemonServer::logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
@@ -612,6 +800,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         logToTask(*t, taskboard::label(*w), QStringLiteral("lead"), kind, text);
         workerEvent(caller, {{QStringLiteral("type"), kind}});
+        if (!ask) lookAtWorkerFiles(caller, true);
         // Reported after its turn ended (from a background process): nothing
         // else starts the checks that waited for it.
         if (DaemonSession* s = findSessionByPaneId(caller);
@@ -625,6 +814,49 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                 QStringLiteral("No agent is running in the lead's pane: the message is queued until one is");
         }
         conn->reply(ipcOk(result));
+        return;
+    }
+
+    if (action == QLatin1String("task_proof")) {
+        proof::Proof p;
+        QString error;
+        if (!proof::fromJson(r.value(QStringLiteral("proof")).toObject(), &p, &error)) {
+            conn->reply(ipcFail(error));
+            return;
+        }
+        if (caller.isEmpty()) {
+            conn->reply(ipcFail(QStringLiteral("proof works only from a pane Cortland runs")));
+            return;
+        }
+        conn->reply(ipcOk(takeProof(caller, std::move(p))));
+        return;
+    }
+
+    // Try it, from the proof card: the agent's site, started as its
+    // screenshots are, left running until the card stops it (`stop`).
+    if (action == QLatin1String("task_proof_try")) {
+        if (conn->restricted()) {
+            conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: %1").arg(action)));
+            return;
+        }
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        if (!s || s->exited) {
+            conn->reply(ipcFail(QStringLiteral("No such pane: the agent's session has closed")));
+            return;
+        }
+        const QString root = !s->repoRoot().isEmpty() ? s->repoRoot() : s->currentCwd();
+        initChecks();
+        if (r.value(QStringLiteral("stop")).toBool()) {
+            m_verify->stopProofSite(paneId);
+            conn->reply(ipcOk({{QStringLiteral("stopped"), true}}));
+            return;
+        }
+        QPointer<IpcConnection> c(conn);
+        m_verify->startProofSite(paneId, root, verify::proofConfig(root),
+                                 [c](bool ok, const QString& url, const QString& error) {
+                                     if (!c || c->closed()) return;
+                                     c->reply(ok ? ipcOk({{QStringLiteral("url"), url}}) : ipcFail(error));
+                                 });
         return;
     }
 
@@ -1533,8 +1765,10 @@ void DaemonServer::applyHandoffState(const QJsonObject& state, bool onlyIfEmpty)
     const bool loadTasks = !onlyIfEmpty || m_tasks.isEmpty();
     if (loadTasks && state.value(QStringLiteral("tasks")).isArray()) {
         for (const QJsonValue& v : state.value(QStringLiteral("tasks")).toArray()) {
-            const taskboard::Task t = taskboard::fromJson(v.toObject());
-            if (!t.id.isEmpty()) m_tasks.insert(t.id, t);
+            taskboard::Task t = taskboard::fromJson(v.toObject());
+            if (t.id.isEmpty()) continue;
+            abandonProofRuns(t);
+            m_tasks.insert(t.id, t);
         }
     }
     if ((!onlyIfEmpty || m_parentOf.isEmpty()) && state.value(QStringLiteral("parentOf")).isObject()) {
@@ -1649,7 +1883,9 @@ void DaemonServer::reloadOpenTasksFromSessions() {
                                .arg(t.id, dir));
                 continue;
             }
-            m_tasks.insert(t.id, t);
+            taskboard::Task loaded = t;
+            abandonProofRuns(loaded);
+            m_tasks.insert(t.id, loaded);
             for (const taskboard::Worker& w : t.workers) {
                 if (!w.paneId.isEmpty() && !t.leadPane.isEmpty()) m_parentOf.insert(w.paneId, t.leadPane);
             }

@@ -50,6 +50,8 @@
 #include "changesselection.h"
 #include "github.h"
 #include "verify.h"
+#include "proofcard.h"
+#include "gitbranch.h"
 #include "riskcenter.h"
 #include "sandbox.h"
 #include "handoffcoordinator.h"
@@ -657,8 +659,27 @@ int main(int argc, char* argv[]) {
             automation.applyDaemonStateEvent(ev);
         });
         QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &riskCenter, &RiskCenter::disconnected);
+        // The proof_run going belong to the connection that sent them: after a
+        // reconnect cortlandd's request ids can start again from 1. A dropped
+        // connection that comes back only emits reattached (before it reads a
+        // frame); one that doesn't, disconnected.
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &automation,
+                         [&] { automation.dropProofForwards(); });
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation,
+                         [&] { automation.dropProofForwards(); });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                             // cortlandd's: a pane's proof commands, run here where
+                             // its checks run so the two take turns (VerifyModel).
+                             if (automation.forwardedProofRun(
+                                     reqId, restricted, peerPid, req,
+                                     [&daemonControl](int id, const QJsonObject& resp) {
+                                         daemonControl.sendForwardResponse(id, resp);
+                                     },
+                                     [&daemonControl](const QJsonObject& update) {
+                                         daemonControl.sendWindowUpdate(update);
+                                     }))
+                                 return;
                              auto* conn = new IpcConnection(
                                  [&daemonControl, reqId](const QJsonObject& resp) {
                                      daemonControl.sendForwardResponse(reqId, resp);
@@ -734,6 +755,8 @@ int main(int argc, char* argv[]) {
     // Turn snapshots: each pane's working tree as its agent starts a turn,
     // for the changes pane's This turn / This session scopes and Rewind.
     TurnCoordinator turnCoordinator;
+    automation.setTurnFiles([&turnCoordinator](const QString& paneId) { return turnCoordinator.turnFiles(paneId); });
+    QObject::connect(&turnCoordinator, &TurnCoordinator::changedFilesChanged, &automation, &Automation::agentRowsChanged);
     automation.setDaemonRunsChecks([&daemonControl] {
         return daemonControl.isAttached() && daemonControl.hasCapability(QStringLiteral("headless_checks"));
     });
@@ -921,6 +944,28 @@ int main(int argc, char* argv[]) {
                                                std::function<void(const QVariantMap&)> done) {
         verifyModel.runForPane(paneId, wait, std::move(done));
     });
+    // A proof's "command" parts run as the checks do (proof.h).
+    automation.setProofRunner([&verifyModel](const QString& paneId, const QString& root, const QStringList& commands,
+                                             int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
+                                             std::function<void(bool)> waiting) {
+        verifyModel.runProofCommands(paneId, root, commands, timeoutSeconds, std::move(done), std::move(waiting));
+    });
+    // Its "screenshot" parts, and Try it's site (proofsite.h).
+    automation.setShotRunner([&verifyModel](const QString& paneId, const QString& root,
+                                            const QList<QList<proof::Step>>& parts, const proof::Config& config,
+                                            std::function<void(const QList<proof::Ran>&)> done) {
+        verifyModel.runProofShots(paneId, root, parts, config, std::move(done));
+    });
+    automation.setSiteRunner([&verifyModel](const QString& paneId, const QString& root, const proof::Config& config,
+                                            bool stop, std::function<void(bool, const QString&, const QString&)> done) {
+        if (stop) {
+            verifyModel.stopProofSite(paneId);
+            done(true, {}, {});
+            return;
+        }
+        verifyModel.startProofSite(paneId, root, config, std::move(done));
+    });
+    automation.setSiteRefusal([&verifyModel](const QString& root) { return verifyModel.siteRefusal(root); });
     qmlRegisterUncreatableType<Theme>("Cortland", 1, 0, "Theme", "Theme is provided by the app");
 
     QVariantMap launch;
@@ -1062,9 +1107,56 @@ int main(int argc, char* argv[]) {
     // Search follows the tree's root: the repository, or the folder outside one.
     QObject::connect(&fileTree, &FileTreeModel::rootChanged, &searchModel,
                      [&] { searchModel.setDirectory(fileTree.root()); });
+    // The proof card (proofcard.h): a "Proof ready" row, or a proof line,
+    // opens it in the main area. Declared before the engine so it outlives
+    // every binding that reads it.
+    ProofCard proofCard;
+    proofCard.setEnvironment({
+        [&automation](const QString& paneId) {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == paneId) return v.toMap();
+            return QVariantMap();
+        },
+        [&verifyModel](const QString& paneId, const QVariantMap& row) {
+            proofcard::Checks c;
+            c.state = row.value("checks").toString();
+            if (c.state.isEmpty()) c.state = verifyModel.paneChecks().value(paneId).toString();
+            const QString root = row.value("proofRoot").toString();
+            if (!root.isEmpty()) {
+                const QVariantMap vs = verifyModel.stateFor(root);
+                if (vs.value("pane").toString() == paneId && vs.value("status").toString() == "done") {
+                    c.passed = vs.value("passed").toInt();
+                    c.failed = vs.value("failed").toInt();
+                    c.total = int(vs.value("checks").toList().size());
+                }
+            }
+            return c;
+        },
+        [](const QString& directory, bool* linked, QString* branch) {
+            const git::HeadInfo h = git::headAt(directory);
+            *linked = h.linkedWorktree && h.root == QDir::cleanPath(directory);
+            *branch = h.branch;
+        },
+        [&automation](const QString& paneId, const QString& text) { return automation.sendToAgent(paneId, text); },
+        [&proofCard](const QJsonObject& request, ProofCard::Reply reply) {
+            // Try it waits for the site to answer ([proof] serve_timeout, at most 600 s).
+            const bool site = request.value("action").toString() == "task_proof_try" && !request.value("stop").toBool();
+            controlRequest(Automation::socketPath(), request, &proofCard, reply, site ? 620000 : 15000);
+        },
+        [](const QJsonObject& request) { controlRequestNow(Automation::socketPath(), request); },
+        [](const QUrl& url) { QDesktopServices::openUrl(url); },
+    });
+    // Try it's site doesn't outlive the window.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &proofCard, &ProofCard::stopTryNow);
+    QObject::connect(&automation, &Automation::agentRowsChanged, &proofCard, &ProofCard::refresh);
+    QObject::connect(&verifyModel, &VerifyModel::changed, &proofCard, &ProofCard::refresh);
+    QObject::connect(&worktreeModel, &WorktreeModel::mergeSucceeded, &proofCard,
+                     [&proofCard](const QString&, const QString& path) { proofCard.worktreeMerged(path); });
+
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
+    engine.rootContext()->setContextProperty("proofCard", &proofCard);
     engine.rootContext()->setContextProperty("appTheme", &theme);
     engine.rootContext()->setContextProperty("config", &config);
     engine.rootContext()->setContextProperty("paneLayout", &paneLayout);

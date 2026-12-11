@@ -40,6 +40,7 @@ Rectangle {
     function openAgent(row, keep) {
         if (!row || !row.paneId) return
         list.selectedPane = row.paneId
+        proofCard.close()
         if (row.headless) {
             if (keep) win.openHeadlessSession(row.paneId)
             else win.showAgentView(row.paneId)
@@ -389,6 +390,67 @@ Rectangle {
                     font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
                     font.italic: true
                     elide: Text.ElideRight
+                }
+                // Proof (proof.h): a line ("Fixed RSS dates · checks passed"),
+                // or, when Cortland calls for a card, "Proof ready" with the
+                // summary and each part as plain text. Either opens the proof
+                // card (ProofCardView) in the main area.
+                Text {
+                    objectName: "proofLine"
+                    visible: rowItem.row.proofLevel === "line"
+                    width: parent.width
+                    text: rowItem.row.proofLine || ""
+                    textFormat: Text.PlainText
+                    color: proofLineHover.hovered ? appTheme.accent : appTheme.subtext0
+                    font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                    font.underline: proofLineHover.hovered
+                    elide: Text.ElideRight
+                    HoverHandler { id: proofLineHover; cursorShape: Qt.PointingHandCursor }
+                    // Takes the tap, so the row's own handler doesn't fire too.
+                    TapHandler {
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: {
+                            list.selectedPane = rowItem.paneId
+                            win.showProof(rowItem.paneId)
+                        }
+                    }
+                }
+                Column {
+                    objectName: "proofCard"
+                    visible: rowItem.row.proofLevel === "card"
+                    width: parent.width
+                    spacing: 1
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    TapHandler {
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onTapped: {
+                            list.selectedPane = rowItem.paneId
+                            win.showProof(rowItem.paneId)
+                        }
+                    }
+                    Text {
+                        width: parent.width
+                        text: rowItem.row.proofTitle || ""
+                        textFormat: Text.PlainText
+                        color: appTheme.accent
+                        font.bold: true
+                        font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                        elide: Text.ElideRight
+                        HoverHandler { id: proofHover }
+                        ToolTip.visible: proofHover.hovered && (rowItem.row.proofWhy || "").length > 0
+                        ToolTip.delay: 600
+                        ToolTip.text: rowItem.row.proofWhy || ""
+                    }
+                    Text {
+                        width: parent.width
+                        text: rowItem.row.proofText || ""
+                        textFormat: Text.PlainText
+                        color: appTheme.subtext0
+                        font.pixelSize: Math.round((rowItem.nested ? 10 : 11) * config.sidebarTextScale)
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 12
+                        elide: Text.ElideRight
+                    }
                 }
                 // "N files changed" by its agent this turn: opens the turn.
                 // Not on a compact worker row.

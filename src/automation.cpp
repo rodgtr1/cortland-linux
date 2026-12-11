@@ -1,4 +1,6 @@
 #include "automation.h"
+#include "verify.h"
+#include "turnsnapshots.h"
 
 #include <QQuickWindow>
 
@@ -232,6 +234,7 @@ void Automation::registerPane(TerminalView* view) {
         m_lastAgentEvent.remove(id);
         m_failedAt.remove(id);
         m_lastExit.remove(id);
+        m_paneProofs.remove(id);
         emit agentRowsChanged();
     });
     connect(view, &TerminalView::tabIdChanged, this, &Automation::agentRowsChanged);
@@ -646,6 +649,226 @@ QVariantList Automation::agentTabs() const {
 
 // --- the Agents inbox -------------------------------------------------------------------
 
+void Automation::lookAtWorkerFiles(const QString& paneId, bool mayAsk) {
+    TerminalView* v = pane(paneId);
+    // git isn't run for a sandboxed pane here (cortlandd checks its config is safe).
+    if (!v || !v->running() || v->sandboxed() || v->repoRoot().isEmpty()) return;
+    const QString root = v->repoRoot();
+    inBackground(
+        this, [root, paneId] { return turns::paneChangedFiles(turns::SnapshotService(), root, paneId); },
+        [this, paneId, mayAsk](const git::Result<QStringList>& files) {
+            taskboard::Worker* w = nullptr;
+            taskboard::Task* t = taskOfWorker(paneId, &w);
+            if (!t || !files.ok()) return;
+            w->changed = *files;
+            w->changedKnown = true;
+            // Asked once, never twice; after that the inbox line stands in.
+            if (mayAsk && !w->changed.isEmpty() && w->proof.isEmpty() && !w->proofAsked && pane(paneId)) {
+                w->proofAsked = true;
+                deliver(paneId, agentmail::wrap(QString(), proof::askText(), {{"kind", "proof"}}));
+                logToTask(*t, "Cortland", taskboard::label(*w), "note", "Asked once for proof (cortland-ctl proof).");
+            } else {
+                saveTask(*t);
+            }
+            emit agentRowsChanged();
+        });
+}
+
+QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
+    // Its commands run in the agent's own checkout, as its checks do.
+    const TerminalView* v = pane(caller);
+    const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+    const proof::Config config = proofConfig(root);
+    const QStringList commands = proof::prepareCommands(&p, config);
+    QList<QList<proof::Step>> shots = proof::prepareShots(&p, config);
+    // serve runs only once its verify.toml may, as the checks decide.
+    if (!p.site.isEmpty() && m_siteRefusal)
+        if (const QString why = m_siteRefusal(root); !why.isEmpty()) {
+            proof::refuseShots(&p, why);
+            shots.clear();
+        }
+    QJsonObject result{{"stored", true}};
+    if (!commands.isEmpty()) result["commands"] = int(commands.size());
+    if (const int skipped = proof::skippedCommands(p); skipped > 0) {
+        result["skipped"] = skipped;
+        result["maxCommands"] = config.maxCommands;
+    }
+    if (!shots.isEmpty()) result["screenshots"] = int(shots.size());
+    for (const proof::Part& part : std::as_const(p.parts))
+        if (proof::shoots(part) && part.ran.state == "error") {
+            result["screenshotsNote"] = part.ran.note;
+            break;
+        }
+    taskboard::Worker* w = nullptr;
+    if (taskboard::Task* t = taskOfWorker(caller, &w)) {
+        w->proof = proof::toJson(p);
+        logToTask(*t, taskboard::label(*w), QString(), "proof", proof::cardText(p));
+        if (!taskboard::atWork(*w) || w->changedKnown) lookAtWorkerFiles(caller, false);
+        result["task"] = t->id;
+    } else {
+        m_paneProofs.insert(caller, proof::toJson(p));
+        emit agentRowsChanged();
+    }
+    const qint64 at = p.at.toMSecsSinceEpoch();
+    auto unable = [this](qsizetype n, std::function<void(const QList<proof::Ran>&)> done) {
+        QList<proof::Ran> none;
+        for (qsizetype i = 0; i < n; ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+        QTimer::singleShot(0, this, [done, none] { done(none); });
+    };
+    if (!commands.isEmpty()) {
+        auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
+            if (guard) proofRan(caller, at, results);
+        };
+        auto waiting = [this, guard = QPointer<Automation>(this), caller, at](bool waiting) {
+            if (guard) proofWaiting(caller, at, waiting);
+        };
+        if (m_runProof) m_runProof(caller, root, commands, config.commandTimeout, done, waiting);
+        else unable(commands.size(), done);
+    }
+    if (!shots.isEmpty()) {
+        auto done = [this, guard = QPointer<Automation>(this), caller, at](const QList<proof::Ran>& results) {
+            if (guard) proofRan(caller, at, results, true);
+        };
+        if (m_runShots) m_runShots(caller, root, shots, config, done);
+        else unable(shots.size(), done);
+    }
+    return result;
+}
+
+void Automation::proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    // A newer proof, or none any more: these results are for nothing shown.
+    if (!stored || qint64(stored->value("atMs").toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    if (shots) proof::applyShots(&p, results);
+    else proof::applyRan(&p, results);
+    *stored = proof::toJson(p);
+    if (t) logToTask(*t, "Cortland", taskboard::label(*w), "note", shots ? proof::shotLog(p) : proof::ranLog(p));
+    emit agentRowsChanged();
+}
+
+void Automation::runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
+                              std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting) {
+    const TerminalView* v = pane(paneId);
+    const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+    if (m_runProof && !commands.isEmpty()) return m_runProof(paneId, root, commands, timeoutSeconds, done, waiting);
+    QList<proof::Ran> none;
+    for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+    QTimer::singleShot(0, this, [done, none] { done(none); });
+}
+
+bool Automation::forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                                   std::function<void(int, const QJsonObject&)> answer,
+                                   std::function<void(const QJsonObject&)> waiting) {
+    if (req.value(QStringLiteral("action")).toString() != QLatin1String("proof_run")) return false;
+    // Only cortlandd's own: a client's request it forwarded carries the
+    // client's restriction or pid.
+    if (restricted || peerPid != 0) {
+        answer(reqId, {{QStringLiteral("ok"), false},
+                       {QStringLiteral("error"), QStringLiteral("proof_run comes only from cortlandd")}});
+        return true;
+    }
+    const QString paneId = req.value(QStringLiteral("pane_id")).toString();
+    const qint64 atMs = qint64(req.value(QStringLiteral("atMs")).toInteger(0));
+    QStringList commands;
+    for (const QJsonValue& v : req.value(QStringLiteral("commands")).toArray()) commands << v.toString();
+    // A newer proof from the pane replaces the run, which then never answers.
+    if (const auto it = m_proofForwards.constFind(paneId); it != m_proofForwards.cend())
+        answer(it.value(), {{QStringLiteral("ok"), false},
+                            {QStringLiteral("error"), QStringLiteral("A newer proof replaced it")}});
+    m_proofForwards.insert(paneId, reqId);
+    // A run from before dropProofForwards doesn't answer: on the new
+    // connection its id is someone else's.
+    const quint64 connection = m_proofConnection;
+    runPaneProof(
+        paneId, commands, req.value(QStringLiteral("timeout")).toInt(),
+        [this, guard = QPointer<Automation>(this), answer, paneId, reqId, connection](const QList<proof::Ran>& results) {
+            // One replaced by a newer proof has had its answer.
+            if (!guard || m_proofConnection != connection || m_proofForwards.value(paneId, -1) != reqId) return;
+            m_proofForwards.remove(paneId);
+            QJsonArray out;
+            for (const proof::Ran& r : results) out << proof::ranToJson(r);
+            answer(reqId, {{QStringLiteral("ok"), true},
+                           {QStringLiteral("result"), QJsonObject{{QStringLiteral("results"), out}}}});
+        },
+        [waiting, paneId, atMs](bool on) {
+            waiting({{QStringLiteral("kind"), QStringLiteral("proof_waiting")},
+                     {QStringLiteral("paneId"), paneId},
+                     {QStringLiteral("atMs"), atMs},
+                     {QStringLiteral("waiting"), on}});
+        });
+    return true;
+}
+
+void Automation::proofWaiting(const QString& caller, qint64 atMs, bool waiting) {
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(caller, &w);
+    QJsonObject* stored = t ? &w->proof : m_paneProofs.contains(caller) ? &m_paneProofs[caller] : nullptr;
+    if (!stored || qint64(stored->value("atMs").toInteger(0)) != atMs) return;
+    proof::Proof p = proof::stored(*stored);
+    if (!proof::setWaiting(&p, waiting)) return;
+    *stored = proof::toJson(p);
+    if (t) saveTask(*t);
+    emit agentRowsChanged();
+}
+
+proof::Config Automation::proofConfig(const QString& root) const {
+    if (root.isEmpty()) return {};
+    const QFileInfo file(verify::repoFilePath(verify::repoFileRoot(root, verify::mainRepository(root))));
+    const qint64 stamp = file.exists() ? file.lastModified().toMSecsSinceEpoch() : -1;
+    if (const auto it = m_proofConfigs.constFind(root); it != m_proofConfigs.cend() && it->first == stamp)
+        return it->second;
+    const proof::Config config = stamp < 0 ? proof::Config{} : verify::proofConfig(root);
+    m_proofConfigs.insert(root, {stamp, config});
+    return config;
+}
+
+void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const taskboard::Worker* w,
+                          const QString& root, const QVariantMap& risk, const QString& checksText) const {
+    proof::Proof sent;
+    QString report;
+    proof::Signals sig;
+    if (w && task) {
+        // A worker's part is finished once it has reported.
+        if (taskboard::atWork(*w) || !w->changedKnown) return;
+        sent = proof::stored(w->proof);
+        sig.changed = w->changed;
+        sig.requestAsks = proof::asksForProof(task->request) || proof::asksForProof(w->part);
+        const QString label = taskboard::label(*w);
+        for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
+            if (it->from == label && it->kind == "report") {
+                report = it->text;
+                break;
+            }
+    } else {
+        // Any other pane: only what it sent, once its turn is over.
+        const QString paneId = row.value("paneId").toString();
+        if (!m_paneProofs.contains(paneId) || row.value("state").toString() != "done") return;
+        sent = proof::stored(m_paneProofs.value(paneId));
+        if (m_turnFiles) sig.changed = m_turnFiles(paneId);
+    }
+    sig.hasProof = !sent.summary.isEmpty();
+    sig.agentWantsCard = sent.wantCard;
+    sig.risky = !risk.isEmpty();
+    sig.config = proofConfig(root);
+    const proof::Decision d = proof::decide(sig);
+    if (d.level == proof::Level::Nothing) return;
+    row["proofLevel"] = proof::levelName(d.level);
+    row["proofLine"] = proof::line(sent, report, checksText);
+    row["proofWhy"] = d.why.join(QStringLiteral("; "));
+    // For the proof card (proofcard.h): what was sent, and the checkout.
+    row["proof"] = proof::toJson(sent).toVariantMap();
+    row["proofRoot"] = root;
+    if (d.level == proof::Level::Card) {
+        // Skipping proof doesn't lower the level: the card says none came,
+        // over what the report and checks say.
+        row["proofTitle"] = proof::cardTitle(sig.hasProof);
+        row["proofText"] = sig.hasProof ? proof::cardText(sent) : row["proofLine"].toString();
+    }
+}
+
 QVariantList Automation::agentInbox() const {
     const QDateTime now = QDateTime::currentDateTimeUtc();
     QSet<QString> held;  // panes with an edit waiting for review
@@ -744,7 +967,7 @@ QVariantList Automation::agentInbox() const {
         if (w && task) {
             const QString label = taskboard::label(*w);
             for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
-                if (it->from == label && it->kind != "note") {
+                if (it->from == label && it->kind != "note" && it->kind != "proof") {
                     lastReply = oneLine(it->text);
                     break;
                 }
@@ -780,8 +1003,13 @@ QVariantList Automation::agentInbox() const {
             row["risk"] = risk.value("text").toString();
             row["riskMore"] = more > 0 ? tr("+%1 more").arg(more) : QString();
             row["riskCounts"] = risk.value("counts");
+            row["riskCount"] = 1 + more;
         }
-        if (task) row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
+        addProof(row, task, w, f.repoRoot.isEmpty() ? f.cwd : f.repoRoot, risk, agentinbox::checksText(f.checks));
+        if (task) {
+            row["task"] = task->title.isEmpty() ? task->id : task->id + QStringLiteral(" · ") + task->title;
+            row["taskTitle"] = task->title;
+        }
         if (w) {
             row["worker"] = w->id;
             // Listed under its lead (agentinbox::sort), when the lead is listed.
@@ -933,6 +1161,13 @@ QString Automation::tabState(const QString& tabId) const {
 // --- events -------------------------------------------------------------------------
 
 void Automation::onAgentState(TerminalView* view) {
+    // A new turn: a plain pane's proof was for the one before.
+    if (m_paneProofs.contains(view->paneId()) &&
+        proof::startsTurn(m_lastAgentEvent.value(view->paneId()).value("state").toString(), view->agentState(),
+                          view->agent() && view->agent()->hookAuthoritative())) {
+        m_paneProofs.remove(view->paneId());
+        emit agentRowsChanged();
+    }
     if (view->tabId().isEmpty()) return;
     const QJsonObject e{{"type", "agent_state"}, {"pane_id", view->paneId()}, {"tab_id", view->tabId()},
                         {"state", view->agentState()}, {"at", isoNow(view->agent()->changedAt())}};
@@ -1507,12 +1742,21 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
             deliver(t->leadPane, agentmail::wrap(taskboard::label(*w), text, {{"task", t->id}, {"kind", kind}}));
         logToTask(*t, taskboard::label(*w), "lead", kind, text);
         workerEvent(caller, {{"type", kind}});
+        if (!ask) lookAtWorkerFiles(caller, true);
         QJsonObject result{{"task", t->id}, {"delivered", delivered}};
         if (queued) {
             result["queued"] = true;
             result["note"] = "No agent is running in the lead's pane: the message is queued until one is";
         }
         return c->reply(ok(result));
+    }
+
+    if (action == "task_proof") {
+        proof::Proof p;
+        QString error;
+        if (!proof::fromJson(r.value("proof").toObject(), &p, &error)) return c->reply(fail(error));
+        if (caller.isEmpty()) return c->reply(fail("proof works only from a pane Cortland runs"));
+        return c->reply(ok(takeProof(caller, std::move(p))));
     }
 
     if (action == "task_note") {
@@ -1538,6 +1782,24 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         }
         if (!t) return c->reply(fail(taskId.isEmpty() ? QStringLiteral("Name the task") : "No task " + taskId));
         return c->reply(ok(taskJson(*t)));
+    }
+
+    // Try it, from the proof card: the agent's site, started as its
+    // screenshots are, left running until the card stops it (`stop`).
+    if (action == "task_proof_try") {
+        if (c->restricted()) return c->reply(fail("Not allowed from a sandboxed pane: " + action));
+        const TerminalView* v = isUuid(paneId) ? pane(paneId) : nullptr;
+        if (!v) return c->reply(fail("No such pane: the agent's session has closed"));
+        const QString root = !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
+        if (!m_runSite) return c->reply(fail("Cortland can't start sites here"));
+        const bool stop = r.value("stop").toBool();
+        QPointer<IpcConnection> conn(c);
+        m_runSite(paneId, root, proofConfig(root), stop, [conn, stop](bool done, const QString& url, const QString& error) {
+            if (!conn) return;
+            if (!done) return conn->reply(fail(error));
+            conn->reply(ok(stop ? QJsonObject{{"stopped", true}} : QJsonObject{{"url", url}}));
+        });
+        return;
     }
 
     if (action == "task_accept" || action == "task_close") {
@@ -2553,6 +2815,13 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         m_headless.insert(paneId, h);
         m_headlessOrder << paneId;
     }
+    // What panes that aren't task workers sent (cortlandd's `proofs`).
+    if (snapshot.value(QStringLiteral("proofs")).isObject()) {
+        m_paneProofs.clear();
+        const QJsonObject proofs = snapshot.value(QStringLiteral("proofs")).toObject();
+        for (auto it = proofs.constBegin(); it != proofs.constEnd(); ++it)
+            if (it.value().isObject() && !it.value().toObject().isEmpty()) m_paneProofs.insert(it.key(), it.value().toObject());
+    }
     if (snapshot.contains(QStringLiteral("tasks"))) {
         m_tasks.clear();
         for (const QJsonValue& v : snapshot.value(QStringLiteral("tasks")).toArray()) {
@@ -2608,6 +2877,7 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         for (auto it = m_headless.begin(); it != m_headless.end(); ++it) {
             if (it->sessionId != sid) continue;
             if (kind == QLatin1String("session_closed")) {
+                m_paneProofs.remove(it.key());
                 m_headlessOrder.removeAll(it.key());
                 m_headless.erase(it);
             } else {
@@ -2662,6 +2932,15 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
             }
         }
         emit telemetryChanged(paneId);
+        emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("proof")) {
+        const QString paneId = event.value(QStringLiteral("paneId")).toString();
+        const QJsonObject p = event.value(QStringLiteral("proof")).toObject();
+        if (paneId.isEmpty()) return;
+        if (p.isEmpty()) m_paneProofs.remove(paneId);
+        else m_paneProofs.insert(paneId, p);
         emit agentRowsChanged();
         return;
     }

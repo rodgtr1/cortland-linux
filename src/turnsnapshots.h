@@ -267,4 +267,9 @@ struct AgentRowFiles {
     bool operator==(const AgentRowFiles&) const = default;
 };
 
+// Every file `paneId` changed in `root` since its oldest retained snapshot
+// there (a task worker's whole work, committed or not), repository-relative
+// and sorted; against HEAD when it took none. Blocks on git.
+git::Result<QStringList> paneChangedFiles(const SnapshotService& service, const QString& root, const QString& paneId);
+
 } // namespace turns

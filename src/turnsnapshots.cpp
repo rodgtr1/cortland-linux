@@ -691,4 +691,18 @@ AgentRowFiles AgentRowFiles::make(const QStringList& paneIds, const ChangedFiles
     return {int(paths.size()), latestPane, latest->repositoryRoot};
 }
 
+git::Result<QStringList> paneChangedFiles(const SnapshotService& service, const QString& root, const QString& paneId) {
+    using R = git::Result<QStringList>;
+    const auto snapshots = service.list(root, paneId);
+    if (!snapshots.ok()) return R::failure(snapshots.error);
+    const QString base = snapshots->isEmpty() ? QStringLiteral("HEAD") : snapshots->first().commit;
+    const auto changes = service.changesSinceSnapshot(base, root);
+    if (!changes.ok()) return R::failure(changes.error);
+    QStringList out;
+    for (const Change& c : *changes) out << c.path;
+    out.sort();
+    out.removeDuplicates();
+    return R::success(out);
+}
+
 } // namespace turns

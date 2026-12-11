@@ -13,6 +13,7 @@
 
 #include "agentinbox.h"
 #include "panenames.h"
+#include "proof.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 
@@ -112,6 +113,25 @@ public:
     using VerifyHandler = std::function<void(const QString& paneId, bool wait,
                                              std::function<void(const QVariantMap& result)> done)>;
     void setVerifyHandler(VerifyHandler handler) { m_verify = std::move(handler); }
+    // A proof's commands (VerifyModel::runProofCommands); without one, they
+    // can't run, and the parts say so. `waiting`: true while they wait for
+    // the checkout's checks, false as they start.
+    using ProofRunner = std::function<void(const QString& paneId, const QString& root, const QStringList& commands,
+                                           int timeoutSeconds, std::function<void(const QList<proof::Ran>&)> done,
+                                           std::function<void(bool waiting)> waiting)>;
+    void setProofRunner(ProofRunner runner) { m_runProof = std::move(runner); }
+    // A proof's screenshot parts (VerifyModel::runProofShots), and Try it's
+    // site (VerifyModel::startProofSite / stopProofSite, `stop`); without
+    // them, they can't run, and the parts say so.
+    using ShotRunner = std::function<void(const QString& paneId, const QString& root,
+                                          const QList<QList<proof::Step>>& parts, const proof::Config& config,
+                                          std::function<void(const QList<proof::Ran>&)> done)>;
+    void setShotRunner(ShotRunner runner) { m_runShots = std::move(runner); }
+    using SiteRunner = std::function<void(const QString& paneId, const QString& root, const proof::Config& config,
+                                          bool stop, std::function<void(bool ok, const QString& url, const QString& error)> done)>;
+    void setSiteRunner(SiteRunner runner) { m_runSite = std::move(runner); }
+    // Why a checkout's [proof] serve may not start yet (VerifyModel::siteRefusal).
+    void setSiteRefusal(std::function<QString(const QString& root)> refusal) { m_siteRefusal = std::move(refusal); }
     // The pane a worker reports to (it was started with `report`), or empty.
     Q_INVOKABLE QString parentOf(const QString& paneId) const { return m_parentOf.value(paneId); }
 
@@ -138,6 +158,9 @@ public:
     void setDaemonRunsChecks(std::function<bool()> answer) { m_daemonRunsChecks = std::move(answer); }
     // The risky change alarm's warnings for a row (RiskCenter::summary).
     void setRiskSummary(std::function<QVariantMap(const QString& paneId)> summary) { m_riskSummary = std::move(summary); }
+    // The files a pane's last turn changed, repository-relative (the
+    // TurnCoordinator's), for proof on a pane that isn't a task's worker.
+    void setTurnFiles(std::function<QStringList(const QString& paneId)> files) { m_turnFiles = std::move(files); }
     // A headless session's id in cortlandd, or empty.
     QString headlessSession(const QString& paneId) const { return m_headless.value(paneId).sessionId; }
     // cortlandd, not this window, snapshots and checks this pane's turns: a
@@ -284,6 +307,13 @@ private:
     void logToTask(taskboard::Task& task, const QString& from, const QString& to, const QString& kind,
                    const QString& text);
     void saveTask(const taskboard::Task& task);
+    // As DaemonServer::lookAtWorkerFiles, for when no cortlandd runs.
+    void lookAtWorkerFiles(const QString& paneId, bool mayAsk);
+    // A row's proof fields (proofLevel, proofLine, proofTitle, proofText,
+    // proofWhy), from what Cortland knows (proof::decide).
+    void addProof(QVariantMap& row, const taskboard::Task* task, const taskboard::Worker* worker,
+                  const QString& root, const QVariantMap& risk, const QString& checksText) const;
+    proof::Config proofConfig(const QString& root) const;
     QJsonObject taskJson(const taskboard::Task& task) const;
     // A worker's status as its header and the Agents panel show it:
     // {status, tone}. "needs you" when its agent stopped for the person.
@@ -331,6 +361,44 @@ private:
     QString sessionTitleOf(const QString& tabId, const QList<TerminalView*>& views) const;
     QHash<int, QPointer<IpcConnection>> m_pendingSplits;
     VerifyHandler m_verify;
+    ProofRunner m_runProof;
+    ShotRunner m_runShots;
+    SiteRunner m_runSite;
+    std::function<QString(const QString& root)> m_siteRefusal;
+    // Stores a proof that arrived, and starts its commands; the reply's
+    // {commands, skipped, maxCommands}.
+    QJsonObject takeProof(const QString& caller, proof::Proof p);
+    // Their results, onto the caller's proof if it's still the one sent at `atMs`.
+    // `shots`: they're a screenshot parts' (applyShots), not commands'.
+    void proofRan(const QString& caller, qint64 atMs, const QList<proof::Ran>& results, bool shots = false);
+    // Its commands wait for the checkout's checks, or start (proof::setWaiting).
+    void proofWaiting(const QString& caller, qint64 atMs, bool waiting);
+
+public:
+    // cortlandd's proof_run: a pane's proof commands, run here (the proof
+    // runner), where its checks run, in its checkout; the proof itself stays
+    // with cortlandd. `done` gets one Ran per command.
+    void runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
+                      std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting);
+    // A request cortlandd forwarded to this window: a proof_run is run
+    // (runPaneProof) only when cortlandd itself sent it (not restricted, no
+    // peer pid); one passed on from a client is refused. A newer proof_run
+    // for a pane answers the one before it "A newer proof replaced it".
+    // `answer` replies to cortlandd's request; `waiting` gets the
+    // proof_waiting window updates. False when `req` isn't a proof_run.
+    bool forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                           std::function<void(int reqId, const QJsonObject& resp)> answer,
+                           std::function<void(const QJsonObject& update)> waiting);
+    // The connection to cortlandd dropped: its request ids start again, so
+    // the runs going no longer answer anyone (forwardedProofRun).
+    void dropProofForwards() {
+        m_proofForwards.clear();
+        ++m_proofConnection;
+    }
+
+private:
+    QHash<QString, int> m_proofForwards;  // cortlandd's proof_run going, by pane
+    quint64 m_proofConnection = 0;         // dropProofForwards' count
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to
@@ -361,6 +429,11 @@ private:
     QHash<QString, QDateTime> m_fromHeadless;
     std::function<bool()> m_daemonRunsChecks;
     std::function<QVariantMap(const QString&)> m_riskSummary;
+    std::function<QStringList(const QString&)> m_turnFiles;
+    // The last proof each pane that isn't a task's worker sent (proof::toJson).
+    QHash<QString, QJsonObject> m_paneProofs;
+    // `[proof]` by checkout, with the verify.toml's modification time it was read at.
+    mutable QHash<QString, std::pair<qint64, proof::Config>> m_proofConfigs;
     QHash<QString, Headless> m_headless;
     QHash<QString, QVariantMap> m_releasedChecks;  // whose pane hasn't attached yet
     void passOnReleasedChecks(const QString& paneId);

@@ -182,6 +182,14 @@ QString brief(const Task& t, const Worker& w) {
                "When you finish, report against \"done when\", each point met or not with evidence, plus anything you "
                "did differently from this brief: cortland-ctl report \"<report>\". The lead reviews your work and may "
                "send feedback; keep going until it accepts.\n"
+               "Before you report, show it works: cortland-ctl proof, with JSON on stdin: {\"summary\": \"<one "
+               "sentence>\", \"parts\": [{\"asked\": \"<a part of the request, in the person's words>\", "
+               "\"proof\": \"<how it's shown to work, empty if you couldn't>\", \"kind\": "
+               "\"test|command|note|screenshot\"}]}. List every part of the request, including ones you couldn't "
+               "prove; nothing more. For a command part, add \"run\": \"<shell command>\": Cortland runs it in your "
+               "checkout and shows its real output. For a screenshot of a website, add \"steps\": [{\"open\": \"/\"}, "
+               "{\"click\": \"text=Save\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, {\"wait\": \"text=Saved\"}, "
+               "{\"shot\": \"Saved\"}]: Cortland starts the site and takes them.\n"
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
                "person.\n")
                .arg(t.file);
@@ -191,7 +199,7 @@ QString brief(const Task& t, const Worker& w) {
 QJsonObject toJson(const Task& task) {
     QJsonArray workers;
     for (const Worker& w : task.workers) {
-        workers.append(QJsonObject{
+        QJsonObject wo{
             {QStringLiteral("id"), w.id},
             {QStringLiteral("paneId"), w.paneId},
             {QStringLiteral("role"), w.role},
@@ -199,7 +207,11 @@ QJsonObject toJson(const Task& task) {
             {QStringLiteral("doneWhen"), w.doneWhen},
             {QStringLiteral("command"), w.command},
             {QStringLiteral("status"), w.status},
-        });
+        };
+        if (!w.proof.isEmpty()) wo[QStringLiteral("proof")] = w.proof;
+        if (w.proofAsked) wo[QStringLiteral("proofAsked")] = true;
+        if (w.changedKnown) wo[QStringLiteral("changed")] = QJsonArray::fromStringList(w.changed);
+        workers.append(wo);
     }
     QJsonArray log;
     for (const Entry& e : task.log) {
@@ -249,6 +261,10 @@ Task fromJson(const QJsonObject& obj) {
         w.doneWhen = wo.value(QStringLiteral("doneWhen")).toString();
         w.command = wo.value(QStringLiteral("command")).toString();
         w.status = wo.value(QStringLiteral("status")).toString();
+        w.proof = wo.value(QStringLiteral("proof")).toObject();
+        w.proofAsked = wo.value(QStringLiteral("proofAsked")).toBool();
+        w.changedKnown = wo.value(QStringLiteral("changed")).isArray();
+        for (const QJsonValue& f : wo.value(QStringLiteral("changed")).toArray()) w.changed << f.toString();
         t.workers << w;
     }
     for (const QJsonValue& v : obj.value(QStringLiteral("log")).toArray()) {
