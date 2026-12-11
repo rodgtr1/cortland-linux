@@ -94,8 +94,10 @@ Rectangle {
     readonly property bool runnerOn: !!status.running
     readonly property bool hasRoot: qm.root.length > 0
     readonly property bool hasItems: needs.length > 0 || tracks.length > 0 || loose.length > 0
-    // Nothing queued: the one empty message, no runner, no sections.
-    readonly property bool empty: hasRoot && qm.loaded && !hasItems
+    // Plans agents proposed, previewed above Needs you until you add them.
+    readonly property var proposals: qm.proposals || []
+    // Nothing queued nor proposed: the one empty message, no runner, no sections.
+    readonly property bool empty: hasRoot && qm.loaded && !hasItems && proposals.length === 0
     readonly property bool noChecks: hasRoot && qm.loaded && status.has_checks === false
 
     property string selected: ""
@@ -884,6 +886,46 @@ Rectangle {
                     color: view.noticeIsError ? view.cDanger : view.cSub
                     wrapMode: Text.WordWrap
                     font.pixelSize: view.px(12)
+                }
+            }
+
+            // --- Proposed plans -------------------------------------------------------------------------
+            // An agent's plan, before anything is added: you choose the
+            // workers, reviewers and how hands-off, then Add (QueueProposal).
+            Column {
+                objectName: "queueProposalsSection"
+                visible: view.hasRoot && view.proposals.length > 0
+                width: parent.width
+                spacing: view.px(14)
+                SectionTitle { text: view.proposals.length === 1 ? qsTr("Proposed plan") : qsTr("Proposed plans") }
+                // By count, not the list: each refresh brings a new list, and
+                // a new delegate would lose the choices made in the preview.
+                Repeater {
+                    model: view.proposals.length
+                    delegate: QueueProposal {
+                        required property int index
+                        qv: view
+                        width: parent.width
+                        proposal: view.proposals[index] || ({})
+                        diagram: proposalDiagram
+                    }
+                }
+            }
+            // The proposal's phases on a track: the tracks' own stations.
+            Component {
+                id: proposalDiagram
+                Row {
+                    readonly property var stations: parent ? parent.stations || [] : []
+                    Repeater {
+                        model: parent.stations
+                        delegate: StationColumn {
+                            required property var modelData
+                            required property int index
+                            item: modelData
+                            last: index === parent.stations.length - 1
+                            colWidth: view.px(view.narrow ? 170 : 230)
+                        }
+                    }
                 }
             }
 
@@ -1896,7 +1938,7 @@ Rectangle {
                         color: "transparent"
                         border.width: 2
                         border.color: appTheme.accent
-                        visible: view.selected === station.item.id
+                        visible: !!station.item.id && view.selected === station.item.id
                     }
                     Dot {
                         anchors.centerIn: parent
@@ -1904,8 +1946,8 @@ Rectangle {
                         kind: station.item.dot || "ring"
                         strong: station.item.state === "ready" && !station.item.waiting
                     }
-                    HoverHandler { id: dotHover; cursorShape: Qt.PointingHandCursor }
-                    Tap { onTapped: view.select(station.item.id) }
+                    HoverHandler { id: dotHover; cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                    Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
                 }
                 Rectangle {
                     visible: !station.last
@@ -1939,8 +1981,8 @@ Rectangle {
                     font.pixelSize: view.px(12)
                 }
                 ReadyButton { item: station.item }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                Tap { onTapped: view.select(station.item.id) }
+                HoverHandler { cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
             }
             Repeater {
                 model: station.item.fixes || []

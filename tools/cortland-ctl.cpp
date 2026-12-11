@@ -331,6 +331,66 @@ QJsonObject queueRequest(const QStringList& args) {
         if (!r.contains("text")) throw CliError{"queue add requires the spec (or - to read it from stdin), or --file"};
         return r;
     }
+    if (sub == "propose") {
+        // A plan for the person to preview in the queue panel and add (docs/queue.md, "Proposed plans").
+        r["action"] = "queue_propose";
+        QStringList words;
+        for (int i = 1; i < args.size(); ++i) {
+            const QString a = args[i];
+            if (a == "--file") {
+                if (++i >= args.size()) throw CliError{"--file requires a value"};
+                const QString path = expandTilde(args[i]);
+                QFile f(path == "-" ? QString() : path);
+                if (path == "-") {
+                    if (!f.open(stdin, QIODevice::ReadOnly)) throw CliError{"Couldn't read stdin"};
+                } else if (!f.open(QIODevice::ReadOnly)) {
+                    throw CliError{"Couldn't read " + path};
+                }
+                r["text"] = QString::fromUtf8(f.readAll());
+            } else if (a.startsWith("--")) {
+                throw CliError{"Unknown queue propose option: " + a + " (the plan's fields go in its front matter)"};
+            } else {
+                words << a;
+            }
+        }
+        if (!words.isEmpty()) {
+            if (r.contains("text")) throw CliError{"queue propose takes a plan or --file, not both"};
+            r["text"] = textArg(words);
+        }
+        if (!r.contains("text")) throw CliError{"queue propose requires the plan: --file plan.md, or - to read it from stdin"};
+        return r;
+    }
+    if (sub == "proposal") {
+        // Yours, as the panel's Add, Change and Discard.
+        const QString verb = args.value(1);
+        if (verb != "add" && verb != "change" && verb != "discard")
+            throw CliError{"queue proposal requires add, change or discard and the proposal id (p…)"};
+        if (args.size() < 3 || args[2].startsWith("--")) throw CliError{"queue proposal " + verb + " requires the proposal id (p…)"};
+        r["action"] = "queue_proposal_" + verb;
+        r["id"] = args[2];
+        if (verb == "discard") {
+            if (args.size() > 3) throw CliError{"queue proposal discard takes one id"};
+        } else if (verb == "change") {
+            if (args.size() > 3) r["text"] = textArg(args.mid(3));
+        } else {
+            for (int i = 3; i < args.size(); ++i) {
+                const QString a = args[i];
+                auto value = [&]() -> QString {
+                    if (++i >= args.size()) throw CliError{a + " requires a value"};
+                    return args[i];
+                };
+                if (a == "--mode") r["mode"] = value();
+                else if (a == "--worker") r["worker"] = value();
+                else if (a == "--review-by") r["review_by"] = value();
+                else if (a == "--review") r["review"] = value();
+                else if (a == "--after-mode") r["after_mode"] = value();
+                else if (a == "--unsandboxed") r["sandbox"] = false;
+                else if (a == "--ready") r["ready"] = true;
+                else throw CliError{"Unknown queue proposal add option: " + a};
+            }
+        }
+        return r;
+    }
     if (sub == "list") {
         r["action"] = "queue_list";
         for (int i = 1; i < args.size(); ++i) {
@@ -436,7 +496,7 @@ QJsonObject queueRequest(const QStringList& args) {
         r["action"] = "queue_" + sub;
         return r;
     }
-    throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | decide | retry | "
+    throw CliError{"queue requires a subcommand: add | propose | proposal | list | show | ready | accept | send-back | decide | retry | "
                    "drop | order | new | start | stop | status | verdict | answer | escalate | overrule"};
 }
 
@@ -653,6 +713,14 @@ QJsonObject makeRequest(const QStringList& args) {
                       add an item (experimental, [queue] enabled) to this repository's queue as a
                       draft (--ready: ready to start; never from an agent's pane); a --file with
                       stack: true and one "## " section per phase adds a stack
+  queue propose <plan | -> | --file plan.md
+                      propose a plan (one item, or stack: true) for the person to preview in the queue
+                      panel: they choose workers, reviewers and how hands-off, then Add it; prints its id
+                      (p…). Nothing is added until they do; a newer proposal from this pane replaces it
+  queue proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by cmd]
+                     [--review mode] [--after-mode accept|checks] [--unsandboxed] [--ready]
+  queue proposal change <p…> [what to change] | queue proposal discard <p…>
+                      yours, as the panel's Add, Change and Discard
   queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
   queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours

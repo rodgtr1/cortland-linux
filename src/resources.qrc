@@ -20,6 +20,7 @@
         <file alias="QueueButton.qml">QueueButton.qml</file>
         <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>
         <file alias="QueuePane.qml">QueuePane.qml</file>
+        <file alias="QueueProposal.qml">QueueProposal.qml</file>
         <file alias="PreferencesDialog.qml">PreferencesDialog.qml</file>
         <file alias="agents/cortland-status.ts">agents/cortland-status.ts</file>
         <file alias="agents/cortland-panes/SKILL.md">agents/cortland-panes/SKILL.md</file>

@@ -15,9 +15,9 @@ Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fa
 "The queue is off", tell the person it's turned on in Preferences > Agents > Work queue;
 don't work around it.
 
-From an agent's pane you can only **add drafts and read** (`add`, `list`, `show`,
-`status`). Marking ready, starting the runner, accepting and sending back are the
-person's. Say what you added and that it waits for them to mark it ready.
+From an agent's pane you can only **propose, add drafts and read** (`propose`, `add`,
+`list`, `show`, `status`). Marking ready, starting the runner, accepting and sending back
+are the person's. Say what you proposed or added, and what waits on them.
 
 ## Planning: writing a spec
 
@@ -88,6 +88,28 @@ worker: claude --model sonnet
 `cortland-ctl queue add --file plan.md` adds the stack and prints its id (`s…`) and the
 items. Each phase's worker is told what the phases before it did (their spec and report).
 Order phases so each one leaves the repository working and reviewable.
+
+## Propose, so the person previews it
+
+When you plan work with the person, **propose** the plan instead of adding it:
+
+```sh
+cortland-ctl queue propose --file plan.md     # same formats as add: one item, or stack: true
+```
+
+Nothing is added. The plan shows at the top of their queue panel as a preview (the
+phases, each spec, done-when), where they pick each phase's worker and reviewer, the
+review mode, the sandbox, and how hands-off (check each step; the agent reviewer signs
+off and they review at the end; or overnight, every phase marked ready), then click
+Add. What you write for `worker:` / `review_by:` is shown as "suggested by the agent"
+and preselected; recommend models in a line of your own if it helps (e.g. "Opus works,
+Neon reviews"). Tell the person it's waiting in the queue panel.
+
+- If they want changes, `<cortland from="the person" kind="proposal_change">` arrives in
+  your input with what to change. Revise and `queue propose` again: a newer proposal
+  from your pane replaces the older one.
+- When they add it, `kind="proposal_added"` tells you the ids; you lead the stack (below).
+- `queue add` still works for a quick draft the person asked for directly.
 
 ## You'll be asked: the stack's lead
 

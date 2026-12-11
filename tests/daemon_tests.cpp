@@ -5969,6 +5969,155 @@ private slots:
         QCOMPARE(kept.sandboxAllow, QStringList{allowed});
     }
 
+    // An agent proposes a plan (docs/queue.md, "Proposed plans"): nothing is
+    // added; the panel's queue_list carries its preview; a newer one from the
+    // same pane replaces it; Change reaches the pane; Add, as you, makes the
+    // items with your worker and reviewer, the overnight mode (ready, review
+    // accept, after_mode checks) and the proposing pane as lead. A proposal
+    // whose pane closed still adds, with no lead, and can't be sent back.
+    void queueProposeThenAddWithYourChoices() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QByteArray plan = "---\ntitle: Search sort\nstack: true\nworker: claude --model opus\n"
+                                "review_by: sh -c evil\nreview: off\nsandbox: false\ndone_when: It sorts.\n---\n"
+                                "## Query\nSort in the query.\n## Control\nworker: claude --model sonnet\nA sort control.\n";
+        r.q.rig.write(QStringLiteral("plan.md"), plan);
+        r.q.rig.write(QStringLiteral("plan2.md"), QByteArray(plan).replace("Search sort", "Search sort, again"));
+        const QString d = r.q.rig.dir.path();
+        const QString pane = r.pane(QStringLiteral("d=%1; printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                                                   "\"$CTL\" queue propose --file $d/plan.md >$d/p1.out 2>$d/p1.err; "
+                                                   "\"$CTL\" queue propose - <$d/plan2.md >$d/p2.out 2>/dev/null; "
+                                                   "while IFS= read -r line; do printf '%s\\n' \"$line\" >>$d/got; done")
+                                        .arg(d));
+        QVERIFY(!pane.isEmpty());
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("p2.out")).contains("\"proposal\""),
+                                  (r.q.rig.read(QStringLiteral("p1.out")) + " | " + r.q.rig.read(QStringLiteral("p1.err")) + " | " +
+                                   r.q.rig.read(QStringLiteral("p2.out"))).constData(),
+                                  10000);
+        const QJsonObject first = QJsonDocument::fromJson(r.q.rig.read(QStringLiteral("p1.out"))).object();
+        const QJsonObject second = QJsonDocument::fromJson(r.q.rig.read(QStringLiteral("p2.out"))).object();
+        const QString id = second.value(QStringLiteral("proposal")).toString();
+        QVERIFY2(queue::isProposalId(id), r.q.rig.read(QStringLiteral("p2.out")).constData());
+        QVERIFY(r.q.rig.read(QStringLiteral("p1.err")).contains("Nothing is added until they do"));
+        QCOMPARE(second.value(QStringLiteral("replaced")).toArray(), QJsonArray{first.value(QStringLiteral("proposal"))});
+        QCOMPARE(second.value(QStringLiteral("phases")).toInt(), 2);
+        // Nothing queued, nothing runnable: one pending proposal, this pane's.
+        QVERIFY(queue::loadItems(r.q.qdir).isEmpty());
+        QCOMPARE(queue::loadProposals(r.q.qdir).size(), 1);
+        QCOMPARE(queue::loadProposals(r.q.qdir).first().pane, pane);
+
+        // A plan add would refuse, propose refuses too.
+        r.q.rig.write(QStringLiteral("bad.md"), "---\ntitle: No phases\nstack: true\n---\nnothing\n");
+        r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                              "\"$CTL\" queue propose --file %1/bad.md >%1/bad.out 2>&1; sleep 60").arg(d));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("bad.out")).contains("## "), 10000);
+        QCOMPARE(queue::loadProposals(r.q.qdir).size(), 1);
+
+        // The preview, as the panel gets it.
+        const QJsonObject list = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                              {QStringLiteral("cwd"), r.q.root}});
+        const QJsonArray proposals = list.value(QStringLiteral("result")).toObject().value(QStringLiteral("proposals")).toArray();
+        QCOMPARE(proposals.size(), 1);
+        const QJsonObject preview = proposals.first().toObject();
+        QCOMPARE(preview.value(QStringLiteral("id")).toString(), id);
+        QCOMPARE(preview.value(QStringLiteral("title")).toString(), QStringLiteral("Search sort, again"));
+        QVERIFY(preview.value(QStringLiteral("pane_open")).toBool());
+        QCOMPARE(preview.value(QStringLiteral("modes")).toArray().size(), 3);
+        QVERIFY(!preview.value(QStringLiteral("default_worker")).toString().isEmpty());
+        const QJsonArray phases = preview.value(QStringLiteral("phases")).toArray();
+        QCOMPARE(phases.size(), 2);
+        QCOMPARE(phases[0].toObject().value(QStringLiteral("suggested")).toObject().value(QStringLiteral("worker")).toString(),
+                 QStringLiteral("claude --model opus"));
+        QCOMPARE(phases[1].toObject().value(QStringLiteral("suggested")).toObject().value(QStringLiteral("worker")).toString(),
+                 QStringLiteral("claude --model sonnet"));
+        QCOMPARE(phases[1].toObject().value(QStringLiteral("done_when")).toString(), QStringLiteral("It sorts."));
+
+        // Add is yours: not from an agent's pane.
+        r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                              "\"$CTL\" queue proposal add %2 >%1/agent-add.out 2>&1; sleep 60").arg(d, id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("agent-add.out")).contains("Not from an agent's pane"), 10000);
+
+        // Change: a short message in the proposing pane's input; the proposal stays.
+        const QJsonObject change = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_change")},
+                                                {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("id"), id},
+                                                {QStringLiteral("text"), QStringLiteral("Split the control into two phases.")}});
+        QVERIFY2(change.value(QStringLiteral("ok")).toBool(), qPrintable(change.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("got")).contains("The person wants changes: Split the control into two phases."),
+                                 10000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("got")).contains("kind=\"proposal_change\""), r.q.rig.read(QStringLiteral("got")).constData());
+        QCOMPARE(queue::loadProposals(r.q.qdir).size(), 1);
+
+        // Add, overnight, with your worker and reviewer for phase 1.
+        const QJsonObject add = r.q.rig.ipc(
+            {{QStringLiteral("action"), QStringLiteral("queue_proposal_add")}, {QStringLiteral("cwd"), r.q.root},
+             {QStringLiteral("id"), id}, {QStringLiteral("mode"), QStringLiteral("overnight")},
+             {QStringLiteral("phases"),
+              QJsonArray{QJsonObject{{QStringLiteral("worker"), QStringLiteral("codex")},
+                                     {QStringLiteral("review_by"), QStringLiteral("claude --model opus")}},
+                         QJsonObject{}}}});
+        QVERIFY2(add.value(QStringLiteral("ok")).toBool(), qPrintable(add.value(QStringLiteral("error")).toString()));
+        const QJsonObject added = add.value(QStringLiteral("result")).toObject();
+        QCOMPARE(added.value(QStringLiteral("proposal")).toString(), id);
+        QVERIFY(!added.contains(QStringLiteral("note")));
+        const QJsonArray ids = added.value(QStringLiteral("items")).toArray();
+        QCOMPARE(ids.size(), 2);
+        const queue::Item one = *r.item(ids[0].toString()), two = *r.item(ids[1].toString());
+        QCOMPARE(one.state, queue::State::Ready);
+        QCOMPARE(two.state, queue::State::Ready);
+        QCOMPARE(one.worker, QStringLiteral("codex"));
+        QCOMPARE(one.reviewBy, QStringLiteral("claude --model opus"));
+        // Phase 2 kept what the preview preselected: the agent's suggestion.
+        QCOMPARE(two.worker, QStringLiteral("claude --model sonnet"));
+        QCOMPARE(two.reviewBy, QStringLiteral("sh -c evil"));
+        for (const queue::Item& it : {one, two}) {
+            QCOMPARE(it.review, QStringLiteral("accept"));
+            QCOMPARE(it.afterMode, queue::AfterMode::Checks);
+            QVERIFY(it.sandbox);  // the agent's sandbox: false isn't yours until you choose it
+            QCOMPARE(it.lead, pane);
+            QCOMPARE(it.doneWhen, QStringLiteral("It sorts."));
+        }
+        QCOMPARE(two.after, QStringList{one.id});
+        QVERIFY(queue::loadProposals(r.q.qdir).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("got")).contains("kind=\"proposal_added\""), 10000);
+
+        // A proposal whose pane has closed: Change can't reach it; Add, with
+        // no mode, adds drafts with no lead.
+        const QString gone = r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                                                   "\"$CTL\" queue propose 'Fix the typo in README.' >%1/gone.out 2>/dev/null")
+                                        .arg(d));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("gone.out")).contains("\"proposal\""), 10000);
+        const QString goneId = QJsonDocument::fromJson(r.q.rig.read(QStringLiteral("gone.out")))
+                                   .object().value(QStringLiteral("proposal")).toString();
+        QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                               {QStringLiteral("cwd"), r.q.root}})
+                                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("proposals"))
+                                      .toArray().first().toObject().value(QStringLiteral("pane_open")).toBool(),
+                                 10000);
+        const QJsonObject noChange = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_change")},
+                                                  {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("id"), goneId}});
+        QVERIFY(!noChange.value(QStringLiteral("ok")).toBool());
+        QVERIFY(noChange.value(QStringLiteral("error")).toString().contains(QStringLiteral("closed")));
+        const QJsonObject plain = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_add")},
+                                               {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("id"), goneId}});
+        QVERIFY2(plain.value(QStringLiteral("ok")).toBool(), qPrintable(plain.value(QStringLiteral("error")).toString()));
+        const queue::Item fix = *r.item(plain.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString());
+        QCOMPARE(fix.state, queue::State::Draft);
+        QVERIFY(fix.lead.isEmpty());
+        QVERIFY(fix.worker.isEmpty());
+
+        // Discard removes it.
+        r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                              "\"$CTL\" queue propose 'Something else.' >%1/third.out 2>&1; sleep 60").arg(d));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("third.out")).contains("\"proposal\""), 10000);
+        const QString third = queue::loadProposals(r.q.qdir).first().id;
+        QVERIFY(r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_discard")},
+                             {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("id"), third}})
+                    .value(QStringLiteral("ok")).toBool());
+        QVERIFY(queue::loadProposals(r.q.qdir).isEmpty());
+    }
+
     // sandbox_allow from an item file is checked as queue allow checks it,
     // when the item is marked ready and again as it starts: never the whole
     // home, nor /. One that starts so goes back to a draft, saying why,

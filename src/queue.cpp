@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QDateTime>
@@ -1993,9 +1994,182 @@ QString overruleText(const QString& correction) {
     return QStringLiteral("Correction from the person, overruling the lead: %1").arg(correction.trimmed());
 }
 
+// ---- Proposed plans ----
+
+QString newProposalId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random) {
+    return taskboard::newId(taken, random, QStringLiteral("p"));
+}
+
+bool isProposalId(const QString& s) {
+    static const QRegularExpression re(QStringLiteral("^p[a-z2-9]{4}$"));
+    return re.match(s).hasMatch();
+}
+
+QString proposalPath(const QString& dir, const QString& id) {
+    return QDir(dir).filePath(QStringLiteral("proposals/") + id + QStringLiteral(".json"));
+}
+
+bool saveProposal(const QString& dir, const Proposal& p, QString* error) {
+    if (!isProposalId(p.id)) {
+        if (error) *error = QStringLiteral("'%1' isn't a proposal id").arg(p.id);
+        return false;
+    }
+    const QString path = proposalPath(dir, p.id);
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+        if (error) *error = QStringLiteral("Couldn't make %1").arg(QFileInfo(path).absolutePath());
+        return false;
+    }
+    QJsonObject o{{QStringLiteral("id"), p.id}, {QStringLiteral("text"), p.text}, {QStringLiteral("created"), p.created}};
+    if (!p.pane.isEmpty()) o[QStringLiteral("pane")] = p.pane;
+    if (p.restricted) o[QStringLiteral("restricted")] = true;
+    return taskboard::save(path, QString::fromUtf8(QJsonDocument(o).toJson()), error);
+}
+
+std::optional<Proposal> loadProposal(const QString& dir, const QString& id, QString* error) {
+    QFile f(proposalPath(dir, id));
+    if (!isProposalId(id) || !f.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("No proposed plan %1 (added, discarded or replaced already?)").arg(id);
+        return std::nullopt;
+    }
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    Proposal p;
+    p.id = id;
+    p.pane = o.value(QStringLiteral("pane")).toString();
+    p.restricted = o.value(QStringLiteral("restricted")).toBool();
+    p.text = o.value(QStringLiteral("text")).toString();
+    p.created = o.value(QStringLiteral("created")).toString();
+    if (p.text.trimmed().isEmpty()) {
+        if (error) *error = QStringLiteral("Proposed plan %1 can't be read").arg(id);
+        return std::nullopt;
+    }
+    return p;
+}
+
+QList<Proposal> loadProposals(const QString& dir) {
+    QList<Proposal> out;
+    const QFileInfoList files = QDir(QDir(dir).filePath(QStringLiteral("proposals")))
+                                    .entryInfoList({QStringLiteral("*.json")}, QDir::Files | QDir::NoDotAndDotDot);
+    for (const QFileInfo& fi : files)
+        if (auto p = loadProposal(dir, fi.completeBaseName())) out << *p;
+    std::sort(out.begin(), out.end(), [](const Proposal& a, const Proposal& b) {
+        return a.created != b.created ? a.created < b.created : a.id < b.id;
+    });
+    return out;
+}
+
+bool removeProposal(const QString& dir, const QString& id) {
+    return isProposalId(id) && QFile::remove(proposalPath(dir, id));
+}
+
+std::optional<QJsonObject> proposalPreview(const Proposal& p, QString* error) {
+    QList<Item> items;
+    QString title, intro;
+    const bool stack = isStackPlan(p.text);
+    if (stack) {
+        auto plan = parseStackPlan(p.text, {}, {}, error);
+        if (!plan) return std::nullopt;
+        items = plan->items;
+        title = plan->stack.title;
+        intro = plan->stack.body;
+    } else {
+        Item it;
+        if (p.text.startsWith(QLatin1String("---"))) {
+            auto parsed = parseItem(p.text, QString(), error);
+            if (!parsed) return std::nullopt;
+            it = *parsed;
+        } else {
+            it.body = p.text.trimmed() + QLatin1Char('\n');
+        }
+        if (it.title.isEmpty()) it.title = titleFromSpec(it.body);
+        if (it.doneWhen.trimmed().isEmpty()) it.doneWhen = QStringLiteral("verify");
+        title = it.title;
+        items << it;
+    }
+    if (title.isEmpty() && !items.isEmpty()) title = items.first().title;
+    QJsonArray phases;
+    for (int i = 0; i < items.size(); ++i) {
+        const Item& it = items[i];
+        QJsonObject suggested;
+        if (!it.worker.trimmed().isEmpty()) suggested[QStringLiteral("worker")] = it.worker.trimmed();
+        if (!it.reviewBy.trimmed().isEmpty()) suggested[QStringLiteral("review_by")] = it.reviewBy.trimmed();
+        if (reviewModeFromName(it.review)) suggested[QStringLiteral("review")] = reviewModeName(*reviewModeFromName(it.review));
+        if (!it.sandbox) suggested[QStringLiteral("sandbox")] = false;
+        QJsonObject o{{QStringLiteral("index"), i},
+                      {QStringLiteral("title"), it.title},
+                      {QStringLiteral("label"), stack ? QStringLiteral("%1 · %2").arg(i + 1).arg(it.title) : it.title},
+                      {QStringLiteral("body"), it.body},
+                      {QStringLiteral("done_when"), it.doneWhen},
+                      {QStringLiteral("after_mode"), it.afterMode == AfterMode::Checks ? QStringLiteral("checks")
+                                                                                     : QStringLiteral("accept")},
+                      {QStringLiteral("suggested"), suggested}};
+        if (!it.timeout.isEmpty()) o[QStringLiteral("timeout")] = it.timeout;
+        if (!it.budgetUsd.isEmpty()) o[QStringLiteral("budget_usd")] = it.budgetUsd;
+        if (i == 0 && !it.after.isEmpty()) o[QStringLiteral("after")] = QJsonArray::fromStringList(it.after);
+        phases << o;
+    }
+    QJsonObject out{{QStringLiteral("id"), p.id},           {QStringLiteral("title"), title},
+                    {QStringLiteral("stack"), stack},       {QStringLiteral("phases"), phases},
+                    {QStringLiteral("created"), p.created}};
+    if (!intro.trimmed().isEmpty()) out[QStringLiteral("intro")] = intro;
+    if (!p.pane.isEmpty()) out[QStringLiteral("pane")] = p.pane;
+    return out;
+}
+
+QList<HandsOff> handsOffModes() {
+    return {
+        {QStringLiteral("check"), QStringLiteral("Check each step"),
+         QStringLiteral("The agent reviewer suggests; you accept each phase before the next starts."),
+         ReviewMode::Suggest, AfterMode::Accept, false},
+        {QStringLiteral("signoff"), QStringLiteral("Agent signs off, you review at the end"),
+         QStringLiteral("The agent reviewer accepts each phase; you review the whole stack when it's ready."),
+         ReviewMode::Accept, AfterMode::Accept, false},
+        {QStringLiteral("overnight"), QStringLiteral("Overnight"),
+         QStringLiteral("Every phase is marked ready, each starts once the one before passes its checks, and the "
+                        "agent reviewer accepts. Start the runner and come back to the stack."),
+         ReviewMode::Accept, AfterMode::Checks, true},
+    };
+}
+
+std::optional<HandsOff> handsOffMode(const QString& key) {
+    for (const HandsOff& m : handsOffModes())
+        if (m.key == key.trimmed().toLower()) return m;
+    return std::nullopt;
+}
+
+QJsonArray handsOffJson() {
+    QJsonArray out;
+    for (const HandsOff& m : handsOffModes())
+        out << QJsonObject{{QStringLiteral("key"), m.key},
+                           {QStringLiteral("label"), m.label},
+                           {QStringLiteral("detail"), m.detail},
+                           {QStringLiteral("review"), reviewModeName(m.review)},
+                           {QStringLiteral("after_mode"), m.afterMode == AfterMode::Checks ? QStringLiteral("checks")
+                                                                                          : QStringLiteral("accept")},
+                           {QStringLiteral("ready"), m.ready}};
+    return out;
+}
+
+QString defaultHandsOff(const QString& configuredReview) {
+    const auto m = reviewModeFromName(configuredReview);
+    return m && *m == ReviewMode::Accept ? QStringLiteral("signoff") : QStringLiteral("check");
+}
+
+QStringList agentChoices(const Installed& installed) {
+    const QList<QPair<QString, QString>> all{
+        {QStringLiteral("claude"), QStringLiteral("claude --model opus")},
+        {QStringLiteral("claude"), QStringLiteral("claude --model sonnet")},
+        {QStringLiteral("codex"), QStringLiteral("codex")},
+        {QStringLiteral("agy"), QStringLiteral("agy --model gemini-4-neon-medium -i")},
+    };
+    QStringList out;
+    for (const auto& [program, command] : all)
+        if (!installed || installed(program)) out << command;
+    return out;
+}
+
 bool agentMay(const QString& action) {
     // queue_verdict isn't here: it's the item's reviewer's alone (cortlandd checks).
-    return action == QLatin1String("queue_add") || action == QLatin1String("queue_list") ||
+    return action == QLatin1String("queue_add") || action == QLatin1String("queue_propose") || action == QLatin1String("queue_list") ||
            action == QLatin1String("queue_show") || action == QLatin1String("queue_status");
 }
 

@@ -403,8 +403,8 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     const bool agent = restricted || (callerSession && (callerSession->isSandboxed() || callerSession->runsAgent())) ||
                        (!callerPane.isEmpty() && taskOfWorkerConst(callerPane));
     if (agent && !queue::agentMay(action)) {
-        conn->reply(qFail(QStringLiteral("Not from an agent's pane: there, the queue only adds drafts and reads "
-                                         "(add, list, show, status)")));
+        conn->reply(qFail(QStringLiteral("Not from an agent's pane: there, the queue only adds drafts, proposes "
+                                         "plans and reads (add, propose, list, show, status)")));
         return;
     }
     // Which repository: a sandboxed pane's own; otherwise the request's
@@ -435,7 +435,9 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     // lead"); a queue worker's or reviewer's pane doesn't (its fix items
     // take their owner's lead), and you (no agent) lead nothing.
     QString adder;
-    if (action == QLatin1String("queue_add") && !callerPane.isEmpty() && callerSession && callerSession->runsAgent()) {
+    // A proposal records the same pane: it leads what the person adds from it.
+    if ((action == QLatin1String("queue_add") || action == QLatin1String("queue_propose")) && !callerPane.isEmpty() &&
+        callerSession && callerSession->runsAgent()) {
         const taskboard::Task* t = taskOfWorkerConst(callerPane);
         if (!t || !isQueueLead(t->leadPane)) adder = callerPane;
     }
@@ -608,6 +610,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     stacks << so;
                 }
                 res[QStringLiteral("stacks")] = stacks;
+                // Plans agents proposed, waiting for the person's Add.
+                QJsonArray proposals;
+                for (const queue::Proposal& p : queue::loadProposals(qdir))
+                    if (auto preview = queue::proposalPreview(p)) proposals << *preview;
+                if (!proposals.isEmpty()) res[QStringLiteral("proposals")] = proposals;
                 if (!errors.isEmpty()) res[QStringLiteral("errors")] = QJsonArray::fromStringList(errors);
                 return res;
             },
@@ -659,6 +666,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     QJsonArray items;
                     for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray()) items << withPane(v.toObject());
                     res[QStringLiteral("items")] = items;
+                    if (res.contains(QStringLiteral("proposals"))) {
+                        QJsonArray proposals;
+                        for (const QJsonValue& v : res.value(QStringLiteral("proposals")).toArray())
+                            proposals << queueProposalLive(v.toObject());
+                        res[QStringLiteral("proposals")] = proposals;
+                    }
                     const QueueRunner& q = m_queues[root];
                     if (!q.dropErrors.isEmpty()) {
                         QJsonArray errors = res.value(QStringLiteral("errors")).toArray();
@@ -675,6 +688,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     const bool hasChecks = repoHasChecks(root, m_config);
 
     if (action == QLatin1String("queue_add")) return reply(queueAdd(root, r, agent, false, adder, restricted));
+    if (action == QLatin1String("queue_propose") || action.startsWith(QLatin1String("queue_proposal_")))
+        return queueProposal(conn, action, r, root, agent, adder, restricted);
 
     // Drag to reorder: the ids in their new panel order.
     if (action == QLatin1String("queue_order")) {
@@ -971,7 +986,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
 }
 
 QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped,
-                                   const QString& adder, bool restricted) {
+                                   const QString& adder, bool restricted, const QueueAddAs& as) {
     const QString qdir = queue::queueDir(root);
     auto taken = [qdir](const QString& id) {
         return QFileInfo::exists(queue::itemPath(qdir, id)) || QFileInfo::exists(queue::stackPath(qdir, id));
@@ -980,7 +995,8 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
 
     const QString text = r.value(QStringLiteral("text")).toString();
     if (text.trimmed().isEmpty() || text.size() > 200000) return qFail(QStringLiteral("queue add needs a spec"));
-    const bool wantReady = r.value(QStringLiteral("ready")).toBool() && !agent;
+    // A proposal's Add is the person's: ready when their choice says so.
+    const bool wantReady = r.value(QStringLiteral("ready")).toBool() && (!agent || as.person);
     QStringList after;
     for (const QJsonValue& v : r.value(QStringLiteral("after")).toArray()) after << v.toString().trimmed().toLower();
     for (const QString& a : after)
@@ -993,7 +1009,8 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     // what was dropped goes in the reply's note.
     QStringList limited;
     // Overrides from the command line, on top of the file's own fields.
-    auto override = [&](queue::Item& it, bool first) {
+    auto override = [&](queue::Item& it, int index) {
+        const bool first = index == 0;
         if (r.contains(QStringLiteral("worker")) && !agent) it.worker = r.value(QStringLiteral("worker")).toString();
         if (agent) {
             const QStringList dropped =
@@ -1004,6 +1021,8 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         }
         if (!afterMode.isEmpty())
             it.afterMode = afterMode == QLatin1String("checks") ? queue::AfterMode::Checks : queue::AfterMode::Accept;
+        // The person's choices from a proposal's preview, on what the agent may set.
+        if (as.person) as.person(it, index);
         if (first)
             for (const QString& a : after)
                 if (!it.after.contains(a)) it.after << a;
@@ -1053,6 +1072,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     };
     auto notes = [&](QJsonObject& out, const QString& draftNote) {
         QStringList parts;
+        if (as.person) return;  // the person chose those fields in the preview
         if (agent && r.value(QStringLiteral("ready")).toBool()) parts << draftNote;
         if (!limited.isEmpty())
             parts << QStringLiteral("From an agent's pane these are the person's to set, so they were left out: %1 "
@@ -1070,10 +1090,11 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         for (int i = 0; i < plan->items.size(); ++i) {
             queue::Item& it = plan->items[i];
             it.lead = plan->stack.lead;
-            override(it, i == 0);
+            override(it, i);
             it.created = created(i);
             if (const QString e = makeReady(it); !e.isEmpty()) return qFail(QStringLiteral("%1: %2").arg(it.title, e));
         }
+        if (as.dryRun) return qOk({{QStringLiteral("title"), plan->stack.title}, {QStringLiteral("phases"), int(plan->items.size())}});
         QString error;
         if (!queue::createStack(qdir, plan->stack, &error)) return qFail(error);
         QJsonArray ids;
@@ -1107,7 +1128,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     if (it.title.isEmpty()) return qFail(QStringLiteral("queue add needs a spec"));
     if (r.contains(QStringLiteral("done_when"))) it.doneWhen = r.value(QStringLiteral("done_when")).toString().trimmed();
     if (it.doneWhen.isEmpty()) it.doneWhen = QStringLiteral("verify");
-    override(it, true);
+    override(it, 0);
     it.created = created(0);
 
     std::optional<queue::Item> owner;
@@ -1128,6 +1149,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     if (owner && it.lead.trimmed().isEmpty()) it.lead = owner->lead;
     else if (const QString e = resolveLead(it.lead); !e.isEmpty()) return qFail(e);
     if (const QString e = makeReady(it); !e.isEmpty()) return qFail(e);
+    if (as.dryRun) return qOk({{QStringLiteral("title"), it.title}, {QStringLiteral("phases"), 1}});
     QString error;
     if (!queue::createItem(qdir, it, &error)) return qFail(error);
     if (owner && !queue::saveItem(qdir, *owner, &error)) return qFail(error);
@@ -1140,6 +1162,182 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     notes(out, QStringLiteral("Added as a draft: items from an agent's pane always are"));
     queueTick(root);
     return qOk(out);
+}
+
+// --- Proposed plans (docs/queue.md, "Proposed plans") ------------------------------
+
+QJsonObject DaemonServer::queueProposalLive(QJsonObject o) const {
+    const QString pane = o.value(QStringLiteral("pane")).toString();
+    const DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane);
+    const bool open = s && !s->exited;
+    o[QStringLiteral("pane_open")] = open;
+    if (open) o[QStringLiteral("pane_label")] = senderLabel(pane);
+    // What the preview's pickers start from: [queue]'s, and what's installed.
+    const QString worker = m_config->queueWorker();
+    o[QStringLiteral("default_worker")] = worker;
+    o[QStringLiteral("default_reviewer")] = m_config->queueReviewer().trimmed().isEmpty()
+                                                ? queue::defaultReviewer(worker, cliInstalled)
+                                                : m_config->queueReviewer().trimmed();
+    o[QStringLiteral("default_review")] = queue::reviewModeName(queue::reviewModeOf({}, m_config->queueReview()));
+    o[QStringLiteral("hands_off")] = queue::defaultHandsOff(m_config->queueReview());
+    o[QStringLiteral("modes")] = queue::handsOffJson();
+    const QStringList choices = queue::agentChoices(cliInstalled);
+    o[QStringLiteral("choices")] = QJsonArray::fromStringList(choices);
+    // Who reviews each worker when the reviewer is left to [queue].
+    QStringList workers = choices;
+    workers << worker;
+    for (const QJsonValue& ph : o.value(QStringLiteral("phases")).toArray())
+        workers << ph.toObject().value(QStringLiteral("suggested")).toObject().value(QStringLiteral("worker")).toString();
+    QJsonObject autoReviewer;
+    for (const QString& w : workers)
+        if (!w.trimmed().isEmpty())
+            autoReviewer[w.trimmed()] = m_config->queueReviewer().trimmed().isEmpty() ? queue::defaultReviewer(w, cliInstalled)
+                                                                                     : m_config->queueReviewer().trimmed();
+    o[QStringLiteral("auto_reviewer")] = autoReviewer;
+    return o;
+}
+
+void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
+                                 bool agent, const QString& adder, bool restricted) {
+    const QString qdir = queue::queueDir(root);
+    auto reply = [conn](const QJsonObject& o) { conn->reply(o); };
+    auto fail = [conn](const QString& e) { conn->reply(qFail(e)); };
+
+    if (action == QLatin1String("queue_propose")) {
+        for (const char* k : {"fix_of", "after", "worker", "ready", "title", "done_when", "after_mode"})
+            if (r.contains(QLatin1String(k)))
+                return fail(QStringLiteral("queue propose takes the plan only (--file plan.md or -): its fields go "
+                                           "in its front matter"));
+        const QString text = r.value(QStringLiteral("text")).toString();
+        // Validated as queue add would take it from this pane; nothing is created.
+        const QJsonObject check = queueAdd(root, {{QStringLiteral("text"), text}}, agent, false, adder, restricted,
+                                           QueueAddAs{true, {}});
+        if (!check.value(QStringLiteral("ok")).toBool()) return reply(check);
+        queue::Proposal p;
+        p.id = queue::newProposalId([&](const QString& id) { return QFileInfo::exists(queue::proposalPath(qdir, id)); });
+        if (p.id.isEmpty()) return fail(QStringLiteral("Couldn't choose a proposal id"));
+        p.pane = adder;
+        p.restricted = restricted;
+        p.text = text;
+        p.created = now(true);
+        QString error;
+        if (!queue::saveProposal(qdir, p, &error)) return fail(error);
+        // One pending plan per pane: this one replaces what it proposed before.
+        QJsonArray replaced;
+        if (!p.pane.isEmpty())
+            for (const queue::Proposal& old : queue::loadProposals(qdir))
+                if (old.id != p.id && old.pane == p.pane && queue::removeProposal(qdir, old.id)) replaced << old.id;
+        queueChanged(root);
+        const QJsonObject res = check.value(QStringLiteral("result")).toObject();
+        QJsonObject out{{QStringLiteral("proposal"), p.id},
+                        {QStringLiteral("title"), res.value(QStringLiteral("title"))},
+                        {QStringLiteral("phases"), res.value(QStringLiteral("phases"))},
+                        {QStringLiteral("file"), queue::proposalPath(qdir, p.id)},
+                        {QStringLiteral("note"),
+                         QStringLiteral("Proposed: the person previews it in the queue panel, chooses the workers, "
+                                        "reviewers and how hands-off, and adds it. Nothing is added until they do. "
+                                        "If they want changes, it comes to this pane; propose again to replace it")}};
+        if (!replaced.isEmpty()) out[QStringLiteral("replaced")] = replaced;
+        return reply(qOk(out));
+    }
+
+    // The rest is the person's, from the panel (agentMay refuses agents).
+    if (agent) return fail(QStringLiteral("Not from an agent's pane: adding a proposed plan is the person's"));
+    const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
+    QString why;
+    const std::optional<queue::Proposal> p = queue::loadProposal(qdir, id, &why);
+    if (!p) return fail(why);
+    const DaemonSession* s = p->pane.isEmpty() ? nullptr : findSessionByPaneId(p->pane);
+    const bool live = s && !s->exited;
+    auto tellPane = [&](const QString& kind, const QString& text) {
+        if (!live) return;
+        deliverMail(p->pane, agentmail::wrap(QStringLiteral("the person"), text,
+                                             {{QStringLiteral("proposal"), p->id}, {QStringLiteral("kind"), kind}}));
+    };
+
+    if (action == QLatin1String("queue_proposal_discard")) {
+        if (!queue::removeProposal(qdir, p->id)) return fail(QStringLiteral("Couldn't remove proposed plan %1").arg(p->id));
+        queueChanged(root);
+        return reply(qOk({{QStringLiteral("proposal"), p->id}, {QStringLiteral("discarded"), true}}));
+    }
+
+    if (action == QLatin1String("queue_proposal_change")) {
+        if (!live)
+            return fail(QStringLiteral("The pane that proposed %1 is closed: Add it as it is, or Discard it").arg(p->id));
+        const QString text = r.value(QStringLiteral("text")).toString().trimmed();
+        tellPane(QStringLiteral("proposal_change"),
+                 QStringLiteral("The person wants changes%1\n\n(To your proposed plan %2. Propose the revised plan with "
+                                "cortland-ctl queue propose; it replaces this one.)")
+                     .arg(text.isEmpty() ? QStringLiteral(".") : QStringLiteral(": ") + text, p->id));
+        return reply(qOk({{QStringLiteral("proposal"), p->id}, {QStringLiteral("sent"), true},
+                          {QStringLiteral("pane"), p->pane}}));
+    }
+
+    if (action != QLatin1String("queue_proposal_add")) return fail(QStringLiteral("Unknown command: %1").arg(action));
+
+    // The person's choices. A hands-off mode sets review, after_mode and
+    // whether every phase is marked ready; review and after_mode given on
+    // their own win over it.
+    std::optional<queue::HandsOff> mode;
+    if (const QString m = r.value(QStringLiteral("mode")).toString(); !m.isEmpty()) {
+        mode = queue::handsOffMode(m);
+        if (!mode) return fail(QStringLiteral("mode is check, signoff or overnight"));
+    }
+    std::optional<queue::ReviewMode> review = mode ? std::optional(mode->review) : std::nullopt;
+    if (r.contains(QStringLiteral("review"))) {
+        review = queue::reviewModeFromName(r.value(QStringLiteral("review")).toString());
+        if (!review) return fail(QStringLiteral("review is suggest, send_back, accept or off"));
+    }
+    std::optional<queue::AfterMode> afterMode = mode ? std::optional(mode->afterMode) : std::nullopt;
+    if (r.contains(QStringLiteral("after_mode"))) {
+        const QString a = r.value(QStringLiteral("after_mode")).toString();
+        if (a != QLatin1String("accept") && a != QLatin1String("checks")) return fail(QStringLiteral("after_mode is accept or checks"));
+        afterMode = a == QLatin1String("checks") ? queue::AfterMode::Checks : queue::AfterMode::Accept;
+    }
+    const bool sandbox = r.value(QStringLiteral("sandbox")).toBool(true);
+    const bool ready = mode ? mode->ready : r.value(QStringLiteral("ready")).toBool();
+    // Worker and reviewer per phase: phases[i]'s, else the request's, else
+    // what the agent suggested (the preview preselects it); "" is [queue]'s.
+    const auto preview = queue::proposalPreview(*p, &why);
+    if (!preview) return fail(why);
+    const QJsonArray phases = preview->value(QStringLiteral("phases")).toArray();
+    const QJsonArray chosen = r.value(QStringLiteral("phases")).toArray();
+    auto pick = [&](int i, const QString& key) {
+        const QJsonObject c = chosen.at(i).toObject();
+        if (c.contains(key)) return c.value(key).toString().trimmed();
+        if (r.contains(key)) return r.value(key).toString().trimmed();
+        return phases.at(i).toObject().value(QStringLiteral("suggested")).toObject().value(key).toString().trimmed();
+    };
+    auto person = [&](queue::Item& it, int i) {
+        it.worker = pick(i, QStringLiteral("worker"));
+        it.reviewBy = pick(i, QStringLiteral("review_by"));
+        if (review) it.review = queue::reviewModeName(*review);
+        if (afterMode) it.afterMode = *afterMode;
+        it.sandbox = sandbox;
+    };
+    // The proposing pane leads it, while it's open; else nobody does.
+    QJsonObject res = queueAdd(root, {{QStringLiteral("text"), p->text}, {QStringLiteral("ready"), ready}}, true, false,
+                               live ? p->pane : QString(), live && p->restricted, QueueAddAs{false, person});
+    if (!res.value(QStringLiteral("ok")).toBool()) return reply(res);
+    queue::removeProposal(qdir, p->id);
+    QJsonObject out = res.value(QStringLiteral("result")).toObject();
+    out[QStringLiteral("proposal")] = p->id;
+    if (mode) out[QStringLiteral("mode")] = mode->key;
+    res[QStringLiteral("result")] = out;
+    const QJsonArray ids = out.contains(QStringLiteral("items")) ? out.value(QStringLiteral("items")).toArray()
+                                                                  : QJsonArray{out.value(QStringLiteral("id"))};
+    QStringList idList;
+    for (const QJsonValue& v : ids) idList << v.toString();
+    tellPane(QStringLiteral("proposal_added"),
+             QStringLiteral("The person added your proposed plan %1 to the queue: %2%3.%4")
+                 .arg(p->id, out.contains(QStringLiteral("stack")) ? out.value(QStringLiteral("stack")).toString() + QStringLiteral(" (")
+                                                                   : QString(),
+                      idList.join(QStringLiteral(", ")) + (out.contains(QStringLiteral("stack")) ? QStringLiteral(")") : QString()),
+                      out.value(QStringLiteral("lead")).toString() == p->pane
+                          ? QStringLiteral(" You lead it: its workers' questions come to this pane first.")
+                          : QString()));
+    queueChanged(root);
+    reply(res);
 }
 
 // --- The folder watcher -------------------------------------------------------------

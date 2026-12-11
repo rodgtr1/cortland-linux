@@ -88,6 +88,57 @@ All four ways end up as the same file. Every new item is a **draft**, except
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
    and becomes a draft if it has no `state`.
 
+## Proposed plans
+
+An agent's `queue add` puts drafts straight in, with the fields that are yours
+left out (above). A planning agent can instead **propose** the plan, so you see
+it whole and choose those fields before anything lands:
+
+```sh
+cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stack: true
+```
+
+- `propose` works from an agent's pane. It checks the plan as `queue add`
+  would (the same errors), then keeps it as a **proposal** in
+  `.cortland/queue/proposals/<id>.json` (ids are `p` plus four characters):
+  not an item, nothing runnable. It records the proposing pane and replies
+  with the proposal's id. A newer proposal from the same pane replaces its
+  older one, so an agent revising its plan just proposes again.
+- **The preview** sits at the top of the queue panel, above Needs you: the
+  plan's title and intro, its phases on a track (the tracks' own stations),
+  each phase's spec rendered and its done-when, and the worker and reviewer
+  each phase will get. Those are yours to set, so here they're one-click
+  choices: `[queue]`'s default, Claude's Opus and Sonnet, Codex and Neon (the
+  ones installed), and what the plan names, marked "✦ suggested by the
+  agent". What the agent wrote for `worker` and `review_by` is preselected,
+  nothing more: it takes effect only when you click Add. Review mode and
+  sandbox (on unless you turn it off) are chosen there too.
+- **How hands-off**, one choice that sets several fields at once:
+  - *Check each step* (`check`): `review: suggest`, `after_mode: accept`.
+  - *Agent signs off, you review at the end* (`signoff`): `review: accept`,
+    `after_mode: accept`; you review the stack on its Stack ready card.
+  - *Overnight* (`overnight`): `review: accept`, `after_mode: checks`, and
+    every phase marked ready on Add; start the runner and come back.
+  The preselected one is `signoff` when `[queue] review = "accept"`, else
+  `check`. The review mode can still be changed after picking one.
+- **Add** turns the proposal into items exactly as `queue add` from the
+  proposing pane would (what an agent may not set stays out), then applies
+  your choices to every item. The proposing pane leads the stack (The lead)
+  while it's open; once it's closed, Add still works, with no lead. Items are
+  drafts unless the mode is overnight. The proposal goes, and the agent's
+  pane is told what was added.
+- **Change** types "The person wants changes: <what you wrote>" into the
+  proposing pane's input; the proposal stays until the agent proposes again.
+  It's disabled once that pane is closed.
+- **Discard** removes the proposal.
+
+From the terminal, the same as the panel's buttons: `cortland-ctl queue
+proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by
+cmd] [--review mode] [--after-mode accept|checks] [--unsandboxed]`, `queue
+proposal change <p…> [text]`, `queue proposal discard <p…>` (not from agent
+panes). Without `--worker` / `--review-by`, Add takes what the preview
+preselects: the plan's suggestion, else `[queue]`'s.
+
 ## Dependencies
 
 `after: [q7k2m]` means this item builds on q7k2m's work. That decides two
@@ -543,6 +594,10 @@ questions; the reviewer checks the work.
 ```
 cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks]
                                                   [--worker CMD] [--ready] [--fix-of q…]
+cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview and add (agents' panes too)
+cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
+                                [--review R] [--after-mode accept|checks] [--unsandboxed]   (yours)
+cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--json]
 cortland-ctl queue show <id>
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
@@ -576,6 +631,8 @@ https://claude.ai/artifact/33Mqj3RX37fQ9bdjgnDym1 (Catppuccin colours, taken
 from the Omarchy theme). Build to that mock. It replaces the list layout
 sketched below where they differ.
 
+- **Proposed plans** above everything else: an agent's proposal as its
+  preview (Proposed plans), with Add, Change and Discard.
 - **Needs you** strip at the top: a ready stack's card first (Stack
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).

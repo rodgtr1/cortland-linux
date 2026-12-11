@@ -1357,11 +1357,104 @@ private slots:
     }
 
     void agentMay_onlyDraftsAndReads() {
-        for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
+        for (const char* a : {"queue_add", "queue_propose", "queue_list", "queue_show", "queue_status"})
+            QVERIFY(agentMay(QLatin1String(a)));
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
-                              "queue_escalate", "queue_overrule"})
+                              "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
+                              "queue_proposal_discard"})
             QVERIFY(!agentMay(QLatin1String(a)));
+    }
+
+    // Proposed plans: kept beside the items, never one of them.
+    void proposal_savedLoadedRemoved() {
+        QTemporaryDir dir;
+        Proposal p;
+        p.id = newProposalId([](const QString&) { return false; });
+        QVERIFY(isProposalId(p.id));
+        QVERIFY(!isProposalId(QStringLiteral("q7k2m")));
+        p.pane = QStringLiteral("pane-1");
+        p.text = QStringLiteral("Do it.\n");
+        p.created = QStringLiteral("2026-12-11T10:00:00.000Z");
+        QVERIFY(saveProposal(dir.path(), p));
+        QVERIFY(proposalPath(dir.path(), p.id).endsWith(QStringLiteral("/proposals/") + p.id + QStringLiteral(".json")));
+        Proposal older = p;
+        older.id = QStringLiteral("paaaa");
+        older.created = QStringLiteral("2026-12-11T09:00:00.000Z");
+        older.restricted = true;
+        QVERIFY(saveProposal(dir.path(), older));
+        const QList<Proposal> all = loadProposals(dir.path());
+        QCOMPARE(all.size(), 2);
+        QCOMPARE(all.first().id, QStringLiteral("paaaa"));  // oldest first
+        QVERIFY(all.first().restricted);
+        QCOMPARE(all.last().pane, QStringLiteral("pane-1"));
+        QCOMPARE(all.last().text, QStringLiteral("Do it.\n"));
+        QVERIFY(loadItems(dir.path()).isEmpty());  // not items
+        QVERIFY(removeProposal(dir.path(), QStringLiteral("paaaa")));
+        QVERIFY(!loadProposal(dir.path(), QStringLiteral("paaaa")));
+        QCOMPARE(loadProposals(dir.path()).size(), 1);
+    }
+
+    void proposal_previewOfAStack() {
+        Proposal p;
+        p.id = QStringLiteral("pbbbb");
+        p.pane = QStringLiteral("pane-1");
+        p.text = QStringLiteral("---\ntitle: Search sort\nstack: true\nworker: claude --model opus\n"
+                                "review_by: codex\nsandbox: false\n---\nWhy: results jump around.\n"
+                                "## Phase 1: query\nSort in the query.\n"
+                                "## Phase 2: UI\nworker: claude --model sonnet\ndone_when: The control sorts.\nA control.\n");
+        QString why;
+        const auto v = proposalPreview(p, &why);
+        QVERIFY2(v, qPrintable(why));
+        QCOMPARE((*v)["title"].toString(), QStringLiteral("Search sort"));
+        QVERIFY((*v)["stack"].toBool());
+        QCOMPARE((*v)["pane"].toString(), QStringLiteral("pane-1"));
+        QVERIFY((*v)["intro"].toString().contains(QStringLiteral("results jump around")));
+        const QJsonArray phases = (*v)["phases"].toArray();
+        QCOMPARE(phases.size(), 2);
+        const QJsonObject one = phases[0].toObject(), two = phases[1].toObject();
+        QCOMPARE(one["label"].toString(), QStringLiteral("1 · Phase 1: query"));
+        QVERIFY(one["body"].toString().contains(QStringLiteral("Sort in the query.")));
+        QCOMPARE(one["done_when"].toString(), QStringLiteral("verify"));
+        // What the agent wrote for the person's fields is only a suggestion.
+        QCOMPARE(one["suggested"].toObject()["worker"].toString(), QStringLiteral("claude --model opus"));
+        QCOMPARE(one["suggested"].toObject()["review_by"].toString(), QStringLiteral("codex"));
+        QCOMPARE(one["suggested"].toObject()["sandbox"].toBool(true), false);
+        QCOMPARE(two["suggested"].toObject()["worker"].toString(), QStringLiteral("claude --model sonnet"));
+        QCOMPARE(two["done_when"].toString(), QStringLiteral("The control sorts."));
+        QCOMPARE(two["body"].toString().trimmed(), QStringLiteral("A control."));
+    }
+
+    void proposal_previewOfOneItemAndABadPlan() {
+        Proposal p;
+        p.id = QStringLiteral("pcccc");
+        p.text = QStringLiteral("Sort search results by updated_at.\nTouch src/search only.\n");
+        auto v = proposalPreview(p);
+        QVERIFY(v);
+        QVERIFY(!(*v)["stack"].toBool());
+        QCOMPARE((*v)["title"].toString(), QStringLiteral("Sort search results by updated_at."));
+        QCOMPARE((*v)["phases"].toArray().size(), 1);
+        QVERIFY((*v)["phases"].toArray()[0].toObject()["suggested"].toObject().isEmpty());
+        p.text = QStringLiteral("---\ntitle: X\nstack: true\n---\nno sections\n");
+        QString why;
+        QVERIFY(!proposalPreview(p, &why));
+        QVERIFY(why.contains(QStringLiteral("## ")));
+    }
+
+    void handsOff_modes() {
+        const auto check = handsOffMode(QStringLiteral("check"));
+        QVERIFY(check && check->review == ReviewMode::Suggest && check->afterMode == AfterMode::Accept && !check->ready);
+        const auto signoff = handsOffMode(QStringLiteral("signoff"));
+        QVERIFY(signoff && signoff->review == ReviewMode::Accept && signoff->afterMode == AfterMode::Accept && !signoff->ready);
+        const auto night = handsOffMode(QStringLiteral("Overnight"));
+        QVERIFY(night && night->review == ReviewMode::Accept && night->afterMode == AfterMode::Checks && night->ready);
+        QVERIFY(!handsOffMode(QStringLiteral("yolo")));
+        QCOMPARE(handsOffJson().size(), 3);
+        QCOMPARE(defaultHandsOff(QStringLiteral("accept")), QStringLiteral("signoff"));
+        QCOMPARE(defaultHandsOff(QString()), QStringLiteral("check"));
+        QCOMPARE(agentChoices([](const QString& p) { return p == QLatin1String("claude"); }),
+                 (QStringList{QStringLiteral("claude --model opus"), QStringLiteral("claude --model sonnet")}));
+        QCOMPARE(agentChoices().size(), 4);
     }
 
     void loadItemAndStack_andReportPath() {
