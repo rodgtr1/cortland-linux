@@ -8,6 +8,10 @@
 // global and system git config hidden so a signing or alias setting cannot
 // change the outcome.
 
+#include <QMutex>
+#include <QSet>
+#include <QThread>
+#include <QThreadPool>
 #include <QtTest>
 
 #include <QDir>
@@ -422,6 +426,48 @@ struct VerifyRig {
             [this](const QString& id) { return holds && id == "p1"; },
         });
     }
+    // A provenance lookup that doesn't end while its checkout is in `stuck`
+    // (set on the GUI thread; read by the lookup off it).
+    QMutex stuckLock;
+    QSet<QString> stuck;
+    void setStuck(const QString& root, bool on) {
+        QMutexLocker lock(&stuckLock);
+        if (on) stuck.insert(QDir::cleanPath(root));
+        else stuck.remove(QDir::cleanPath(root));
+    }
+    void slowLookups() {
+        VerifyModel::Environment env{
+            [this] { return global; },
+            [this] { return panes; },
+            [this](const QString& id, const QString& text) {
+                sent << id + ": " + text;
+                return true;
+            },
+            [this](const QString& text) { clipboard = text; },
+            [] { return false; },
+            [this] { return bwrap; },
+            [this](const QString& id) { return holds && id == "p1"; },
+        };
+        env.provenance = [this](const QString& fileRoot) {
+            for (;;) {
+                {
+                    QMutexLocker lock(&stuckLock);
+                    if (!stuck.contains(QDir::cleanPath(fileRoot))) break;
+                }
+                QThread::msleep(10);
+            }
+            return verify::provenance(fileRoot);
+        };
+        model->setEnvironment(env);
+    }
+    ~VerifyRig() {
+        // No lookup is left waiting on this rig.
+        {
+            QMutexLocker lock(&stuckLock);
+            stuck.clear();
+        }
+        QThreadPool::globalInstance()->waitForDone();
+    }
     QVariantMap state_() { return model->stateFor(repo.path); }
     void setCommands(const QStringList& commands, int timeout = 600) {
         global["commands"] = QVariant(commands);
@@ -443,6 +489,19 @@ struct VerifyRig {
         }
         repo.git({"push", "-q", "-u", "origin", "main"});
     }
+    // A verify.toml with this [proof], made here (untracked): its serve
+    // starts without asking.
+    static QByteArray proofToml(const proof::Config& c) {
+        auto quoted = [](const QString& v) {
+            return '"' + v.toUtf8().replace('\\', "\\\\").replace('"', "\\\"") + '"';
+        };
+        QByteArray toml = "[proof]\n";
+        if (!c.serve.isEmpty()) toml += "serve = " + quoted(c.serve) + "\n";
+        if (!c.url.isEmpty()) toml += "url = " + quoted(c.url) + "\n";
+        toml += "serve_timeout = " + QByteArray::number(c.serveTimeout) + "\n";
+        return toml;
+    }
+    void writeProof(const proof::Config& c) { writeFile(proofToml(c)); }
     QVariantMap prompt() { return model->prompt(); }
     // Waits for the provenance lookups (off the GUI thread) to end.
     bool settle(const QString& root = {}) {
@@ -6427,6 +6486,7 @@ max_auto_rounds = 3
         c.serve = "touch started; " + fakesite::command(port, rig.repo.path);
         c.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
         c.serveTimeout = 15;
+        rig.writeProof(c);
         const QList<QList<proof::Step>> parts{{proof::Step{"open", "/", {}, -1}}};
         QList<proof::Ran> got;
         auto shoot = [&](const QString& pane) {
@@ -6452,9 +6512,11 @@ max_auto_rounds = 3
         // No serve.
         const proof::Config saved = c;
         c.serve.clear();
+        rig.writeProof(c);
         QVERIFY(shoot("p1"));
         QVERIFY(got[0].note.contains("no [proof] serve"));
         c = saved;
+        rig.writeProof(c);
         // A sandbox with no network: a browser couldn't reach the site.
         rig.panes[0].sandboxed = true;
         rig.panes[0].sandboxRoot = rig.repo.path;
@@ -6575,6 +6637,345 @@ max_auto_rounds = 3
         QVERIFY2(got[0].note.contains("no Chromium-family browser"), qPrintable(got[0].note));
     }
 
+    // The serve that starts is the one that was allowed. A pull while the
+    // checks run (they keep the settings they started with) brings a
+    // verify.toml with another serve: the proof's screenshots and Try it
+    // refuse it, and nothing of it starts, until that file is allowed.
+    void proofServeIsTheAllowedOneWhileTheChecksRun() {
+        VerifyRig rig;
+        QFile index(rig.repo.file("index.html"));
+        QVERIFY(index.open(QIODevice::WriteOnly));
+        index.write("<h1>Hello</h1>");
+        index.close();
+        QTemporaryDir flags;
+        const QByteArray check = QStringLiteral("commands = [\"while [ ! -e %1/go ]; do sleep 0.02; done\"]\n")
+                                     .arg(flags.path())
+                                     .toUtf8();
+        const quint16 port = fakesite::freePort();
+        proof::Config allowed;
+        allowed.serve = "touch old-started; " + fakesite::command(port, rig.repo.path);
+        allowed.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
+        allowed.serveTimeout = 15;
+        rig.writeFetched(check + VerifyRig::proofToml(allowed));
+        const QString approve = QStringLiteral("Approve this repository's checks to let Cortland start its site");
+        // A browser that's there, so without the gate the site would start.
+        qputenv("CORTLAND_PROOF_BROWSER", "/bin/true");
+        auto unset = qScopeGuard([] { qunsetenv("CORTLAND_PROOF_BROWSER"); });
+
+        rig.model->review(rig.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.prompt().isEmpty(), 10000);
+        rig.model->allowAlways(rig.repo.path, rig.prompt().value("hash").toString());
+        if (!rig.model->isRunning(rig.repo.path)) QVERIFY(rig.model->run(rig.repo.path));
+        QVERIFY(rig.model->isRunning(rig.repo.path));
+
+        // The pull: another serve, fetched, while they run.
+        proof::Config pulled = allowed;
+        pulled.serve = "touch new-started; " + fakesite::command(port, rig.repo.path);
+        rig.writeFetched(check + VerifyRig::proofToml(pulled));
+        QVERIFY(rig.model->isRunning(rig.repo.path));
+        QCOMPARE(verify::proofConfig(rig.repo.path).serve, pulled.serve);  // what the callers read
+
+        QList<proof::Ran> got;
+        auto shoot = [&] {
+            got.clear();
+            bool done = false;
+            // As takeProof calls it: with the [proof] it read just now.
+            rig.model->runProofShots("p1", rig.repo.path, {{proof::Step{"open", "/", {}, -1}}},
+                                     verify::proofConfig(rig.repo.path), [&](const QList<proof::Ran>& r) {
+                                         got = r;
+                                         done = true;
+                                     });
+            return QTest::qWaitFor([&] { return done; }, 20000);
+        };
+        bool ok = false;
+        QString error;
+        auto tryIt = [&] {
+            bool answered = false;
+            rig.model->startProofSite("p1", rig.repo.path, verify::proofConfig(rig.repo.path),
+                                      [&](bool o, const QString&, const QString& e) {
+                                          ok = o;
+                                          error = e;
+                                          answered = true;
+                                      });
+            return QTest::qWaitFor([&] { return answered; }, 20000);
+        };
+        // Once the new file's lookup ends (it's fetched).
+        QTRY_COMPARE_WITH_TIMEOUT(rig.model->siteRefusal(rig.repo.path), approve, 10000);
+        QVERIFY(shoot());
+        QCOMPARE(got.size(), 1);
+        QCOMPARE(got[0].state, QStringLiteral("error"));
+        QCOMPARE(got[0].note, approve);
+        QVERIFY(tryIt());
+        QVERIFY(!ok);
+        QCOMPARE(error, approve);
+        QTest::qWait(300);
+        QVERIFY(!QFile::exists(rig.repo.file("new-started")));
+        QVERIFY(!QFile::exists(rig.repo.file("old-started")));
+        QVERIFY(!fakesite::answers(QUrl(pulled.url)));
+        QVERIFY(rig.model->isRunning(rig.repo.path));
+
+        // The checks end; the new file is asked about, and allowed: it runs.
+        QVERIFY(QFile(flags.filePath("go")).open(QIODevice::WriteOnly));
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.model->isRunning(rig.repo.path), 10000);
+        rig.model->review(rig.repo.path);
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.prompt().isEmpty(), 10000);
+        QVERIFY(rig.prompt().value("commands").toStringList().join("\n").contains("new-started"));
+        rig.model->allowAlways(rig.repo.path, rig.prompt().value("hash").toString());
+        QCOMPARE(rig.model->siteRefusal(rig.repo.path), QString());
+        QVERIFY(tryIt());
+        QVERIFY2(ok, qPrintable(error));
+        QVERIFY(QFile::exists(rig.repo.file("new-started")));
+        QVERIFY(!QFile::exists(rig.repo.file("old-started")));
+        QVERIFY(fakesite::answers(QUrl(pulled.url)));
+        QVERIFY(rig.model->stopProofSite("p1"));
+        QTRY_VERIFY_WITH_TIMEOUT(!fakesite::answers(QUrl(pulled.url)), 5000);
+        QVERIFY(shoot());
+        QVERIFY2(got[0].note != approve, qPrintable(got[0].note));
+        rig.model->stopAll("done");
+    }
+
+    // The serve that starts comes from the verify.toml the answer was for,
+    // not from what the caller passes.
+    void proofServeComesFromTheFileNotTheCaller() {
+        VerifyRig rig;
+        const quint16 port = fakesite::freePort();
+        proof::Config file;
+        file.serve = "touch from-file; " + fakesite::command(port, rig.repo.path);
+        file.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
+        file.serveTimeout = 15;
+        rig.writeProof(file);
+        proof::Config caller = file;
+        caller.serve = "touch from-caller; " + fakesite::command(port, rig.repo.path);
+        bool answered = false, ok = false;
+        QString error;
+        rig.model->startProofSite("p1", rig.repo.path, caller, [&](bool o, const QString&, const QString& e) {
+            ok = o;
+            error = e;
+            answered = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return answered; }, 20000));
+        QVERIFY2(ok, qPrintable(error));
+        QVERIFY(QFile::exists(rig.repo.file("from-file")));
+        QVERIFY(!QFile::exists(rig.repo.file("from-caller")));
+        rig.model->stopAll("done");
+        // No verify.toml: nothing the caller passes starts.
+        QFile::remove(rig.repo.file(".cortland/verify.toml"));
+        QFile::remove(rig.repo.file("from-file"));
+        answered = false;
+        rig.model->startProofSite("p1", rig.repo.path, caller, [&](bool o, const QString&, const QString& e) {
+            ok = o;
+            error = e;
+            answered = true;
+        });
+        QVERIFY(QTest::qWaitFor([&] { return answered; }, 20000));
+        QVERIFY(!ok);
+        QVERIFY2(error.contains("no [proof] serve"), qPrintable(error));
+        QVERIFY(!QFile::exists(rig.repo.file("from-caller")));
+    }
+
+    // Waiting for a verify.toml's lookup: it ends with a refusal when the
+    // lookup takes too long (once, not again and again); a newer proof drops
+    // an older one's wait; stopAll and a pane closing answer the waits; and a
+    // pane's newer proof that has to wait doesn't hold up other panes'.
+    void proofWaitForTheLookupEnds() {
+        VerifyRig rig;
+        rig.slowLookups();
+        rig.model->setCheckWaitMs(600);
+        rig.panes << VerifyModel::PaneInfo{"p2", rig.repo.path, rig.repo.path, false, {}, {}, true, "Two"};
+        QFile index(rig.repo.file("index.html"));
+        QVERIFY(index.open(QIODevice::WriteOnly));
+        index.write("<h1>Hello</h1>");
+        index.close();
+        const quint16 port = fakesite::freePort();
+        proof::Config c;
+        c.serve = "echo x >> starts; " + fakesite::command(port, rig.repo.path);
+        c.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
+        c.serveTimeout = 15;
+        rig.writeProof(c);
+        qputenv("CORTLAND_PROOF_BROWSER", "none");
+        auto unset = qScopeGuard([] { qunsetenv("CORTLAND_PROOF_BROWSER"); });
+        const QString inTime = QStringLiteral("Cortland couldn't check this repository's settings in time");
+        const QList<QList<proof::Step>> parts{{proof::Step{"open", "/", {}, -1}}};
+        auto starts = [&] {
+            QFile f(rig.repo.file("starts"));
+            return f.open(QIODevice::ReadOnly) ? int(f.readAll().count('\n')) : 0;
+        };
+
+        // (a) The lookup doesn't end: refused once, after the wait.
+        rig.setStuck(rig.repo.path, true);
+        int shotsDone = 0;
+        QList<proof::Ran> got;
+        QElapsedTimer clock;
+        clock.start();
+        rig.model->runProofShots("p1", rig.repo.path, parts, c, [&](const QList<proof::Ran>& r) {
+            got = r;
+            ++shotsDone;
+        });
+        QVERIFY(rig.model->runningShots("p1"));
+        int siteDone = 0;
+        bool ok = true;
+        QString error;
+        rig.model->startProofSite("p2", rig.repo.path, c, [&](bool o, const QString&, const QString& e) {
+            ok = o;
+            error = e;
+            ++siteDone;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(shotsDone == 1 && siteDone == 1, 10000);
+        QVERIFY(clock.elapsed() >= 500);
+        QCOMPARE(got.size(), 1);
+        QCOMPARE(got[0].state, QStringLiteral("error"));
+        QCOMPARE(got[0].note, inTime);
+        QVERIFY(!ok);
+        QCOMPARE(error, inTime);
+        QVERIFY(!rig.model->runningShots("p1"));
+        QTest::qWait(1500);  // nothing waits again behind it
+        QCOMPARE(shotsDone, 1);
+        QCOMPARE(siteDone, 1);
+        QCOMPARE(starts(), 0);
+
+        // (b) A newer proof from the pane drops the older one's wait: once
+        // the answer comes, only the newer one goes on.
+        rig.model->setCheckWaitMs(20000);
+        int olderDone = 0, newerDone = 0;
+        rig.model->runProofShots("p1", rig.repo.path, parts, c, [&](const QList<proof::Ran>&) { ++olderDone; });
+        rig.model->runProofShots("p1", rig.repo.path, parts, c, [&](const QList<proof::Ran>& r) {
+            got = r;
+            ++newerDone;
+        });
+        rig.setStuck(rig.repo.path, false);
+        QTRY_COMPARE_WITH_TIMEOUT(newerDone, 1, 10000);
+        QVERIFY2(got[0].note.contains("no Chromium-family browser"), qPrintable(got[0].note));
+        QTest::qWait(500);
+        QCOMPARE(olderDone, 0);
+        QCOMPARE(newerDone, 1);
+
+        // stopAll, and a pane closing, answer what waits; nothing starts after.
+        rig.setStuck(rig.repo.path, true);
+        c.serveTimeout = 16;  // new content: looked up again
+        rig.writeProof(c);
+        int stoppedShots = 0, stoppedSite = 0, closedShots = 0;
+        QString stoppedError;
+        rig.model->runProofShots("p1", rig.repo.path, parts, c, [&](const QList<proof::Ran>& r) {
+            got = r;
+            ++stoppedShots;
+        });
+        rig.model->startProofSite("p1", rig.repo.path, c, [&](bool o, const QString&, const QString& e) {
+            ok = o;
+            stoppedError = e;
+            ++stoppedSite;
+        });
+        QList<proof::Ran> closedGot;
+        rig.model->runProofShots("p2", rig.repo.path, parts, c, [&](const QList<proof::Ran>& r) {
+            closedGot = r;
+            ++closedShots;
+        });
+        rig.model->paneClosed("p2");
+        QTRY_COMPARE_WITH_TIMEOUT(closedShots, 1, 5000);
+        QCOMPARE(closedGot[0].note, QStringLiteral("its pane closed"));
+        rig.model->stopAll("Cortland is quitting");
+        QTRY_VERIFY_WITH_TIMEOUT(stoppedShots == 1 && stoppedSite == 1, 5000);
+        QCOMPARE(got[0].note, QStringLiteral("Cortland is quitting"));
+        QVERIFY(!ok);
+        QCOMPARE(stoppedError, QStringLiteral("Cortland is quitting"));
+        rig.setStuck(rig.repo.path, false);
+        QTest::qWait(800);
+        QCOMPARE(stoppedShots, 1);
+        QCOMPARE(stoppedSite, 1);
+        QCOMPARE(closedShots, 1);
+        QCOMPARE(starts(), 0);
+        QVERIFY(!fakesite::answers(QUrl(c.url)));
+    }
+
+    // (b) An older proof still waiting for a lookup (in another checkout)
+    // doesn't replace the pane's newer proof, already taking its screenshots,
+    // when that lookup ends.
+    void proofOlderWaitDoesNotReplaceANewerProof() {
+        VerifyRig rig;
+        rig.slowLookups();
+        proof::Config c;
+        c.serve = "echo x >> starts; exec sleep 300";
+        c.url = QStringLiteral("http://127.0.0.1:%1").arg(fakesite::freePort());
+        c.serveTimeout = 120;
+        rig.writeProof(c);
+        qputenv("CORTLAND_PROOF_BROWSER", "/bin/true");
+        auto unset = qScopeGuard([] { qunsetenv("CORTLAND_PROOF_BROWSER"); });
+        auto starts = [&] {
+            QFile f(rig.repo.file("starts"));
+            return f.open(QIODevice::ReadOnly) ? int(f.readAll().count('\n')) : 0;
+        };
+        Repo other;
+        other.write("a.txt", "a\n");
+        other.commitAll("init");
+        proof::Config otherConfig = c;
+        otherConfig.serve = "touch other-started; exec sleep 300";
+        other.write(".cortland/verify.toml", VerifyRig::proofToml(otherConfig));
+        rig.setStuck(other.path, true);
+        const QList<QList<proof::Step>> parts{{proof::Step{"open", "/", {}, -1}}};
+        int olderDone = 0, newerDone = 0;
+        rig.model->runProofShots("p1", other.path, parts, otherConfig, [&](const QList<proof::Ran>&) { ++olderDone; });
+        rig.model->runProofShots("p1", rig.repo.path, parts, c, [&](const QList<proof::Ran>&) { ++newerDone; });
+        QTRY_COMPARE_WITH_TIMEOUT(starts(), 1, 10000);
+        rig.setStuck(other.path, false);
+        QTest::qWait(1500);
+        QVERIFY(!QFile::exists(other.file("other-started")));
+        QCOMPARE(starts(), 1);
+        QVERIFY(rig.model->runningShots("p1"));
+        QCOMPARE(olderDone, 0);
+        QCOMPARE(newerDone, 0);
+        rig.model->stopAll("done");
+        QTRY_COMPARE_WITH_TIMEOUT(newerDone, 1, 5000);
+        QCOMPARE(olderDone, 0);
+    }
+
+    // (c) A pane's newer proof that waits for a lookup in another checkout
+    // stops its older screenshots, and the queue goes on to the next pane's.
+    void proofWaitDoesNotStallOtherPanesScreenshots() {
+        VerifyRig rig;
+        rig.slowLookups();
+        rig.panes << VerifyModel::PaneInfo{"p2", rig.repo.path, rig.repo.path, false, {}, {}, true, "Two"};
+        // A site that never answers: each run holds the queue until it's stopped.
+        proof::Config c;
+        c.serve = "echo x >> starts; exec sleep 300";
+        c.url = QStringLiteral("http://127.0.0.1:%1").arg(fakesite::freePort());
+        c.serveTimeout = 120;
+        rig.writeProof(c);
+        qputenv("CORTLAND_PROOF_BROWSER", "/bin/true");
+        auto unset = qScopeGuard([] { qunsetenv("CORTLAND_PROOF_BROWSER"); });
+        auto starts = [&] {
+            QFile f(rig.repo.file("starts"));
+            return f.open(QIODevice::ReadOnly) ? int(f.readAll().count('\n')) : 0;
+        };
+        const QList<QList<proof::Step>> parts{{proof::Step{"open", "/", {}, -1}}};
+        int p1Done = 0, p2Done = 0;
+        rig.model->runProofShots("p1", rig.repo.path, parts, c, [&](const QList<proof::Ran>&) { ++p1Done; });
+        QTRY_COMPARE_WITH_TIMEOUT(starts(), 1, 10000);
+        rig.model->runProofShots("p2", rig.repo.path, parts, c, [&](const QList<proof::Ran>&) { ++p2Done; });
+        QVERIFY(rig.model->runningShots("p2"));
+        QTest::qWait(300);
+        QCOMPARE(starts(), 1);  // waits its turn
+
+        // p1's next proof is in another checkout whose verify.toml is still
+        // being looked up.
+        Repo other;
+        other.write("a.txt", "a\n");
+        other.commitAll("init");
+        proof::Config otherConfig = c;
+        otherConfig.serve = "touch other-started";
+        other.write(".cortland/verify.toml", VerifyRig::proofToml(otherConfig));
+        rig.setStuck(other.path, true);
+        rig.model->runProofShots("p1", other.path, parts, otherConfig, [&](const QList<proof::Ran>&) { ++p1Done; });
+        QVERIFY(rig.model->runningShots("p1"));
+        // p2's turn comes now, not once that lookup ends.
+        QTRY_COMPARE_WITH_TIMEOUT(starts(), 2, 10000);
+        QCOMPARE(p1Done, 0);
+        QCOMPARE(p2Done, 0);
+        rig.model->stopAll("done");
+        QTRY_VERIFY_WITH_TIMEOUT(p1Done == 1 && p2Done == 1, 5000);
+        rig.setStuck(other.path, false);
+        QTest::qWait(500);
+        QVERIFY(!QFile::exists(other.file("other-started")));
+    }
+
     // A real headless browser on the fake site: typing, clicking, waiting and
     // screenshots; an error page and an element that never shows fail their
     // part with a screenshot of the page as it was. The browser and the site
@@ -6598,6 +6999,7 @@ max_auto_rounds = 3
         c.serve = fakesite::command(port, rig.repo.path);
         c.url = QStringLiteral("http://127.0.0.1:%1").arg(port);
         c.serveTimeout = 15;
+        rig.writeProof(c);
         using S = proof::Step;
         const QList<QList<S>> parts{
             {S{"open", "/", {}, -1}, S{"shot", "Empty", {}, -1}, S{"type", "Ada", "#name", -1},

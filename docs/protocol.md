@@ -2038,7 +2038,14 @@ verify.toml may run, as the checks decide (`VerifyModel::siteRefusal`: a
 fetched file not yet allowed, or declined, is refused with "Approve this
 repository's checks to let Cortland start its site" and no `site`; `serve`
 is listed among the file's commands in the question, and a file with only
-`serve` asks too): `serve` starts in the
+`serve` asks too). The file is judged as it is when the part starts, even
+while the checks run on the copy they started with, and the `serve`, `url`
+and `serve_timeout` used are that judged copy's, never what the caller read
+earlier: a verify.toml pulled in meanwhile can't start a `serve` nobody
+allowed. While that file's provenance is still being looked up the part
+waits, up to 30 s, then is refused with "Cortland couldn't check this
+repository's settings in time"; a newer proof from the pane drops the wait,
+and the pane closing or Cortland stopping answers it with an error. `serve` starts in the
 caller's checkout as a proof command would (its sandbox, refused when that
 sandbox has no network; the checks' environment plus `CORTLAND_PROOF=1`, its
 own process group), after checking nothing answers at `url` already;
