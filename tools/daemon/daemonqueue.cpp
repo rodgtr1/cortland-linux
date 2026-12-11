@@ -387,7 +387,8 @@ static QString sandboxAllowError(const queue::Item& item) {
 void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r,
                                const QString& callerPane, const DaemonSession* callerSession) {
     if (!m_config || !m_config->queueEnabled()) {
-        conn->reply(qFail(QStringLiteral("The queue is experimental and off: set [queue] enabled = true in config.toml")));
+        conn->reply(qFail(QStringLiteral("The queue is off: turn it on in Preferences > Agents > Work queue "
+                                          "([queue] enabled = true in config.toml)")));
         return;
     }
     // The verdict is the item's reviewer's alone, from its pane.

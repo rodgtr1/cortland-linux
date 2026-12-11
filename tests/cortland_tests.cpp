@@ -74,6 +74,7 @@
 #include <QLocalSocket>
 #include "sizeclaim.h"
 #include <QQmlPropertyMap>
+#include <QRegularExpression>
 #include <QQuickView>
 #include <QDesktopServices>
 #include <QImage>
@@ -166,6 +167,17 @@ private:
     QString m_directory;
     QString m_paneId;
     bool m_active = false;
+};
+
+// Preferences' Ollama model list, empty: the dialog loads without a server.
+class FakeOllamaModels : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool available READ available CONSTANT)
+    Q_PROPERTY(QStringList models READ models CONSTANT)
+public:
+    bool available() const { return false; }
+    QStringList models() const { return {}; }
+    Q_INVOKABLE void refresh() {}
 };
 
 // The window's `desktop` for the queue panel: what it copied.
@@ -6983,6 +6995,78 @@ private slots:
         QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
         QTest::qWait(50);
         QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
+    }
+
+    // Preferences > Agents > Work queue: the checkbox shows [queue] enabled
+    // and writes it; an edit to the file by hand shows in it too.
+    void preferencesQueueCheckboxWritesQueueEnabled() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        // The stubs leave most of the dialog's bindings undefined; that noise
+        // isn't what this test is about.
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restore = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        Config config(path);
+        QVERIFY(!config.queueEnabled());
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap stub;
+        stub.insert("userDelegateAgents", QStringList());
+        stub.insert("lastError", QString());
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+        QQuickView window;
+        for (const char* name : {"agentInstaller", "integrations", "riskCenter", "desktop", "automation",
+                                 "daemonControl", "remoteHelper", "approvals"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        const QUrl url("qrc:/PreferencesHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { width: 900; height: 700\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: 3 } }",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(900, 700);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+        QObject* check = nullptr;
+        QTRY_VERIFY((check = prefs->findChild<QObject*>("queueEnabledCheck")) != nullptr);
+        QCOMPARE(check->property("text").toString(),
+                 QString("Run queued specs as agent tasks, checked and reviewed by another model"));
+        QVERIFY(!check->property("checked").toBool());
+
+        // Checking it writes [queue] enabled = true, and the config reloads.
+        check->setProperty("checked", true);
+        QMetaObject::invokeMethod(check, "toggled");
+        QTRY_VERIFY(config.queueEnabled());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(f.readAll());
+        QVERIFY2(QRegularExpression("\\[queue\\][^\\[]*\\benabled = true").match(text).hasMatch(), qPrintable(text));
+
+        // Unchecking writes false.
+        check->setProperty("checked", false);
+        QMetaObject::invokeMethod(check, "toggled");
+        QTRY_VERIFY(!config.queueEnabled());
+
+        // An edit made elsewhere shows in the box.
+        QVERIFY(config.setBool("queue", "enabled", true));
+        QTRY_VERIFY(check->property("checked").toBool());
     }
 
     void queueCompactTrackDotOpensItsPhase() {

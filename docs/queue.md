@@ -4,6 +4,13 @@ Status: plan. Branch `queue-experiment`, a long-lived worktree for testing.
 Everything sits behind `[queue] enabled = true` and ships in no release until
 it has proved itself. Work list: [queue-todo.md](queue-todo.md).
 
+To turn it on, check **Preferences > Agents > Work queue** (it writes
+`[queue] enabled` in config.toml). It takes effect at once, with no restart:
+the queue panel appears in the sidebar, and cortlandd, which reloads
+config.toml when it changes, takes queue requests. Off, every queue request
+(`cortland-ctl queue …`, the panel) fails with "The queue is off: turn it on
+in Preferences > Agents > Work queue".
+
 ## What it is
 
 A per-repository backlog of specs. Each spec waits its turn, then Cortland
@@ -665,9 +672,9 @@ The dev build gets its own socket and daemon, so the installed Cortland is
 untouched. Point it at a throwaway repo with a `.cortland/verify.toml` first.
 
 Cortland reads `$HOME/.config/cortland/config.toml` (not `$XDG_CONFIG_HOME`),
-so `[queue] enabled = true` there turns the queue on for the installed app's
-cortlandd too, once it has this code. For a fully separate run, give the dev
-build its own `HOME`, as the end-to-end script does:
+so `[queue] enabled = true` there (or the Preferences checkbox) turns the queue
+on for the installed app's cortlandd too, once it has this code. For a fully
+separate run, give the dev build its own `HOME`, as the end-to-end script does:
 
 ```sh
 tests/queue_e2e.sh            # ~/Repos/queue-testbed by default

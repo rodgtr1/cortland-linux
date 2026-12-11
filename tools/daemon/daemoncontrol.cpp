@@ -259,6 +259,9 @@ void DaemonServer::applyConfig() {
         if (r.contains(QStringLiteral("cache_read"))) mr.cacheReadPerMTok = r.value(QStringLiteral("cache_read")).toDouble();
         m_rates.insert(it.key(), mr);
     }
+    // [queue] enabled read live: turned on in Preferences, the open tasks'
+    // queues load now, as at startup; requests check the flag each time.
+    queueLoadTaskRoots();
 }
 
 bool DaemonServer::startControlSockets() {

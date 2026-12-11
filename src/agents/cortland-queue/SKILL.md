@@ -12,7 +12,8 @@ the diff, and holds the result for the person to review. Nothing is merged or pu
 automatically, and nothing is accepted unless the person set `review: accept`.
 
 Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fails with
-"the queue is experimental and off", tell the person; don't work around it.
+"The queue is off", tell the person it's turned on in Preferences > Agents > Work queue;
+don't work around it.
 
 From an agent's pane you can only **add drafts and read** (`add`, `list`, `show`,
 `status`). Marking ready, starting the runner, accepting and sending back are the
