@@ -50,20 +50,6 @@ Result<QString> prune(const QString& directory);
 Result<QString> merge(const QString& branch, const QString& directory);
 // Stages all changes in `path` (`git add -A`) and commits with `message`.
 Result<QString> commitAll(const QString& path, const QString& message);
-// [commit_message] in config.toml; set from the GUI thread, read by the
-// generator wherever it runs.
-struct CommitMessageSettings {
-    QString provider = QStringLiteral("auto");  // auto | ollama | claude | gemini | codex | off
-    QString ollamaModel;
-};
-void setCommitMessageSettings(const CommitMessageSettings& settings);
-CommitMessageSettings commitMessageSettings();
-// Generates a concise single-line commit message from the diff in `directory`
-// (staged changes when `stagedOnly` is true, else all uncommitted changes),
-// with the provider from the settings ("auto": local Ollama, then the
-// Claude, Gemini and Codex CLIs, run with their tools off, within one 60 s
-// budget).
-Result<QString> generateCommitMessage(const QString& directory, bool stagedOnly = false);
 // Commits on `branch` not yet reachable from `target` (0 on error or equal).
 int commitsAhead(const QString& directory, const QString& target, const QString& branch);
 // commitsAhead for every local branch at once, by branch name; empty when
@@ -109,7 +95,6 @@ class WorktreeModel : public QObject {
     Q_PROPERTY(QString messageKind READ messageKind NOTIFY messageChanged)
     // What the running command is doing, e.g. "Merging 'x' into 'main'…".
     Q_PROPERTY(QString activity READ activity NOTIFY busyChanged)
-    Q_PROPERTY(bool generatingMessage READ generatingMessage NOTIFY generatingMessageChanged)
     Q_PROPERTY(QString gitMissingMessage READ gitMissingMessage NOTIFY changed)
 
 public:
@@ -122,7 +107,6 @@ public:
     QString messageDetail() const { return m_messageDetail; }
     QString messageKind() const { return m_messageKind; }
     QString activity() const { return m_activity; }
-    bool generatingMessage() const { return m_generatingMessage; }
     QString gitMissingMessage() const;
 
     // Lists the worktrees of the repository containing `directory`.
@@ -138,7 +122,6 @@ public:
     Q_INVOKABLE void merge(const QString& path, const QString& branch, const QString& primary, const QString& target);
     Q_INVOKABLE void commitAndMerge(const QString& path, const QString& branch, const QString& message,
                                     const QString& primary, const QString& target);
-    Q_INVOKABLE void generateCommitMessage(const QString& path);
     Q_INVOKABLE void prune();
     // A fresh status read for the Remove dialog (the row's is from the
     // last refresh), off the GUI thread: emits
@@ -154,10 +137,6 @@ signals:
     void changed();
     void busyChanged();
     void messageChanged();
-    void generatingMessageChanged();
-    // `path`: the worktree it was drafted for, so a late answer can't fill a
-    // dialog opened since for another one.
-    void commitMessageGenerated(const QString& path, const QString& message, const QString& error);
     void mergeChecked(const QVariantMap& check);
     void removeChecked(const QVariantMap& check);
     // A merge landed; the panel offers to remove the worktree.
@@ -188,7 +167,6 @@ private:
     QString m_messageDetail;
     QString m_messageKind;
     QString m_activity;
-    bool m_generatingMessage = false;
     QMetaObject::Connection m_backendReconnectConn;
     QMetaObject::Connection m_backendGitMissingConn;
 };
