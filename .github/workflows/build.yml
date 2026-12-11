@@ -9,6 +9,12 @@ on:
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
   workflow_dispatch:
 
+# A newer push to a pull request replaces the run for the older one, so that
+# run stops. Runs on main always finish: each is a merged commit to check.
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   arch:
     runs-on: ubuntu-latest
@@ -88,8 +94,10 @@ jobs:
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Not on pull requests: it compiles everything a second time (about 8
+      # minutes), and a packaging break is caught on main right after merging.
       - name: Check the package builds
-        if: steps.packaging.outputs.changed == 'true'
+        if: steps.packaging.outputs.changed == 'true' && github.event_name != 'pull_request'
         # makepkg refuses to run as root.
         run: |
           useradd -m builder
