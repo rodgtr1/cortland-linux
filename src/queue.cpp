@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QMimeDatabase>
 #include <QProcess>
 #include <QDateTime>
 #include <QRegularExpression>
@@ -432,6 +433,44 @@ Transition next(State s, Event e, int autoRoundsUsed) {
         return {std::nullopt, QStringLiteral("already dropped")};
     }
     return {std::nullopt, QStringLiteral("can't %1 an item that's %2").arg(eventName(e), stateName(s))};
+}
+
+QStringList limitAgentItem(Item& it) {
+    QStringList dropped;
+    auto drop = [&](const char* key, bool had) {
+        if (had) dropped << QString::fromLatin1(key);
+    };
+    drop("worker", !it.worker.isEmpty());
+    it.worker.clear();
+    drop("review_by", !it.reviewBy.isEmpty());
+    it.reviewBy.clear();
+    const QString review = it.review.trimmed().toLower();
+    if (!review.isEmpty() && review != QLatin1String("suggest") && review != QLatin1String("send_back")) {
+        dropped << QStringLiteral("review");
+        it.review.clear();
+    }
+    drop("sandbox", !it.sandbox);
+    it.sandbox = true;
+    drop("sandbox_allow", !it.sandboxAllow.isEmpty());
+    it.sandboxAllow.clear();
+    // Cortland's own, as the item runs (a Retry's list, plus fix bookkeeping).
+    const bool runtime = !it.task.isEmpty() || !it.workerId.isEmpty() || !it.branch.isEmpty() || !it.base.isEmpty() ||
+                         !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
+                         !it.checks.isEmpty() || !it.checksDetail.isEmpty() || !it.checked.isEmpty() ||
+                         !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
+                         it.autoRounds != 0 || !it.reviewer.isEmpty() || !it.reviewStarted.isEmpty() ||
+                         it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
+                         !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
+                         !it.acceptedBy.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
+                         !it.fixes.isEmpty() || !it.fixOf.isEmpty();
+    if (runtime) dropped << QStringLiteral("Cortland's run fields");
+    const State state = it.state;
+    it.state = State::Review;  // any state Retry leaves from
+    apply(it, Event::Retry);
+    it.state = state;
+    it.fixes.clear();
+    it.fixOf.clear();
+    return dropped;
 }
 
 bool apply(Item& it, Event e, QString* error, const QString& reason) {
@@ -949,6 +988,26 @@ QJsonArray evidence(const QString& dir, const QString& id, int max) {
                            {QStringLiteral("size"), double(f.size)}};
     }
     return out;
+}
+
+QString evidenceVideo(const QString& dir, const QString& id, const QString& path, QString* why) {
+    auto no = [why](const QString& w) {
+        if (why) *why = w;
+        return QString();
+    };
+    const QString folder = evidenceDir(dir, id);
+    const QFileInfo top(folder);
+    if (!isItemId(id) || top.isSymLink() || !top.isDir()) return no(QStringLiteral("no evidence folder"));
+    const QFileInfo file(path);
+    if (!file.isAbsolute()) return no(QStringLiteral("not an absolute path"));
+    if (file.isSymLink()) return no(QStringLiteral("a link"));
+    if (!file.isFile()) return no(QStringLiteral("not a file"));
+    const QString canonicalFolder = top.canonicalFilePath(), canonical = file.canonicalFilePath();
+    if (canonicalFolder.isEmpty() || !canonical.startsWith(canonicalFolder + QLatin1Char('/')))
+        return no(QStringLiteral("outside the evidence folder"));
+    const QString mime = QMimeDatabase().mimeTypeForFile(canonical, QMimeDatabase::MatchContent).name();
+    if (!mime.startsWith(QLatin1String("video/"))) return no(QStringLiteral("its content is %1, not a video").arg(mime));
+    return canonical;
 }
 
 QString slug(const QString& title) {

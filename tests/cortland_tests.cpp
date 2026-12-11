@@ -117,6 +117,15 @@ public:
     static inline bool s_requestOk = false;  // requests succeed (else fail with "fake")
     static inline QVariantMap s_result;      // what a request that succeeds answers
     static inline bool s_gh = false;         // queue_status's gh
+    static inline QStringList s_videoOpens;  // openEvidenceVideo's "id path", each call
+    static inline bool s_videoOk = false;    // openEvidenceVideo opens it
+    // Requests answered later (flush()), as cortlandd's replies come.
+    static inline bool s_defer = false;
+    static inline QList<std::function<void()>> s_pending;
+    static void flush() {
+        const auto pending = std::exchange(s_pending, {});
+        for (const auto& f : pending) f();
+    }
 
     using QObject::QObject;
     QString root() const { return QStringLiteral("/tmp/fake-queue-repo"); }
@@ -134,9 +143,17 @@ public:
         s_actions << request.value("action").toString();
         s_requests << request;
         QJSValue cb = callback;
-        if (cb.isCallable())
-            cb.call({QJSValue(s_requestOk), s_requestOk ? qjsEngine(this)->toScriptValue(s_result)
-                                                        : QJSValue(QStringLiteral("fake"))});
+        auto answer = [this, cb]() mutable {
+            if (cb.isCallable())
+                cb.call({QJSValue(s_requestOk), s_requestOk ? qjsEngine(this)->toScriptValue(s_result)
+                                                            : QJSValue(QStringLiteral("fake"))});
+        };
+        if (s_defer) s_pending << answer;
+        else answer();
+    }
+    Q_INVOKABLE bool openEvidenceVideo(const QString& id, const QString& path) {
+        s_videoOpens << id + QLatin1Char(' ') + path;
+        return s_videoOk;
     }
     Q_INVOKABLE void message(const QString&, const QString&, const QJSValue& = QJSValue()) {}
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& = QJSValue()) { s_order = ids; }
@@ -201,6 +218,10 @@ struct QueueHarness {
         FakeQueueModel::s_requestOk = false;
         FakeQueueModel::s_result.clear();
         FakeQueueModel::s_order.clear();
+        FakeQueueModel::s_videoOpens.clear();
+        FakeQueueModel::s_videoOk = false;
+        FakeQueueModel::s_defer = false;
+        FakeQueueModel::s_pending.clear();
         config.insert("fontFamily", QString());
         config.insert("sidebarTextScale", 1.0);
         config.insert("queueEnabled", true);
@@ -7242,6 +7263,141 @@ private slots:
         }
     }
 
+    // Overrule shows only while the worker works on the lead's answer
+    // (running) or waits again (blocked): in review, Send back carries a
+    // correction, and once it's done there's no one to tell.
+    void queueOverruleOnlyWhileItWorks() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        const QVariantList answers{QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"question", "Merge?"},
+                                               {"text", "No: stack on phase 1."}}};
+        for (const char* state : {"running", "blocked", "review", "done"}) {
+            FakeQueueModel::s_loose = {QVariantMap{{"id", "q5"}, {"title", "phase 2"}, {"state", state},
+                                                   {"status", state}, {"role", state}, {"dot", "filled"},
+                                                   {"pane", "p5"}}};
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q5"}, {"state", state}, {"spec", "x"}, {"answers", answers}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_VERIFY(h.find("queueLeadAnswer"));
+            const bool want = QByteArray(state) == "running" || QByteArray(state) == "blocked";
+            QQuickItem* overrule = h.find("queueOverrule");
+            QVERIFY(overrule);
+            if (want) QTRY_VERIFY2(overrule->isVisible(), state);
+            QTest::qWait(100);
+            QVERIFY2(overrule->isVisible() == want, state);
+        }
+    }
+
+    // What an item's own front matter changes about how it runs (its
+    // sandbox off or widened, its reviewer, its review mode) shows in the
+    // drawer, so Mark ready isn't blind to it; nothing shows for the defaults.
+    void queueDrawerShowsWhatTheItemChanges() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        FakeQueueModel::s_loose = {
+            QVariantMap{{"id", "qw1"}, {"title", "plain"}, {"state", "draft"}, {"status", "draft"}, {"role", "draft"},
+                        {"dot", "empty"}},
+            QVariantMap{{"id", "qw2"}, {"title", "widened"}, {"state", "draft"}, {"status", "draft"}, {"role", "draft"},
+                        {"dot", "empty"}, {"sandbox_allow", QVariantList{"/srv/data", "/opt/x"}},
+                        {"review_by", "claude --model sonnet"}, {"review", "accept"}},
+            QVariantMap{{"id", "qw3"}, {"title", "unsandboxed"}, {"state", "draft"}, {"status", "draft"}, {"role", "draft"},
+                        {"dot", "empty"}, {"sandbox", false}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        auto shown = [&](const char* name) { return h.find(name) && h.find(name)->isVisible(); };
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qw1"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(!shown("queueDrawerSandbox") && !shown("queueDrawerReviewBy") && !shown("queueDrawerReviewMode"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qw2"));
+        QTRY_VERIFY(shown("queueDrawerSandbox"));
+        QVERIFY(shown("queueDrawerReviewBy") && shown("queueDrawerReviewMode"));
+        QVERIFY(h.findText("on, and it may write: /srv/data, /opt/x"));
+        QVERIFY(h.findText("claude --model sonnet"));
+        QVERIFY(h.findText("accept"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qw3"));
+        QTRY_VERIFY(h.findText("off: it runs unsandboxed"));
+        QVERIFY(shown("queueDrawerSandbox"));
+        QVERIFY(!shown("queueDrawerReviewBy"));
+    }
+
+    // An action's reply that comes once you've moved to another item acts
+    // on the item it went for only: it doesn't close the other's drawer or
+    // empty the other's text box.
+    void queueRepliesKeepToTheirItem() {
+        auto item = [](const char* id, const char* state) {
+            return QVariantMap{{"id", id}, {"title", QString("item %1").arg(id)}, {"state", state}, {"status", state},
+                               {"role", state}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                               {"checks", "pass"}, {"pane", QString("p-%1").arg(id)}};
+        };
+        FakeQueueModel::s_loose = {item("q8", "review"), item("q9", "review"), item("q5", "running"),
+                                   item("q6", "running")};
+        FakeQueueModel::s_needs = {item("q8", "review"), item("q9", "review")};
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::s_defer = false;
+            FakeQueueModel::s_pending.clear();
+        });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_defer = true;
+
+        // Accept and Send back in the review box, then on to q9 before the reply.
+        for (const char* button : {"queueReviewAccept", "queueReviewSendBack"}) {
+            QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+            h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"state", "review"}, {"spec", "x"}});
+            QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+            QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+            QQuickItem* fb = nullptr;
+            for (QObject* o : h.find("queueReviewBox")->findChildren<QObject*>())
+                if (o->property("placeholderText").toString().startsWith("Feedback for the worker")) fb = qobject_cast<QQuickItem*>(o);
+            QVERIFY(fb);
+            fb->setProperty("text", "Add the empty case.");
+            FakeQueueModel::s_requests.clear();
+            QMetaObject::invokeMethod(h.find(button), "clicked");
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q9"));
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            FakeQueueModel::flush();
+            QTest::qWait(50);
+            QVERIFY2(h.view->property("drawerOpen").toBool(), button);
+            QCOMPARE(h.view->property("selected").toString(), QString("q9"));
+            h.view->setProperty("selected", QString());
+        }
+
+        // The overrule's correction box: q6's text stays when q5's reply comes.
+        const QVariantList answers{QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"question", "Merge?"},
+                                               {"text", "No."}}};
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q5"}, {"state", "running"}, {"spec", "x"}, {"answers", answers}});
+        QTRY_VERIFY(h.find("queueOverrule") && h.find("queueOverrule")->isVisible());
+        QMetaObject::invokeMethod(h.find("queueOverrule"), "clicked");
+        QQuickItem* text = h.find("queueOverruleText");
+        QTRY_VERIFY(text && text->isVisible());
+        text->setProperty("text", "For q5.");
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(h.find("queueSendOverrule"), "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q6"}, {"state", "running"}, {"spec", "x"}, {"answers", answers}});
+        QTRY_VERIFY(h.find("queueOverrule") && h.find("queueOverrule")->isVisible());
+        QMetaObject::invokeMethod(h.find("queueOverrule"), "clicked");
+        QTRY_VERIFY(text->isVisible());
+        text->setProperty("text", "For q6.");
+        FakeQueueModel::flush();
+        QTest::qWait(50);
+        QCOMPARE(text->property("text").toString(), QString("For q6."));
+        QVERIFY(h.find("queueDrawer")->property("overruling").toBool());
+    }
+
     // A question the stack's lead has: the drawer says so; once it's yours,
     // the lead's note (its escalation) shows above the question.
     void queueDrawerAskedTheLead() {
@@ -7711,12 +7867,23 @@ private slots:
             h.tap(notesLink);
             QTRY_COMPARE(opened.count(), 1);
             QCOMPARE(opened.takeFirst().first().toString(), notes);
+            // A video goes to the model's check as it's opened (by its
+            // content, not a link, in its folder), which opens it...
             catcher.urls.clear();
+            FakeQueueModel::s_videoOpens.clear();
+            FakeQueueModel::s_videoOk = true;
             h.tap(videoLink);
-            QTRY_COMPARE(catcher.urls.size(), 1);
-            QCOMPARE(catcher.urls.first().toLocalFile(), video);
+            QTRY_COMPARE(FakeQueueModel::s_videoOpens, QStringList{"q8 " + video});
+            QTest::qWait(50);
             QCOMPARE(opened.count(), 0);
-            // The rest open in the editor, never outside.
+            // ...or, when it isn't one after all, the editor does.
+            FakeQueueModel::s_videoOk = false;
+            h.tap(videoLink);
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened.takeFirst().first().toString(), video);
+            QCOMPARE(FakeQueueModel::s_videoOpens.size(), 2);
+            // The rest open in the editor, never outside, nor checked as a
+            // video unless both kind and name say so.
             for (const QString& path : {desktop, script, fake}) {
                 QQuickItem* l = h.find("queueEvidenceLink:" + QFileInfo(path).fileName());
                 QVERIFY(l && l->isVisible());
@@ -7724,8 +7891,10 @@ private slots:
                 QTRY_COMPARE(opened.count(), 1);
                 QCOMPARE(opened.takeFirst().first().toString(), path);
             }
+            QCOMPARE(FakeQueueModel::s_videoOpens.size(), 2);
             QTest::qWait(50);
-            QCOMPARE(catcher.urls.size(), 1);
+            // The panel itself never opens a file outside.
+            QCOMPARE(catcher.urls.size(), 0);
             h.view->setProperty("selected", QString());
         }
     }

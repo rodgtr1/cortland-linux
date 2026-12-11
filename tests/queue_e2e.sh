@@ -282,6 +282,11 @@ wait_for '[ -s "$scratch/lead-item" ]'
 lq=$(cat "$scratch/lead-item" 2>/dev/null)
 check "an item added from an agent's pane is led by that pane ($lq), as a draft" \
     '[ -n "$lq" ] && [ -n "$(field "$lq" lead)" ] && pane_open "$(field "$lq" lead)" && [ "$(field "$lq" state)" = draft ]'
+check "an agent's --worker is left out: the worker is yours to choose" \
+    '[ -z "$(field "$lq" worker)" ] && [ "$(field "$lq" sandbox)" != false ]'
+# You choose it, in the item's file.
+awk -v w="worker: $fake ask $ctl_bin" '/^---$/ && ++n == 2 { print w } { print }' \
+    "$testbed/.cortland/queue/$lq.md" >"$scratch/lead-item.md" && cat "$scratch/lead-item.md" >"$testbed/.cortland/queue/$lq.md"
 ctl queue ready "$lq" >/dev/null
 check "its worker's question goes to the lead's pane, not to you" \
     'for _ in $(seq 1 240); do grep -qF "touch the README too?" "$scratch/lead-got" 2>/dev/null && break; sleep 0.25; done &&
@@ -292,10 +297,12 @@ check "the lead's answer is logged on the item and in the task file" \
     '[ "$(ctl queue show "$lq" | jq -r ".answers[0].by + \" \" + .answers[0].kind")" = "lead answer" ] &&
      grep -q "the plan keeps docs for a later phase" "$(ctl task status "$(field "$lq" task)" | jq -r .file)"'
 check "answer from another pane is refused" '! ctl queue answer "$lq" "From outside." >/dev/null 2>&1'
-check "you can overrule it: the correction is logged" \
-    'ctl queue overrule "$lq" "Do update the README after all." >/dev/null &&
-     [ "$(ctl queue show "$lq" | jq -r ".answers[-1].kind")" = overrule ] &&
-     wait_for "grep -q \"overruling the lead\" \"$(ctl task status "$(field "$lq" task)" | jq -r .file)\""'
+# Overrule is for a worker still on the answer (the daemon tests cover it): in
+# review its report is in, and Send back carries the correction.
+check "in review, overrule is refused: send it back with the correction" \
+    '! ctl queue overrule "$lq" "Do update the README after all." >/dev/null 2>&1 &&
+     ctl queue send-back "$lq" "Do update the README after all." >/dev/null &&
+     wait_for "grep -q \"Do update the README after all.\" \"$(ctl task status "$(field "$lq" task)" | jq -r .file)\""'
 ctl queue drop "$lq" >/dev/null
 
 # --- phase 4: prompts, limits, sandbox denials, timeout, budget, stale ----------------------

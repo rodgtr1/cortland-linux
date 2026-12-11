@@ -65,7 +65,18 @@ All four ways end up as the same file. Every new item is a **draft**, except
 3. **A planning agent:** with the `cortland-queue` skill, an agent turns what
    you've decided into a spec and runs `queue add`. Items added from agent
    (restricted) panes are always drafts, even with `--ready`. A planning
-   agent can fill the queue, but it can't start anything.
+   agent can fill the queue, but it can't start anything, nor widen what
+   runs once you do: from an agent's pane (sandboxed, a task's worker or
+   reviewer, or running an agent), `queue add` leaves out `worker:` and
+   `--worker`, `review_by:`, `review: accept` and `review: off` (`suggest`
+   and `send_back` stay), `sandbox: false` and `sandbox_allow:`, and every
+   field Cortland sets as an item runs (`task`, `branch`, `worktree`,
+   `verdict`, `fixes`, `fix_of`, …), for each phase of a stack plan too. The
+   item runs sandboxed with `[queue]`'s worker and reviewer, and the reply's
+   `note` says what was left out. Items you add (the terminal, the panel, a
+   dropped file) keep them all; the drawer shows an item's own `sandbox`,
+   `sandbox_allow`, `review_by` and `review` when it sets them, so Mark ready
+   isn't blind to them.
 4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
    and becomes a draft if it has no `state`.
@@ -269,7 +280,10 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   other files as links; a tap opens one in the editor). A sandboxed agent
   wrote them, so they never open in the system's apps, where a `.desktop` or
   a script would run outside the sandbox; only a video does (its kind and its
-  extension both say so: mp4, webm, mkv, mov, avi), and the review box links to them ("3
+  extension both say so: mp4, webm, mkv, mov, avi), and only once it's
+  checked again as you open it: a regular file, not a link, inside the
+  evidence folder (itself not a link), whose content (not its name) is a
+  video. Anything else opens in the editor. The review box links to them ("3
   screenshots", which opens the drawer at Evidence).
 - **Cortland as lead:** the task's `leadPane` is the sentinel
   `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
@@ -296,6 +310,9 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     <what>"; Allow for this item (`queue allow <id> <path>`: the path is
     mounted read-write on a fresh run) or re-run it unsandboxed (`queue retry
     <id> --unsandboxed`). Workers are told to ask "sandbox denied: …" too.
+    An item file's own `sandbox_allow:` is checked the same way when it's
+    marked ready and again as it starts (never your whole home, nor `/`): one
+    that fails goes back to a draft, saying why, before any branch is made.
 - **No human gate at a worker's start:** the worktree is marked trusted in
   the sandbox's throwaway copy of `~/.claude.json` (never the real file), the
   person's git identity (from the repo's git config, which may link outside
@@ -347,7 +364,10 @@ mustn't change anything. While it works, the item stays in `review` and says
   - `accept`, with a short sign-off: what it checked, why it passes.
   - `follow_ups`: it passes, and what's left becomes fix items the reviewer
     adds itself first (`queue add --fix-of <id>`), named in the sign-off.
-    They start as drafts, or ready with `[queue] followups = "ready"`.
+    They start as drafts, or ready with `[queue] followups = "ready"`
+    (only on a `follow_ups` verdict that's acted on: with any other verdict,
+    or one not acted on because the reviewer changed the worktree, they stay
+    drafts).
     `follow_ups` with no fix item added since the review started is refused.
   - `send_back`, with its feedback to the worker.
   - `needs_you`: only for a change of scope, a product choice, something it
@@ -447,7 +467,9 @@ questions; the reviewer checks the work.
   lead: …" with what was asked, and **Overrule…** sends your correction to the
   worker as "Correction from the person, overruling the lead: …"
   (`queue_overrule`, or `cortland-ctl queue overrule <id> "<correction>"`),
-  logged in both too. The item keeps `lead`, and while it's blocked
+  logged in both too. Only while the item is running or blocked (the worker
+  is on the answer): in review its report is in, so Send back carries a
+  correction, and the drawer hides Overrule. The item keeps `lead`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
 
 ## cortland-ctl

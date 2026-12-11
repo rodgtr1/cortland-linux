@@ -172,7 +172,8 @@ Rectangle {
     function sendBack(id, field, then) {
         const text = field.text.trim()
         if (!text) { say(qsTr("Write the feedback first."), true); field.forceActiveFocus(); return }
-        act("queue_send_back", id, { text: text }, (res) => { field.text = ""; if (then) then(res) })
+        // Still on the item it went for: another's box isn't emptied.
+        act("queue_send_back", id, { text: text }, (res) => { if (view.selected === id) field.text = ""; if (then) then(res) })
     }
     function openItemDiff(item) { openDiff(item.worktree, item.base || qm.defaultBranch) }
 
@@ -371,8 +372,9 @@ Rectangle {
     // its evidence folder to show the work. A sandboxed agent wrote them, so
     // nothing but a video goes to the system's own app (xdg-open would run a
     // .desktop or a script outside the sandbox): the rest opens in the editor,
-    // which shows pictures too. Both the daemon's kind and the extension must
-    // say video.
+    // which shows pictures too. One that looks like a video (the daemon's kind
+    // and the extension) is checked again as it's opened (qm.openEvidenceVideo:
+    // not a link, in its folder, a video by its content), else the editor.
     function evidenceImages(detail) { return ((detail && detail.evidence) || []).filter(e => e.kind === "image") }
     function evidenceFiles(detail) { return ((detail && detail.evidence) || []).filter(e => e.kind !== "image") }
     function fileUrl(path) { return "file://" + String(path).split("/").map(encodeURIComponent).join("/") }
@@ -381,8 +383,8 @@ Rectangle {
     }
     function openEvidence(e) {
         if (!e || !e.path) return
-        if (isVideo(e)) Qt.openUrlExternally(fileUrl(e.path))
-        else view.openFile(e.path)
+        if (isVideo(e) && sel && qm.openEvidenceVideo(sel.id, e.path)) return
+        view.openFile(e.path)
     }
     // "3 screenshots", "1 screenshot and 2 files", "2 files": the review box's link.
     function evidenceLine(detail) {

@@ -96,6 +96,11 @@ public:
     // starter (every command commented out) when there's none. Its path, or
     // empty when it couldn't be written.
     Q_INVOKABLE QString checksFile();
+    // Opens an item's evidence video in the system's player, checked now
+    // (queue::evidenceVideo: a regular file in its evidence folder whose
+    // content is a video). False when it isn't one: the caller opens it in
+    // the editor instead.
+    Q_INVOKABLE bool openEvidenceVideo(const QString& id, const QString& path);
 
     // One request on the control socket; `done` gets the reply, or
     // {ok: false, error} when there's none.

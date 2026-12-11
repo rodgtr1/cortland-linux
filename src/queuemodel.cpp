@@ -4,6 +4,8 @@
 #include "verify.h"
 
 #include <QDateTime>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -190,6 +192,12 @@ void QueueModel::request(const QVariantMap& request, const QJSValue& callback) {
     QJsonObject r = QJsonObject::fromVariantMap(request);
     if (!r.contains(QStringLiteral("cwd"))) r[QStringLiteral("cwd")] = m_root.isEmpty() ? m_directory : m_root;
     call(r, callback);
+}
+
+bool QueueModel::openEvidenceVideo(const QString& id, const QString& path) {
+    if (m_root.isEmpty()) return false;
+    const QString video = queue::evidenceVideo(queue::queueDir(m_root), id, path);
+    return !video.isEmpty() && QDesktopServices::openUrl(QUrl::fromLocalFile(video));
 }
 
 QString QueueModel::checksFile() {

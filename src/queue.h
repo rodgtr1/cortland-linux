@@ -183,6 +183,14 @@ std::optional<ParsedStack> parseStackPlan(const QString& text, const std::functi
 // DependencyChanged record `reason` (Ask: the question).
 bool apply(Item& item, Event event, QString* error = nullptr, const QString& reason = {});
 
+// An item an agent's pane adds (docs/queue.md, "Adding items"): the person
+// runs it, so nothing in its front matter may widen what runs. Its sandbox
+// stays on with no extra mounts, its worker and reviewer are [queue]'s
+// (not a command of the agent's), its review is suggest or send_back at
+// most, and the fields Cortland sets as it runs are cleared. Returns the
+// front matter keys it dropped or changed, for a note.
+QStringList limitAgentItem(Item& item);
+
 // Ready rule: an item can be marked ready only from draft, and in a repo with
 // no checks only if its done_when is a sentence (not "verify").
 bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
@@ -264,6 +272,12 @@ QString evidenceKind(const QString& name);
 // most `max`: {path, name (relative to the folder), kind, size}. Regular
 // files only: a link (to anything) isn't listed.
 QJsonArray evidence(const QString& queueDir, const QString& id, int max = 200);
+// An evidence file the system's own video player may open (a sandboxed agent
+// wrote it, and xdg-open goes by its content, not its name): checked when you
+// open it, not when it was listed. Its canonical path when it's a regular
+// file (not a link) inside the item's evidence folder (itself not a link)
+// whose content is a video; else empty, and `why` says why not.
+QString evidenceVideo(const QString& queueDir, const QString& id, const QString& path, QString* why = nullptr);
 
 // "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
 // characters, "item" when nothing is left.

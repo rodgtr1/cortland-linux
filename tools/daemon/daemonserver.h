@@ -226,6 +226,15 @@ public:
     QJsonObject riskForTest(const QString& sessionId) const;
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
+    // The queue's worktree snapshots (a review's start, a verdict's check)
+    // take this long more; and how many a review's start has taken.
+    void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }
+    int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
+    // As if a pane were opening root's queue tab (on), or had opened it (off).
+    void setQueueOpeningTabForTest(const QString& root, bool on) {
+        if (on) m_queues[root].openingTab = true;
+        else queueTabOpened(root, QString());
+    }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     bool paneLiveForTest(const QString& paneId) const {
         const DaemonSession* s = findSessionByPaneId(paneId);
@@ -431,6 +440,7 @@ private:
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
         QSet<QString> reviewStarting;  // items whose review is starting (the worktree's snapshot)
+        QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
     };
@@ -484,6 +494,9 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
+    // The queue's tab was opened (its first pane `opened`, or none: it failed):
+    // once that pane is in a window, the panes waiting on it (tabWaiters) go on.
+    void queueTabOpened(const QString& root, const QString& opened);
     static QString queueTabTitle(const QString& root);
     // A live worker pane in root's "Queue · <repo>" tab to split the next
     // worker from; empty when there's none (the next worker opens the tab).
@@ -499,6 +512,8 @@ private:
     // saved, its task logged, and the worker's run ended or messaged. Empty
     // when done, else why not (the item is left as it was).
     QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    // Why send back can't go now (not in review, or its worker has ended), if it can't.
+    QString queueSendBackError(const queue::Item& item) const;
     QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
     // Closes a queue pane (a worker's or reviewer's) in its window, its tab
     // too when it's the last there.
@@ -717,6 +732,8 @@ private:
     QTimer m_taskSaveTimer;
     QSet<QString> m_dirtyTasks;
     int m_taskFileWrites = 0;
+    int m_queueSnapDelayMs = 0;
+    int m_queueReviewSnaps = 0;
     QString m_lastError;
 };
 

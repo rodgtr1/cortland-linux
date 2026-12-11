@@ -3,7 +3,8 @@
 # says it's an agent (OSC 666), adds an item from its pane (so it leads it),
 # and answers each worker question typed into its pane with cortland-ctl
 # queue answer. What it's sent goes to <out>/lead-got, the item's id to
-# <out>/lead-item, its replies to <out>/lead-answer.
+# <out>/lead-item, its replies to <out>/lead-answer. Its --worker is left
+# out (an agent's pane can't choose what runs): the test sets it after.
 #
 #   fake-queue-lead.sh <cortland-ctl> <out> <worker command>
 ctl=$1

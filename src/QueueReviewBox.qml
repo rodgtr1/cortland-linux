@@ -335,18 +335,18 @@ Item {
                         width: parent.width - details.width - box.v.px(12)
                         spacing: box.v.px(8)
                         QueueButton { objectName: "queueReviewAccept"; qv: box.v; text: qsTr("Accept"); primary: true
-                            onClicked: box.v.accept(box.it.id, () => box.v.closeDrawer()) }
+                            onClicked: { const id = box.it.id; box.v.accept(id, () => { if (box.v.selected === id) box.v.closeDrawer() }) } }
                         // On a stack whose next phase is a draft: Accept alone
                         // leaves it a draft, so nothing starts.
                         QueueButton { objectName: "queueReviewAcceptNext"; qv: box.v; text: qsTr("Accept & start next")
                             readonly property var next: box.v.nextDraftAfter(box.it.id)
                             shown: next !== null
-                            onClicked: box.v.acceptAndStartNext(box.it.id, () => box.v.closeDrawer())
+                            onClicked: { const id = box.it.id; box.v.acceptAndStartNext(id, () => { if (box.v.selected === id) box.v.closeDrawer() }) }
                             ToolTip.visible: hovered
                             ToolTip.delay: 600
                             ToolTip.text: next ? qsTr("Accept, then mark %1 ready").arg(next.label || next.title) : "" }
                         QueueButton { objectName: "queueReviewSendBack"; qv: box.v; text: qsTr("Send back")
-                            onClicked: box.v.sendBack(box.it.id, feedback, () => box.v.closeDrawer()) }
+                            onClicked: { const id = box.it.id; box.v.sendBack(id, feedback, () => { if (box.v.selected === id) box.v.closeDrawer() }) } }
                         QueueButton { objectName: "queueReviewDiff"; qv: box.v; text: qsTr("View diff")
                             shown: !!box.it.worktree
                             onClicked: box.v.openItemDiff(box.it) }

@@ -1031,8 +1031,11 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
     const QString dir = r.value(QStringLiteral("direction")).toString();
     // new_tab_title (the queue's first worker, from task_spawn only): no pane
     // to split; the window opens the pane as a background tab of its own.
+    // Gated here rather than left to the window's own checks: never from a
+    // sandboxed caller, and only for a task's worker (workerKey).
     const bool newTab = paneId.isEmpty() && !r.contains(QStringLiteral("pane_id")) &&
-                        r.value(QStringLiteral("new_tab_title")).isString();
+                        r.value(QStringLiteral("new_tab_title")).isString() && !(conn && conn->restricted()) &&
+                        !workerKey.isEmpty();
     if ((!newTab && !isUuid(paneId)) ||
         (dir != QLatin1String("right") && dir != QLatin1String("horizontal") && dir != QLatin1String("down") &&
          dir != QLatin1String("vertical"))) {

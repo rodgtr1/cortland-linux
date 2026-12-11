@@ -248,6 +248,27 @@ Rectangle {
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Field { label: qsTr("Worker"); value: drawer.it.worker || drawer.v.status.default_worker || "" }
+                // What the item's own front matter changes about how it runs,
+                // so Mark ready isn't blind to it.
+                Field {
+                    objectName: "queueDrawerReviewBy"
+                    visible: !!drawer.it.review_by
+                    label: qsTr("Reviewer"); value: drawer.it.review_by || ""
+                }
+                Field {
+                    objectName: "queueDrawerReviewMode"
+                    visible: !!drawer.it.review
+                    label: qsTr("Review"); value: drawer.it.review || ""; mono: false
+                }
+                Field {
+                    objectName: "queueDrawerSandbox"
+                    visible: drawer.it.sandbox === false || (drawer.it.sandbox_allow || []).length > 0
+                    label: qsTr("Sandbox")
+                    value: drawer.it.sandbox === false
+                           ? qsTr("off: it runs unsandboxed")
+                           : qsTr("on, and it may write: %1").arg((drawer.it.sandbox_allow || []).join(", "))
+                    mono: false
+                }
                 Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
                 Field { label: qsTr("Base"); value: drawer.baseText() }
                 Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
@@ -464,7 +485,8 @@ Rectangle {
                                          || (drawer.blockedKind === "limit" ? answer.placeholderText : "")
                             if (!text) { answer.forceActiveFocus(); return }
                             if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
-                            drawer.v.qmMessage(drawer.it.pane, text, () => { answer.text = "" })
+                            const id = drawer.it.id
+                            drawer.v.qmMessage(drawer.it.pane, text, () => { if (drawer.v.selected === id) answer.text = "" })
                         }
                     }
                 }
@@ -514,7 +536,10 @@ Rectangle {
                 }
                 QueueButton {
                     objectName: "queueOverrule"
-                    visible: drawer.lastLeadAnswer >= 0 && !drawer.overruling
+                    // Only while the worker works on the answer (or waits again):
+                    // in review, Send back carries a correction.
+                    visible: (drawer.state_ === "running" || drawer.state_ === "blocked")
+                             && drawer.lastLeadAnswer >= 0 && !drawer.overruling
                     qv: drawer.v
                     text: qsTr("Overrule…")
                     onClicked: { drawer.overruling = true; Qt.callLater(() => overruleText.forceActiveFocus()) }
@@ -540,9 +565,12 @@ Rectangle {
                         onClicked: {
                             const text = overruleText.text.trim()
                             if (!text) { overruleText.forceActiveFocus(); return }
-                            drawer.v.act("queue_overrule", drawer.it.id, { text: text }, () => {
-                                overruleText.text = ""
-                                drawer.overruling = false
+                            const id = drawer.it.id
+                            drawer.v.act("queue_overrule", id, { text: text }, () => {
+                                if (drawer.v.selected === id) {
+                                    overruleText.text = ""
+                                    drawer.overruling = false
+                                }
                                 drawer.v.say(qsTr("Sent to the worker as a correction."), false)
                             })
                         }
