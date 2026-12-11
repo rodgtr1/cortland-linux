@@ -866,6 +866,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     if (action == QLatin1String("queue_ready")) {
         QJsonArray done;
         const bool single = targets.size() == 1 && !queue::isStackId(id);
+        QList<queue::Item> marked;
         for (queue::Item& it : targets) {
             if (!single && it.state != queue::State::Draft) continue;
             QString why;
@@ -873,11 +874,62 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             if (const QString bad = sandboxAllowError(it); !bad.isEmpty())
                 return fail(QStringLiteral("%1: %2").arg(it.id, bad));
             queue::apply(it, queue::Event::MarkReady);
-            if (!queue::saveItem(qdir, it, &error)) return fail(error);
+            marked << it;
             done << it.id;
         }
+        // Fixes just marked ready move up their stack, in front of the first
+        // item that hasn't started (queue::placeFix), so they run next. All of
+        // it is worked out before anything is saved, over the queue as it is,
+        // with the items the runner is starting counted as started.
+        QList<queue::Item> all = queue::loadItems(qdir);
+        for (queue::Item& x : all)
+            for (const queue::Item& m : marked)
+                if (m.id == x.id) x = m;
+        const QSet<QString> starting = m_queues.contains(root) ? m_queues.value(root).starting : QSet<QString>();
+        QHash<QString, queue::State> held;
+        for (queue::Item& x : all)
+            if (starting.contains(x.id)) {
+                held.insert(x.id, x.state);
+                x.state = queue::State::Running;
+            }
+        QHash<QString, queue::Stack> stacks;
+        QStringList rewired, fixes;
+        QJsonArray moved;
+        for (const queue::Item& m : marked) {
+            if (m.fixOf.isEmpty() || m.stack.isEmpty()) continue;
+            if (!stacks.contains(m.stack)) {
+                const auto st = queue::loadStack(qdir, m.stack);
+                if (!st) continue;
+                stacks.insert(m.stack, *st);
+            }
+            const queue::FixPlace place = queue::placeFix(stacks[m.stack], all, m.id);
+            if (place.before.isEmpty()) continue;
+            fixes << m.id;
+            for (const QString& c : place.changed)
+                if (c != m.id && !rewired.contains(c)) rewired << c;
+            moved << QJsonObject{{QStringLiteral("id"), m.id}, {QStringLiteral("fix_of"), m.fixOf},
+                                 {QStringLiteral("before"), place.before}};
+        }
+        for (queue::Item& x : all)
+            if (held.contains(x.id)) x.state = held.value(x.id);
+        // Saved so the runner, reading the files meanwhile, never sees an item
+        // free to start early: first the items now waiting on a fix (blocked
+        // while the fix on disk is still a draft), then the fixes, then the rest.
+        QStringList order;
+        for (const QString& c : rewired)
+            if (!fixes.contains(c)) order << c;
+        order << fixes;
+        for (const queue::Item& m : marked)
+            if (!order.contains(m.id)) order << m.id;
+        for (const QString& sid : order)
+            for (const queue::Item& x : all)
+                if (x.id == sid && !queue::saveItem(qdir, x, &error)) return fail(error);
+        for (const queue::Stack& st : stacks)
+            if (!queue::saveStack(qdir, st, &error)) return fail(error);
         queueTick(root);
-        return reply(qOk({{QStringLiteral("ready"), done}}));
+        QJsonObject res{{QStringLiteral("ready"), done}};
+        if (!moved.isEmpty()) res[QStringLiteral("moved")] = moved;
+        return reply(qOk(res));
     }
 
     queue::Item& it = targets.first();
@@ -1641,6 +1693,11 @@ void DaemonServer::queueTick(const QString& root) {
                     waits << QStringLiteral("%1 %2").arg(it.key(), it.value());
                 waits.sort();
                 if (run.starting.isEmpty()) run.why = waits.join(QStringLiteral("; "));
+            } else if (const auto fresh = queue::loadItem(queue::queueDir(root), n.item.id);
+                       !fresh || fresh->state != queue::State::Ready || fresh->after != n.item.after) {
+                // Changed since it was picked (a fix marked ready moved in
+                // front of it, or it was dropped): not started; the tick
+                // below picks again.
             } else {
                 run.starting.insert(n.item.id);
                 const queue::Item item = n.item;

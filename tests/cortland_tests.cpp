@@ -7139,7 +7139,7 @@ private slots:
         // Below the line, under phase 1, not a stop between phases 1 and 2.
         QVERIFY2(f.center().y() > d1.bottom() - 2, qPrintable(QString("%1 %2").arg(f.center().y()).arg(d1.bottom())));
         QVERIFY(f.left() >= d1.left() && f.right() <= d2.right());
-        QCOMPARE(h.tooltipOf(fix), QString("Fix for phase 1 · draft\nTitle f1"));
+        QCOMPARE(h.tooltipOf(fix), QString("Fix for phase 1 · draft\nRuns last\nTitle f1"));
         h.tap(fix);
         QTRY_COMPARE(h.view->property("selected").toString(), QString("f1"));
         QTest::qWait(50);
@@ -7204,6 +7204,38 @@ private slots:
         h.tap(chevron);
         QTRY_VERIFY(!phases->isVisible());
         QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // A long stack title in a narrow panel, beside its dots, count and Mark
+    // ready: the title moves to a line of its own instead of drawing over them.
+    void queueCompactTrackLongTitleWraps() {
+        for (const int width : {280, 400}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QVariantMap v = stackedQueueView();
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap s = tracks[0].toMap();
+            s["title"] = "Plan with an agent, and add it to the queue from the panel";
+            tracks[0] = s;
+            v["tracks"] = tracks;
+            h.setView(v);
+            QQuickItem* ready = nullptr;
+            QTRY_VERIFY((ready = h.find("queueTrackReady:s")) && ready->isVisible() && ready->width() > 0);
+            QQuickItem* title = h.find("queueTrackTitle:s");
+            QQuickItem* count = h.find("queueTrackCount:s");
+            QQuickItem* dot = h.find("queueTrackDot:q1");
+            QVERIFY(title && count && dot);
+            QVERIFY2(title->isVisible() && title->width() > 40, qPrintable(QString::number(title->width())));
+            const QRectF t = title->mapRectToScene(QRectF(0, 0, title->width(), title->height()));
+            for (QQuickItem* other : {ready, count, dot}) {
+                const QRectF o = other->mapRectToScene(QRectF(0, 0, other->width(), other->height()));
+                QVERIFY2(!t.intersects(o), qPrintable(QString("%1 overlaps the title at width %2")
+                                                          .arg(other->objectName()).arg(width)));
+            }
+            // Everything stays inside the line.
+            QVERIFY(ready->mapToScene(QPointF(ready->width(), 0)).x() <= width + 0.5);
+        }
     }
 
     // Mark ready from the tracks list: a track's button marks its stack
@@ -8085,7 +8117,7 @@ private slots:
         const QVariantMap detail{{"id", "q8"}, {"state", "review"}, {"spec", longText}, {"report", longText},
                                  {"checks", "pass"}, {"evidence", evidence}};
 
-        for (const int width : {400, 1000}) {
+        for (const int width : {220, 400, 1000}) {
             QueueHarness h(width);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -8104,6 +8136,11 @@ private slots:
             QQuickItem* link = h.find("queueReviewEvidence");
             QVERIFY(link && link->isVisible());
             QCOMPARE(link->property("text").toString(), QString("2 screenshots and 5 files"));
+            // Beside Report, or under it in a narrow box: never over it.
+            QQuickItem* label = h.find("queueReviewReportLabel");
+            QVERIFY(label);
+            QVERIFY(!label->mapRectToScene(QRectF(0, 0, label->implicitWidth(), label->height()))
+                         .intersects(link->mapRectToScene(QRectF(0, 0, link->width(), link->height()))));
             h.tap(link);
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);

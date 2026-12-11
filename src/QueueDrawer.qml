@@ -809,7 +809,7 @@ Rectangle {
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
                     QueueButton { qv: drawer.v; shown: drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
-                        onClicked: drawer.v.act("queue_ready", drawer.it.id) }
+                        onClicked: drawer.v.markReady(drawer.it.id) }
                     QueueButton { qv: drawer.v; shown: drawer.state_ === "draft" || drawer.state_ === "ready"; text: qsTr("Edit spec")
                         onClicked: drawer.v.openFile(drawer.it.file) }
                     // stale

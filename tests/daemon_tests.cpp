@@ -5157,7 +5157,9 @@ private slots:
         QCOMPARE(queue::loadStack(q.qdir, st.id)->dismissed, QStringLiteral("queue/qsrab-b"));
         QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
 
-        // A fix accepted later moves the branch: the card and the event come back.
+        // A fix in line (in review here) means the stack isn't finished: no
+        // card meanwhile. Accepted, it moves the branch: the card and the
+        // event come back.
         branchOn(QStringLiteral("queue/qsrfx-f"), QStringLiteral("queue/qsrab-b"));
         queue::Item fix = phase(QStringLiteral("qsrfx"), queue::State::Review, QStringLiteral("queue/qsrfx-f"),
                                 QStringLiteral("queue/qsrab-b"));
@@ -5166,9 +5168,7 @@ private slots:
         st = *queue::loadStack(q.qdir, st.id);
         st.items << fix.id;
         QVERIFY(queue::saveStack(q.qdir, st));
-        r = readyOf();
-        QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 1);
-        QVERIFY(r.value(QStringLiteral("dismissed")).toBool());
+        QVERIFY(readyOf().isEmpty());
         QCOMPARE(ready.size(), 1);
         QVERIFY(ipc("queue_accept", fix.id).value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 2, 5000);
@@ -6287,6 +6287,75 @@ private slots:
                      qPrintable(ready.value(QStringLiteral("error")).toString()));
             q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
         }
+    }
+
+    // Marking a fix ready moves it up its stack, in front of the first item
+    // after its phase that hasn't started; the reply says where it went.
+    void queueReadyFixMovesUp() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        queue::Stack st;
+        st.id = QStringLiteral("s9qd2");
+        st.title = QStringLiteral("Stack");
+        const QStringList ids{QStringLiteral("qphsa"), QStringLiteral("qphsb"), QStringLiteral("qphsc")};
+        const queue::State states[] = {queue::State::Done, queue::State::Draft, queue::State::Draft};
+        QList<queue::Item> items;
+        for (int i = 0; i < 3; ++i) {
+            queue::Item it;
+            it.id = ids[i];
+            it.title = QStringLiteral("Phase %1").arg(i + 1);
+            it.state = states[i];
+            it.stack = st.id;
+            it.doneWhen = QStringLiteral("It works.");
+            if (i) it.after = {ids[i - 1]};
+            items << it;
+        }
+        st.items = ids;
+        queue::Item fix;
+        fix.id = QStringLiteral("qfixa");
+        fix.doneWhen = QStringLiteral("It works.");
+        queue::addFix(items[0], fix, &st);
+        QCOMPARE(fix.after, QStringList{QStringLiteral("qphsc")});
+        for (const queue::Item& it : items) QVERIFY(queue::saveItem(q.qdir, it));
+        QVERIFY(queue::saveItem(q.qdir, fix));
+        QVERIFY(QDir().mkpath(QFileInfo(queue::stackPath(q.qdir, st.id)).absolutePath()));
+        QVERIFY(queue::saveStack(q.qdir, st));
+
+        const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                             {QStringLiteral("id"), QStringLiteral("qfixa")},
+                                             {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(ready).toJson()));
+        const QJsonArray moved = ready.value(QStringLiteral("result")).toObject().value(QStringLiteral("moved")).toArray();
+        QCOMPARE(moved.size(), 1);
+        QCOMPARE(moved[0].toObject().value(QStringLiteral("before")).toString(), QStringLiteral("qphsb"));
+        QCOMPARE(moved[0].toObject().value(QStringLiteral("fix_of")).toString(), QStringLiteral("qphsa"));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qfixa"))->state, queue::State::Ready);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qfixa"))->after, QStringList{QStringLiteral("qphsa")});
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qphsb"))->after, QStringList{QStringLiteral("qfixa")});
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->items,
+                 (QStringList{QStringLiteral("qphsa"), QStringLiteral("qfixa"), QStringLiteral("qphsb"), QStringLiteral("qphsc")}));
+
+        // Marking the whole stack ready: a second fix, drafted after it, lands
+        // behind the first one in line, and phase 2 waits on it.
+        queue::Item fix2;
+        fix2.id = QStringLiteral("qfixb");
+        fix2.doneWhen = QStringLiteral("It works.");
+        auto owner = queue::loadItem(q.qdir, QStringLiteral("qphsa"));
+        auto st2 = queue::loadStack(q.qdir, st.id);
+        queue::addFix(*owner, fix2, &*st2);
+        QVERIFY(queue::saveItem(q.qdir, *owner));
+        QVERIFY(queue::saveItem(q.qdir, fix2));
+        QVERIFY(queue::saveStack(q.qdir, *st2));
+        const QJsonObject all = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                           {QStringLiteral("id"), st.id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(all.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(all).toJson()));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qphsb"))->state, queue::State::Ready);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qphsb"))->after, QStringList{QStringLiteral("qfixb")});
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qfixb"))->after, QStringList{QStringLiteral("qfixa")});
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->items,
+                 (QStringList{QStringLiteral("qphsa"), QStringLiteral("qfixa"), QStringLiteral("qfixb"),
+                              QStringLiteral("qphsb"), QStringLiteral("qphsc")}));
     }
 
     // pane_split's new_tab_title (a pane with no pane to split, as a tab of

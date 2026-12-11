@@ -156,7 +156,7 @@ Item {
                             width: parent.width
                             text: box.it.title || ""
                             color: box.v.cText
-                            wrapMode: Text.WordWrap
+                            wrapMode: Text.Wrap
                             font.pixelSize: box.v.px(box.v.narrow ? 16 : 18)
                             font.weight: Font.DemiBold
                         }
@@ -203,7 +203,7 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             text: box.v.checksLine(box.it) + (box.it.diff ? "  ·  " + box.it.diff : "")
                             color: box.it.checks === "fail" ? box.v.cDanger : box.v.cText
-                            wrapMode: Text.WordWrap
+                            wrapMode: Text.Wrap
                             maximumLineCount: 2
                             elide: Text.ElideRight
                             font.pixelSize: box.v.px(13)
@@ -240,7 +240,7 @@ Item {
                         width: parent.width
                         text: box.v.reviewLine(box.it)
                         color: box.it.verdict === "send_back" || box.it.verdict === "needs_you" ? box.v.cNeeds : box.v.cText
-                        wrapMode: Text.WordWrap
+                        wrapMode: Text.Wrap
                         font.pixelSize: box.v.px(13)
                         font.weight: Font.Medium
                     }
@@ -250,7 +250,7 @@ Item {
                         width: parent.width
                         text: box.v.verdictText(box.it, box.d)
                         color: box.v.cText
-                        wrapMode: Text.WordWrap
+                        wrapMode: Text.Wrap
                         maximumLineCount: 6
                         elide: Text.ElideRight
                         lineHeight: 1.15
@@ -285,11 +285,17 @@ Item {
                 Column {
                     width: parent.width
                     spacing: box.v.px(6)
+                    // The link beside Report, or under it when both don't fit.
                     Item {
+                        id: reportHead
+                        readonly property bool below: evidenceLink.visible
+                            && reportLabel.implicitWidth + box.v.px(12) + evidenceLink.implicitWidth > width
                         width: parent.width
-                        height: Math.max(reportLabel.implicitHeight, evidenceLink.visible ? evidenceLink.implicitHeight : 0)
+                        height: below ? evidenceLink.y + evidenceLink.height
+                                      : Math.max(reportLabel.implicitHeight, evidenceLink.visible ? evidenceLink.implicitHeight : 0)
                         Text {
                             id: reportLabel
+                            objectName: "queueReviewReportLabel"
                             text: qsTr("Report")
                             color: box.v.cSub
                             font.pixelSize: box.v.px(12)
@@ -299,7 +305,8 @@ Item {
                             id: evidenceLink
                             objectName: "queueReviewEvidence"
                             visible: text.length > 0
-                            anchors.right: parent.right
+                            x: reportHead.below ? 0 : parent.width - width
+                            y: reportHead.below ? reportLabel.implicitHeight + box.v.px(4) : 0
                             text: box.v.evidenceLine(box.d)
                             onTapped: box.v.showEvidence()
                         }
@@ -310,7 +317,7 @@ Item {
                         text: box.v.reportSummary(box.d.report)
                               || (box.d.id ? qsTr("No report.") : "…")
                         color: box.v.cText
-                        wrapMode: Text.WordWrap
+                        wrapMode: Text.Wrap
                         maximumLineCount: 3
                         elide: Text.ElideRight
                         lineHeight: 1.15
@@ -366,7 +373,7 @@ Item {
                     objectName: "queueReviewNotice"
                     visible: box.v.notice.length > 0
                     width: parent.width
-                    wrapMode: Text.WordWrap
+                    wrapMode: Text.Wrap
                     text: box.v.notice
                     color: box.v.noticeIsError ? box.v.cDanger : box.v.cSub
                     font.pixelSize: box.v.px(12)

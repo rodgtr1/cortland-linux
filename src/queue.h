@@ -247,6 +247,19 @@ QStringList staleAfter(const QList<Item>& items, const QString& depId);
 // with none it stands alone, after the owner so it builds on its work.
 void addFix(Item& owner, Item& fix, Stack* stack);
 
+// A fix marked ready moves up its stack to run as soon as it can: in front of
+// the first item after the phase it fixes that hasn't started (done, dropped,
+// started items and fixes already in line are passed over). It takes that
+// item's place in the chain (its `after`), and the item then runs after the
+// fix. Nothing moves when everything after the phase has started, or the fix
+// is already there. `before` names the item it now runs in front of, and
+// `changed` the items whose `after` changed (the fix's among them).
+struct FixPlace {
+    QString before;
+    QStringList changed;
+};
+FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId);
+
 // Files: O_EXCL create and atomic save (taskboard's), with no .gitignore:
 // the queue folder is meant to be committable.
 bool createItem(const QString& queueDir, const Item& item, QString* error = nullptr);
@@ -405,7 +418,7 @@ QStringList followupsOf(const Item& item, const Lookup& lookup);
 // what it goes onto, and its fix items. Open fix items don't hold it back:
 // they're listed as open, and aren't on `branch` until they're accepted.
 struct StackReady {
-    bool ready = false;      // every phase done (fix items may be open), with a branch
+    bool ready = false;      // every phase and every fix in line done (draft fixes may be open), with a branch
     QString branch;          // the newest done item's branch, in the stack's order
     QString base;            // what its first phase started from (else the default branch)
     QStringList phases;      // its phases (not fixes, not dropped), in order

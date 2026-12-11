@@ -86,7 +86,12 @@ void ChangesModel::setBeforeGitForTest(std::function<void(const QString& root)> 
 
 ChangesModel::ChangesModel(QObject* parent) : QAbstractListModel(parent), m_watcher(this) {
     connect(&m_watcher, &gitwatch::RepositoryWatcher::changed, this, [this] {
-        if (m_active) requestLoad();
+        // A local folder removed (a queue worktree Accept removed) loads even
+        // in a tab not shown: a pane that closes once its folder is gone
+        // (closeWhenGone) shouldn't wait to be looked at. Loading a gone
+        // folder asks nothing of git.
+        const bool local = !WorkspaceBackend::current() || !WorkspaceBackend::current()->isRemote();
+        if (m_active || (local && !m_root.isEmpty() && !QFileInfo(m_root).isDir())) requestLoad();
         else m_stale = true;
     });
     if (g_turns) {

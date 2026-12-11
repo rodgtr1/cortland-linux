@@ -884,6 +884,68 @@ void addFix(Item& owner, Item& fix, Stack* stack) {
     }
 }
 
+FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
+    FixPlace out;
+    auto find = [&](const QString& id) -> Item* {
+        for (Item& it : items)
+            if (it.id == id) return &it;
+        return nullptr;
+    };
+    Item* fix = find(fixId);
+    if (!fix || fix->fixOf.isEmpty() || fix->stack != stack.id) return out;
+    const int owner = stack.items.indexOf(fix->fixOf);
+    const int from = stack.items.indexOf(fixId);
+    if (owner < 0 || from <= owner) return out;
+    int target = -1;
+    for (int i = owner + 1; i < from; ++i) {
+        const Item* t = find(stack.items.at(i));
+        if (!t || t->state == State::Done || t->state == State::Dropped || started(t->state)) continue;
+        if (!t->fixOf.isEmpty() && t->state == State::Ready) continue;  // a fix in line already: it goes first
+        target = i;
+        break;
+    }
+    if (target < 0) return out;
+    Item* t = find(stack.items.at(target));
+    // The item it now runs after: the last one before the target that isn't
+    // dropped (the phase it fixes at the earliest). Not the target's own
+    // `after`, which may still name a dropped item. One not in `items` (the
+    // daemon's list leaves finished ones out) counts as there.
+    QString prev;
+    for (int i = target - 1; i >= 0 && prev.isEmpty(); --i) {
+        const Item* p = find(stack.items.at(i));
+        if (!p || p->state != State::Dropped) prev = stack.items.at(i);
+    }
+    if (prev.isEmpty()) return out;
+    // Out of its old place: what ran after the fix in this stack runs after
+    // what it did. An item outside the stack that names the fix keeps it.
+    const QStringList fixAfter = fix->after;
+    for (Item& it : items) {
+        if (&it == fix || !it.after.contains(fixId) || !stack.items.contains(it.id)) continue;
+        QStringList after;
+        for (const QString& a : it.after) {
+            if (a != fixId) { if (!after.contains(a)) after << a; continue; }
+            for (const QString& f : fixAfter)
+                if (f != it.id && !after.contains(f)) after << f;
+        }
+        it.after = after;
+        out.changed << it.id;
+    }
+    // Into the new one: the fix waits on `prev`; the target, on the fix in
+    // place of what it waited on in this stack (a dependency from outside
+    // the stack stays).
+    fix->after = {prev};
+    QStringList tAfter{fixId};
+    for (const QString& a : t->after)
+        if (!stack.items.contains(a) && a != fixId && !tAfter.contains(a)) tAfter << a;
+    t->after = tAfter;
+    stack.items.removeAt(from);
+    stack.items.insert(target, fixId);
+    out.before = t->id;
+    out.changed << fixId;
+    if (!out.changed.contains(t->id)) out.changed << t->id;
+    return out;
+}
+
 bool createItem(const QString& dir, const Item& it, QString* error) {
     return taskboard::createNew(itemPath(dir, it.id), renderItem(it), error, false);
 }
@@ -1501,12 +1563,17 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
         return o && o->stack == stack.id;
     };
     const Item* newest = nullptr;
+    // A fix in line (marked ready, running, in review, …) holds the card back
+    // like a phase: the stack isn't finished while it's still to run. A draft
+    // nobody marked ready doesn't; it's listed open.
+    bool fixInLine = false;
     for (const Item* it : chain) {
         if (it->state == State::Dropped) continue;
         const bool fix = !it->fixOf.isEmpty() && inStack(it->fixOf);
         if (fix) {
             r.fixes << it->id;
             if (it->state != State::Done) r.openFixes << it->id;
+            if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
         } else {
             r.phases << it->id;
         }
@@ -1515,7 +1582,7 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     bool allDone = !r.phases.isEmpty();
     for (const QString& id : r.phases)
         if (byId.value(id)->state != State::Done) allDone = false;
-    if (!allDone || !newest) return r;
+    if (!allDone || fixInLine || !newest) return r;
     r.ready = true;
     r.branch = newest->branch;
     const Item* first = byId.value(r.phases.first());
@@ -1850,7 +1917,19 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                 if (str(f, "fix_of") != mid || str(f, "stack") != sid || str(f, "state") == QLatin1String("dropped"))
                     continue;
                 if (str(f, "state") != QLatin1String("done")) open = true;
-                fixes << station(fid);
+                QJsonObject fs = station(fid);
+                // When it runs: in front of the next open item in the stack's order.
+                const QJsonArray listed = stackById.value(sid).value(QStringLiteral("items")).toArray();
+                bool past = false;
+                for (const QJsonValue& lv : listed) {
+                    const QString nid = lv.toString();
+                    if (nid == fid) { past = true; continue; }
+                    const QString ns = str(byId.value(nid), "state");
+                    if (!past || ns.isEmpty() || ns == QLatin1String("dropped") || ns == QLatin1String("done")) continue;
+                    fs[QStringLiteral("runs_before")] = shortName(nid);
+                    break;
+                }
+                fixes << fs;
                 all << fid;
             }
             s[QStringLiteral("fixes")] = fixes;
