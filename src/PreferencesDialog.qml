@@ -652,27 +652,6 @@ Dialog {
                             }
                         }
 
-                        Heading { text: qsTr("Generated commit messages") }
-                        Choice {
-                            id: commitProvider
-                            Layout.preferredWidth: 360
-                            section: "commit_message"; key: "provider"; fallback: "auto"
-                            options: [{ value: "auto", text: qsTr("Automatic (Ollama first, then agent CLIs)") },
-                                      { value: "ollama", text: qsTr("Ollama only (stays on this computer)") },
-                                      { value: "claude", text: qsTr("Claude CLI") },
-                                      { value: "gemini", text: qsTr("Gemini CLI (can read files)") },
-                                      { value: "codex", text: qsTr("Codex CLI") },
-                                      { value: "off", text: qsTr("Off") }]
-                        }
-                        Help { text: qsTr("The Generate button in the Changes panel and the Merge dialog. Every choice but Ollama sends the diff (up to 10,000 characters) to that provider. The Claude and Codex CLIs run with their tools turned off; Gemini's file-reading tools can't be, so Automatic skips it.") }
-                        ModelChoice {
-                            visible: ollama.available && (commitProvider.currentValue === "auto" || commitProvider.currentValue === "ollama")
-                            Layout.topMargin: 6
-                            Layout.preferredWidth: 360
-                            section: "commit_message"; key: "ollama_model"
-                            automaticText: qsTr("Ollama: first installed model")
-                        }
-
                         Heading { text: qsTr("Session titles") }
                         Check {
                             id: titlesEnabled
@@ -690,7 +669,7 @@ Dialog {
                         }
                         Help {
                             visible: !ollama.available
-                            text: qsTr("Install Ollama to make titles and commit messages on this computer.")
+                            text: qsTr("Install Ollama to make session titles on this computer.")
                         }
                     }
 

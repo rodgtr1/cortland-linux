@@ -487,19 +487,6 @@ void GitPanelModel::commit(const QString& message) {
                      [this, root] { emit committed(root); });
 }
 
-void GitPanelModel::generateCommitMessage() {
-    if (m_root.isEmpty() || !operation().isEmpty()) return;
-    const QString root = m_root;
-    setOperation(root, "generate");
-    const bool staged = stagedCount() > 0;
-    inBackground(
-        this, [root, staged] { return worktree::generateCommitMessage(root, staged); },
-        [this, root](const worktree::Result<QString>& r) {
-            setOperation(root, {});
-            emit commitMessageGenerated(r.value.value_or(QString()), r.error, root);
-        });
-}
-
 void GitPanelModel::pull() {
     const git::Service service = m_service;
     const QString root = m_root;

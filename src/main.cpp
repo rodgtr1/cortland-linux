@@ -731,11 +731,6 @@ int main(int argc, char* argv[]) {
     } else if (!remotePendingConsent && !daemonControl.pendingTakeover()) {
         startLocalIpc();
     }
-    auto applyCommitMessage = [&] {
-        worktree::setCommitMessageSettings({config.commitMessageProvider(), config.commitMessageOllamaModel()});
-    };
-    QObject::connect(&config, &Config::changed, &automation, applyCommitMessage);
-    applyCommitMessage();
     auto applySessionTitles = [&] {
         sessionrecall::Titler::setPreferredModel(config.sessionTitlesOllamaModel());
         automation.setSessionTitles(config.sessionTitlesEnabled() ? &liveTitles : nullptr);

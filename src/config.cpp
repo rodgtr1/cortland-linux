@@ -318,17 +318,6 @@ env = []
 #   env = ["NETLIFY_AUTH_TOKEN"]
 #   allow_network = true
 
-[commit_message]
-# The Generate button in the Changes panel and the Merge dialog. provider:
-#   "auto" (Ollama if it has a model, then the Claude and Codex CLIs)
-#   | "ollama" | "claude" | "gemini" | "codex" | "off". Everything but Ollama
-#   sends the diff (up to 10,000 characters) to that provider. Gemini only
-#   when named: its file-reading tools can't be turned off.
-provider = "auto"
-# ollama_model: the Ollama model to use; empty picks the first installed one
-#   that isn't an embedding model.
-ollama_model = ""
-
 [telemetry]
 # Prices (USD per million tokens) for the Agents panel's cost column. The
 # built-in card covers current Claude models; add an entry only to override a

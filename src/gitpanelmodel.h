@@ -44,7 +44,7 @@ class GitPanelModel : public QObject {
     Q_PROPERTY(bool clean READ clean NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     // The long-running operation in progress ("commit", "pull", "push",
-    // "fetch", "generate") in the shown repository, or empty.
+    // "fetch") in the shown repository, or empty.
     Q_PROPERTY(QString operation READ operation NOTIFY operationChanged)
     // A failed refresh, as a sentence; the last good file list stays shown.
     Q_PROPERTY(QString error READ error NOTIFY changed)
@@ -96,7 +96,6 @@ public:
     // Trimmed; one that is then empty fails with the service's message.
     Q_INVOKABLE void commit(const QString& message);
     Q_INVOKABLE QString nothingStagedMessage() const { return git::Service::nothingStagedMessage(); }
-    Q_INVOKABLE void generateCommitMessage();
     Q_INVOKABLE void pull();
     Q_INVOKABLE void push();
     Q_INVOKABLE void fetch();
@@ -125,8 +124,6 @@ signals:
     void operationFinished(const QString& title, bool success, const QString& output, const QString& root);
     // A commit succeeded, so the panel can clear its message box.
     void committed(const QString& root);
-    // Commit message generation finished (`message` empty on failure).
-    void commitMessageGenerated(const QString& message, const QString& error, const QString& root);
 
 private:
     void resolveDirectory(const QString& directory, bool bypassCache);
