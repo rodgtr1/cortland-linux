@@ -753,6 +753,41 @@ private slots:
             QCOMPARE(get(items, "q2aaa").after, QStringList{"qfixb"});
             QCOMPARE(get(items, "qdraf").after, QStringList{"q4aaa"});
         }
+        {   // A dropped fix still named by phase 2: the new fix runs after
+            // phase 1, not after the dropped one, and phase 2 lets go of it.
+            Stack st;
+            QList<Item> items = chain(State::Done, State::Ready, State::Draft, State::Draft, st);
+            fixFor(items, st, "q1aaa", "qold1");
+            placeFix(st, items, "qold1");
+            for (Item& it : items) if (it.id == "qold1") it.state = State::Dropped;
+            QCOMPARE(get(items, "q2aaa").after, QStringList{"qold1"});
+            fixFor(items, st, "q1aaa", "qnew1");
+            QCOMPARE(placeFix(st, items, "qnew1").before, QStringLiteral("q2aaa"));
+            QCOMPARE(get(items, "qnew1").after, QStringList{"q1aaa"});
+            QCOMPARE(get(items, "q2aaa").after, QStringList{"qnew1"});
+        }
+        {   // Finished items left out of the list (as cortlandd's is): the fix
+            // still runs after phase 1.
+            Stack st;
+            QList<Item> items = chain(State::Done, State::Ready, State::Draft, State::Draft, st);
+            fixFor(items, st, "q1aaa", "qfixa");
+            items.removeIf([](const Item& it) { return it.id == "q1aaa"; });
+            QCOMPARE(placeFix(st, items, "qfixa").before, QStringLiteral("q2aaa"));
+            QCOMPARE(get(items, "qfixa").after, QStringList{"q1aaa"});
+        }
+        {   // An item outside the stack that waits on the fix keeps waiting
+            // on it; one outside the stack the target waits on stays too.
+            Stack st;
+            QList<Item> items = chain(State::Done, State::Ready, State::Draft, State::Draft, st);
+            for (Item& it : items) if (it.id == "q2aaa") it.after << "qoutx";
+            fixFor(items, st, "q1aaa", "qfixa");
+            Item ext = make("qextx", State::Ready, {"qfixa"});
+            items << ext << make("qoutx", State::Done);
+            placeFix(st, items, "qfixa");
+            QCOMPARE(get(items, "qextx").after, QStringList{"qfixa"});
+            QCOMPARE(get(items, "q2aaa").after, (QStringList{"qfixa", "qoutx"}));
+            QCOMPARE(get(items, "qfixa").after, QStringList{"q1aaa"});
+        }
     }
 
     // ---- Files ----

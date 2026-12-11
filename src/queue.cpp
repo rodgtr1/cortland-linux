@@ -906,10 +906,21 @@ FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
     }
     if (target < 0) return out;
     Item* t = find(stack.items.at(target));
-    // Out of its old place: whatever ran after the fix runs after what it did.
+    // The item it now runs after: the last one before the target that isn't
+    // dropped (the phase it fixes at the earliest). Not the target's own
+    // `after`, which may still name a dropped item. One not in `items` (the
+    // daemon's list leaves finished ones out) counts as there.
+    QString prev;
+    for (int i = target - 1; i >= 0 && prev.isEmpty(); --i) {
+        const Item* p = find(stack.items.at(i));
+        if (!p || p->state != State::Dropped) prev = stack.items.at(i);
+    }
+    if (prev.isEmpty()) return out;
+    // Out of its old place: what ran after the fix in this stack runs after
+    // what it did. An item outside the stack that names the fix keeps it.
     const QStringList fixAfter = fix->after;
     for (Item& it : items) {
-        if (&it == fix || !it.after.contains(fixId)) continue;
+        if (&it == fix || !it.after.contains(fixId) || !stack.items.contains(it.id)) continue;
         QStringList after;
         for (const QString& a : it.after) {
             if (a != fixId) { if (!after.contains(a)) after << a; continue; }
@@ -919,9 +930,14 @@ FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
         it.after = after;
         out.changed << it.id;
     }
-    // Into the new one: the fix waits on what the item waited on, the item on the fix.
-    fix->after = t->after;
-    t->after = {fixId};
+    // Into the new one: the fix waits on `prev`; the target, on the fix in
+    // place of what it waited on in this stack (a dependency from outside
+    // the stack stays).
+    fix->after = {prev};
+    QStringList tAfter{fixId};
+    for (const QString& a : t->after)
+        if (!stack.items.contains(a) && a != fixId && !tAfter.contains(a)) tAfter << a;
+    t->after = tAfter;
     stack.items.removeAt(from);
     stack.items.insert(target, fixId);
     out.before = t->id;
