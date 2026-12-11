@@ -675,6 +675,86 @@ private slots:
         QCOMPARE(owner.fixes, QStringList{"qffff"});
     }
 
+    // A fix marked ready moves in front of the first item after its phase
+    // that hasn't started, and that item then runs after the fix.
+    void fixItems_placeFix() {
+        // 1, 2, 3, 4 chained; fix ids added with addFix (at the end).
+        auto chain = [](State s1, State s2, State s3, State s4, Stack& st) {
+            st.id = "s9qd2";
+            st.items = {"q1aaa", "q2aaa", "q3aaa", "q4aaa"};
+            QList<Item> items;
+            const State states[] = {s1, s2, s3, s4};
+            for (int i = 0; i < 4; ++i) {
+                Item it = make(st.items[i], states[i]);
+                it.stack = st.id;
+                if (i) it.after = {st.items[i - 1]};
+                items << it;
+            }
+            return items;
+        };
+        auto fixFor = [](QList<Item>& items, Stack& st, const QString& owner, const QString& id) {
+            Item fix;
+            fix.id = id;
+            Item* o = nullptr;
+            for (Item& it : items) if (it.id == owner) o = &it;
+            addFix(*o, fix, &st);
+            fix.state = State::Ready;
+            items << fix;
+        };
+        auto get = [](const QList<Item>& items, const QString& id) {
+            for (const Item& it : items) if (it.id == id) return it;
+            return Item{};
+        };
+
+        {   // Nothing after phase 1 started: in front of phase 2.
+            Stack st;
+            QList<Item> items = chain(State::Review, State::Ready, State::Draft, State::Draft, st);
+            fixFor(items, st, "q1aaa", "qfixa");
+            const FixPlace p = placeFix(st, items, "qfixa");
+            QCOMPARE(p.before, QStringLiteral("q2aaa"));
+            QCOMPARE(st.items, (QStringList{"q1aaa", "qfixa", "q2aaa", "q3aaa", "q4aaa"}));
+            QCOMPARE(get(items, "qfixa").after, QStringList{"q1aaa"});
+            QCOMPARE(get(items, "q2aaa").after, QStringList{"qfixa"});
+            QCOMPARE(get(items, "q3aaa").after, QStringList{"q2aaa"});
+            QVERIFY(p.changed.contains("qfixa") && p.changed.contains("q2aaa"));
+            // Again: it's there already.
+            QVERIFY(placeFix(st, items, "qfixa").before.isEmpty());
+        }
+        {   // Phase 3 found it, 1 to 3 started or done: in front of phase 4, on phase 3's work.
+            Stack st;
+            QList<Item> items = chain(State::Done, State::Done, State::Running, State::Ready, st);
+            fixFor(items, st, "q1aaa", "qfixa");
+            QCOMPARE(placeFix(st, items, "qfixa").before, QStringLiteral("q4aaa"));
+            QCOMPARE(st.items, (QStringList{"q1aaa", "q2aaa", "q3aaa", "qfixa", "q4aaa"}));
+            QCOMPARE(get(items, "qfixa").after, QStringList{"q3aaa"});
+            QCOMPARE(get(items, "q4aaa").after, QStringList{"qfixa"});
+        }
+        {   // Everything started: it stays at the end.
+            Stack st;
+            QList<Item> items = chain(State::Done, State::Done, State::Review, State::Running, st);
+            fixFor(items, st, "q2aaa", "qfixa");
+            QVERIFY(placeFix(st, items, "qfixa").before.isEmpty());
+            QCOMPARE(st.items.last(), QStringLiteral("qfixa"));
+            QCOMPARE(get(items, "qfixa").after, QStringList{"q4aaa"});
+        }
+        {   // A second fix for phase 1 goes after the first one in line, and
+            // a draft fix ahead of it at the end lets go of it.
+            Stack st;
+            QList<Item> items = chain(State::Done, State::Ready, State::Draft, State::Draft, st);
+            fixFor(items, st, "q1aaa", "qfixa");
+            placeFix(st, items, "qfixa");
+            fixFor(items, st, "q3aaa", "qdraf");  // stays a draft, at the end
+            items.last().state = State::Draft;
+            fixFor(items, st, "q1aaa", "qfixb");  // after the draft fix
+            QCOMPARE(get(items, "qfixb").after, QStringList{"qdraf"});
+            QCOMPARE(placeFix(st, items, "qfixb").before, QStringLiteral("q2aaa"));
+            QCOMPARE(st.items, (QStringList{"q1aaa", "qfixa", "qfixb", "q2aaa", "q3aaa", "q4aaa", "qdraf"}));
+            QCOMPARE(get(items, "qfixb").after, QStringList{"qfixa"});
+            QCOMPARE(get(items, "q2aaa").after, QStringList{"qfixb"});
+            QCOMPARE(get(items, "qdraf").after, QStringList{"q4aaa"});
+        }
+    }
+
     // ---- Files ----
     void files_createExclusiveSaveAtomicNoGitignore() {
         QTemporaryDir tmp;

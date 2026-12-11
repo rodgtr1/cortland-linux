@@ -884,6 +884,52 @@ void addFix(Item& owner, Item& fix, Stack* stack) {
     }
 }
 
+FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
+    FixPlace out;
+    auto find = [&](const QString& id) -> Item* {
+        for (Item& it : items)
+            if (it.id == id) return &it;
+        return nullptr;
+    };
+    Item* fix = find(fixId);
+    if (!fix || fix->fixOf.isEmpty() || fix->stack != stack.id) return out;
+    const int owner = stack.items.indexOf(fix->fixOf);
+    const int from = stack.items.indexOf(fixId);
+    if (owner < 0 || from <= owner) return out;
+    int target = -1;
+    for (int i = owner + 1; i < from; ++i) {
+        const Item* t = find(stack.items.at(i));
+        if (!t || t->state == State::Done || t->state == State::Dropped || started(t->state)) continue;
+        if (!t->fixOf.isEmpty() && t->state == State::Ready) continue;  // a fix in line already: it goes first
+        target = i;
+        break;
+    }
+    if (target < 0) return out;
+    Item* t = find(stack.items.at(target));
+    // Out of its old place: whatever ran after the fix runs after what it did.
+    const QStringList fixAfter = fix->after;
+    for (Item& it : items) {
+        if (&it == fix || !it.after.contains(fixId)) continue;
+        QStringList after;
+        for (const QString& a : it.after) {
+            if (a != fixId) { if (!after.contains(a)) after << a; continue; }
+            for (const QString& f : fixAfter)
+                if (f != it.id && !after.contains(f)) after << f;
+        }
+        it.after = after;
+        out.changed << it.id;
+    }
+    // Into the new one: the fix waits on what the item waited on, the item on the fix.
+    fix->after = t->after;
+    t->after = {fixId};
+    stack.items.removeAt(from);
+    stack.items.insert(target, fixId);
+    out.before = t->id;
+    out.changed << fixId;
+    if (!out.changed.contains(t->id)) out.changed << t->id;
+    return out;
+}
+
 bool createItem(const QString& dir, const Item& it, QString* error) {
     return taskboard::createNew(itemPath(dir, it.id), renderItem(it), error, false);
 }
@@ -1850,7 +1896,19 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                 if (str(f, "fix_of") != mid || str(f, "stack") != sid || str(f, "state") == QLatin1String("dropped"))
                     continue;
                 if (str(f, "state") != QLatin1String("done")) open = true;
-                fixes << station(fid);
+                QJsonObject fs = station(fid);
+                // When it runs: in front of the next open item in the stack's order.
+                const QJsonArray listed = stackById.value(sid).value(QStringLiteral("items")).toArray();
+                bool past = false;
+                for (const QJsonValue& lv : listed) {
+                    const QString nid = lv.toString();
+                    if (nid == fid) { past = true; continue; }
+                    const QString ns = str(byId.value(nid), "state");
+                    if (!past || ns.isEmpty() || ns == QLatin1String("dropped") || ns == QLatin1String("done")) continue;
+                    fs[QStringLiteral("runs_before")] = shortName(nid);
+                    break;
+                }
+                fixes << fs;
                 all << fid;
             }
             s[QStringLiteral("fixes")] = fixes;

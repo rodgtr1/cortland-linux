@@ -367,7 +367,9 @@ void ChangesModel::applyLoad(const Loaded& loaded) {
             m_sections.clear();
             m_rows.clear();
             m_images.clear();
-            rebuildItems();
+            rebuildItems();  // emits contentChanged
+        } else if (!wasGone) {
+            emit contentChanged();  // gone (and the empty text) changed all the same
         }
         if (!m_followedPane.isEmpty()) {
             m_followedPane.clear();

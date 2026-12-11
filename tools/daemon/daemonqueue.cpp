@@ -876,8 +876,31 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             if (!queue::saveItem(qdir, it, &error)) return fail(error);
             done << it.id;
         }
+        // Fixes just marked ready move up their stack, in front of the first
+        // item that hasn't started (queue::placeFix), so they run next.
+        QJsonArray moved;
+        QList<queue::Item> all;
+        bool loaded = false;
+        for (const QJsonValue& v : done) {
+            const queue::Item* t = nullptr;
+            for (const queue::Item& x : targets)
+                if (x.id == v.toString()) t = &x;
+            if (!t || t->fixOf.isEmpty() || t->stack.isEmpty()) continue;
+            if (!loaded) { all = queue::loadItems(qdir); loaded = true; }
+            auto st = queue::loadStack(qdir, t->stack);
+            if (!st) continue;
+            const queue::FixPlace place = queue::placeFix(*st, all, t->id);
+            if (place.before.isEmpty()) continue;
+            for (const queue::Item& x : all)
+                if (place.changed.contains(x.id) && !queue::saveItem(qdir, x, &error)) return fail(error);
+            if (!queue::saveStack(qdir, *st, &error)) return fail(error);
+            moved << QJsonObject{{QStringLiteral("id"), t->id}, {QStringLiteral("fix_of"), t->fixOf},
+                                 {QStringLiteral("before"), place.before}};
+        }
         queueTick(root);
-        return reply(qOk({{QStringLiteral("ready"), done}}));
+        QJsonObject res{{QStringLiteral("ready"), done}};
+        if (!moved.isEmpty()) res[QStringLiteral("moved")] = moved;
+        return reply(qOk(res));
     }
 
     queue::Item& it = targets.first();

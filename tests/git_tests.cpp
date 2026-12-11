@@ -1639,6 +1639,22 @@ private slots:
         QCOMPARE(m.error(), QString());
     }
 
+    // A pane with nothing to show (a clean worktree) says so when its folder
+    // goes too: contentChanged, which is what closes a queue diff pane.
+    void changesPaneWithNoChangesSignalsGone() {
+        WorktreeRig rig({"clean"});
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(rig.at("clean"));
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading() && m.fileCount() == 0, 5000);
+        bool sawGone = false;
+        connect(&m, &ChangesModel::contentChanged, this, [&] { if (m.gone()) sawGone = true; });
+        QVERIFY(QDir(rig.at("clean")).removeRecursively());
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QVERIFY(sawGone);
+    }
+
     // Removed while git was reading it (the folder was there when the load
     // began): gone as well, not git's "cannot change to" error.
     void changesPaneOnAFolderRemovedMidLoadIsGone() {

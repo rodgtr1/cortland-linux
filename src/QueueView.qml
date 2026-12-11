@@ -283,7 +283,10 @@ Rectangle {
     // its phase, as it doesn't run next: it runs where it sits in the stack.
     function fixTip(phaseNumber, fix) {
         const state = String(fix.status || fix.state || "").split(" · ")[0].toLowerCase()
-        return qsTr("Fix for phase %1 · %2").arg(phaseNumber).arg(state) + "\n" + (fix.title || "")
+        const when = state === "done" ? ""
+                   : fix.runs_before ? "\n" + qsTr("Runs before %1").arg(fix.runs_before)
+                   : "\n" + qsTr("Runs last")
+        return qsTr("Fix for phase %1 · %2").arg(phaseNumber).arg(state) + when + "\n" + (fix.title || "")
     }
     // Drafts on a track (phases or fixes): its Mark ready marks them all.
     function trackHasDrafts(t) {
@@ -293,7 +296,28 @@ Rectangle {
         }
         return false
     }
-    function markReady(id) { act("queue_ready", id) }
+    // A fix marked ready moves up to run next (cortlandd's queue::placeFix):
+    // say where it went, since nothing else on the track shows the move.
+    function markReady(id) {
+        act("queue_ready", id, {}, (res) => {
+            const moved = (res && res.moved) || []
+            if (moved.length === 0) return
+            const m = moved[moved.length - 1]
+            say(qsTr("Fix for %1 runs next, before %2").arg(stationName(m.fix_of)).arg(stationName(m.before)), false)
+        })
+    }
+    // "phase 2", or "the fix for phase 1", by its place on its track.
+    function stationName(id) {
+        for (const t of tracks) {
+            const st = t.stations || []
+            for (let i = 0; i < st.length; ++i) {
+                if (st[i].id === id) return qsTr("phase %1").arg(i + 1)
+                for (const f of (st[i].fixes || []))
+                    if (f.id === id) return qsTr("the fix for phase %1").arg(i + 1)
+            }
+        }
+        return id
+    }
     // Compact stacks shown phase by phase, by stack id.
     property var expanded: ({})
     function toggleExpanded(stack) {
@@ -1495,6 +1519,16 @@ Rectangle {
                             // ticks hang below on spurs, so a track with fixes
                             // is a little taller.
                             readonly property real mid: view.px(20)
+                            // Too narrow for the title beside the dots, count
+                            // and Mark ready: the title gets its own line and
+                            // the rest moves to a second one below it.
+                            readonly property real besideWidth: isStack
+                                ? dots.width + view.px(8) + count.implicitWidth
+                                  + (trackReady.visible ? view.px(8) + trackReady.width + view.px(4) : view.px(4))
+                                : 0
+                            readonly property bool tight: isStack
+                                && width - view.px(18) - besideWidth - view.px(8) < view.px(110)
+                            readonly property real lowMid: tight ? mid + view.px(28) : mid
                             width: narrowTracks.width
                             height: head.height + (phases.visible ? phases.height : 0)
                             z: lineDrag.active ? 10 : 0
@@ -1507,7 +1541,7 @@ Rectangle {
                             Item {
                                 id: head
                                 width: parent.width
-                                height: view.px(!line.isStack ? 38 : line.hasFixes ? 48 : 40)
+                                height: view.px(!line.isStack ? 38 : line.hasFixes ? 48 : 40) + (line.tight ? view.px(28) : 0)
                                 Rectangle {
                                     anchors.fill: parent
                                     anchors.topMargin: 1
@@ -1545,7 +1579,9 @@ Rectangle {
                                         objectName: line.isStack ? "queueTrackTitle:" + line.r.t.stack : ""
                                         x: chevron.width
                                         y: line.mid - height / 2
-                                        width: Math.max(0, Math.min(implicitWidth, dots.x - x - view.px(8)))
+                                        width: Math.max(0, Math.min(implicitWidth,
+                                            (line.tight ? parent.width - view.px(4) : dots.x - view.px(8)) - x))
+                                        visible: width > 0
                                         text: line.isStack ? line.r.t.title : ""
                                         elide: Text.ElideRight
                                         color: view.cText
@@ -1556,7 +1592,7 @@ Rectangle {
                                         id: dots
                                         anchors.right: count.left
                                         anchors.rightMargin: view.px(8)
-                                        y: line.mid - view.px(22 * 0.7) / 2
+                                        y: line.lowMid - view.px(22 * 0.7) / 2
                                         spacing: 0
                                         Repeater {
                                             model: line.isStack ? line.r.t.stations : []
@@ -1653,7 +1689,7 @@ Rectangle {
                                         objectName: line.isStack ? "queueTrackCount:" + line.r.t.stack : ""
                                         anchors.right: trackReady.visible ? trackReady.left : parent.right
                                         anchors.rightMargin: view.px(trackReady.visible ? 8 : 4)
-                                        y: line.mid - height / 2
+                                        y: line.lowMid - height / 2
                                         text: line.isStack ? view.trackCountText(line.r.t) : ""
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
@@ -1670,7 +1706,7 @@ Rectangle {
                                         size: 24
                                         anchors.right: parent.right
                                         anchors.rightMargin: view.px(4)
-                                        y: line.mid - height / 2
+                                        y: line.lowMid - height / 2
                                         text: qsTr("Mark ready")
                                         onClicked: view.markReady(line.r.t.stack)
                                         ToolTip.visible: hovered

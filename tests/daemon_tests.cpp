@@ -6289,6 +6289,54 @@ private slots:
         }
     }
 
+    // Marking a fix ready moves it up its stack, in front of the first item
+    // after its phase that hasn't started; the reply says where it went.
+    void queueReadyFixMovesUp() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        queue::Stack st;
+        st.id = QStringLiteral("s9qd2");
+        st.title = QStringLiteral("Stack");
+        const QStringList ids{QStringLiteral("q1aaa"), QStringLiteral("q2aaa"), QStringLiteral("q3aaa")};
+        const queue::State states[] = {queue::State::Done, queue::State::Draft, queue::State::Draft};
+        QList<queue::Item> items;
+        for (int i = 0; i < 3; ++i) {
+            queue::Item it;
+            it.id = ids[i];
+            it.title = QStringLiteral("Phase %1").arg(i + 1);
+            it.state = states[i];
+            it.stack = st.id;
+            it.doneWhen = QStringLiteral("It works.");
+            if (i) it.after = {ids[i - 1]};
+            items << it;
+        }
+        st.items = ids;
+        queue::Item fix;
+        fix.id = QStringLiteral("qfixa");
+        fix.doneWhen = QStringLiteral("It works.");
+        queue::addFix(items[0], fix, &st);
+        QCOMPARE(fix.after, QStringList{QStringLiteral("q3aaa")});
+        for (const queue::Item& it : items) QVERIFY(queue::saveItem(q.qdir, it));
+        QVERIFY(queue::saveItem(q.qdir, fix));
+        QVERIFY(QDir().mkpath(QFileInfo(queue::stackPath(q.qdir, st.id)).absolutePath()));
+        QVERIFY(queue::saveStack(q.qdir, st));
+
+        const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                             {QStringLiteral("id"), QStringLiteral("qfixa")},
+                                             {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(ready).toJson()));
+        const QJsonArray moved = ready.value(QStringLiteral("result")).toObject().value(QStringLiteral("moved")).toArray();
+        QCOMPARE(moved.size(), 1);
+        QCOMPARE(moved[0].toObject().value(QStringLiteral("before")).toString(), QStringLiteral("q2aaa"));
+        QCOMPARE(moved[0].toObject().value(QStringLiteral("fix_of")).toString(), QStringLiteral("q1aaa"));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qfixa"))->state, queue::State::Ready);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qfixa"))->after, QStringList{QStringLiteral("q1aaa")});
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("q2aaa"))->after, QStringList{QStringLiteral("qfixa")});
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->items,
+                 (QStringList{QStringLiteral("q1aaa"), QStringLiteral("qfixa"), QStringLiteral("q2aaa"), QStringLiteral("q3aaa")}));
+    }
+
     // pane_split's new_tab_title (a pane with no pane to split, as a tab of
     // its own) is only task_spawn's, for a queue worker: from the control
     // socket it's refused, and the window isn't asked.

@@ -66,7 +66,7 @@ Item {
     signal queueOpenAgent(string directory, var argv, string title)
 
     ListModel { id: panes }
-    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope}
+    // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope, closeWhenGone}
     ListModel { id: changePanes }
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
@@ -94,12 +94,15 @@ Item {
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
-    // followedPane, focusPath, scope}.
+    // followedPane, focusPath, scope, closeWhenGone}. closeWhenGone: the
+    // pane closes once its folder is removed (a queue item's worktree, which
+    // Accept, Retry and Drop remove), instead of saying so.
     function addChangesPane(paneId, root, opts) {
         opts = opts || {}
         changePanes.append({ entryId: paneId, root: root, sourceKind: opts.sourceKind || "uncommitted",
                              defaultBranch: opts.defaultBranch || "", followedPane: opts.followedPane || "",
-                             focusPath: opts.focusPath || "", scope: opts.scope === undefined ? -1 : opts.scope })
+                             focusPath: opts.focusPath || "", scope: opts.scope === undefined ? -1 : opts.scope,
+                             closeWhenGone: !!opts.closeWhenGone })
     }
 
     // Splits `target` with a changes pane beside it; false at the pane limit.
@@ -853,6 +856,7 @@ Item {
             required property string followedPane
             required property string focusPath
             required property int scope
+            required property bool closeWhenGone
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             x: rect.x
             y: rect.y
@@ -861,6 +865,12 @@ Item {
             visible: grid.current && width > 0 && height > 0
             dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
             paneId: entryId
+            Connections {
+                target: changesView.model
+                function onContentChanged() {
+                    if (changesView.closeWhenGone && changesView.model.gone) changesView.closeRequested()
+                }
+            }
 
             Component.onCompleted: {
                 model.sourceKind = sourceKind
