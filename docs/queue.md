@@ -186,8 +186,12 @@ cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stac
   each phase will get. Those are yours to set, so here they're one-click
   choices: `[queue]`'s default, Claude's Opus and Sonnet, Codex and Neon (the
   ones installed), and what the plan names, marked "✦ suggested by the
-  agent". What the agent wrote for `worker` and `review_by` is preselected,
-  nothing more: it takes effect only when you click Add. Review mode and
+  agent". What the agent wrote for `worker` and `review_by` is preselected
+  when it's one of those choices, nothing more: it takes effect only when you
+  click Add. A command that isn't one of them (say `sh -c … --model opus`) is
+  never preselected and is never shortened: its chip, its tooltip and the
+  track's line under each station show the whole command, so it can't pass
+  for one of Cortland's, and it runs only if you click it. Review mode and
   sandbox (on unless you turn it off) are chosen there too.
 - **How hands-off**, one choice that sets several fields at once:
   - *Check each step* (`check`): `review: suggest`, `after_mode: accept`.
@@ -212,8 +216,8 @@ From the terminal, the same as the panel's buttons: `cortland-ctl queue
 proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by
 cmd] [--review mode] [--after-mode accept|checks] [--unsandboxed]`, `queue
 proposal change <p…> [text]`, `queue proposal discard <p…>` (not from agent
-panes). Without `--worker` / `--review-by`, Add takes what the preview
-preselects: the plan's suggestion, else `[queue]`'s.
+panes). Without `--worker` / `--review-by`, it takes the plan's suggestion,
+else `[queue]`'s (unlike the panel, even a command Cortland doesn't list).
 
 ## Dependencies
 

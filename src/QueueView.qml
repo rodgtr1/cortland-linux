@@ -2075,6 +2075,7 @@ Rectangle {
                 Text {
                     width: parent.width
                     text: station.item.status || ""
+                    textFormat: Text.PlainText  // a proposal's is an agent's command
                     color: view.tone(station.item.role)
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2

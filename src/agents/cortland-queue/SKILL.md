@@ -191,7 +191,8 @@ repository working and reviewable.
 
 The plan shows at the top of the person's queue panel as a preview: its phases on a
 track, each spec, done-when, and one-click choices for each phase's worker and
-reviewer (yours preselected and marked "suggested by the agent"), the sandbox, and how
+reviewer (yours marked "suggested by the agent", and preselected when it's one of
+Cortland's choices; any other command is shown whole and left for them to pick), the sandbox, and how
 hands-off. Nothing is added until they click Add.
 
 - If they want changes, `<cortland from="the person" kind="proposal_change">` arrives in

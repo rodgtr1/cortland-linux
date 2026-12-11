@@ -43,8 +43,11 @@ Rectangle {
         mode = proposal.hands_off || "check"
         review = modeOf(mode).review || proposal.default_review || "suggest"
         sandbox = true
-        workers = phases.map(p => (p.suggested && p.suggested.worker) || "")
-        reviewers = phases.map(p => (p.suggested && p.suggested.review_by) || "")
+        // An agent's suggestion starts picked only when Cortland lists it; any
+        // other command waits, written out, for the person to pick it.
+        const pick = cmd => (cmd && listed(cmd)) ? cmd : ""
+        workers = phases.map(p => pick(p.suggested && p.suggested.worker))
+        reviewers = phases.map(p => pick(p.suggested && p.suggested.review_by))
         changing = false
         message = ""
     }
@@ -71,12 +74,26 @@ Rectangle {
         const auto = proposal.auto_reviewer || {}
         return auto[workerOf(i)] || proposal.default_reviewer || ""
     }
+    // Whether a command is one Cortland offers: [queue]'s default or reviewer,
+    // or an installed choice. Anything else came from the agent alone.
+    function listed(cmd) {
+        if (!cmd) return true
+        if (cmd === proposal.default_worker || cmd === proposal.default_reviewer) return true
+        if ((proposal.choices || []).indexOf(cmd) >= 0) return true
+        const auto = proposal.auto_reviewer || {}
+        return Object.keys(auto).some(k => auto[k] === cmd)
+    }
+    // How a command reads in the preview: short for a listed one, whole for
+    // anything else, so an agent's "sh -c … --model opus" can't pass as "opus".
+    function shown(cmd) { return listed(cmd) ? short(cmd) : String(cmd) }
     // A picker's chips: [queue]'s default, the installed choices, and what the
-    // agent suggested when it's none of those.
+    // agent suggested when it's none of those, written out in full.
     function options(suggested, defaultText) {
         const out = [{ value: "", text: defaultText }]
-        for (const c of proposal.choices || []) out.push({ value: c, text: short(c) })
-        if (suggested && !out.some(o => o.value === suggested)) out.push({ value: suggested, text: short(suggested) })
+        for (const c of proposal.choices || []) out.push({ value: c, text: short(c), tip: c })
+        if (suggested && !out.some(o => o.value === suggested))
+            out.push({ value: suggested, text: String(suggested), unlisted: true,
+                       tip: qsTr("Not one of Cortland's choices. Runs exactly: %1").arg(suggested) })
         return out
     }
     readonly property var stations: phases.map((p, i) => ({
@@ -86,7 +103,7 @@ Rectangle {
         state: "proposed",
         role: mode === "overnight" ? "waiting" : "draft",
         dot: mode === "overnight" ? "ring" : "dashed",
-        status: short(workerOf(i)) + (review === "off" ? qsTr(" · no review") : qsTr(" · reviewed by %1").arg(short(reviewerOf(i))))
+        status: shown(workerOf(i)) + (review === "off" ? qsTr(" · no review") : qsTr(" · reviewed by %1").arg(shown(reviewerOf(i))))
     }))
 
     function add() {
@@ -130,7 +147,7 @@ Rectangle {
     // A row of one-click choices.
     component Chips: Flow {
         id: chips
-        property var options: []        // [{value, text, tip?}]
+        property var options: []        // [{value, text, tip?, unlisted?}]
         property var value
         property var suggested          // marked "suggested by the agent"
         signal picked(var value)
@@ -146,8 +163,8 @@ Rectangle {
                                                   && modelData.value === chips.suggested
                 objectName: "queueChip:" + String(modelData.value)
                 implicitWidth: chipRow.implicitWidth + card.qv.px(20)
-                implicitHeight: card.qv.px(26)
-                radius: height / 2
+                implicitHeight: Math.max(card.qv.px(26), chipRow.implicitHeight + card.qv.px(8))
+                radius: Math.min(height / 2, card.qv.px(13))
                 color: on ? Qt.rgba(card.qv.cNeeds.r, card.qv.cNeeds.g, card.qv.cNeeds.b, 0.18)
                           : chipHover.hovered ? card.qv.cLine : "transparent"
                 border.width: 1
@@ -157,10 +174,19 @@ Rectangle {
                     anchors.centerIn: parent
                     spacing: card.qv.px(5)
                     Text {
+                        id: chipText
+                        objectName: "queueChipText"
+                        // A command Cortland doesn't list is shown whole, in
+                        // the terminal font, wrapping rather than eliding.
+                        readonly property real room: chips.width - card.qv.px(40)
+                        width: chip.modelData.unlisted && implicitWidth > room ? room : implicitWidth
+                        wrapMode: chip.modelData.unlisted ? Text.WrapAnywhere : Text.NoWrap
                         anchors.verticalCenter: parent.verticalCenter
                         text: chip.modelData.text
+                        textFormat: Text.PlainText
                         color: chip.on ? card.qv.cText : card.qv.cSub
                         font.pixelSize: card.qv.px(12)
+                        font.family: chip.modelData.unlisted ? card.qv.mono : Qt.application.font.family
                         font.weight: chip.on ? Font.DemiBold : Font.Normal
                     }
                     Text {  // the agent's suggestion
@@ -179,8 +205,11 @@ Rectangle {
                 }
                 ToolTip.visible: chipHover.hovered && (chip.fromAgent || !!chip.modelData.tip)
                 ToolTip.delay: 400
-                ToolTip.text: chip.fromAgent ? qsTr("Suggested by the agent") + (chip.modelData.tip ? " · " + chip.modelData.tip : "")
-                                             : (chip.modelData.tip || "")
+                // Escaped and spaces kept: a command's own markup or spacing
+                // can't change what the tooltip shows.
+                ToolTip.text: "<html><span style='white-space:pre-wrap'>" + card.qv.esc(
+                                  chip.fromAgent ? qsTr("Suggested by the agent") + (chip.modelData.tip ? " · " + chip.modelData.tip : "")
+                                                 : (chip.modelData.tip || "")) + "</span></html>"
             }
         }
     }
