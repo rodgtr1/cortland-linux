@@ -51,7 +51,9 @@ and building from source.
   [Persistent sessions](#persistent-sessions) below.
 - **Panes and workers.** Up to 16 panes per tab, and session restore.
   Every pane has a short id (`#482`) on its tab or header, accepted anywhere a
-  pane is named. Agents can start and drive other panes through `cortland-ctl`
+  pane is named. A pane header (task panes and panes in split tabs) can
+  start with a small character that shows its agent's state; see
+  [Configuration](#configuration) to turn it on. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
   how. A worker started with `run` reports back to the pane that started it,
   and agents can message each other with `send`; Cortland writes the sender on
@@ -458,6 +460,18 @@ Settings live in `~/.config/cortland/config.toml`, with the same schema as
 the Mac app, and are reloaded as soon as the file changes. Preferences writes
 the same file, and the palette's "Edit Config File" opens it. Logs go to
 `~/.local/state/cortland/`.
+
+**Agent avatars.** `[window] agent_avatars` (default `false`; or **Show agent
+avatars in pane headers** under Preferences → General) puts a small character
+at the start of each pane header: the Cortland logo's four panes, with the
+bottom-right one as a face that shows the agent's state. It is dark with eyes
+looking down and a filling line while it works, amber and slowly pulsing when
+it needs you, green with closed eyes when it's done, red with X eyes when it
+failed, dim half-closed eyes when idle, and, for a task lead waiting on its
+workers, eyes to the side and an occasional blink. When a pane turns to needs
+you, done or failed, its avatar pops: it grows over the pane's corner for
+about a second, reacts, and shrinks back. It moves only while the window is
+active.
 
 The control socket is `~/.config/cortland/cortland.sock`. Run `cortland-ctl`
 with no arguments for its commands. `docs/protocol.md` describes the protocol,

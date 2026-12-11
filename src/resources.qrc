@@ -41,6 +41,8 @@
         <file alias="CheckPill.qml">CheckPill.qml</file>
         <file alias="CheckSummary.qml">CheckSummary.qml</file>
         <file alias="VectorIcon.qml">VectorIcon.qml</file>
+        <file alias="AgentAvatar.qml">AgentAvatar.qml</file>
+        <file alias="AgentAvatarPop.qml">AgentAvatarPop.qml</file>
         <file alias="editor/queries/swift.scm">editor/queries/swift.scm</file>
         <file alias="editor/queries/go.scm">editor/queries/go.scm</file>
         <file alias="editor/queries/rust.scm">editor/queries/rust.scm</file>
