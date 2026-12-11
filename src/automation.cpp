@@ -1781,14 +1781,23 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
             worktreeRepo = caller->sandboxRoot();
         }
     }
+    // worktree_repo: the repository cortlandd's queue pins for the worktree
+    // (its root), in place of the source pane's folder, which a sandboxed
+    // worker beside it chooses. Only from an unrestricted caller.
+    QString pinnedRepo;
+    if (!(c && c->restricted()) && r.contains("worktree_repo")) {
+        pinnedRepo = validatedDirectory(r.value("worktree_repo").toString());
+        if (pinnedRepo.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
+    }
     const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
     const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
     const bool focus = r.value("focus").toBool(true);
     const QVariantMap options = sandboxOptions(c, r);
     if (r.contains("worktree")) {
-        // The repository is the source pane's, else the request's cwd, else
-        // ours; the worktree path overrides cwd.
+        // The repository is the one pinned, else the source pane's, else the
+        // request's cwd, else ours; the worktree path overrides cwd.
         const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+                              : !pinnedRepo.isEmpty()  ? pinnedRepo
                               : !sourceDir.isEmpty()   ? sourceDir
                               : !cwd.isEmpty()         ? cwd
                                                        : QDir::currentPath();

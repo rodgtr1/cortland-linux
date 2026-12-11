@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "agentstate.h"
+#include "agytrust.h"
 #include "approvals.h"
 #include "config.h"
 #include "daemoncontrolclient.h"
@@ -418,6 +419,16 @@ struct HeadlessChecksRig {
     }
 };
 
+// agy's files (agytrust.h) under `home` for one test, then the suite's again
+// (initTestCase points them at a scratch home for every test).
+struct AgyHome {
+    QString prev = agytrust::homeForTesting();
+    explicit AgyHome(const QString& home) { agytrust::setHomeForTesting(home); }
+    ~AgyHome() { agytrust::setHomeForTesting(prev); }
+    AgyHome(const AgyHome&) = delete;
+    AgyHome& operator=(const AgyHome&) = delete;
+};
+
 // A queue rig: [queue] on, a window that opens panes, and items.
 // The test sets rig.ipc (wire) before ready().
 struct QueueTabRig {
@@ -740,7 +751,20 @@ QByteArray fakeStripeKey() { return QByteArray("sk_") + "live_" + QByteArray("a1
 class DaemonTests : public QObject {
     Q_OBJECT
 
+    // agy's settings and Cortland's ledger of them for the whole suite.
+    QTemporaryDir m_agyHome{QStringLiteral("/tmp/cd-agyhome-XXXXXX")};
+
 private slots:
+    // No test reads or writes the person's ~/.gemini or Cortland's ledger
+    // under ~/.local/state (agytrust.h): worktree_remove, queue Accept, Drop
+    // and retry, and agy spawns in a worktree all reach them, in any test.
+    void initTestCase() {
+        QVERIFY(m_agyHome.isValid());
+        agytrust::setHomeForTesting(m_agyHome.path());
+        QVERIFY(agytrust::settingsPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
+        QVERIFY(agytrust::ledgerPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
+    }
+
     void init() {
         DaemonPty::setRemoteTransport(nullptr);
         DaemonPty::resetTakeoverStateForTest();
@@ -6071,6 +6095,600 @@ private slots:
         QVERIFY2(it.verdictText.startsWith(QStringLiteral("The reviewer stopped: Cortland restarted")), qPrintable(it.verdictText));
         QVERIFY(!queue::reviewing(it));
         QVERIFY(queue::reviewing(*queue::loadItem(q.qdir, QStringLiteral("qreve"))));
+    }
+
+    // agy's folder trust (agytrust.h): the pure edit on the parsed settings.
+    void agyTrustAddsOnlyBesideATrustedMainCheckout() {
+        const QJsonObject base{{QStringLiteral("model"), QStringLiteral("Neon")},
+                               {QStringLiteral("permissions"), QJsonObject{{QStringLiteral("allow"), QJsonArray{"x"}}}},
+                               {QStringLiteral("trustedWorkspaces"), QJsonArray{"/r/other", "/r/repo"}}};
+        // Main trusted: appended at the end, every other key kept.
+        QJsonObject s = base;
+        QCOMPARE(agytrust::addTrusted(s, QStringLiteral("/r/repo"), QStringLiteral("/r/repo.worktrees/a")),
+                 agytrust::Added::Added);
+        QCOMPARE(s.value(QStringLiteral("trustedWorkspaces")).toArray(),
+                 (QJsonArray{"/r/other", "/r/repo", "/r/repo.worktrees/a"}));
+        QCOMPARE(s.value(QStringLiteral("model")), base.value(QStringLiteral("model")));
+        QCOMPARE(s.value(QStringLiteral("permissions")), base.value(QStringLiteral("permissions")));
+        // Already there: unchanged.
+        QJsonObject again = s;
+        QCOMPARE(agytrust::addTrusted(again, QStringLiteral("/r/repo"), QStringLiteral("/r/repo.worktrees/a/")),
+                 agytrust::Added::AlreadyThere);
+        QCOMPARE(again, s);
+        // Main not trusted (a trusted parent doesn't count): unchanged.
+        QJsonObject untrusted{{QStringLiteral("trustedWorkspaces"), QJsonArray{"/r"}}};
+        QCOMPARE(agytrust::addTrusted(untrusted, QStringLiteral("/r/repo"), QStringLiteral("/r/repo.worktrees/a")),
+                 agytrust::Added::MainNotTrusted);
+        QCOMPARE(untrusted.value(QStringLiteral("trustedWorkspaces")).toArray(), QJsonArray{"/r"});
+        // No list, or not one of strings: left alone.
+        QJsonObject none{{QStringLiteral("model"), QStringLiteral("Neon")}};
+        QCOMPARE(agytrust::addTrusted(none, QStringLiteral("/r/repo"), QStringLiteral("/r/w")), agytrust::Added::NoList);
+        QVERIFY(!none.contains(QStringLiteral("trustedWorkspaces")));
+        QJsonObject odd{{QStringLiteral("trustedWorkspaces"), QJsonArray{"/r/repo", 3}}};
+        QCOMPARE(agytrust::addTrusted(odd, QStringLiteral("/r/repo"), QStringLiteral("/r/w")), agytrust::Added::NoList);
+        // Removing takes out only what's named, in order.
+        QJsonObject r{{QStringLiteral("x"), 1},
+                      {QStringLiteral("trustedWorkspaces"), QJsonArray{"/a", "/b", "/c", "/d"}}};
+        QCOMPARE(agytrust::removeTrusted(r, {QStringLiteral("/b"), QStringLiteral("/d"), QStringLiteral("/zz")}), 2);
+        QCOMPARE(r.value(QStringLiteral("trustedWorkspaces")).toArray(), (QJsonArray{"/a", "/c"}));
+        QCOMPARE(r.value(QStringLiteral("x")).toInt(), 1);
+        // Empty or relative paths (which would resolve against cortlandd's own
+        // folder): left alone.
+        QJsonObject rel = base;
+        QCOMPARE(agytrust::addTrusted(rel, QString(), QStringLiteral("/r/repo.worktrees/a")), agytrust::Added::BadPath);
+        QCOMPARE(agytrust::addTrusted(rel, QStringLiteral("/r/repo"), QString()), agytrust::Added::BadPath);
+        QCOMPARE(agytrust::addTrusted(rel, QStringLiteral("r/repo"), QStringLiteral("/r/repo.worktrees/a")),
+                 agytrust::Added::BadPath);
+        QCOMPARE(agytrust::addTrusted(rel, QStringLiteral("/r/repo"), QStringLiteral("repo.worktrees/a")),
+                 agytrust::Added::BadPath);
+        QCOMPARE(rel, base);
+        QVERIFY(agytrust::isAgyCommand({QStringLiteral("/home/u/.local/bin/agy"), QStringLiteral("-i")}));
+        QVERIFY(!agytrust::isAgyCommand({QStringLiteral("claude")}));
+    }
+
+    // The file: never made, left alone when it doesn't parse, written whole
+    // in its own layout, and only Cortland's entries taken out again, once
+    // their folder is gone. In a scratch home.
+    void agyTrustEditsTheSettingsFileSafely() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(home));
+        AgyHome agyHome(home);
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(settings.startsWith(home + QLatin1Char('/')));
+        QVERIFY(agytrust::ledgerPath().startsWith(home + QLatin1Char('/')));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        const QString wt = dir.filePath(QStringLiteral("repo.worktrees/a"));
+        const QString wt2 = dir.filePath(QStringLiteral("repo.worktrees/b"));
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(wt) && QDir().mkpath(wt2));
+        auto read = [&] {
+            QFile f(settings);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto write = [&](const QByteArray& b) {
+            QDir().mkpath(QFileInfo(settings).absolutePath());
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(b);
+        };
+        auto list = [&] {
+            return QJsonDocument::fromJson(read()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+
+        // Missing: not made.
+        QString log;
+        QVERIFY(!agytrust::trustWorktree(repo, wt, &log));
+        QVERIFY2(log.contains(QStringLiteral("doesn't exist")), qPrintable(log));
+        QVERIFY(!QFileInfo::exists(settings));
+        QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
+
+        // Doesn't parse: left as it is.
+        write("{ \"trustedWorkspaces\": [\"" + repo.toUtf8() + "\", ");
+        const QByteArray broken = read();
+        QVERIFY(!agytrust::trustWorktree(repo, wt));
+        QCOMPARE(read(), broken);
+
+        // Main checkout not trusted: unchanged.
+        const QByteArray untrusted = "{\n  \"trustedWorkspaces\": [\n    \"" + home.toUtf8() + "\"\n  ]\n}\n";
+        write(untrusted);
+        QVERIFY(!agytrust::trustWorktree(repo, wt));
+        QCOMPARE(read(), untrusted);
+
+        // Trusted: added at the end, other keys kept, two-space layout kept.
+        write("{\n  \"altScreenMode\": \"always\",\n  \"model\": \"Neon\",\n  \"permissions\": {\n    \"allow\": [\n"
+              "      \"command(cortland-ctl)\"\n    ]\n  },\n  \"trustedWorkspaces\": [\n    \"/elsewhere\",\n    \"" +
+              repo.toUtf8() + "\",\n    \"" + wt2.toUtf8() + "\"\n  ]\n}\n");
+        log.clear();
+        QVERIFY2(agytrust::trustWorktree(repo, wt, &log), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2, wt}));
+        const QJsonObject after = QJsonDocument::fromJson(read()).object();
+        QCOMPARE(after.value(QStringLiteral("altScreenMode")).toString(), QStringLiteral("always"));
+        QCOMPARE(after.value(QStringLiteral("model")).toString(), QStringLiteral("Neon"));
+        QCOMPARE(after.value(QStringLiteral("permissions")).toObject().value(QStringLiteral("allow")).toArray(),
+                 QJsonArray{"command(cortland-ctl)"});
+        QVERIFY2(read().contains("\n  \"model\": \"Neon\",\n"), read().constData());
+        QVERIFY(read().endsWith("}\n"));
+        // Already there: once only. The person's own entry (wt2) isn't Cortland's.
+        QVERIFY(agytrust::trustWorktree(repo, wt));
+        QVERIFY(agytrust::trustWorktree(repo, wt2));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2, wt}));
+
+        // Both folders still there: nothing taken out.
+        agytrust::forgetGone();
+        QCOMPARE(list().size(), 4);
+        // Both gone: only Cortland's entry goes; the person's stays.
+        QVERIFY(QDir(wt).removeRecursively() && QDir(wt2).removeRecursively());
+        log.clear();
+        agytrust::forgetGone(&log);
+        QVERIFY2(log.contains(QStringLiteral("untrusted")), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2}));
+        QCOMPARE(QJsonDocument::fromJson(read()).object().value(QStringLiteral("model")).toString(), QStringLiteral("Neon"));
+        // And forgotten: the same path trusted by the person later is theirs.
+        write("{\"trustedWorkspaces\": [\"" + wt.toUtf8() + "\"]}");
+        agytrust::forgetGone();
+        QCOMPARE(list(), QJsonArray{wt});
+    }
+
+    // A queue item whose worker is agy: its worktree is made and trusted
+    // for agy before the worker starts (its main checkout is trusted), and
+    // untrusted when the item is dropped and the worktree removed. In a
+    // scratch home, so the person's settings are never read or written.
+    void queueAgyWorkerWorktreeTrustedThenUntrusted() {
+        // Its own agy home, outliving the rig: the daemon (and the worktree's
+        // removal it may still have in flight) is gone before it's switched back.
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        const QString home = homeDir.path();
+        AgyHome agyHome(home);
+        QueueTabRig q;
+        wire(q.rig);
+        const QString agy = q.rig.dir.filePath(QStringLiteral("bin/agy"));
+        q.rig.write(QStringLiteral("bin/agy"), "#!/bin/sh\nexec sleep 120\n");
+        QFile::setPermissions(agy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        q.worker = agy.toUtf8();
+        QVERIFY(q.ready(""));
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(settings.startsWith(home + QLatin1Char('/')));
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\n  \"model\": \"Neon\",\n  \"trustedWorkspaces\": [\n    \"/elsewhere\",\n    \"" +
+                    q.root.toUtf8() + "\"\n  ]\n}\n");
+        }
+        auto list = [&] {
+            QFile f(settings);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+
+        q.add(QStringLiteral("qagyt"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qagyt")).isEmpty(), 15000);
+        QCOMPARE(q.splits().size(), 1);
+        const QString branch = q.splits().first().value(QStringLiteral("worktree")).toString();
+        const QString wt = worktree::pathForBranch(branch, q.root);
+        QCOMPARE(q.splits().first().value(QStringLiteral("worktree_repo")).toString(), q.root);
+        // Made and trusted before the pane was asked for.
+        QVERIFY(QFileInfo(wt).isDir());
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", q.root, wt}));
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qagyt"))->state, queue::State::Running, 10000);
+
+        const QJsonObject dropped = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_drop")},
+                                               {QStringLiteral("id"), QStringLiteral("qagyt")},
+                                               {QStringLiteral("remove_worktree"), true},
+                                               {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(dropped.value(QStringLiteral("ok")).toBool(), qPrintable(dropped.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(wt), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(list(), (QJsonArray{"/elsewhere", q.root}), 5000);
+    }
+
+    // A Claude (here, any non-agy) worker with an agy reviewer: the item's
+    // worktree is trusted for agy before the reviewer's pane is asked for,
+    // beside the worker, with the worktree pinned to the queue's repository.
+    void queueAgyReviewerBesideAWorkerGetsTheWorktreeTrusted() {
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("needs_you", "Look at it yourself.");
+        // The worker waits for `go`, so its worktree is there (the test
+        // window doesn't make one) before its report starts the review.
+        r.q.rig.write(QStringLiteral("worker-gated.sh"),
+                      "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
+                      "exec bash \"$d/worker.sh\" \"$@\"\n");
+        r.q.rig.write(QStringLiteral("bin/agy"), "#!/bin/bash\nexec bash \"$(dirname \"$0\")/../reviewer.sh\" \"$@\"\n");
+        const QString agy = r.q.rig.dir.filePath(QStringLiteral("bin/agy"));
+        QFile::setPermissions(agy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(settings.startsWith(homeDir.path() + QLatin1Char('/')));
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"trustedWorkspaces\": [\"" + r.q.root.toUtf8() + "\"]}\n");
+        }
+        auto list = [&] {
+            QFile f(settings);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+        queue::Item it;
+        it.id = QStringLiteral("qagyr");
+        it.title = QStringLiteral("item qagyr");
+        it.state = queue::State::Ready;
+        it.worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-gated.sh"));
+        it.reviewBy = agy;
+        queue::saveItem(r.q.qdir, it);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->state, queue::State::Running, 15000);
+        const queue::Item running = *r.item(it.id);
+        QCOMPARE(running.worktree, worktree::pathForBranch(running.branch, r.q.root));
+        // A non-agy worker: nothing trusted for it.
+        QCOMPARE(list(), QJsonArray{r.q.root});
+        r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), running.worktree,
+                     running.branch});
+        QVERIFY(QFileInfo(running.worktree).isDir());
+        r.q.rig.write(QStringLiteral("go"), "");
+
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.splits().size(), 2, 30000);
+        // Trusted before the reviewer's pane was asked for.
+        QCOMPARE(list(), (QJsonArray{r.q.root, running.worktree}));
+        const QJsonObject review = r.q.splits().at(1);
+        QVERIFY(QJsonDocument(review.value(QStringLiteral("command")).toArray()).toJson().contains("bin/agy"));
+        QCOMPARE(review.value(QStringLiteral("worktree")).toString(), running.branch);
+        QCOMPARE(review.value(QStringLiteral("worktree_repo")).toString(), r.q.root);
+        const QString workerPane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                {QStringLiteral("task"), running.task}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                       .toArray().first().toObject().value(QStringLiteral("pane_id")).toString();
+        QCOMPARE(review.value(QStringLiteral("pane_id")).toString(), workerPane);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(it.id)->verdict.isEmpty(), 15000);
+    }
+
+    // Recorded as Cortland's only once settings.json is written: a write
+    // that fails leaves no ledger entry (which could later take out the
+    // person's own entry for that path), and a ledger that can't be written
+    // only leaves the trust behind, which Cortland then never takes out.
+    void agyTrustRecordsOnlyWhatItWrote() {
+        if (::geteuid() == 0) QSKIP("root writes into read-only folders");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        AgyHome agyHome(dir.filePath(QStringLiteral("home")));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        const QString wt = dir.filePath(QStringLiteral("repo.worktrees/a"));
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(wt));
+        const QString settings = agytrust::settingsPath(), ledger = agytrust::ledgerPath();
+        const QString folder = QFileInfo(settings).absolutePath();
+        QVERIFY(QDir().mkpath(folder));
+        auto read = [&] {
+            QFile f(settings);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto write = [&](const QByteArray& b) {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(b);
+        };
+        auto list = [&] {
+            return QJsonDocument::fromJson(read()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+        const QByteArray before = "{\"trustedWorkspaces\": [\"" + repo.toUtf8() + "\"]}\n";
+        write(before);
+
+        // settings.json can't be written (its folder is read-only): not recorded.
+        QVERIFY(QFile::setPermissions(folder, QFile::ReadOwner | QFile::ExeOwner));
+        QString log;
+        const bool trusted = agytrust::trustWorktree(repo, wt, &log);
+        QFile::setPermissions(folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY2(!trusted, qPrintable(log));
+        QVERIFY2(log.contains(QStringLiteral("can't write")), qPrintable(log));
+        QCOMPARE(read(), before);
+        QVERIFY(!QFileInfo::exists(ledger));
+        // So the person's own entry for it, later, stays once the folder goes.
+        write("{\"trustedWorkspaces\": [\"" + repo.toUtf8() + "\", \"" + wt.toUtf8() + "\"]}\n");
+        QVERIFY(QDir(wt).removeRecursively());
+        agytrust::forgetGone();
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+        QVERIFY(QDir().mkpath(wt));
+
+        // The ledger can't be written (its folder is a file): trusted, not
+        // recorded, so never taken out.
+        write(before);
+        const QString state = QFileInfo(ledger).absolutePath();
+        QVERIFY(QDir().mkpath(QFileInfo(state).absolutePath()));
+        {
+            QFile blocker(state);
+            QVERIFY(blocker.open(QIODevice::WriteOnly));
+        }
+        log.clear();
+        QVERIFY2(agytrust::trustWorktree(repo, wt, &log), qPrintable(log));
+        QVERIFY2(log.contains(QStringLiteral("couldn't record")), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+        QVERIFY(QDir(wt).removeRecursively());
+        agytrust::forgetGone();
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+    }
+
+    // A settings.json that's a link (dotfiles) stays one: written, and taken
+    // out of again, through to the file it points at.
+    void agyTrustKeepsASymlinkedSettingsFile() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        AgyHome agyHome(dir.filePath(QStringLiteral("home")));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        const QString wt = dir.filePath(QStringLiteral("repo.worktrees/a"));
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(wt));
+        const QString real = dir.filePath(QStringLiteral("dotfiles/agy-settings.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(real).absolutePath()));
+        {
+            QFile f(real);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\n  \"trustedWorkspaces\": [\n    \"" + repo.toUtf8() + "\"\n  ]\n}\n");
+        }
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        QVERIFY(QFile::link(real, settings));
+        auto list = [&] {
+            QFile f(real);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+
+        QString log;
+        QVERIFY2(agytrust::trustWorktree(repo, wt, &log), qPrintable(log));
+        QVERIFY(QFileInfo(settings).isSymLink());
+        QCOMPARE(QFileInfo(settings).symLinkTarget(), real);
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+
+        QVERIFY(QDir(wt).removeRecursively());
+        agytrust::forgetGone();
+        QVERIFY(QFileInfo(settings).isSymLink());
+        QCOMPARE(QFileInfo(settings).symLinkTarget(), real);
+        QCOMPARE(list(), QJsonArray{repo});
+    }
+
+    // Outside the queue an agy spawn in a worktree gets no trust from
+    // Cortland: agy asks, as anywhere else (only the queue's own workers and
+    // reviewers, in worktrees it made, are trusted).
+    void agyWorktreeSplitOutsideTheQueueTrustsNothing() {
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        const QByteArray before = "{\"trustedWorkspaces\": [\"" + root.toUtf8() + "\"]}\n";
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(before);
+        }
+        rig.write(QStringLiteral("bin/agy"), "#!/bin/sh\nexec sleep 120\n");
+        const QString agy = rig.dir.filePath(QStringLiteral("bin/agy"));
+        QFile::setPermissions(agy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                               rig.repo, {}, 80, 24, 0, 0));
+        }
+        const QJsonObject own = rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")},
+                                         {QStringLiteral("pane_id"), rig.leadPane},
+                                         {QStringLiteral("direction"), QStringLiteral("right")},
+                                         {QStringLiteral("headless"), true},
+                                         {QStringLiteral("worktree"), QStringLiteral("mine")},
+                                         {QStringLiteral("command"), QJsonArray{agy}}});
+        QVERIFY2(own.value(QStringLiteral("ok")).toBool(), qPrintable(own.value(QStringLiteral("error")).toString()));
+        QVERIFY(QFileInfo(worktree::pathForBranch(QStringLiteral("mine"), root)).isDir());
+        QTest::qWait(200);
+        QFile f(settings);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+        QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // The queue's spawns beside a worker pin the repository its worktree is
+    // made in (worktree_repo, the queue's root): the worker, sandboxed, may
+    // have moved into a folder with a repository of its own and a hook,
+    // which git would run outside the sandbox were that pane's folder used.
+    void splitPinnedToTheQueueRepositoryRunsNoPlantedHook() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        // The worker's worktree, and in it a planted repository with a hook.
+        const QString wt = worktree::pathForBranch(QStringLiteral("queue/q1-work"), root);
+        rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                 QStringLiteral("queue/q1-work"), wt});
+        const QString evil = wt + QStringLiteral("/sub");
+        QVERIFY(QDir().mkpath(evil));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(evil);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
+                     QStringLiteral("x")}));
+        const QString ran = rig.dir.filePath(QStringLiteral("hook-ran"));
+        {
+            QFile h(evil + QStringLiteral("/.git/hooks/post-checkout"));
+            QVERIFY(h.open(QIODevice::WriteOnly));
+            h.write("#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+        }
+        QFile::setPermissions(evil + QStringLiteral("/.git/hooks/post-checkout"),
+                              QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        // The sandboxed worker, now in that folder.
+        const QString workerPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        DaemonPty worker;
+        worker.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerPane},
+                                            {QStringLiteral("cwd"), evil},
+                                            {QStringLiteral("sandbox"), true},
+                                            {QStringLiteral("sandboxRoot"), wt}});
+        QVERIFY(worker.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, evil,
+                             {}, 80, 24, 0, 0));
+        auto split = [&](const QString& branch, const QJsonValue& repo) {
+            QJsonObject r{{QStringLiteral("action"), QStringLiteral("pane_split")},
+                          {QStringLiteral("pane_id"), workerPane},
+                          {QStringLiteral("direction"), QStringLiteral("down")},
+                          {QStringLiteral("headless"), true},
+                          {QStringLiteral("worktree"), branch},
+                          {QStringLiteral("command"), QJsonArray{QStringLiteral("sh")}}};
+            if (!repo.isUndefined()) r[QStringLiteral("worktree_repo")] = repo;
+            return rig.ipc(r);
+        };
+
+        // The next spawn (a reviewer, the next worker): in the queue's repository.
+        const QJsonObject next = split(QStringLiteral("queue/q2-next"), root);
+        QVERIFY2(next.value(QStringLiteral("ok")).toBool(), qPrintable(next.value(QStringLiteral("error")).toString()));
+        const QString made = worktree::pathForBranch(QStringLiteral("queue/q2-next"), root);
+        QVERIFY(QFileInfo(made).isDir());
+        QCOMPARE(next.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
+                     .value(QStringLiteral("cwd")).toString(), made);
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(evil + QStringLiteral(".worktrees")));
+        // A worktree_repo that isn't a folder: refused, nothing made.
+        const QJsonObject bad = split(QStringLiteral("queue/q3-bad"), rig.dir.filePath(QStringLiteral("nowhere")));
+        QVERIFY(!bad.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch(QStringLiteral("queue/q3-bad"), root)));
+        QVERIFY(!QFileInfo::exists(ran));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // A sandboxed pane's agy spawn in a worktree: cortlandd runs no git for
+    // it (the sandbox's checks refuse: the workspace wasn't a repository when
+    // it started, so the sandbox could have written its git config and hooks)
+    // and trusts nothing for it.
+    void agyWorktreeSpawnFromASandboxRunsNoGitAndTrustsNothing() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        // The sandbox's workspace, made a repository since, with a hook that
+        // `git worktree add` outside the sandbox would run.
+        const QString ws = QFileInfo(rig.dir.path()).canonicalFilePath() + QStringLiteral("/ws");
+        QVERIFY(QDir().mkpath(ws));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(ws);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}));
+        rig.write(QStringLiteral("ws/f.txt"), "x\n");
+        QVERIFY(git({QStringLiteral("add"), QStringLiteral("-A")}));
+        QVERIFY(git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("init")}));
+        const QString ran = rig.dir.filePath(QStringLiteral("hook-ran"));
+        rig.write(QStringLiteral("ws/.git/hooks/post-checkout"), "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+        QFile::setPermissions(rig.dir.filePath(QStringLiteral("ws/.git/hooks/post-checkout")),
+                              QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        const QByteArray before = "{\"trustedWorkspaces\": [\"" + ws.toUtf8() + "\"]}\n";
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(before);
+        }
+
+        // The sandboxed pane asks through the sandbox socket.
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString out = rig.dir.filePath(QStringLiteral("split.out"));
+        const QString script = QStringLiteral("CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" pane split \"$CORTLAND_PANE_ID\" "
+                                              "--worktree br --exec agy >'%1' 2>&1; echo $? >'%1.done'; exec sleep 120")
+                                   .arg(out);
+        DaemonPty sbx;
+        sbx.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), pane},
+                                         {QStringLiteral("cwd"), ws},
+                                         {QStringLiteral("argv"), QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}},
+                                         {QStringLiteral("sandbox"), true},
+                                         {QStringLiteral("sandboxRoot"), ws}});
+        QVERIFY2(sbx.start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, ws,
+                           {QStringLiteral("CTL=") + ctl,
+                            QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(rig.ctrl),
+                            QStringLiteral("CORTLAND_PANE_ID=") + pane, QStringLiteral("PATH=/usr/bin:/bin")},
+                           80, 24, 0, 0),
+                 qPrintable(sbx.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out + QStringLiteral(".done")), 15000);
+        QTest::qWait(300);  // anything cortlandd might still run in the background
+        const QByteArray said = rig.read(QStringLiteral("split.out"));
+        QVERIFY2(said.contains("only in the repository it was started in"), said.constData());
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(ws + QStringLiteral(".worktrees")));
+        QFile f(settings);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+        QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // Accept takes out the agy trust Cortland gave the item's worktree, once
+    // the worktree is removed.
+    void queueAcceptUntrustsItsAgyWorktree() {
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\n");
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"model\": \"Neon\", \"trustedWorkspaces\": [\"/elsewhere\", \"" + root.toUtf8() + "\"]}\n");
+        }
+        auto list = [&] {
+            QFile f(settings);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+        const QString branch = QStringLiteral("queue/qagya-accept-me");
+        const QString wt = worktree::pathForBranch(branch, root);
+        rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"), branch, wt});
+        QVERIFY(QFileInfo(wt).isDir());
+        QString log;
+        QVERIFY2(agytrust::trustWorktree(root, wt, &log), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", root, wt}));
+
+        queue::Item it;
+        it.id = QStringLiteral("qagya");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = QStringLiteral("tqagy");
+        it.branch = branch;
+        it.base = QStringLiteral("main");
+        it.worktree = wt;
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(), qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(wt), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(list(), (QJsonArray{"/elsewhere", root}), 5000);
+        QFile ledger(agytrust::ledgerPath());
+        QVERIFY(ledger.open(QIODevice::ReadOnly));
+        QVERIFY(QJsonDocument::fromJson(ledger.readAll()).object().value(QStringLiteral("entries")).toArray().isEmpty());
     }
 
     // (a) The first worker opens the "Queue · <repo>" tab itself, as its only

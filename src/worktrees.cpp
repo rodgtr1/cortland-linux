@@ -107,6 +107,15 @@ QString repositoryRoot(const QString& directory) {
     return g.ok ? g.out.trimmed() : QString();
 }
 
+QString mainCheckout(const QString& directory) {
+    if (directory.isEmpty() || !QFileInfo(directory).isDir()) return {};
+    const Git g = git(directory, {"rev-parse", "--path-format=absolute", "--git-common-dir"}, 10000);
+    if (!g.ok) return {};
+    const QString common = QDir::cleanPath(g.out.trimmed());
+    if (QFileInfo(common).fileName() != ".git") return {};
+    return QFileInfo(QFileInfo(common).absolutePath()).canonicalFilePath();
+}
+
 bool isValidBranchName(const QString& b) {
     if (b.isEmpty() || b.size() > 255 || b.startsWith('-')) return false;
     if (b.startsWith('/') || b.endsWith('/') || b.contains("//") || b.contains("..")) return false;

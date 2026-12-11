@@ -320,6 +320,35 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   `GIT_COMMITTER_*`, and the main checkout's task folder is mounted
   read-only so the brief's task file can be read. The brief says never to
   invent an identity, and how to add a fix item (`queue add --fix-of`).
+  agy trusts folders by exact path (`trustedWorkspaces` in
+  `~/.gemini/antigravity-cli/settings.json`; a trusted parent doesn't
+  count), so each new worktree would stop an agy worker or reviewer at "is
+  this folder safe?" with nobody there to answer. So the queue, just before
+  it starts an agy worker or an agy reviewer (whatever the worker was), adds
+  the item's worktree to that list: only the worktree cortlandd made for the
+  item's branch beside the queue's repository, `<repo>.worktrees/<branch>`
+  (never a folder a pane is in; a branch already checked out elsewhere
+  starts there untrusted), and only when the repository's main checkout is
+  already in the list (the same repository, so no new trust: an untrusted
+  repository still asks). Nothing else is trusted for agy: a `task spawn
+  --worktree` or `split --worktree` running agy outside the queue gets no
+  trust from Cortland, and agy asks there as it would anywhere. It never
+  creates the file, leaves alone one that doesn't parse, keeps every other
+  key and entry, and writes it whole (temp file, then rename; through a
+  symlinked file to where it points, so the link stays). What it added is
+  listed, once the file is written, in
+  `~/.local/state/cortland/agy-trusted.json`, and only those entries are
+  taken out again once their folder is gone (Accept, Drop, retry, `worktree
+  remove`; a worktree removed from the window is caught at the queue's next
+  agy start). Claude needs nothing of the kind outside the sandbox (it
+  honors a trusted parent folder), nor Codex (it keys a worktree's trust to
+  its main checkout).
+  The queue's later workers and its reviewers open beside a worker's pane,
+  but their worktree is made in the queue's repository (`worktree_repo` on
+  the split, honored only from a caller outside any sandbox), never in that
+  pane's current folder: a sandboxed worker could move into a folder holding
+  a repository of its own, whose hooks `git worktree add` would run outside
+  the sandbox.
 - **Limits:** `timeout` stops the worker (its process; the pane stays) and
   puts the item in review with the reason; `budget_usd` does the same once
   the worker's cost, priced from its telemetry with the rate card, crosses

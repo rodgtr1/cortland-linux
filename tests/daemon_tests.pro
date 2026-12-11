@@ -11,6 +11,7 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 HEADERS += \
     ../src/streamscanner.h \
     ../src/agentmail.h \
+    ../src/agytrust.h \
     ../src/agentstate.h \
     ../src/approvals.h \
     ../src/config.h \
@@ -66,6 +67,7 @@ SOURCES += \
     ../src/streamscanner.cpp \
     daemon_tests.cpp \
     ../src/agentmail.cpp \
+    ../src/agytrust.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
     ../src/config.cpp \

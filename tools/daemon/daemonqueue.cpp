@@ -13,6 +13,7 @@
 #include "daemonserver.h"
 
 #include "agentmail.h"
+#include "agytrust.h"
 #include "agentstate.h"
 #include "config.h"
 #include "headlessvt.h"
@@ -36,6 +37,7 @@
 #include <QCryptographicHash>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QJsonDocument>
 #include <QThread>
@@ -222,6 +224,24 @@ QStringList gitIdentityEnv(const QString& root) {
     if (name.isEmpty() || email.isEmpty()) return {};
     return {QStringLiteral("GIT_AUTHOR_NAME=") + name, QStringLiteral("GIT_AUTHOR_EMAIL=") + email,
             QStringLiteral("GIT_COMMITTER_NAME=") + name, QStringLiteral("GIT_COMMITTER_EMAIL=") + email};
+}
+
+// agy's trust in an item's worktree (agytrust.h), just before an agy worker
+// or reviewer starts in it: agy asks "is this folder safe?" in any folder not
+// listed by exact path, and nobody is there to answer. Only the worktree
+// cortlandd makes for the item's branch beside the queue's repository,
+// <root>.worktrees/<branch> (`worktree`, the item's: never a pane's folder),
+// and only if the repository's main checkout is trusted already. Runs git:
+// off the event loop. Returns what it did, for the log.
+QString trustItemWorktree(const QString& root, const QString& branch, const QString& worktree) {
+    const QString got = QFileInfo(worktree).canonicalFilePath();
+    const QString expected = QFileInfo(worktree::pathForBranch(branch, root)).canonicalFilePath();
+    if (got.isEmpty() || got != expected)
+        return QStringLiteral("agy trust: %1 isn't %2's own worktree beside %3; not trusted").arg(worktree, branch, root);
+    QString log;
+    agytrust::forgetGone(&log);
+    agytrust::trustWorktree(worktree::mainCheckout(root), got, &log);
+    return log;
 }
 
 // Checks to run: a command from the repository's verify.toml or config.toml's
@@ -1457,6 +1477,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
     struct Prepared {
         QString error;
         QStringList identity;  // GIT_AUTHOR_* / GIT_COMMITTER_* from the host's git config
+        QString trustLog;      // an agy worker's worktree trust (trustItemWorktree)
     };
     // The rest, once the branch is made: deferred while another worker is
     // opening the queue's tab, so it splits beside that one rather than
@@ -1468,6 +1489,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 if (auto again = self.lock()) r.tabWaiters << [again, prepared] { (*again)(prepared); };
                 return;
             }
+            if (!prepared.trustLog.isEmpty()) qInfo("cortlandd: %s", qPrintable(prepared.trustLog));
             const QString& gitError = prepared.error;
             QueueRunner& run = m_queues[root];
             const QString qdir = queue::queueDir(root);
@@ -1550,6 +1572,9 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             } else {
                 spawn[QStringLiteral("split_from")] = splitFrom;
             }
+            // Its worktree in the queue's repository, not in the folder of
+            // the (sandboxed) worker it's split beside.
+            spawn[QStringLiteral("worktree_repo")] = root;
             auto* conn = new IpcConnection(
                 [this, root, item, base, branch, taskId, opensTab](const QJsonObject& resp) {
                     QueueRunner& q = m_queues[root];
@@ -1610,15 +1635,23 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 this);
             handleTask(conn, QStringLiteral("task_spawn"), spawn, QString(), kLeadPrefix + root, nullptr);
         };
+    // An agy worker: its worktree made now, in the place its spawn would make
+    // it (which then reuses it), and trusted for agy there.
+    const bool agy = m_config && agytrust::isAgyCommand(queue::workerArgv(item, m_config->queueWorker()));
     inBackground(
         this,
-        [root, base, branch]() -> Prepared {
+        [root, base, branch, agy]() -> Prepared {
             Prepared p;
             if (!branchExists(root, branch)) {
                 const Git g = git(root, {QStringLiteral("branch"), branch, base.branch});
                 if (!g.ok) p.error = QStringLiteral("git branch failed: %1").arg(g.err.trimmed());
             }
             p.identity = gitIdentityEnv(root);
+            if (agy && p.error.isEmpty()) {
+                const worktree::Result<QString> wt = worktree::ensure(branch, root);
+                // Not made: the spawn's own ensure says why.
+                if (wt.value) p.trustLog = trustItemWorktree(root, branch, *wt.value);
+            }
             return p;
         },
         [launch](const Prepared& prepared) { (*launch)(prepared); });
@@ -1668,6 +1701,12 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
         inBackground(
             this,
             [root, path, branch, force]() -> QString {
+                // agy's trust in it, if Cortland gave it, goes with the folder.
+                auto untrustGone = qScopeGuard([] {
+                    QString log;
+                    agytrust::forgetGone(&log);
+                    if (!log.isEmpty()) qInfo("cortlandd: %s", qPrintable(log));
+                });
                 if (!QFileInfo(path).isDir()) return QStringLiteral("already gone");
                 if (!force && worktree::isDirty(path))
                     return QStringLiteral("left in place: it has uncommitted changes");
@@ -2196,6 +2235,9 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     } else {
         spawn[QStringLiteral("split_from")] = splitFrom;
     }
+    // The item's worktree, in the queue's repository: never one in whatever
+    // folder the (sandboxed) worker it's split beside has moved to.
+    spawn[QStringLiteral("worktree_repo")] = root;
     const QString taskId = t.id, started = it->reviewStarted;
     auto* conn = new IpcConnection(
         [this, root, id, taskId, opensTab, started](const QJsonObject& resp) {
@@ -2243,8 +2285,22 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
             queueChanged(root);
         },
         this);
-    handleTask(conn, QStringLiteral("task_spawn"), spawn, QString(), kLeadPrefix + root, nullptr);
+    if (!agytrust::isAgyCommand(argv)) {
+        handleTask(conn, QStringLiteral("task_spawn"), spawn, QString(), kLeadPrefix + root, nullptr);
+        queueChanged(root);
+        return;
+    }
     queueChanged(root);
+    // An agy reviewer: the item's worktree trusted for agy first (whatever the
+    // worker was), off the event loop. A review stopped meanwhile closes the
+    // pane as it opens (above).
+    QPointer<IpcConnection> cptr(conn);
+    inBackground(
+        this, [root, branch = it->branch, wt = it->worktree] { return trustItemWorktree(root, branch, wt); },
+        [this, cptr, spawn, root](const QString& log) {
+            if (!log.isEmpty()) qInfo("cortlandd: %s", qPrintable(log));
+            if (cptr) handleTask(cptr, QStringLiteral("task_spawn"), spawn, QString(), kLeadPrefix + root, nullptr);
+        });
 }
 
 void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane) {

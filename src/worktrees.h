@@ -34,6 +34,9 @@ inline const QString kNotARepository =
     QStringLiteral("Not a git repository — worktree commands need a directory inside one");
 
 QString repositoryRoot(const QString& directory);
+// The main checkout of the repository holding `directory`, a worktree's too
+// (canonical), or empty.
+QString mainCheckout(const QString& directory);
 bool isValidBranchName(const QString& branch);
 QList<Info> parsePorcelain(const QString& output);
 // <parent of repo>/<repo name>.worktrees/<branch with / as ->

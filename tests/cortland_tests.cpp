@@ -3592,6 +3592,83 @@ private slots:
         QVERIFY(list[1].detached && list[1].locked);
     }
 
+    // A split's worktree_repo (cortlandd's queue: its root) pins the
+    // repository the worktree is made in, in place of the source pane's
+    // folder: a sandboxed worker beside it may have moved into a repository
+    // of its own, whose hooks git would run here, outside the sandbox. Only
+    // from an unrestricted connection.
+    void splitWorktreePinnedToItsRepository() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        auto write = [](const QString& path, const QByteArray& bytes) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+        };
+        // The queue's repository, and a worker's worktree with a repository
+        // of its own planted in a folder, with a post-checkout hook.
+        const QString repo = base + "/proj", evil = base + "/proj.worktrees/w1/sub";
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(evil));
+        for (const QString& r : {repo, evil}) {
+            QVERIFY(git(r, {"init", "-q", "-b", "main"}));
+            QVERIFY(write(r + "/a.txt", "one\n"));
+            QVERIFY(git(r, {"add", "a.txt"}));
+            QVERIFY(git(r, {"commit", "-qm", "init"}));
+        }
+        const QString ran = base + "/hook-ran";
+        QVERIFY(write(evil + "/.git/hooks/post-checkout", "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n"));
+        QFile::setPermissions(evil + "/.git/hooks/post-checkout", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Automation automation;
+        TerminalView worker;
+        worker.setPaneId("44444444-4444-4444-8444-444444444401");
+        worker.setWorkingDirectory(evil);  // where its agent has moved to
+        automation.registerPane(&worker);
+        QSignalSpy split(&automation, &Automation::splitRequested);
+        QList<QJsonObject> replies;
+        auto ask = [&](bool restricted, const QJsonObject& extra) {
+            auto* c = new IpcConnection([&](const QJsonObject& r) { replies << r; }, &automation);
+            c->setRestricted(restricted);
+            QJsonObject r{{"action", "pane_split"}, {"pane_id", worker.paneId()}, {"direction", "down"},
+                          {"worktree", "queue/q1-review"}, {"command", QJsonArray{"agy"}}};
+            for (auto it = extra.begin(); it != extra.end(); ++it) r[it.key()] = it.value();
+            automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+        };
+
+        ask(false, {{"worktree_repo", repo}});
+        QTRY_COMPARE_WITH_TIMEOUT(split.size(), 1, 15000);
+        const QString wt = worktree::pathForBranch("queue/q1-review", repo);
+        QCOMPARE(split.first().at(1).toString(), worker.paneId());  // still beside the worker
+        QCOMPARE(split.first().at(3).toString(), wt);
+        QVERIFY(QFileInfo(wt).isDir());
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(evil + ".worktrees"));
+
+        // Not a folder: refused before any git.
+        ask(false, {{"worktree_repo", base + "/nowhere"}});
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(!replies.last().value("ok").toBool());
+        QCOMPARE(split.size(), 1);
+
+        // From the sandbox socket it counts for nothing: refused here (no
+        // sandboxed caller it may act for), and no git runs.
+        ask(true, {{"worktree_repo", repo}, {"worktree", "queue/q2-other"}});
+        QTRY_COMPARE(replies.size(), 2);
+        QVERIFY(!replies.last().value("ok").toBool());
+        QTest::qWait(200);
+        QCOMPARE(split.size(), 1);
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch("queue/q2-other", repo)));
+        QVERIFY(!QFileInfo::exists(ran));
+    }
+
     void worktreeLifecycle() {
         if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
         QTemporaryDir dir;

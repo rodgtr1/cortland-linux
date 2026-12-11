@@ -20,6 +20,7 @@ HEADERS += \
     ../../src/remotemux.h \
     ../../src/agenthooks.h \
     ../../src/agentmail.h \
+    ../../src/agytrust.h \
     ../../src/agentstate.h \
     ../../src/approvals.h \
     ../../src/config.h \
@@ -62,6 +63,7 @@ SOURCES += \
     headlessvt.cpp \
     ../../src/agenthooks.cpp \
     ../../src/agentmail.cpp \
+    ../../src/agytrust.cpp \
     ../../src/agentstate.cpp \
     ../../src/approvals.cpp \
     ../../src/config.cpp \

@@ -1,6 +1,7 @@
 #include "daemonserver.h"
 
 #include "agentmail.h"
+#include "agytrust.h"
 #include "agentstate.h"
 #include "config.h"
 #include "headlessvt.h"
@@ -598,7 +599,9 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         }
         // The queue's workers start with nobody there: their worktree trusted
         // in the sandbox's copy of ~/.claude.json, the person's git identity,
-        // and the task file readable (docs/queue.md, "The runner").
+        // and the task file readable (docs/queue.md, "The runner"); the
+        // worktree made in the queue's repository (worktree_repo), never in
+        // the folder of the worker it's split beside.
         if (queueLead) {
             // Each worker's sandbox is its own (its worktree), not that of
             // the worker it's split beside.
@@ -607,7 +610,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
                 split.remove(QStringLiteral("pane_id"));
                 split[QStringLiteral("new_tab_title")] = r.value(QStringLiteral("new_tab_title"));
             }
-            for (const char* key : {"sandbox_trust", "env", "sandbox_ro", "sandbox_rw"}) {
+            for (const char* key : {"sandbox_trust", "env", "sandbox_ro", "sandbox_rw", "worktree_repo"}) {
                 const QString k = QString::fromLatin1(key);
                 if (r.contains(k)) split[k] = r.value(k);
             }
@@ -1047,6 +1050,17 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         cwd = validatedDirectory(r.value(QStringLiteral("cwd")).toString());
         if (cwd.isEmpty()) return failAndRollback(QStringLiteral("Invalid arguments for command: pane_split"));
     }
+    // worktree_repo: the repository a worktree is made in, pinned by the
+    // queue (its root) in place of the source pane's folder, which a
+    // sandboxed worker beside it chooses (it can cd into a repository of its
+    // own, with hooks git would run here, outside the sandbox). Honored only
+    // from a caller outside any sandbox, and never passed on from one.
+    const bool sandboxedCaller = (conn && conn->restricted()) || (callerSession && callerSession->isSandboxed());
+    QString pinnedRepo;
+    if (!sandboxedCaller && r.contains(QStringLiteral("worktree_repo"))) {
+        pinnedRepo = validatedDirectory(r.value(QStringLiteral("worktree_repo")).toString());
+        if (pinnedRepo.isEmpty()) return failAndRollback(QStringLiteral("Invalid arguments for command: pane_split"));
+    }
     QStringList argv;
     if (r.contains(QStringLiteral("command"))) {
         const QJsonArray a = r.value(QStringLiteral("command")).toArray();
@@ -1105,6 +1119,8 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         QJsonObject fwd = r;
         fwd[QStringLiteral("action")] = QStringLiteral("pane_split");
         if (!newTab) fwd[QStringLiteral("pane_id")] = paneId;
+        if (pinnedRepo.isEmpty()) fwd.remove(QStringLiteral("worktree_repo"));
+        else fwd[QStringLiteral("worktree_repo")] = pinnedRepo;
         // Strip report so Automation doesn't duplicate daemon-owned parentOf;
         // daemon records parentOf + worker binding upon ForwardResponse.
         fwd.remove(QStringLiteral("report"));
@@ -1249,6 +1265,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
 
     if (r.contains(QStringLiteral("worktree"))) {
         const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+                              : !pinnedRepo.isEmpty()   ? pinnedRepo
                               : !sourceDir.isEmpty()    ? sourceDir
                               : !cwd.isEmpty()          ? cwd
                                                         : QDir::currentPath();
@@ -1355,7 +1372,14 @@ void DaemonServer::handleWorktree(IpcConnection* conn, const QString& action, co
         const QString branch = r.value(QStringLiteral("worktree")).toString();
         if (!worktree::isValidBranchName(branch)) return invalid();
         const bool force = r.value(QStringLiteral("force")).toBool(false);
-        inBackground(this, [branch, dir, force] { return worktree::remove(branch, dir, force); },
+        inBackground(this,
+                     [branch, dir, force] {
+                         const auto res = worktree::remove(branch, dir, force);
+                         QString log;
+                         agytrust::forgetGone(&log);
+                         if (!log.isEmpty()) qInfo("cortlandd: %s", qPrintable(log));
+                         return res;
+                     },
                      [cptr](const worktree::Result<QString>& res) {
                          if (cptr && !cptr->closed()) cptr->reply(res.value ? ipcOk() : ipcFail(res.error));
                      });
