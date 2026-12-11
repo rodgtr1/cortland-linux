@@ -38,6 +38,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QSet>
 #include <QStandardPaths>
 #include <QJsonDocument>
 #include <QThread>
@@ -1340,16 +1341,30 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     const bool sandbox = r.value(QStringLiteral("sandbox")).toBool(true);
     const bool ready = mode ? mode->ready : r.value(QStringLiteral("ready")).toBool();
     // Worker and reviewer per phase: phases[i]'s, else the request's, else
-    // what the agent suggested (the preview preselects it); "" is [queue]'s.
+    // what the agent suggested when it's one of Cortland's choices (what the
+    // preview preselects); "" is [queue]'s. A suggestion that isn't listed
+    // is never taken unasked: the person didn't see it in full.
     const auto preview = queue::proposalPreview(*p, &why);
     if (!preview) return fail(why);
     const QJsonArray phases = preview->value(QStringLiteral("phases")).toArray();
     const QJsonArray chosen = r.value(QStringLiteral("phases")).toArray();
+    // Listed, as the preview's listed() has it: [queue]'s default worker or
+    // reviewer, an installed choice, or who reviews a worker by default.
+    const QJsonObject offered = queueProposalLive(*preview);
+    QSet<QString> listed{offered.value(QStringLiteral("default_worker")).toString().trimmed(),
+                         offered.value(QStringLiteral("default_reviewer")).toString().trimmed()};
+    for (const QJsonValue& c : offered.value(QStringLiteral("choices")).toArray()) listed << c.toString().trimmed();
+    for (const QJsonValue& c : offered.value(QStringLiteral("auto_reviewer")).toObject()) listed << c.toString().trimmed();
+    listed.remove(QString());
+    QStringList notTaken;
     auto pick = [&](int i, const QString& key) {
         const QJsonObject c = chosen.at(i).toObject();
         if (c.contains(key)) return c.value(key).toString().trimmed();
         if (r.contains(key)) return r.value(key).toString().trimmed();
-        return phases.at(i).toObject().value(QStringLiteral("suggested")).toObject().value(key).toString().trimmed();
+        const QString s = phases.at(i).toObject().value(QStringLiteral("suggested")).toObject().value(key).toString().trimmed();
+        if (s.isEmpty() || listed.contains(s)) return s;
+        notTaken << QStringLiteral("phase %1's %2 %3").arg(i + 1).arg(key, s);
+        return QString();
     };
     auto person = [&](queue::Item& it, int i) {
         it.worker = pick(i, QStringLiteral("worker"));
@@ -1366,6 +1381,11 @@ void DaemonServer::queueProposal(IpcConnection* conn, const QString& action, con
     QJsonObject out = res.value(QStringLiteral("result")).toObject();
     out[QStringLiteral("proposal")] = p->id;
     if (mode) out[QStringLiteral("mode")] = mode->key;
+    if (!notTaken.isEmpty())
+        out[QStringLiteral("note")] =
+            QStringLiteral("Not one of Cortland's choices, so [queue]'s was used instead of the agent's suggestion: %1. "
+                           "To run it anyway, name it with --worker or --review-by")
+                .arg(notTaken.join(QStringLiteral("; ")));
     res[QStringLiteral("result")] = out;
     const QJsonArray ids = out.contains(QStringLiteral("items")) ? out.value(QStringLiteral("items")).toArray()
                                                                   : QJsonArray{out.value(QStringLiteral("id"))};

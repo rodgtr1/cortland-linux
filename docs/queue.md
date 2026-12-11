@@ -216,8 +216,11 @@ From the terminal, the same as the panel's buttons: `cortland-ctl queue
 proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by
 cmd] [--review mode] [--after-mode accept|checks] [--unsandboxed]`, `queue
 proposal change <p…> [text]`, `queue proposal discard <p…>` (not from agent
-panes). Without `--worker` / `--review-by`, it takes the plan's suggestion,
-else `[queue]`'s (unlike the panel, even a command Cortland doesn't list).
+panes). Without `--worker` / `--review-by`, it takes the plan's suggestion
+when it's one of Cortland's choices (as the panel preselects it), else
+`[queue]`'s. A suggestion Cortland doesn't list is never taken unasked: that
+phase gets `[queue]`'s, and the command says which suggestion it left out. To
+run it anyway, name it with `--worker` / `--review-by`.
 
 ## Dependencies
 

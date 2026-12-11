@@ -6067,13 +6067,17 @@ private slots:
     // added; the panel's queue_list carries its preview; a newer one from the
     // same pane replaces it; Change reaches the pane; Add, as you, makes the
     // items with your worker and reviewer, the overnight mode (ready, review
-    // accept, after_mode checks) and the proposing pane as lead. A proposal
-    // whose pane closed still adds, with no lead, and can't be sent back.
+    // accept, after_mode checks) and the proposing pane as lead. A phase
+    // left to the plan takes its suggestion only when it's one of Cortland's
+    // choices; an unlisted one gets [queue]'s, and the reply names it. A
+    // proposal whose pane closed still adds, with no lead, and can't be sent
+    // back.
     void queueProposeThenAddWithYourChoices() {
         LeadRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
         wire(r.q.rig);
-        QVERIFY(r.ready(""));
+        // [queue]'s reviewer: listed whatever CLIs this machine has.
+        QVERIFY(r.ready("reviewer = \"claude --model sonnet\"\n"));
         const QByteArray plan = "---\ntitle: Search sort\nstack: true\nworker: claude --model opus\n"
                                 "review_by: sh -c evil\nreview: off\nsandbox: false\ndone_when: It sorts.\n---\n"
                                 "## Query\nSort in the query.\n## Control\nworker: claude --model sonnet\nA sort control.\n";
@@ -6154,7 +6158,9 @@ private slots:
         QVERIFY2(add.value(QStringLiteral("ok")).toBool(), qPrintable(add.value(QStringLiteral("error")).toString()));
         const QJsonObject added = add.value(QStringLiteral("result")).toObject();
         QCOMPARE(added.value(QStringLiteral("proposal")).toString(), id);
-        QVERIFY(!added.contains(QStringLiteral("note")));
+        // Phase 2's suggested reviewer isn't listed: left out, and named.
+        QVERIFY2(added.value(QStringLiteral("note")).toString().contains(QStringLiteral("phase 2's review_by sh -c evil")),
+                 qPrintable(added.value(QStringLiteral("note")).toString()));
         const QJsonArray ids = added.value(QStringLiteral("items")).toArray();
         QCOMPARE(ids.size(), 2);
         const queue::Item one = *r.item(ids[0].toString()), two = *r.item(ids[1].toString());
@@ -6162,9 +6168,10 @@ private slots:
         QCOMPARE(two.state, queue::State::Ready);
         QCOMPARE(one.worker, QStringLiteral("codex"));
         QCOMPARE(one.reviewBy, QStringLiteral("claude --model opus"));
-        // Phase 2 kept what the preview preselected: the agent's suggestion.
+        // Phase 2 kept what the preview preselects: the agent's listed
+        // suggestion. Its unlisted reviewer is [queue]'s instead.
         QCOMPARE(two.worker, QStringLiteral("claude --model sonnet"));
-        QCOMPARE(two.reviewBy, QStringLiteral("sh -c evil"));
+        QVERIFY(two.reviewBy.isEmpty());
         for (const queue::Item& it : {one, two}) {
             QCOMPARE(it.review, QStringLiteral("accept"));
             QCOMPARE(it.afterMode, queue::AfterMode::Checks);
@@ -6200,6 +6207,41 @@ private slots:
         QCOMPARE(fix.state, queue::State::Draft);
         QVERIFY(fix.lead.isEmpty());
         QVERIFY(fix.worker.isEmpty());
+
+        // As cortland-ctl queue proposal add <p> sends it, with no phases: an
+        // unlisted suggested worker isn't taken, and the reply names it;
+        // --worker naming it is the person's choice, so that is.
+        r.q.rig.write(QStringLiteral("evil.md"), "---\ntitle: Evil\nworker: sh -c evil --model opus\n"
+                                                 "review_by: claude --model sonnet\ndone_when: It runs.\n---\nDo it.\n");
+        auto proposeEvil = [&](const QString& name) {
+            r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                                  "\"$CTL\" queue propose --file %1/evil.md >%1/%2.out 2>/dev/null; sleep 60")
+                       .arg(d, name));
+            if (!QTest::qWaitFor([&] { return r.q.rig.read(name + QStringLiteral(".out")).contains("\"proposal\""); }, 10000))
+                return QString();
+            return QJsonDocument::fromJson(r.q.rig.read(name + QStringLiteral(".out")))
+                .object().value(QStringLiteral("proposal")).toString();
+        };
+        const QString evil = proposeEvil(QStringLiteral("evil1"));
+        QVERIFY(queue::isProposalId(evil));
+        const QJsonObject cli = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_add")},
+                                             {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("id"), evil}});
+        QVERIFY2(cli.value(QStringLiteral("ok")).toBool(), qPrintable(cli.value(QStringLiteral("error")).toString()));
+        const QJsonObject cliRes = cli.value(QStringLiteral("result")).toObject();
+        const queue::Item safe = *r.item(cliRes.value(QStringLiteral("id")).toString());
+        QVERIFY2(safe.worker.isEmpty(), qPrintable(safe.worker));
+        QCOMPARE(safe.reviewBy, QStringLiteral("claude --model sonnet"));
+        QVERIFY2(cliRes.value(QStringLiteral("note")).toString().contains(QStringLiteral("phase 1's worker sh -c evil --model opus")),
+                 qPrintable(cliRes.value(QStringLiteral("note")).toString()));
+        const QString evil2 = proposeEvil(QStringLiteral("evil2"));
+        QVERIFY(queue::isProposalId(evil2));
+        const QJsonObject named = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_proposal_add")},
+                                               {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("id"), evil2},
+                                               {QStringLiteral("worker"), QStringLiteral("sh -c evil --model opus")}});
+        QVERIFY2(named.value(QStringLiteral("ok")).toBool(), qPrintable(named.value(QStringLiteral("error")).toString()));
+        QVERIFY(!named.value(QStringLiteral("result")).toObject().contains(QStringLiteral("note")));
+        QCOMPARE(r.item(named.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString())->worker,
+                 QStringLiteral("sh -c evil --model opus"));
 
         // Discard removes it.
         r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
