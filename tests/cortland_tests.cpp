@@ -895,15 +895,17 @@ private slots:
         QCOMPARE(config.uiScale(), 0.75);
     }
 
-    void configAgentAvatarsDefaultOnAndToggles() {
+    void configAgentAvatarsDefaultOffAndToggles() {
         QTemporaryDir dir;
         const QString path = dir.path() + "/config.toml";
         write(path, "[window]\npadding = 14\n");
         Config config(path);
+        QVERIFY(!config.agentAvatars());
+        QVERIFY(config.setBool("window", "agent_avatars", true));
         QVERIFY(config.agentAvatars());
         QVERIFY(config.setBool("window", "agent_avatars", false));
         QVERIFY(!config.agentAvatars());
-        QVERIFY(Config::defaultText().contains("agent_avatars = true"));
+        QVERIFY(Config::defaultText().contains("agent_avatars = false"));
     }
 
     void sessionAutoApproveRaisesOnlyAsk() {

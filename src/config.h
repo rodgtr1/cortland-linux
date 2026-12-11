@@ -75,7 +75,7 @@ public:
     qreal uiScale() const { return std::clamp(num("window", "ui_scale", 1.0), 0.75, 2.0); }
     // `[window] agent_avatars`: a small character at the start of each pane
     // header that shows the pane's agent state.
-    bool agentAvatars() const { return flag("window", "agent_avatars", true); }
+    bool agentAvatars() const { return flag("window", "agent_avatars", false); }
     // `[sidebar] font_size` (Linux only): the panels' main text, in points;
     // their smaller text and their rows follow in proportion.
     qreal sidebarFontSize() const { return std::clamp(num("sidebar", "font_size", 13), 10.0, 24.0); }

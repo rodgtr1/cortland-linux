@@ -366,7 +366,7 @@ Dialog {
                             text: qsTr("Confirm before quitting or closing tabs and panes that are running something")
                         }
                         Check {
-                            section: "window"; key: "agent_avatars"; fallback: true
+                            section: "window"; key: "agent_avatars"; fallback: false
                             text: qsTr("Show agent avatars in pane headers")
                         }
                         Help { text: qsTr("A small character at the start of each pane header that shows its agent working, needing you, done, or failed. It moves only while the window is active.") }
