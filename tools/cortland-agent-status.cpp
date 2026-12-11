@@ -63,6 +63,49 @@ bool reportOverSocket(const QString& status) {
         {{"action", "agent_status"}, {"pane_id", pane}, {"status", status}, {"protocol_version", kProtocolVersion}});
 }
 
+QByteArray procFile(pid_t pid, const char* name) {
+    QFile f(QStringLiteral("/proc/%1/%2").arg(pid).arg(QLatin1String(name)));
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+
+pid_t parentOf(pid_t pid) {
+    // /proc/<pid>/stat: "pid (comm) state ppid ..."; comm may hold spaces or
+    // parentheses, so read from after the last ')'.
+    const QByteArray stat = procFile(pid, "stat");
+    const qsizetype close = stat.lastIndexOf(')');
+    if (close < 0) return 0;
+    const QList<QByteArray> fields = stat.mid(close + 2).split(' ');
+    return fields.size() > 1 ? pid_t(fields[1].toInt()) : 0;
+}
+
+// Claude Code's Stop with a background command still going (a Bash call run
+// in the background, a Monitor): the turn ended, but Claude wakes again when
+// that command exits, so the agent isn't done. Each Bash call is a child of
+// the agent process that sources one of Claude's shell snapshots; a
+// foreground one has already returned by the time Stop fires.
+bool claudeHasBackgroundShell() {
+    // The hook may run under `sh -c`: the agent is the first ancestor that
+    // isn't a shell.
+    pid_t agent = getppid();
+    for (int hops = 0; hops < 3 && agent > 1; ++hops) {
+        const QByteArray comm = procFile(agent, "comm").trimmed();
+        if (comm != "sh" && comm != "bash" && comm != "dash" && comm != "zsh") break;
+        agent = parentOf(agent);
+    }
+    if (agent <= 1) return false;
+    const QDir tasks(QStringLiteral("/proc/%1/task").arg(agent));
+    for (const QString& tid : tasks.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        QFile f(tasks.filePath(tid + QStringLiteral("/children")));
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        for (const QByteArray& child : f.readAll().split(' ')) {
+            const pid_t pid = pid_t(child.trimmed().toInt());
+            if (pid <= 0) continue;
+            if (procFile(pid, "cmdline").contains("/shell-snapshots/snapshot-")) return true;
+        }
+    }
+    return false;
+}
+
 int runStatus(const QString& arg) {
     QString status = canonical(arg);
     if (status.isEmpty()) {
@@ -82,6 +125,8 @@ int runStatus(const QString& arg) {
         const QString reason = payload.value("terminationReason").toString();
         if (payload.value("fullyIdle") == false) status = "busy";
         else if (reason == "ERROR" || reason.startsWith("MAX_")) status = "ready";
+    } else if (status == "done" && payload.contains("transcript_path") && claudeHasBackgroundShell()) {
+        status = "busy";
     }
     // Claude Code's idle reminder ("waiting for your input") is a
     // Notification hook too, but it isn't a new question.
