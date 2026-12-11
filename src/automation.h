@@ -380,8 +380,25 @@ public:
     // with cortlandd. `done` gets one Ran per command.
     void runPaneProof(const QString& paneId, const QStringList& commands, int timeoutSeconds,
                       std::function<void(const QList<proof::Ran>&)> done, std::function<void(bool)> waiting);
+    // A request cortlandd forwarded to this window: a proof_run is run
+    // (runPaneProof) only when cortlandd itself sent it (not restricted, no
+    // peer pid); one passed on from a client is refused. A newer proof_run
+    // for a pane answers the one before it "A newer proof replaced it".
+    // `answer` replies to cortlandd's request; `waiting` gets the
+    // proof_waiting window updates. False when `req` isn't a proof_run.
+    bool forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                           std::function<void(int reqId, const QJsonObject& resp)> answer,
+                           std::function<void(const QJsonObject& update)> waiting);
+    // The connection to cortlandd dropped: its request ids start again, so
+    // the runs going no longer answer anyone (forwardedProofRun).
+    void dropProofForwards() {
+        m_proofForwards.clear();
+        ++m_proofConnection;
+    }
 
 private:
+    QHash<QString, int> m_proofForwards;  // cortlandd's proof_run going, by pane
+    quint64 m_proofConnection = 0;         // dropProofForwards' count
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to

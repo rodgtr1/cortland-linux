@@ -975,6 +975,95 @@ private slots:
         QCOMPARE(proof::ranFromJson(proof::ranToJson(r)), r);
     }
 
+    // cortlandd's proof_run, forwarded to the window (main.cpp hands it to
+    // Automation::forwardedProofRun): run only when cortlandd itself sent it,
+    // a newer one for the pane answers the one before, and after the
+    // connection drops the runs from before answer no one.
+    void proofRunIsTakenOnlyFromCortlandd() {
+        Automation automation;
+        struct Run {
+            QString paneId;
+            QStringList commands;
+            std::function<void(const QList<proof::Ran>&)> done;
+            std::function<void(bool)> waiting;
+        };
+        QList<Run> runs;
+        automation.setProofRunner([&runs](const QString& paneId, const QString&, const QStringList& commands, int,
+                                          std::function<void(const QList<proof::Ran>&)> done,
+                                          std::function<void(bool)> waiting) {
+            runs << Run{paneId, commands, std::move(done), std::move(waiting)};
+        });
+        QList<QPair<int, QJsonObject>> answers;
+        QList<QJsonObject> updates;
+        auto answer = [&answers](int id, const QJsonObject& resp) { answers << qMakePair(id, resp); };
+        auto update = [&updates](const QJsonObject& u) { updates << u; };
+        const QJsonObject req{{"action", "proof_run"},
+                              {"pane_id", "p1"},
+                              {"commands", QJsonArray{"make test"}},
+                              {"timeout", 60},
+                              {"atMs", 42}};
+
+        // Anything else goes on to the usual handling.
+        QVERIFY(!automation.forwardedProofRun(1, false, 0, {{"action", "list"}}, answer, update));
+        QVERIFY(answers.isEmpty());
+
+        // A client's request cortlandd passed on: refused, and nothing runs.
+        QVERIFY(automation.forwardedProofRun(2, true, 0, req, answer, update));
+        QVERIFY(automation.forwardedProofRun(3, false, 4242, req, answer, update));
+        QVERIFY(automation.forwardedProofRun(4, true, 4242, req, answer, update));
+        QVERIFY(runs.isEmpty());
+        QCOMPARE(answers.size(), 3);
+        for (int i = 0; i < 3; ++i) {
+            QCOMPARE(answers[i].first, i + 2);
+            QVERIFY(!answers[i].second.value("ok").toBool());
+            QCOMPARE(answers[i].second.value("error").toString(), QStringLiteral("proof_run comes only from cortlandd"));
+        }
+        answers.clear();
+
+        // cortlandd's own: run, with its waiting updates.
+        QVERIFY(automation.forwardedProofRun(5, false, 0, req, answer, update));
+        QCOMPARE(runs.size(), 1);
+        QCOMPARE(runs[0].paneId, QStringLiteral("p1"));
+        QCOMPARE(runs[0].commands, QStringList{"make test"});
+        runs[0].waiting(true);
+        QCOMPARE(updates.size(), 1);
+        QCOMPARE(updates[0].value("kind").toString(), QStringLiteral("proof_waiting"));
+        QCOMPARE(updates[0].value("paneId").toString(), QStringLiteral("p1"));
+        QCOMPARE(updates[0].value("atMs").toInteger(), 42);
+        QVERIFY(updates[0].value("waiting").toBool());
+        QVERIFY(answers.isEmpty());
+        runs[0].done({proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers[0].first, 5);
+        QVERIFY(answers[0].second.value("ok").toBool());
+        QCOMPARE(answers[0].second.value("result").toObject().value("results").toArray().size(), 1);
+        answers.clear();
+
+        // A newer proof from the pane answers the one going; the old one's
+        // results then answer no one.
+        QVERIFY(automation.forwardedProofRun(6, false, 0, req, answer, update));
+        QVERIFY(automation.forwardedProofRun(7, false, 0, req, answer, update));
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers[0].first, 6);
+        QCOMPARE(answers[0].second.value("error").toString(), QStringLiteral("A newer proof replaced it"));
+        runs[1].done({proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QCOMPARE(answers.size(), 1);
+        answers.clear();
+
+        // The connection drops with run 7 going; on the new one ids start
+        // again, and a proof_run with id 1 replaces nothing.
+        automation.dropProofForwards();
+        QVERIFY(automation.forwardedProofRun(1, false, 0, req, answer, update));
+        QVERIFY(answers.isEmpty());
+        // Run 7's results don't go to the new connection's request 7.
+        runs[2].done({proof::Ran{"passed", 0, 5, 60, "ok", {}}});
+        QVERIFY(answers.isEmpty());
+        runs[3].done({proof::Ran{"failed", 1, 5, 60, "no", {}}});
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers[0].first, 1);
+        QVERIFY(answers[0].second.value("ok").toBool());
+    }
+
     // Output over the cap keeps its head and tail, at line ends, and says
     // how much was cut.
     void proofCommandOutputIsCapped() {

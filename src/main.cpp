@@ -659,42 +659,27 @@ int main(int argc, char* argv[]) {
             automation.applyDaemonStateEvent(ev);
         });
         QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &riskCenter, &RiskCenter::disconnected);
-        // cortlandd's proof_run requests going, by pane.
-        static QHash<QString, int> proofForwards;
+        // The proof_run going belong to the connection that sent them: after a
+        // reconnect cortlandd's request ids can start again from 1. A dropped
+        // connection that comes back only emits reattached (before it reads a
+        // frame); one that doesn't, disconnected.
+        QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &automation,
+                         [&] { automation.dropProofForwards(); });
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation,
+                         [&] { automation.dropProofForwards(); });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
                          [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
                              // cortlandd's: a pane's proof commands, run here where
                              // its checks run so the two take turns (VerifyModel).
-                             if (req.value(QStringLiteral("action")).toString() == QLatin1String("proof_run")) {
-                                 const QString paneId = req.value(QStringLiteral("pane_id")).toString();
-                                 const qint64 atMs = qint64(req.value(QStringLiteral("atMs")).toInteger(0));
-                                 QStringList commands;
-                                 for (const QJsonValue& v : req.value(QStringLiteral("commands")).toArray())
-                                     commands << v.toString();
-                                 // A newer proof from the pane replaces the run, which then never answers.
-                                 if (const auto it = proofForwards.constFind(paneId); it != proofForwards.cend())
-                                     daemonControl.sendForwardResponse(
-                                         it.value(), {{QStringLiteral("ok"), false},
-                                                      {QStringLiteral("error"), QStringLiteral("A newer proof replaced it")}});
-                                 proofForwards.insert(paneId, reqId);
-                                 automation.runPaneProof(
-                                     paneId, commands, req.value(QStringLiteral("timeout")).toInt(),
-                                     [&daemonControl, paneId, reqId](const QList<proof::Ran>& results) {
-                                         if (proofForwards.value(paneId) == reqId) proofForwards.remove(paneId);
-                                         QJsonArray out;
-                                         for (const proof::Ran& r : results) out << proof::ranToJson(r);
-                                         daemonControl.sendForwardResponse(
-                                             reqId, {{QStringLiteral("ok"), true},
-                                                     {QStringLiteral("result"), QJsonObject{{QStringLiteral("results"), out}}}});
+                             if (automation.forwardedProofRun(
+                                     reqId, restricted, peerPid, req,
+                                     [&daemonControl](int id, const QJsonObject& resp) {
+                                         daemonControl.sendForwardResponse(id, resp);
                                      },
-                                     [&daemonControl, paneId, atMs](bool waiting) {
-                                         daemonControl.sendWindowUpdate({{QStringLiteral("kind"), QStringLiteral("proof_waiting")},
-                                                                         {QStringLiteral("paneId"), paneId},
-                                                                         {QStringLiteral("atMs"), atMs},
-                                                                         {QStringLiteral("waiting"), waiting}});
-                                     });
+                                     [&daemonControl](const QJsonObject& update) {
+                                         daemonControl.sendWindowUpdate(update);
+                                     }))
                                  return;
-                             }
                              auto* conn = new IpcConnection(
                                  [&daemonControl, reqId](const QJsonObject& resp) {
                                      daemonControl.sendForwardResponse(reqId, resp);

@@ -759,6 +759,49 @@ void Automation::runPaneProof(const QString& paneId, const QStringList& commands
     QTimer::singleShot(0, this, [done, none] { done(none); });
 }
 
+bool Automation::forwardedProofRun(int reqId, bool restricted, qint64 peerPid, const QJsonObject& req,
+                                   std::function<void(int, const QJsonObject&)> answer,
+                                   std::function<void(const QJsonObject&)> waiting) {
+    if (req.value(QStringLiteral("action")).toString() != QLatin1String("proof_run")) return false;
+    // Only cortlandd's own: a client's request it forwarded carries the
+    // client's restriction or pid.
+    if (restricted || peerPid != 0) {
+        answer(reqId, {{QStringLiteral("ok"), false},
+                       {QStringLiteral("error"), QStringLiteral("proof_run comes only from cortlandd")}});
+        return true;
+    }
+    const QString paneId = req.value(QStringLiteral("pane_id")).toString();
+    const qint64 atMs = qint64(req.value(QStringLiteral("atMs")).toInteger(0));
+    QStringList commands;
+    for (const QJsonValue& v : req.value(QStringLiteral("commands")).toArray()) commands << v.toString();
+    // A newer proof from the pane replaces the run, which then never answers.
+    if (const auto it = m_proofForwards.constFind(paneId); it != m_proofForwards.cend())
+        answer(it.value(), {{QStringLiteral("ok"), false},
+                            {QStringLiteral("error"), QStringLiteral("A newer proof replaced it")}});
+    m_proofForwards.insert(paneId, reqId);
+    // A run from before dropProofForwards doesn't answer: on the new
+    // connection its id is someone else's.
+    const quint64 connection = m_proofConnection;
+    runPaneProof(
+        paneId, commands, req.value(QStringLiteral("timeout")).toInt(),
+        [this, guard = QPointer<Automation>(this), answer, paneId, reqId, connection](const QList<proof::Ran>& results) {
+            // One replaced by a newer proof has had its answer.
+            if (!guard || m_proofConnection != connection || m_proofForwards.value(paneId, -1) != reqId) return;
+            m_proofForwards.remove(paneId);
+            QJsonArray out;
+            for (const proof::Ran& r : results) out << proof::ranToJson(r);
+            answer(reqId, {{QStringLiteral("ok"), true},
+                           {QStringLiteral("result"), QJsonObject{{QStringLiteral("results"), out}}}});
+        },
+        [waiting, paneId, atMs](bool on) {
+            waiting({{QStringLiteral("kind"), QStringLiteral("proof_waiting")},
+                     {QStringLiteral("paneId"), paneId},
+                     {QStringLiteral("atMs"), atMs},
+                     {QStringLiteral("waiting"), on}});
+        });
+    return true;
+}
+
 void Automation::proofWaiting(const QString& caller, qint64 atMs, bool waiting) {
     taskboard::Worker* w = nullptr;
     taskboard::Task* t = taskOfWorker(caller, &w);

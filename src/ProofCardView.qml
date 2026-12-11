@@ -373,7 +373,9 @@ Rectangle {
                                     width: parent.width
                                     text: partRow.modelData.proved ? qsTr("Passed · %1").arg(partRow.modelData.status)
                                         : partRow.pending ? qsTr("Taking screenshots…")
-                                        : partRow.modelData.ranState === "failed" ? qsTr("Failed · step %1").arg(partRow.modelData.failedStep + 1)
+                                        // No step failed: opening the site or the final screenshot did.
+                                        : partRow.modelData.ranState === "failed" ? (!(partRow.modelData.failedStep >= 0 && partRow.modelData.failedStep < (partRow.modelData.steps || []).length) ? qsTr("Failed")
+                                            : qsTr("Failed · step %1").arg(partRow.modelData.failedStep + 1))
                                         : qsTr("No screenshots")
                                     textFormat: Text.PlainText
                                     color: partRow.modelData.proved ? view.good : partRow.pending ? appTheme.subtext0 : view.bad
@@ -415,7 +417,8 @@ Rectangle {
                                 Rectangle {
                                     visible: shotsBox.shown !== null
                                     width: parent.width
-                                    height: shotImage.height + 2
+                                    // A screenshot gone from disk has no size: room for its note.
+                                    height: shotMissing.visible ? shotMissing.implicitHeight + 24 : shotImage.height + 2
                                     radius: Math.min(4, appTheme.radius)
                                     color: appTheme.crust
                                     border.width: 1
@@ -440,6 +443,8 @@ Rectangle {
                                         ToolTip.text: qsTr("Open full size")
                                     }
                                     Text {
+                                        id: shotMissing
+                                        objectName: "shotMissing"
                                         anchors.centerIn: parent
                                         visible: shotImage.status === Image.Error
                                         text: qsTr("The screenshot is gone from disk.")
