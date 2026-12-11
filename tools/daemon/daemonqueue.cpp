@@ -231,6 +231,11 @@ bool repoHasChecks(const QString& root, const Config* config) {
     return verify::hasCommands(root, config ? config->section(QStringLiteral("verify")) : QVariantMap{});
 }
 
+// Whether a CLI is installed, looked up as worktree::findTool does (PATH, then
+// the usual bin folders cortlandd's PATH may lack): the default reviewer
+// prefers another family's when one is installed (queue::defaultReviewer).
+bool cliInstalled(const QString& program) { return !worktree::findTool(program).isEmpty(); }
+
 // Each agent review's verdict, in order: reports/<id>.reviews.json.
 QString reviewsPath(const QString& qdir, const QString& id) {
     return queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".reviews.json");
@@ -454,7 +459,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                       {QStringLiteral("default_worker"), m_config->queueWorker()},
                       {QStringLiteral("review"), queue::reviewModeName(queue::reviewModeOf({}, m_config->queueReview()))},
                       {QStringLiteral("reviewer"), m_config->queueReviewer().trimmed().isEmpty()
-                                                       ? queue::defaultReviewer(m_config->queueWorker())
+                                                       ? queue::defaultReviewer(m_config->queueWorker(), cliInstalled)
                                                        : m_config->queueReviewer().trimmed()}};
         if (!q.why.isEmpty()) o[QStringLiteral("why")] = q.why;
         if (!q.paused.isEmpty()) o[QStringLiteral("paused_why")] = q.paused;
@@ -798,8 +803,45 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     queue::Item& it = targets.first();
     const queue::Item before = it;
 
+    // While the agent reviews, the item isn't yours yet: acting would race its
+    // verdict (it lands on an accepted item, or its send back and fix items
+    // apply to work you approved). Stop the reviewer first (queue_decide).
+    auto underReview = [&]() -> QString {
+        if (!queue::reviewing(it)) return {};
+        return QStringLiteral("The agent is still reviewing %1: wait for its verdict, or stop the reviewer first "
+                              "(Decide without the reviewer, or cortland-ctl queue decide %1)")
+            .arg(it.id);
+    };
+
+    if (action == QLatin1String("queue_decide")) {
+        if (!queue::reviewing(it))
+            return fail(it.state == queue::State::Review
+                            ? QStringLiteral("%1 isn't under agent review: it's yours already").arg(it.id)
+                            : QStringLiteral("%1 isn't in review (it's %2)").arg(it.id, queue::stateName(it.state)));
+        const QString model = it.reviewModel;
+        // Its round: a reviewer still starting hasn't counted one yet.
+        const int round = queue::reviewerStarted(it) ? qMax(1, it.reviewRound) : it.reviewRound + 1;
+        queueStopReview(root, it, QStringLiteral("you decide without the reviewer"));
+        if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        // In its history, so the drawer says why there's no verdict.
+        QJsonArray reviews = readReviews(qdir, it.id);
+        QJsonObject entry{{QStringLiteral("round"), round},
+                          {QStringLiteral("verdict"), QString()},
+                          {QStringLiteral("label"), QStringLiteral("stopped")},
+                          {QStringLiteral("text"), QStringLiteral("You decided without the reviewer: it was stopped before its verdict.")},
+                          {QStringLiteral("by"), QStringLiteral("you")},
+                          {QStringLiteral("action"), QStringLiteral("stopped")},
+                          {QStringLiteral("at"), now()}};
+        if (!model.isEmpty()) entry[QStringLiteral("review_model")] = model;
+        reviews << entry;
+        writeText(reviewsPath(qdir, it.id), QString::fromUtf8(QJsonDocument(reviews).toJson(QJsonDocument::Indented)));
+        if (m_tasks.contains(it.task)) saveTask(m_tasks[it.task]);
+        queueChanged(root);
+        return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)}}));
+    }
+
     if (action == QLatin1String("queue_accept")) {
-        if (queue::reviewing(it)) queueStopReview(root, it, QStringLiteral("you accepted it first"));
+        if (const QString e = underReview(); !e.isEmpty()) return fail(e);
         if (const QString e = queueAcceptItem(root, it, QStringLiteral("you"), {}); !e.isEmpty()) return fail(e);
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)},
                           {QStringLiteral("branch"), it.branch}}));
@@ -808,9 +850,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     if (action == QLatin1String("queue_send_back")) {
         const QString text = r.value(QStringLiteral("text")).toString().trimmed();
         if (text.isEmpty()) return fail(QStringLiteral("send-back needs your feedback"));
-        // What send back needs, before a review is stopped for it.
+        // What send back needs (a worker to send it to), checked first.
         if (const QString e = queueSendBackError(it); !e.isEmpty()) return fail(e);
-        if (queue::reviewing(it)) queueStopReview(root, it, QStringLiteral("you sent it back first"));
+        if (const QString e = underReview(); !e.isEmpty()) return fail(e);
         if (const QString e = queueSendBackItem(root, it, QStringLiteral("you"), text); !e.isEmpty()) return fail(e);
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)}}));
     }
@@ -1132,6 +1174,15 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
     const QString qdir = queue::queueDir(root);
     for (queue::Item& it : queue::loadItems(qdir)) {
         if (!queue::reviewing(it)) continue;
+        // Its reviewer was still starting when Cortland stopped: start it now
+        // (or, if it can't start, it's yours). One starting now is this cortlandd's.
+        if (!queue::reviewerStarted(it)) {
+            const QDateTime pending = QDateTime::fromString(it.reviewPending, Qt::ISODateWithMs);
+            if (!(pending.isValid() && pending.toMSecsSinceEpoch() >= m_queueSinceMs) &&
+                !m_queues[root].reviewStarting.contains(it.id))
+                queueStartReview(root, it.id);
+            continue;
+        }
         // Started by this cortlandd: its reviewer is starting or at work.
         const QDateTime started = QDateTime::fromString(it.reviewStarted, Qt::ISODateWithMs);
         if (started.isValid() && started.toMSecsSinceEpoch() >= m_queueSinceMs) continue;
@@ -1901,11 +1952,14 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
                                                       .value(QStringLiteral("checks"))
                                                       .toArray())
                                         .toJson(QJsonDocument::Compact)));
+        // Passed (or nothing to check): the agent review. Reviewing from
+        // now, saved with the review state, so it's never yours (Needs you,
+        // Accept) while its reviewer starts.
+        const bool review = it->state == queue::State::Review &&
+                            (it->checks == QLatin1String("pass") || it->checks == QLatin1String("none"));
+        if (review && queueCanReview(*it)) it->reviewPending = now(true);
         queue::saveItem(qdir, *it);
-        // Passed (or nothing to check): the agent review.
-        if (it->state == queue::State::Review &&
-            (it->checks == QLatin1String("pass") || it->checks == QLatin1String("none")))
-            queueStartReview(root, id);
+        if (review) queueStartReview(root, id);
         // The automatic round: the failure goes back to the same worker.
         if (it->state == queue::State::Running && m_tasks.contains(it->task)) {
             taskboard::Task& t = m_tasks[it->task];
@@ -2018,11 +2072,15 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
     if (!m_config) return;
     const QString qdir = queue::queueDir(root);
     auto it = queue::loadItem(qdir, id);
-    if (!it || it->state != queue::State::Review || queue::reviewing(*it)) return;
-    if (queue::reviewModeOf(*it, m_config->queueReview()) == queue::ReviewMode::Off) return;
-    if (!m_tasks.contains(it->task) || m_tasks[it->task].done || !m_tasks[it->task].worker(it->workerId)) return;
+    if (!it || it->state != queue::State::Review || queue::reviewerStarted(*it)) return;
+    if (!queueCanReview(*it)) return queueReviewNotStarting(root, *it);
     QueueRunner& run = m_queues[root];
     if (run.reviewStarting.contains(id)) return;
+    if (it->reviewPending.isEmpty()) {
+        it->reviewPending = now(true);
+        queue::saveItem(qdir, *it);
+        queueChanged(root);
+    }
     run.reviewStarting.insert(id);
     // What the reviewer must leave as it was, before it starts.
     const QString worktree = it->worktree, branch = it->branch, task = it->task;
@@ -2038,7 +2096,17 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
             m_queues[root].reviewStarting.remove(id);
             const QString qdir = queue::queueDir(root);
             auto fresh = queue::loadItem(qdir, id);
-            if (!fresh || fresh->task != task) return;
+            if (!fresh) return;
+            // Retried meanwhile: if its new run's review is pending already,
+            // its start waited on this snapshot (reviewStarting), so start it now.
+            if (fresh->task != task) {
+                if (fresh->state == queue::State::Review && !fresh->reviewPending.isEmpty() &&
+                    !queue::reviewerStarted(*fresh))
+                    queueStartReview(root, id);
+                return;
+            }
+            // You decided (queue_decide), or it's no longer in review (dropped): no review.
+            if (fresh->state != queue::State::Review || fresh->reviewPending.isEmpty()) return;
             // The worker reported again meanwhile (sent back, then done): this
             // snapshot is of the round before, so take another.
             if (m_queues[root].reports.value(id) != reported) return queueStartReview(root, id);
@@ -2056,14 +2124,14 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     if (!m_config) return;
     const QString qdir = queue::queueDir(root);
     auto it = queue::loadItem(qdir, id);
-    if (!it || it->state != queue::State::Review || queue::reviewing(*it)) return;
-    if (queue::reviewModeOf(*it, m_config->queueReview()) == queue::ReviewMode::Off) return;
-    if (!m_tasks.contains(it->task) || m_tasks[it->task].done) return;
+    // Only the review that's starting: not one you stopped meanwhile
+    // (queue_decide clears review_pending), nor one already spawned.
+    if (!it || it->state != queue::State::Review || queue::reviewerStarted(*it) || it->reviewPending.isEmpty()) return;
+    if (!queueCanReview(*it)) return queueReviewNotStarting(root, *it);
     taskboard::Task& t = m_tasks[it->task];
     const taskboard::Worker* worker = t.worker(it->workerId);
-    if (!worker) return;
-    const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker());
-    if (argv.isEmpty()) return;
+    const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker(), cliInstalled);
+    if (argv.isEmpty()) return queueReviewNotStarting(root, *it);
     // The worker's evidence folder, read-only (made now for a run from before
     // there was one: a mount needs a folder). Never a link's target.
     // Below its worker, in the queue's tab; else beside another worker
@@ -2075,7 +2143,13 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     if (splitFrom.isEmpty()) splitFrom = queueTabPane(root);
     QueueRunner& run = m_queues[root];
     if (splitFrom.isEmpty() && run.openingTab) {
-        run.tabWaiters << [this, root, id, head, tree] { queueSpawnReviewer(root, id, head, tree); };
+        // Only for this review's start: not once it's stopped and another
+        // round's is pending (that one queues its own head and tree).
+        run.tabWaiters << [this, root, id, head, tree, pending = it->reviewPending] {
+            const auto cur = queue::loadItem(queue::queueDir(root), id);
+            if (!cur || cur->reviewPending != pending) return;
+            queueSpawnReviewer(root, id, head, tree);
+        };
         return;
     }
     const bool opensTab = splitFrom.isEmpty();
@@ -2085,10 +2159,12 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
 
     // A fresh round: its verdict comes with queue_verdict.
     it->reviewRound += 1;
+    it->reviewPending.clear();
     it->reviewStarted = now(true);
     it->reviewHead = head;
     it->reviewTree = tree;
     it->reviewer.clear();
+    it->reviewModel = queue::reviewerModel(argv);
     it->verdict.clear();
     it->verdictText.clear();
     it->followups.clear();
@@ -2120,19 +2196,37 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     } else {
         spawn[QStringLiteral("split_from")] = splitFrom;
     }
-    const QString taskId = t.id;
+    const QString taskId = t.id, started = it->reviewStarted;
     auto* conn = new IpcConnection(
-        [this, root, id, taskId, opensTab](const QJsonObject& resp) {
-            if (opensTab)
-                queueTabOpened(root, resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane"))
-                                         .toObject().value(QStringLiteral("pane_id")).toString());
+        [this, root, id, taskId, opensTab, started](const QJsonObject& resp) {
+            const QJsonObject pane =
+                resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
+            if (opensTab) queueTabOpened(root, pane.value(QStringLiteral("pane_id")).toString());
             const QString qdir = queue::queueDir(root);
             auto fresh = queue::loadItem(qdir, id);
-            if (!fresh || fresh->task != taskId || !queue::reviewing(*fresh)) return;
+            if (!fresh || fresh->task != taskId || !queue::reviewerStarted(*fresh) || fresh->reviewStarted != started) {
+                // Stopped while its pane opened (you decided, retried or
+                // dropped it): the pane it just opened closes too.
+                if (!resp.value(QStringLiteral("ok")).toBool()) return;
+                const QString paneId = pane.value(QStringLiteral("pane_id")).toString();
+                if (m_tasks.contains(taskId)) {
+                    taskboard::Task& t = m_tasks[taskId];
+                    if (taskboard::Worker* rw = t.worker(pane.value(QStringLiteral("worker")).toString())) {
+                        rw->status = QStringLiteral("stopped");
+                        logToTask(t, QStringLiteral("Cortland"), taskboard::label(*rw), QStringLiteral("review"),
+                                  QStringLiteral("Review stopped: its review ended while its pane opened."));
+                        saveTask(t);
+                    }
+                }
+                if (!paneId.isEmpty()) queueClosePane(paneId);
+                queueChanged(root);
+                return;
+            }
             if (!resp.value(QStringLiteral("ok")).toBool()) {
                 const QString why = resp.value(QStringLiteral("error")).toString();
                 fresh->verdict = queue::verdictName(queue::Verdict::NeedsYou);
                 fresh->verdictText = QStringLiteral("The reviewer couldn't start: %1").arg(why);
+                fresh->reviewModel.clear();  // no agent reviewed it
                 queue::saveItem(qdir, *fresh);
                 if (m_tasks.contains(taskId))
                     logToTask(m_tasks[taskId], QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
@@ -2140,8 +2234,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 queueNeedsYou(root, *fresh, QString(), QStringLiteral("review"), fresh->verdictText);
                 return;
             }
-            const QString workerId = resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane"))
-                                         .toObject().value(QStringLiteral("worker")).toString();
+            const QString workerId = pane.value(QStringLiteral("worker")).toString();
             // Its verdict may have come first (it can, for a quick one).
             if (fresh->reviewer.isEmpty() && !workerId.isEmpty()) {
                 fresh->reviewer = workerId;
@@ -2172,7 +2265,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
     if (!item) return conn->reply(qFail(why));
     if (item->task != t->id || (!item->reviewer.isEmpty() && item->reviewer != w->id))
         return conn->reply(qFail(QStringLiteral("You aren't reviewing %1's current run").arg(id)));
-    if (!queue::reviewing(*item))
+    if (!queue::reviewerStarted(*item))
         return conn->reply(qFail(!item->verdict.isEmpty() && item->state == queue::State::Review
                                      ? QStringLiteral("%1 has its verdict already").arg(id)
                                      : QStringLiteral("%1 isn't waiting for a review (it's %2)")
@@ -2206,6 +2299,9 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
     const QString by = taskboard::label(*w), workerId = w->id, taskId = t->id;
     const QString worktree = item->worktree, branch = item->branch;
     const QString headBefore = item->reviewHead, treeBefore = item->reviewTree;
+    // The review this verdict is for: one stopped and started again meanwhile isn't it.
+    const QString started = item->reviewStarted;
+    const int round = item->reviewRound;
     const QJsonObject filesBefore =
         QJsonDocument::fromJson(readText(reviewStatePath(qdir, id)).toUtf8()).object().value(QStringLiteral("files")).toObject();
     QPointer<IpcConnection> reply(conn);
@@ -2226,12 +2322,13 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
             }
             return c;
         },
-        [this, reply, root, id, taskId, workerId, by, headBefore, treeBefore, filesBefore, verdict = *verdict,
-         text](const Change& c) {
+        [this, reply, root, id, taskId, workerId, by, headBefore, treeBefore, filesBefore, started, round,
+         verdict = *verdict, text](const Change& c) {
             m_queues[root].verdicts.remove(id);
             const QString qdir = queue::queueDir(root);
             auto fresh = queue::loadItem(qdir, id);
-            if (!fresh || fresh->task != taskId || !queue::reviewing(*fresh)) {
+            if (!fresh || fresh->task != taskId || !queue::reviewerStarted(*fresh) || fresh->reviewStarted != started ||
+                fresh->reviewRound != round) {
                 if (reply) reply->reply(qFail(QStringLiteral("%1 isn't waiting for a review any more (you acted first)").arg(id)));
                 return;
             }
@@ -2340,6 +2437,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
                       {QStringLiteral("mode"), queue::reviewModeName(mode)},
                       {QStringLiteral("action"), acted},
                       {QStringLiteral("at"), now()}};
+    if (!item.reviewModel.isEmpty()) entry[QStringLiteral("review_model")] = item.reviewModel;
     if (acted == QLatin1String("for_you")) entry[QStringLiteral("why")] = d.why;
     if (!forYou.isEmpty()) entry[QStringLiteral("not_acted_on")] = true;
     if (!item.followups.isEmpty()) entry[QStringLiteral("followups")] = QJsonArray::fromStringList(item.followups);
@@ -2362,15 +2460,39 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
 void DaemonServer::queueStopReview(const QString& root, queue::Item& item, const QString& why) {
     if (m_tasks.contains(item.task)) {
         taskboard::Task& t = m_tasks[item.task];
-        if (taskboard::Worker* rw = latestReviewer(t)) {
+        // Spawned (its pane may still be opening: it closes when it does,
+        // in queueSpawnReviewer). Only starting: there's no reviewer yet,
+        // and the latest one is an earlier round's.
+        if (taskboard::Worker* rw = queue::reviewerStarted(item) ? latestReviewer(t) : nullptr) {
             m_queues[root].reviewNudged.remove(rw->id);
             rw->status = QStringLiteral("stopped");
             logToTask(t, QStringLiteral("Cortland"), taskboard::label(*rw), QStringLiteral("review"),
                       QStringLiteral("Review stopped: %1.").arg(why));
             queueClosePane(rw->paneId);
+        } else {
+            logToTask(t, QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
+                      QStringLiteral("Review stopped before its reviewer started: %1.").arg(why));
         }
     }
+    item.reviewPending.clear();
     item.reviewStarted.clear();
+    item.reviewer.clear();
+    item.reviewModel.clear();
+}
+
+bool DaemonServer::queueCanReview(const queue::Item& item) const {
+    if (!m_config || queue::reviewModeOf(item, m_config->queueReview()) == queue::ReviewMode::Off) return false;
+    const auto t = m_tasks.constFind(item.task);
+    if (t == m_tasks.cend() || t->done) return false;
+    return std::any_of(t->workers.cbegin(), t->workers.cend(),
+                       [&](const taskboard::Worker& w) { return w.id == item.workerId; });
+}
+
+void DaemonServer::queueReviewNotStarting(const QString& root, queue::Item& item) {
+    if (item.reviewPending.isEmpty()) return;
+    item.reviewPending.clear();
+    queue::saveItem(queue::queueDir(root), item);
+    queueChanged(root);
 }
 
 void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, taskboard::Worker& w,
@@ -2379,7 +2501,7 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
     auto item = queue::loadItem(qdir, t.queueItem);
     // Only the current review's reviewer counts; an earlier one's exit
     // (its pane closed after its verdict) doesn't.
-    if (!item || item->task != t.id || !queue::reviewing(*item) || latestReviewer(t) != &w ||
+    if (!item || item->task != t.id || !queue::reviewerStarted(*item) || latestReviewer(t) != &w ||
         (!item->reviewer.isEmpty() && item->reviewer != w.id))
         return;
     // Its verdict is in, being checked against the worktree (queueVerdict's
@@ -2436,8 +2558,11 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
                                   QStringLiteral("Cortland"));
             }
         } else if (state == QLatin1String("ready")) {
-            queueNeedsYou(root, *item, w.paneId, QStringLiteral("review"),
-                          QStringLiteral("The reviewer waits on a prompt in pane %1").arg(shortIdOf(w.paneId)));
+            // Still the reviewer's (not in Needs you): it's the prompt in its
+            // pane that waits on you, not the item.
+            queueNeedsYou(root, *item, w.paneId, QStringLiteral("reviewer_prompt"),
+                          QStringLiteral("The reviewer is waiting at a prompt in its pane (%1): answer it there.")
+                              .arg(shortIdOf(w.paneId)));
         }
     }
 }

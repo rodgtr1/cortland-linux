@@ -523,7 +523,15 @@ private:
     // (queue_verdict, from its pane only) goes as far as [queue] review lets.
     // It snapshots the branch and worktree first (off the event loop), so a
     // verdict from a reviewer that changed them isn't acted on.
+    // An item counts as reviewing from the moment its checks pass
+    // (review_pending, saved with its review state), not only once its
+    // reviewer spawns, so it's never yours in between.
     void queueStartReview(const QString& root, const QString& id);
+    // Whether the item's review can start: [queue] review isn't off, and its
+    // task and worker are there.
+    bool queueCanReview(const queue::Item& item) const;
+    // Its review won't start after all: review_pending cleared, so it's yours.
+    void queueReviewNotStarting(const QString& root, queue::Item& item);
     void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
     // Reviews started before this cortlandd whose reviewer is gone become
     // the person's ("the reviewer stopped: Cortland restarted"). Once per
@@ -544,7 +552,9 @@ private:
     // verdict, an exit or a second turn without one hands it to you.
     void queueReviewerEvent(const QString& root, taskboard::Task& task, taskboard::Worker& reviewer,
                             const QJsonObject& event);
-    // Stops the item's running review (you acted first): its pane closes.
+    // Stops the item's running (or starting) review (you acted first): its
+    // pane closes, and the review's fields (reviewer, model, pending,
+    // started) are cleared; one still spawning closes when its pane opens.
     void queueStopReview(const QString& root, queue::Item& item, const QString& why);
     // The lead (docs/queue.md, "The lead"): a worker's question goes to its
     // item's lead first (the planning agent's pane), else to you with why.

@@ -57,6 +57,8 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
         }
         const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
                               : kind == "review"  ? tr("Queue: %1 is yours to review").arg(n.value("id").toString())
+                              // Still the reviewer's: its pane waits at a prompt.
+                              : kind == "reviewer_prompt" ? tr("Queue: %1's reviewer waits at a prompt").arg(n.value("id").toString())
                               : n.value("state") == "stale" ? tr("Queue: %1 is stale").arg(n.value("id").toString())
                               : n.value("state") == "review" ? tr("Queue: %1 was stopped").arg(n.value("id").toString())
                                                              : tr("Queue: %1 needs you").arg(n.value("id").toString());

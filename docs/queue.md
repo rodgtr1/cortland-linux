@@ -352,13 +352,35 @@ below the item's worker in the queue's tab, sandboxed like it and in the
 same worktree. Its brief is the spec (the task's request) and what it's done
 when, the base and branch, the checks' result, and how to give a verdict. It
 reads `git diff <base>...<branch>` and the code, not the worker's report, and
-mustn't change anything. While it works, the item stays in `review` and says
-"agent reviewing…".
+mustn't change anything. From the moment its checks pass (while its
+reviewer is still starting, too: `review_pending`) until its verdict, the
+item stays in `review` but isn't yours yet: it's off Needs you, its station says "Agent reviewing…"
+with no Accept or Send back, and `queue accept` / `queue send-back` are
+refused (deciding then would race its verdict: it would land on an accepted
+item, or its send back and fix items apply to work you approved). Once the
+verdict lands it moves to Needs you with the sign-off (with `review:
+suggest` the buttons are still yours there). The escape, behind the
+drawer's ⋯ menu: **Decide without the reviewer** (`cortland-ctl queue
+decide <id>`) stops the reviewer first (its pane closes; the task file says
+"Review stopped: you decide without the reviewer." and its reviews list
+"stopped by you"), and then the item is yours. A reviewer whose pane was
+still opening closes as soon as it opens. With `review: off`, or when the
+reviewer can't start, the item is yours as soon as its checks pass.
 
 - **Who reviews:** the item's `review_by:` (or the stack plan's, as for
-  `worker:`), else `[queue] reviewer`, else a model other than the worker's:
-  `claude --model sonnet`, or `claude --model opus` when the worker is
-  already sonnet. Set `[queue] reviewer` to change it for every item.
+  `worker:`), else `[queue] reviewer`, else a reviewer at least as capable
+  as the worker, from another family when one is installed (a weaker
+  model's sign-off means little: it can't catch what it couldn't have
+  written). A Claude worker (Opus, Sonnet, Haiku or bare `claude`) gets Neon
+  via agy (`agy --model gemini-4-neon-medium -i`) if `agy` is installed,
+  else Codex's top model (`codex`) if installed, else `claude --model opus`;
+  a Codex or agy worker gets `claude --model opus` if `claude` is installed,
+  else the third family if that is (a Codex worker Neon via agy, an agy
+  worker `codex`), else `claude --model opus`. Never a smaller model of the
+  worker's family. Installed means on cortlandd's PATH or in
+  `~/.local/share/mise/shims`, `~/.local/bin`, `/usr/local/bin` or
+  `/usr/bin` (a desktop launch's PATH may lack them). Set `[queue] reviewer`
+  to change it for every item.
 - **One verdict,** with `cortland-ctl queue verdict <id> <verdict> "<text>"`,
   accepted only from that item's current reviewer's pane:
   - `accept`, with a short sign-off: what it checked, why it passes.
@@ -387,7 +409,8 @@ mustn't change anything. While it works, the item stays in `review` and says
     merges: it lets the next phase start, so a stack can run overnight.
   - `off`: no reviewer.
   `needs_you` is always yours, with a desktop notification ("is yours to
-  review").
+  review"). A reviewer stopped at a prompt in its pane notifies too ("'s
+  reviewer waits at a prompt"), but the item stays its until the verdict.
 - **Read-only, checked:** its sandbox is the item's worktree, which it could
   write to, so as the review starts Cortland records the branch's commit
   (`review_head`) and the worktree's state (`review_tree`: `clean`, or a
@@ -408,19 +431,26 @@ mustn't change anything. While it works, the item stays in `review` and says
 - **After the verdict** the reviewer's pane closes. A send back (yours or
   its) starts the worker's next round, and its next report gets checks and
   a fresh review (`review_round` counts on). Accepting or sending back
-  while the agent still reviews stops it (its pane closes).
-- **Kept:** the item records `reviewer` (its worker id), `review_started`,
-  `review_round`, `review_head`, `review_tree`, `verdict`, `verdict_text`
-  (the sign-off or feedback on one line) and `followups`; a send back clears the verdict, retry clears them
-  all, and a done item keeps its sign-off. Every verdict, whole, with its
-  round, mode, follow-ups and what the runner did with it (`accepted`,
-  `sent_back`, or `for_you` and why), goes in
+  while the agent still reviews is refused: Decide without the reviewer
+  first.
+- **Kept:** the item records `review_pending` (while its reviewer starts),
+  `reviewer` (its worker id), `review_model` (the reviewer's model, as the
+  sign-off names it), `review_started`, `review_round`, `review_head`,
+  `review_tree`, `verdict`, `verdict_text` (the sign-off or feedback on one
+  line) and `followups`; a send back clears the verdict, retry clears them
+  all, Decide without the reviewer clears the reviewer, its model and
+  start, and a done item keeps its sign-off. Every verdict, whole, with its
+  round, mode, model (`review_model`), follow-ups and what the runner did
+  with it (`accepted`, `sent_back`, or `for_you` and why), goes in
   `.cortland/queue/reports/<id>.reviews.json` (`queue show`'s `reviews`) and
   in the task file: the review's start, the verdict with its text, the
   feedback it sent, and "For you: …".
-- **Shown:** the review card says "Checks passed · reviewed by agent:
-  accepted" (or "agent reviewing…") with the sign-off under it; the review
-  box shows the same; the drawer's Agent review lists every verdict.
+- **Shown:** the review card says "Checks passed · reviewed by agent
+  (gemini-4-neon-medium): accepted", naming the reviewer's model, with the
+  sign-off under it; the review box shows the same; the drawer's Agent
+  review lists every verdict ("Review 1 (opus) · accepted · left for you";
+  and says "agent (opus) reviewing…" while it runs); the Stack ready card's
+  phases say "review (opus): accepted".
 
 ## The lead
 
@@ -482,6 +512,7 @@ cortland-ctl queue show <id>
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
 cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)
+cortland-ctl queue decide <id>             # stop the agent reviewing it: it's yours (not from agent panes)
 cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
 cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
 cortland-ctl queue drop <id|stack> [--remove-worktree]

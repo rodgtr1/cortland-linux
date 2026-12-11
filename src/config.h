@@ -131,8 +131,10 @@ public:
     // [queue] worker: the command an item without `worker:` runs.
     QString queueWorker() const { return str("queue", "worker", QStringLiteral("claude")); }
     // [queue] reviewer: the command that reviews an item once its checks
-    // pass (an item's or stack's review_by: wins); empty, a model other than
-    // the worker's (queue::defaultReviewer). review: how far its verdict goes
+    // pass (an item's or stack's review_by: wins); empty, one at least as
+    // capable as the worker and from another installed family: Neon via agy,
+    // else codex, else claude --model opus (queue::defaultReviewer; a Codex
+    // or agy worker gets Opus). review: how far its verdict goes
     // (suggest | send_back | accept | off); max_review_rounds: send backs it
     // makes by itself before the item is yours; followups: draft | ready, what
     // the fix items it adds start as.

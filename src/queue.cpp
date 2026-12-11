@@ -41,7 +41,7 @@ const QStringList kItemKeys = {
     QStringLiteral("reason"),   QStringLiteral("auto_rounds"), QStringLiteral("fixes"),    QStringLiteral("fix_of"),
     QStringLiteral("checked"),  QStringLiteral("checks_detail"), QStringLiteral("finished"), QStringLiteral("worktree_note"),
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
-    QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
+    QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("lead"),
     QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
@@ -263,6 +263,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
         }
         it.review = v.isEmpty() ? QString() : reviewModeName(*reviewModeFromName(v));
     } else if (key == QLatin1String("reviewer")) it.reviewer = v;
+    else if (key == QLatin1String("review_model")) it.reviewModel = v;
+    else if (key == QLatin1String("review_pending")) it.reviewPending = v;
     else if (key == QLatin1String("review_started")) it.reviewStarted = v;
     else if (key == QLatin1String("review_round")) it.reviewRound = qMax(0, v.toInt());
     else if (key == QLatin1String("verdict")) it.verdict = v;
@@ -311,6 +313,8 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_by")) return formatString(it.reviewBy);
     if (key == QLatin1String("review")) return formatString(it.review);
     if (key == QLatin1String("reviewer")) return formatString(it.reviewer);
+    if (key == QLatin1String("review_model")) return formatString(it.reviewModel);
+    if (key == QLatin1String("review_pending")) return formatString(it.reviewPending);
     if (key == QLatin1String("review_started")) return formatString(it.reviewStarted);
     if (key == QLatin1String("review_round")) return it.reviewRound ? QString::number(it.reviewRound) : QString();
     if (key == QLatin1String("verdict")) return formatString(it.verdict);
@@ -458,7 +462,8 @@ QStringList limitAgentItem(Item& it) {
                          !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
                          !it.checks.isEmpty() || !it.checksDetail.isEmpty() || !it.checked.isEmpty() ||
                          !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
-                         it.autoRounds != 0 || !it.reviewer.isEmpty() || !it.reviewStarted.isEmpty() ||
+                         it.autoRounds != 0 || !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
+                         !it.reviewPending.isEmpty() || !it.reviewStarted.isEmpty() ||
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
@@ -497,6 +502,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         // This review is over; the next report gets a fresh one (its round
         // counts on, for max_review_rounds).
         it.reviewer.clear();
+        it.reviewModel.clear();
+        it.reviewPending.clear();
         it.reviewStarted.clear();
         it.verdict.clear();
         it.verdictText.clear();
@@ -520,6 +527,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.reason.clear();
         it.autoRounds = 0;
         it.reviewer.clear();
+        it.reviewModel.clear();
+        it.reviewPending.clear();
         it.reviewStarted.clear();
         it.reviewRound = 0;
         it.verdict.clear();
@@ -1135,6 +1144,8 @@ QJsonObject toJson(const Item& it, bool body) {
     put("review_by", it.reviewBy);
     put("review", it.review);
     put("reviewer", it.reviewer);
+    put("review_model", it.reviewModel);
+    put("review_pending", it.reviewPending);
     put("review_started", it.reviewStarted);
     if (it.reviewRound) o[QStringLiteral("review_round")] = it.reviewRound;
     put("verdict", it.verdict);
@@ -1235,18 +1246,40 @@ ReviewDecision decideReview(Verdict v, ReviewMode mode, int round, int maxRounds
 }
 
 bool reviewing(const Item& it) {
+    return it.state == State::Review && it.verdict.isEmpty() && (!it.reviewStarted.isEmpty() || !it.reviewPending.isEmpty());
+}
+
+bool reviewerStarted(const Item& it) {
     return it.state == State::Review && !it.reviewStarted.isEmpty() && it.verdict.isEmpty();
 }
 
-QString defaultReviewer(const QString& workerCommand) {
-    return shortWorker(workerCommand) == QLatin1String("sonnet") ? QStringLiteral("claude --model opus")
-                                                                 : QStringLiteral("claude --model sonnet");
+QString defaultReviewer(const QString& workerCommand, const Installed& installed) {
+    const QString opus = QStringLiteral("claude --model opus");
+    const QStringList argv = QProcess::splitCommand(workerCommand.trimmed());
+    const QString program = argv.isEmpty() ? QString() : argv.first().section(QLatin1Char('/'), -1);
+    const QString neon = QStringLiteral("agy --model gemini-4-neon-medium -i");
+    const QString codex = QStringLiteral("codex");
+    auto has = [&](const char* p) { return installed && installed(QString::fromLatin1(p)); };
+    // Another family's worker: Claude's top model reviews it; without
+    // claude, the third family's (a Codex worker gets Neon, an agy/Gemini
+    // worker Codex).
+    if (program == QLatin1String("codex")) return has("claude") || !has("agy") ? opus : neon;
+    if (program == QLatin1String("agy") || program == QLatin1String("gemini"))
+        return has("claude") || !has("codex") ? opus : codex;
+    // A Claude worker (or one we don't know): another family's top model
+    // first, as a smaller Claude can't catch what it couldn't have written.
+    if (has("agy")) return neon;
+    if (has("codex")) return codex;
+    return opus;
 }
 
-QStringList reviewerArgv(const Item& it, const QString& configured, const QString& workerCommand) {
+QString reviewerModel(const QStringList& argv) { return shortWorker(argv.join(QLatin1Char(' '))); }
+
+QStringList reviewerArgv(const Item& it, const QString& configured, const QString& workerCommand,
+                         const Installed& installed) {
     QString cmd = it.reviewBy.trimmed();
     if (cmd.isEmpty()) cmd = configured.trimmed();
-    if (cmd.isEmpty()) cmd = defaultReviewer(it.worker.trimmed().isEmpty() ? workerCommand : it.worker);
+    if (cmd.isEmpty()) cmd = defaultReviewer(it.worker.trimmed().isEmpty() ? workerCommand : it.worker, installed);
     return QProcess::splitCommand(cmd);
 }
 
@@ -1496,6 +1529,7 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         put("verdict", it->verdict);
         put("verdict_label", verdictLabel(it->verdict));
         put("verdict_text", it->verdictText);
+        put("review_model", it->reviewModel);
         put("accepted_by", it->acceptedBy);
         put("finished", it->finished);
         phases << o;
@@ -1608,7 +1642,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (st == QLatin1String("review")) {
             const QString checks = str(o, "checks");
             // The agent review, once checks passed: running, or its verdict.
-            if (str(o, "agent_review") == QLatin1String("reviewing")) return QStringLiteral("Review · agent reviewing");
+            // Not yours yet: no decision until its verdict lands.
+            if (str(o, "agent_review") == QLatin1String("reviewing")) return QStringLiteral("Agent reviewing\u2026");
             if (const QString v = verdictLabel(str(o, "verdict")); !v.isEmpty())
                 return QStringLiteral("Review · agent: %1").arg(v);
             if (checks == QLatin1String("pass")) return QStringLiteral("Review · checks pass");
@@ -1646,11 +1681,15 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         out += waiting.mid(last);
         return capitalized(out);
     };
+    auto agentReviewing = [&](const QJsonObject& o) {
+        return str(o, "state") == QLatin1String("review") && str(o, "agent_review") == QLatin1String("reviewing");
+    };
     auto station = [&](const QString& id) {
         QJsonObject s = byId.value(id);
         const QString r = role(s);
         s[QStringLiteral("role")] = r;
-        s[QStringLiteral("dot")] = dotOf(r);
+        // Under agent review it's at work, not waiting on you.
+        s[QStringLiteral("dot")] = agentReviewing(s) ? QStringLiteral("filled") : dotOf(r);
         s[QStringLiteral("status")] = statusOf(s);
         s[QStringLiteral("where")] = str(s, "stack").isEmpty() ? QStringLiteral("Loose item") : stackTitle(str(s, "stack"));
         s[QStringLiteral("worker_short")] = workerOf(s);
@@ -1664,7 +1703,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
     QJsonObject counts{{QStringLiteral("review"), 0}, {QStringLiteral("blocked"), 0}, {QStringLiteral("stale"), 0},
                        {QStringLiteral("running"), 0}, {QStringLiteral("checking"), 0}, {QStringLiteral("open"), 0},
                        {QStringLiteral("startable"), 0}, {QStringLiteral("stack_ready"), 0},
-                       {QStringLiteral("with_lead"), 0}};
+                       {QStringLiteral("with_lead"), 0}, {QStringLiteral("reviewing"), 0}};
     QJsonArray needs;
     for (const QString& id : order) {
         const QJsonObject o = byId.value(id);
@@ -1683,6 +1722,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                                          : str(o, "waiting").isEmpty()))
             counts[QStringLiteral("startable")] = counts.value(QStringLiteral("startable")).toInt() + 1;
         if (r != QLatin1String("review") && r != QLatin1String("blocked") && r != QLatin1String("stale")) continue;
+        // Under agent review: not yours until its verdict lands, so no card
+        // (its track says "Agent reviewing…").
+        if (agentReviewing(o)) {
+            counts[QStringLiteral("reviewing")] = counts.value(QStringLiteral("reviewing")).toInt() + 1;
+            continue;
+        }
         // A question the lead has: not yours (yet), so no card.
         if (r == QLatin1String("blocked") && !str(o, "lead_asked").isEmpty()) {
             counts[QStringLiteral("with_lead")] = counts.value(QStringLiteral("with_lead")).toInt() + 1;
@@ -1699,15 +1744,14 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                       : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
                       : checks == QLatin1String("none") ? QStringLiteral("No checks")
                                                          : str(o, "reason"));
-            // "Checks passed · reviewed by agent: accepted", or while it runs,
-            // "Checks pass · agent reviewing…"; the sign-off or feedback is
-            // the card's `signoff`.
+            // "Checks passed · reviewed by agent (opus): accepted"; the
+            // sign-off or feedback is the card's `signoff`.
             const QString verdict = verdictLabel(str(o, "verdict"));
-            if (str(o, "agent_review") == QLatin1String("reviewing")) {
-                parts << QStringLiteral("Agent reviewing\u2026");
-            } else if (!verdict.isEmpty()) {
+            if (!verdict.isEmpty()) {
                 if (checks == QLatin1String("pass")) parts.first() = QStringLiteral("Checks passed");
-                parts << QStringLiteral("reviewed by agent: %1").arg(verdict);
+                const QString model = str(o, "review_model");
+                parts << (model.isEmpty() ? QStringLiteral("reviewed by agent: %1").arg(verdict)
+                                          : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));
                 card[QStringLiteral("signoff")] = str(o, "verdict_text");
             }
             if (!str(o, "diff").isEmpty()) parts << str(o, "diff");

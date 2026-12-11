@@ -7639,7 +7639,8 @@ private slots:
             {"reviews", QVariantList{QVariantMap{{"round", 1}, {"verdict", "send_back"}, {"label", "send back"},
                                                  {"action", "sent_back"}, {"text", "First: no tests."}},
                                      QVariantMap{{"round", 2}, {"verdict", "send_back"}, {"label", "send back"},
-                                                 {"action", "for_you"}, {"text", feedback}}}}};
+                                                 {"action", "for_you"}, {"text", feedback},
+                                                 {"review_model", "opus"}}}}};
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -7672,6 +7673,9 @@ private slots:
         QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
         QQuickItem* reviews = h.find("queueDrawerReviews");
         QCOMPARE(reviews->property("count").toInt(), 2);
+        // Each round names its reviewer's model, when it's kept.
+        QVERIFY(h.findText("Review 1 · send back · sent back by itself"));
+        QVERIFY(h.findText("Review 2 (opus) · send back · left for you"));
         QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), feedback);
 
         // While the agent reviews: said so, no sign-off, nothing filled.
@@ -7692,6 +7696,54 @@ private slots:
         QVERIFY(line.toString().isEmpty());
     }
 
+    // Under agent review the item isn't yours yet: the drawer has no Accept
+    // or Send back, only Decide without the reviewer behind its ⋯ menu
+    // (queue_decide); once the verdict lands, the buttons are back, and the
+    // line names the reviewer's model.
+    void queueDrawerWaitsForTheReviewer() {
+        QVariantMap item{{"id", "q9"}, {"title", "Make the box"}, {"state", "review"}, {"status", "Agent reviewing…"},
+                         {"role", "review"}, {"dot", "filled"}, {"where", "loose"}, {"checks", "pass"},
+                         {"agent_review", "reviewing"}, {"review_model", "gemini-4-neon-medium"},
+                         {"worktree", "/tmp/wt-q9"}, {"base", "main"}};
+        FakeQueueModel::s_loose = {item};
+        FakeQueueModel::s_needs = {};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q9"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());  // not the review box: not yours yet
+        QVERIFY(!h.view->property("reviewOpen").toBool());
+        QTRY_VERIFY(h.find("queueDrawerReviewMore") && h.find("queueDrawerReviewMore")->isVisible());
+        QVERIFY(!h.find("queueDrawerAccept")->isVisible());
+        QVERIFY(!h.find("queueDrawerSendBack")->isVisible());
+        QVERIFY(!h.find("queueFeedback")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
+                 QString("Checks passed · agent (gemini-4-neon-medium) reviewing…"));
+        h.tap(h.find("queueDrawerReviewMore"));
+        QQuickItem* decide = nullptr;
+        QTRY_VERIFY((decide = h.find("queueDrawerDecide", h.window.contentItem())) && decide->isVisible());
+        FakeQueueModel::s_requests.clear();
+        h.tap(decide);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_decide"));
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("id").toString(), QString("q9"));
+
+        // The verdict lands: the decision is yours.
+        item.remove("agent_review");
+        item["verdict"] = "accept";
+        item["verdict_label"] = "accepted";
+        item["verdict_text"] = "Accepted. Tests cover it.";
+        QVariantMap v = FakeQueueModel::s_view;
+        v["loose"] = QVariantList{item};
+        h.setView(v);
+        QTRY_VERIFY(h.find("queueDrawerAccept")->isVisible());
+        QVERIFY(h.find("queueDrawerSendBack")->isVisible());
+        QVERIFY(!h.find("queueDrawerReviewMore")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
+                 QString("Checks passed · reviewed by agent (gemini-4-neon-medium): accepted"));
+    }
+
     // Stack ready: one card for the stack's PR, first in Needs you, listing
     // each phase's sign-off and who accepted it, the fix items with their
     // state (an open one flagged), the branch onto its base; Copy branch,
@@ -7703,7 +7755,8 @@ private slots:
         auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
         const QVariantList phases{
             QVariantMap{{"id", "qa"}, {"label", "1 · tokens"}, {"verdict_label", "accepted"},
-                        {"verdict_text", "Tokens covered, tests pass."}, {"accepted_by", "agent"}, {"evidence", 2}},
+                        {"verdict_text", "Tokens covered, tests pass."}, {"review_model", "gemini-4-neon-medium"},
+                        {"accepted_by", "agent"}, {"evidence", 2}},
             QVariantMap{{"id", "qb"}, {"label", "2 · grammar"}, {"accepted_by", "you"}}};
         const QVariantList fixes{
             QVariantMap{{"id", "qf"}, {"title", "Cover the empty case"}, {"state", "draft"}, {"fix_of", "qb"},
@@ -7729,7 +7782,7 @@ private slots:
             QCOMPARE(h.find("queueStackBase:sstak")->property("text").toString(),
                      QString("onto main · behind main by 3 · +120 −14"));
             QCOMPARE(h.find("queueStackPhase:qa")->property("text").toString(),
-                     QString("1 · tokens · review: accepted · accepted by agent · 2 evidence files"));
+                     QString("1 · tokens · review (gemini-4-neon-medium): accepted · accepted by agent · 2 evidence files"));
             QCOMPARE(h.find("queueStackSignoff:qa")->property("text").toString(), QString("Tokens covered, tests pass."));
             QCOMPARE(h.find("queueStackPhase:qb")->property("text").toString(), QString("2 · grammar · accepted by you"));
             QVERIFY(!h.find("queueStackSignoff:qb")->isVisible());

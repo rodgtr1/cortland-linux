@@ -91,6 +91,11 @@ std::optional<StatusSummary> statusSummary(const QString& path);
 QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane,
                       int ahead = 0, const QString& target = {});
 
+// A CLI's path: on PATH, else in the usual user and system bin folders (mise's
+// shims, ~/.local/bin, /usr/local/bin, /usr/bin), as a desktop launch's PATH
+// may lack them. Empty when it isn't installed.
+QString findTool(const QString& name);
+
 } // namespace worktree
 
 // The Changes panel's list of worktrees. Which of them is selected is

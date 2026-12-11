@@ -365,7 +365,7 @@ QJsonObject queueRequest(const QStringList& args) {
         r["path"] = QFileInfo(args[2]).absoluteFilePath();
         return r;
     }
-    if (sub == "ready" || sub == "accept") {
+    if (sub == "ready" || sub == "accept" || sub == "decide") {
         r["action"] = "queue_" + sub;
         needId(sub == "ready" ? "an item or stack id" : "an item id");
         if (args.size() > 2) throw CliError{"queue " + sub + " takes one id"};
@@ -436,8 +436,8 @@ QJsonObject queueRequest(const QStringList& args) {
         r["action"] = "queue_" + sub;
         return r;
     }
-    throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | retry | drop | "
-                   "order | new | start | stop | status | verdict | answer | escalate | overrule"};
+    throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | decide | retry | "
+                   "drop | order | new | start | stop | status | verdict | answer | escalate | overrule"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -655,6 +655,7 @@ QJsonObject makeRequest(const QStringList& args) {
                       stack: true and one "## " section per phase adds a stack
   queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
+  queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
   queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
   queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
                           from the item's reviewer only: its one verdict, with a sign-off or feedback

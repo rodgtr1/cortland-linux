@@ -106,7 +106,9 @@ Rectangle {
     // The selection opened as the compact review box (a Needs you review
     // card) rather than the drawer; once it's no longer in review, the drawer.
     property bool reviewing: false
+    // Not while the agent reviews it: that isn't yours yet, so the drawer.
     readonly property bool reviewOpen: reviewing && selected.length > 0 && sel !== null && sel.state === "review"
+                                       && !agentReviewing(sel)
     readonly property bool drawerOpen: selected.length > 0 && sel !== null && !reviewOpen
 
     function itemById(id) {
@@ -169,6 +171,13 @@ Rectangle {
     // takes its feedback from `field` (a text box), which it empties when
     // sent, or focuses when there's none.
     function accept(id, then) { act("queue_accept", id, {}, then) }
+    // The agent is reviewing it: no Accept / Send back until its verdict
+    // lands (cortlandd refuses them too), only Decide without the reviewer.
+    function agentReviewing(item) { return !!item && item.state === "review" && item.agent_review === "reviewing" }
+    // The escape: stop the reviewer (its pane closes), then it's yours.
+    function decideWithoutReviewer(id) {
+        act("queue_decide", id, {}, () => say(qsTr("Stopped the reviewer: %1 is yours to decide.").arg(id), false))
+    }
     function sendBack(id, field, then) {
         const text = field.text.trim()
         if (!text) { say(qsTr("Write the feedback first."), true); field.forceActiveFocus(); return }
@@ -197,10 +206,12 @@ Rectangle {
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
-    // "1 · Parser · review: accepted · accepted by agent · 2 evidence files"
+    // "1 · Parser · review (opus): accepted · accepted by agent · 2 evidence files"
     function phaseLine(p) {
         const parts = [p.label]
-        if (p.verdict_label) parts.push(qsTr("review: %1").arg(p.verdict_label))
+        if (p.verdict_label)
+            parts.push(p.review_model ? qsTr("review (%1): %2").arg(p.review_model).arg(p.verdict_label)
+                                      : qsTr("review: %1").arg(p.verdict_label))
         parts.push(p.accepted_by === "agent" ? qsTr("accepted by agent")
                    : p.accepted_by === "you" ? qsTr("accepted by you") : qsTr("accepted"))
         if (p.evidence) parts.push(p.evidence === 1 ? qsTr("1 evidence file") : qsTr("%1 evidence files").arg(p.evidence))
@@ -339,15 +350,18 @@ Rectangle {
         return item.checks_detail || qsTr("Checks failed.")
     }
     // The agent review in a line (docs/queue.md, "The reviewer"):
-    // "Checks passed · reviewed by agent: accepted", or while it runs,
+    // "Checks passed · reviewed by agent (opus): accepted", or while it runs,
     // "Checks passed · agent reviewing…". Empty without one.
     function reviewLine(item) {
         if (!item) return ""
         const c = item.checks || ""
         const head = c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
         let tail = ""
-        if (item.agent_review === "reviewing") tail = qsTr("agent reviewing\u2026")
-        else if (item.verdict_label) tail = qsTr("reviewed by agent: %1").arg(item.verdict_label)
+        if (item.agent_review === "reviewing")
+            tail = item.review_model ? qsTr("agent (%1) reviewing\u2026").arg(item.review_model) : qsTr("agent reviewing\u2026")
+        else if (item.verdict_label)
+            tail = item.review_model ? qsTr("reviewed by agent (%1): %2").arg(item.review_model).arg(item.verdict_label)
+                                     : qsTr("reviewed by agent: %1").arg(item.verdict_label)
         if (!tail) return ""
         return head ? head + " \u00b7 " + tail : tail.charAt(0).toUpperCase() + tail.slice(1)
     }
@@ -366,6 +380,7 @@ Rectangle {
         const a = (entry && entry.action) || ""
         if (a === "sent_back") return qsTr("sent back by itself")
         if (a === "accepted") return qsTr("accepted by itself")
+        if (a === "stopped") return qsTr("stopped by you")
         return qsTr("left for you")
     }
     // The item's evidence (queue_show's evidence): what its worker saved in

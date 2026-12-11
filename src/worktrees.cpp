@@ -216,6 +216,15 @@ Result<QString> commitAll(const QString& path, const QString& message) {
     return Result<QString>::ok(c.out.trimmed());
 }
 
+QString findTool(const QString& name) {
+    const QString onPath = QStandardPaths::findExecutable(name);
+    if (!onPath.isEmpty()) return onPath;
+    const QString home = QDir::homePath();
+    return QStandardPaths::findExecutable(
+        name, {home + "/.local/share/mise/shims", home + "/.local/bin", QStringLiteral("/usr/local/bin"),
+               QStringLiteral("/usr/bin")});
+}
+
 namespace {
 
 QString cleanCommitMessage(QString raw) {
@@ -238,15 +247,6 @@ QString cleanCommitMessage(QString raw) {
         if (!line.isEmpty()) return line;
     }
     return {};
-}
-
-QString findTool(const QString& name) {
-    const QString onPath = QStandardPaths::findExecutable(name);
-    if (!onPath.isEmpty()) return onPath;
-    const QString home = QDir::homePath();
-    return QStandardPaths::findExecutable(
-        name, {home + "/.local/share/mise/shims", home + "/.local/bin", QStringLiteral("/usr/local/bin"),
-               QStringLiteral("/usr/bin")});
 }
 
 // Run from an empty private folder, so no project's agent settings, hooks or

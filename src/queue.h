@@ -104,7 +104,9 @@ struct Item {
     QString review;    // review: suggest | send_back | accept | off
     // Added by Cortland: the review of this run.
     QString reviewer;       // the reviewer's worker id ("tk3f9.2")
-    QString reviewStarted;  // when the current review started
+    QString reviewModel;    // review_model: its model as the sign-off names it ("opus", "gemini-4-neon-medium")
+    QString reviewPending;  // review_pending: its reviewer is starting (checks passed, set before the item is saved in review)
+    QString reviewStarted;  // when the current review started (its reviewer spawned)
     int reviewRound = 0;    // reviews of this run so far (the current one included)
     QString verdict;        // accept | follow_ups | send_back | needs_you, once given
     QString verdictText;    // its sign-off or feedback, on one line (whole in the reviews file)
@@ -343,15 +345,34 @@ struct ReviewDecision {
 // goes by itself only while round <= maxRounds. needs_you is always yours.
 ReviewDecision decideReview(Verdict verdict, ReviewMode mode, int round, int maxRounds);
 
-// The agent review is running: in review, started, no verdict yet.
+// The agent review is running: in review, no verdict yet, and its reviewer
+// started or starting (review_pending, from the moment checks pass). It isn't
+// yours until the verdict lands: off Needs you, and Accept / Send back are
+// refused until then (or until you stop the reviewer: queue_decide).
 bool reviewing(const Item& item);
+// Its reviewer is at work: reviewing, and spawned (review_started), so a
+// verdict can come.
+bool reviewerStarted(const Item& item);
 
+// Whether a CLI is installed ("agy", "codex", "claude"); the caller looks, so
+// this stays pure.
+using Installed = std::function<bool(const QString& program)>;
 // The reviewer's command: the item's review_by, else `configured` ([queue]
 // reviewer), else defaultReviewer of the worker's command. As argv.
-QStringList reviewerArgv(const Item& item, const QString& configured, const QString& workerCommand);
-// A model other than the worker's: "claude --model sonnet", or "claude
-// --model opus" when the worker is already sonnet.
-QString defaultReviewer(const QString& workerCommand);
+QStringList reviewerArgv(const Item& item, const QString& configured, const QString& workerCommand,
+                         const Installed& installed = {});
+// A reviewer at least as capable as the worker, from another family when one
+// is installed; never a smaller model of the worker's family. A Claude worker
+// (any model, or bare claude) gets Neon via agy ("agy --model
+// gemini-4-neon-medium -i"), else Codex's top model ("codex"), else "claude
+// --model opus"; a Codex or agy/Gemini worker gets "claude --model opus" when
+// claude is installed, else the other family that is (Codex worker: Neon via
+// agy; agy/Gemini worker: codex), else "claude --model opus".
+// `installed` empty: nothing is known to be, so Opus.
+QString defaultReviewer(const QString& workerCommand, const Installed& installed = {});
+// The reviewer's model as the sign-off names it: shortWorker of its command
+// ("opus", "gemini-4-neon-medium", "codex").
+QString reviewerModel(const QStringList& argv);
 
 // The reviewer's part and done-when (its brief): read the diff against the
 // spec and the code, not the worker's report; the checks' result; the
@@ -430,7 +451,9 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
 //   loose:  items in no stack, not done or dropped, as stations
 //   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
-//   counts: {review, blocked, stale, running, open, stack_ready}
+//           An item the agent is reviewing (agent_review: reviewing) isn't one: it
+//           isn't yours until its verdict lands, so it counts as `reviewing` instead.
+//   counts: {review, reviewing, blocked, stale, running, open, stack_ready}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a

@@ -16,6 +16,8 @@ Rectangle {
     readonly property var it: v.sel || ({})
     readonly property var d: v.detail || ({})
     readonly property string state_: it.state || ""
+    // In review, and yours: not while the agent reviews it (until its verdict).
+    readonly property bool deciding: state_ === "review" && !v.agentReviewing(it)
     // What a blocked item waits on: question, prompt, limit or sandbox.
     readonly property string blockedKind: state_ === "blocked" ? (d.blocked_kind || it.blocked_kind || "question") : ""
     // A path in a "sandbox denied: …" line, to offer to allow.
@@ -727,7 +729,11 @@ Rectangle {
                         spacing: drawer.v.px(4)
                         Text {
                             width: parent.width
-                            text: qsTr("Review %1 · %2 · %3").arg(modelData.round || 1).arg(modelData.label || modelData.verdict)
+                            // "Review 1 (opus) · accepted · left for you"
+                            text: (modelData.review_model
+                                   ? qsTr("Review %1 (%2)").arg(modelData.round || 1).arg(modelData.review_model)
+                                   : qsTr("Review %1").arg(modelData.round || 1))
+                                  + " · " + qsTr("%1 · %2").arg(modelData.label || modelData.verdict)
                                   .arg(drawer.v.reviewActionText(modelData))
                                   + ((modelData.followups || []).length ? " · " + qsTr("follow-ups %1").arg(modelData.followups.join(", ")) : "")
                             color: drawer.v.cSub
@@ -762,7 +768,7 @@ Rectangle {
                 spacing: drawer.v.px(10)
 
                 Text {
-                    visible: drawer.state_ === "review"
+                    visible: drawer.deciding
                     text: qsTr("Feedback for the worker (Send back)")
                     color: drawer.v.cSub
                     font.pixelSize: drawer.v.px(12)
@@ -770,7 +776,7 @@ Rectangle {
                 ThemedTextArea {
                     id: feedback
                     objectName: "queueFeedback"
-                    visible: drawer.state_ === "review"
+                    visible: drawer.deciding
                     width: parent.width
                     implicitHeight: drawer.v.px(84)
                     radius: 8
@@ -780,17 +786,25 @@ Rectangle {
                     width: parent.width
                     spacing: drawer.v.px(8)
                     // review
-                    QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Accept"); primary: true
+                    QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Accept"); primary: true
                         onClicked: drawer.v.accept(drawer.it.id) }
                     QueueButton { objectName: "queueDrawerAcceptNext"; qv: drawer.v; text: qsTr("Accept & start next")
-                        readonly property var next: drawer.state_ === "review" ? drawer.v.nextDraftAfter(drawer.it.id) : null
+                        readonly property var next: drawer.deciding ? drawer.v.nextDraftAfter(drawer.it.id) : null
                         shown: next !== null
                         onClicked: drawer.v.acceptAndStartNext(drawer.it.id)
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
                         ToolTip.text: next ? qsTr("Accept, then mark %1 ready").arg(next.label || next.title) : "" }
-                    QueueButton { objectName: "queueDrawerSendBack"; qv: drawer.v; shown: drawer.state_ === "review"; text: qsTr("Send back")
+                    QueueButton { objectName: "queueDrawerSendBack"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Send back")
                         onClicked: drawer.v.sendBack(drawer.it.id, feedback) }
+                    // While the agent reviews: the escape, behind a menu, as
+                    // deciding early races its verdict unless it's stopped first.
+                    QueueButton { id: reviewMore; objectName: "queueDrawerReviewMore"; qv: drawer.v; text: "\u22ef"
+                        shown: drawer.state_ === "review" && !drawer.deciding
+                        onClicked: reviewMenu.popup(reviewMore, 0, reviewMore.height)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("The agent is reviewing it: its verdict comes first") }
                     QueueButton { qv: drawer.v; shown: drawer.state_ === "review" || drawer.state_ === "done"; text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
@@ -823,6 +837,37 @@ Rectangle {
                             const id = drawer.it.id
                             drawer.v.act("queue_drop", id, {}, () => { if (drawer.v.selected === id) drawer.v.closeDrawer() })
                         } }
+                }
+                Menu {
+                    id: reviewMenu
+                    objectName: "queueDrawerReviewMenu"
+                    background: Rectangle {
+                        implicitWidth: drawer.v.px(220)
+                        color: appTheme.surface
+                        radius: Math.min(6, appTheme.radius)
+                        border.color: appTheme.surface0
+                    }
+                    MenuItem {
+                        id: decideItem
+                        objectName: "queueDrawerDecide"
+                        text: qsTr("Decide without the reviewer")
+                        implicitHeight: drawer.v.px(32)
+                        contentItem: Text {
+                            leftPadding: drawer.v.px(4)
+                            text: decideItem.text
+                            color: drawer.v.cText
+                            font.pixelSize: drawer.v.px(13)
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: decideItem.highlighted ? drawer.v.cLine : "transparent"
+                            radius: Math.min(4, appTheme.radius)
+                        }
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Stops the reviewer (its pane closes), then Accept and Send back are yours")
+                        onTriggered: drawer.v.decideWithoutReviewer(drawer.it.id)
+                    }
                 }
                 Text {
                     visible: drawer.v.notice.length > 0
