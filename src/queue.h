@@ -2,6 +2,7 @@
 
 #include <QDateTime>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -292,6 +293,12 @@ QString branchFor(const Item& item, const std::function<bool(const QString&)>& t
 // `fallback`; empty when both are.
 QStringList workerArgv(const Item& item, const QString& fallback);
 
+// "Plan work with an agent" (the queue panel): the brief a new agent pane
+// starts with, and its argv: `worker` (the default worker command, "claude"
+// when empty) with the brief as its first prompt.
+QString planBrief();
+QStringList planAgentArgv(const QString& worker);
+
 // The task a run becomes: its request (what the worker reads verbatim: the
 // spec, then a handoff note per dependency with its report), and the
 // worker's part and done-when.
@@ -523,10 +530,76 @@ QString leadQuestion(const Item& item, const QString& question);
 // What the worker gets when you overrule the lead's answer.
 QString overruleText(const QString& correction);
 
+// ---- Proposed plans (docs/queue.md, "Proposed plans") ----
+
+// A plan an agent proposes (queue_propose) instead of adding: kept apart from
+// the items (nothing runs from it) until the person previews it in the panel
+// and clicks Add, which adds it as queue_add would with their choices. One per
+// proposing pane: a newer one from the same pane replaces it.
+struct Proposal {
+    QString id;               // "p7k2m"
+    QString pane;             // the proposing pane; empty from no pane
+    bool restricted = false;  // proposed from a sandboxed pane (its lead: rule holds at Add)
+    QString text;             // the plan, verbatim (one item, or stack: true)
+    QString created;
+};
+QString newProposalId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+bool isProposalId(const QString& s);
+// <queue>/proposals/<id>.json: outside the folder's *.md, so the watcher and
+// loadItems never take one for an item.
+QString proposalPath(const QString& queueDir, const QString& id);
+bool saveProposal(const QString& queueDir, const Proposal& p, QString* error = nullptr);
+std::optional<Proposal> loadProposal(const QString& queueDir, const QString& id, QString* error = nullptr);
+// Every proposal that reads, oldest first.
+QList<Proposal> loadProposals(const QString& queueDir);
+bool removeProposal(const QString& queueDir, const QString& id);
+
+// What the panel previews: the plan parsed as queue add would (nothing is
+// created), {id, pane, created, title, stack (bool), intro, phases: [{index,
+// title, label ("1 · title"), body, done_when, after_mode, timeout?,
+// budget_usd?, suggested: {worker?, review_by?, review?, sandbox?}}]}. What a
+// phase suggests for the person's fields (worker, review_by, review,
+// sandbox) is only that: the agent's suggestion, applied at Add only if the
+// person keeps it. Fails as queue add would on a plan that doesn't parse.
+std::optional<QJsonObject> proposalPreview(const Proposal& p, QString* error = nullptr);
+
+// "How hands-off": one choice in the preview that sets several fields.
+//   check     check each step: review suggest, after_mode accept
+//   signoff   the agent reviewer signs off each phase, you review the stack at
+//             the end: review accept, after_mode accept
+//   overnight review accept, after_mode checks, every phase marked ready on Add
+struct HandsOff {
+    QString key;
+    QString label;
+    QString detail;
+    ReviewMode review = ReviewMode::Suggest;
+    AfterMode afterMode = AfterMode::Accept;
+    bool ready = false;
+};
+QList<HandsOff> handsOffModes();
+std::optional<HandsOff> handsOffMode(const QString& key);
+QJsonArray handsOffJson();
+// The preselected mode: signoff when [queue] review is accept, else check.
+QString defaultHandsOff(const QString& configuredReview);
+
+// The worker and reviewer commands the preview's pickers offer: Claude's
+// models, Codex and Neon via agy, those whose CLI is installed (all with
+// `installed` empty).
+QStringList agentChoices(const Installed& installed = {});
+
 // Whether an action may come from an agent's pane (a sandboxed pane, a task
 // worker, or one with an agent running): only adding drafts and reading.
 // (queue_verdict is the item's own reviewer's, queue_answer and
 // queue_escalate its lead's; cortlandd checks those.)
 bool agentMay(const QString& action);
+
+// The queue a sandboxed pane reaches (docs/queue.md, "Which queue"), from
+// its sandbox root `workspace` and without running git: everything inside
+// the workspace is the sandbox's to write, so a pointer found there (a
+// worktree's .git file) counts only when the main checkout, outside the
+// sandbox, confirms it: its .git/worktrees/<name>/gitdir names this
+// workspace's .git. The repository the workspace is in (its main checkout's
+// root, canonical), or empty with `why` set.
+QString sandboxedRoot(const QString& workspace, QString* why = nullptr);
 
 }  // namespace queue

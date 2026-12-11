@@ -143,6 +143,7 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status, int 
         m_stacks = {};
         m_status.clear();
         m_errors.clear();
+        m_proposals.clear();
         m_root.clear();
         reshape();
         emit changed();
@@ -154,6 +155,7 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status, int 
     m_defaultBranch = res.value(QStringLiteral("default_branch")).toString();
     m_items = res.value(QStringLiteral("items")).toArray();
     m_stacks = res.value(QStringLiteral("stacks")).toArray();
+    m_proposals = res.value(QStringLiteral("proposals")).toArray().toVariantList();
     m_errors.clear();
     for (const QJsonValue& e : res.value(QStringLiteral("errors")).toArray()) m_errors << e.toString();
     m_status = status.value(QStringLiteral("ok")).toBool()
@@ -198,6 +200,10 @@ bool QueueModel::openEvidenceVideo(const QString& id, const QString& path) {
     if (m_root.isEmpty()) return false;
     const QString video = queue::evidenceVideo(queue::queueDir(m_root), id, path);
     return !video.isEmpty() && QDesktopServices::openUrl(QUrl::fromLocalFile(video));
+}
+
+QStringList QueueModel::planAgentArgv() const {
+    return queue::planAgentArgv(m_status.value(QStringLiteral("default_worker")).toString());
 }
 
 QString QueueModel::checksFile() {

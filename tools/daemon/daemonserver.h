@@ -454,8 +454,22 @@ private:
     // queue_add's work: the reply ({ok, result} or {ok: false, error}).
     // `dropped`: a file dropped into the folder, adopted as it says (a draft
     // unless it says ready and may be).
+    // `as`: a proposal's dry run (queue_propose validates as add would and
+    // creates nothing), or its Add (the agent's plan, limited as from its
+    // pane, then the person's choices applied to each item by `person`).
+    struct QueueAddAs {
+        bool dryRun;  // no initializer: `= {}` below value-initializes (false), as SpawnExtras
+        std::function<void(queue::Item&, int)> person;
+    };
     QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false,
-                         const QString& adder = {}, bool restricted = false);
+                         const QString& adder = {}, bool restricted = false, const QueueAddAs& as = {});
+    // Proposed plans (docs/queue.md, "Proposed plans"): queue_propose from an
+    // agent's pane, and the person's Add, Change and Discard from the panel.
+    void queueProposal(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root,
+                       bool agent, const QString& adder, bool restricted);
+    // A proposal's preview for queue_list: queue::proposalPreview plus
+    // whether its pane is still open (Change), on the main thread.
+    QJsonObject queueProposalLive(QJsonObject preview) const;
     // The folder watcher (phase 3): watches root's queue folder and its item
     // files; a change adopts dropped files (an id, a rename, draft) and tells
     // the windows ({kind: "queue", root, renamed?}) so their panels refresh.

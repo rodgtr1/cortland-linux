@@ -55,6 +55,9 @@ class QueueModel : public QObject {
     // queue_status: running, busy, max_running, has_checks, why, default_worker.
     Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
     Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
+    // Plans agents proposed, for the preview (queue_list's proposals, each
+    // with its phases, suggestions, defaults, modes and pickers' choices).
+    Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
     // Why there's nothing to show (the queue is off, not a repository, …).
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
@@ -79,6 +82,7 @@ public:
     QVariantMap view() const { return m_view; }
     QVariantMap status() const { return m_status; }
     QStringList errors() const { return m_errors; }
+    QVariantList proposals() const { return m_proposals; }
     QString error() const { return m_error; }
     bool loading() const { return m_pending > 0; }
     bool loaded() const { return m_loaded; }
@@ -96,6 +100,9 @@ public:
     // starter (every command commented out) when there's none. Its path, or
     // empty when it couldn't be written.
     Q_INVOKABLE QString checksFile();
+    // "Plan work with an agent": the default worker command with the
+    // planning brief as its first prompt (queue::planAgentArgv).
+    Q_INVOKABLE QStringList planAgentArgv() const;
     // Opens an item's evidence video in the system's player, checked now
     // (queue::evidenceVideo: a regular file in its evidence folder whose
     // content is a video). False when it isn't one: the caller opens it in
@@ -134,6 +141,7 @@ private:
     QVariantMap m_view;
     QVariantMap m_status;
     QStringList m_errors;
+    QVariantList m_proposals;
     QString m_error;
     int m_pending = 0;
     int m_generation = 0;

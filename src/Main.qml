@@ -942,6 +942,7 @@ ApplicationWindow {
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
                 onOpenQueue: (root) => win.openQueue(root)
                 onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base })
+                onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
 
                 // Drag the sidebar's right edge to resize it.
                 Item {
@@ -1064,6 +1065,7 @@ ApplicationWindow {
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
                         onQueueGoToPane: (paneId) => win.focusPaneAnywhere(paneId)
                         onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base })
+                        onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),
                             qsTr("A program in this pane printed a link to %1, which isn't a web page.").arg(url),
                             () => Qt.openUrlExternally(url))

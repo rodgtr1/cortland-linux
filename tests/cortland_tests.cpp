@@ -7157,7 +7157,9 @@ private slots:
             QQuickItem* count = nullptr;
             QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
             QCOMPARE(count->property("text").toString(), QString("1/5"));
-            QCOMPARE(h.tooltipOf(count), QString("1 of 4 phases done · 1 fix, open"));
+            // Then what a phase is, a line (the queue's words on hover).
+            QCOMPARE(h.tooltipOf(count).section('\n', 0, 0), QString("1 of 4 phases done · 1 fix, open"));
+            QVERIFY(h.tooltipOf(count).section('\n', 1).startsWith(QString("A phase is one item in a stack.")));
             QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0/1"));
         }
         QueueHarness h(1000);

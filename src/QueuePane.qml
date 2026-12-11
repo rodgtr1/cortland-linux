@@ -27,6 +27,7 @@ FocusScope {
     signal openFile(string path)
     signal goToPane(string paneId)
     signal openDiff(string worktree, string base)
+    signal openAgent(string directory, var argv, string title)
     signal closeRequested()
 
     QueueView {
@@ -38,6 +39,7 @@ FocusScope {
         onOpenFile: (path) => pane.openFile(path)
         onGoToPane: (id) => pane.goToPane(id)
         onOpenDiff: (worktree, base) => pane.openDiff(worktree, base)
+        onOpenAgent: (directory, argv, title) => pane.openAgent(directory, argv, title)
         // Its buttons, dots and drawer keep their press from the TapHandler below.
         onActivated: pane.forceActiveFocus()
     }

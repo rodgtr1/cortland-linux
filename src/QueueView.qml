@@ -40,6 +40,8 @@ Rectangle {
     signal openFile(string path)
     signal goToPane(string paneId)
     signal openDiff(string worktree, string base)
+    // Plan work with an agent: a new agent pane in `directory` running `argv`.
+    signal openAgent(string directory, var argv, string title)
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
     signal activated()
@@ -94,8 +96,10 @@ Rectangle {
     readonly property bool runnerOn: !!status.running
     readonly property bool hasRoot: qm.root.length > 0
     readonly property bool hasItems: needs.length > 0 || tracks.length > 0 || loose.length > 0
-    // Nothing queued: the one empty message, no runner, no sections.
-    readonly property bool empty: hasRoot && qm.loaded && !hasItems
+    // Plans agents proposed, previewed above Needs you until you add them.
+    readonly property var proposals: qm.proposals || []
+    // Nothing queued nor proposed: the one empty message, no runner, no sections.
+    readonly property bool empty: hasRoot && qm.loaded && !hasItems && proposals.length === 0
     readonly property bool noChecks: hasRoot && qm.loaded && status.has_checks === false
 
     property string selected: ""
@@ -419,6 +423,25 @@ Rectangle {
         return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
     }
 
+    // A new agent pane in the repository, the default worker ([queue]
+    // worker) started with a brief to plan work with the cortland-queue
+    // skill; it proposes, and its plan shows here as a preview.
+    function planWithAgent() {
+        if (!qm.root) return
+        view.openAgent(qm.root, qm.planAgentArgv(), qsTr("Plan work"))
+    }
+
+    // The queue's words, a line each, for tooltips where they show.
+    function termTip(term) {
+        switch (term) {
+        case "item": return qsTr("An item is one piece of work: a spec one worker does in its own worktree and branch, then you review it.")
+        case "phase": return qsTr("A phase is one item in a stack. It starts from the phase before it, and is checked and reviewed on its own.")
+        case "stack": return qsTr("A stack is a change split into phases, each building on the one before.")
+        case "track": return qsTr("A track is a stack drawn as a line: a station per phase, in the order they run.")
+        }
+        return ""
+    }
+
     function addItem() {
         qm.request({ action: "queue_template" }, (ok, res) => {
             if (ok) view.openFile(res.file)
@@ -534,6 +557,12 @@ Rectangle {
     }
 
     component SectionTitle: Text {
+        id: sectionTitle
+        property string tip: ""  // a term's line (termTip), on hover
+        HoverHandler { id: sectionHover; enabled: sectionTitle.tip.length > 0 }
+        ToolTip.visible: sectionHover.hovered
+        ToolTip.delay: 600
+        ToolTip.text: tip
         color: view.cSub
         font.pixelSize: view.px(12)
         font.weight: Font.DemiBold
@@ -887,6 +916,46 @@ Rectangle {
                 }
             }
 
+            // --- Proposed plans -------------------------------------------------------------------------
+            // An agent's plan, before anything is added: you choose the
+            // workers, reviewers and how hands-off, then Add (QueueProposal).
+            Column {
+                objectName: "queueProposalsSection"
+                visible: view.hasRoot && view.proposals.length > 0
+                width: parent.width
+                spacing: view.px(14)
+                SectionTitle { text: view.proposals.length === 1 ? qsTr("Proposed plan") : qsTr("Proposed plans") }
+                // By count, not the list: each refresh brings a new list, and
+                // a new delegate would lose the choices made in the preview.
+                Repeater {
+                    model: view.proposals.length
+                    delegate: QueueProposal {
+                        required property int index
+                        qv: view
+                        width: parent.width
+                        proposal: view.proposals[index] || ({})
+                        diagram: proposalDiagram
+                    }
+                }
+            }
+            // The proposal's phases on a track: the tracks' own stations.
+            Component {
+                id: proposalDiagram
+                Row {
+                    readonly property var stations: parent ? parent.stations || [] : []
+                    Repeater {
+                        model: parent.stations
+                        delegate: StationColumn {
+                            required property var modelData
+                            required property int index
+                            item: modelData
+                            last: index === parent.stations.length - 1
+                            colWidth: view.px(view.narrow ? 170 : 230)
+                        }
+                    }
+                }
+            }
+
             // --- Needs you ---------------------------------------------------------------------------
             // Hidden while nothing needs you. Its counts sit after the title
             // on the same line, held clear of it (and elided) in the sidebar.
@@ -1173,6 +1242,7 @@ Rectangle {
                 spacing: view.px(6)
                 SectionTitle {
                     text: qsTr("Tracks")
+                    tip: view.termTip("track") + "\n" + view.termTip("stack")
                     bottomPadding: view.px(view.narrow ? 4 : 10)
                 }
 
@@ -1225,6 +1295,10 @@ Rectangle {
                                               + (track.t.worker ? " · " + track.t.worker : "")
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
+                                        HoverHandler { id: trackCountHover }
+                                        ToolTip.visible: trackCountHover.hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: view.termTip("phase")
                                     }
                                     Rectangle {
                                         width: view.px(120); height: 3; radius: 2
@@ -1321,6 +1395,10 @@ Rectangle {
                                     color: view.cText
                                     font.pixelSize: view.px(15)
                                     font.weight: Font.DemiBold
+                                    HoverHandler { id: looseHover }
+                                    ToolTip.visible: looseHover.hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: view.termTip("item") + "\n" + qsTr("Loose items aren't part of a stack.")
                                 }
                                 Text {
                                     text: qsTr("%1 open").arg(view.loose.length)
@@ -1582,7 +1660,7 @@ Rectangle {
                                         HoverHandler { id: countHover }
                                         ToolTip.visible: countHover.hovered
                                         ToolTip.delay: 300
-                                        ToolTip.text: line.isStack ? view.trackCountTip(line.r.t) : ""
+                                        ToolTip.text: line.isStack ? view.trackCountTip(line.r.t) + "\n" + view.termTip("phase") : ""
                                     }
                                     QueueButton {
                                         id: trackReady
@@ -1825,15 +1903,39 @@ Rectangle {
                 text: qsTr("Queue work and Cortland runs it in the background, one worktree per item, then brings each result back for your review.")
                 color: view.cSub
                 font.pixelSize: view.px(13)
+                HoverHandler { id: emptyTermsHover }
+                ToolTip.visible: emptyTermsHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: view.termTip("item") + "\n" + view.termTip("stack")
             }
-            QueueButton {
-                objectName: "queueEmptyAdd"
-                qv: view
+            // Planning with an agent first: it reads the code and proposes,
+            // and its plan shows here as a preview to change or add.
+            Column {
                 anchors.horizontalCenter: parent.horizontalCenter
-                size: 38
-                primary: true
-                text: qsTr("+ Add item")
-                onClicked: view.addItem()
+                spacing: view.px(10)
+                QueueButton {
+                    objectName: "queuePlanWithAgent"
+                    qv: view
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 38
+                    primary: true
+                    text: qsTr("Plan work with an agent")
+                    onClicked: view.planWithAgent()
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Opens an agent in this repository. Tell it what you want done: it reads the code, asks what's yours to decide, and proposes a plan you preview here before anything is queued.")
+                }
+                QueueButton {
+                    objectName: "queueEmptyAdd"
+                    qv: view
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 32
+                    text: qsTr("+ Add item")
+                    onClicked: view.addItem()
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Write a spec yourself, from a template")
+                }
             }
             Text {
                 width: parent.width
@@ -1841,11 +1943,52 @@ Rectangle {
                 wrapMode: Text.WordWrap
                 lineHeight: 1.2
                 textFormat: Text.StyledText
-                text: qsTr("or ask Claude to %1,<br>or drop a .md file into %2")
+                text: qsTr("or ask an agent in any pane to %1,<br>or drop a .md file into %2")
                         .arg("<font color='" + view.cText + "'>“" + qsTr("queue this") + "”</font>")
                         .arg("<font face='" + view.mono + "'>.cortland/queue/</font>")
                 color: view.cSub
                 font.pixelSize: view.px(12)
+            }
+            // An agent here without Cortland's integration has no queue skill
+            // (agentinstaller.cpp installs cortland-queue with it): asked to
+            // queue something, it wouldn't know how. Say so, and offer the install.
+            Column {
+                id: noSkill
+                objectName: "queueNoSkill"
+                readonly property var missing: {
+                    if (typeof agentInstaller === "undefined" || !agentInstaller) return []
+                    const out = []
+                    for (const a of agentInstaller.agents)
+                        if (a.detected && !a.installed) out.push(a)
+                    return out
+                }
+                width: parent.width
+                spacing: view.px(6)
+                visible: missing.length > 0
+                Text {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Cortland's integration isn't installed for %1: asked to queue something there, it won't know how.")
+                            .arg(noSkill.missing.map(a => a.name).join(", "))
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
+                }
+                Repeater {
+                    model: noSkill.missing
+                    QueueButton {
+                        required property var modelData
+                        objectName: "queueInstall_" + modelData.id
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        qv: view
+                        size: 26
+                        text: qsTr("Install for %1").arg(modelData.name)
+                        onClicked: agentInstaller.install(modelData.id)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Adds Cortland's hooks and skills to %1, as Preferences > Agents does. Agents already open pick them up when restarted.").arg(modelData.name)
+                    }
+                }
             }
             Text {  // what went wrong, if something did
                 width: parent.width
@@ -1896,7 +2039,7 @@ Rectangle {
                         color: "transparent"
                         border.width: 2
                         border.color: appTheme.accent
-                        visible: view.selected === station.item.id
+                        visible: !!station.item.id && view.selected === station.item.id
                     }
                     Dot {
                         anchors.centerIn: parent
@@ -1904,8 +2047,8 @@ Rectangle {
                         kind: station.item.dot || "ring"
                         strong: station.item.state === "ready" && !station.item.waiting
                     }
-                    HoverHandler { id: dotHover; cursorShape: Qt.PointingHandCursor }
-                    Tap { onTapped: view.select(station.item.id) }
+                    HoverHandler { id: dotHover; cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                    Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
                 }
                 Rectangle {
                     visible: !station.last
@@ -1932,6 +2075,7 @@ Rectangle {
                 Text {
                     width: parent.width
                     text: station.item.status || ""
+                    textFormat: Text.PlainText  // a proposal's is an agent's command
                     color: view.tone(station.item.role)
                     wrapMode: Text.WordWrap
                     maximumLineCount: 2
@@ -1939,8 +2083,8 @@ Rectangle {
                     font.pixelSize: view.px(12)
                 }
                 ReadyButton { item: station.item }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                Tap { onTapped: view.select(station.item.id) }
+                HoverHandler { cursorShape: station.item.id ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                Tap { enabled: !!station.item.id; onTapped: view.select(station.item.id) }
             }
             Repeater {
                 model: station.item.fixes || []

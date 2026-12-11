@@ -69,8 +69,9 @@ All four ways end up as the same file. Every new item is a **draft**, except
 2. **Panel / palette:** "+ Add" in the Queue panel, or "Queue: Add item" in
    the command palette, opens a new spec from a template in the editor pane,
    with the current repo already filled in. Saving creates the draft.
-3. **A planning agent:** with the `cortland-queue` skill, an agent turns what
-   you've decided into a spec and runs `queue add`. Items added from agent
+3. **A planning agent:** with the `cortland-queue` skill, an agent plans the
+   work with you and proposes it (Plan work with an agent, below); it can
+   also run `queue add` directly. Items added from agent
    (restricted) panes are always drafts, even with `--ready`. A planning
    agent can fill the queue, but it can't start anything, nor widen what
    runs once you do: from an agent's pane (sandboxed, a task's worker or
@@ -87,6 +88,139 @@ All four ways end up as the same file. Every new item is a **draft**, except
 4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
    and becomes a draft if it has no `state`.
+
+## Which queue
+
+Each repository has one queue, in its main checkout's `.cortland/queue/`.
+`cortland-ctl queue …` uses the repository its folder is in, and a git
+worktree's is its main checkout's, so a pane in any worktree adds to (and
+proposes into) the same queue as the main checkout. `--repo <path>`
+(anywhere after `queue`) names the repository instead; it gives an agent no
+reach it didn't have, since `cd <path>` does the same.
+
+A pane outside any repository gets an error naming the folder it tried:
+"No queue for this pane: its folder, ~/notes, isn't in a git repository (nor
+a worktree of one). Ask the person which repository's queue it goes in, then
+run the command again with --repo <that repository>". The skill tells the
+agent to do just that: ask, then `--repo`.
+
+A sandboxed pane is pinned to its own repository, as before: `--repo`
+naming any other is refused ("A sandboxed pane can only use its own
+repository's queue (…), not …"), never followed. Its repository is found
+without running git, and without trusting a pointer the sandbox can write:
+a worktree reaches its main checkout's queue only when the main checkout,
+outside the sandbox, confirms the link (its `.git/worktrees/<name>/gitdir`
+names the worktree's `.git`). A `.git` file the sandbox rewrote to point at
+another repository, or a `.git` link, gets "No queue for this sandboxed
+pane: …", and the agent tells the person.
+
+## "Add it to my queue"
+
+The usual way in. Something worth doing comes up while talking to an agent,
+in any pane, and the person says "add it to my queue" (or "queue this"). The
+cortland-queue skill gives the agent a short path, short because the
+discussion already answered most of the planning questions:
+
+1. it drafts from the conversation: title, spec, done when, one item or a
+   few phases;
+2. it asks only what the discussion didn't settle, usually one to three
+   quick questions, each with its proposed answer (start from main or on top
+   of q…? check each step, agent signs off, or overnight? these workers and
+   reviewer, OK?), none if nothing is open;
+3. it runs `queue propose` and points the person at the preview in the
+   queue panel, where they choose workers, reviewer and how hands-off, then
+   Add.
+
+The skill asks in plain text, with no tool-specific forms, so it reads the
+same in Claude, Codex, Antigravity and Pi panes; Cortland installs it for
+each of them with its integration (Preferences > Agents). An agent without
+the integration has no skill: the queue panel names such agents under its
+"ask an agent in any pane" line, with an Install button.
+
+## Plan work with an agent
+
+The empty queue panel's primary action is **Plan work with an agent** (+ Add
+item stays, below it). It opens a new tab with an agent in the queue's
+repository: `[queue] worker`'s command (claude when unset), the same default
+a queue item without `worker:` runs and the preview's "default" choice. Its
+first prompt is a short brief (`queue::planBrief`): plan work for this
+repository's queue with the cortland-queue skill, start by asking what the
+person wants done, then read the code and `queue propose`.
+
+The skill makes planning agent-led, not a form. The agent reads the code and
+proposes; it asks only what's the person's, each with a line on why it
+matters, and its own proposed answer:
+
+- the goal, and what "done" looks like;
+- one change or several steps (it proposes the split and says why);
+- where it starts: main, or on top of unfinished work (`after:`);
+- how hands-off: check each step, agent signs off, or overnight (below);
+- which models, with a recommendation and its trade-off.
+
+A small request gets one proposed item and "Add it?", not an interview. The
+first time it uses item, stack, phase or track with the person it explains
+the word in a line; the panel shows the same lines on hover (the Tracks
+heading, Loose items, a track's phase count, the preview's header and phase
+headings). Planning always ends with `queue propose`, never `queue add`, and
+the agent tells the person the preview is waiting in the queue panel.
+
+## Proposed plans
+
+An agent's `queue add` puts drafts straight in, with the fields that are yours
+left out (above). A planning agent can instead **propose** the plan, so you see
+it whole and choose those fields before anything lands:
+
+```sh
+cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stack: true
+```
+
+- `propose` works from an agent's pane. It checks the plan as `queue add`
+  would (the same errors), then keeps it as a **proposal** in
+  `.cortland/queue/proposals/<id>.json` (ids are `p` plus four characters):
+  not an item, nothing runnable. It records the proposing pane and replies
+  with the proposal's id. A newer proposal from the same pane replaces its
+  older one, so an agent revising its plan just proposes again.
+- **The preview** sits at the top of the queue panel, above Needs you: the
+  plan's title and intro, its phases on a track (the tracks' own stations),
+  each phase's spec rendered and its done-when, and the worker and reviewer
+  each phase will get. Those are yours to set, so here they're one-click
+  choices: `[queue]`'s default, Claude's Opus and Sonnet, Codex and Neon (the
+  ones installed), and what the plan names, marked "✦ suggested by the
+  agent". What the agent wrote for `worker` and `review_by` is preselected
+  when it's one of those choices, nothing more: it takes effect only when you
+  click Add. A command that isn't one of them (say `sh -c … --model opus`) is
+  never preselected and is never shortened: its chip, its tooltip and the
+  track's line under each station show the whole command, so it can't pass
+  for one of Cortland's, and it runs only if you click it. Review mode and
+  sandbox (on unless you turn it off) are chosen there too.
+- **How hands-off**, one choice that sets several fields at once:
+  - *Check each step* (`check`): `review: suggest`, `after_mode: accept`.
+  - *Agent signs off, you review at the end* (`signoff`): `review: accept`,
+    `after_mode: accept`; you review the stack on its Stack ready card.
+  - *Overnight* (`overnight`): `review: accept`, `after_mode: checks`, and
+    every phase marked ready on Add; start the runner and come back.
+  The preselected one is `signoff` when `[queue] review = "accept"`, else
+  `check`. The review mode can still be changed after picking one.
+- **Add** turns the proposal into items exactly as `queue add` from the
+  proposing pane would (what an agent may not set stays out), then applies
+  your choices to every item. The proposing pane leads the stack (The lead)
+  while it's open; once it's closed, Add still works, with no lead. Items are
+  drafts unless the mode is overnight. The proposal goes, and the agent's
+  pane is told what was added.
+- **Change** types "The person wants changes: <what you wrote>" into the
+  proposing pane's input; the proposal stays until the agent proposes again.
+  It's disabled once that pane is closed.
+- **Discard** removes the proposal.
+
+From the terminal, the same as the panel's buttons: `cortland-ctl queue
+proposal add <p…> [--mode check|signoff|overnight] [--worker cmd] [--review-by
+cmd] [--review mode] [--after-mode accept|checks] [--unsandboxed]`, `queue
+proposal change <p…> [text]`, `queue proposal discard <p…>` (not from agent
+panes). Without `--worker` / `--review-by`, it takes the plan's suggestion
+when it's one of Cortland's choices (as the panel preselects it), else
+`[queue]`'s. A suggestion Cortland doesn't list is never taken unasked: that
+phase gets `[queue]`'s, and the command says which suggestion it left out. To
+run it anyway, name it with `--worker` / `--review-by`.
 
 ## Dependencies
 
@@ -543,6 +677,10 @@ questions; the reviewer checks the work.
 ```
 cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks]
                                                   [--worker CMD] [--ready] [--fix-of q…]
+cortland-ctl queue propose <plan> | --file plan.md   # a plan for you to preview and add (agents' panes too)
+cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worker CMD] [--review-by CMD]
+                                [--review R] [--after-mode accept|checks] [--unsandboxed]   (yours)
+cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--json]
 cortland-ctl queue show <id>
 cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
@@ -558,6 +696,8 @@ cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
 cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
+cortland-ctl queue … --repo <path>         # that repository's queue, not this folder's
+                                           # (a sandboxed pane: only its own)
 ```
 
 The protocol actions (`queue_add`, `queue_list`, …) go into `docs/protocol.md`
@@ -576,6 +716,8 @@ https://claude.ai/artifact/33Mqj3RX37fQ9bdjgnDym1 (Catppuccin colours, taken
 from the Omarchy theme). Build to that mock. It replaces the list layout
 sketched below where they differ.
 
+- **Proposed plans** above everything else: an agent's proposal as its
+  preview (Proposed plans), with Add, Change and Discard.
 - **Needs you** strip at the top: a ready stack's card first (Stack
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).
@@ -592,8 +734,10 @@ sketched below where they differ.
 - The same component in the sidebar at narrow width (tracks shrink to one
   line per stack) and full width as a pane.
 - **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
-  an empty queue shows one centred message with "+ Add item" and the other
-  ways in (ask Claude, drop a .md), and no runner control or counts. The
+  an empty queue shows one centred message with "Plan work with an agent"
+  (the primary action; Plan work with an agent), "+ Add item" under it, and
+  the other ways in (ask an agent in any pane, drop a .md), and no runner
+  control or counts. The
   runner, the counts and the Needs you and Tracks sections appear only once
   there's something in them. The sidebar's title bar is one row (QUEUE ·
   repo, and the icon that opens it full width); with items, one row holds

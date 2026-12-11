@@ -1,6 +1,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -771,6 +772,18 @@ private slots:
         QVERIFY(workerArgv(it, QString()).isEmpty());
     }
 
+    // "Plan work with an agent": the default worker with the brief as its
+    // first prompt, claude when none is set; the brief names the skill and
+    // propose, never add.
+    void planAgentArgv_workerThenBrief() {
+        QCOMPARE(planAgentArgv(QString()), (QStringList{QStringLiteral("claude"), planBrief()}));
+        QCOMPARE(planAgentArgv(QStringLiteral("codex -m \"gpt 5\"")),
+                 (QStringList{QStringLiteral("codex"), QStringLiteral("-m"), QStringLiteral("gpt 5"), planBrief()}));
+        QVERIFY(planBrief().contains(QStringLiteral("cortland-queue skill")));
+        QVERIFY(planBrief().contains(QStringLiteral("queue propose")));
+        QVERIFY(planBrief().contains(QStringLiteral("not queue add")));
+    }
+
     void taskRequest_specThenHandoff() {
         Item it = make(QStringLiteral("q2222"), State::Ready, {QStringLiteral("q1111")});
         it.title = QStringLiteral("Phase two");
@@ -1357,11 +1370,104 @@ private slots:
     }
 
     void agentMay_onlyDraftsAndReads() {
-        for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
+        for (const char* a : {"queue_add", "queue_propose", "queue_list", "queue_show", "queue_status"})
+            QVERIFY(agentMay(QLatin1String(a)));
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
-                              "queue_escalate", "queue_overrule"})
+                              "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
+                              "queue_proposal_discard"})
             QVERIFY(!agentMay(QLatin1String(a)));
+    }
+
+    // Proposed plans: kept beside the items, never one of them.
+    void proposal_savedLoadedRemoved() {
+        QTemporaryDir dir;
+        Proposal p;
+        p.id = newProposalId([](const QString&) { return false; });
+        QVERIFY(isProposalId(p.id));
+        QVERIFY(!isProposalId(QStringLiteral("q7k2m")));
+        p.pane = QStringLiteral("pane-1");
+        p.text = QStringLiteral("Do it.\n");
+        p.created = QStringLiteral("2026-12-11T10:00:00.000Z");
+        QVERIFY(saveProposal(dir.path(), p));
+        QVERIFY(proposalPath(dir.path(), p.id).endsWith(QStringLiteral("/proposals/") + p.id + QStringLiteral(".json")));
+        Proposal older = p;
+        older.id = QStringLiteral("paaaa");
+        older.created = QStringLiteral("2026-12-11T09:00:00.000Z");
+        older.restricted = true;
+        QVERIFY(saveProposal(dir.path(), older));
+        const QList<Proposal> all = loadProposals(dir.path());
+        QCOMPARE(all.size(), 2);
+        QCOMPARE(all.first().id, QStringLiteral("paaaa"));  // oldest first
+        QVERIFY(all.first().restricted);
+        QCOMPARE(all.last().pane, QStringLiteral("pane-1"));
+        QCOMPARE(all.last().text, QStringLiteral("Do it.\n"));
+        QVERIFY(loadItems(dir.path()).isEmpty());  // not items
+        QVERIFY(removeProposal(dir.path(), QStringLiteral("paaaa")));
+        QVERIFY(!loadProposal(dir.path(), QStringLiteral("paaaa")));
+        QCOMPARE(loadProposals(dir.path()).size(), 1);
+    }
+
+    void proposal_previewOfAStack() {
+        Proposal p;
+        p.id = QStringLiteral("pbbbb");
+        p.pane = QStringLiteral("pane-1");
+        p.text = QStringLiteral("---\ntitle: Search sort\nstack: true\nworker: claude --model opus\n"
+                                "review_by: codex\nsandbox: false\n---\nWhy: results jump around.\n"
+                                "## Phase 1: query\nSort in the query.\n"
+                                "## Phase 2: UI\nworker: claude --model sonnet\ndone_when: The control sorts.\nA control.\n");
+        QString why;
+        const auto v = proposalPreview(p, &why);
+        QVERIFY2(v, qPrintable(why));
+        QCOMPARE((*v)["title"].toString(), QStringLiteral("Search sort"));
+        QVERIFY((*v)["stack"].toBool());
+        QCOMPARE((*v)["pane"].toString(), QStringLiteral("pane-1"));
+        QVERIFY((*v)["intro"].toString().contains(QStringLiteral("results jump around")));
+        const QJsonArray phases = (*v)["phases"].toArray();
+        QCOMPARE(phases.size(), 2);
+        const QJsonObject one = phases[0].toObject(), two = phases[1].toObject();
+        QCOMPARE(one["label"].toString(), QStringLiteral("1 · Phase 1: query"));
+        QVERIFY(one["body"].toString().contains(QStringLiteral("Sort in the query.")));
+        QCOMPARE(one["done_when"].toString(), QStringLiteral("verify"));
+        // What the agent wrote for the person's fields is only a suggestion.
+        QCOMPARE(one["suggested"].toObject()["worker"].toString(), QStringLiteral("claude --model opus"));
+        QCOMPARE(one["suggested"].toObject()["review_by"].toString(), QStringLiteral("codex"));
+        QCOMPARE(one["suggested"].toObject()["sandbox"].toBool(true), false);
+        QCOMPARE(two["suggested"].toObject()["worker"].toString(), QStringLiteral("claude --model sonnet"));
+        QCOMPARE(two["done_when"].toString(), QStringLiteral("The control sorts."));
+        QCOMPARE(two["body"].toString().trimmed(), QStringLiteral("A control."));
+    }
+
+    void proposal_previewOfOneItemAndABadPlan() {
+        Proposal p;
+        p.id = QStringLiteral("pcccc");
+        p.text = QStringLiteral("Sort search results by updated_at.\nTouch src/search only.\n");
+        auto v = proposalPreview(p);
+        QVERIFY(v);
+        QVERIFY(!(*v)["stack"].toBool());
+        QCOMPARE((*v)["title"].toString(), QStringLiteral("Sort search results by updated_at."));
+        QCOMPARE((*v)["phases"].toArray().size(), 1);
+        QVERIFY((*v)["phases"].toArray()[0].toObject()["suggested"].toObject().isEmpty());
+        p.text = QStringLiteral("---\ntitle: X\nstack: true\n---\nno sections\n");
+        QString why;
+        QVERIFY(!proposalPreview(p, &why));
+        QVERIFY(why.contains(QStringLiteral("## ")));
+    }
+
+    void handsOff_modes() {
+        const auto check = handsOffMode(QStringLiteral("check"));
+        QVERIFY(check && check->review == ReviewMode::Suggest && check->afterMode == AfterMode::Accept && !check->ready);
+        const auto signoff = handsOffMode(QStringLiteral("signoff"));
+        QVERIFY(signoff && signoff->review == ReviewMode::Accept && signoff->afterMode == AfterMode::Accept && !signoff->ready);
+        const auto night = handsOffMode(QStringLiteral("Overnight"));
+        QVERIFY(night && night->review == ReviewMode::Accept && night->afterMode == AfterMode::Checks && night->ready);
+        QVERIFY(!handsOffMode(QStringLiteral("yolo")));
+        QCOMPARE(handsOffJson().size(), 3);
+        QCOMPARE(defaultHandsOff(QStringLiteral("accept")), QStringLiteral("signoff"));
+        QCOMPARE(defaultHandsOff(QString()), QStringLiteral("check"));
+        QCOMPARE(agentChoices([](const QString& p) { return p == QLatin1String("claude"); }),
+                 (QStringList{QStringLiteral("claude --model opus"), QStringLiteral("claude --model sonnet")}));
+        QCOMPARE(agentChoices().size(), 4);
     }
 
     void loadItemAndStack_andReportPath() {
@@ -1964,6 +2070,80 @@ private slots:
                  QStringLiteral("https://github.com/o/r/compare/main...x?expand=1"));
         QVERIFY(compareUrl("git@github.com:o/r.git", "main", "x").isEmpty());
         QVERIFY(compareUrl("https://github.com/o/r", "", "x").isEmpty());
+    }
+
+    // A sandboxed pane's queue (docs/queue.md, "Which queue"): a worktree
+    // reaches its main checkout's only when the main checkout confirms the
+    // link; a .git the sandbox could have written or pointed elsewhere
+    // reaches no other repository.
+    void sandboxedRoot_onlyWhatTheMainCheckoutConfirms() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString base = QFileInfo(tmp.path()).canonicalFilePath();
+        auto git = [](const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("user.name=t"),
+                                                       QStringLiteral("-c"), QStringLiteral("user.email=t@t")} + args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        auto write = [](const QString& path, const QByteArray& text) {
+            QDir().mkpath(QFileInfo(path).absolutePath());
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(text) == text.size();
+        };
+        auto repo = [&](const QString& name) {
+            const QString d = base + QLatin1Char('/') + name;
+            QDir().mkpath(d);
+            git(d, {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")});
+            git(d, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
+                    QStringLiteral("x")});
+            return d;
+        };
+        const QString mine = repo(QStringLiteral("mine")), other = repo(QStringLiteral("other"));
+        const QString wt = base + QStringLiteral("/mine.worktrees/work");
+        QVERIFY(git(mine, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                           QStringLiteral("work"), wt}));
+        const QString otherWt = base + QStringLiteral("/other.worktrees/theirs");
+        QVERIFY(git(other, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                            QStringLiteral("theirs"), otherWt}));
+        QString why;
+
+        // The main checkout, a folder in it, and a real worktree: the main checkout's.
+        QCOMPARE(queue::sandboxedRoot(mine, &why), mine);
+        QVERIFY(QDir().mkpath(mine + QStringLiteral("/src")));
+        QCOMPARE(queue::sandboxedRoot(mine + QStringLiteral("/src"), &why), mine);
+        QCOMPARE(queue::sandboxedRoot(wt, &why), mine);
+
+        // Not in a repository.
+        QVERIFY(QDir().mkpath(base + QStringLiteral("/plain")));
+        QVERIFY(queue::sandboxedRoot(base + QStringLiteral("/plain"), &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("isn't in a git repository")), qPrintable(why));
+
+        // A sandbox whose .git file the agent rewrote to point at the other
+        // repository's worktree admin folder: that one names its own worktree.
+        const QString fake = base + QStringLiteral("/fake");
+        QVERIFY(write(fake + QStringLiteral("/.git"), "gitdir: " + other.toUtf8() + "/.git/worktrees/theirs\n"));
+        QVERIFY(queue::sandboxedRoot(fake, &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("isn't confirmed")), qPrintable(why));
+        // …or at the other repository's .git itself.
+        QVERIFY(write(fake + QStringLiteral("/.git"), "gitdir: " + other.toUtf8() + "/.git\n"));
+        QVERIFY(queue::sandboxedRoot(fake, &why).isEmpty());
+        // The worker's own worktree, its .git file rewritten the same way.
+        QVERIFY(write(wt + QStringLiteral("/.git"), "gitdir: " + other.toUtf8() + "/.git/worktrees/theirs\n"));
+        QVERIFY(queue::sandboxedRoot(wt, &why).isEmpty());
+        // A whole fake main checkout planted inside the sandbox, naming it back.
+        const QString planted = fake + QStringLiteral("/p/.git/worktrees/n");
+        QVERIFY(write(planted + QStringLiteral("/gitdir"), fake.toUtf8() + "/.git\n"));
+        QVERIFY(QDir().mkpath(fake + QStringLiteral("/p/.git")));
+        QVERIFY(write(fake + QStringLiteral("/.git"), "gitdir: " + planted.toUtf8() + "\n"));
+        QVERIFY(queue::sandboxedRoot(fake, &why).isEmpty());
+        // A .git link to the other repository's.
+        const QString linked = base + QStringLiteral("/linked");
+        QVERIFY(QDir().mkpath(linked));
+        QVERIFY(QFile::link(other + QStringLiteral("/.git"), linked + QStringLiteral("/.git")));
+        QVERIFY(queue::sandboxedRoot(linked, &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("link")), qPrintable(why));
     }
 };
 
