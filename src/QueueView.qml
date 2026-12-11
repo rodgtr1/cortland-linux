@@ -1949,6 +1949,47 @@ Rectangle {
                 color: view.cSub
                 font.pixelSize: view.px(12)
             }
+            // An agent here without Cortland's integration has no queue skill
+            // (agentinstaller.cpp installs cortland-queue with it): asked to
+            // queue something, it wouldn't know how. Say so, and offer the install.
+            Column {
+                id: noSkill
+                objectName: "queueNoSkill"
+                readonly property var missing: {
+                    if (typeof agentInstaller === "undefined" || !agentInstaller) return []
+                    const out = []
+                    for (const a of agentInstaller.agents)
+                        if (a.detected && !a.installed) out.push(a)
+                    return out
+                }
+                width: parent.width
+                spacing: view.px(6)
+                visible: missing.length > 0
+                Text {
+                    width: parent.width
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Cortland's integration isn't installed for %1: asked to queue something there, it won't know how.")
+                            .arg(noSkill.missing.map(a => a.name).join(", "))
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
+                }
+                Repeater {
+                    model: noSkill.missing
+                    QueueButton {
+                        required property var modelData
+                        objectName: "queueInstall_" + modelData.id
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        qv: view
+                        size: 26
+                        text: qsTr("Install for %1").arg(modelData.name)
+                        onClicked: agentInstaller.install(modelData.id)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Adds Cortland's hooks and skills to %1, as Preferences > Agents does. Agents already open pick them up when restarted.").arg(modelData.name)
+                    }
+                }
+            }
             Text {  // what went wrong, if something did
                 width: parent.width
                 visible: text.length > 0

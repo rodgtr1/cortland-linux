@@ -2231,10 +2231,24 @@ Markdown file per item in `<repo>/.cortland/queue/<id>.md`, that `cortlandd`
 runs one task each. Every action fails with `"The queue is experimental and
 off: set [queue] enabled = true in config.toml"` unless that is set.
 
-**Which repository.** `cwd` (an absolute directory; `cortland-ctl` sends its
-own) names it, else the calling pane's directory; from the sandbox socket it
-is always the caller's workspace. A worktree's queue is its main checkout's,
-so `cwd` may be inside any worktree.
+**Which repository.** `repo` (an absolute directory; `cortland-ctl queue …
+--repo`) names it, else `cwd` (an absolute directory; `cortland-ctl` sends its
+own), else the calling pane's directory. A worktree's queue is its main
+checkout's (`git rev-parse --git-common-dir`), so either may be inside any
+worktree. Outside any repository the error names the folder: from a pane,
+`"No queue for this pane: its folder, <dir>, isn't in a git repository …
+--repo <that repository>"`; with `repo`, `"No queue: --repo <dir> isn't in a
+git repository …"`; `repo` that isn't a folder, `"--repo <dir> isn't a
+folder"`. From the sandbox socket it is always the caller's workspace's
+repository, found without running git (`queue::sandboxedRoot`): the workspace
+itself when its `.git` is a folder; when it's a worktree, its main checkout's
+only if that checkout's `.git/worktrees/<name>/gitdir`, outside the
+workspace, names the workspace's `.git` back; anything else (a `.git` link
+from inside the workspace, a `.git` file the main checkout doesn't confirm)
+fails with `"No queue for this sandboxed pane: <why> …"`. A `repo` there
+other than that repository or a folder in the workspace fails with `"A
+sandboxed pane can only use its own repository's queue (<root>), not
+<repo>"`; it is never followed.
 
 **Who may do what.** From an agent's pane (the sandbox socket, a sandboxed
 pane, any task's worker, or a pane running an agent) only `queue_add`,

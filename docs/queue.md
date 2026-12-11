@@ -89,6 +89,54 @@ All four ways end up as the same file. Every new item is a **draft**, except
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
    and becomes a draft if it has no `state`.
 
+## Which queue
+
+Each repository has one queue, in its main checkout's `.cortland/queue/`.
+`cortland-ctl queue …` uses the repository its folder is in, and a git
+worktree's is its main checkout's, so a pane in any worktree adds to (and
+proposes into) the same queue as the main checkout. `--repo <path>`
+(anywhere after `queue`) names the repository instead; it gives an agent no
+reach it didn't have, since `cd <path>` does the same.
+
+A pane outside any repository gets an error naming the folder it tried:
+"No queue for this pane: its folder, ~/notes, isn't in a git repository (nor
+a worktree of one). Ask the person which repository's queue it goes in, then
+run the command again with --repo <that repository>". The skill tells the
+agent to do just that: ask, then `--repo`.
+
+A sandboxed pane is pinned to its own repository, as before: `--repo`
+naming any other is refused ("A sandboxed pane can only use its own
+repository's queue (…), not …"), never followed. Its repository is found
+without running git, and without trusting a pointer the sandbox can write:
+a worktree reaches its main checkout's queue only when the main checkout,
+outside the sandbox, confirms the link (its `.git/worktrees/<name>/gitdir`
+names the worktree's `.git`). A `.git` file the sandbox rewrote to point at
+another repository, or a `.git` link, gets "No queue for this sandboxed
+pane: …", and the agent tells the person.
+
+## "Add it to my queue"
+
+The usual way in. Something worth doing comes up while talking to an agent,
+in any pane, and the person says "add it to my queue" (or "queue this"). The
+cortland-queue skill gives the agent a short path, short because the
+discussion already answered most of the planning questions:
+
+1. it drafts from the conversation: title, spec, done when, one item or a
+   few phases;
+2. it asks only what the discussion didn't settle, usually one to three
+   quick questions, each with its proposed answer (start from main or on top
+   of q…? check each step, agent signs off, or overnight? these workers and
+   reviewer, OK?), none if nothing is open;
+3. it runs `queue propose` and points the person at the preview in the
+   queue panel, where they choose workers, reviewer and how hands-off, then
+   Add.
+
+The skill asks in plain text, with no tool-specific forms, so it reads the
+same in Claude, Codex, Antigravity and Pi panes; Cortland installs it for
+each of them with its integration (Preferences > Agents). An agent without
+the integration has no skill: the queue panel names such agents under its
+"ask an agent in any pane" line, with an Install button.
+
 ## Plan work with an agent
 
 The empty queue panel's primary action is **Plan work with an agent** (+ Add
@@ -641,6 +689,8 @@ cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
 cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
+cortland-ctl queue … --repo <path>         # that repository's queue, not this folder's
+                                           # (a sandboxed pane: only its own)
 ```
 
 The protocol actions (`queue_add`, `queue_list`, …) go into `docs/protocol.md`

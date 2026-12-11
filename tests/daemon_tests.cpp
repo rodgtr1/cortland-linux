@@ -5969,6 +5969,100 @@ private slots:
         QCOMPARE(kept.sandboxAllow, QStringList{allowed});
     }
 
+    // Which queue a pane reaches (docs/queue.md, "Which queue"). A pane in a
+    // worktree adds to its main checkout's; one in a folder outside any
+    // repository gets an error naming that folder and --repo, and --repo
+    // then reaches the queue. A sandboxed pane only ever reaches its own:
+    // its worktree's main checkout's when the main checkout confirms the
+    // link, and never another repository, whether named with --repo or by a
+    // .git file it rewrote.
+    void queueFromAnyPaneReachesTheRightQueue() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString d = QFileInfo(r.q.rig.dir.path()).canonicalFilePath();
+        const QString wt = d + QStringLiteral("/repo.worktrees/side");
+        r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                     QStringLiteral("side"), wt});
+        QVERIFY(QFileInfo(wt).isDir());
+        const QString plain = d + QStringLiteral("/plain");
+        QVERIFY(QDir().mkpath(plain));
+        // Another repository, with a worktree of its own.
+        const QString other = d + QStringLiteral("/other");
+        QVERIFY(QDir().mkpath(other));
+        auto gitIn = [](const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(gitIn(other, {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(gitIn(other, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"),
+                              QStringLiteral("-m"), QStringLiteral("x")}));
+        QVERIFY(gitIn(other, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                              QStringLiteral("theirs"), d + QStringLiteral("/other.worktrees/theirs")}));
+        const QString otherQueue = queue::queueDir(other);
+        auto titles = [&](const QString& qdir) {
+            QStringList out;
+            for (const queue::Item& it : queue::loadItems(qdir)) out << it.title;
+            out.sort();
+            return out;
+        };
+
+        // Unsandboxed panes: from the worktree, from a plain folder (refused,
+        // then with --repo), and naming the worktree with --repo.
+        r.pane(QStringLiteral("cd %1 && \"$CTL\" queue add --title 'From the worktree' 'Do it.' >%2/wt.out 2>&1; "
+                              "cd %3 && \"$CTL\" queue add --title 'From a plain folder' 'Do it.' >%2/plain.out 2>&1; "
+                              "\"$CTL\" queue add --repo %4 --title 'Named the repository' 'Do it.' >%2/repo.out 2>&1; "
+                              "\"$CTL\" queue --repo %1 add --title 'Named the worktree' 'Do it.' >%2/repowt.out 2>&1; "
+                              "touch %2/plain.done; exec sleep 60")
+                   .arg(wt, d, plain, r.q.root));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(d + QStringLiteral("/plain.done")), 15000);
+        const QByteArray refused = r.q.rig.read(QStringLiteral("plain.out"));
+        QVERIFY2(refused.contains("No queue for this pane") && refused.contains(plain.toUtf8()) && refused.contains("--repo"),
+                 refused.constData());
+        QCOMPARE(titles(r.q.qdir), (QStringList{QStringLiteral("From the worktree"), QStringLiteral("Named the repository"),
+                                                QStringLiteral("Named the worktree")}));
+        QVERIFY(!QFileInfo::exists(queue::queueDir(wt)));
+
+        // Sandboxed panes, through the sandbox's socket.
+        auto sandboxed = [&](const QString& ws, const QString& name, const QString& extra) {
+            const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            const QString script = QStringLiteral("CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" queue add %3 --title '%2' "
+                                                  "'Do it.' >'%1/%2.out' 2>&1; touch '%1/%2.done'; exec sleep 60")
+                                       .arg(d, name, extra);
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), pane},
+                                              {QStringLiteral("cwd"), ws},
+                                              {QStringLiteral("argv"), QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}},
+                                              {QStringLiteral("sandbox"), true},
+                                              {QStringLiteral("sandboxRoot"), ws}});
+            if (!pty->start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, ws,
+                            r.env() + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + pane}, 80, 24, 0, 0))
+                return QByteArray("did not start");
+            r.panes.push_back(std::move(pty));
+            if (!QTest::qWaitFor([&] { return QFileInfo::exists(d + QLatin1Char('/') + name + QStringLiteral(".done")); },
+                                 15000))
+                return QByteArray("timed out");
+            return r.q.rig.read(name + QStringLiteral(".out"));
+        };
+        // Its worktree: the main checkout's queue.
+        QVERIFY(sandboxed(wt, QStringLiteral("Sandboxed worktree"), {}).contains("\"id\""));
+        QVERIFY(titles(r.q.qdir).contains(QStringLiteral("Sandboxed worktree")));
+        // --repo naming another repository: refused, nothing there.
+        const QByteArray named = sandboxed(wt, QStringLiteral("Sandboxed names other"), QStringLiteral("--repo ") + other);
+        QVERIFY2(named.contains("only use its own repository's queue"), named.constData());
+        // Its .git file pointed at the other repository's worktree: not routed there.
+        r.q.rig.write(QStringLiteral("repo.worktrees/side/.git"),
+                      "gitdir: " + other.toUtf8() + "/.git/worktrees/theirs\n");
+        const QByteArray planted = sandboxed(wt, QStringLiteral("Sandboxed planted"), {});
+        QVERIFY2(planted.contains("isn't confirmed"), planted.constData());
+        QVERIFY2(!QFileInfo::exists(otherQueue), qPrintable(titles(otherQueue).join(',')));
+        QVERIFY(!titles(r.q.qdir).contains(QStringLiteral("Sandboxed planted")));
+        DaemonPty::killAllSessions(r.q.rig.sock);
+    }
+
     // An agent proposes a plan (docs/queue.md, "Proposed plans"): nothing is
     // added; the panel's queue_list carries its preview; a newer one from the
     // same pane replaces it; Change reaches the pane; Add, as you, makes the

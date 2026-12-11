@@ -593,4 +593,13 @@ QStringList agentChoices(const Installed& installed = {});
 // queue_escalate its lead's; cortlandd checks those.)
 bool agentMay(const QString& action);
 
+// The queue a sandboxed pane reaches (docs/queue.md, "Which queue"), from
+// its sandbox root `workspace` and without running git: everything inside
+// the workspace is the sandbox's to write, so a pointer found there (a
+// worktree's .git file) counts only when the main checkout, outside the
+// sandbox, confirms it: its .git/worktrees/<name>/gitdir names this
+// workspace's .git. The repository the workspace is in (its main checkout's
+// root, canonical), or empty with `why` set.
+QString sandboxedRoot(const QString& workspace, QString* why = nullptr);
+
 }  // namespace queue

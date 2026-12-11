@@ -19,6 +19,43 @@ From an agent's pane you can **propose and read** (`propose`, `list`, `show`, `s
 and a queue worker or reviewer can add fix items (`add --fix-of`). Adding a plan, marking
 ready, starting the runner, accepting and sending back are the person's.
 
+## Which queue
+
+Each repository has one queue, in its main checkout. `cortland-ctl queue …` uses the
+repository your shell's folder is in; from a git worktree of a repository, that's the
+main checkout's queue, the same one every worktree shares.
+
+If it fails with "No queue for this pane" (the folder isn't in a git repository), don't
+guess and don't `cd` around looking: ask the person which repository the work is for,
+then run the same command again with `--repo <that repository's folder>`. In a
+sandboxed pane the queue is always your own workspace's repository: `--repo` can't name
+another, and if it fails there, tell the person; don't work around it.
+
+## "Add it to my queue": the short path
+
+When the person says "add it to my queue", "queue this", "put that in the queue" or the
+like in the middle of a conversation, the work is usually already discussed. Don't start
+the full planning interview below. Three steps:
+
+1. **Draft it from the conversation.** Title, spec, done when, and one item or a few
+   phases, written as in "Writing the spec" below. Read whatever code you need to make
+   the spec stand on its own; the worker won't see this conversation.
+2. **Ask only what the conversation didn't settle**, in one short message, each
+   question with your proposed answer so the person can reply "yes" or fix one. Usually
+   one to three of these, and none if nothing is open:
+   - Start from main, or on top of unfinished q7k2m, which this needs?
+   - Check each step yourself, have an agent sign off, or run it overnight?
+   - Workers and reviewer: <your suggestion>, OK?
+
+   Ask in plain text: no forms or tool pop-ups, so it reads the same in any agent.
+   Nothing open: skip straight to step 3 and say what you assumed in a line.
+3. **Run `cortland-ctl queue propose`** with the draft, then tell the person: "It's
+   in your queue panel as a preview (the Queue icon in the sidebar): choose the worker,
+   reviewer and how hands-off, then Add." Nothing is queued until they click Add.
+
+Planning from scratch (the person doesn't know yet what the work is, or opened you from
+the queue panel) is the longer path below.
+
 ## Planning work with the person
 
 You're here because the person asked to queue something, said "add it to my queue", or

@@ -407,8 +407,12 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
                                          "plans and reads (add, propose, list, show, status)")));
         return;
     }
-    // Which repository: a sandboxed pane's own; otherwise the request's
-    // directory, else the caller's.
+    // Which repository (docs/queue.md, "Which queue"): a sandboxed pane's
+    // own, whatever it names; otherwise the one it names (--repo), else the
+    // request's directory, else the caller's. Any of them may be a worktree:
+    // mainRoot() takes it to its main checkout, whose queue every worktree
+    // shares.
+    const QString repo = r.value(QStringLiteral("repo")).toString();
     QString dir;
     if (restricted) {
         if (!callerSession || callerSession->sandboxRoot().isEmpty()) {
@@ -417,13 +421,17 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
         }
         dir = callerSession->sandboxRoot();
     } else {
-        dir = r.value(QStringLiteral("cwd")).toString();
+        dir = !repo.isEmpty() ? repo : r.value(QStringLiteral("cwd")).toString();
         if (dir.isEmpty() && callerSession) dir = callerSession->currentCwd();
         // The panel names the focused pane: a queue worker's is its queue's,
         // even once Accept has removed the worktree it sits in.
         if (const taskboard::Task* t = taskOfWorkerConst(r.value(QStringLiteral("pane_id")).toString());
             t && isQueueLead(t->leadPane))
             dir = queueRootOf(t->leadPane);
+    }
+    if (!restricted && !repo.isEmpty() && (!repo.startsWith(QLatin1Char('/')) || !QFileInfo(repo).isDir())) {
+        conn->reply(qFail(QStringLiteral("--repo %1 isn't a folder").arg(repo)));
+        return;
     }
     if (!dir.startsWith(QLatin1Char('/')) || !QFileInfo(dir).isDir()) {
         conn->reply(qFail(QStringLiteral("Invalid arguments for command: %1 (cwd: an absolute directory in the "
@@ -441,11 +449,46 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
         const taskboard::Task* t = taskOfWorkerConst(callerPane);
         if (!t || !isQueueLead(t->leadPane)) adder = callerPane;
     }
+    // A sandboxed pane: its own repository, found without git and without
+    // trusting a pointer the sandbox could have written (queue::sandboxedRoot).
+    // Naming another (--repo) is refused, never followed.
+    if (restricted) {
+        QString why;
+        const QString root = queue::sandboxedRoot(dir, &why);
+        if (root.isEmpty()) {
+            conn->reply(qFail(QStringLiteral("No queue for this sandboxed pane: %1. A sandboxed pane can only use its "
+                                             "own repository's queue; tell the person.")
+                                  .arg(why)));
+            return;
+        }
+        if (!repo.isEmpty()) {
+            const QString named = QFileInfo(repo).canonicalFilePath();
+            const QString ws = QFileInfo(dir).canonicalFilePath();
+            if (named.isEmpty() || (named != root && named != ws && !named.startsWith(ws + QLatin1Char('/')))) {
+                conn->reply(qFail(QStringLiteral("A sandboxed pane can only use its own repository's queue (%1), "
+                                                 "not %2")
+                                      .arg(root, repo)));
+                return;
+            }
+        }
+        return queueAction(conn, action, r, root, agent, adder, restricted);
+    }
     QPointer<IpcConnection> c(conn);
-    inBackground(this, [dir] { return mainRoot(dir); }, [this, c, action, r, agent, dir, adder, restricted](const QString& root) {
+    const bool fromPane = !callerPane.isEmpty();
+    inBackground(this, [dir] { return mainRoot(dir); },
+                 [this, c, action, r, agent, dir, adder, restricted, repo, fromPane](const QString& root) {
         if (!c || c->closed()) return;
         if (root.isEmpty()) {
-            c->reply(qFail(QStringLiteral("Not in a git repository: %1").arg(dir)));
+            if (!repo.isEmpty())
+                c->reply(qFail(QStringLiteral("No queue: --repo %1 isn't in a git repository (nor a worktree of one)")
+                                   .arg(dir)));
+            else if (fromPane)
+                c->reply(qFail(QStringLiteral("No queue for this pane: its folder, %1, isn't in a git repository (nor "
+                                              "a worktree of one). Ask the person which repository's queue it goes "
+                                              "in, then run the command again with --repo <that repository>")
+                                   .arg(dir)));
+            else
+                c->reply(qFail(QStringLiteral("Not in a git repository: %1").arg(dir)));
             return;
         }
         queueAction(c, action, r, root, agent, adder, restricted);

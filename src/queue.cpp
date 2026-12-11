@@ -2188,3 +2188,55 @@ bool agentMay(const QString& action) {
 }
 
 }  // namespace queue
+
+namespace queue {
+
+QString sandboxedRoot(const QString& workspace, QString* why) {
+    auto fail = [why](const QString& e) {
+        if (why) *why = e;
+        return QString();
+    };
+    const QString ws = QFileInfo(workspace).canonicalFilePath();
+    if (ws.isEmpty()) return fail(QStringLiteral("its workspace, %1, isn't there").arg(workspace));
+    // Inside the workspace: the sandbox's to write.
+    auto inside = [&ws](const QString& path) {
+        return path.isEmpty() || path == ws || path.startsWith(ws + QLatin1Char('/'));
+    };
+    // The nearest folder with a .git, from the workspace up.
+    QString dir = ws;
+    while (!QFileInfo::exists(dir + QStringLiteral("/.git"))) {
+        const QString up = QFileInfo(dir).absolutePath();
+        if (up == dir) return fail(QStringLiteral("its workspace, %1, isn't in a git repository").arg(ws));
+        dir = up;
+    }
+    const QFileInfo dotGit(dir + QStringLiteral("/.git"));
+    if (dotGit.isSymLink() && inside(dir))
+        return fail(QStringLiteral("%1/.git is a link, which the sandbox could have pointed anywhere").arg(dir));
+    if (dotGit.isDir()) return dir;
+    // A worktree: its .git file names its admin folder in the main checkout.
+    QFile f(dotGit.filePath());
+    if (!f.open(QIODevice::ReadOnly)) return fail(QStringLiteral("%1 can't be read").arg(dotGit.filePath()));
+    const QString line = QString::fromUtf8(f.read(4096)).section(QLatin1Char('\n'), 0, 0).trimmed();
+    if (!line.startsWith(QLatin1String("gitdir:")))
+        return fail(QStringLiteral("%1 isn't a git worktree's .git file").arg(dotGit.filePath()));
+    const QString admin = QFileInfo(QDir(dir).absoluteFilePath(line.mid(7).trimmed())).canonicalFilePath();
+    const QString worktrees = QFileInfo(admin).absolutePath();
+    const QString gitDir = QFileInfo(worktrees).absolutePath();
+    const QString main = QFileInfo(gitDir).absolutePath();
+    const QString unconfirmed =
+        QStringLiteral("its worktree's link to %1 isn't confirmed by that repository's main checkout")
+            .arg(line.mid(7).trimmed());
+    if (admin.isEmpty() || QFileInfo(worktrees).fileName() != QLatin1String("worktrees") ||
+        QFileInfo(gitDir).fileName() != QLatin1String(".git") || inside(admin) || inside(gitDir) || inside(main) ||
+        QFileInfo(main + QStringLiteral("/.git")).canonicalFilePath() != gitDir)
+        return fail(unconfirmed);
+    // The main checkout's record, out of the sandbox's reach, names this .git.
+    QFile back(admin + QStringLiteral("/gitdir"));
+    if (!back.open(QIODevice::ReadOnly)) return fail(unconfirmed);
+    const QString named = QString::fromUtf8(back.read(4096)).trimmed();
+    if (named.isEmpty() || QFileInfo(QDir(admin).absoluteFilePath(named)).canonicalFilePath() != dotGit.canonicalFilePath())
+        return fail(unconfirmed);
+    return QFileInfo(main).canonicalFilePath();
+}
+
+}  // namespace queue

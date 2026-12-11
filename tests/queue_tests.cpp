@@ -1,6 +1,7 @@
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
+#include <QProcess>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -2069,6 +2070,80 @@ private slots:
                  QStringLiteral("https://github.com/o/r/compare/main...x?expand=1"));
         QVERIFY(compareUrl("git@github.com:o/r.git", "main", "x").isEmpty());
         QVERIFY(compareUrl("https://github.com/o/r", "", "x").isEmpty());
+    }
+
+    // A sandboxed pane's queue (docs/queue.md, "Which queue"): a worktree
+    // reaches its main checkout's only when the main checkout confirms the
+    // link; a .git the sandbox could have written or pointed elsewhere
+    // reaches no other repository.
+    void sandboxedRoot_onlyWhatTheMainCheckoutConfirms() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString base = QFileInfo(tmp.path()).canonicalFilePath();
+        auto git = [](const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("user.name=t"),
+                                                       QStringLiteral("-c"), QStringLiteral("user.email=t@t")} + args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        auto write = [](const QString& path, const QByteArray& text) {
+            QDir().mkpath(QFileInfo(path).absolutePath());
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(text) == text.size();
+        };
+        auto repo = [&](const QString& name) {
+            const QString d = base + QLatin1Char('/') + name;
+            QDir().mkpath(d);
+            git(d, {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")});
+            git(d, {QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
+                    QStringLiteral("x")});
+            return d;
+        };
+        const QString mine = repo(QStringLiteral("mine")), other = repo(QStringLiteral("other"));
+        const QString wt = base + QStringLiteral("/mine.worktrees/work");
+        QVERIFY(git(mine, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                           QStringLiteral("work"), wt}));
+        const QString otherWt = base + QStringLiteral("/other.worktrees/theirs");
+        QVERIFY(git(other, {QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                            QStringLiteral("theirs"), otherWt}));
+        QString why;
+
+        // The main checkout, a folder in it, and a real worktree: the main checkout's.
+        QCOMPARE(queue::sandboxedRoot(mine, &why), mine);
+        QVERIFY(QDir().mkpath(mine + QStringLiteral("/src")));
+        QCOMPARE(queue::sandboxedRoot(mine + QStringLiteral("/src"), &why), mine);
+        QCOMPARE(queue::sandboxedRoot(wt, &why), mine);
+
+        // Not in a repository.
+        QVERIFY(QDir().mkpath(base + QStringLiteral("/plain")));
+        QVERIFY(queue::sandboxedRoot(base + QStringLiteral("/plain"), &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("isn't in a git repository")), qPrintable(why));
+
+        // A sandbox whose .git file the agent rewrote to point at the other
+        // repository's worktree admin folder: that one names its own worktree.
+        const QString fake = base + QStringLiteral("/fake");
+        QVERIFY(write(fake + QStringLiteral("/.git"), "gitdir: " + other.toUtf8() + "/.git/worktrees/theirs\n"));
+        QVERIFY(queue::sandboxedRoot(fake, &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("isn't confirmed")), qPrintable(why));
+        // …or at the other repository's .git itself.
+        QVERIFY(write(fake + QStringLiteral("/.git"), "gitdir: " + other.toUtf8() + "/.git\n"));
+        QVERIFY(queue::sandboxedRoot(fake, &why).isEmpty());
+        // The worker's own worktree, its .git file rewritten the same way.
+        QVERIFY(write(wt + QStringLiteral("/.git"), "gitdir: " + other.toUtf8() + "/.git/worktrees/theirs\n"));
+        QVERIFY(queue::sandboxedRoot(wt, &why).isEmpty());
+        // A whole fake main checkout planted inside the sandbox, naming it back.
+        const QString planted = fake + QStringLiteral("/p/.git/worktrees/n");
+        QVERIFY(write(planted + QStringLiteral("/gitdir"), fake.toUtf8() + "/.git\n"));
+        QVERIFY(QDir().mkpath(fake + QStringLiteral("/p/.git")));
+        QVERIFY(write(fake + QStringLiteral("/.git"), "gitdir: " + planted.toUtf8() + "\n"));
+        QVERIFY(queue::sandboxedRoot(fake, &why).isEmpty());
+        // A .git link to the other repository's.
+        const QString linked = base + QStringLiteral("/linked");
+        QVERIFY(QDir().mkpath(linked));
+        QVERIFY(QFile::link(other + QStringLiteral("/.git"), linked + QStringLiteral("/.git")));
+        QVERIFY(queue::sandboxedRoot(linked, &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("link")), qPrintable(why));
     }
 };
 

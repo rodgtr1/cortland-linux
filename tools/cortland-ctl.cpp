@@ -275,11 +275,19 @@ QJsonObject taskRequest(const QStringList& args) {
     throw CliError{"task requires a subcommand: new | spawn | status | note | accept | close | done"};
 }
 
-// cortland-ctl queue … (docs/queue.md): every request names the repository by
-// this shell's directory.
-QJsonObject queueRequest(const QStringList& args) {
-    const QString sub = args.value(0);
+// cortland-ctl queue … (docs/queue.md, "Which queue"): every request names the
+// repository by this shell's directory, or by --repo <path> (anywhere after
+// queue). A sandboxed pane's is always its own: cortlandd refuses another.
+QJsonObject queueRequest(QStringList args) {
     QJsonObject r{{"cwd", QDir::currentPath()}};
+    for (int i = 0; i < args.size(); ++i) {
+        if (args[i] != "--repo") continue;
+        if (i + 1 >= args.size() || args[i + 1].isEmpty()) throw CliError{"--repo requires the repository's folder"};
+        r["repo"] = QDir::cleanPath(QDir::current().absoluteFilePath(expandTilde(args[i + 1])));
+        args.remove(i, 2);
+        break;
+    }
+    const QString sub = args.value(0);
     auto needId = [&](const QString& what) {
         if (args.size() < 2 || args[1].startsWith("--")) throw CliError{"queue " + sub + " requires " + what};
         r["id"] = args[1];
@@ -736,6 +744,8 @@ QJsonObject makeRequest(const QStringList& args) {
   queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
   queue new               write a new spec from the template into the queue folder and print its
                           path; saved with changes, it becomes a draft
+  queue … --repo <path>   any queue command, for that repository's queue instead of this folder's
+                          (a worktree's is its main checkout's; a sandboxed pane only ever gets its own)
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
   pane list | current
   pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus]
