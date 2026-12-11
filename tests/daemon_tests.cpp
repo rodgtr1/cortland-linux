@@ -5097,6 +5097,7 @@ private slots:
         QVERIFY(r.value(QStringLiteral("exists")).toBool());
         QVERIFY(!r.value(QStringLiteral("merged")).toBool());
         QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(r.value(QStringLiteral("pushed")), QJsonValue(false));  // no origin at all yet
         QCOMPARE(r.value(QStringLiteral("behind")).toInt(), 0);
         QJsonArray phases = r.value(QStringLiteral("phases")).toArray();
         QCOMPARE(phases.size(), 2);
@@ -5138,9 +5139,13 @@ private slots:
         q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
         QJsonObject pr = ipc("queue_stack_pr", st.id);
         QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
-        QVERIFY2(pr.value(QStringLiteral("error")).toString().contains(QStringLiteral("push it first")),
-                 qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Push queue/qsrab-b first: git push -u origin queue/qsrab-b"));
+        // ready.pushed: git's own record of origin's branch (no network), so
+        // the card says "push it first" before anyone clicks Open PR.
+        QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(false));
         q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("queue/qsrab-b")});
+        QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(true));
         pr = ipc("queue_stack_pr", st.id);
         QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
         QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),

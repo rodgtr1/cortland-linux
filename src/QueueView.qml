@@ -199,6 +199,13 @@ Rectangle {
         desktop.copyText(branch)
         say(qsTr("Copied %1").arg(branch), false)
     }
+    // Not on GitHub yet (cortlandd's ready.pushed): the command to push it,
+    // for the person to run; Cortland never pushes.
+    function pushCommand(branch) { return "git push -u origin " + branch }
+    function copyPush(branch) {
+        desktop.copyText(pushCommand(branch))
+        say(qsTr("Copied %1").arg(pushCommand(branch)), false)
+    }
     function openStackDiff(stack) {
         act("queue_stack_diff", stack, {}, (res) => openDiff(res.worktree, res.base || qm.defaultBranch))
     }
@@ -1206,10 +1213,34 @@ Rectangle {
                                         text: qsTr("Open diff"); size: 32
                                         onClicked: view.openStackDiff(card.n.id)
                                     }
+                                    // Not pushed yet: say so calmly, with the command to
+                                    // copy, in place of an Open PR that would fail.
+                                    Row {
+                                        objectName: "queueStackPush:" + card.n.id
+                                        visible: card.n.role === "stack_ready" && !!card.n.ready && card.n.ready.pushed === false
+                                        spacing: view.px(8)
+                                        Text {
+                                            objectName: "queueStackPushText:" + card.n.id
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: qsTr("Push the branch first")
+                                            color: view.cSub
+                                            font.pixelSize: view.px(12)
+                                        }
+                                        QueueButton {
+                                            id: pushCopy
+                                            objectName: "queueStackPushCopy:" + card.n.id
+                                            qv: view
+                                            property bool copied: false
+                                            text: copied ? qsTr("Copied") : qsTr("Copy"); size: 32
+                                            onClicked: { view.copyPush(card.n.ready.branch); copied = true; copiedTimer.restart() }
+                                            Timer { id: copiedTimer; interval: 2000; onTriggered: pushCopy.copied = false }
+                                        }
+                                    }
                                     QueueButton {
                                         objectName: "queueStackPr:" + card.n.id
                                         qv: view
                                         visible: card.n.role === "stack_ready" && !!view.status.gh
+                                             && !(card.n.ready && card.n.ready.pushed === false)
                                         text: qsTr("Open PR"); primary: true; size: 32
                                         onClicked: view.openStackPr(card.n.id)
                                     }

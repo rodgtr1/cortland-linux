@@ -320,8 +320,13 @@ a changes pane (on the last item's worktree if it's still there, else a
 worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
 installed, opens the browser on the branch's open PR, or else on GitHub's
 compare page to open one (`…/compare/<base>...<branch>?expand=1`), where you
-write and create it. Cortland never pushes, creates a PR or merges: a branch
-that isn't on GitHub yet gets "push it first (git push -u origin <branch>)".
+write and create it. Cortland never pushes, creates a PR or merges. Until
+the branch is pushed (git has `origin/<branch>`: a local check, so it's as
+fresh as your last push or fetch), the card shows "Push the branch first"
+with **Copy** in place of Open PR, which copies `git push -u origin
+<branch>` for you to run; once you've pushed, Open PR is back. If GitHub
+doesn't have the branch after all (deleted there since), Open PR says "Push
+<branch> first: git push -u origin <branch>".
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main

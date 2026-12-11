@@ -8073,6 +8073,38 @@ private slots:
         }
     }
 
+    // Stack ready before the branch is on GitHub (ready.pushed false): a muted
+    // "Push the branch first" with Copy (the push command, then "Copied") in
+    // place of Open PR, not an error. Pushed: Open PR as before.
+    void queueStackReadyPushFirst() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+        FakeQueueModel::s_gh = true;
+        for (const bool pushed : {false, true}) {
+            const QVariantMap ready{{"branch", "queue/qb-grammar"}, {"base", "main"}, {"exists", true},
+                                    {"pushed", pushed}, {"phases", QVariantList{}}, {"fixes", QVariantList{}}};
+            FakeQueueModel::s_needs = {QVariantMap{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"},
+                                                   {"role", "stack_ready"}, {"kind", "Stack ready"},
+                                                   {"where", "one PR onto main"}, {"ready", ready}}};
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QCOMPARE(h.find("queueStackPush:sstak")->isVisible(), !pushed);
+            QCOMPARE(h.find("queueStackPr:sstak")->isVisible(), pushed);
+            QVERIFY(h.find("queueStackCopy:sstak")->isVisible());  // Copy branch either way
+            if (pushed) continue;
+            QQuickItem* line = h.find("queueStackPushText:sstak");
+            QCOMPARE(line->property("text").toString(), QString("Push the branch first"));
+            QCOMPARE(line->property("color").value<QColor>().rgba(), h.view->property("cSub").value<QColor>().rgba());
+            QQuickItem* copy = h.find("queueStackPushCopy:sstak");
+            QCOMPARE(copy->property("text").toString(), QString("Copy"));
+            h.tap(copy);
+            QTRY_COMPARE(h.desktop.copied, QStringList{"git push -u origin queue/qb-grammar"});
+            QCOMPARE(copy->property("text").toString(), QString("Copied"));
+            QVERIFY(!h.view->property("noticeIsError").toBool());
+            QVERIFY(FakeQueueModel::s_requests.isEmpty());  // nothing asked of cortlandd, no push
+        }
+    }
+
     // The worker's evidence (queue_show's evidence): the drawer shows its
     // pictures as thumbnails and its other files as links, and a tap opens
     // one (pictures and text in the editor, the rest outside); the review

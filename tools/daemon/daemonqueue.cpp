@@ -144,6 +144,15 @@ int behind(const QString& root, const QString& branch, const QString& into) {
     return g.ok && ok ? n : -1;
 }
 
+// Whether git's own record of origin's copy of the branch exists: a local ref
+// check, no network call (so it's as fresh as the last push or fetch). False
+// with no origin remote, since then there's no such ref.
+bool pushed(const QString& root, const QString& branch) {
+    return !branch.isEmpty() &&
+           git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                      QStringLiteral("refs/remotes/origin/") + branch}).ok;
+}
+
 // The GitHub CLI, with no prompts, colour or update notices; not ok when
 // there's no gh.
 Git gh(const QString& dir, const QStringList& args) {
@@ -632,6 +641,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         const bool exists = branchExists(root, rd.branch);
                         ro[QStringLiteral("exists")] = exists;
                         ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
+                        ro[QStringLiteral("pushed")] = exists && pushed(root, rd.branch);
                         if (const int n = behind(root, rd.branch, def); n >= 0) {
                             ro[QStringLiteral("behind")] = n;
                             ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
@@ -823,9 +833,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                               QStringLiteral("refs/heads/") + branch});
                 if (!remote.ok || remote.out.trimmed().isEmpty())
                     return {{QStringLiteral("error"),
-                             QStringLiteral("%1 isn't on GitHub yet: push it first (git push -u origin %1), then Open PR "
-                                            "again. Cortland doesn't push it for you.")
-                                 .arg(branch)}};
+                             QStringLiteral("Push %1 first: git push -u origin %1").arg(branch)}};
                 const Git repo = gh(root, {QStringLiteral("repo"), QStringLiteral("view"), QStringLiteral("--json"),
                                            QStringLiteral("url")});
                 const QString url = queue::compareUrl(
