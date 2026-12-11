@@ -1,33 +1,40 @@
 import QtQuick
 
-// "Panes": the small character at the start of a pane's header that shows
-// what the pane's agent is doing. Drawn in a 100-unit box: a lavender side
-// tile and a taller face tile with two eyes. Poses:
-//   working  dark face, eyes looking down, a line in the side tile that fills
-//   ready    amber face, wide round eyes, a slow pulse (needs you)
+// "Panes": the character at the start of a pane's header that shows what the
+// pane's agent is doing. It is the Cortland logo's four panes, drawn in a
+// 100-unit box: white top left, lavender top right, slate bottom left, and
+// the dark bottom-right pane, the largest, as the face with two eyes. Poses:
+//   working  dark face, eyes looking down, a line in the lavender pane fills
+//   ready    amber face, wide eyes, a slow pulse (needs you)
 //   done     green face, closed eyes
 //   failed   red face, X eyes
 //   lead     dark face, eyes to the right, blinking now and then (a task lead
 //            waiting on its workers)
 //   idle     dark face, dim half-closed eyes
+// At pop size (`detail`) the outer panes show the logo's text lines, and
+// `burst` pushes them away from the face (AgentAvatarPop animates it).
 // Motion only runs while `animate` is on and the window is active and not
 // minimized; otherwise each pose is shown still.
 Item {
     id: avatar
     property string pose: "idle"
     property bool animate: true
+    property real burst: 0
+    readonly property bool detail: width >= 40
     readonly property bool moving: animate && Window.active && Window.visibility !== Window.Minimized
                                    && Window.visibility !== Window.Hidden
     readonly property real u: width / 100
+    // Each pane's corner radius: slightly soft, about 1.5 px in a header.
+    readonly property real cornerRadius: Math.max(1, 10 * u)
 
-    implicitWidth: 15
-    implicitHeight: 15
+    implicitWidth: 20
+    implicitHeight: 20
 
+    readonly property bool coloredFace: pose === "ready" || pose === "done" || pose === "failed"
     readonly property color faceColor: pose === "ready" ? appTheme.warning
                                      : pose === "done" ? appTheme.success
                                      : pose === "failed" ? appTheme.error
                                      : appTheme.surface
-    readonly property bool coloredFace: pose === "ready" || pose === "done" || pose === "failed"
     // Eyes on the dark face are light. On a colored face they are dark or
     // light by the face's luminance (as Theme::accentForeground does), so a
     // light theme's deeper red or green still gets light eyes.
@@ -39,44 +46,91 @@ Item {
     }
     readonly property color eyeColor: !coloredFace ? appTheme.foreground
                                     : luminance(faceColor) > 0.179 ? darkInk : lightInk
-    readonly property color lavender: Qt.tint(appTheme.palette(4), Qt.alpha(appTheme.palette(5), 0.35))
 
-    // Side tile.
-    Rectangle {
-        x: 6 * avatar.u; y: 22 * avatar.u
-        width: 34 * avatar.u; height: 56 * avatar.u
-        radius: 8 * avatar.u
-        color: avatar.lavender
-        // Working: a short line that slowly fills and starts over.
+    // The logo's colors. Its white pane turns light grey on a light theme so
+    // it still stands off a light header.
+    readonly property color whitePane: appTheme.dark ? "#f7f8fa" : "#c9ccd8"
+    readonly property color lavenderPane: "#bcc3df"
+    readonly property color slatePane: "#7e8399"
+
+    // The logo's layout in pixels: a left column 41 units wide split at 46,
+    // a right column split at 33.4. The gaps between panes are what make it
+    // four panes, so the edges sit on whole pixels and a gap is never under
+    // 1 px.
+    readonly property int gapPx: Math.max(1, Math.round(3 * u))
+    readonly property int leftW: Math.round(41 * u)
+    readonly property int rightX: leftW + gapPx
+    readonly property int whiteH: Math.round(46 * u)
+    readonly property int lavenderH: Math.round(33.4 * u)
+    readonly property int faceY: lavenderH + gapPx
+
+    // Outer panes: geometry (px), the logo's text lines (units, inside the
+    // pane), and the way each moves in a burst (units per burst = 1).
+    readonly property var outer: [
+        { x: 0, y: 0, w: leftW, h: whiteH, color: whitePane, dx: -7, dy: -7,
+          lines: [[7, 9.4, 23], [7, 16.4, 18], [7, 23.4, 21], [7, 30.5, 15]] },
+        { x: rightX, y: 0, w: width - rightX, h: lavenderH, color: lavenderPane, dx: 4, dy: -8,
+          lines: [[7, 7.8, 27], [7, 14.8, 20], [7, 21.9, 24]] },
+        { x: 0, y: whiteH + gapPx, w: leftW, h: height - whiteH - gapPx, color: slatePane, dx: -8, dy: 4,
+          lines: [[7, 8.8, 20], [7, 15.8, 24], [7, 22.9, 17]] }
+    ]
+
+    Repeater {
+        model: avatar.outer
         Rectangle {
-            id: progressLine
-            property real fill: 0.6
-            visible: avatar.pose === "working"
-            x: 7 * avatar.u
-            y: (56 / 2 - 3) * avatar.u
-            width: 20 * avatar.u * (avatar.moving ? fill : 0.6)
-            height: Math.max(1, 6 * avatar.u)
-            radius: height / 2
-            color: appTheme.surface
-            NumberAnimation on fill {
-                running: avatar.moving && avatar.pose === "working"
-                from: 0.1; to: 1; duration: 3000
-                loops: Animation.Infinite
-                easing.type: Easing.InOutSine
+            id: paneTile
+            required property var modelData
+            required property int index
+            x: modelData.x + modelData.dx * avatar.burst * avatar.u
+            y: modelData.y + modelData.dy * avatar.burst * avatar.u
+            width: modelData.w
+            height: modelData.h
+            color: modelData.color
+            radius: avatar.cornerRadius
+            Repeater {
+                model: avatar.detail ? paneTile.modelData.lines : []
+                Rectangle {
+                    required property var modelData
+                    x: modelData[0] * avatar.u
+                    y: modelData[1] * avatar.u
+                    width: modelData[2] * avatar.u
+                    height: 3 * avatar.u
+                    radius: height / 2
+                    color: Qt.darker(paneTile.modelData.color, 1.18)
+                }
             }
         }
     }
 
-    // Face tile.
+    // Working: a line in the lavender pane that slowly fills and starts over.
+    Rectangle {
+        id: progressLine
+        property real fill: 0.6
+        visible: avatar.pose === "working"
+        x: avatar.rightX + (7 + 4 * avatar.burst) * avatar.u
+        y: (7.8 - 8 * avatar.burst) * avatar.u
+        width: 27 * avatar.u * (avatar.moving ? fill : 0.6)
+        height: Math.max(1, 3 * avatar.u)
+        radius: height / 2
+        color: appTheme.surface
+        NumberAnimation on fill {
+            running: avatar.moving && avatar.pose === "working"
+            from: 0.1; to: 1; duration: 3000
+            loops: Animation.Infinite
+            easing.type: Easing.InOutSine
+        }
+    }
+
+    // Face pane.
     Rectangle {
         id: face
         property real pulse: 1
-        x: 44 * avatar.u; y: 10 * avatar.u
-        width: 50 * avatar.u; height: 80 * avatar.u
-        radius: 12 * avatar.u
+        x: avatar.rightX; y: avatar.faceY
+        width: avatar.width - avatar.rightX; height: avatar.height - avatar.faceY
         color: avatar.faceColor
+        radius: avatar.cornerRadius
         // The dark face is close to the header's own color: an edge keeps
-        // the tile readable at header size.
+        // the pane readable at header size.
         border.width: avatar.coloredFace ? 0 : Math.max(1, 3 * avatar.u)
         border.color: appTheme.surface2
         opacity: avatar.pose === "ready" && avatar.moving ? pulse : 1
@@ -87,37 +141,34 @@ Item {
             NumberAnimation { from: 0.55; to: 1; duration: 1200; easing.type: Easing.InOutSine }
         }
 
-        // Eye centers and sizes, in the face tile's 50x80 units. Sized to
-        // read at header size (15 px, where a unit is 0.15 px). At that size
-        // the 1 px edge is ~7 units, so eyes stay within x 7..43.
-        readonly property real eyeY: avatar.pose === "working" ? 50 : 36
-        // Eyes are at least ~10 units apart so they stay two eyes at 15 px.
-        readonly property real leftX: avatar.pose === "lead" ? 18 : 14
-        readonly property real rightX: avatar.pose === "lead" ? 37.5 : 36
-        readonly property real eyeW: avatar.pose === "ready" ? 13
-                                   : avatar.pose === "done" ? 12
-                                   : avatar.pose === "lead" ? 9 : 11
-        readonly property real eyeH: avatar.pose === "ready" ? 20
-                                   : avatar.pose === "done" ? 6
-                                   : avatar.pose === "idle" ? 8 : 17
+        // Eyes, as fractions of the face's width (both size and position),
+        // so they scale with it. At 20 px the face is about 11x13 px and a
+        // working eye about 2x3 px.
+        readonly property real eyeY: avatar.pose === "working" ? 0.58 : 0.45
+        readonly property var eyeXs: avatar.pose === "lead" ? [0.45, 0.8] : [0.3, 0.7]
+        readonly property real eyeW: avatar.pose === "ready" ? 0.22
+                                   : avatar.pose === "lead" ? 0.15 : 0.19
+        readonly property real eyeH: avatar.pose === "ready" ? 0.32
+                                   : avatar.pose === "done" ? 0.09
+                                   : avatar.pose === "idle" ? 0.12 : 0.27
         // Lead: a blink every 4 to 6 seconds.
         property real blink: 1
 
         Repeater {
-            model: [face.leftX, face.rightX]
+            model: face.eyeXs
             Item {
                 required property real modelData
-                x: (modelData - face.eyeW / 2) * avatar.u
-                y: (face.eyeY - face.eyeH / 2) * avatar.u
-                width: face.eyeW * avatar.u
-                height: face.eyeH * avatar.u
+                readonly property real cx: modelData * face.width
+                readonly property real cy: face.eyeY * face.height
+                x: cx - width / 2
+                y: cy - height / 2
+                width: Math.max(1, face.eyeW * face.width)
+                height: Math.max(1, face.eyeH * face.width)
                 // Round, dash, or half-closed eye.
                 Rectangle {
                     id: eye
                     visible: avatar.pose !== "failed"
-                    anchors.centerIn: parent
-                    width: parent.width
-                    height: parent.height
+                    anchors.fill: parent
                     radius: Math.min(width, height) / 2
                     color: avatar.eyeColor
                     opacity: avatar.pose === "idle" ? 0.55 : 1
@@ -133,8 +184,8 @@ Item {
                     Rectangle {
                         required property real modelData
                         anchors.centerIn: parent
-                        width: 18 * avatar.u
-                        height: 6 * avatar.u
+                        width: 0.32 * face.width
+                        height: Math.max(1, 0.1 * face.width)
                         radius: height / 2
                         rotation: modelData
                         antialiasing: true

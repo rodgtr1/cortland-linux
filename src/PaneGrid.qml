@@ -509,19 +509,67 @@ Item {
                     if (st === "done" || tag.tone === "good") return "done"
                     return "idle"
                 }
+                // Turning to needs you, done or failed pops the avatar, once
+                // the pane has settled (a restored pane's first tags don't),
+                // and only while the avatar may move.
+                onAvatarPoseChanged: {
+                    if (popArmed.armed && headerAvatar.visible && headerAvatar.moving)
+                        header.playPop(header.avatarPose)
+                }
+                // The pop runs in the grid's overlay, not in this pane, so it
+                // finishes even when the pane closes right after turning
+                // green (a lead accepts a worker and closes it at once). It is
+                // kept inside the pane's area as it was when the pop began.
+                property bool popping: false
+                property var popItem: null
+                function playPop(p) {
+                    if (p !== "ready" && p !== "done" && p !== "failed") return
+                    if (popItem) { try { popItem.destroy() } catch (e) {} }
+                    const area = view.mapToItem(popOverlay, 0, -view.headerHeight)
+                    const at = headerAvatar.mapToItem(popOverlay, 0, 0)
+                    popItem = avatarPopComponent.createObject(popOverlay, {
+                        x: area.x, y: area.y,
+                        width: view.width, height: view.height + view.headerHeight,
+                        avatarX: at.x - area.x, avatarY: at.y - area.y,
+                        smallSize: headerAvatar.width
+                    })
+                    popping = true
+                    popDone.restart()
+                    popItem.play(p)
+                }
+                Timer {
+                    id: popDone
+                    // Just under the pop's 1200 ms, so the header avatar is back as
+                    // the pop shrinks onto it.
+                    interval: 1190
+                    onTriggered: { header.popping = false; header.popItem = null }
+                }
+                Timer {
+                    id: popArmed
+                    property bool armed: false
+                    interval: 2000
+                    running: true
+                    onTriggered: armed = true
+                }
                 Row {
                     x: 8
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: 6
                     width: parent.width - status.width - headerClose.width - 32
                     clip: true
+                    // The header's height less 2 px above and below.
                     AgentAvatar {
+                        id: headerAvatar
                         visible: config.agentAvatars
                         anchors.verticalCenter: parent.verticalCenter
-                        width: Math.round(15 * config.sidebarTextScale)
+                        width: view.headerHeight - 4
                         height: width
+                        opacity: header.popping ? 0 : 1
                         pose: header.avatarPose
                         animate: header.visible && config.agentAvatars
+                        // Clicking it replays the pop of a needs you, done or
+                        // failed pane.
+                        TapHandler { onTapped: header.playPop(header.avatarPose) }
                     }
                     // The pane's short id: what you and agents can call it
                     // ("look at #482"). Hovering shows the full id.
@@ -593,7 +641,6 @@ Item {
                 }
                 TapHandler { onTapped: grid.focusPane(entryId) }
             }
-
             // A pane without a header, in a split tab, shows its close button
             // in the top-right corner while the pointer is over it (a pane
             // alone in its tab closes with the tab). The header has its own.
@@ -844,6 +891,34 @@ Item {
                     const fraction = (along - modelData.parentStart) / modelData.parentExtent
                     grid.tree = paneLayout.resize(grid.tree, modelData.path, modelData.index, fraction)
                 }
+            }
+        }
+    }
+
+    // Avatar pops (see the pane header's playPop): each over its pane's area,
+    // above the panes and dividers, taking no input. Each removes itself when
+    // it ends.
+    Item {
+        id: popOverlay
+        anchors.fill: parent
+        z: 50
+    }
+    Component {
+        id: avatarPopComponent
+        Item {
+            id: popArea
+            property real avatarX: 0
+            property real avatarY: 0
+            property alias smallSize: avatarPop.smallSize
+            function play(p) { avatarPop.play(p) }
+            clip: true
+            AgentAvatarPop {
+                id: avatarPop
+                x: popArea.avatarX
+                y: popArea.avatarY
+                bigSize: Math.round(64 * config.sidebarTextScale)
+                fontPixelSize: Math.round(12 * config.sidebarTextScale)
+                onRunningChanged: if (!running) popArea.destroy()
             }
         }
     }

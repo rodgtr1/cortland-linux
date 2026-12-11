@@ -176,8 +176,9 @@ opacity = 1.0
 ui_scale = 1.0
 # agent_avatars: true | false. Off by default. A small character at the
 #   start of each pane header (task panes and panes in split tabs) that shows
-#   the agent's state: working, needs you, done, failed, or idle. It moves
-#   only while the window is active.
+#   the agent's state: working, needs you, done, failed, or idle, and pops
+#   out over the pane for a moment when it turns to needs you, done, or
+#   failed. It moves only while the window is active.
 agent_avatars = false
 
 [sidebar]
