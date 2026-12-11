@@ -1896,8 +1896,9 @@ private slots:
 
     // A stack of three phases with a fix: ready once every phase is done,
     // with the newest done item's branch (which holds the whole stack) onto
-    // the first phase's base. An open fix doesn't hold it back: it's listed
-    // open, and the branch stays the last phase's until the fix is done.
+    // the first phase's base. A draft fix doesn't hold it back: it's listed
+    // open, and the branch stays the last phase's until the fix is done. A
+    // fix in line (ready on) does.
     void stackReadyOnceEveryPhaseIsDone() {
         Stack st;
         st.id = QStringLiteral("sstak");
@@ -1955,6 +1956,12 @@ private slots:
         QVERIFY(fix["open"].toBool());
         QVERIFY(fix["from_review"].toBool());
 
+        // The fix marked ready (or running, or in review): the stack isn't
+        // finished, so no card, however many times a phase or fix lands.
+        for (State in : {State::Ready, State::Running, State::Review, State::Blocked}) {
+            items[3].state = in;
+            QVERIFY2(!stackReady(st, items, "main").ready, qPrintable(stateName(in)));
+        }
         // The fix accepted: its branch (built on phase 3's) is the PR's.
         items[3].state = State::Done;
         items[3].branch = QStringLiteral("queue/qfixa-f");

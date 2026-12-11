@@ -1563,12 +1563,17 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
         return o && o->stack == stack.id;
     };
     const Item* newest = nullptr;
+    // A fix in line (marked ready, running, in review, …) holds the card back
+    // like a phase: the stack isn't finished while it's still to run. A draft
+    // nobody marked ready doesn't; it's listed open.
+    bool fixInLine = false;
     for (const Item* it : chain) {
         if (it->state == State::Dropped) continue;
         const bool fix = !it->fixOf.isEmpty() && inStack(it->fixOf);
         if (fix) {
             r.fixes << it->id;
             if (it->state != State::Done) r.openFixes << it->id;
+            if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
         } else {
             r.phases << it->id;
         }
@@ -1577,7 +1582,7 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     bool allDone = !r.phases.isEmpty();
     for (const QString& id : r.phases)
         if (byId.value(id)->state != State::Done) allDone = false;
-    if (!allDone || !newest) return r;
+    if (!allDone || fixInLine || !newest) return r;
     r.ready = true;
     r.branch = newest->branch;
     const Item* first = byId.value(r.phases.first());

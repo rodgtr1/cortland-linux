@@ -5157,7 +5157,9 @@ private slots:
         QCOMPARE(queue::loadStack(q.qdir, st.id)->dismissed, QStringLiteral("queue/qsrab-b"));
         QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
 
-        // A fix accepted later moves the branch: the card and the event come back.
+        // A fix in line (in review here) means the stack isn't finished: no
+        // card meanwhile. Accepted, it moves the branch: the card and the
+        // event come back.
         branchOn(QStringLiteral("queue/qsrfx-f"), QStringLiteral("queue/qsrab-b"));
         queue::Item fix = phase(QStringLiteral("qsrfx"), queue::State::Review, QStringLiteral("queue/qsrfx-f"),
                                 QStringLiteral("queue/qsrab-b"));
@@ -5166,9 +5168,7 @@ private slots:
         st = *queue::loadStack(q.qdir, st.id);
         st.items << fix.id;
         QVERIFY(queue::saveStack(q.qdir, st));
-        r = readyOf();
-        QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 1);
-        QVERIFY(r.value(QStringLiteral("dismissed")).toBool());
+        QVERIFY(readyOf().isEmpty());
         QCOMPARE(ready.size(), 1);
         QVERIFY(ipc("queue_accept", fix.id).value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 2, 5000);

@@ -418,7 +418,7 @@ QStringList followupsOf(const Item& item, const Lookup& lookup);
 // what it goes onto, and its fix items. Open fix items don't hold it back:
 // they're listed as open, and aren't on `branch` until they're accepted.
 struct StackReady {
-    bool ready = false;      // every phase done (fix items may be open), with a branch
+    bool ready = false;      // every phase and every fix in line done (draft fixes may be open), with a branch
     QString branch;          // the newest done item's branch, in the stack's order
     QString base;            // what its first phase started from (else the default branch)
     QStringList phases;      // its phases (not fixes, not dropped), in order

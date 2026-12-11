@@ -305,12 +305,15 @@ Needs you:
 - **the fix items** added to the stack (by the reviewer's follow-ups, a
   worker, or you) with their state.
 
-**Open fix items don't hold the card back.** It appears once every phase
-is accepted; an open fix is listed in the warning colour as "draft, not on
-this branch yet", because the branch the card names doesn't have it. When
-that fix is accepted later, its branch (built on top) becomes the stack's
-branch, and the card comes back with it, even if you'd dismissed it. Drop a
-fix you don't want.
+**Fixes in line hold the card back; draft fixes don't.** The card appears
+once every phase is accepted and every fix you've marked ready (ready,
+running, in review, blocked) is accepted too, so it comes once, when the
+stack is really finished, not after each phase or fix. A draft fix nobody
+marked ready doesn't hold it: it's listed in the warning colour as "draft,
+not on this branch yet", because the branch the card names doesn't have it.
+If you mark that fix ready later, the card goes until it's accepted, then
+comes back with the fix's branch (built on top), even if you'd dismissed
+it. Drop a fix you don't want.
 
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
