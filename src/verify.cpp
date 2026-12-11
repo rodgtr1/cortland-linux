@@ -106,6 +106,27 @@ RepoFile readRepoFile(const QString& root) {
     return parseRepoFile(file.read(256 * 1024));
 }
 
+QByteArray starterFile() {
+    return QByteArrayLiteral(
+        "# Checks: the commands Cortland runs on an agent's work, after each turn\n"
+        "# that changes files and on every queue item before it comes back for\n"
+        "# review. Each runs in the item's worktree and passes when it exits 0.\n"
+        "# Uncomment the ones this project uses, or write your own.\n"
+        "commands = [\n"
+        "  # \"make test\",\n"
+        "  # { name = \"tests\", run = \"npm test\" },\n"
+        "  # { name = \"lint\", run = \"cargo clippy -- -D warnings\" },\n"
+        "]\n");
+}
+
+bool hasCommands(const QString& root, const QVariantMap& globalTable) {
+    const Settings global = settingsFrom(globalTable);
+    const RepoFile file = readRepoFile(repoFileRoot(root, mainRepository(root)));
+    if (!file.exists) return !global.commands.isEmpty();
+    if (!file.error.isEmpty()) return false;
+    return !merge(global, file.settings, file.table).commands.isEmpty();
+}
+
 QString mainRepository(const QString& root) {
     const QString dotGit = QDir(root).filePath(QStringLiteral(".git"));
     const QFileInfo info(dotGit);
@@ -392,6 +413,44 @@ bool shouldAutoSend(const Settings& s, int roundsSoFar) { return s.autoSend && r
 
 // --- sandbox -------------------------------------------------------------------------
 
+namespace {
+
+// A pane's mounts as they stand now. Binds are made when the pane starts; by
+// the time its checks run, what one made read-only may be gone (another
+// worktree's pointers in .git/worktrees/<name>/, removed when that worktree
+// was), and bwrap won't start over a missing source. Such a bind is left out
+// only when the nearest mount holding it is read-only too, so nothing inside
+// can put something there. Anything else that's gone still fails the run.
+QStringList withoutVanishedProtects(const QStringList& args) {
+    QMap<QString, bool> writable;  // destination → read-write
+    for (qsizetype i = 0; i + 2 < args.size(); ++i) {
+        if (args[i] == QLatin1String("--bind") || args[i] == QLatin1String("--ro-bind")) {
+            writable.insert(args[i + 2], args[i] == QLatin1String("--bind"));
+            i += 2;
+        }
+    }
+    auto enclosingReadOnly = [&](const QString& path) {
+        for (QString p = QFileInfo(path).path(); p.size() > 1; p = QFileInfo(p).path()) {
+            const auto it = writable.constFind(p);
+            if (it != writable.cend()) return !*it;
+        }
+        return false;
+    };
+    QStringList out;
+    for (qsizetype i = 0; i < args.size(); ++i) {
+        if (args[i] == QLatin1String("--ro-bind") && i + 2 < args.size() && args[i + 1] == args[i + 2] &&
+            args[i + 1].startsWith(QLatin1Char('/')) && !QFileInfo::exists(args[i + 1]) &&
+            enclosingReadOnly(args[i + 2])) {
+            i += 2;
+            continue;
+        }
+        out << args[i];
+    }
+    return out;
+}
+
+}  // namespace
+
 QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoot, const QString& root,
                           const QString& command, QString* error) {
     auto fail = [&](const QString& why) {
@@ -406,7 +465,7 @@ QStringList sandboxedArgs(const QStringList& paneArgs, const QString& sandboxRoo
         return fail(QStringLiteral("this repository isn't its sandbox's workspace"));
     const qsizetype end = paneArgs.indexOf(QStringLiteral("--"));
     if (end < 0) return fail(QStringLiteral("its sandbox arguments are unreadable"));
-    QStringList out = paneArgs.mid(0, end);
+    QStringList out = withoutVanishedProtects(paneArgs.mid(0, end));
     bool chdir = false;
     for (qsizetype i = 0; i + 1 < out.size(); ++i) {
         if (out[i] == QLatin1String("--chdir")) {

@@ -62,4 +62,14 @@ public:
     Q_INVOKABLE static QString cycle(const QVariantMap& tree, const QString& paneId, int step);
     // True when the tree is well formed (used to validate restored sessions).
     Q_INVOKABLE static bool valid(const QVariantMap& tree);
+
+    // The changes panes that go with pane `paneId` when Cortland closes it
+    // with its tab (a queue item's run ending, task close or done): those
+    // following its turns, opened beside it when a turn ended, that hold no
+    // unsent review comments. So a worker and its turn's diff leave an
+    // emptied tab, which closes, instead of a changes pane bound to a
+    // worktree about to be removed. A changes pane the person opened (it
+    // follows no one) always stays. `panes` is the tab's, as
+    // [{id, kind: "terminal" | "changes" | "editor" | "queue", followed, comments}].
+    Q_INVOKABLE static QStringList closingWith(const QString& paneId, const QVariantList& panes);
 };

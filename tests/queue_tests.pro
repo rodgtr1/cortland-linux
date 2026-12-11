@@ -1,0 +1,12 @@
+# Tests for the queue's pure core (docs/queue.md): item and stack files, ids,
+# the state machine and its rules. Needs only QtCore.
+QT = core testlib
+CONFIG += c++20 testcase console
+QMAKE_CXXFLAGS += -Wno-missing-field-initializers
+CONFIG -= app_bundle
+TARGET = queue_tests
+TEMPLATE = app
+
+INCLUDEPATH += ../src
+HEADERS += ../src/queue.h ../src/taskboard.h
+SOURCES += queue_tests.cpp ../src/queue.cpp ../src/taskboard.cpp

@@ -1,0 +1,883 @@
+import QtQuick
+import QtQuick.Controls
+
+// The queue's detail drawer (QueueView.qml), sliding in from the right: id
+// and where, title and status, worker, branch, base and after, the worker's
+// question with an answer box when blocked, the spec, in review what it's
+// done when, the report, the worker's evidence (its pictures as thumbnails,
+// other files as links), the agent review's verdicts, and each check with its
+// output, and the actions for
+// the item's state (a feedback box for Send back).
+Rectangle {
+    id: drawer
+    objectName: "queueDrawer"
+    property var queueView
+    readonly property var v: queueView
+    readonly property var it: v.sel || ({})
+    readonly property var d: v.detail || ({})
+    readonly property string state_: it.state || ""
+    // In review, and yours: not while the agent reviews it (until its verdict).
+    readonly property bool deciding: state_ === "review" && !v.agentReviewing(it)
+    // What a blocked item waits on: question, prompt, limit or sandbox.
+    readonly property string blockedKind: state_ === "blocked" ? (d.blocked_kind || it.blocked_kind || "question") : ""
+    // A path in a "sandbox denied: …" line, to offer to allow.
+    function deniedPath() {
+        const m = /(\/[^\s:'"`)]+)/.exec(it.reason || "")
+        return m ? m[1] : ""
+    }
+    property bool showOutput: false
+    property bool confirmDrop: false
+
+    color: v.narrow ? appTheme.mantle : appTheme.mantle
+    Rectangle { width: 1; height: parent.height; color: v.cLine; visible: !v.narrow }
+
+    function focusFeedback() { Qt.callLater(() => { feedback.forceActiveFocus(); flick.contentY = Math.max(0, flick.contentHeight - flick.height) }) }
+    // Focus the answer box and scroll it (and Send answer) into view, below
+    // however long the question is.
+    function focusAnswer() { Qt.callLater(() => { answer.forceActiveFocus(); drawer.scrollToAnswer() }) }
+    // To the Evidence section (the review box's "N screenshots").
+    function scrollToEvidence() {
+        Qt.callLater(() => {
+            // Not evidenceCol.visible: false while the drawer fades in.
+            if (drawer.evidenceImages.length + drawer.evidenceFiles.length === 0) return
+            const top = evidenceCol.mapToItem(col, 0, 0).y + col.y - drawer.v.px(16)
+            flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
+        })
+    }
+    readonly property var evidenceImages: v.evidenceImages(d)
+    readonly property var evidenceFiles: v.evidenceFiles(d)
+    function scrollToAnswer() {
+        const top = answer.mapToItem(col, 0, 0).y + col.y
+        const bottom = top + answer.height + drawer.v.px(56)
+        if (bottom > flick.contentY + flick.height)
+            flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), bottom - flick.height)
+        else if (top < flick.contentY)
+            flick.contentY = Math.max(0, top - drawer.v.px(16))
+    }
+    // The whole question arrives with the detail, after the tap: keep the
+    // box in view if it has the focus.
+    onDChanged: {
+        if (answer.activeFocus) Qt.callLater(drawer.scrollToAnswer)
+        prefill()
+    }
+
+    Connections {
+        target: drawer.v
+        function onSelectedChanged() {
+            feedback.text = ""
+            drawer.prefilledFor = ""
+            answer.text = ""
+            overruleText.text = ""
+            drawer.overruling = false
+            allowPath.text = ""
+            drawer.showOutput = false
+            drawer.confirmDrop = false
+            flick.contentY = 0
+        }
+    }
+    Timer { id: dropTimer; interval: 3000; onTriggered: drawer.confirmDrop = false }
+    // As the review box: the reviewer's feedback fills Send back, once per review.
+    property string prefilledFor: ""
+    function prefill() {
+        const key = (it.id || "") + ":" + (it.review_round || 0)
+        // With the item's detail: its reviews hold the whole feedback.
+        if (state_ !== "review" || it.verdict !== "send_back" || prefilledFor === key || d.id !== it.id) return
+        const text = v.verdictText(it, d)
+        if (!text) return
+        prefilledFor = key
+        if (!feedback.text.trim()) feedback.text = text
+    }
+    onItChanged: prefill()
+    readonly property var reviews: d.reviews || []
+    // The lead's answers to the worker's questions, its escalations, and your
+    // overrules (queue_show's answers), oldest first; the last lead answer can
+    // be overruled.
+    readonly property var answers: (d.answers || []).filter(a => a.kind !== "fallback")
+    readonly property int lastLeadAnswer: {
+        for (let i = answers.length - 1; i >= 0; --i)
+            if (answers[i].kind === "answer") return i
+        return -1
+    }
+    property bool overruling: false
+
+    function afterOf() {
+        const ids = it.after || []
+        if (ids.length === 0) return qsTr("nothing")
+        return ids.map(id => { const x = v.itemById(id); return x ? x.title : id }).join(", ")
+    }
+    function baseText() {
+        if (it.base) return it.base
+        if (state_ === "draft" || state_ === "ready") return qsTr("decided at start")
+        return "—"
+    }
+    readonly property var checks: d.checks_results || []
+
+    component Heading: Text {
+        color: drawer.v.cSub
+        font.pixelSize: drawer.v.px(12)
+        font.weight: Font.DemiBold
+        font.letterSpacing: drawer.v.px(12) * 0.08
+        font.capitalization: Font.AllUppercase
+    }
+    // A spec or report, rendered; its links open in the browser or the
+    // editor (relative to the repository, then to the spec's folder).
+    component Markdown: QueueMarkdown {
+        qv: drawer.v
+        directories: [drawer.v.model.root, drawer.specDirectory()]
+        onOpenUrl: (url) => Qt.openUrlExternally(url)
+        onOpenFile: (path) => drawer.v.openFile(path)
+        onUnresolved: (link) => drawer.v.say(qsTr("Can't open %1: no such file.").arg(link), true)
+    }
+    function specDirectory() {
+        const f = drawer.d.file || drawer.it.file || ""
+        const i = f.lastIndexOf("/")
+        return i > 0 ? f.slice(0, i) : ""
+    }
+    component Field: Row {
+        property string label
+        property string value
+        property bool mono: true
+        width: parent.width
+        spacing: drawer.v.px(12)
+        Text {
+            width: drawer.v.px(72)
+            text: parent.label
+            color: drawer.v.cSub
+            font.pixelSize: drawer.v.px(13)
+        }
+        Text {
+            width: parent.width - drawer.v.px(84)
+            text: parent.value
+            color: drawer.v.cText
+            wrapMode: Text.WrapAnywhere
+            font.family: parent.mono ? drawer.v.mono : Qt.application.font.family
+            font.pixelSize: drawer.v.px(parent.mono ? 12 : 13)
+        }
+    }
+
+    Flickable {
+        id: flick
+        anchors.fill: parent
+        anchors.leftMargin: 1
+        contentWidth: width
+        contentHeight: Math.max(height, col.implicitHeight + 2 * col.y)
+        boundsBehavior: Flickable.StopAtBounds
+        clip: true
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        // Under the content, the whole drawer: over the panel (narrow, the
+        // drawer covers it) a tap on it stops here, so nothing under it (+ Add
+        // under the X, a track line) also acts, and the pane becomes active.
+        MouseArea {
+            width: flick.contentWidth
+            height: flick.contentHeight
+            acceptedButtons: Qt.AllButtons
+            hoverEnabled: true
+            onPressed: drawer.v.activated()
+        }
+
+        Column {
+            id: col
+            x: drawer.v.px(drawer.v.narrow ? 16 : 28)
+            y: drawer.v.px(drawer.v.narrow ? 16 : 28)
+            width: flick.width - 2 * x
+            spacing: drawer.v.px(22)
+
+            // id · where, title, status; and the close button.
+            Item {
+                width: parent.width
+                height: Math.max(titleCol.implicitHeight, close.height)
+                Column {
+                    id: titleCol
+                    width: parent.width - close.width - 12
+                    spacing: drawer.v.px(6)
+                    Text {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: (drawer.it.id || "") + " · " + (drawer.it.where || "")
+                        color: drawer.v.cSub
+                        font.family: drawer.v.mono
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    Text {
+                        width: parent.width
+                        text: drawer.it.title || ""
+                        color: drawer.v.cText
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: drawer.v.px(19)
+                        font.weight: Font.DemiBold
+                    }
+                    Row {
+                        spacing: drawer.v.px(7)
+                        width: parent.width
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: drawer.v.px(7); height: width; radius: width / 2
+                            color: drawer.v.tone(drawer.it.role)
+                        }
+                        Text {
+                            width: parent.width - drawer.v.px(14)
+                            text: drawer.it.status || ""
+                            color: drawer.v.tone(drawer.it.role)
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: drawer.v.px(13)
+                        }
+                    }
+                }
+                Rectangle {
+                    id: close
+                    objectName: "queueDrawerClose"
+                    anchors.right: parent.right
+                    width: 36; height: 36; radius: 18
+                    color: closeHover.hovered ? drawer.v.cLine : "transparent"
+                    VectorIcon {
+                        anchors.centerIn: parent
+                        width: 16; height: 16
+                        svg: '<path d="M6 6l12 12M18 6L6 18"/>'
+                        color: drawer.v.cSub
+                        strokeWidth: 2.2
+                    }
+                    HoverHandler { id: closeHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler {  // as QueueView's Tap
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onPressedChanged: if (pressed) drawer.v.activated()
+                        onTapped: drawer.v.closeDrawer()
+                    }
+                }
+            }
+
+            Column {
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Field { label: qsTr("Worker"); value: drawer.it.worker || drawer.v.status.default_worker || "" }
+                // What the item's own front matter changes about how it runs,
+                // so Mark ready isn't blind to it.
+                Field {
+                    objectName: "queueDrawerReviewBy"
+                    visible: !!drawer.it.review_by
+                    label: qsTr("Reviewer"); value: drawer.it.review_by || ""
+                }
+                Field {
+                    objectName: "queueDrawerReviewMode"
+                    visible: !!drawer.it.review
+                    label: qsTr("Review"); value: drawer.it.review || ""; mono: false
+                }
+                Field {
+                    objectName: "queueDrawerSandbox"
+                    visible: drawer.it.sandbox === false || (drawer.it.sandbox_allow || []).length > 0
+                    label: qsTr("Sandbox")
+                    value: drawer.it.sandbox === false
+                           ? qsTr("off: it runs unsandboxed")
+                           : qsTr("on, and it may write: %1").arg((drawer.it.sandbox_allow || []).join(", "))
+                    mono: false
+                }
+                Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
+                Field { label: qsTr("Base"); value: drawer.baseText() }
+                Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
+                Field {
+                    visible: !!drawer.it.behind_text && drawer.it.behind > 0
+                    label: qsTr("Behind"); value: drawer.it.behind_text || ""; mono: false
+                }
+                Field {
+                    visible: (drawer.it.fixes || []).length > 0
+                    label: qsTr("Fixes"); value: (drawer.it.fixes || []).join(", ")
+                }
+                Field {
+                    visible: !!drawer.it.worktree_note
+                    label: qsTr("Worktree"); value: drawer.it.worktree_note || ""; mono: false
+                }
+            }
+
+            // Ready while the runner is paused: it won't start until it runs.
+            // (Here too, since in the sidebar the drawer covers the header.)
+            Row {
+                objectName: "queueDrawerStart"
+                visible: drawer.state_ === "ready" && !drawer.v.runnerOn
+                width: parent.width
+                spacing: drawer.v.px(10)
+                Text {
+                    width: parent.width - drawerStart.width - parent.spacing
+                    anchors.verticalCenter: parent.verticalCenter
+                    wrapMode: Text.WordWrap
+                    text: qsTr("Waiting for the runner: it's paused, so this won't start.")
+                    color: drawer.v.cSub
+                    font.pixelSize: drawer.v.px(13)
+                }
+                QueueButton {
+                    id: drawerStart
+                    qv: drawer.v
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Start runner")
+                    primary: true
+                    fill: drawer.v.cRunning
+                    onClicked: drawer.v.toggleRunner()
+                }
+            }
+
+            // Blocked: what it waits on. A question gets an answer box; a
+            // prompt in the pane can only be answered there (the box can't
+            // pick a menu option), so it shows the pane's text and Go to pane;
+            // a sandbox denial offers to allow a path or re-run unsandboxed.
+            Rectangle {
+                visible: drawer.state_ === "blocked"
+                width: parent.width
+                height: askCol.implicitHeight + 2 * askCol.y
+                radius: 12
+                color: drawer.v.cLine
+                Column {
+                    id: askCol
+                    x: drawer.v.px(16); y: drawer.v.px(14)
+                    width: parent.width - 2 * x
+                    spacing: drawer.v.px(10)
+                    Text {
+                        objectName: "queueBlockedHeading"
+                        text: drawer.blockedKind === "prompt" ? qsTr("The worker waits at a prompt in its pane")
+                              : drawer.blockedKind === "limit" ? qsTr("The worker hit a usage limit")
+                              : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
+                              : drawer.it.lead_asked ? qsTr("The worker asks · asked the lead")
+                                                     : qsTr("The worker asks")
+                        color: drawer.v.cBlocked
+                        font.pixelSize: drawer.v.px(12)
+                        font.weight: Font.DemiBold
+                    }
+                    // Why the question is yours and not the lead's: its
+                    // escalation note, or why it wasn't asked or didn't answer.
+                    Text {
+                        objectName: "queueLeadNote"
+                        visible: (drawer.it.lead_note || "").length > 0
+                        width: parent.width
+                        text: drawer.it.lead_note || ""
+                        color: drawer.v.cSub
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: drawer.v.px(12)
+                        font.italic: true
+                    }
+                    Text {
+                        visible: !!drawer.it.lead_asked
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("The stack's lead (the agent that planned it) has the question: it answers what the plan settles and hands you the rest. You can answer first.")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    // A question (or a denial the worker asked about): the
+                    // whole of it, rendered (queue_show's question; the reason
+                    // is cut short). The drawer scrolls; the answer box follows.
+                    Markdown {
+                        objectName: "queueQuestion"
+                        visible: drawer.blockedKind === "question" || drawer.blockedKind === "sandbox"
+                        height: visible ? implicitHeight : 0
+                        text: (drawer.d.question || drawer.it.reason || "").trim()
+                        color: drawer.v.cText
+                        pixelSize: drawer.v.px(14)
+                    }
+                    Text {
+                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "limit"
+                        width: parent.width
+                        text: drawer.it.reason || ""
+                        color: drawer.v.cText
+                        wrapMode: Text.WordWrap
+                        lineHeight: 1.2
+                        font.pixelSize: drawer.v.px(14)
+                    }
+                    // What the pane shows now.
+                    Rectangle {
+                        visible: drawer.blockedKind !== "question" && (drawer.d.screen || "").trim().length > 0
+                        width: parent.width
+                        height: visible ? screenText.implicitHeight + 16 : 0
+                        radius: 8
+                        color: appTheme.background
+                        TextEdit {
+                            id: screenText
+                            objectName: "queuePromptText"
+                            x: 8; y: 8
+                            width: parent.width - 16
+                            readOnly: true
+                            selectByMouse: true
+                            wrapMode: TextEdit.WrapAnywhere
+                            text: (drawer.d.screen || "").trim()
+                            color: drawer.v.cSub
+                            font.family: drawer.v.mono
+                            font.pixelSize: drawer.v.px(11)
+                        }
+                    }
+                    Text {
+                        visible: drawer.blockedKind === "prompt"
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("Answer it in the worker's pane: an approval or a menu takes a key there.")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    QueueButton {
+                        visible: drawer.blockedKind === "prompt"
+                        qv: drawer.v
+                        text: qsTr("Go to pane")
+                        primary: true
+                        fill: drawer.v.cBlocked
+                        onClicked: {
+                            if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                            drawer.v.goToPane(drawer.it.pane)
+                        }
+                    }
+                    // A sandbox denial: allow a path for this item, or run it unsandboxed.
+                    Column {
+                        visible: drawer.blockedKind === "sandbox"
+                        width: parent.width
+                        spacing: drawer.v.px(8)
+                        Text {
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            text: qsTr("Allow a folder for this item (it runs again with it writable), or run it again unsandboxed.")
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        ThemedTextField {
+                            id: allowPath
+                            objectName: "queueAllowPath"
+                            width: parent.width
+                            placeholderText: drawer.deniedPath() || qsTr("/path/to/allow")
+                        }
+                        Flow {
+                            width: parent.width
+                            spacing: drawer.v.px(8)
+                            QueueButton {
+                                qv: drawer.v
+                                text: qsTr("Allow and re-run")
+                                primary: true
+                                fill: drawer.v.cBlocked
+                                onClicked: {
+                                    const path = allowPath.text.trim() || drawer.deniedPath()
+                                    if (!path) { allowPath.forceActiveFocus(); return }
+                                    drawer.v.act("queue_allow", drawer.it.id, { path: path })
+                                }
+                            }
+                            QueueButton {
+                                qv: drawer.v
+                                text: qsTr("Re-run unsandboxed")
+                                onClicked: drawer.v.act("queue_retry", drawer.it.id, { unsandboxed: true })
+                            }
+                        }
+                    }
+                    Text {
+                        visible: drawer.blockedKind !== "prompt"
+                        text: drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
+                                                             : qsTr("Your answer")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
+                    }
+                    ThemedTextArea {
+                        id: answer
+                        objectName: "queueAnswer"
+                        visible: drawer.blockedKind !== "prompt"
+                        width: parent.width
+                        implicitHeight: drawer.v.px(64)
+                        radius: 8
+                        placeholderText: drawer.blockedKind === "limit" ? qsTr("Go on where you left off.")
+                                                                        : qsTr("Type the answer the worker gets…")
+                    }
+                    QueueButton {
+                        visible: drawer.blockedKind !== "prompt"
+                        qv: drawer.v
+                        text: qsTr("Send answer")
+                        primary: drawer.blockedKind !== "sandbox"
+                        fill: drawer.v.cBlocked
+                        onClicked: {
+                            const text = answer.text.trim()
+                                         || (drawer.blockedKind === "limit" ? answer.placeholderText : "")
+                            if (!text) { answer.forceActiveFocus(); return }
+                            if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                            const id = drawer.it.id
+                            drawer.v.qmMessage(drawer.it.pane, text, () => { if (drawer.v.selected === id) answer.text = "" })
+                        }
+                    }
+                }
+            }
+
+            // The lead's answers (docs/queue.md, "The lead"): what it decided
+            // for the worker, so you read decisions instead of relaying them,
+            // and can overrule the last one.
+            Column {
+                objectName: "queueLeadAnswers"
+                visible: drawer.answers.length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("The lead's answers") }
+                Repeater {
+                    model: drawer.answers
+                    delegate: Column {
+                        required property var modelData
+                        required property int index
+                        width: parent.width
+                        spacing: drawer.v.px(4)
+                        Text {
+                            objectName: "queueLeadAnswer"
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: modelData.kind === "answer" ? qsTr("Answered by lead: %1").arg(modelData.text)
+                                  : modelData.kind === "escalate" ? qsTr("Escalated by lead: %1").arg(modelData.text)
+                                  : modelData.kind === "overrule" ? qsTr("Overruled by you: %1").arg(modelData.text)
+                                                                  : modelData.text
+                            color: drawer.v.cText
+                            font.pixelSize: drawer.v.px(13)
+                            font.weight: modelData.kind === "overrule" ? Font.DemiBold : Font.Normal
+                        }
+                        Text {
+                            visible: (modelData.question || "").length > 0
+                            width: parent.width
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                            text: qsTr("Asked: %1").arg((modelData.question || "").trim())
+                            color: drawer.v.cSub
+                            font.pixelSize: drawer.v.px(11)
+                        }
+                    }
+                }
+                QueueButton {
+                    objectName: "queueOverrule"
+                    // Only while the worker works on the answer (or waits again):
+                    // in review, Send back carries a correction.
+                    visible: (drawer.state_ === "running" || drawer.state_ === "blocked")
+                             && drawer.lastLeadAnswer >= 0 && !drawer.overruling
+                    qv: drawer.v
+                    text: qsTr("Overrule…")
+                    onClicked: { drawer.overruling = true; Qt.callLater(() => overruleText.forceActiveFocus()) }
+                }
+                ThemedTextArea {
+                    id: overruleText
+                    objectName: "queueOverruleText"
+                    visible: drawer.overruling
+                    width: parent.width
+                    implicitHeight: drawer.v.px(64)
+                    radius: 8
+                    placeholderText: qsTr("Your correction: the worker gets it as overruling the lead…")
+                }
+                Flow {
+                    visible: drawer.overruling
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    QueueButton {
+                        objectName: "queueSendOverrule"
+                        qv: drawer.v
+                        text: qsTr("Send correction")
+                        primary: true
+                        onClicked: {
+                            const text = overruleText.text.trim()
+                            if (!text) { overruleText.forceActiveFocus(); return }
+                            const id = drawer.it.id
+                            drawer.v.act("queue_overrule", id, { text: text }, () => {
+                                if (drawer.v.selected === id) {
+                                    overruleText.text = ""
+                                    drawer.overruling = false
+                                }
+                                drawer.v.say(qsTr("Sent to the worker as a correction."), false)
+                            })
+                        }
+                    }
+                    QueueButton {
+                        qv: drawer.v
+                        text: qsTr("Cancel")
+                        onClicked: { overruleText.text = ""; drawer.overruling = false }
+                    }
+                }
+            }
+
+            Column {
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Spec") }
+                Markdown {
+                    objectName: "queueSpec"
+                    text: (drawer.d.spec || "").trim() || (drawer.d.id ? qsTr("(empty)") : "…")
+                }
+            }
+
+            // In review: what it was asked to be done when, beside the
+            // report and checks it's judged by.
+            Column {
+                objectName: "queueDrawerDoneWhen"
+                visible: drawer.state_ === "review"
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Done when") }
+                Markdown {
+                    objectName: "queueDoneWhen"
+                    text: drawer.v.doneWhenOf(drawer.it, drawer.d)
+                    color: drawer.v.cText
+                }
+            }
+
+            Column {
+                visible: (drawer.d.report || "").length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Report") }
+                Markdown { objectName: "queueReport"; text: (drawer.d.report || "").trim() }
+            }
+
+            // The worker's evidence (its evidence folder): pictures as
+            // thumbnails in a wrapping row, other files as links; a tap opens one.
+            Column {
+                id: evidenceCol
+                objectName: "queueEvidence"
+                visible: drawer.evidenceImages.length + drawer.evidenceFiles.length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Evidence") }
+                Flow {
+                    visible: drawer.evidenceImages.length > 0
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    Repeater {
+                        model: drawer.evidenceImages
+                        delegate: Column {
+                            id: thumb
+                            required property var modelData
+                            objectName: "queueEvidenceThumb:" + modelData.name
+                            width: drawer.v.px(120)
+                            spacing: drawer.v.px(4)
+                            Rectangle {
+                                width: parent.width
+                                height: drawer.v.px(80)
+                                radius: 6
+                                color: drawer.v.cLine
+                                border.width: 1
+                                border.color: thumbHover.hovered ? drawer.v.cRunning : drawer.v.cLine
+                                clip: true
+                                Image {
+                                    anchors.fill: parent
+                                    anchors.margins: 1
+                                    source: drawer.v.fileUrl(thumb.modelData.path)
+                                    sourceSize.width: drawer.v.px(240)
+                                    fillMode: Image.PreserveAspectCrop
+                                    asynchronous: true
+                                    cache: false
+                                }
+                            }
+                            Text {
+                                width: parent.width
+                                text: thumb.modelData.name
+                                color: drawer.v.cSub
+                                elide: Text.ElideMiddle
+                                font.pixelSize: drawer.v.px(11)
+                            }
+                            HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
+                            TapHandler {
+                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                onPressedChanged: if (pressed) drawer.v.activated()
+                                onTapped: drawer.v.openEvidence(thumb.modelData)
+                            }
+                            ToolTip.visible: thumbHover.hovered
+                            ToolTip.delay: 600
+                            ToolTip.text: thumb.modelData.path
+                        }
+                    }
+                }
+                Repeater {
+                    model: drawer.evidenceFiles
+                    delegate: Item {
+                        id: fileLink
+                        required property var modelData
+                        objectName: "queueEvidenceLink:" + modelData.name
+                        width: parent.width
+                        height: fileText.implicitHeight
+                        Text {
+                            id: fileText
+                            width: parent.width
+                            text: fileLink.modelData.name
+                            color: linkHover.hovered ? drawer.v.cText : drawer.v.cRunning
+                            elide: Text.ElideMiddle
+                            font.family: drawer.v.mono
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onPressedChanged: if (pressed) drawer.v.activated()
+                            onTapped: drawer.v.openEvidence(fileLink.modelData)
+                        }
+                    }
+                }
+            }
+
+            // The agent review: what it's doing now, and each verdict so far.
+            Column {
+                objectName: "queueDrawerAgentReview"
+                visible: drawer.v.reviewLine(drawer.it).length > 0 || drawer.reviews.length > 0
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading { text: qsTr("Agent review") }
+                Text {
+                    objectName: "queueDrawerVerdict"
+                    visible: text.length > 0
+                    width: parent.width
+                    text: drawer.v.reviewLine(drawer.it)
+                    color: drawer.v.cText
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: drawer.v.px(13)
+                    font.weight: Font.Medium
+                }
+                Repeater {
+                    objectName: "queueDrawerReviews"
+                    model: drawer.reviews
+                    delegate: Column {
+                        required property var modelData
+                        width: parent.width
+                        spacing: drawer.v.px(4)
+                        Text {
+                            width: parent.width
+                            // "Review 1 (opus) · accepted · left for you"
+                            text: (modelData.review_model
+                                   ? qsTr("Review %1 (%2)").arg(modelData.round || 1).arg(modelData.review_model)
+                                   : qsTr("Review %1").arg(modelData.round || 1))
+                                  + " · " + qsTr("%1 · %2").arg(modelData.label || modelData.verdict)
+                                  .arg(drawer.v.reviewActionText(modelData))
+                                  + ((modelData.followups || []).length ? " · " + qsTr("follow-ups %1").arg(modelData.followups.join(", ")) : "")
+                            color: drawer.v.cSub
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: drawer.v.px(12)
+                        }
+                        Markdown { width: parent.width; text: String(modelData.text || "").trim() }
+                    }
+                }
+            }
+
+            // Checks: each one's result; Check output shows what it printed.
+            Column {
+                visible: !!drawer.it.checks
+                width: parent.width
+                spacing: drawer.v.px(8)
+                Heading {
+                    text: qsTr("Checks") + (drawer.it.diff ? " · " + drawer.it.diff : "")
+                }
+                QueueChecks {
+                    width: parent.width
+                    qv: drawer.v
+                    item: drawer.it
+                    checks: drawer.checks
+                    showOutput: drawer.showOutput
+                }
+            }
+
+            // The actions for its state.
+            Column {
+                width: parent.width
+                spacing: drawer.v.px(10)
+
+                Text {
+                    visible: drawer.deciding
+                    text: qsTr("Feedback for the worker (Send back)")
+                    color: drawer.v.cSub
+                    font.pixelSize: drawer.v.px(12)
+                }
+                ThemedTextArea {
+                    id: feedback
+                    objectName: "queueFeedback"
+                    visible: drawer.deciding
+                    width: parent.width
+                    implicitHeight: drawer.v.px(84)
+                    radius: 8
+                    placeholderText: qsTr("What to fix…")
+                }
+                Flow {
+                    width: parent.width
+                    spacing: drawer.v.px(8)
+                    // review
+                    QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Accept"); primary: true
+                        onClicked: drawer.v.accept(drawer.it.id) }
+                    QueueButton { objectName: "queueDrawerAcceptNext"; qv: drawer.v; text: qsTr("Accept & start next")
+                        readonly property var next: drawer.deciding ? drawer.v.nextDraftAfter(drawer.it.id) : null
+                        shown: next !== null
+                        onClicked: drawer.v.acceptAndStartNext(drawer.it.id)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: next ? qsTr("Accept, then mark %1 ready").arg(next.label || next.title) : "" }
+                    QueueButton { objectName: "queueDrawerSendBack"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Send back")
+                        onClicked: drawer.v.sendBack(drawer.it.id, feedback) }
+                    // While the agent reviews: the escape, behind a menu, as
+                    // deciding early races its verdict unless it's stopped first.
+                    QueueButton { id: reviewMore; objectName: "queueDrawerReviewMore"; qv: drawer.v; text: "\u22ef"
+                        shown: drawer.state_ === "review" && !drawer.deciding
+                        onClicked: reviewMenu.popup(reviewMore, 0, reviewMore.height)
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("The agent is reviewing it: its verdict comes first") }
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review" || drawer.state_ === "done"; text: qsTr("Add fix")
+                        onClicked: drawer.v.addFix(drawer.it) }
+                    // draft and ready
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
+                        onClicked: drawer.v.act("queue_ready", drawer.it.id) }
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "draft" || drawer.state_ === "ready"; text: qsTr("Edit spec")
+                        onClicked: drawer.v.openFile(drawer.it.file) }
+                    // stale
+                    QueueButton { qv: drawer.v; shown: drawer.state_ === "stale"; text: qsTr("Retry"); primary: true
+                        fill: drawer.v.cBlocked
+                        onClicked: drawer.v.act("queue_retry", drawer.it.id) }
+                    // the worker and its work
+                    QueueButton { qv: drawer.v; text: qsTr("Open diff")
+                        shown: !!drawer.it.worktree && ["running", "checking", "review", "blocked", "stale"].indexOf(drawer.state_) >= 0
+                        onClicked: drawer.v.openItemDiff(drawer.it) }
+                    QueueButton { qv: drawer.v; text: drawer.showOutput ? qsTr("Hide check output") : qsTr("Check output")
+                        shown: drawer.checks.some(c => (c.output_tail || "").length > 0)
+                        onClicked: drawer.showOutput = !drawer.showOutput }
+                    QueueButton { qv: drawer.v; text: qsTr("Go to pane")
+                        shown: !!drawer.it.pane
+                        onClicked: drawer.v.goToPane(drawer.it.pane) }
+                    QueueButton { qv: drawer.v; text: qsTr("Retry")
+                        shown: drawer.state_ === "review" || drawer.state_ === "blocked"
+                        onClicked: drawer.v.act("queue_retry", drawer.it.id) }
+                    QueueButton { qv: drawer.v; text: drawer.confirmDrop ? qsTr("Drop it") : qsTr("Drop"); danger: true
+                        shown: drawer.state_ !== "done" && drawer.state_ !== "dropped" && drawer.state_ !== ""
+                        onClicked: {
+                            if (!drawer.confirmDrop) { drawer.confirmDrop = true; dropTimer.restart(); return }
+                            drawer.confirmDrop = false
+                            const id = drawer.it.id
+                            drawer.v.act("queue_drop", id, {}, () => { if (drawer.v.selected === id) drawer.v.closeDrawer() })
+                        } }
+                }
+                Menu {
+                    id: reviewMenu
+                    objectName: "queueDrawerReviewMenu"
+                    background: Rectangle {
+                        implicitWidth: drawer.v.px(220)
+                        color: appTheme.surface
+                        radius: Math.min(6, appTheme.radius)
+                        border.color: appTheme.surface0
+                    }
+                    MenuItem {
+                        id: decideItem
+                        objectName: "queueDrawerDecide"
+                        text: qsTr("Decide without the reviewer")
+                        implicitHeight: drawer.v.px(32)
+                        contentItem: Text {
+                            leftPadding: drawer.v.px(4)
+                            text: decideItem.text
+                            color: drawer.v.cText
+                            font.pixelSize: drawer.v.px(13)
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            color: decideItem.highlighted ? drawer.v.cLine : "transparent"
+                            radius: Math.min(4, appTheme.radius)
+                        }
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Stops the reviewer (its pane closes), then Accept and Send back are yours")
+                        onTriggered: drawer.v.decideWithoutReviewer(drawer.it.id)
+                    }
+                }
+                Text {
+                    visible: drawer.v.notice.length > 0
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: drawer.v.notice
+                    color: drawer.v.noticeIsError ? drawer.v.cDanger : drawer.v.cSub
+                    font.pixelSize: drawer.v.px(12)
+                }
+            }
+        }
+    }
+}

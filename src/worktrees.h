@@ -34,6 +34,9 @@ inline const QString kNotARepository =
     QStringLiteral("Not a git repository — worktree commands need a directory inside one");
 
 QString repositoryRoot(const QString& directory);
+// The main checkout of the repository holding `directory`, a worktree's too
+// (canonical), or empty.
+QString mainCheckout(const QString& directory);
 bool isValidBranchName(const QString& branch);
 QList<Info> parsePorcelain(const QString& output);
 // <parent of repo>/<repo name>.worktrees/<branch with / as ->
@@ -76,6 +79,11 @@ std::optional<StatusSummary> statusSummary(const QString& path);
 // branch that `target` lacks are named, since the branch (and they) stay.
 QString removeMessage(const QString& name, const std::optional<StatusSummary>& summary, bool hasPane,
                       int ahead = 0, const QString& target = {});
+
+// A CLI's path: on PATH, else in the usual user and system bin folders (mise's
+// shims, ~/.local/bin, /usr/local/bin, /usr/bin), as a desktop launch's PATH
+// may lack them. Empty when it isn't installed.
+QString findTool(const QString& name);
 
 } // namespace worktree
 

@@ -55,6 +55,8 @@ class Config : public QObject {
     Q_PROPERTY(QStringList remoteAllowedOrigins READ remoteAllowedOrigins NOTIFY changed)
     Q_PROPERTY(QVariantList remoteHosts READ remoteHosts NOTIFY changed)
     Q_PROPERTY(bool skillsDelegate READ skillsDelegate NOTIFY changed)
+    Q_PROPERTY(bool queueEnabled READ queueEnabled NOTIFY changed)
+    Q_PROPERTY(int queueMaxRunning READ queueMaxRunning NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -120,6 +122,30 @@ public:
     bool alarmEnabled() const { return flag("alarm", "enabled", true); }
     // [tasks] headless_workers: task workers start with no pane (Agents inbox).
     bool headlessWorkers() const { return flag("tasks", "headless_workers", false); }
+    // [queue] (experimental, docs/queue.md): a per-repository backlog of specs
+    // that Cortland runs as tasks. enabled: off by default; nothing of the
+    // queue is reachable without it. max_running: workers at once per repo.
+    bool queueEnabled() const { return flag("queue", "enabled", false); }
+    int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
+    // [queue] worker: the command an item without `worker:` runs.
+    QString queueWorker() const { return str("queue", "worker", QStringLiteral("claude")); }
+    // [queue] reviewer: the command that reviews an item once its checks
+    // pass (an item's or stack's review_by: wins); empty, one at least as
+    // capable as the worker and from another installed family: Neon via agy,
+    // else codex, else claude --model opus (queue::defaultReviewer; a Codex
+    // or agy worker gets Opus). review: how far its verdict goes
+    // (suggest | send_back | accept | off); max_review_rounds: send backs it
+    // makes by itself before the item is yours; followups: draft | ready, what
+    // the fix items it adds start as.
+    QString queueReviewer() const { return str("queue", "reviewer", QString()); }
+    QString queueReview() const { return str("queue", "review", QStringLiteral("suggest")); }
+    // [queue] lead_timeout: how long a worker's question waits for the
+    // stack's lead (the planning agent's pane) before it comes to you.
+    QString queueLeadTimeout() const { return str("queue", "lead_timeout", QStringLiteral("10m")); }
+    int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
+    bool queueFollowupsReady() const {
+        return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");
+    }
     bool sandboxAutoApprove() const { return flag("sandbox", "auto_approve", true); }
     bool sandboxAllowNetwork() const { return flag("sandbox", "allow_network", true); }
     QStringList sandboxExtraRw() const { return stringList("sandbox", "extra_rw"); }

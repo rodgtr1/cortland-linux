@@ -3,6 +3,7 @@
 #include "approvals.h"
 #include "automation.h"
 #include "config.h"
+#include "queuemodel.h"
 #include "terminalview.h"
 
 #include <QDBusConnection>
@@ -38,6 +39,33 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
     // A tick later, so the command that failed has been recorded first.
     connect(automation, &Automation::failureMarkChanged, this,
             [this](const QString& paneId, bool marked) { onFailureMark(paneId, marked); }, Qt::QueuedConnection);
+
+    // A queue item that needs you: a worker's question, a prompt, a limit, a
+    // sandbox denial, a stale base, a stop, or the reviewer's verdict handed
+    // to you; or a stack ready for its PR. Like an agent at a prompt.
+    connect(QueueEvents::instance(), &QueueEvents::needsYou, this, [this](const QVariantMap& n) {
+        const QString pane = n.value("pane").toString();
+        if (!inForeground()) emit wantAttention();
+        if (!allowed("needs_input", false)) return;
+        const QString kind = n.value("kind").toString();
+        // A stack whose phases are all accepted: one notification, for its PR.
+        if (kind == "stack_ready") {
+            send(QStringLiteral("queue:") + n.value("stack").toString(), Kind::NeedsInput,
+                 tr("Queue: stack %1 is ready for a PR").arg(n.value("title").toString()),
+                 n.value("reason").toString());
+            return;
+        }
+        const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
+                              : kind == "review"  ? tr("Queue: %1 is yours to review").arg(n.value("id").toString())
+                              // Still the reviewer's: its pane waits at a prompt.
+                              : kind == "reviewer_prompt" ? tr("Queue: %1's reviewer waits at a prompt").arg(n.value("id").toString())
+                              : n.value("state") == "stale" ? tr("Queue: %1 is stale").arg(n.value("id").toString())
+                              : n.value("state") == "review" ? tr("Queue: %1 was stopped").arg(n.value("id").toString())
+                                                             : tr("Queue: %1 needs you").arg(n.value("id").toString());
+        const QString body = n.value("title").toString() + QStringLiteral("\n") + n.value("reason").toString();
+        // Keyed by the worker's pane, so clicking it shows the pane.
+        send(pane.isEmpty() ? QStringLiteral("queue:") + n.value("id").toString() : pane, Kind::NeedsInput, title, body);
+    });
 
     auto bus = QDBusConnection::sessionBus();
     bus.connect(kService, kPath, kService, "ActionInvoked", this, SLOT(onActionInvoked(uint, QString)));

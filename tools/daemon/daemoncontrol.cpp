@@ -259,6 +259,9 @@ void DaemonServer::applyConfig() {
         if (r.contains(QStringLiteral("cache_read"))) mr.cacheReadPerMTok = r.value(QStringLiteral("cache_read")).toDouble();
         m_rates.insert(it.key(), mr);
     }
+    // [queue] enabled read live: turned on in Preferences, the open tasks'
+    // queues load now, as at startup; requests check the flag each time.
+    queueLoadTaskRoots();
 }
 
 bool DaemonServer::startControlSockets() {
@@ -348,6 +351,9 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     resolveStatusWaiters(sessionId, state, false);
 
     feedTurn(s);
+    // A queue worker stopped at a prompt (or went back to work): its runner hears.
+    if (!s->exited && isQueueLead(m_parentOf.value(pid)))
+        queueWorkerEvent(pid, {{QStringLiteral("type"), QStringLiteral("agent_state")}, {QStringLiteral("state"), state}});
 
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("agent_state")},
                     {QStringLiteral("sessionId"), sessionId},
@@ -1280,6 +1286,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     const bool restricted = conn->restricted();
     const bool needsCaller = restricted || action.startsWith(QLatin1String("task_")) ||
+                             action.startsWith(QLatin1String("queue_")) ||
                              action == QLatin1String("pane_message") || action == QLatin1String("wait_children") ||
                              action == QLatin1String("pane_split") || action == QLatin1String("approval_resolve") ||
                              action == QLatin1String("verify_run");
@@ -1606,7 +1613,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (s && !s->tabId().isEmpty()) ev[QStringLiteral("tab_id")] = s->tabId();
         if (usage.contains(QStringLiteral("model"))) ev[QStringLiteral("model")] = usage.value(QStringLiteral("model")).toString();
         if (const auto u = usageFrom(usage)) {
-            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) ev[QStringLiteral("cost_usd")] = *cost;
+            if (const auto cost = telemetry::estimatedCostUSD(*u, m_rates)) {
+                ev[QStringLiteral("cost_usd")] = *cost;
+                // A queue item's budget_usd (daemonqueue.cpp).
+                if (isQueueLead(m_parentOf.value(paneId))) queueWorkerCost(paneId, *cost);
+            }
         }
         broadcastIpcEvent(ev);
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("telemetry")},
@@ -1752,6 +1763,22 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (action.startsWith(QLatin1String("task_"))) {
         handleTask(conn, action, req, paneId, callerPaneId, callerSession);
+        return;
+    }
+
+    // The queue (docs/queue.md, daemonqueue.cpp).
+    static const QSet<QString> kQueueActions = {
+        QStringLiteral("queue_add"),   QStringLiteral("queue_list"),      QStringLiteral("queue_show"),
+        QStringLiteral("queue_ready"), QStringLiteral("queue_accept"),    QStringLiteral("queue_send_back"),
+        QStringLiteral("queue_retry"), QStringLiteral("queue_drop"),      QStringLiteral("queue_start"),
+        QStringLiteral("queue_stop"),  QStringLiteral("queue_status"),    QStringLiteral("queue_order"),
+        QStringLiteral("queue_template"), QStringLiteral("queue_allow"),    QStringLiteral("queue_verdict"),
+        QStringLiteral("queue_answer"), QStringLiteral("queue_escalate"), QStringLiteral("queue_overrule"),
+        QStringLiteral("queue_stack_dismiss"), QStringLiteral("queue_stack_diff"), QStringLiteral("queue_stack_pr"),
+        QStringLiteral("queue_decide"),
+    };
+    if (kQueueActions.contains(action)) {
+        handleQueue(conn, action, req, callerPaneId, callerSession);
         return;
     }
 

@@ -13,6 +13,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStandardPaths>
 #include <QtConcurrent/QtConcurrentRun>
 
 namespace worktree {
@@ -101,6 +102,15 @@ QString repositoryRoot(const QString& directory) {
     if (!QFileInfo(directory).isDir()) return {};
     const Git g = git(directory, {"rev-parse", "--show-toplevel"}, 10000);
     return g.ok ? g.out.trimmed() : QString();
+}
+
+QString mainCheckout(const QString& directory) {
+    if (directory.isEmpty() || !QFileInfo(directory).isDir()) return {};
+    const Git g = git(directory, {"rev-parse", "--path-format=absolute", "--git-common-dir"}, 10000);
+    if (!g.ok) return {};
+    const QString common = QDir::cleanPath(g.out.trimmed());
+    if (QFileInfo(common).fileName() != ".git") return {};
+    return QFileInfo(QFileInfo(common).absolutePath()).canonicalFilePath();
 }
 
 bool isValidBranchName(const QString& b) {
@@ -210,6 +220,15 @@ Result<QString> commitAll(const QString& path, const QString& message) {
     const Git c = git(path, {"commit", "-m", trimmed});
     if (!c.ok) return Result<QString>::fail(trimmedOr(c.out + "\n" + c.err, "git commit failed"));
     return Result<QString>::ok(c.out.trimmed());
+}
+
+QString findTool(const QString& name) {
+    const QString onPath = QStandardPaths::findExecutable(name);
+    if (!onPath.isEmpty()) return onPath;
+    const QString home = QDir::homePath();
+    return QStandardPaths::findExecutable(
+        name, {home + "/.local/share/mise/shims", home + "/.local/bin", QStringLiteral("/usr/local/bin"),
+               QStringLiteral("/usr/bin")});
 }
 
 int commitsAhead(const QString& directory, const QString& target, const QString& branch) {

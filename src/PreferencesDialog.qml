@@ -571,6 +571,19 @@ Dialog {
                             text: qsTr("Your own copy is installed (%1); Cortland leaves it alone.").arg(agentInstaller.userDelegateAgents.join(", "))
                         }
 
+                        Heading { text: qsTr("Work queue") }
+                        Check {
+                            objectName: "queueEnabledCheck"
+                            section: "queue"; key: "enabled"; fallback: false
+                            text: qsTr("Run queued specs as agent tasks, checked and reviewed by another model")
+                            // Wrapped, not elided, in a narrow window.
+                            Component.onCompleted: {
+                                contentItem.wrapMode = Text.WordWrap
+                                contentItem.elide = Text.ElideNone
+                            }
+                        }
+                        Help { text: qsTr("New in this version. Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically: each item waits for you to accept it. Once it's on, the queue panel appears in the sidebar.") }
+
                         Heading { text: qsTr("When an agent finishes a turn that changed files") }
                         Choice {
                             Layout.preferredWidth: 360

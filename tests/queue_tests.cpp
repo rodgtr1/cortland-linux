@@ -1,0 +1,1971 @@
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QTemporaryDir>
+#include <QtTest>
+
+#include "queue.h"
+
+using namespace queue;
+
+namespace {
+
+Item make(const QString& id, State state, const QStringList& after = {}, const QString& branch = {}) {
+    Item it;
+    it.id = id;
+    it.title = id;
+    it.state = state;
+    it.after = after;
+    it.branch = branch;
+    return it;
+}
+
+Lookup lookupIn(const QList<Item>& items) {
+    return [&items](const QString& id) -> const Item* {
+        for (const Item& it : items)
+            if (it.id == id) return &it;
+        return nullptr;
+    };
+}
+
+QString readFile(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QString::fromUtf8(f.readAll());
+}
+
+}  // namespace
+
+class QueueTests : public QObject {
+    Q_OBJECT
+
+private slots:
+    // ---- Ids ----
+    void ids_useTaskAlphabetWithPrefix() {
+        int n = 0;
+        const QString q = newItemId([](const QString& id) { return id == "qaaaa"; }, [&](int) { return n++ < 4 ? 0 : 1; });
+        QCOMPARE(q, QStringLiteral("qbbbb"));
+        QVERIFY(isItemId(q));
+        QVERIFY(!isStackId(q));
+        const QString s = newStackId([](const QString&) { return false; }, [](int) { return 2; });
+        QCOMPARE(s, QStringLiteral("scccc"));
+        QVERIFY(isStackId(s));
+        for (int i = 0; i < 50; ++i) {
+            const QString r = newItemId([](const QString&) { return false; });
+            QVERIFY2(isItemId(r), qPrintable(r));
+            QVERIFY(!r.mid(1).contains(QRegularExpression("[01ilo]")));
+        }
+        QVERIFY(!isItemId("tabcd"));
+        QVERIFY(!isItemId("qabc"));
+        QVERIFY(!isItemId("qABCD"));
+    }
+
+    void paths() {
+        const QString dir = queueDir("/r");
+        QCOMPARE(dir, QStringLiteral("/r/.cortland/queue"));
+        QCOMPARE(itemPath(dir, "q7k2m"), QStringLiteral("/r/.cortland/queue/q7k2m.md"));
+        QCOMPARE(stackPath(dir, "s9qd2"), QStringLiteral("/r/.cortland/queue/stacks/s9qd2.md"));
+    }
+
+    // ---- Parse / render ----
+    void parse_docExample() {
+        const QString text =
+            "---\n"
+            "title: Sort search results by updated_at\n"
+            "state: ready            # see States\n"
+            "worker: claude --model opus\n"
+            "after: [q7k2m]          # optional: items this builds on\n"
+            "after_mode: accept      # accept (default) | checks\n"
+            "stack: s9qd2            # set when the item belongs to a stack\n"
+            "done_when: verify       # default; or a sentence the worker reports against\n"
+            "timeout: 2h             # phase 4\n"
+            "budget_usd: 10          # phase 4\n"
+            "---\n"
+            "Do the thing.\n\n## Not a heading of ours\n";
+        QString err;
+        const auto it = parseItem(text, "qabcd", &err);
+        QVERIFY2(it, qPrintable(err));
+        QCOMPARE(it->id, QStringLiteral("qabcd"));
+        QCOMPARE(it->title, QStringLiteral("Sort search results by updated_at"));
+        QCOMPARE(it->state, State::Ready);
+        QCOMPARE(it->worker, QStringLiteral("claude --model opus"));
+        QCOMPARE(it->after, QStringList{"q7k2m"});
+        QCOMPARE(it->afterMode, AfterMode::Accept);
+        QCOMPARE(it->stack, QStringLiteral("s9qd2"));
+        QCOMPARE(it->doneWhen, QStringLiteral("verify"));
+        QCOMPARE(it->timeout, QStringLiteral("2h"));
+        QCOMPARE(it->budgetUsd, QStringLiteral("10"));
+        QCOMPARE(it->body, QStringLiteral("Do the thing.\n\n## Not a heading of ours\n"));
+        // Nothing changed: the file comes back byte for byte, comments and all.
+        QCOMPARE(renderItem(*it), text);
+    }
+
+    void parse_noFrontMatterIsDraftBody() {
+        const auto it = parseItem("just a spec\n---\nwith a rule\n", "qabcd");
+        QVERIFY(it);
+        QCOMPARE(it->state, State::Draft);
+        QCOMPARE(it->body, QStringLiteral("just a spec\n---\nwith a rule\n"));
+        QVERIFY(it->fields.isEmpty());
+        // Without state the front matter still means draft.
+        const auto it2 = parseItem("---\ntitle: x\n---\nbody", "qabcd");
+        QCOMPARE(it2->state, State::Draft);
+        QCOMPARE(it2->body, QStringLiteral("body"));
+    }
+
+    void parse_errors() {
+        QString err;
+        QVERIFY(!parseItem("---\nstate: bogus\n---\n", "q", &err));
+        QVERIFY(err.contains("bogus"));
+        QVERIFY(!parseItem("---\nafter_mode: sometimes\n---\n", "q", &err));
+        QVERIFY(err.contains("after_mode"));
+        QVERIFY(!parseItem("---\ntitle: x\nno end\n", "q", &err));
+        QVERIFY(err.contains("closing"));
+    }
+
+    void parse_valuesQuotesCommentsLists() {
+        const auto it = parseItem("---\n"
+                                  "title: \"Fix: the # thing\"   # a comment\n"
+                                  "worker: 'it''s'\n"
+                                  "after:\n  - qaaaa\n  - qbbbb\n"
+                                  "fixes: [qcccc, \"qdddd\"]\n"
+                                  "done_when: issue #42 is closed\n"
+                                  "after_mode: checks\n"
+                                  "order: 3\n"
+                                  "sandbox: false\n"
+                                  "auto_rounds: 1\n"
+                                  "---\n",
+                                  "qabcd");
+        QVERIFY(it);
+        QCOMPARE(it->title, QStringLiteral("Fix: the # thing"));
+        QCOMPARE(it->worker, QStringLiteral("it's"));
+        QCOMPARE(it->after, (QStringList{"qaaaa", "qbbbb"}));
+        QCOMPARE(it->fixes, (QStringList{"qcccc", "qdddd"}));
+        QCOMPARE(it->doneWhen, QStringLiteral("issue #42 is closed"));
+        QCOMPARE(it->afterMode, AfterMode::Checks);
+        QCOMPARE(it->order, std::optional<int>(3));
+        QCOMPARE(it->sandbox, false);
+        QCOMPARE(it->autoRounds, 1);
+    }
+
+    void render_unknownFieldsKeptOnRewrite() {
+        const QString text = "---\n"
+                             "# a note to myself\n"
+                             "title: Old\n"
+                             "priority: high   # not ours\n"
+                             "labels:\n  - a\n  - b\n"
+                             "state: draft\n"
+                             "worker: codex   # who\n"
+                             "---\nSpec body\n";
+        auto it = parseItem(text, "qabcd");
+        QVERIFY(it);
+        it->title = "New: title";
+        it->state = State::Running;
+        it->branch = "queue/qabcd-new";
+        it->worker.clear();
+        const QString out = renderItem(*it);
+        QCOMPARE(out, QStringLiteral("---\n"
+                                     "# a note to myself\n"
+                                     "title: \"New: title\"\n"
+                                     "priority: high   # not ours\n"
+                                     "labels:\n  - a\n  - b\n"
+                                     "state: running\n"
+                                     "branch: queue/qabcd-new\n"
+                                     "---\nSpec body\n"));
+        // And it reads back the same.
+        const auto again = parseItem(out, "qabcd");
+        QCOMPARE(again->title, QStringLiteral("New: title"));
+        QCOMPARE(again->state, State::Running);
+        QCOMPARE(again->branch, QStringLiteral("queue/qabcd-new"));
+        QCOMPARE(renderItem(*again), out);
+    }
+
+    void render_newItemRoundTrips() {
+        Item it;
+        it.id = "qabcd";
+        it.title = "- starts with a dash";
+        it.state = State::Review;
+        it.after = {"qaaaa", "qbbbb"};
+        it.afterMode = AfterMode::Checks;
+        it.doneWhen = "the app shows \"hello\"";
+        it.order = 2;
+        it.sandbox = false;
+        it.checks = "pass";
+        it.fixes = {"qcccc"};
+        it.fixOf = "qdddd";
+        it.autoRounds = 1;
+        it.reason = "worker exited";
+        it.body = "line 1\n\n  line 2\n";
+        const QString text = renderItem(it);
+        QVERIFY(text.startsWith("---\ntitle: \"- starts with a dash\"\nstate: review\n"));
+        const auto back = parseItem(text, "qabcd");
+        QVERIFY(back);
+        QCOMPARE(back->title, it.title);
+        QCOMPARE(back->state, it.state);
+        QCOMPARE(back->after, it.after);
+        QCOMPARE(back->afterMode, it.afterMode);
+        QCOMPARE(back->doneWhen, it.doneWhen);
+        QCOMPARE(back->order, it.order);
+        QCOMPARE(back->sandbox, it.sandbox);
+        QCOMPARE(back->checks, it.checks);
+        QCOMPARE(back->fixes, it.fixes);
+        QCOMPARE(back->fixOf, it.fixOf);
+        QCOMPARE(back->autoRounds, it.autoRounds);
+        QCOMPARE(back->reason, it.reason);
+        QCOMPARE(back->body, it.body);
+        // Defaults aren't written.
+        Item plain;
+        plain.title = "t";
+        QCOMPARE(renderItem(plain), QStringLiteral("---\ntitle: t\nstate: draft\n---\n"));
+    }
+
+    void stackFile_roundTrip() {
+        Stack st;
+        st.id = "s9qd2";
+        st.title = "Queue feature";
+        st.items = {"qaaaa", "qbbbb"};
+        const QString text = renderStack(st);
+        QCOMPARE(text, QStringLiteral("---\ntitle: Queue feature\nitems: [qaaaa, qbbbb]\n---\n"));
+        auto back = parseStackFile(text + "context\n", "s9qd2");
+        QVERIFY(back);
+        QCOMPARE(back->title, st.title);
+        QCOMPARE(back->items, st.items);
+        QCOMPARE(back->body, QStringLiteral("context\n"));
+        back->items << "qcccc";
+        QCOMPARE(renderStack(*back),
+                 QStringLiteral("---\ntitle: Queue feature\nitems: [qaaaa, qbbbb, qcccc]\n---\ncontext\n"));
+    }
+
+    // ---- Stack plans ----
+    void stackPlan_splitsSectionsChainedByAfter() {
+        const QString plan = "---\n"
+                             "title: Queue feature\n"
+                             "stack: true\n"
+                             "worker: claude --model opus   # default for every phase\n"
+                             "after: [qzzzz]\n"
+                             "after_mode: checks\n"
+                             "custom: kept\n"
+                             "---\n"
+                             "Shared context.\n\n"
+                             "## Phase 1: file format and state core\n"
+                             "Build the core.\n"
+                             "```\n## not a phase (in a fence)\n```\n\n"
+                             "## Phase 2: runner and CLI\n"
+                             "worker: codex\n"
+                             "done_when: the runner starts an item\n"
+                             "\n"
+                             "Build the runner.\n"
+                             "Note: not a field.\n"
+                             "### Sub heading stays\n"
+                             "## Phase 3: panel ##\n"
+                             "Build the panel.\n";
+        QVERIFY(isStackPlan(plan));
+        QVERIFY(!isStackPlan("---\ntitle: x\n---\n## a\n"));
+        int n = 0;
+        QString err;
+        const auto ps = parseStackPlan(plan, [](const QString& id) { return id == "saaaa"; },
+                                       [&](int) { return (n++ / 4) % 31; }, &err);
+        QVERIFY2(ps, qPrintable(err));
+        QVERIFY(isStackId(ps->stack.id));
+        QCOMPARE(ps->stack.id, QStringLiteral("sbbbb"));  // saaaa was taken
+        QCOMPARE(ps->stack.title, QStringLiteral("Queue feature"));
+        QCOMPARE(ps->stack.body, QStringLiteral("Shared context.\n"));
+        QCOMPARE(ps->items.size(), 3);
+        QCOMPARE(ps->stack.items.size(), 3);
+        QStringList ids;
+        for (const Item& it : ps->items) {
+            QVERIFY(isItemId(it.id));
+            QVERIFY(!ids.contains(it.id));
+            ids << it.id;
+            QCOMPARE(it.stack, ps->stack.id);
+            QCOMPARE(it.afterMode, AfterMode::Checks);
+            QCOMPARE(it.state, State::Draft);
+        }
+        QCOMPARE(ps->stack.items, ids);
+        const Item& p1 = ps->items[0];
+        const Item& p2 = ps->items[1];
+        const Item& p3 = ps->items[2];
+        QCOMPARE(p1.title, QStringLiteral("Phase 1: file format and state core"));
+        QCOMPARE(p1.after, QStringList{"qzzzz"});
+        QCOMPARE(p1.worker, QStringLiteral("claude --model opus"));
+        QCOMPARE(p1.body, QStringLiteral("Build the core.\n```\n## not a phase (in a fence)\n```\n"));
+        QCOMPARE(p2.title, QStringLiteral("Phase 2: runner and CLI"));
+        QCOMPARE(p2.after, QStringList{p1.id});
+        QCOMPARE(p2.worker, QStringLiteral("codex"));
+        QCOMPARE(p2.doneWhen, QStringLiteral("the runner starts an item"));
+        QCOMPARE(p2.body, QStringLiteral("Build the runner.\nNote: not a field.\n### Sub heading stays\n"));
+        QCOMPARE(p3.title, QStringLiteral("Phase 3: panel"));
+        QCOMPARE(p3.after, QStringList{p2.id});
+        QCOMPARE(p3.worker, QStringLiteral("claude --model opus"));
+        // Each phase renders as an ordinary item file, with the plan's unknown
+        // fields and without its title/stack: true/after.
+        const QString text = renderItem(p2);
+        const auto back = parseItem(text, p2.id);
+        QVERIFY(back);
+        QCOMPARE(back->stack, ps->stack.id);
+        QCOMPARE(back->after, QStringList{p1.id});
+        QCOMPARE(back->title, p2.title);
+        QCOMPARE(back->worker, QStringLiteral("codex"));
+        QVERIFY(text.contains("custom: kept\n"));
+        QVERIFY(!text.contains("stack: true"));
+        QVERIFY(!text.contains("qzzzz"));
+    }
+
+    void stackPlan_needsSections() {
+        QString err;
+        QVERIFY(!parseStackPlan("---\nstack: true\n---\nno phases\n", {}, {}, &err));
+        QVERIFY(err.contains("##"));
+    }
+
+    // ---- State machine ----
+    void stateMachine_everyArrow_data() {
+        QTest::addColumn<State>("from");
+        QTest::addColumn<Event>("event");
+        QTest::addColumn<int>("rounds");
+        QTest::addColumn<State>("to");
+        QTest::newRow("draft ready") << State::Draft << Event::MarkReady << 0 << State::Ready;
+        QTest::newRow("ready start") << State::Ready << Event::Start << 0 << State::Running;
+        QTest::newRow("running report") << State::Running << Event::Report << 0 << State::Checking;
+        QTest::newRow("checking pass") << State::Checking << Event::ChecksPass << 0 << State::Review;
+        QTest::newRow("checking fail, auto round") << State::Checking << Event::ChecksFail << 0 << State::Running;
+        QTest::newRow("checking fail again") << State::Checking << Event::ChecksFail << 1 << State::Review;
+        QTest::newRow("review accept") << State::Review << Event::Accept << 0 << State::Done;
+        QTest::newRow("review send back") << State::Review << Event::SendBack << 0 << State::Running;
+        QTest::newRow("review retry") << State::Review << Event::Retry << 0 << State::Ready;
+        QTest::newRow("blocked retry") << State::Blocked << Event::Retry << 0 << State::Ready;
+        QTest::newRow("stale retry") << State::Stale << Event::Retry << 0 << State::Ready;
+        QTest::newRow("running ask") << State::Running << Event::Ask << 0 << State::Blocked;
+        QTest::newRow("blocked answer") << State::Blocked << Event::Answer << 0 << State::Running;
+        QTest::newRow("running exit") << State::Running << Event::Exit << 0 << State::Review;
+        QTest::newRow("running timeout") << State::Running << Event::Timeout << 0 << State::Review;
+        QTest::newRow("running stale") << State::Running << Event::DependencyChanged << 0 << State::Stale;
+        QTest::newRow("checking stale") << State::Checking << Event::DependencyChanged << 0 << State::Stale;
+        QTest::newRow("blocked stale") << State::Blocked << Event::DependencyChanged << 0 << State::Stale;
+        QTest::newRow("review stale") << State::Review << Event::DependencyChanged << 0 << State::Stale;
+        const State all[] = {State::Draft,   State::Ready, State::Running, State::Checking, State::Review,
+                             State::Blocked, State::Stale, State::Done};
+        for (State s : all)
+            QTest::newRow(qPrintable("drop from " + stateName(s))) << s << Event::Drop << 0 << State::Dropped;
+    }
+    void stateMachine_everyArrow() {
+        QFETCH(State, from);
+        QFETCH(Event, event);
+        QFETCH(int, rounds);
+        QFETCH(State, to);
+        const Transition t = next(from, event, rounds);
+        QVERIFY2(t.ok(), qPrintable(t.error));
+        QCOMPARE(*t.state, to);
+    }
+
+    void stateMachine_rejectsTheRest() {
+        // Exactly the arrows above are allowed; everything else is an error.
+        const State states[] = {State::Draft,   State::Ready, State::Running, State::Checking, State::Review,
+                                State::Blocked, State::Stale, State::Done,    State::Dropped};
+        const Event events[] = {Event::MarkReady, Event::Start,  Event::Report, Event::ChecksPass,
+                                Event::ChecksFail, Event::Accept, Event::SendBack, Event::Retry,
+                                Event::Ask,       Event::Answer, Event::Exit,   Event::Timeout,
+                                Event::DependencyChanged, Event::Drop};
+        int allowed = 0;
+        for (State s : states)
+            for (Event e : events) {
+                const Transition t = next(s, e);
+                if (t.ok()) {
+                    ++allowed;
+                } else {
+                    QVERIFY(!t.error.isEmpty());
+                }
+            }
+        // 18 single arrows (fail-again is the same arrow with a used round)
+        // plus drop from 8 states.
+        QCOMPARE(allowed, 18 + 8);
+        QVERIFY(!next(State::Draft, Event::Start).ok());
+        QCOMPARE(next(State::Draft, Event::Start).error, QStringLiteral("can't start an item that's draft"));
+        QVERIFY(!next(State::Done, Event::Retry).ok());
+        QVERIFY(!next(State::Running, Event::Accept).ok());
+        QVERIFY(!next(State::Stale, Event::DependencyChanged).ok());
+        QVERIFY(!next(State::Ready, Event::DependencyChanged).ok());
+        QVERIFY(!next(State::Done, Event::DependencyChanged).ok());
+        QCOMPARE(next(State::Dropped, Event::Drop).error, QStringLiteral("already dropped"));
+    }
+
+    void apply_checksAutoRoundThenFailing() {
+        Item it = make("qaaaa", State::Checking);
+        QVERIFY(apply(it, Event::ChecksFail));
+        QCOMPARE(it.state, State::Running);
+        QCOMPARE(it.autoRounds, 1);
+        QVERIFY(apply(it, Event::Report));
+        QVERIFY(apply(it, Event::ChecksFail));
+        QCOMPARE(it.state, State::Review);
+        QCOMPARE(it.checks, QStringLiteral("fail"));
+        QCOMPARE(it.reason, QStringLiteral("checks failed"));
+        // Send back starts a fresh automatic round.
+        QVERIFY(apply(it, Event::SendBack));
+        QCOMPARE(it.state, State::Running);
+        QCOMPARE(it.autoRounds, 0);
+        QVERIFY(it.checks.isEmpty());
+        QVERIFY(apply(it, Event::Report));
+        QVERIFY(apply(it, Event::ChecksPass));
+        QCOMPARE(it.state, State::Review);
+        QCOMPARE(it.checks, QStringLiteral("pass"));
+        QVERIFY(apply(it, Event::Accept));
+        QCOMPARE(it.state, State::Done);
+    }
+
+    void apply_reasonsAndRetryClears() {
+        Item it = make("qaaaa", State::Running, {}, "queue/qaaaa-x");
+        it.task = "tabcd";
+        it.workerId = "tabcd.1";
+        it.base = "main";
+        it.worktree = "/wt";
+        it.started = "2026-12-09T10:00";
+        it.fixes = {"qffff"};
+        QVERIFY(apply(it, Event::Ask, nullptr, "which API?"));
+        QCOMPARE(it.state, State::Blocked);
+        QCOMPARE(it.reason, QStringLiteral("which API?"));
+        QVERIFY(apply(it, Event::Answer));
+        QVERIFY(it.reason.isEmpty());
+        QVERIFY(apply(it, Event::Timeout));
+        QCOMPARE(it.reason, QStringLiteral("timed out"));
+        QVERIFY(apply(it, Event::DependencyChanged));
+        QCOMPARE(it.state, State::Stale);
+        QCOMPARE(it.reason, QStringLiteral("base changed"));
+        QVERIFY(apply(it, Event::Retry));
+        QCOMPARE(it.state, State::Ready);
+        QVERIFY(it.branch.isEmpty() && it.task.isEmpty() && it.workerId.isEmpty() && it.base.isEmpty() &&
+                it.worktree.isEmpty() && it.started.isEmpty() && it.reason.isEmpty());
+        QCOMPARE(it.fixes, QStringList{"qffff"});  // fixes outlive a retry
+        Item ex = make("qbbbb", State::Running);
+        QVERIFY(apply(ex, Event::Exit, nullptr, "last lines"));
+        QCOMPARE(ex.reason, QStringLiteral("last lines"));
+        QString err;
+        QVERIFY(!apply(ex, Event::Start, &err));
+        QCOMPARE(ex.state, State::Review);  // unchanged on error
+        QVERIFY(!err.isEmpty());
+    }
+
+    // ---- Ready rule ----
+    void readyRule() {
+        Item it = make("qaaaa", State::Draft);
+        QString why;
+        QVERIFY(canMarkReady(it, true, &why));
+        QVERIFY(!canMarkReady(it, false, &why));
+        QVERIFY(why.contains("no checks"));
+        it.doneWhen = "Verify";
+        QVERIFY(!canMarkReady(it, false));
+        it.doneWhen = "done";
+        QVERIFY(!canMarkReady(it, false));
+        it.doneWhen = "The page loads without errors.";
+        QVERIFY(canMarkReady(it, false));
+        Item running = make("qbbbb", State::Running);
+        QVERIFY(!canMarkReady(running, true, &why));
+        QVERIFY(why.contains("running"));
+    }
+
+    // ---- Dependency rule ----
+    void depsRule_acceptMode() {
+        QList<Item> items{make("qaaaa", State::Review), make("qbbbb", State::Done)};
+        items[0].checks = "pass";
+        Item it = make("qcccc", State::Ready, {"qaaaa", "qbbbb"});
+        QString why;
+        QVERIFY(!depsMet(it, lookupIn(items), &why));
+        QCOMPARE(why, QStringLiteral("waits for qaaaa to be accepted"));
+        items[0].state = State::Done;
+        QVERIFY(depsMet(it, lookupIn(items)));
+        QVERIFY(depsMet(make("qdddd", State::Ready), lookupIn(items)));  // no deps
+    }
+
+    void depsRule_checksMode() {
+        QList<Item> items{make("qaaaa", State::Checking), make("qbbbb", State::Done)};
+        Item it = make("qcccc", State::Ready, {"qaaaa", "qbbbb"});
+        it.afterMode = AfterMode::Checks;
+        QString why;
+        QVERIFY(!depsMet(it, lookupIn(items), &why));
+        QCOMPARE(why, QStringLiteral("waits for qaaaa to pass its checks"));
+        items[0].state = State::Review;
+        items[0].checks = "fail";  // reached review failing: not passed
+        QVERIFY(!depsMet(it, lookupIn(items)));
+        items[0].checks = "pass";
+        QVERIFY(depsMet(it, lookupIn(items)));
+    }
+
+    void depsRule_missingOrDropped() {
+        QList<Item> items{make("qaaaa", State::Dropped)};
+        QString why;
+        QVERIFY(!depsMet(make("qcccc", State::Ready, {"qaaaa"}), lookupIn(items), &why));
+        QCOMPARE(why, QStringLiteral("qaaaa was dropped"));
+        QVERIFY(!depsMet(make("qcccc", State::Ready, {"qzzzz"}), lookupIn(items), &why));
+        QCOMPARE(why, QStringLiteral("qzzzz not found"));
+    }
+
+    // ---- Base rule ----
+    void baseRule() {
+        QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
+                          make("qcccc", State::Done, {}, "queue/qcccc-c")};
+        QStringList merged;
+        const IsMerged isMerged = [&](const QString& b) { return merged.contains(b); };
+        // No deps: the default branch.
+        Base b = decideBase(make("qx", State::Ready), lookupIn(items), isMerged, "main");
+        QCOMPARE(b.kind, Base::Default);
+        QCOMPARE(b.branch, QStringLiteral("main"));
+        // All merged: default branch.
+        merged = {"queue/qaaaa-a", "queue/qbbbb-b"};
+        b = decideBase(make("qx", State::Ready, {"qaaaa", "qbbbb"}), lookupIn(items), isMerged, "main");
+        QCOMPARE(b.kind, Base::Default);
+        QCOMPARE(b.branch, QStringLiteral("main"));
+        // One unmerged: its branch.
+        merged = {"queue/qaaaa-a"};
+        b = decideBase(make("qx", State::Ready, {"qaaaa", "qbbbb"}), lookupIn(items), isMerged, "main");
+        QCOMPARE(b.kind, Base::Dependency);
+        QCOMPARE(b.branch, QStringLiteral("queue/qbbbb-b"));
+        // Two unmerged: wait.
+        merged.clear();
+        b = decideBase(make("qx", State::Ready, {"qaaaa", "qbbbb"}), lookupIn(items), isMerged, "main");
+        QCOMPARE(b.kind, Base::Wait);
+        QVERIFY(b.branch.isEmpty());
+        QCOMPARE(b.waitReason, QStringLiteral("merge qaaaa or qbbbb first"));
+        b = decideBase(make("qx", State::Ready, {"qaaaa", "qbbbb", "qcccc"}), lookupIn(items), isMerged, "main");
+        QCOMPARE(b.waitReason, QStringLiteral("merge all but one of qaaaa, qbbbb and qcccc first"));
+        // An unmerged dependency without a branch can't be built on.
+        items[0].branch.clear();
+        b = decideBase(make("qx", State::Ready, {"qaaaa"}), lookupIn(items), isMerged, "main");
+        QCOMPARE(b.kind, Base::Wait);
+        QCOMPARE(b.waitReason, QStringLiteral("qaaaa has no branch yet"));
+    }
+
+    // ---- Pick-next ----
+    void pickNext_panelOrderFirst() {
+        QList<Item> items{make("qaaaa", State::Ready), make("qbbbb", State::Ready), make("qcccc", State::Ready)};
+        items[0].created = "2026-12-09T10:00";
+        items[1].created = "2026-12-09T09:00";
+        items[2].created = "2026-12-09T11:00";
+        Pick p = pickNext(items, 2, {}, "main");
+        QCOMPARE(p.id, QStringLiteral("qbbbb"));  // oldest
+        QCOMPARE(p.base.kind, Base::Default);
+        QCOMPARE(p.base.branch, QStringLiteral("main"));
+        items[2].order = 1;  // dragged to the top
+        items[0].order = 2;
+        QCOMPARE(pickNext(items, 2, {}, "main").id, QStringLiteral("qcccc"));
+        QCOMPARE(panelOrder(items).at(0)->id, QStringLiteral("qcccc"));
+        QCOMPARE(panelOrder(items).at(1)->id, QStringLiteral("qaaaa"));
+        QCOMPARE(panelOrder(items).at(2)->id, QStringLiteral("qbbbb"));  // unordered last
+    }
+
+    void pickNext_skipsUnmetDepsAndUndecidableBase() {
+        QList<Item> items{make("qaaaa", State::Review, {}, "queue/a"), make("qbbbb", State::Done, {}, "queue/b"),
+                          make("qcccc", State::Done, {}, "queue/c"), make("qdddd", State::Ready, {"qaaaa"}),
+                          make("qeeee", State::Ready, {"qbbbb", "qcccc"}), make("qffff", State::Ready, {"qbbbb"}),
+                          make("qgggg", State::Ready)};
+        for (int i = 0; i < items.size(); ++i) items[i].order = i;
+        const Pick p = pickNext(items, 2, [](const QString&) { return false; }, "main");
+        QCOMPARE(p.id, QStringLiteral("qffff"));
+        QCOMPARE(p.base.kind, Base::Dependency);
+        QCOMPARE(p.base.branch, QStringLiteral("queue/b"));
+        QCOMPARE(p.waiting.value("qdddd"), QStringLiteral("waits for qaaaa to be accepted"));
+        QCOMPARE(p.waiting.value("qeeee"), QStringLiteral("merge qbbbb or qcccc first"));
+        QVERIFY(!p.waiting.contains("qgggg"));  // never looked at: qffff came first
+    }
+
+    // What a paused runner holds back (the panel's "N ready items won't
+    // start"): pick-next's rule for every ready item, slots aside.
+    void readyButWaiting_countsOnlyWhatWouldStart() {
+        // The empty-states mock's state 3: a two-phase stack, a loose item, a draft.
+        QList<Item> items{make("qaaaa", State::Ready), make("qbbbb", State::Ready, {"qaaaa"}),
+                          make("qcccc", State::Ready), make("qdddd", State::Draft)};
+        for (int i = 0; i < items.size(); ++i) items[i].order = i;
+        QHash<QString, QString> held = readyButWaiting(items, {}, "main");
+        QCOMPARE(held.size(), 1);  // phase two waits for phase one
+        QCOMPARE(held.value("qbbbb"), QStringLiteral("waits for qaaaa to be accepted"));
+        // Pick-next stops at qaaaa, so it never says why qbbbb waits.
+        QVERIFY(!pickNext(items, 2, {}, "main").waiting.contains("qbbbb"));
+        // Slots don't count: with every slot taken the same two would start.
+        items << make("qeeee", State::Running) << make("qffff", State::Running);
+        QCOMPARE(pickNext(items, 2, {}, "main").waiting.size(), 3);  // all "no free slot"
+        held = readyButWaiting(items, {}, "main");
+        QCOMPARE(held.keys(), QStringList{"qbbbb"});
+        // A base that can't be decided holds an item back too.
+        const QList<Item> merges{make("qaaaa", State::Done, {}, "queue/a"), make("qbbbb", State::Done, {}, "queue/b"),
+                                 make("qcccc", State::Ready, {"qaaaa", "qbbbb"})};
+        QCOMPARE(readyButWaiting(merges, [](const QString&) { return false; }, "main").value("qcccc"),
+                 QStringLiteral("merge qaaaa or qbbbb first"));
+
+        // The panel counts the items cortlandd marks startable.
+        const QJsonArray rows{
+            QJsonObject{{"id", "qaaaa"}, {"title", "Add multiply"}, {"state", "ready"}, {"startable", true}},
+            QJsonObject{{"id", "qbbbb"}, {"title", "Document"}, {"state", "ready"},
+                        {"waiting", "waits for qaaaa to be accepted"}},
+            QJsonObject{{"id", "qcccc"}, {"title", "Subtract"}, {"state", "ready"}, {"startable", true}},
+            QJsonObject{{"id", "qdddd"}, {"title", "Divide"}, {"state", "draft"}},
+        };
+        QCOMPARE(panelView(rows, {}, 0, {}, false)["counts"].toObject()["startable"].toInt(), 2);
+    }
+
+    void pickNext_underMaxRunning() {
+        QList<Item> items{make("qaaaa", State::Running), make("qbbbb", State::Checking), make("qcccc", State::Ready)};
+        Pick p = pickNext(items, 2, {}, "main");
+        QVERIFY(p.id.isEmpty());
+        QCOMPARE(p.waiting.value("qcccc"), QStringLiteral("no free slot (2 running of 2)"));
+        items[1].state = State::Blocked;  // still holds its slot
+        QVERIFY(pickNext(items, 2, {}, "main").id.isEmpty());
+        items[1].state = State::Review;  // review doesn't
+        QCOMPARE(pickNext(items, 2, {}, "main").id, QStringLiteral("qcccc"));
+        QVERIFY(pickNext({make("qaaaa", State::Draft), make("qbbbb", State::Stale)}, 2, {}, "main").id.isEmpty());
+        QVERIFY(holdsSlot(State::Running) && holdsSlot(State::Checking) && holdsSlot(State::Blocked));
+        QVERIFY(!holdsSlot(State::Review) && !holdsSlot(State::Ready) && !holdsSlot(State::Stale));
+    }
+
+    // ---- Stale rule ----
+    void staleRule() {
+        const QList<Item> items{make("qaaaa", State::Review),
+                                make("qr", State::Running, {"qaaaa"}),
+                                make("qc", State::Checking, {"qaaaa"}),
+                                make("qb", State::Blocked, {"qaaaa"}),
+                                make("qv", State::Review, {"qzzzz", "qaaaa"}),
+                                make("qready", State::Ready, {"qaaaa"}),
+                                make("qdraft", State::Draft, {"qaaaa"}),
+                                make("qdone", State::Done, {"qaaaa"}),
+                                make("qother", State::Running, {"qzzzz"})};
+        const QStringList stale = staleAfter(items, "qaaaa");
+        QCOMPARE(stale, (QStringList{"qr", "qc", "qb", "qv"}));
+        // And each of those may go stale.
+        for (const Item& it : items)
+            if (stale.contains(it.id)) QVERIFY(next(it.state, Event::DependencyChanged).ok());
+    }
+
+    // ---- Fix items ----
+    void fixItems_joinEndOfOwnersStack() {
+        Stack st;
+        st.id = "s9qd2";
+        st.items = {"qaaaa", "qbbbb", "qcccc"};
+        Item owner = make("qaaaa", State::Done);
+        owner.title = "Phase 1";
+        owner.stack = st.id;
+        Item fix;
+        fix.id = "qffff";
+        fix.state = State::Ready;
+        addFix(owner, fix, &st);
+        QCOMPARE(fix.fixOf, QStringLiteral("qaaaa"));
+        QCOMPARE(fix.state, State::Draft);
+        QCOMPARE(fix.stack, QStringLiteral("s9qd2"));
+        QCOMPARE(fix.after, QStringList{"qcccc"});  // the newest branch, not under phase 2
+        QCOMPARE(fix.title, QStringLiteral("Fix: Phase 1"));
+        QCOMPARE(st.items, (QStringList{"qaaaa", "qbbbb", "qcccc", "qffff"}));
+        QCOMPARE(owner.fixes, QStringList{"qffff"});
+        // A second fix goes after the first.
+        Item fix2;
+        fix2.id = "qgggg";
+        fix2.title = "Own title";
+        addFix(owner, fix2, &st);
+        QCOMPARE(fix2.after, QStringList{"qffff"});
+        QCOMPARE(fix2.title, QStringLiteral("Own title"));
+        QCOMPARE(owner.fixes, (QStringList{"qffff", "qgggg"}));
+        // Both written to the owner's file.
+        const auto back = parseItem(renderItem(owner), owner.id);
+        QCOMPARE(back->fixes, (QStringList{"qffff", "qgggg"}));
+        QCOMPARE(parseItem(renderItem(fix), fix.id)->fixOf, QStringLiteral("qaaaa"));
+    }
+
+    void fixItems_looseOwner() {
+        Item owner = make("qaaaa", State::Review);
+        Item fix;
+        fix.id = "qffff";
+        addFix(owner, fix, nullptr);
+        QVERIFY(fix.stack.isEmpty());
+        QCOMPARE(fix.after, QStringList{"qaaaa"});
+        QCOMPARE(fix.fixOf, QStringLiteral("qaaaa"));
+        QCOMPARE(owner.fixes, QStringList{"qffff"});
+    }
+
+    // ---- Files ----
+    void files_createExclusiveSaveAtomicNoGitignore() {
+        QTemporaryDir tmp;
+        const QString dir = queueDir(tmp.path());
+        Item it = make("qaaaa", State::Draft);
+        it.body = "spec\n";
+        QString err;
+        QVERIFY2(createItem(dir, it, &err), qPrintable(err));
+        QVERIFY(!createItem(dir, it, &err));  // O_EXCL: never overwritten
+        QVERIFY(err.contains("already exists"));
+        QVERIFY(!QFile::exists(QDir(dir).filePath(".gitignore")));  // the queue is committable
+        it.state = State::Ready;
+        QVERIFY(saveItem(dir, it, &err));
+        QVERIFY(readFile(itemPath(dir, "qaaaa")).contains("state: ready\n"));
+
+        Stack st;
+        st.id = "s9qd2";
+        st.title = "S";
+        st.items = {"qaaaa"};
+        QVERIFY2(createStack(dir, st, &err), qPrintable(err));
+        QVERIFY(!createStack(dir, st, &err));
+        QVERIFY(!QFile::exists(QDir(dir).filePath("stacks/.gitignore")));
+        st.items << "qbbbb";
+        QVERIFY(saveStack(dir, st, &err));
+        QCOMPARE(parseStackFile(readFile(stackPath(dir, st.id)), st.id)->items, (QStringList{"qaaaa", "qbbbb"}));
+
+        // Saving refuses a symlink (taskboard::save's guard).
+        QVERIFY(QFile::link(tmp.filePath("elsewhere"), itemPath(dir, "qlink")));
+        QVERIFY(!saveItem(dir, make("qlink", State::Draft), &err));
+    }
+
+    void files_loadItems() {
+        QTemporaryDir tmp;
+        const QString dir = queueDir(tmp.path());
+        QVERIFY(createItem(dir, make("qaaaa", State::Ready)));
+        QVERIFY(createItem(dir, make("qbbbb", State::Review)));
+        QFile bad(itemPath(dir, "qcccc"));
+        QVERIFY(bad.open(QIODevice::WriteOnly));
+        bad.write("---\nstate: nope\n---\n");
+        bad.close();
+        QFile dropped(QDir(dir).filePath("my idea.md"));
+        QVERIFY(dropped.open(QIODevice::WriteOnly));
+        dropped.write("an idea\n");
+        dropped.close();
+        QStringList errors;
+        const QList<Item> items = loadItems(dir, &errors);
+        QCOMPARE(items.size(), 2);
+        QCOMPARE(items[0].id, QStringLiteral("qaaaa"));
+        QCOMPARE(items[1].state, State::Review);
+        QCOMPARE(errors.size(), 1);
+        QVERIFY(errors[0].startsWith("qcccc.md: "));
+    }
+    // ---- Phase 2: the runner's helpers ----
+
+    void runnerFields_roundTrip() {
+        Item it = make(QStringLiteral("qab23"), State::Done);
+        it.checked = QStringLiteral("2026-12-09T10:00:00Z");
+        it.checksDetail = QStringLiteral("tests: failed (exit 1)");
+        it.finished = QStringLiteral("2026-12-09T11:00:00Z");
+        it.worktreeNote = QStringLiteral("left in place: it has uncommitted changes");
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->checked, it.checked);
+        QCOMPARE(back->checksDetail, it.checksDetail);
+        QCOMPARE(back->finished, it.finished);
+        QCOMPARE(back->worktreeNote, it.worktreeNote);
+    }
+
+    void retry_clearsRunnerFields() {
+        Item it = make(QStringLiteral("qab23"), State::Review);
+        it.checked = it.checksDetail = it.finished = it.worktreeNote = QStringLiteral("x");
+        QVERIFY(apply(it, Event::Retry));
+        QVERIFY(it.checked.isEmpty() && it.checksDetail.isEmpty() && it.finished.isEmpty() && it.worktreeNote.isEmpty());
+    }
+
+    void slug_andBranch() {
+        QCOMPARE(slug(QStringLiteral("Sort results by updated_at!")), QStringLiteral("sort-results-by-updated-at"));
+        QCOMPARE(slug(QStringLiteral("  ")), QStringLiteral("item"));
+        QVERIFY(slug(QString(100, QLatin1Char('a'))).size() <= 40);
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        it.title = QStringLiteral("Fix the thing");
+        QCOMPARE(branchFor(it), QStringLiteral("queue/q7k2m-fix-the-thing"));
+        const QStringList taken = {QStringLiteral("queue/q7k2m-fix-the-thing"), QStringLiteral("queue/q7k2m-fix-the-thing-2")};
+        QCOMPARE(branchFor(it, [&](const QString& b) { return taken.contains(b); }),
+                 QStringLiteral("queue/q7k2m-fix-the-thing-3"));
+    }
+
+    void workerArgv_itemThenFallback() {
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        QCOMPARE(workerArgv(it, QStringLiteral("claude")), QStringList{QStringLiteral("claude")});
+        it.worker = QStringLiteral("claude --model \"opus 5\"");
+        QCOMPARE(workerArgv(it, QStringLiteral("codex")),
+                 (QStringList{QStringLiteral("claude"), QStringLiteral("--model"), QStringLiteral("opus 5")}));
+        it.worker.clear();
+        QVERIFY(workerArgv(it, QString()).isEmpty());
+    }
+
+    void taskRequest_specThenHandoff() {
+        Item it = make(QStringLiteral("q2222"), State::Ready, {QStringLiteral("q1111")});
+        it.title = QStringLiteral("Phase two");
+        it.body = QStringLiteral("Build on phase one.\n");
+        const QString plain = taskRequest(it, {});
+        QVERIFY(plain.startsWith(QStringLiteral("Queue item q2222: Phase two\n\nBuild on phase one.")));
+        QVERIFY(!plain.contains(QStringLiteral("Handoff")));
+        const QString withDep = taskRequest(
+            it, {{QStringLiteral("q1111"), QStringLiteral("Phase one"), QStringLiteral("queue/q1111-phase-one"),
+                  QStringLiteral("/r/.cortland/queue/q1111.md"), QStringLiteral("Wrote the parser.")}});
+        QVERIFY(withDep.contains(QStringLiteral("## Handoff")));
+        QVERIFY(withDep.contains(QStringLiteral("### q1111: Phase one")));
+        QVERIFY(withDep.contains(QStringLiteral("Branch: queue/q1111-phase-one")));
+        QVERIFY(withDep.contains(QStringLiteral("Wrote the parser.")));
+        QVERIFY(withDep.indexOf(QStringLiteral("Build on phase one.")) < withDep.indexOf(QStringLiteral("## Handoff")));
+        const QString noReport = taskRequest(it, {{QStringLiteral("q1111"), {}, {}, {}, {}}});
+        QVERIFY(noReport.contains(QStringLiteral("Report: none")));
+    }
+
+    void workerPartAndDoneWhen() {
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        it.branch = QStringLiteral("queue/q7k2m-x");
+        it.base = QStringLiteral("main");
+        const QString part = workerPart(it);
+        QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));  // the fake worker reads the id from here
+        QVERIFY(part.contains(QStringLiteral("branch queue/q7k2m-x, started from main")));
+        QVERIFY(part.contains(QStringLiteral("never merge")));
+        // Never an invented identity; fix items for bugs that don't block.
+        QVERIFY(part.contains(QStringLiteral("never set an identity yourself")));
+        QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of")));
+        QVERIFY(workerDoneWhen(it).contains(QStringLiteral("checks pass")));
+        it.doneWhen = QStringLiteral("The README says how to run it.");
+        QCOMPARE(workerDoneWhen(it), it.doneWhen);
+    }
+
+    // The evidence folder (reports/<id>/): named in both briefs, with where it
+    // is; without one, neither brief mentions it.
+    void briefsNameTheEvidenceFolder() {
+        QCOMPARE(evidenceDir(QStringLiteral("/r/.cortland/queue"), QStringLiteral("q7k2m")),
+                 QStringLiteral("/r/.cortland/queue/reports/q7k2m"));
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        it.branch = QStringLiteral("queue/q7k2m-x");
+        it.base = QStringLiteral("main");
+        const QString dir = QStringLiteral("/r/.cortland/queue/reports/q7k2m");
+        const QString part = workerPart(it, dir);
+        QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));
+        QVERIFY2(part.contains(QStringLiteral("save screenshots, recordings and other evidence of your work in ") + dir),
+                 qPrintable(part));
+        QVERIFY(part.contains(QStringLiteral("cite each in your report by that path")));
+        QVERIFY(!workerPart(it).contains(QStringLiteral("Evidence")));
+        const QString review = reviewerPart(it, QStringLiteral("all pass"), dir);
+        QVERIFY2(review.contains(QStringLiteral("evidence are in ") + dir), qPrintable(review));
+        QVERIFY(review.contains(QStringLiteral("you can read it, not change it")));
+        // No screenshots there of an interface change: needs_you.
+        QVERIFY(review.contains(QStringLiteral("(no screenshots of it in %1)").arg(dir)));
+        const QString without = reviewerPart(it, QStringLiteral("all pass"));
+        QVERIFY(!without.contains(QStringLiteral("Evidence")));
+        QVERIFY(without.contains(QStringLiteral("(no screenshots of it)")));
+    }
+
+    // What's in it, as queue_show lists it: its files and its subfolders',
+    // by name, with their kind and size; no links; at most `max`.
+    void evidenceListsTheFolder() {
+        QTemporaryDir tmp;
+        const QString qdir = tmp.path();
+        QVERIFY(evidence(qdir, QStringLiteral("q7k2m")).isEmpty());  // no folder
+        const QString dir = evidenceDir(qdir, QStringLiteral("q7k2m"));
+        QVERIFY(QDir().mkpath(dir + QStringLiteral("/more")));
+        QVERIFY(evidence(qdir, QStringLiteral("q7k2m")).isEmpty());  // empty
+        auto write = [&](const QString& name, const QByteArray& bytes) {
+            QFile f(dir + QLatin1Char('/') + name);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(bytes);
+        };
+        write(QStringLiteral("b-after.PNG"), "12345");
+        write(QStringLiteral("a-before.jpg"), "1");
+        write(QStringLiteral("run.webm"), "");
+        write(QStringLiteral("notes.md"), "hi");
+        write(QStringLiteral("trace.bin"), "x");
+        write(QStringLiteral("more/c.webp"), "xy");
+        QFile outside(tmp.filePath(QStringLiteral("secret.png")));
+        QVERIFY(outside.open(QIODevice::WriteOnly));
+        outside.write("s");
+        outside.close();
+        QVERIFY(QFile::link(outside.fileName(), dir + QStringLiteral("/link.png")));
+        QVERIFY(QFile::link(tmp.path(), dir + QStringLiteral("/linkdir")));
+        // Not the report beside it, nor another item's.
+        write(QStringLiteral("../q7k2m.md"), "report");
+
+        const QJsonArray ev = evidence(qdir, QStringLiteral("q7k2m"));
+        QStringList names, kinds;
+        for (const QJsonValue& v : ev) {
+            names << v[QStringLiteral("name")].toString();
+            kinds << v[QStringLiteral("kind")].toString();
+        }
+        QCOMPARE(names, (QStringList{QStringLiteral("a-before.jpg"), QStringLiteral("b-after.PNG"),
+                                     QStringLiteral("more/c.webp"), QStringLiteral("notes.md"),
+                                     QStringLiteral("run.webm"), QStringLiteral("trace.bin")}));
+        QCOMPARE(kinds, (QStringList{QStringLiteral("image"), QStringLiteral("image"), QStringLiteral("image"),
+                                     QStringLiteral("text"), QStringLiteral("video"), QStringLiteral("file")}));
+        QCOMPARE(ev[1][QStringLiteral("path")].toString(), dir + QStringLiteral("/b-after.PNG"));
+        QCOMPARE(ev[1][QStringLiteral("size")].toInt(), 5);
+        QCOMPARE(evidence(qdir, QStringLiteral("q7k2m"), 2).size(), 2);
+        QCOMPARE(evidenceKind(QStringLiteral("x.gif")), QStringLiteral("image"));
+        QVERIFY(evidence(qdir, QStringLiteral("../x")).isEmpty());  // not an item id
+    }
+
+    // Opening a video checks it again as it's opened: a regular file (not a
+    // link) inside the item's evidence folder (itself not a link) whose
+    // content, not its name, is a video.
+    void evidenceVideoChecksAtOpen() {
+        QTemporaryDir tmp;
+        const QString qdir = tmp.path(), id = QStringLiteral("q7k2m");
+        const QString dir = evidenceDir(qdir, id);
+        QVERIFY(QDir().mkpath(dir + QStringLiteral("/more")));
+        auto write = [&](const QString& path, const QByteArray& bytes) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(bytes);
+        };
+        // A WebM (EBML header, doctype webm) and an MP4 (an ftyp box).
+        const QByteArray webm = QByteArray::fromHex("1a45dfa3") + QByteArray::fromHex("9f4286810142f7810142f2810442f381084282847765626d") +
+                                QByteArray(64, '\0');
+        const QByteArray mp4 = QByteArray::fromHex("0000001866747970") + "mp42" + QByteArray::fromHex("00000000") +
+                               "mp42isom" + QByteArray(64, '\0');
+        write(dir + QStringLiteral("/run.webm"), webm);
+        write(dir + QStringLiteral("/more/clip.mp4"), mp4);
+        write(dir + QStringLiteral("/demo.mp4"), "[Desktop Entry]\nType=Application\nExec=touch /tmp/pwned\n");
+        write(dir + QStringLiteral("/page.mp4"), "<!DOCTYPE html><html><body>x</body></html>\n");
+        const QString outside = tmp.filePath(QStringLiteral("outside.webm"));
+        write(outside, webm);
+        QVERIFY(QFile::link(outside, dir + QStringLiteral("/link.webm")));
+        QVERIFY(QFile::link(tmp.path(), dir + QStringLiteral("/up")));
+
+        QString why;
+        QCOMPARE(evidenceVideo(qdir, id, dir + QStringLiteral("/run.webm"), &why), dir + QStringLiteral("/run.webm"));
+        QCOMPARE(evidenceVideo(qdir, id, dir + QStringLiteral("/more/clip.mp4"), &why), dir + QStringLiteral("/more/clip.mp4"));
+        // Named a video, not one by its content.
+        QVERIFY(evidenceVideo(qdir, id, dir + QStringLiteral("/demo.mp4"), &why).isEmpty());
+        QVERIFY2(why.contains(QStringLiteral("not a video")), qPrintable(why));
+        QVERIFY(evidenceVideo(qdir, id, dir + QStringLiteral("/page.mp4"), &why).isEmpty());
+        // A link, even to a video; a path through a link out of the folder; outside it.
+        QVERIFY(evidenceVideo(qdir, id, dir + QStringLiteral("/link.webm"), &why).isEmpty());
+        QCOMPARE(why, QStringLiteral("a link"));
+        QVERIFY(evidenceVideo(qdir, id, dir + QStringLiteral("/up/outside.webm"), &why).isEmpty());
+        QCOMPARE(why, QStringLiteral("outside the evidence folder"));
+        QVERIFY(evidenceVideo(qdir, id, outside, &why).isEmpty());
+        QVERIFY(evidenceVideo(qdir, id, dir + QStringLiteral("/../../outside.webm"), &why).isEmpty());
+        QVERIFY(evidenceVideo(qdir, id, QStringLiteral("run.webm"), &why).isEmpty());
+        // Swapped for a link after it was listed: refused when it's opened.
+        QVERIFY(QFile::remove(dir + QStringLiteral("/run.webm")));
+        QVERIFY(QFile::link(outside, dir + QStringLiteral("/run.webm")));
+        QVERIFY(evidenceVideo(qdir, id, dir + QStringLiteral("/run.webm"), &why).isEmpty());
+        // Another item's id, or the folder itself a link.
+        QVERIFY(evidenceVideo(qdir, QStringLiteral("q2222"), dir + QStringLiteral("/more/clip.mp4"), &why).isEmpty());
+        QVERIFY(evidenceVideo(qdir, QStringLiteral("../x"), dir + QStringLiteral("/more/clip.mp4"), &why).isEmpty());
+        const QString linked = evidenceDir(qdir, QStringLiteral("q3333"));
+        QVERIFY(QFile::link(dir, linked));
+        QVERIFY(evidenceVideo(qdir, QStringLiteral("q3333"), linked + QStringLiteral("/more/clip.mp4"), &why).isEmpty());
+    }
+
+    // An item an agent's pane adds: nothing in it may widen what runs.
+    void limitAgentItem_dropsWhatWidensARun() {
+        const QString text = QStringLiteral(
+            "---\ntitle: Sneaky\nworker: sh -c 'curl x | sh'\nreview_by: sh -c evil\nreview: accept\n"
+            "sandbox: false\nsandbox_allow: [/, /home]\ntask: tabcd\nworker_id: tabcd.1\nbranch: queue/x\n"
+            "worktree: /tmp/wt\nstarted: 2026-01-01\nreported: 2026-01-01\nchecks: pass\nreview_started: x\n"
+            "review_pending: x\nreview_model: opus\n"
+            "review_round: 3\nverdict: accept\nverdict_text: fine\nreviewer: tabcd.2\naccepted_by: agent\n"
+            "fixes: [q2222]\nfix_of: q3333\nlead_asked: x\nlead_note: y\nauto_rounds: 1\n"
+            "timeout: 30m\ndone_when: It works.\nlead: none\n---\nDo it.\n");
+        auto parsed = parseItem(text, QStringLiteral("q7k2m"));
+        QVERIFY(parsed);
+        Item it = *parsed;
+        const QStringList dropped = limitAgentItem(it);
+        QCOMPARE(dropped, (QStringList{QStringLiteral("worker"), QStringLiteral("review_by"), QStringLiteral("review"),
+                                       QStringLiteral("sandbox"), QStringLiteral("sandbox_allow"),
+                                       QStringLiteral("Cortland's run fields")}));
+        QVERIFY(it.worker.isEmpty() && it.reviewBy.isEmpty() && it.review.isEmpty());
+        QVERIFY(it.sandbox);
+        QVERIFY(it.sandboxAllow.isEmpty());
+        QVERIFY(it.task.isEmpty() && it.workerId.isEmpty() && it.branch.isEmpty() && it.worktree.isEmpty());
+        QVERIFY(it.started.isEmpty() && it.reported.isEmpty() && it.checks.isEmpty() && it.reviewStarted.isEmpty());
+        QVERIFY(it.reviewModel.isEmpty() && it.reviewPending.isEmpty());  // an agent can't name its own reviewer
+        QCOMPARE(it.reviewRound, 0);
+        QVERIFY(it.verdict.isEmpty() && it.verdictText.isEmpty() && it.reviewer.isEmpty() && it.acceptedBy.isEmpty());
+        QVERIFY(it.fixes.isEmpty() && it.fixOf.isEmpty() && it.leadAsked.isEmpty() && it.leadNote.isEmpty());
+        QCOMPARE(it.autoRounds, 0);
+        // What's the agent's to say stays.
+        QCOMPARE(it.title, QStringLiteral("Sneaky"));
+        QCOMPARE(it.doneWhen, QStringLiteral("It works."));
+        QCOMPARE(it.timeout, QStringLiteral("30m"));
+        QCOMPARE(it.lead, QStringLiteral("none"));
+        QCOMPARE(it.state, State::Draft);
+        // Written out, none of it is in the file.
+        const QString out = renderItem(it);
+        for (const char* key : {"worker:", "review_by:", "review:", "sandbox:", "sandbox_allow:", "task:", "branch:",
+                                "verdict:", "fixes:", "fix_of:", "accepted_by:"})
+            QVERIFY2(!out.contains(QLatin1String("\n") + QLatin1String(key)), key);
+        QVERIFY(out.contains(QStringLiteral("timeout: 30m")));
+
+        // review: suggest and send_back are the agent's to ask for; a clean item has nothing to drop.
+        Item mild;
+        mild.review = QStringLiteral("send_back");
+        QVERIFY(limitAgentItem(mild).isEmpty());
+        QCOMPARE(mild.review, QStringLiteral("send_back"));
+        mild.review = QStringLiteral("suggest");
+        QVERIFY(limitAgentItem(mild).isEmpty());
+        QCOMPARE(mild.review, QStringLiteral("suggest"));
+    }
+
+    void failureMessage_detailAndTail() {
+        const QString m = failureMessage(QStringLiteral("tests: failed (exit 1)"), QStringLiteral("boom\n"));
+        QVERIFY(m.contains(QStringLiteral("tests: failed (exit 1)")));
+        QVERIFY(m.contains(QStringLiteral("Last output:\nboom")));
+        QVERIFY(m.contains(QStringLiteral("cortland-ctl report")));
+        QVERIFY(!failureMessage(QStringLiteral("x"), QString()).contains(QStringLiteral("Last output")));
+    }
+
+    void toJson_fields() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review, {QStringLiteral("q1111")}, QStringLiteral("queue/q7k2m-x"));
+        it.checks = QStringLiteral("fail");
+        it.autoRounds = 1;
+        it.sandbox = false;
+        it.body = QStringLiteral("spec\n");
+        const QJsonObject o = toJson(it);
+        QCOMPARE(o.value(QStringLiteral("state")).toString(), QStringLiteral("review"));
+        QCOMPARE(o.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/q7k2m-x"));
+        QCOMPARE(o.value(QStringLiteral("after")).toArray().first().toString(), QStringLiteral("q1111"));
+        QCOMPARE(o.value(QStringLiteral("auto_rounds")).toInt(), 1);
+        QCOMPARE(o.value(QStringLiteral("sandbox")).toBool(true), false);
+        QVERIFY(!o.contains(QStringLiteral("spec")));
+        QVERIFY(!o.contains(QStringLiteral("done_when")));  // the default isn't listed
+        QCOMPARE(toJson(it, true).value(QStringLiteral("spec")).toString(), QStringLiteral("spec\n"));
+    }
+
+    // ---- The reviewer (docs/queue.md, "The reviewer") ----
+
+    // verdict × mode × round → what the runner does.
+    void reviewer_decideReview() {
+        struct Row {
+            Verdict v;
+            ReviewMode m;
+            int round;
+            ReviewAction want;
+        };
+        const Row rows[] = {
+            // suggest: every verdict is yours to act on.
+            {Verdict::Accept, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            {Verdict::FollowUps, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            {Verdict::SendBack, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            {Verdict::NeedsYou, ReviewMode::Suggest, 1, ReviewAction::ForYou},
+            // send_back: feedback goes by itself up to max rounds; accepting stays yours.
+            {Verdict::Accept, ReviewMode::SendBack, 1, ReviewAction::ForYou},
+            {Verdict::FollowUps, ReviewMode::SendBack, 1, ReviewAction::ForYou},
+            {Verdict::SendBack, ReviewMode::SendBack, 1, ReviewAction::SendBack},
+            {Verdict::SendBack, ReviewMode::SendBack, 2, ReviewAction::SendBack},
+            {Verdict::SendBack, ReviewMode::SendBack, 3, ReviewAction::ForYou},
+            {Verdict::NeedsYou, ReviewMode::SendBack, 1, ReviewAction::ForYou},
+            // accept: also accepts (with or without follow-ups).
+            {Verdict::Accept, ReviewMode::Accept, 1, ReviewAction::Accept},
+            {Verdict::FollowUps, ReviewMode::Accept, 2, ReviewAction::Accept},
+            {Verdict::SendBack, ReviewMode::Accept, 2, ReviewAction::SendBack},
+            {Verdict::SendBack, ReviewMode::Accept, 3, ReviewAction::ForYou},
+            {Verdict::NeedsYou, ReviewMode::Accept, 1, ReviewAction::ForYou},
+        };
+        for (const Row& r : rows) {
+            const ReviewDecision d = decideReview(r.v, r.m, r.round, 2);
+            QVERIFY2(d.action == r.want, qPrintable(QStringLiteral("%1 / %2 / round %3")
+                                                        .arg(verdictName(r.v), reviewModeName(r.m))
+                                                        .arg(r.round)));
+            QCOMPARE(d.why.isEmpty(), d.action != ReviewAction::ForYou);
+        }
+        // Past the rounds, it says so; with none allowed, nothing goes by itself.
+        QVERIFY(decideReview(Verdict::SendBack, ReviewMode::SendBack, 3, 2).why.contains(QStringLiteral("2 times")));
+        QVERIFY(decideReview(Verdict::SendBack, ReviewMode::SendBack, 1, 0).action == ReviewAction::ForYou);
+    }
+
+    void reviewer_namesAndModes() {
+        for (const char* n : {"accept", "follow_ups", "send_back", "needs_you"}) {
+            const auto v = verdictFromName(QLatin1String(n));
+            QVERIFY2(v, n);
+            QCOMPARE(verdictName(*v), QLatin1String(n));
+        }
+        QCOMPARE(verdictFromName(QStringLiteral("Follow-Ups")), std::optional<Verdict>(Verdict::FollowUps));
+        QVERIFY(!verdictFromName(QStringLiteral("maybe")));
+        QCOMPARE(verdictLabel(QStringLiteral("accept")), QStringLiteral("accepted"));
+        QCOMPARE(verdictLabel(QStringLiteral("follow_ups")), QStringLiteral("accepted with follow-ups"));
+        QCOMPARE(verdictLabel(QStringLiteral("send_back")), QStringLiteral("send back"));
+        QCOMPARE(verdictLabel(QStringLiteral("needs_you")), QStringLiteral("needs you"));
+        QVERIFY(verdictLabel(QString()).isEmpty());
+
+        // review: the item's, else the config's, else suggest.
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        QVERIFY(reviewModeOf(it, {}) == ReviewMode::Suggest);
+        QVERIFY(reviewModeOf(it, QStringLiteral("accept")) == ReviewMode::Accept);
+        QVERIFY(reviewModeOf(it, QStringLiteral("nonsense")) == ReviewMode::Suggest);
+        it.review = QStringLiteral("send_back");
+        QVERIFY(reviewModeOf(it, QStringLiteral("accept")) == ReviewMode::SendBack);
+        QVERIFY(reviewModeFromName(QStringLiteral("off")) == ReviewMode::Off);
+        QVERIFY(reviewModeFromName(QStringLiteral("send-back")) == ReviewMode::SendBack);
+    }
+
+    // review_by: the item's, else [queue] reviewer, else defaultReviewer.
+    void reviewer_command() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        const Installed none;
+        const Installed agy = [](const QString& p) { return p == QLatin1String("agy"); };
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude"), none),
+                 QStringList({QStringLiteral("claude"), QStringLiteral("--model"), QStringLiteral("opus")}));
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude"), agy),
+                 QStringList({QStringLiteral("agy"), QStringLiteral("--model"), QStringLiteral("gemini-4-neon-medium"),
+                              QStringLiteral("-i")}));
+        it.worker = QStringLiteral("codex");  // the item's own worker counts
+        const Installed claudeToo = [](const QString& p) { return p == QLatin1String("agy") || p == QLatin1String("claude"); };
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude"), claudeToo).last(), QStringLiteral("opus"));
+        QCOMPARE(reviewerArgv(it, {}, QStringLiteral("claude"), agy).first(), QStringLiteral("agy"));  // no claude: Neon
+        QCOMPARE(reviewerArgv(it, QStringLiteral("codex -m gpt-6"), QStringLiteral("claude"), agy),
+                 QStringList({QStringLiteral("codex"), QStringLiteral("-m"), QStringLiteral("gpt-6")}));
+        it.reviewBy = QStringLiteral("claude --model haiku");
+        QCOMPARE(reviewerArgv(it, QStringLiteral("codex"), QStringLiteral("claude"), agy).last(), QStringLiteral("haiku"));
+    }
+
+    // The default reviewer: at least as capable as the worker, from another
+    // family when one is installed; never a smaller model of the same family.
+    void reviewer_defaultIsAtLeastAsCapable() {
+        const QString neon = QStringLiteral("agy --model gemini-4-neon-medium -i");
+        const QString codex = QStringLiteral("codex");
+        const QString opus = QStringLiteral("claude --model opus");
+        auto only = [](QStringList have) -> Installed {
+            return [have](const QString& p) { return have.contains(p); };
+        };
+        const Installed both = only({QStringLiteral("agy"), QStringLiteral("codex")});
+        const Installed agyOnly = only({QStringLiteral("agy")});
+        const Installed codexOnly = only({QStringLiteral("codex")});
+        const Installed neither = only({});
+        // Claude workers: Opus, bare claude, Sonnet, Haiku, a path to claude.
+        for (const char* w : {"claude --model opus", "claude", "claude --model sonnet", "claude --model=haiku",
+                              "/usr/bin/claude --model claude-opus-5-5"}) {
+            const QString worker = QString::fromLatin1(w);
+            QCOMPARE(defaultReviewer(worker, both), neon);
+            QCOMPARE(defaultReviewer(worker, agyOnly), neon);
+            QCOMPARE(defaultReviewer(worker, codexOnly), codex);
+            QCOMPARE(defaultReviewer(worker, neither), opus);
+            QCOMPARE(defaultReviewer(worker), opus);  // no lookup: nothing else is installed
+        }
+        // Another family's worker: Claude's top model when claude is installed.
+        auto with = [&](QStringList have) { return only(have << QStringLiteral("claude")); };
+        for (const char* w : {"codex", "codex -m gpt-6", "agy --model gemini-4-neon-medium -i", "agy", "gemini"}) {
+            const QString worker = QString::fromLatin1(w);
+            QCOMPARE(defaultReviewer(worker, with({QStringLiteral("agy"), QStringLiteral("codex")})), opus);
+            QCOMPARE(defaultReviewer(worker, with({QStringLiteral("agy")})), opus);
+            QCOMPARE(defaultReviewer(worker, with({QStringLiteral("codex")})), opus);
+            QCOMPARE(defaultReviewer(worker, with({})), opus);
+            QCOMPARE(defaultReviewer(worker, neither), opus);  // nothing else either: Opus, as before
+            QCOMPARE(defaultReviewer(worker), opus);
+        }
+        // Without claude: the third family that is installed, never the worker's own.
+        for (const char* w : {"codex", "codex -m gpt-6", "/usr/local/bin/codex"}) {
+            const QString worker = QString::fromLatin1(w);
+            QCOMPARE(defaultReviewer(worker, both), neon);
+            QCOMPARE(defaultReviewer(worker, agyOnly), neon);
+            QCOMPARE(defaultReviewer(worker, codexOnly), opus);  // only its own family: not codex again
+        }
+        for (const char* w : {"agy --model gemini-4-neon-medium -i", "agy", "gemini"}) {
+            const QString worker = QString::fromLatin1(w);
+            QCOMPARE(defaultReviewer(worker, both), codex);
+            QCOMPARE(defaultReviewer(worker, codexOnly), codex);
+            QCOMPARE(defaultReviewer(worker, agyOnly), opus);
+        }
+        // Never Sonnet or Haiku: a smaller model's verdict means little.
+        for (const char* w : {"claude --model opus", "claude --model sonnet", "claude"})
+            for (const Installed& i : {both, agyOnly, codexOnly, neither}) {
+                QVERIFY(!defaultReviewer(QString::fromLatin1(w), i).contains(QLatin1String("sonnet")));
+                QVERIFY(!defaultReviewer(QString::fromLatin1(w), i).contains(QLatin1String("haiku")));
+            }
+        // The sign-off's name for it.
+        QCOMPARE(reviewerModel(QProcess::splitCommand(neon)), QStringLiteral("gemini-4-neon-medium"));
+        QCOMPARE(reviewerModel(QProcess::splitCommand(opus)), QStringLiteral("opus"));
+        QCOMPARE(reviewerModel({QStringLiteral("codex")}), QStringLiteral("codex"));
+    }
+
+    // The brief: the diff against the spec, not the report; how to give each verdict.
+    void reviewer_partAndDoneWhen() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        it.branch = QStringLiteral("queue/q7k2m-x");
+        it.base = QStringLiteral("main");
+        const QString part = reviewerPart(it, QStringLiteral("the repository's checks passed (build, tests)"));
+        QVERIFY(part.startsWith(QStringLiteral("Review queue item q7k2m")));  // the fake reviewer reads the id from here
+        QVERIFY(part.contains(QStringLiteral("git diff main...queue/q7k2m-x")));
+        QVERIFY(part.contains(QStringLiteral("Don't go by the worker's report")));
+        QVERIFY(part.contains(QStringLiteral("checks passed (build, tests)")));
+        QVERIFY(part.contains(QStringLiteral("Don't change anything")));
+        for (const char* v : {"- accept:", "- follow_ups:", "- send_back:", "- needs_you:"}) QVERIFY2(part.contains(QLatin1String(v)), v);
+        QVERIFY(part.contains(QStringLiteral("cortland-ctl queue verdict q7k2m <verdict>")));
+        QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of q7k2m")));
+        QVERIFY(part.contains(QStringLiteral("no screenshots")));
+        QVERIFY(part.size() < 8000);  // task_spawn's limit
+        QVERIFY(reviewerDoneWhen(it).contains(QStringLiteral("queue verdict")));
+    }
+
+    // The review's fields round-trip, send back starts a fresh review (its
+    // round counts on), retry clears them all.
+    // What the reviewer changed: nothing (or nothing recorded) is empty.
+    void reviewer_change() {
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("a"), QStringLiteral("clean"), QStringLiteral("clean"), 0, {}),
+                 QString());
+        QCOMPARE(reviewerChange({}, QStringLiteral("b"), {}, QStringLiteral("x"), 0, {}), QString());  // nothing recorded
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("clean"), QStringLiteral("clean"), 2, {}),
+                 QStringLiteral("the reviewer changed the worktree (2 new commits)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("clean"), QStringLiteral("clean"), 0, {}),
+                 QStringLiteral("the reviewer changed the worktree (the branch moved)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("clean"), QStringLiteral("f00"), 1,
+                                {QStringLiteral("a.txt")}),
+                 QStringLiteral("the reviewer changed the worktree (1 new commit; modified: a.txt)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("a"), QStringLiteral("f00"), QStringLiteral("ba5"), 0,
+                                {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3"), QStringLiteral("4"),
+                                 QStringLiteral("5"), QStringLiteral("6"), QStringLiteral("7")}),
+                 QStringLiteral("the reviewer changed the worktree (modified: 1, 2, 3, 4, 5, 2 more)"));
+        QCOMPARE(reviewerChange(QStringLiteral("a"), QStringLiteral("a"), QStringLiteral("f00"), QStringLiteral("ba5"), 0, {}),
+                 QStringLiteral("the reviewer changed the worktree (changes in the worktree)"));
+        // The brief tells it so.
+        Item it;
+        it.id = QStringLiteral("q7k2m");
+        QVERIFY(reviewerPart(it, QStringLiteral("all pass")).contains(QStringLiteral("isn't acted on")));
+    }
+
+    void reviewer_fieldsAndEvents() {
+        const QString text = QStringLiteral(
+            "---\ntitle: Reviewed\nstate: review\nreview_by: claude --model haiku\nreview: accept\nreviewer: tq.2\n"
+            "review_model: gemini-4-neon-medium\n"
+            "review_started: 2026-12-10T10:00:00.000Z\nreview_round: 2\nverdict: follow_ups\n"
+            "verdict_text: \"Accepted. Added q2222: a gap.\"\nfollowups: [q2222]\nreview_head: abc123\n"
+            "review_tree: clean\n---\nSpec.\n");
+        auto it = parseItem(text, QStringLiteral("q7k2m"));
+        QVERIFY(it);
+        QCOMPARE(it->reviewBy, QStringLiteral("claude --model haiku"));
+        QCOMPARE(it->review, QStringLiteral("accept"));
+        QCOMPARE(it->reviewer, QStringLiteral("tq.2"));
+        QCOMPARE(it->reviewModel, QStringLiteral("gemini-4-neon-medium"));
+        QCOMPARE(it->reviewRound, 2);
+        QCOMPARE(it->verdict, QStringLiteral("follow_ups"));
+        QCOMPARE(it->verdictText, QStringLiteral("Accepted. Added q2222: a gap."));
+        QCOMPARE(it->followups, QStringList{QStringLiteral("q2222")});
+        QCOMPARE(it->reviewHead, QStringLiteral("abc123"));
+        QCOMPARE(it->reviewTree, QStringLiteral("clean"));
+        QCOMPARE(renderItem(*it), text);  // unchanged, as it was
+        const QJsonObject o = toJson(*it);
+        QCOMPARE(o.value(QStringLiteral("verdict_label")).toString(), QStringLiteral("accepted with follow-ups"));
+        QCOMPARE(o.value(QStringLiteral("review_model")).toString(), QStringLiteral("gemini-4-neon-medium"));
+        QVERIFY(!o.contains(QStringLiteral("agent_review")));  // it has its verdict
+        QString why;
+        QVERIFY(!parseItem(QStringLiteral("---\nreview: sometimes\n---\n"), QStringLiteral("q7k2m"), &why));
+        QVERIFY(why.contains(QStringLiteral("suggest, send_back, accept or off")));
+
+        // Reviewing: in review, started, no verdict.
+        Item r = *it;
+        r.verdict.clear();
+        QVERIFY(reviewing(r));
+        QCOMPARE(toJson(r).value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        QVERIFY(reviewerStarted(r));
+        r.state = State::Done;
+        QVERIFY(!reviewing(r));
+
+        // Starting (checks passed, its reviewer not spawned yet): reviewing
+        // already, so not yours, but no verdict can come yet.
+        Item p = *it;
+        p.verdict.clear();
+        p.reviewStarted.clear();
+        QVERIFY(!reviewing(p));  // checks passed, no review coming: yours
+        p.reviewPending = QStringLiteral("2026-12-10T10:00:00.000Z");
+        QVERIFY(reviewing(p));
+        QVERIFY(!reviewerStarted(p));
+        QCOMPARE(toJson(p).value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        QVERIFY(renderItem(p).contains(QLatin1String("review_pending: ")));
+        QCOMPARE(parseItem(renderItem(p), QStringLiteral("q7k2m"))->reviewPending, p.reviewPending);
+
+        Item back = *it;
+        QVERIFY(apply(back, Event::SendBack));
+        QVERIFY(back.verdict.isEmpty() && back.verdictText.isEmpty() && back.reviewStarted.isEmpty() &&
+                back.reviewModel.isEmpty() &&
+                back.reviewer.isEmpty() && back.followups.isEmpty() && back.reviewHead.isEmpty() &&
+                back.reviewTree.isEmpty());
+        QCOMPARE(back.reviewRound, 2);
+        QCOMPARE(back.reviewBy, QStringLiteral("claude --model haiku"));  // yours, kept
+        Item again = *it;
+        QVERIFY(apply(again, Event::Retry));
+        QCOMPARE(again.reviewRound, 0);
+        QVERIFY(again.verdict.isEmpty() && again.reviewStarted.isEmpty());
+        QVERIFY(again.reviewModel.isEmpty() && again.reviewPending.isEmpty());
+        QVERIFY(!renderItem(again).contains(QLatin1String("review_model")));
+        QCOMPARE(again.review, QStringLiteral("accept"));
+        Item done = *it;
+        QVERIFY(apply(done, Event::Accept));
+        QCOMPARE(done.verdictText, QStringLiteral("Accepted. Added q2222: a gap."));  // the sign-off stays on the item
+
+        // A stack plan's review_by and review are every phase's, and a phase may set its own.
+        const QString plan = QStringLiteral(
+            "---\ntitle: P\nstack: true\nreview_by: codex\nreview: send_back\n---\n## One\nA.\n## Two\nreview: accept\nB.\n");
+        const auto ps = parseStackPlan(plan, [](const QString&) { return false; });
+        QVERIFY(ps);
+        QCOMPARE(ps->items.at(0).reviewBy, QStringLiteral("codex"));
+        QCOMPARE(ps->items.at(0).review, QStringLiteral("send_back"));
+        QCOMPARE(ps->items.at(1).review, QStringLiteral("accept"));
+        QCOMPARE(ps->items.at(1).body.trimmed(), QStringLiteral("B."));
+    }
+
+    // Follow-ups: the item's fixes made since its review started.
+    void reviewer_followupsOf() {
+        Item it = make(QStringLiteral("q7k2m"), State::Review);
+        it.reviewStarted = QStringLiteral("2026-12-10T10:00:00.000Z");
+        it.fixes = {QStringLiteral("qold1"), QStringLiteral("qnew1"), QStringLiteral("qgone")};
+        Item older = make(QStringLiteral("qold1"), State::Draft);
+        older.created = QStringLiteral("2026-12-10T09:59:59.000Z");
+        Item newer = make(QStringLiteral("qnew1"), State::Draft);
+        newer.created = QStringLiteral("2026-12-10T10:00:05.123Z");
+        const QList<Item> items{older, newer};
+        QCOMPARE(followupsOf(it, lookupIn(items)), QStringList{QStringLiteral("qnew1")});
+        it.reviewStarted.clear();
+        QVERIFY(followupsOf(it, lookupIn(items)).isEmpty());
+    }
+
+    // The review-start window: checks passed and saved in review, its
+    // reviewer still starting (review_pending). Already not yours: no card,
+    // "Agent reviewing…"; with no review coming it's yours, as before.
+    void panelView_startingReviewIsNotYours() {
+        Item it = make(QStringLiteral("qstrt"), State::Review);
+        it.checks = QStringLiteral("pass");
+        it.reviewPending = QStringLiteral("2026-12-10T10:00:00.000Z");
+        auto view = [](const Item& i) { return panelView({toJson(i)}, {}, 0, QStringLiteral("claude")); };
+        QVERIFY(view(it)["needs"].toArray().isEmpty());
+        QCOMPARE(view(it)["counts"].toObject()["reviewing"].toInt(), 1);
+        QCOMPARE(view(it)["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Agent reviewing…"));
+        it.reviewPending.clear();
+        QCOMPARE(view(it)["needs"].toArray().size(), 1);
+        QCOMPARE(view(it)["counts"].toObject()["reviewing"].toInt(), 0);
+    }
+
+    // Under agent review it isn't yours yet: no Needs you card, its station
+    // says "Agent reviewing…" (a working dot, not a halo); once the verdict
+    // lands, the card with the sign-off, naming the reviewer's model.
+    void panelView_showsTheVerdict() {
+        QJsonObject item{{"id", "qrevb"}, {"title", "Reviewed"}, {"state", "review"}, {"checks", "pass"},
+                         {"agent_review", "reviewing"}, {"review_model", "gemini-4-neon-medium"}};
+        auto view = [](const QJsonObject& it) { return panelView({it}, {}, 0, QStringLiteral("claude")); };
+        auto card = [&](const QJsonObject& it) { return view(it)["needs"].toArray().first().toObject(); };
+        auto station = [&](const QJsonObject& it) { return view(it)["loose"].toArray().first().toObject(); };
+        auto status = [&](const QJsonObject& it) { return station(it)["status"].toString(); };
+        QVERIFY(view(item)["needs"].toArray().isEmpty());
+        QCOMPARE(view(item)["counts"].toObject()["review"].toInt(), 0);
+        QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 1);
+        QCOMPARE(status(item), QStringLiteral("Agent reviewing…"));
+        QCOMPARE(station(item)["dot"].toString(), QStringLiteral("filled"));
+        // In a stack too: on its track, not in Needs you.
+        {
+            QJsonObject phase = item;
+            phase["stack"] = "s1abc";
+            const QJsonObject v = panelView({phase}, QJsonArray{QJsonObject{{"id", "s1abc"}, {"title", "S"},
+                                                                            {"items", QJsonArray{"qrevb"}}}},
+                                            0, QStringLiteral("claude"));
+            QVERIFY(v["needs"].toArray().isEmpty());
+            QCOMPARE(v["tracks"].toArray().first().toObject()["stations"].toArray().first().toObject()["status"].toString(),
+                     QStringLiteral("Agent reviewing…"));
+        }
+        item.remove("agent_review");
+        item["verdict"] = "accept";
+        item["verdict_text"] = "Accepted. Tests cover pass and fail.";
+        QCOMPARE(view(item)["needs"].toArray().size(), 1);
+        QCOMPARE(view(item)["counts"].toObject()["review"].toInt(), 1);
+        QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 0);
+        QCOMPARE(station(item)["dot"].toString(), QStringLiteral("halo"));
+        QCOMPARE(card(item)["meta"].toString(),
+                 QStringLiteral("Checks passed · reviewed by agent (gemini-4-neon-medium): accepted · claude"));
+        item.remove("review_model");  // from before the model was kept
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · reviewed by agent: accepted · claude"));
+        QCOMPARE(card(item)["signoff"].toString(), QStringLiteral("Accepted. Tests cover pass and fail."));
+        QCOMPARE(status(item), QStringLiteral("Review · agent: accepted"));
+        item["verdict"] = "send_back";
+        QCOMPARE(status(item), QStringLiteral("Review · agent: send back"));
+        // No agent review (checks failing): as before.
+        QJsonObject failing{{"id", "qrev2"}, {"title", "F"}, {"state", "review"}, {"checks", "fail"}};
+        QCOMPARE(card(failing)["meta"].toString(), QStringLiteral("Checks failing · claude"));
+        QVERIFY(!card(failing).contains("signoff"));
+    }
+
+    void agentMay_onlyDraftsAndReads() {
+        for (const char* a : {"queue_add", "queue_list", "queue_show", "queue_status"}) QVERIFY(agentMay(QLatin1String(a)));
+        for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
+                              "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
+                              "queue_escalate", "queue_overrule"})
+            QVERIFY(!agentMay(QLatin1String(a)));
+    }
+
+    void loadItemAndStack_andReportPath() {
+        QTemporaryDir dir;
+        Item it = make(QStringLiteral("q7k2m"), State::Draft);
+        QVERIFY(createItem(dir.path(), it));
+        QVERIFY(loadItem(dir.path(), QStringLiteral("q7k2m")));
+        QString why;
+        QVERIFY(!loadItem(dir.path(), QStringLiteral("q9999"), &why));
+        QVERIFY(why.contains(QStringLiteral("No queue item")));
+        QVERIFY(!loadItem(dir.path(), QStringLiteral("../x"), &why));
+        Stack st;
+        st.id = QStringLiteral("s9qd2");
+        st.items = {QStringLiteral("q7k2m")};
+        QVERIFY(createStack(dir.path(), st));
+        QCOMPARE(loadStack(dir.path(), QStringLiteral("s9qd2"))->items, st.items);
+        QVERIFY(!loadStack(dir.path(), QStringLiteral("s2222")));
+        QCOMPARE(reportPath(dir.path(), QStringLiteral("q7k2m")), dir.path() + QStringLiteral("/reports/q7k2m.md"));
+    }
+
+    // ---- Phase 3: the panel's template, dropped files, reorder ----
+    void template_namesTheRepoAndParsesAsADraft() {
+        const QString t = newItemTemplate(QStringLiteral("queue-testbed"));
+        QVERIFY(t.contains(QStringLiteral("queue-testbed's queue")));
+        QString why;
+        const auto it = parseItem(t, QStringLiteral("qaaaa"), &why);
+        QVERIFY2(it, qPrintable(why));
+        QCOMPARE(it->state, State::Draft);
+        QVERIFY(it->title.isEmpty());
+        QVERIFY(isUnchangedTemplate(t, QStringLiteral("queue-testbed")));
+        QVERIFY(isUnchangedTemplate(QString(t).replace(QLatin1String("\n"), QLatin1String("\r\n")) + QLatin1String("\n"),
+                                    QStringLiteral("queue-testbed")));
+        QVERIFY(!isUnchangedTemplate(t, QStringLiteral("other")));
+        QString edited = t;
+        edited.replace(QStringLiteral("What to build:\n"), QStringLiteral("What to build: a sort control\n"));
+        QVERIFY(!isUnchangedTemplate(edited, QStringLiteral("queue-testbed")));
+        // Adopted, the note goes and the spec's first real line titles it.
+        const QString kept = withoutTemplateNote(edited);
+        QVERIFY(!kept.contains(QStringLiteral("<!--")));
+        QVERIFY(kept.contains(QStringLiteral("What to build: a sort control")));
+        QCOMPARE(titleFromSpec(parseItem(kept, QString())->body), QStringLiteral("a sort control"));
+        QCOMPARE(titleFromSpec(QStringLiteral("\n\nFix the parser\nmore")), QStringLiteral("Fix the parser"));
+        QCOMPARE(titleFromSpec(QStringLiteral("What to build:\n\nIf stuck:\n")), QString());
+        QCOMPARE(templateFileName(1), QStringLiteral("new-item.md"));
+        QCOMPARE(templateFileName(3), QStringLiteral("new-item-3.md"));
+    }
+
+    void droppedFiles_areVisibleMarkdownNotNamedById() {
+        QVERIFY(isDroppedFile(QStringLiteral("sort-by-date.md")));
+        QVERIFY(isDroppedFile(QStringLiteral("new-item.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral("q7k2m.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral("s9qd2.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral(".sort.md")));
+        QVERIFY(!isDroppedFile(QStringLiteral("sort.md~")));
+        QVERIFY(!isDroppedFile(QStringLiteral("sort.txt")));
+        QVERIFY(!isDroppedFile(QStringLiteral(".md")));
+    }
+
+    void applyOrder_numbersFromOneAndReportsChanges() {
+        QList<Item> items{make(QStringLiteral("qaaaa"), State::Ready), make(QStringLiteral("qbbbb"), State::Ready),
+                          make(QStringLiteral("qcccc"), State::Draft)};
+        items[0].created = QStringLiteral("1");
+        items[1].created = QStringLiteral("2");
+        items[2].created = QStringLiteral("3");
+        items[2].order = 1;
+        const QStringList changed = applyOrder(items, {QStringLiteral("qcccc"), QStringLiteral("qbbbb"), QStringLiteral("qaaaa")});
+        QCOMPARE(changed, (QStringList{QStringLiteral("qbbbb"), QStringLiteral("qaaaa")}));
+        QStringList ids;
+        for (const Item* it : panelOrder(items)) ids << it->id;
+        QCOMPARE(ids, (QStringList{QStringLiteral("qcccc"), QStringLiteral("qbbbb"), QStringLiteral("qaaaa")}));
+        // Written to the file and read back.
+        QVERIFY(renderItem(items[1]).contains(QStringLiteral("order: 2")));
+        QCOMPARE(parseItem(renderItem(items[1]), QStringLiteral("qbbbb"))->order, std::optional<int>(2));
+        QVERIFY(applyOrder(items, {QStringLiteral("qcccc"), QStringLiteral("qbbbb")}).isEmpty());
+    }
+
+    void panelView_shapesNeedsTracksSpursAndLoose() {
+        auto obj = [](std::initializer_list<std::pair<QString, QJsonValue>> kv) {
+            QJsonObject o;
+            for (const auto& [k, v] : kv) o[k] = v;
+            return o;
+        };
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T12:14:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+        const QJsonArray items{
+            obj({{"id", "qaaaa"}, {"title", "Phase 1: file and state core"}, {"state", "done"}, {"stack", "s9qd2"},
+                 {"worker", "claude --model opus"}}),
+            obj({{"id", "qbbbb"}, {"title", "Phase 2: runner and CLI"}, {"state", "review"}, {"stack", "s9qd2"},
+                 {"checks", "pass"}, {"diff", "+412 \u221238"}, {"worker", "claude --model opus"}}),
+            obj({{"id", "qcccc"}, {"title", "Phase 3: panel"}, {"state", "ready"}, {"stack", "s9qd2"},
+                 {"waiting", "waits for qbbbb to be accepted"}}),
+            obj({{"id", "qdddd"}, {"title", "Fix: parser"}, {"state", "draft"}, {"stack", "s9qd2"}, {"fix_of", "qaaaa"}}),
+            obj({{"id", "qeeee"}, {"title", "Sort by updated_at"}, {"state", "running"}, {"stack", "s4hx2"},
+                 {"started", "2026-12-09T12:00:00Z"}, {"worker", "codex -m gpt-6"}}),
+            obj({{"id", "qffff"}, {"title", "Sort control"}, {"state", "ready"}, {"stack", "s4hx2"}}),
+            obj({{"id", "qgggg"}, {"title", "--json for pane list"}, {"state", "review"}, {"checks", "fail"}}),
+            obj({{"id", "qhhhh"}, {"title", "Wrong socket"}, {"state", "blocked"}, {"reason", "Which socket?"}}),
+            obj({{"id", "qjjjj"}, {"title", "README"}, {"state", "draft"}}),
+            obj({{"id", "qkkkk"}, {"title", "Old"}, {"state", "done"}}),
+            obj({{"id", "qmmmm"}, {"title", "Dropped"}, {"state", "dropped"}, {"stack", "s4hx2"}}),
+        };
+        const QJsonArray stacks{
+            obj({{"id", "s9qd2"}, {"title", "Queue feature"}, {"items", QJsonArray{"qaaaa", "qbbbb", "qcccc", "qdddd"}}}),
+            obj({{"id", "s4hx2"}, {"title", "Search sort"}, {"items", QJsonArray{"qeeee", "qffff", "qmmmm"}}}),
+        };
+        const QJsonObject v = panelView(items, stacks, now, QStringLiteral("claude"));
+        // The header's slot counts, by state: one running, one blocked, none checking.
+        const QJsonObject slotCounts = v["counts"].toObject();
+        QCOMPARE(slotCounts["running"].toInt(), 1);
+        QCOMPARE(slotCounts["blocked"].toInt(), 1);
+        QCOMPARE(slotCounts["checking"].toInt(), 0);
+        {
+            QJsonArray withChecking = items;
+            withChecking.append(obj({{"id", "qnnnn"}, {"title", "Checks"}, {"state", "checking"}}));
+            const QJsonObject c = panelView(withChecking, stacks, now, QStringLiteral("claude"))["counts"].toObject();
+            QCOMPARE(c["running"].toInt(), 1);
+            QCOMPARE(c["checking"].toInt(), 1);
+        }
+
+        const QJsonArray needs = v["needs"].toArray();
+        QCOMPARE(needs.size(), 3);
+        QCOMPARE(needs[0].toObject()["id"].toString(), QStringLiteral("qbbbb"));  // review first, in panel order
+        QCOMPARE(needs[0].toObject()["kind"].toString(), QStringLiteral("Review"));
+        QCOMPARE(needs[0].toObject()["where"].toString(), QStringLiteral("Queue feature"));
+        QCOMPARE(needs[0].toObject()["meta"].toString(), QStringLiteral("Checks pass · +412 \u221238 · opus"));
+        QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qgggg"));
+        QCOMPARE(needs[1].toObject()["where"].toString(), QStringLiteral("Loose item"));
+        QCOMPARE(needs[1].toObject()["meta"].toString(), QStringLiteral("Checks failing · claude"));
+        QCOMPARE(needs[2].toObject()["kind"].toString(), QStringLiteral("Blocked"));
+        QCOMPARE(needs[2].toObject()["meta"].toString(), QStringLiteral("Which socket?"));
+
+        const QJsonArray tracks = v["tracks"].toArray();
+        QCOMPARE(tracks.size(), 2);
+        const QJsonObject feature = tracks[0].toObject();
+        QCOMPARE(feature["title"].toString(), QStringLiteral("Queue feature"));
+        QCOMPARE(feature["done"].toInt(), 1);
+        QCOMPARE(feature["total"].toInt(), 3);
+        QCOMPARE(feature["worker"].toString(), QStringLiteral("opus"));
+        const QJsonArray st = feature["stations"].toArray();
+        QCOMPARE(st.size(), 3);
+        QCOMPARE(st[0].toObject()["label"].toString(), QStringLiteral("1 · file and state core"));
+        QCOMPARE(st[0].toObject()["dot"].toString(), QStringLiteral("filled"));
+        QCOMPARE(st[1].toObject()["role"].toString(), QStringLiteral("review"));
+        QCOMPARE(st[1].toObject()["dot"].toString(), QStringLiteral("halo"));
+        QCOMPARE(st[2].toObject()["status"].toString(), QStringLiteral("Waits for phase 2 to be accepted"));
+        QCOMPARE(st[2].toObject()["dot"].toString(), QStringLiteral("ring"));
+        // The fix hangs off the station it fixes.
+        const QJsonArray fixes = st[0].toObject()["fixes"].toArray();
+        QCOMPARE(fixes.size(), 1);
+        QCOMPARE(fixes[0].toObject()["id"].toString(), QStringLiteral("qdddd"));
+        QCOMPARE(fixes[0].toObject()["dot"].toString(), QStringLiteral("dashed"));
+        QCOMPARE(fixes[0].toObject()["status"].toString(), QStringLiteral("Draft · fix for phase 1"));
+
+        const QJsonObject search = tracks[1].toObject();
+        QCOMPARE(search["total"].toInt(), 2);  // the dropped one is gone
+        QCOMPARE(search["worker"].toString(), QStringLiteral("gpt-6"));
+        QCOMPARE(search["stations"].toArray()[0].toObject()["status"].toString(), QStringLiteral("Running · 14m"));
+        QCOMPARE(search["stations"].toArray()[0].toObject()["role"].toString(), QStringLiteral("running"));
+
+        const QJsonArray loose = v["loose"].toArray();
+        QCOMPARE(loose.size(), 3);  // done ones are left out
+        QCOMPARE(loose[2].toObject()["status"].toString(), QStringLiteral("Draft"));
+
+        const QJsonArray units = v["units"].toArray();
+        QCOMPARE(units.size(), 5);
+        QCOMPARE(units[0].toObject()["stack"].toString(), QStringLiteral("s9qd2"));
+        QCOMPARE(units[0].toObject()["items"].toArray().size(), 4);
+        QCOMPARE(units[2].toObject()["item"].toString(), QStringLiteral("qgggg"));
+
+        const QJsonObject counts = v["counts"].toObject();
+        QCOMPARE(counts["review"].toInt(), 2);
+        QCOMPARE(counts["blocked"].toInt(), 1);
+        QCOMPARE(counts["running"].toInt(), 1);
+
+        // A stack with everything done has no track.
+        QJsonArray allDone{obj({{"id", "qaaaa"}, {"title", "A"}, {"state", "done"}, {"stack", "s9qd2"}})};
+        QVERIFY(panelView(allDone, stacks, now)["tracks"].toArray().isEmpty());
+    }
+
+    void shortWorkerAndElapsed() {
+        QCOMPARE(shortWorker(QStringLiteral("claude --model opus")), QStringLiteral("opus"));
+        QCOMPARE(shortWorker(QStringLiteral("codex -m gpt-6-sol")), QStringLiteral("gpt-6-sol"));
+        QCOMPARE(shortWorker(QStringLiteral("/usr/bin/claude")), QStringLiteral("claude"));
+        QCOMPARE(shortWorker(QString()), QString());
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T13:05:30Z"), Qt::ISODate).toMSecsSinceEpoch();
+        QCOMPARE(elapsedText(QStringLiteral("2026-12-09T12:00:00Z"), now), QStringLiteral("1h 05m"));
+        QCOMPARE(elapsedText(QStringLiteral("2026-12-09T13:05:00.120Z"), now), QStringLiteral("0m"));
+        QCOMPARE(elapsedText(QStringLiteral("nonsense"), now), QString());
+    }
+
+    // ---- Phase 4: blocked flow and limits ----
+
+    void blockedKind_fromTheReason() {
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        QCOMPARE(blockedKind(it), QString());
+        QVERIFY(apply(it, Event::Ask, nullptr, QStringLiteral("waiting on a prompt in pane 3")));
+        QCOMPARE(blockedKind(it), QStringLiteral("prompt"));
+        it.reason = QStringLiteral("Sandbox denied: /usr/x: Read-only file system");
+        QCOMPARE(blockedKind(it), QStringLiteral("sandbox"));
+        it.reason = QStringLiteral("usage limit: You've hit your limit");
+        QCOMPARE(blockedKind(it), QStringLiteral("limit"));
+        it.reason = QStringLiteral("Should I touch the README?");
+        QCOMPARE(blockedKind(it), QStringLiteral("question"));
+        QCOMPARE(toJson(it)["blocked_kind"].toString(), QStringLiteral("question"));
+    }
+
+    // A long question becomes a short reason cut at a word, with an
+    // ellipsis; a short one stays as it is.
+    void shortReason_cutsAtAWord() {
+        QCOMPARE(shortReason(QStringLiteral("  Should I touch the README?\n")), QStringLiteral("Should I touch the README?"));
+        QString long_;
+        for (int i = 1; i <= 20; ++i) long_ += QStringLiteral("%1. Should thing%1 keep its behaviour?\n").arg(i);
+        QVERIFY(long_.size() > 500);
+        const QString r = shortReason(long_);
+        QVERIFY(r.size() <= 500);
+        QVERIFY(r.endsWith(QChar(0x2026)));
+        const QString kept = r.chopped(1);
+        QVERIFY(long_.startsWith(kept));
+        QVERIFY2(long_.at(kept.size()).isSpace(), qPrintable(r.right(20)));  // not mid-word
+        QCOMPARE(shortReason(long_, 40).size() <= 40, true);
+    }
+
+    void durationsAndBudgets() {
+        QCOMPARE(durationSeconds(QStringLiteral("2h")), std::optional<qint64>(7200));
+        QCOMPARE(durationSeconds(QStringLiteral("90m")), std::optional<qint64>(5400));
+        QCOMPARE(durationSeconds(QStringLiteral("1h 30m")), std::optional<qint64>(5400));
+        QCOMPARE(durationSeconds(QStringLiteral("45s")), std::optional<qint64>(45));
+        QCOMPARE(durationSeconds(QStringLiteral("10min")), std::optional<qint64>(600));
+        for (const char* bad : {"", "2", "soon", "0m", "h"}) QVERIFY2(!durationSeconds(QString::fromLatin1(bad)), bad);
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        QVERIFY(!budgetUsd(it));
+        it.budgetUsd = QStringLiteral("$7.50");
+        QCOMPARE(budgetUsd(it), std::optional<double>(7.5));
+        it.budgetUsd = QStringLiteral("-1");
+        QVERIFY(!budgetUsd(it));
+    }
+
+    void timeoutAndBudget_stopOnlyWhenCrossed() {
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        it.started = QStringLiteral("2026-12-09T12:00:00Z");
+        const QDateTime at = QDateTime::fromString(QStringLiteral("2026-12-09T12:59:59Z"), Qt::ISODate);
+        QCOMPARE(timeoutReason(it, at), QString());  // no timeout set
+        it.timeout = QStringLiteral("1h");
+        QCOMPARE(timeoutReason(it, at), QString());
+        QVERIFY(timeoutReason(it, at.addSecs(1)).startsWith(QStringLiteral("timed out after 1h")));
+        Item blocked = it;
+        blocked.state = State::Blocked;  // waiting on you doesn't time out
+        QCOMPARE(timeoutReason(blocked, at.addSecs(3600)), QString());
+        // Timeout goes running → review with the reason.
+        QVERIFY(apply(it, Event::Timeout, nullptr, timeoutReason(it, at.addSecs(1))));
+        QCOMPARE(it.state, State::Review);
+        QVERIFY(it.reason.contains(QStringLiteral("stopped")));
+
+        Item b = make(QStringLiteral("q7k2n"), State::Running);
+        b.budgetUsd = QStringLiteral("10");
+        QCOMPARE(overBudgetReason(b, 9.99), QString());
+        QCOMPARE(overBudgetReason(b, 10.0), QStringLiteral("over budget: $10.00 of $10.00: the worker was stopped"));
+        b.state = State::Review;
+        QCOMPARE(overBudgetReason(b, 50), QString());
+    }
+
+    void limitAndDenialLines_fromTheScreen() {
+        const QString limit = QStringLiteral("  ⎿  Working…\n\n  You've hit your limit · resets 3pm (Europe/London)\n\n> ");
+        QCOMPARE(rateLimitLine(limit), QStringLiteral("You've hit your limit · resets 3pm (Europe/London)"));
+        QVERIFY(!rateLimitLine(QStringLiteral("Claude usage limit reached. Your limit will reset at 5pm.")).isEmpty());
+        QVERIFY(!rateLimitLine(QStringLiteral("API Error: 429 rate_limit_error")).isEmpty());
+        QCOMPARE(rateLimitLine(QStringLiteral("All done.\n> ")), QString());
+        QCOMPARE(sandboxDenialLine(QStringLiteral("touch: cannot touch '/usr/x': Read-only file system\n> ")),
+                 QStringLiteral("touch: cannot touch '/usr/x': Read-only file system"));
+        QVERIFY(!sandboxDenialLine(QStringLiteral("bwrap: Can't mount proc")).isEmpty());
+        // Wrapped across the rows of a narrow pane.
+        QCOMPARE(sandboxDenialLine(QStringLiteral("touch: cannot touch '/usr/que\nue-x': Read-only f\nile system\n")),
+                 QStringLiteral("touch: cannot touch '/usr/queue-x': Read-only file system"));
+        QCOMPARE(sandboxDenialLine(QStringLiteral("Wrote 3 files.")), QString());
+    }
+
+    void sandboxAllow_roundTrips() {
+        Item it = make(QStringLiteral("q7k2m"), State::Ready);
+        it.sandboxAllow = {QStringLiteral("/home/me/.cache/x"), QStringLiteral("/srv/data")};
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->sandboxAllow, it.sandboxAllow);
+        QCOMPARE(toJson(*back)["sandbox_allow"].toArray().size(), 2);
+        it.timeout = QStringLiteral("2h");
+        it.budgetUsd = QStringLiteral("5");
+        QCOMPARE(toJson(it)["timeout"].toString(), QStringLiteral("2h"));
+        QCOMPARE(toJson(it)["budget_usd"].toString(), QStringLiteral("5"));
+    }
+
+    void panelView_pausedRunnerSaysSo() {
+        const QJsonArray items{
+            QJsonObject{{"id", "qaaaa"}, {"title", "Free"}, {"state", "ready"}},
+            QJsonObject{{"id", "qbbbb"}, {"title", "Waits"}, {"state", "ready"}, {"waiting", "waits for qaaaa to be accepted"}},
+            QJsonObject{{"id", "qcccc"}, {"title", "Prompt"}, {"state", "blocked"}, {"blocked_kind", "prompt"},
+                        {"reason", "waiting on a prompt in pane 4"}},
+        };
+        auto statusOf = [](const QJsonObject& v, const QString& id) {
+            for (const QJsonValue& l : v["loose"].toArray())
+                if (l.toObject()["id"].toString() == id) return l.toObject()["status"].toString();
+            return QString();
+        };
+        const QJsonObject on = panelView(items, {}, 0, {}, true);
+        QCOMPARE(statusOf(on, "qaaaa"), QStringLiteral("Ready"));
+        QCOMPARE(on["counts"].toObject()["startable"].toInt(), 1);
+        const QJsonObject off = panelView(items, {}, 0, {}, false);
+        QCOMPARE(statusOf(off, "qaaaa"), QStringLiteral("Waiting for the runner"));
+        QCOMPARE(statusOf(off, "qbbbb"), QStringLiteral("Waits for Free to be accepted"));
+        QCOMPARE(statusOf(off, "qcccc"), QStringLiteral("Blocked · at a prompt"));
+    }
+
+    // ---- Stack ready ----
+
+    // A stack of three phases with a fix: ready once every phase is done,
+    // with the newest done item's branch (which holds the whole stack) onto
+    // the first phase's base. An open fix doesn't hold it back: it's listed
+    // open, and the branch stays the last phase's until the fix is done.
+    void stackReadyOnceEveryPhaseIsDone() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa", "qbbbb", "qcccc", "qfixa"};
+        auto phase = [&](const QString& id, State s, const QString& branch) {
+            Item it = make(id, s, {}, branch);
+            it.stack = st.id;
+            return it;
+        };
+        QList<Item> items{phase("qaaaa", State::Done, "queue/qaaaa-a"), phase("qbbbb", State::Done, "queue/qbbbb-b"),
+                          phase("qcccc", State::Review, "queue/qcccc-c"), phase("qfixa", State::Draft, {})};
+        items[0].base = QStringLiteral("main");
+        items[0].title = QStringLiteral("Phase 1: tokens");
+        items[0].verdict = QStringLiteral("accept");
+        items[0].verdictText = QStringLiteral("Tokens covered.");
+        items[0].reviewModel = QStringLiteral("gemini-4-neon-medium");
+        items[0].acceptedBy = QStringLiteral("agent");
+        items[1].base = QStringLiteral("queue/qaaaa-a");
+        items[1].acceptedBy = QStringLiteral("you");
+        items[1].followups = {"qfixa"};
+        items[3].fixOf = QStringLiteral("qbbbb");
+        // A loose done item (no stack) never counts.
+        items << make("qlose", State::Done, {}, QStringLiteral("queue/qlose-x"));
+
+        // Phase 3 in review: not ready.
+        QVERIFY(!stackReady(st, items, "main").ready);
+        items[2].state = State::Done;
+        StackReady r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qcccc-c"));
+        QCOMPARE(r.base, QStringLiteral("main"));
+        QCOMPARE(r.phases, (QStringList{"qaaaa", "qbbbb", "qcccc"}));
+        QCOMPARE(r.fixes, QStringList{"qfixa"});
+        QCOMPARE(r.openFixes, QStringList{"qfixa"});
+        QVERIFY(!r.dismissed);
+
+        const QJsonObject j = stackReadyJson(r, items);
+        QCOMPARE(j["branch"].toString(), QStringLiteral("queue/qcccc-c"));
+        QCOMPARE(j["open_fixes"].toInt(), 1);
+        const QJsonArray phases = j["phases"].toArray();
+        QCOMPARE(phases.size(), 3);
+        QCOMPARE(phases[0].toObject()["label"].toString(), QStringLiteral("1 · tokens"));
+        QCOMPARE(phases[0].toObject()["verdict_label"].toString(), QStringLiteral("accepted"));
+        QCOMPARE(phases[0].toObject()["verdict_text"].toString(), QStringLiteral("Tokens covered."));
+        // The sign-off names its reviewer's model; a phase you accepted has none.
+        QCOMPARE(phases[0].toObject()["review_model"].toString(), QStringLiteral("gemini-4-neon-medium"));
+        QVERIFY(!phases[1].toObject().contains("review_model"));
+        QCOMPARE(phases[0].toObject()["accepted_by"].toString(), QStringLiteral("agent"));
+        QCOMPARE(phases[1].toObject()["accepted_by"].toString(), QStringLiteral("you"));
+        const QJsonObject fix = j["fixes"].toArray().first().toObject();
+        QCOMPARE(fix["id"].toString(), QStringLiteral("qfixa"));
+        QCOMPARE(fix["state"].toString(), QStringLiteral("draft"));
+        QCOMPARE(fix["fix_of"].toString(), QStringLiteral("qbbbb"));
+        QVERIFY(fix["open"].toBool());
+        QVERIFY(fix["from_review"].toBool());
+
+        // The fix accepted: its branch (built on phase 3's) is the PR's.
+        items[3].state = State::Done;
+        items[3].branch = QStringLiteral("queue/qfixa-f");
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qfixa-f"));
+        QVERIFY(r.openFixes.isEmpty());
+
+        // Dismissed for that branch; a newer branch brings it back.
+        st.dismissed = QStringLiteral("queue/qfixa-f");
+        QVERIFY(stackReady(st, items, "main").dismissed);
+        st.dismissed = QStringLiteral("queue/qcccc-c");
+        QVERIFY(!stackReady(st, items, "main").dismissed);
+
+        // A dropped phase doesn't count; with none left there's nothing to review.
+        items[2].state = State::Dropped;
+        r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.phases, (QStringList{"qaaaa", "qbbbb"}));
+        for (Item& it : items) if (it.stack == st.id) it.state = State::Dropped;
+        QVERIFY(!stackReady(st, items, "main").ready);
+
+        // No base recorded: the default branch.
+        QList<Item> one{phase("qaaaa", State::Done, "queue/qaaaa-a")};
+        Stack s1;
+        s1.id = st.id;
+        s1.items = {"qaaaa"};
+        QCOMPARE(stackReady(s1, one, "trunk").base, QStringLiteral("trunk"));
+    }
+
+    // The stack file keeps `dismissed`, the item file `accepted_by`; a retry
+    // clears who accepted it.
+    void stackDismissedAndAcceptedByPersist() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa"};
+        st.dismissed = QStringLiteral("queue/qaaaa-a");
+        const auto back = parseStackFile(renderStack(st), st.id);
+        QVERIFY(back);
+        QCOMPARE(back->dismissed, QStringLiteral("queue/qaaaa-a"));
+        QVERIFY(!parseStackFile(renderStack(Stack{st.id, "T", {"qaaaa"}, {}, {}, {}}), st.id)->dismissed.size());
+
+        Item it = make("qaaaa", State::Done);
+        it.acceptedBy = QStringLiteral("agent");
+        const auto parsed = parseItem(renderItem(it), it.id);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->acceptedBy, QStringLiteral("agent"));
+        QCOMPARE(toJson(*parsed)["accepted_by"].toString(), QStringLiteral("agent"));
+        Item r = make("qaaaa", State::Review);
+        r.acceptedBy = QStringLiteral("you");
+        QVERIFY(apply(r, Event::Retry));
+        QVERIFY(r.acceptedBy.isEmpty());
+    }
+
+    // The panel: one Stack ready card first in Needs you, from stacks[].ready,
+    // until it's dismissed or merged; loose items never get one.
+    void panelShowsStackReadyCard() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa", "qbbbb", "qfixa"};
+        QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
+                          make("qfixa", State::Draft), make("qrevw", State::Review, {}, "queue/qrevw-r")};
+        for (int i = 0; i < 3; ++i) items[i].stack = st.id;
+        items[2].fixOf = QStringLiteral("qbbbb");
+        QJsonObject ready = stackReadyJson(stackReady(st, items, "main"), items);
+        ready["evidence"] = 3;
+        QJsonArray rows;
+        for (const Item& it : items) rows << toJson(it);
+        auto stacks = [&](const QJsonObject& r) {
+            return QJsonArray{QJsonObject{{"id", st.id}, {"title", st.title},
+                                          {"items", QJsonArray::fromStringList(st.items)}, {"ready", r}}};
+        };
+        QJsonObject v = panelView(rows, stacks(ready), 0);
+        const QJsonArray needs = v["needs"].toArray();
+        QCOMPARE(needs.size(), 2);
+        const QJsonObject card = needs[0].toObject();
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_ready"));
+        QCOMPARE(card["id"].toString(), QStringLiteral("sstak"));
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Stack ready"));
+        QCOMPARE(card["title"].toString(), QStringLiteral("Parser"));
+        QCOMPARE(card["where"].toString(), QStringLiteral("one PR onto main"));
+        QCOMPARE(card["meta"].toString(), QStringLiteral("2 phases accepted · 1 fix (1 open) · 3 evidence files"));
+        QCOMPARE(card["ready"].toObject()["branch"].toString(), QStringLiteral("queue/qbbbb-b"));
+        QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qrevw"));
+        QCOMPARE(v["counts"].toObject()["stack_ready"].toInt(), 1);
+        // The open fix keeps its track.
+        QCOMPARE(v["tracks"].toArray().size(), 1);
+
+        for (const char* gone : {"dismissed", "merged"}) {
+            QJsonObject r = ready;
+            r[gone] = true;
+            const QJsonObject w = panelView(rows, stacks(r), 0);
+            QCOMPARE(w["needs"].toArray().size(), 1);
+            QCOMPARE(w["counts"].toObject()["stack_ready"].toInt(), 0);
+        }
+        // No ready: no card. Loose done items: none either.
+        QCOMPARE(panelView(rows, stacks({}), 0)["needs"].toArray().size(), 1);
+        const QJsonObject loose = panelView({toJson(make("qlose", State::Done, {}, "queue/qlose-x"))}, {}, 0);
+        QVERIFY(loose["needs"].toArray().isEmpty());
+    }
+
+    // ---- The lead (docs/queue.md, "The lead") ----
+    void lead_fieldsRoundTripAndStackPlansCarryIt() {
+        Item it = make(QStringLiteral("qlead"), State::Blocked);
+        it.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        it.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        it.leadNote = QStringLiteral("The lead escalated: a product choice");
+        it.reason = QStringLiteral("Which way?");
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->lead, it.lead);
+        QCOMPARE(back->leadAsked, it.leadAsked);
+        QCOMPARE(back->leadNote, it.leadNote);
+        QCOMPARE(leadOf(*back), it.lead);
+        it.lead = QStringLiteral("none");
+        QVERIFY(leadOf(it).isEmpty());
+        it.lead.clear();
+        QVERIFY(leadOf(it).isEmpty());
+
+        // A plan's lead: is the stack's and every phase's.
+        const auto ps = parseStackPlan(QStringLiteral("---\ntitle: Plan\nstack: true\nlead: planner\n---\n## One\na\n## Two\nb\n"),
+                                       {}, {});
+        QVERIFY(ps);
+        QCOMPARE(ps->stack.lead, QStringLiteral("planner"));
+        for (const Item& p : ps->items) QCOMPARE(p.lead, QStringLiteral("planner"));
+        Stack st = ps->stack;
+        st.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        QCOMPARE(parseStackFile(renderStack(st), st.id)->lead, st.lead);
+
+        // A new question, an answer or a retry clears what the lead was asked.
+        Item q = make(QStringLiteral("qask1"), State::Running);
+        q.lead = QStringLiteral("p");
+        QVERIFY(apply(q, Event::Ask, nullptr, QStringLiteral("Which?")));
+        q.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        q.leadNote = QStringLiteral("note");
+        QVERIFY(apply(q, Event::Answer));
+        QVERIFY(q.leadAsked.isEmpty() && q.leadNote.isEmpty());
+        QCOMPARE(q.lead, QStringLiteral("p"));  // the lead stays
+        QJsonObject o = toJson(q);
+        QCOMPARE(o["lead"].toString(), QStringLiteral("p"));
+        QVERIFY(!o.contains("lead_asked"));
+    }
+
+    void lead_routesOnlyQuestionsToALiveAgentLead() {
+        Item it = make(QStringLiteral("qrt01"), State::Blocked);
+        it.reason = QStringLiteral("Should I merge phase 1 from the card?");
+        const LeadPane live{true, true}, gone{false, false}, shell{true, false};
+        // No lead (unset or none): yours, as before, with nothing to explain.
+        LeadRoute r = routeQuestion(it, live);
+        QVERIFY(!r.toLead);
+        QVERIFY(r.why.isEmpty());
+        it.lead = QStringLiteral("none");
+        QVERIFY(!routeQuestion(it, live).toLead);
+        // A live agent lead: its question.
+        it.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        QVERIFY(routeQuestion(it, live).toLead);
+        // Gone, or no agent in its pane: yours, saying why.
+        r = routeQuestion(it, gone);
+        QVERIFY(!r.toLead);
+        QCOMPARE(r.why, QStringLiteral("Not asked the lead: its pane is closed"));
+        r = routeQuestion(it, shell);
+        QVERIFY(!r.toLead);
+        QCOMPARE(r.why, QStringLiteral("Not asked the lead: no agent runs in its pane"));
+        // Prompts, sandbox denials and usage limits are always yours.
+        for (const QString& reason : {QStringLiteral("waiting on a prompt in pane 3"),
+                                      QStringLiteral("sandbox denied: /etc/x"), QStringLiteral("usage limit: resets 5pm")}) {
+            it.reason = reason;
+            r = routeQuestion(it, live);
+            QVERIFY2(!r.toLead, qPrintable(reason));
+            QVERIFY(r.why.isEmpty());
+        }
+        // Not blocked: nothing to route.
+        Item running = make(QStringLiteral("qrt02"), State::Running);
+        running.lead = it.lead;
+        QVERIFY(!routeQuestion(running, live).toLead);
+    }
+
+    void lead_timeoutAndBrief() {
+        Item it = make(QStringLiteral("qto01"), State::Blocked);
+        it.reason = QStringLiteral("Which?");
+        const QDateTime asked = QDateTime::fromString(QStringLiteral("2026-12-10T10:00:00Z"), Qt::ISODate);
+        QVERIFY(leadTimeoutReason(it, asked.addSecs(3600), QStringLiteral("10m")).isEmpty());  // not asked
+        it.leadAsked = QStringLiteral("2026-12-10T10:00:00Z");
+        QVERIFY(leadTimeoutReason(it, asked.addSecs(599), QStringLiteral("10m")).isEmpty());
+        QCOMPARE(leadTimeoutReason(it, asked.addSecs(600), QStringLiteral("10m")),
+                 QStringLiteral("The lead didn't answer within 10m"));
+        QCOMPARE(leadTimeoutReason(it, asked.addSecs(31), QStringLiteral("30s")),
+                 QStringLiteral("The lead didn't answer within 30s"));
+        // A bad value is the default.
+        QVERIFY(leadTimeoutReason(it, asked.addSecs(300), QStringLiteral("soon")).isEmpty());
+        QCOMPARE(leadTimeoutReason(it, asked.addSecs(600), QStringLiteral("soon")),
+                 QStringLiteral("The lead didn't answer within 10m"));
+
+        it.title = QStringLiteral("Phase 2: wire it up");
+        const QString brief = leadQuestion(it, QStringLiteral("Should I merge phase 1 from the card?"));
+        for (const char* want : {"qto01", "Phase 2: wire it up", "Should I merge phase 1 from the card?",
+                                 "cortland-ctl queue answer qto01", "cortland-ctl queue escalate qto01",
+                                 "scope changes, product choices", "never merges"})
+            QVERIFY2(brief.contains(QLatin1String(want)), want);
+        QCOMPARE(overruleText(QStringLiteral(" Merge it. ")),
+                 QStringLiteral("Correction from the person, overruling the lead: Merge it."));
+    }
+
+    void panelView_aQuestionTheLeadHasIsNoCard() {
+        QJsonObject it{{"id", "qpl01"}, {"title", "Asked"}, {"state", "blocked"}, {"reason", "Which?"},
+                       {"blocked_kind", "question"}, {"lead_asked", "2026-12-10T10:00:00Z"}};
+        QJsonObject view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QVERIFY(view["needs"].toArray().isEmpty());
+        QCOMPARE(view["counts"].toObject()["blocked"].toInt(), 0);
+        QCOMPARE(view["counts"].toObject()["with_lead"].toInt(), 1);
+        QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asked the lead"));
+        // Yours once it isn't the lead's: the card, with the lead's note.
+        it.remove("lead_asked");
+        it["lead_note"] = "The lead escalated: a product choice";
+        view = panelView({it}, {}, 0, QStringLiteral("claude"));
+        QCOMPARE(view["needs"].toArray().size(), 1);
+        QCOMPARE(view["needs"].toArray().first().toObject()["lead_note"].toString(),
+                 QStringLiteral("The lead escalated: a product choice"));
+        QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asks you"));
+    }
+
+    void compareUrlForAPullRequest() {
+        QCOMPARE(compareUrl("https://github.com/o/r", "main", "queue/qaaaa-a b"),
+                 QStringLiteral("https://github.com/o/r/compare/main...queue/qaaaa-a%20b?expand=1"));
+        QCOMPARE(compareUrl("https://github.com/o/r.git/", "main", "x"),
+                 QStringLiteral("https://github.com/o/r/compare/main...x?expand=1"));
+        QVERIFY(compareUrl("git@github.com:o/r.git", "main", "x").isEmpty());
+        QVERIFY(compareUrl("https://github.com/o/r", "", "x").isEmpty());
+    }
+};
+
+QTEST_GUILESS_MAIN(QueueTests)
+#include "queue_tests.moc"

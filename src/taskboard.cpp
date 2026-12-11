@@ -39,10 +39,11 @@ const Worker* Task::workerForPane(const QString& paneId) const {
     return nullptr;
 }
 
-QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random) {
+QString newId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random,
+              const QString& prefix) {
     auto pick = [&](int n) { return random ? random(n) : int(QRandomGenerator::global()->bounded(n)); };
     for (int attempt = 0; attempt < 1000; ++attempt) {
-        QString id = QStringLiteral("t");
+        QString id = prefix;
         for (int i = 0; i < 4; ++i) id += kAlphabet.at(pick(int(kAlphabet.size())) % kAlphabet.size());
         if (!taken(id)) return id;
     }
@@ -63,14 +64,14 @@ QString tasksDir(const QString& repoRoot, const QString& dir) {
     return QDir(repoRoot.isEmpty() ? dir : repoRoot).filePath(QStringLiteral(".cortland/tasks"));
 }
 
-bool createNew(const QString& path, const QString& contents, QString* error) {
+bool createNew(const QString& path, const QString& contents, QString* error, bool ignoreFolder) {
     const QString folder = QFileInfo(path).absolutePath();
     if (!QDir().mkpath(folder)) {
         if (error) *error = QStringLiteral("Couldn't create %1").arg(folder);
         return false;
     }
     const QString ignore = QDir(folder).filePath(QStringLiteral(".gitignore"));
-    if (!QFileInfo::exists(ignore)) {
+    if (ignoreFolder && !QFileInfo::exists(ignore)) {
         QFile f(ignore);
         if (f.open(QIODevice::WriteOnly | QIODevice::NewOnly))
             f.write("# Cortland task files: working notes between agents, not part of the project.\n*\n");
@@ -188,6 +189,11 @@ QString brief(const Task& t, const Worker& w) {
     return out;
 }
 
+QString queueRoot(const Task& task) {
+    static const QString prefix = QStringLiteral("queue:");
+    return task.leadPane.startsWith(prefix) ? task.leadPane.mid(prefix.size()) : QString();
+}
+
 QJsonObject toJson(const Task& task) {
     QJsonArray workers;
     for (const Worker& w : task.workers) {
@@ -211,7 +217,7 @@ QJsonObject toJson(const Task& task) {
             {QStringLiteral("text"), e.text},
         });
     }
-    return {
+    QJsonObject out{
         {QStringLiteral("id"), task.id},
         {QStringLiteral("title"), task.title},
         {QStringLiteral("request"), task.request},
@@ -224,6 +230,9 @@ QJsonObject toJson(const Task& task) {
         {QStringLiteral("workers"), workers},
         {QStringLiteral("log"), log},
     };
+    // Only on a queue run's task, so other task files stay as they were.
+    if (!task.queueItem.isEmpty()) out[QStringLiteral("queueItem")] = task.queueItem;
+    return out;
 }
 
 Task fromJson(const QJsonObject& obj) {
@@ -232,6 +241,7 @@ Task fromJson(const QJsonObject& obj) {
     t.title = obj.value(QStringLiteral("title")).toString();
     t.request = obj.value(QStringLiteral("request")).toString();
     t.leadPane = obj.value(QStringLiteral("leadPane")).toString();
+    t.queueItem = obj.value(QStringLiteral("queueItem")).toString();  // absent in older files
     t.file = obj.value(QStringLiteral("file")).toString();
     const qint64 createdMs = qint64(obj.value(QStringLiteral("createdMs")).toInteger(0));
     t.created = createdMs > 0 ? QDateTime::fromMSecsSinceEpoch(createdMs, QTimeZone::utc())

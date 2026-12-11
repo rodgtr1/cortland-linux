@@ -47,6 +47,15 @@ Rectangle {
         }
     ]
 
+    // The queue's icon (experimental): a checklist, the first item done.
+    readonly property var queuePanel: ({
+        id: "queue", tip: qsTr("Queue"), box: 24,
+        d: "M3.5 6l1.5 1.5 3-3M11 6h9.5"
+           + "M7 12a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0zM11 12h9.5"
+           + "M7 18a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0zM11 18h9.5"
+    })
+    readonly property var shownPanels: config.queueEnabled ? panels.concat([queuePanel]) : panels
+
     // The hairline between the rail and the sidebar.
     Rectangle {
         anchors.right: parent.right
@@ -60,7 +69,7 @@ Rectangle {
         y: config.padding + 4
         spacing: 4
         Repeater {
-            model: rail.panels
+            model: rail.shownPanels
             delegate: Item {
                 id: button
                 required property var modelData

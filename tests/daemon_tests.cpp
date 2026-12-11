@@ -7,6 +7,9 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
+#include <QSemaphore>
+#include <QTimer>
+#include <QUuid>
 #include <QtConcurrent>
 
 #include <algorithm>
@@ -24,6 +27,7 @@
 #include <unistd.h>
 
 #include "agentstate.h"
+#include "agytrust.h"
 #include "approvals.h"
 #include "config.h"
 #include "daemoncontrolclient.h"
@@ -47,6 +51,7 @@
 #include "searchmodel.h"
 #include "sessionstore.h"
 #include "singleinstance.h"
+#include "queue.h"
 #include "taskboard.h"
 #include "turncoordinator.h"
 #include "verify.h"
@@ -227,6 +232,74 @@ struct TakeoverFixture {
 // A cortlandd with one headless worker in a git repository whose check is
 // check.sh: it passes when code.txt says "good". The worker's agent is `cat`
 // into inbox.log; the test plays its turns through the control socket.
+// A window for the queue's tests: it opens each pane cortlandd asks for
+// (pane_split, beside a pane or as a tab of its own) as a session of its
+// own, and answers every other request.
+struct QueueWindow {
+    DaemonControlClient& win;
+    QString cwd;
+    QList<QJsonObject> forwarded;
+    std::vector<std::unique_ptr<DaemonPty>> ptys;
+    QHash<QString, DaemonPty*> byPane;
+    // Run each pane's own command (argv from pane_split) with `env` and its
+    // CORTLAND_PANE_ID, rather than a sleep: fake workers and reviewers.
+    bool runCommands = false;
+    // Spawn them as command panes (argv in their metadata), as Cortland
+    // starts an agent: busy, so mail is typed into them.
+    bool commandPanes = false;
+    QStringList env;
+    // How long to wait before answering a pane_split (0: at once), as a
+    // window opening the pane slowly.
+    std::function<int(const QJsonObject&)> splitDelay;
+    QObject context;  // gone with it, so is the connection
+
+    QueueWindow(DaemonControlClient& w, const QString& dir) : win(w), cwd(dir) {
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &context,
+                         [this](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             forwarded << req;
+                             const int delay = splitDelay && req.value(QStringLiteral("action")).toString() ==
+                                                                 QLatin1String("pane_split")
+                                                   ? splitDelay(req)
+                                                   : 0;
+                             if (delay > 0)
+                                 QTimer::singleShot(delay, &context, [this, reqId, req] { answer(reqId, req); });
+                             else
+                                 answer(reqId, req);
+                         });
+    }
+    void answer(int reqId, const QJsonObject& req) {
+        QJsonObject resp{{QStringLiteral("ok"), true}};
+        if (req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split")) {
+            const QString paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setWindowToken(win.windowToken());
+            QStringList argv;
+            for (const QJsonValue& v : req.value(QStringLiteral("command")).toArray()) argv << v.toString();
+            QJsonObject meta{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), cwd}};
+            if (commandPanes && runCommands && !argv.isEmpty())
+                meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+            pty->setSpawnMetadata(meta);
+            if (runCommands && !argv.isEmpty())
+                pty->start(argv.first(), argv.mid(1), cwd,
+                           env + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + paneId}, 80, 24, 0, 0);
+            else
+                pty->start(QStringLiteral("/bin/sh"),
+                           {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, cwd, {}, 80, 24, 0, 0);
+            byPane.insert(paneId, pty.get());
+            ptys.push_back(std::move(pty));
+            resp[QStringLiteral("result")] =
+                QJsonObject{{QStringLiteral("pane"), QJsonObject{{QStringLiteral("pane_id"), paneId}}}};
+        }
+        win.sendForwardResponse(reqId, resp);
+    }
+    QList<QJsonObject> requests(const QString& action) const {
+        QList<QJsonObject> out;
+        for (const QJsonObject& r : forwarded)
+            if (r.value(QStringLiteral("action")).toString() == action) out << r;
+        return out;
+    }
+};
+
 struct HeadlessChecksRig {
     QTemporaryDir dir{QStringLiteral("/tmp/cd-hc-XXXXXX")};
     QByteArray oldState = qgetenv("XDG_STATE_HOME"), oldGit = qgetenv("GIT_CONFIG_GLOBAL");
@@ -347,6 +420,273 @@ struct HeadlessChecksRig {
     }
 };
 
+// agy's files (agytrust.h) under `home` for one test, then the suite's again
+// (initTestCase points them at a scratch home for every test).
+struct AgyHome {
+    QString prev = agytrust::homeForTesting();
+    explicit AgyHome(const QString& home) { agytrust::setHomeForTesting(home); }
+    ~AgyHome() { agytrust::setHomeForTesting(prev); }
+    AgyHome(const AgyHome&) = delete;
+    AgyHome& operator=(const AgyHome&) = delete;
+};
+
+// A queue rig: [queue] on, a window that opens panes, and items.
+// The test sets rig.ipc (wire) before ready().
+struct QueueTabRig {
+    HeadlessChecksRig rig;
+    DaemonControlClient win;
+    std::unique_ptr<QueueWindow> window;
+    QString root, qdir;
+    QByteArray worker = "sh";  // [queue] worker
+    bool ready(const QByteArray& config) {
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"" + worker + "\"\n" + config);
+        if (!rig.listen()) return false;
+        if (!win.attach(rig.sock, rig.ctrl, false, 3000)) return false;
+        window = std::make_unique<QueueWindow>(win, rig.repo);
+        root = QFileInfo(rig.repo).canonicalFilePath();
+        qdir = queue::queueDir(root);
+        return QDir().mkpath(qdir);
+    }
+    ~QueueTabRig() {
+        DaemonPty::killAllSessions(rig.sock);
+        win.detach();
+    }
+    void add(const QString& id) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Ready;
+        queue::saveItem(qdir, it);
+    }
+    QJsonObject start() {
+        return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_start")}, {QStringLiteral("cwd"), root}});
+    }
+    QJsonObject status() {
+        return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_status")}, {QStringLiteral("cwd"), root}})
+            .value(QStringLiteral("result")).toObject();
+    }
+    QString taskOf(const QString& id) {
+        const auto item = queue::loadItem(qdir, id);
+        return item ? item->task : QString();
+    }
+    QList<QJsonObject> splits() const { return window->requests(QStringLiteral("pane_split")); }
+    QString title() const { return QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName()); }
+};
+
+
+// The agent review (docs/queue.md, "The reviewer"): a queue whose window
+// runs each pane's command, a fake worker that reports (and again each time
+// the test touches again-<id>), and a fake reviewer that gives the verdict in
+// the rig's `verdict` file, after adding a fix item for follow_ups. Both
+// first try a verdict from the worker's pane, which must be refused. The test
+// sets q.rig.ipc (wire) before ready().
+struct ReviewRig {
+    QueueTabRig q;
+    QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+    QList<QJsonObject> events;  // the window's queue events
+    bool ready(const QByteArray& config) {
+        if (!QFileInfo(ctl).isExecutable()) return false;
+        if (!q.ready(config)) return false;
+        q.window->runCommands = true;
+        q.window->env = {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("CTL=") + ctl,
+                         QStringLiteral("PATH=/usr/bin:/bin")};
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [this](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue")) events << e;
+        });
+        q.rig.write(QStringLiteral("worker.sh"),
+                    "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                    "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                    "sleep 1\n"
+                    "\"$CTL\" queue verdict \"$id\" accept 'From the worker.' >\"$d/worker-verdict.out\" 2>&1\n"
+                    "n=0\nwhile true; do\n  n=$((n+1))\n  \"$CTL\" report \"round $n\" >/dev/null 2>&1\n"
+                    "  while [ ! -e \"$d/again-$id\" ]; do sleep 0.1; done\n  rm -f \"$d/again-$id\"\ndone\n");
+        q.rig.write(QStringLiteral("reviewer.sh"),
+                    "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                    "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                    "printf '%s' \"$brief\" >\"$d/brief-$id.txt\"\n"
+                    "v=$(cat \"$d/verdict\")\n"
+                    "if [ \"$v\" = follow_ups ]; then \"$CTL\" queue add --fix-of \"$id\" 'Cover the empty case.' "
+                    ">>\"$d/fix.out\" 2>&1; fi\n"
+                    "\"$CTL\" queue verdict \"$id\" \"$v\" \"$(cat \"$d/verdict-text\")\" >>\"$d/verdict.out\" 2>&1\n"
+                    "sleep 60\n");
+        return true;
+    }
+    void verdict(const QByteArray& v, const QByteArray& text) {
+        q.rig.write(QStringLiteral("verdict"), v);
+        q.rig.write(QStringLiteral("verdict-text"), text);
+    }
+    void add(const QString& id) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Ready;
+        it.worker = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("worker.sh"));
+        it.reviewBy = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("reviewer.sh"));
+        queue::saveItem(q.qdir, it);
+    }
+    std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
+    QJsonObject show(const QString& id) {
+        return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), id},
+                          {QStringLiteral("cwd"), q.root}})
+            .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+    }
+    QString taskFile(const QString& id) {
+        const auto it = item(id);
+        QFile f(QDir(taskboard::tasksDir(q.root, q.root)).filePath((it ? it->task : QString()) + QStringLiteral(".md")));
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    }
+    QList<QJsonObject> reviewerSplits() const {
+        QList<QJsonObject> out;
+        for (const QJsonObject& s : q.splits())
+            if (QJsonDocument(s.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh")) out << s;
+        return out;
+    }
+};
+
+// The lead (docs/queue.md, "The lead"): a planning agent's pane (lead.sh,
+// an agent by OSC 666) adds the item from plan.md, so it leads it; each
+// question typed into its pane is logged to lead-got, and once the test
+// writes lead-reply ("answer" or "escalate", then the text) it replies with
+// cortland-ctl (an escalation through the sandbox socket, which a lead's own
+// pane may use too). With lead-die it ends right after adding. The worker
+// (worker.sh) first tries to answer its own item, then asks (worker-mode:
+// a question, "prompt", or "sandbox" for a denial) and logs what it's sent to
+// worker-got. The test sets q.rig.ipc (wire) before ready().
+struct LeadRig {
+    QueueTabRig q;
+    QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+    QString leadPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QList<QJsonObject> events;  // the window's queue events
+    std::vector<std::unique_ptr<DaemonPty>> panes;
+    QStringList env() const {
+        return {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("CTL=") + ctl,
+                QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(q.rig.ctrl),
+                QStringLiteral("PATH=/usr/bin:/bin")};
+    }
+    bool ready(const QByteArray& config) {
+        if (!QFileInfo(ctl).isExecutable()) return false;
+        // [queue]'s worker: an item an agent's pane adds can't name its own.
+        q.worker = "bash " + q.rig.dir.filePath(QStringLiteral("worker.sh")).toUtf8();
+        if (!q.ready("review = \"off\"\n" + config)) return false;
+        q.window->runCommands = true;
+        q.window->commandPanes = true;
+        q.window->env = env();
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [this](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue")) events << e;
+        });
+        q.rig.write(QStringLiteral("worker.sh"),
+                    "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                    "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                    "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                    "\"$CTL\" queue answer \"$id\" 'From the worker.' >\"$d/worker-answer.out\" 2>&1\n"
+                    "case \"$(cat \"$d/worker-mode\" 2>/dev/null)\" in\n"
+                    "  prompt) echo 'Allow this? 1. Yes 2. No'; printf '\\033]666;vte.ext.cortland.agent=ready\\033\\\\' ;;\n"
+                    "  sandbox) \"$CTL\" ask 'sandbox denied: /usr/x is a read-only file system' >/dev/null ;;\n"
+                    "  *) \"$CTL\" ask \"Should $id merge phase 1 from the card?\" >/dev/null ;;\n"
+                    "esac\n"
+                    "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/worker-got\"; done\n");
+        q.rig.write(QStringLiteral("lead.sh"),
+                    "d=$(dirname \"$0\")\n"
+                    "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                    "sleep 0.5\n"
+                    "\"$CTL\" queue add --file \"$d/plan.md\" >\"$d/add.out\" 2>&1\n"
+                    "[ -e \"$d/lead-die\" ] && exit 0\n"
+                    "while IFS= read -r line; do\n"
+                    "  printf '%s\\n' \"$line\" >>\"$d/lead-got\"\n"
+                    "  case \"$line\" in *'kind=\"question\"'*)\n"
+                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2)\n"
+                    "    ( while [ ! -e \"$d/lead-reply\" ]; do sleep 0.1; done\n"
+                    "      verb=$(head -1 \"$d/lead-reply\"); text=$(tail -n +2 \"$d/lead-reply\")\n"
+                    "      sock=$CORTLAND_SOCKET_PATH; [ \"$verb\" = escalate ] && sock=$SANDBOX_SOCK\n"
+                    "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue \"$verb\" \"$id\" \"$text\" >\"$d/lead.out\" 2>&1 ) & ;;\n"
+                    "  esac\n"
+                    "done\n");
+        q.rig.write(QStringLiteral("plan.md"),
+                    "---\ntitle: Phase 2\ndone_when: The worker asks and gets its answer.\n---\nDo phase 2.\n");
+        return true;
+    }
+    // A pane of the window running `script` (bash), as cortlandd sees it.
+    QString pane(const QString& script, const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces)) {
+        auto pty = std::make_unique<DaemonPty>();
+        pty->setWindowToken(q.win.windowToken());
+        // A command pane (argv), as a pane an agent was started in.
+        pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), id}, {QStringLiteral("cwd"), q.root},
+                                          {QStringLiteral("argv"), QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}}});
+        if (!pty->start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, q.root,
+                        env() + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + id}, 80, 24, 0, 0))
+            return {};
+        panes.push_back(std::move(pty));
+        return id;
+    }
+    // The lead's pane adds plan.md; its item, once it's there.
+    QString startLead() {
+        if (pane(QStringLiteral("exec bash ") + q.rig.dir.filePath(QStringLiteral("lead.sh")), leadPane).isEmpty()) return {};
+        QString id;
+        QTest::qWaitFor([&] {
+            const QList<queue::Item> items = queue::loadItems(q.qdir);
+            if (!items.isEmpty()) id = items.first().id;
+            return !id.isEmpty();
+        }, 10000);
+        return id;
+    }
+    bool run(const QString& id) {
+        const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                             {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        return ready.value(QStringLiteral("ok")).toBool() && q.start().value(QStringLiteral("ok")).toBool();
+    }
+    std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
+    QJsonObject show(const QString& id) {
+        return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), id},
+                          {QStringLiteral("cwd"), q.root}})
+            .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+    }
+    QString taskFile(const QString& id) {
+        const auto it = item(id);
+        QFile f(QDir(taskboard::tasksDir(q.root, q.root)).filePath((it ? it->task : QString()) + QStringLiteral(".md")));
+        return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+    }
+    // A needs-you event for `id`, of `kind` when given.
+    bool needsYou(const QString& id, const QString& kind = {}) const {
+        for (const QJsonObject& ev : events) {
+            const QJsonObject n = ev.value(QStringLiteral("needs")).toObject();
+            if (n.value(QStringLiteral("id")).toString() == id &&
+                (kind.isEmpty() || n.value(QStringLiteral("kind")).toString() == kind))
+                return true;
+        }
+        return false;
+    }
+};
+
+// A question asked of a lead before a restart (a fresh cortlandd, the
+// item file on disk), on a LeadRig. The test sets r.q.rig.ipc (wire).
+struct AskedRig {
+    LeadRig r;
+    QString root;
+    bool ready() {
+        if (!r.ready("")) return false;
+        root = r.q.root;
+        return true;
+    }
+    // A lead pane that waits for `go`, then sends `verb` for `id`.
+    QString lead(const QString& verb, const QString& id) {
+        return r.pane(QStringLiteral("d=%1; while [ ! -e $d/go ]; do sleep 0.1; done; "
+                                     "\"$CTL\" queue %2 %3 'Use the stack.' >$d/lead.out 2>&1; sleep 60")
+                          .arg(r.q.rig.dir.path(), verb, id));
+    }
+    void asked(const QString& id, const QString& leadPane, const QString& task = {}, const QString& workerId = {}) {
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Blocked;
+        it.reason = QStringLiteral("Should it merge phase 1?");
+        it.lead = leadPane;
+        it.leadAsked = QStringLiteral("2026-01-02T03:04:05.000Z");
+        it.task = task;
+        it.workerId = workerId;
+        queue::saveItem(r.q.qdir, it);
+    }
+};
+
 // A window's risky change alarm, on a HeadlessChecksRig's cortlandd.
 struct RiskWindow {
     DaemonControlClient client;
@@ -412,7 +752,20 @@ QByteArray fakeStripeKey() { return QByteArray("sk_") + "live_" + QByteArray("a1
 class DaemonTests : public QObject {
     Q_OBJECT
 
+    // agy's settings and Cortland's ledger of them for the whole suite.
+    QTemporaryDir m_agyHome{QStringLiteral("/tmp/cd-agyhome-XXXXXX")};
+
 private slots:
+    // No test reads or writes the person's ~/.gemini or Cortland's ledger
+    // under ~/.local/state (agytrust.h): worktree_remove, queue Accept, Drop
+    // and retry, and agy spawns in a worktree all reach them, in any test.
+    void initTestCase() {
+        QVERIFY(m_agyHome.isValid());
+        agytrust::setHomeForTesting(m_agyHome.path());
+        QVERIFY(agytrust::settingsPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
+        QVERIFY(agytrust::ledgerPath().startsWith(m_agyHome.path() + QLatin1Char('/')));
+    }
+
     void init() {
         DaemonPty::setRemoteTransport(nullptr);
         DaemonPty::resetTakeoverStateForTest();
@@ -633,6 +986,55 @@ private slots:
         QCOMPARE(server.sessionCount(), 1);
 
         client.closeSession();
+        QTRY_COMPARE_WITH_TIMEOUT(server.sessionCount(), 0, 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(!processAlive(pid), 2000);
+    }
+
+    // A window closing a pane sends Kill and hangs up, sometimes before the
+    // daemon reads either: the Kill and the hang-up then come in one read.
+    // The Kill still counts (it was dropped, leaving the closed pane's shell
+    // running, detached, about one close in two).
+    void killThenHangUpInOneReadStillKills() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-test-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        TestDaemon server(sock, 30000);
+        QVERIFY(server.listen());
+
+        DaemonPty::setSocketPathOverride(sock);
+        DaemonPty pane;
+        QVERIFY(pane.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 60")},
+                           dir.path(), {}, 80, 24, 0, 0));
+        const pid_t pid = pane.pid();
+        const QByteArray sid = pane.sessionId().toUtf8();
+        QVERIFY(!sid.isEmpty());
+
+        const QByteArray b = QFile::encodeName(sock);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, b.constData(), size_t(b.size()));
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        QVERIFY(fd >= 0);
+        QCOMPARE(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        const QByteArray hello = cortlandd::encodeHello(cortlandd::kProtocolVersion);
+        QVERIFY(cortlandd::writeAllFd(fd, hello.constData(), hello.size(), 2000));
+        cortlandd::Frame f;
+        QVERIFY(cortlandd::readFrameExactFd(fd, f, 2000) && f.type == cortlandd::FrameType::HelloAck);
+
+        // Hold the daemon's thread while the Kill goes out and the socket
+        // closes, so it reads both at once.
+        QSemaphore held, release;
+        QMetaObject::invokeMethod(server.server, [&] {
+            held.release();
+            release.acquire();
+        });
+        held.acquire();
+        const QByteArray kill = cortlandd::encodeFrame(cortlandd::FrameType::Kill, sid);
+        const bool wrote = cortlandd::writeAllFd(fd, kill.constData(), kill.size(), 2000);
+        ::close(fd);
+        release.release();
+        QVERIFY(wrote);
+
         QTRY_COMPARE_WITH_TIMEOUT(server.sessionCount(), 0, 2000);
         QTRY_VERIFY_WITH_TIMEOUT(!processAlive(pid), 2000);
     }
@@ -4099,6 +4501,2556 @@ private slots:
 
     static void wire(HeadlessChecksRig& rig) {
         rig.ipc = [&rig](const QJsonObject& r) { return sendIpcSync(rig.ctrl, r, 15000); };
+    }
+
+    // Accepting a queue item closes its worker's pane, and its tab when it's
+    // the tab's last (the queue's shell was closed): cortlandd asks the window
+    // with close_tab, which a window otherwise refuses for a last pane. And
+    // the panel, naming that pane once Accept removed its worktree, gets the
+    // queue's own list rather than "Invalid arguments".
+    void queueAcceptClosesWorkerPaneWithItsTab() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\n");
+        QVERIFY(rig.listen());
+
+        DaemonControlClient win;
+        QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        QList<QJsonObject> forwarded;
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &win,
+                         [&](int reqId, bool, qint64, const QString&, const QJsonObject& req) {
+                             forwarded << req;
+                             win.sendForwardResponse(reqId, QJsonObject{{QStringLiteral("ok"), true}});
+                         });
+
+        // The worker's session, open in the window.
+        const QString workerPane = QStringLiteral("4bdeee50-b73d-4274-a640-e9004d48c047");
+        DaemonPty worker;
+        worker.setWindowToken(win.windowToken());
+        worker.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerPane}, {QStringLiteral("cwd"), rig.repo}});
+        QVERIFY2(worker.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, rig.repo,
+                              {}, 80, 24, 0, 0),
+                 qPrintable(worker.lastError()));
+
+        // Its task, led by the queue, and the item in review.
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        taskboard::Task t;
+        t.id = QStringLiteral("tqacc");
+        t.title = QStringLiteral("Queue qacce: accept me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqacc.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqacc.1");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("reported");
+        t.workers << w;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qacce");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.branch = QStringLiteral("queue/qacce-accept-me");
+        it.base = QStringLiteral("main");
+        it.worktree = rig.dir.filePath(QStringLiteral("repo.worktrees/gone"));
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        // The panel, focused on the worker whose folder is gone.
+        const QJsonObject listed = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                            {QStringLiteral("cwd"), it.worktree},
+                                            {QStringLiteral("pane_id"), workerPane}});
+        QVERIFY2(listed.value(QStringLiteral("ok")).toBool(), qPrintable(listed.value(QStringLiteral("error")).toString()));
+        QCOMPARE(QFileInfo(listed.value(QStringLiteral("result")).toObject().value(QStringLiteral("root")).toString())
+                     .canonicalFilePath(),
+                 root);
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        auto closeAsked = [&] {
+            for (const QJsonObject& r : forwarded)
+                if (r.value(QStringLiteral("action")).toString() == QLatin1String("pane_close") &&
+                    r.value(QStringLiteral("pane_id")).toString() == workerPane)
+                    return r;
+            return QJsonObject();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!closeAsked().isEmpty(), 5000);
+        QVERIFY(closeAsked().value(QStringLiteral("close_tab")).toBool());
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // Accept & start next left a dead "Queue · <repo>" tab: when the worker
+    // finished a turn, the window split a changes pane beside it showing that
+    // turn ([changes] show_on_agent_done = "split"). Accept closed the
+    // worker's pane, but the changes pane kept the tab open, bound to the
+    // worktree Accept then removed. In the real window: the worker (and its
+    // reviewer, when it's still there) and the changes pane all go, and so
+    // does the tab; the window's first tab stays. Their sessions end too
+    // (cortlandd dropped a Kill that came in one read with the window's
+    // hang-up, so the worker's shell often outlived its closed pane).
+    void queueAcceptClosesTheWorkersTabWithItsChangesPane_data() {
+        QTest::addColumn<bool>("reviewer");
+        QTest::addColumn<bool>("follows");  // the changes pane follows the worker
+        QTest::newRow("worker alone") << false << true;
+        QTest::newRow("reviewer still there") << true << true;
+        // One the person opened, following no one, stays: so does its tab.
+        QTest::newRow("person's changes pane") << false << false;
+    }
+    void queueAcceptClosesTheWorkersTabWithItsChangesPane() {
+        QFETCH(bool, reviewer);
+        QFETCH(bool, follows);
+        const QString guiBin = findBuiltCortlandGuiBin();
+        if (guiBin.isEmpty()) QSKIP("built cortland GUI binary not found");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"),
+                  "[queue]\nenabled = true\n\n[behavior]\nconfirm_close = false\nrestore_session = false\n");
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        QVERIFY(QDir().mkpath(rig.dir.filePath(QStringLiteral("repo.worktrees/qtabx"))));
+        const QString wt = QFileInfo(rig.dir.filePath(QStringLiteral("repo.worktrees/qtabx"))).canonicalFilePath();
+        QVERIFY(QDir().mkpath(rig.dir.filePath(QStringLiteral("home"))));
+        rig.write(QStringLiteral("home/.bashrc"), ": # the test's\n");
+
+        // The queue's tab as the window makes it: the worker, the reviewer
+        // split below it, and the changes pane showing the worker's turn.
+        // Then each tab's panes, as JSON, until the test is done.
+        const QString first = QStringLiteral("paneLayout.panes(currentGrid.tree)[0]");
+        QByteArray script = "sleep 2500\n";
+        script += QStringLiteral("eval win.openTab(null, \"%1\", \"\")\nsleep 1500\n").arg(wt).toUtf8();
+        if (reviewer)
+            script += QStringLiteral("eval currentGrid.splitPane(%1, \"column\", newPaneId(), \"%2\", [], false)\nsleep 1000\n")
+                          .arg(first, wt)
+                          .toUtf8();
+        script += QStringLiteral("eval currentGrid.splitWithChanges(%1, \"row\", newPaneId(), \"%2\", "
+                                 "{ followedPane: %3 }, false)\n")
+                      .arg(first, wt, follows ? first : QStringLiteral("\"\""))
+                      .toUtf8();
+        const QByteArray dump =
+            "eval 'TABS ' + JSON.stringify(Array.from({ length: grids.count }, (_, i) => grids.itemAt(i)).map(g => "
+            "paneLayout.panes(g.tree).map(id => ({ id: id, kind: g.views[id] ? (g.views[id].isTerminal ? 'terminal' "
+            ": g.views[id].isChangesPane ? 'changes' : 'other') : 'none' }))))\n";
+        for (int i = 0; i < 120; ++i) script += dump + "sleep 250\n";
+        rig.write(QStringLiteral("script.txt"), script);
+
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        for (const QString& key : env.keys())
+            if (key.startsWith(QLatin1String("CORTLAND_"))) env.remove(key);
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("offscreen"));
+        env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), QString());
+        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
+        env.insert(QStringLiteral("CORTLAND_SKIP_AGENT_REFRESH"), QStringLiteral("1"));
+        env.insert(QStringLiteral("CORTLAND_CONFIG_FILE"), rig.dir.filePath(QStringLiteral("config.toml")));
+        env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), rig.ctrl);
+        env.insert(QStringLiteral("CORTLAND_DAEMON_SOCKET"), rig.sock);
+        // The rig's cortlandd as the window's own build: no takeover.
+        env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), cortlandd::buildId());
+        env.insert(QStringLiteral("HOME"), rig.dir.filePath(QStringLiteral("home")));
+        env.insert(QStringLiteral("XDG_STATE_HOME"), rig.dir.filePath(QStringLiteral("state")));
+        QProcess gui;
+        gui.setProcessEnvironment(env);
+        gui.setProcessChannelMode(QProcess::MergedChannels);
+        QByteArray out;
+        connect(&gui, &QProcess::readyRead, this, [&] { out += gui.readAll(); });
+        gui.start(guiBin, {QStringLiteral("--script"), rig.dir.filePath(QStringLiteral("script.txt"))});
+        QVERIFY2(gui.waitForStarted(5000), qPrintable(gui.errorString()));
+        auto stop = qScopeGuard([&] {
+            if (gui.state() != QProcess::NotRunning) {
+                gui.kill();
+                gui.waitForFinished(3000);
+            }
+            DaemonPty::killAllSessions(rig.sock);
+        });
+        // The latest dump: each tab, its panes' ids and kinds.
+        auto tabs = [&] {
+            const int at = int(out.lastIndexOf("=> TABS "));
+            if (at < 0) return QJsonArray();
+            const int end = int(out.indexOf('\n', at));
+            return QJsonDocument::fromJson(out.mid(at + 8, end < 0 ? -1 : end - at - 8)).array();
+        };
+        auto kinds = [](const QJsonValue& tab) {
+            QStringList k;
+            for (const QJsonValue& p : tab.toArray()) k << p.toObject().value(QStringLiteral("kind")).toString();
+            k.sort();
+            return k.join(QLatin1Char(','));
+        };
+        const QString queueTab = reviewer ? QStringLiteral("changes,terminal,terminal") : QStringLiteral("changes,terminal");
+        QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 2 && kinds(tabs().at(1)) == queueTab, out.right(2000).constData(), 30000);
+        QString workerPane, reviewerPane;
+        for (const QJsonValue& p : tabs().at(1).toArray()) {
+            const QJsonObject o = p.toObject();
+            if (o.value(QStringLiteral("kind")).toString() != QLatin1String("terminal")) continue;
+            (workerPane.isEmpty() ? workerPane : reviewerPane) = o.value(QStringLiteral("id")).toString();
+        }
+        // Their sessions, in cortlandd.
+        auto live = [&](const QString& pane) {
+            bool on = false;
+            QMetaObject::invokeMethod(rig.daemon->server, [&] { on = rig.daemon->server->paneLiveForTest(pane); },
+                                      Qt::BlockingQueuedConnection);
+            return on;
+        };
+        // Not there: the window's sessions, and its log (a takeover, a failed attach).
+        auto sessions = [&] {
+            QJsonArray list;
+            DaemonPty::listSessions(list, rig.sock);
+            return QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact) + "\n" +
+                                     rig.read(QStringLiteral("state/cortland/cortlandd.log")).right(2000));
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(live(workerPane) && (!reviewer || live(reviewerPane)), qPrintable(sessions()), 10000);
+
+        taskboard::Task t;
+        t.id = QStringLiteral("tqtab");
+        t.title = QStringLiteral("Queue qtabx: accept me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqtab.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqtab.1");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("reported");
+        t.workers << w;
+        if (reviewer) {
+            taskboard::Worker rw;
+            rw.id = QStringLiteral("tqtab.2");
+            rw.role = QStringLiteral("reviewer");
+            rw.paneId = reviewerPane;
+            rw.status = QStringLiteral("reviewed");
+            t.workers << rw;
+        }
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qtabx");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.branch = QStringLiteral("queue/qtabx-accept-me");
+        it.base = QStringLiteral("main");
+        it.worktree = wt;
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(),
+                 qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        if (follows) {
+            // The queue's tab is gone, changes pane and all; the first tab stays.
+            QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 1, out.right(2000).constData(), 10000);
+            QCOMPARE(kinds(tabs().at(0)), QStringLiteral("terminal"));
+        } else {
+            // The worker goes; the person's changes pane keeps its tab.
+            QTRY_VERIFY2_WITH_TIMEOUT(tabs().size() == 2 && kinds(tabs().at(1)) == QLatin1String("changes"),
+                                      out.right(2000).constData(), 10000);
+        }
+        // Their sessions end (a loaded machine can take a while to reap them).
+        QTRY_VERIFY2_WITH_TIMEOUT(!live(workerPane) && (!reviewer || !live(reviewerPane)), qPrintable(sessions()), 15000);
+    }
+
+    // A blocked item's question comes back whole from queue_show (its
+    // "question"), though the reason is cut short: a long question of several
+    // numbered points, the latest one the worker asked.
+    void queueShowReturnsTheWholeQuestion() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\n");
+        QVERIFY(rig.listen());
+
+        QString question = QStringLiteral("Before I go on, I need you to decide:\n\n");
+        for (int i = 1; i <= 8; ++i)
+            question += QStringLiteral("%1. **Point %1**: keep `thing%1` as it is, or move it to the new layout the "
+                                       "spec describes?\n").arg(i);
+        question += QStringLiteral("\nWhich for each?");
+        QVERIFY(question.size() > 500);
+
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        taskboard::Task t;
+        t.id = QStringLiteral("tqask");
+        t.title = QStringLiteral("Queue qfk3m: ask me");
+        t.leadPane = QStringLiteral("queue:") + root;
+        t.file = rig.dir.filePath(QStringLiteral("tqask.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tqask.1");
+        w.status = QStringLiteral("waiting on lead");
+        t.workers << w;
+        const QDateTime at = QDateTime::currentDateTimeUtc();
+        t.log << taskboard::Entry{at, QStringLiteral("tqask.1"), QString(), QStringLiteral("question"),
+                                  QStringLiteral("An earlier question, answered.")};
+        t.log << taskboard::Entry{at, QStringLiteral("tqask.1"), QString(), QStringLiteral("question"), question};
+        QMetaObject::invokeMethod(rig.daemon->server, [&] { rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        queue::Item it;
+        it.id = QStringLiteral("qfk3m");
+        it.title = QStringLiteral("ask me");
+        it.state = queue::State::Blocked;
+        it.task = t.id;
+        it.workerId = w.id;
+        it.reason = queue::shortReason(question);
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject shown = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")},
+                                           {QStringLiteral("id"), it.id},
+                                           {QStringLiteral("cwd"), root}});
+        QVERIFY2(shown.value(QStringLiteral("ok")).toBool(), qPrintable(shown.value(QStringLiteral("error")).toString()));
+        const QJsonObject item = shown.value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+        QCOMPARE(item.value(QStringLiteral("blocked_kind")).toString(), QStringLiteral("question"));
+        QCOMPARE(item.value(QStringLiteral("question")).toString(), question);
+        const QString reason = item.value(QStringLiteral("reason")).toString();
+        QVERIFY(reason.size() <= 500 && reason.endsWith(QChar(0x2026)));
+
+        // Not blocked on that question any more (another reason): no question.
+        it.reason = QStringLiteral("usage limit: You've hit your limit");
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+        const QJsonObject limited = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")},
+                                             {QStringLiteral("id"), it.id},
+                                             {QStringLiteral("cwd"), root}});
+        QVERIFY(!limited.value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject()
+                     .contains(QStringLiteral("question")));
+    }
+
+    // The runner's task for an item carries the item and its repository as
+    // fields (task_status's queue_item and queue_root, and the task file),
+    // so nothing has to read them from its title.
+    void queueTaskCarriesItsItemAndRoot() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        QVERIFY(rig.listen());
+
+        DaemonControlClient win;
+        QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        // The window opens the worker's pane (its session) and answers the
+        // rest.
+        QueueWindow panes(win, rig.repo);
+        auto cleanup = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString qdir = queue::queueDir(root);
+        queue::Item it;
+        it.id = QStringLiteral("qfab7");
+        it.title = QStringLiteral("field me");
+        it.state = queue::State::Ready;
+        QString error;
+        QVERIFY(QDir().mkpath(qdir));
+        QVERIFY2(queue::saveItem(qdir, it, &error), qPrintable(error));
+
+        const QJsonObject started = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_start")},
+                                             {QStringLiteral("cwd"), root}});
+        QVERIFY2(started.value(QStringLiteral("ok")).toBool(), qPrintable(started.value(QStringLiteral("error")).toString()));
+
+        auto taskId = [&] {
+            const auto item = queue::loadItem(qdir, it.id);
+            return item ? item->task : QString();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!taskId().isEmpty(), 15000);
+
+        const QJsonObject shown = rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                           {QStringLiteral("task"), taskId()}});
+        QVERIFY2(shown.value(QStringLiteral("ok")).toBool(), qPrintable(shown.value(QStringLiteral("error")).toString()));
+        const QJsonObject task = shown.value(QStringLiteral("result")).toObject();
+        QCOMPARE(task.value(QStringLiteral("queue_item")).toString(), it.id);
+        QCOMPARE(task.value(QStringLiteral("queue_root")).toString(), root);
+
+        // In its file too, for a daemon that loads it after a restart.
+        QFile f(task.value(QStringLiteral("file")).toString());
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const auto parsed = taskboard::parse(QString::fromUtf8(f.readAll()));
+        QVERIFY(parsed);
+        QCOMPARE(parsed->queueItem, it.id);
+    }
+
+    // --- the reviewer (docs/queue.md, "The reviewer") ----------------------------------
+
+    // Checks pass: a reviewer starts below the item's worker with its brief.
+    // Only its pane gives the verdict (not the worker's, not a pane-less
+    // caller); in suggest mode the verdict is recorded on the item, in its
+    // reviews and task file, and left for you (a needs-you event), and the
+    // reviewer's pane closes.
+    void queueReviewerSuggestsItsVerdict() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("send_back", "The empty case isn't handled: add it and a test.");
+        r.add(QStringLiteral("qrevb"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qrevb"))->verdict == QLatin1String("send_back"), 30000);
+
+        const queue::Item it = *r.item(QStringLiteral("qrevb"));
+        QCOMPARE(it.state, queue::State::Review);
+        QCOMPARE(it.checks, QStringLiteral("pass"));
+        QCOMPARE(it.reviewRound, 1);
+        QCOMPARE(it.verdictText, QStringLiteral("The empty case isn't handled: add it and a test."));
+        QVERIFY(it.reviewer.startsWith(it.task + QLatin1Char('.')));
+        QVERIFY(it.reviewer != it.workerId);
+
+        // Below the worker, in the item's task, with the reviewer's brief.
+        const QList<QJsonObject> splits = r.reviewerSplits();
+        QCOMPARE(splits.size(), 1);
+        const QString workerPane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                {QStringLiteral("task"), it.task}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                       .toArray().first().toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!workerPane.isEmpty());
+        QCOMPARE(splits.first().value(QStringLiteral("pane_id")).toString(), workerPane);
+        QCOMPARE(splits.first().value(QStringLiteral("direction")).toString(), QStringLiteral("down"));
+        QCOMPARE(splits.first().value(QStringLiteral("worktree")).toString(), it.branch);
+        const QString brief = QString::fromUtf8(r.q.rig.read(QStringLiteral("brief-qrevb.txt")));
+        QVERIFY2(brief.contains(QStringLiteral("git diff main...%1").arg(it.branch)), qPrintable(brief.left(400)));
+        QVERIFY(brief.contains(QStringLiteral("cortland-ctl queue verdict qrevb")));
+        QVERIFY(brief.contains(QStringLiteral("Don't go by the worker's report")));
+
+        // Not from the worker's pane, nor from no pane at all.
+        QVERIFY2(r.q.rig.read(QStringLiteral("worker-verdict.out")).contains("only from the pane of qrevb's reviewer"),
+                 r.q.rig.read(QStringLiteral("worker-verdict.out")).constData());
+        const QJsonObject outside = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_verdict")},
+                                                 {QStringLiteral("id"), QStringLiteral("qrevb")},
+                                                 {QStringLiteral("verdict"), QStringLiteral("accept")},
+                                                 {QStringLiteral("text"), QStringLiteral("Fine.")}});
+        QVERIFY(!outside.value(QStringLiteral("ok")).toBool());
+        QVERIFY(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"));
+
+        // Its history, whole, with what the runner did.
+        const QJsonArray reviews = r.show(QStringLiteral("qrevb")).value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.size(), 1);
+        const QJsonObject e = reviews.first().toObject();
+        QCOMPARE(e.value(QStringLiteral("round")).toInt(), 1);
+        QCOMPARE(e.value(QStringLiteral("verdict")).toString(), QStringLiteral("send_back"));
+        QCOMPARE(e.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
+        QCOMPARE(e.value(QStringLiteral("mode")).toString(), QStringLiteral("suggest"));
+        QCOMPARE(e.value(QStringLiteral("text")).toString(), it.verdictText);
+        // In the task file: the review's start and its verdict with its reasons.
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("Verdict, review 1 (review: suggest): send back.")), 5000);
+        QVERIFY(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("The empty case isn't handled")));
+        QVERIFY(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("| reviewer |")));
+        // Yours to act on: a needs-you event of kind review.
+        auto needsReview = [&] {
+            for (const QJsonObject& ev : r.events)
+                if (ev.value(QStringLiteral("needs")).toObject().value(QStringLiteral("kind")).toString() == QLatin1String("review"))
+                    return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(needsReview(), 5000);
+        // The reviewer's pane closes; the worker's stays for Send back.
+        const QString reviewerPane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                  {QStringLiteral("task"), it.task}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                         .toArray().at(1).toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!reviewerPane.isEmpty() && reviewerPane != workerPane);
+        auto closed = [&](const QString& pane) {
+            for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
+                if (c.value(QStringLiteral("pane_id")).toString() == pane) return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(closed(reviewerPane), 5000);
+        QVERIFY(!closed(workerPane));
+    }
+
+    // The item's evidence folder (reports/<id>/): made as its run starts,
+    // named in the worker's brief and mounted read-write in its sandbox (with
+    // nothing more of the main checkout than that and the task folder, read
+    // only), named in the reviewer's brief and mounted read-only in its; and
+    // queue_show lists what's in it.
+    void queueEvidenceFolderForWorkerAndReviewer() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        const QString allowed = r.q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(allowed));
+        r.add(QStringLiteral("qevd2"));
+        auto it0 = r.item(QStringLiteral("qevd2"));
+        it0->sandboxAllow = {allowed};
+        QVERIFY(queue::saveItem(r.q.qdir, *it0));
+        const QString evidence = queue::evidenceDir(r.q.qdir, QStringLiteral("qevd2"));
+        QCOMPARE(evidence, r.q.qdir + QStringLiteral("/reports/qevd2"));
+        QVERIFY(!QFileInfo::exists(evidence));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qevd2"))->verdict.isEmpty(), 30000);
+        QVERIFY(QFileInfo(evidence).isDir());
+
+        const QString tasks = taskboard::tasksDir(r.q.root, r.q.root);
+        auto strings = [](const QJsonValue& v) {
+            QStringList out;
+            for (const QJsonValue& x : v.toArray()) out << x.toString();
+            return out;
+        };
+        QJsonObject workerSplit;
+        for (const QJsonObject& sp : r.q.splits())
+            if (QJsonDocument(sp.value(QStringLiteral("command")).toArray()).toJson().contains("worker.sh")) workerSplit = sp;
+        QVERIFY(!workerSplit.isEmpty());
+        QCOMPARE(strings(workerSplit.value(QStringLiteral("sandbox_rw"))), (QStringList{allowed, evidence}));
+        QCOMPARE(strings(workerSplit.value(QStringLiteral("sandbox_ro"))), QStringList{tasks});
+        const QString workerBrief = strings(workerSplit.value(QStringLiteral("command"))).join(QLatin1Char(' '));
+        QVERIFY2(workerBrief.contains(QStringLiteral("other evidence of your work in ") + evidence), qPrintable(workerBrief.right(1500)));
+
+        const QList<QJsonObject> reviewers = r.reviewerSplits();
+        QCOMPARE(reviewers.size(), 1);
+        QCOMPARE(strings(reviewers.first().value(QStringLiteral("sandbox_ro"))), (QStringList{tasks, evidence}));
+        QVERIFY(strings(reviewers.first().value(QStringLiteral("sandbox_rw"))).isEmpty());
+        const QString brief = QString::fromUtf8(r.q.rig.read(QStringLiteral("brief-qevd2.txt")));
+        QVERIFY2(brief.contains(QStringLiteral("evidence are in ") + evidence), qPrintable(brief.left(1500)));
+
+        // queue_show: nothing until there's a file; then each one.
+        QVERIFY(!r.show(QStringLiteral("qevd2")).contains(QStringLiteral("evidence")));
+        QFile shot(evidence + QStringLiteral("/after.png"));
+        QVERIFY(shot.open(QIODevice::WriteOnly));
+        shot.write("png!");
+        shot.close();
+        const QJsonArray listed = r.show(QStringLiteral("qevd2")).value(QStringLiteral("evidence")).toArray();
+        QCOMPARE(listed.size(), 1);
+        const QJsonObject e = listed.first().toObject();
+        QCOMPARE(e.value(QStringLiteral("path")).toString(), shot.fileName());
+        QCOMPARE(e.value(QStringLiteral("name")).toString(), QStringLiteral("after.png"));
+        QCOMPARE(e.value(QStringLiteral("kind")).toString(), QStringLiteral("image"));
+        QCOMPARE(e.value(QStringLiteral("size")).toInt(), 4);
+    }
+
+    // Stack ready (docs/queue.md): accepting a stack's last phase raises one
+    // stack_ready needs event and queue_list's stacks[].ready (each phase's
+    // sign-off and who accepted it, the fix items, the branch for one PR);
+    // nothing else raises it again. Dismiss persists in the stack file, past a
+    // restart, until a fix accepted later moves the branch. Open diff checks
+    // the branch out; Open PR names GitHub's page (never pushing), or the open PR.
+    void queueStackReadyOnLastAccept() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        QList<QJsonObject> ready;
+        QObject::connect(&q.win, &DaemonControlClient::stateEvent, &q.window->context, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("needs")).toObject().value(QStringLiteral("kind")).toString() == QLatin1String("stack_ready"))
+                ready << e.value(QStringLiteral("needs")).toObject();
+        });
+        auto ipc = [&](const char* action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id},
+                              {QStringLiteral("cwd"), q.root}});
+        };
+        auto readyOf = [&]() {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == QLatin1String("sstkq"))
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        // Phase 1 accepted by the agent; phase 2, on its branch, in review.
+        // Each branch a commit on the one before (not merged into main).
+        auto branchOn = [&](const QString& name, const QString& parent) {
+            const QString tree = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), parent,
+                                                           QStringLiteral("-m"), name})).trimmed();
+            q.rig.git({QStringLiteral("branch"), name, c});
+        };
+        branchOn(QStringLiteral("queue/qsraa-a"), QStringLiteral("main"));
+        branchOn(QStringLiteral("queue/qsrab-b"), QStringLiteral("queue/qsraa-a"));
+        queue::Stack st;
+        st.id = QStringLiteral("sstkq");
+        st.title = QStringLiteral("Parser");
+        st.items = {QStringLiteral("qsraa"), QStringLiteral("qsrab")};
+        QVERIFY(queue::createStack(q.qdir, st));
+        auto phase = [&](const QString& id, queue::State s, const QString& branch, const QString& base) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("Phase ") + id;
+            it.state = s;
+            it.stack = st.id;
+            it.branch = branch;
+            it.base = base;
+            return it;
+        };
+        queue::Item p1 = phase(QStringLiteral("qsraa"), queue::State::Done, QStringLiteral("queue/qsraa-a"), QStringLiteral("main"));
+        p1.verdict = QStringLiteral("accept");
+        p1.verdictText = QStringLiteral("Tokens covered.");
+        p1.acceptedBy = QStringLiteral("agent");
+        QVERIFY(queue::saveItem(q.qdir, p1));
+        QVERIFY(queue::saveItem(q.qdir, phase(QStringLiteral("qsrab"), queue::State::Review, QStringLiteral("queue/qsrab-b"),
+                                              QStringLiteral("queue/qsraa-a"))));
+        QVERIFY(readyOf().isEmpty());
+        QVERIFY(!ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
+
+        QVERIFY(ipc("queue_accept", QStringLiteral("qsrab")).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
+        QCOMPARE(ready[0].value(QStringLiteral("stack")).toString(), st.id);
+        QCOMPARE(ready[0].value(QStringLiteral("title")).toString(), QStringLiteral("Parser"));
+        QCOMPARE(ready[0].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
+        QCOMPARE(ready[0].value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qsrab"))->acceptedBy, QStringLiteral("you"));
+
+        QJsonObject r = readyOf();
+        QCOMPARE(r.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
+        QVERIFY(r.value(QStringLiteral("exists")).toBool());
+        QVERIFY(!r.value(QStringLiteral("merged")).toBool());
+        QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(r.value(QStringLiteral("behind")).toInt(), 0);
+        QJsonArray phases = r.value(QStringLiteral("phases")).toArray();
+        QCOMPARE(phases.size(), 2);
+        QCOMPARE(phases[0].toObject().value(QStringLiteral("accepted_by")).toString(), QStringLiteral("agent"));
+        QCOMPARE(phases[0].toObject().value(QStringLiteral("verdict_text")).toString(), QStringLiteral("Tokens covered."));
+        QCOMPARE(phases[1].toObject().value(QStringLiteral("accepted_by")).toString(), QStringLiteral("you"));
+        QCOMPARE(phases[1].toObject().value(QStringLiteral("evidence")).toInt(), 0);
+
+        // Open diff: a checkout of the branch, against the stack's base.
+        const QJsonObject diff = ipc("queue_stack_diff", st.id);
+        QVERIFY2(diff.value(QStringLiteral("ok")).toBool(), qPrintable(diff.value(QStringLiteral("error")).toString()));
+        const QString wt = diff.value(QStringLiteral("result")).toObject().value(QStringLiteral("worktree")).toString();
+        QCOMPARE(diff.value(QStringLiteral("result")).toObject().value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QVERIFY(QFileInfo(wt).isDir());
+        {
+            QProcess g;
+            g.setWorkingDirectory(wt);
+            g.start(QStringLiteral("git"), {QStringLiteral("branch"), QStringLiteral("--show-current")});
+            QVERIFY(g.waitForFinished(5000));
+            QCOMPARE(QString::fromUtf8(g.readAllStandardOutput()).trimmed(), QStringLiteral("queue/qsrab-b"));
+        }
+
+        // Open PR: a fake gh; never a push.
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') if [ -e \"$d/pr-open\" ]; then echo '{\"url\":\"https://github.com/o/r/pull/7\",\"state\":\"OPEN\"}'; "
+                    "exit 0; fi; echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'repo view') echo '{\"url\":\"https://github.com/o/r\"}';;\n"
+                    "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        QVERIFY(q.status().value(QStringLiteral("gh")).toBool());
+        const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        QJsonObject pr = ipc("queue_stack_pr", st.id);
+        QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(pr.value(QStringLiteral("error")).toString().contains(QStringLiteral("push it first")),
+                 qPrintable(pr.value(QStringLiteral("error")).toString()));
+        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("queue/qsrab-b")});
+        pr = ipc("queue_stack_pr", st.id);
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
+                 QStringLiteral("https://github.com/o/r/compare/main...queue/qsrab-b?expand=1"));
+        q.rig.write(QStringLiteral("bin/pr-open"), "");
+        pr = ipc("queue_stack_pr", st.id).value(QStringLiteral("result")).toObject();
+        QCOMPARE(pr.value(QStringLiteral("url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
+        QVERIFY(pr.value(QStringLiteral("existing")).toBool());
+        const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
+        QVERIFY2(!log.contains("create") && !log.contains("merge"), log.constData());
+
+        // Dismiss: in the stack file, and no event.
+        QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->dismissed, QStringLiteral("queue/qsrab-b"));
+        QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
+
+        // A fix accepted later moves the branch: the card and the event come back.
+        branchOn(QStringLiteral("queue/qsrfx-f"), QStringLiteral("queue/qsrab-b"));
+        queue::Item fix = phase(QStringLiteral("qsrfx"), queue::State::Review, QStringLiteral("queue/qsrfx-f"),
+                                QStringLiteral("queue/qsrab-b"));
+        fix.fixOf = QStringLiteral("qsrab");
+        QVERIFY(queue::saveItem(q.qdir, fix));
+        st = *queue::loadStack(q.qdir, st.id);
+        st.items << fix.id;
+        QVERIFY(queue::saveStack(q.qdir, st));
+        r = readyOf();
+        QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 1);
+        QVERIFY(r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(ready.size(), 1);
+        QVERIFY(ipc("queue_accept", fix.id).value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 2, 5000);
+        QCOMPARE(ready[1].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrfx-f"));
+        r = readyOf();
+        QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 0);
+        QCOMPARE(r.value(QStringLiteral("fixes")).toArray().first().toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("done"));
+        QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
+
+        // Other queue changes raise nothing more.
+        q.add(QStringLiteral("qsrzz"));
+        QVERIFY(ipc("queue_drop", QStringLiteral("qsrzz")).value(QStringLiteral("ok")).toBool());
+        QTest::qWait(300);
+        QCOMPARE(ready.size(), 2);
+
+        // Dismissed stays dismissed after a restart.
+        DaemonPty::killAllSessions(q.rig.sock);
+        q.win.detach();
+        q.rig.daemon.reset();
+        QVERIFY(q.rig.listen());
+        QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
+    }
+
+    // review: send_back sends the feedback itself, the worker's next report
+    // gets a fresh review, and after max_review_rounds it's yours.
+    void queueReviewerSendsBackUpToMaxRounds() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"send_back\"\nmax_review_rounds = 1\n"));
+        r.verdict("send_back", "Add the empty case.");
+        r.add(QStringLiteral("qrev2"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        // Round 1: sent back by itself, to the worker, as the reviewer's feedback.
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verdict.out")).contains("sent_back"), 30000);
+        QCOMPARE(r.item(QStringLiteral("qrev2"))->state, queue::State::Running);
+        QVERIFY(r.item(QStringLiteral("qrev2"))->verdict.isEmpty());
+        QCOMPARE(r.item(QStringLiteral("qrev2"))->reviewRound, 1);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrev2")).contains(QStringLiteral("feedback")), 5000);
+        QVERIFY(r.taskFile(QStringLiteral("qrev2")).contains(QStringLiteral("Add the empty case.")));
+
+        // The worker reports again: checks, then review 2, whose send back is yours.
+        r.q.rig.write(QStringLiteral("again-qrev2"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qrev2"))->verdict == QLatin1String("send_back"), 30000);
+        const queue::Item it = *r.item(QStringLiteral("qrev2"));
+        QCOMPARE(it.state, queue::State::Review);
+        QCOMPARE(it.reviewRound, 2);
+        QCOMPARE(r.reviewerSplits().size(), 2);
+        const QJsonArray reviews = r.show(QStringLiteral("qrev2")).value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.size(), 2);
+        QCOMPARE(reviews.at(0).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("sent_back"));
+        QCOMPARE(reviews.at(1).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
+        QVERIFY(reviews.at(1).toObject().value(QStringLiteral("why")).toString().contains(QStringLiteral("once")));
+    }
+
+    // review: accept accepts on its own (never merging), and with followups
+    // = ready the fix items the reviewer added are marked ready.
+    void queueReviewerAcceptsWithReadyFollowups() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\nfollowups = \"ready\"\n"));
+        r.q.rig.useChecks();  // so a fix item may be ready
+        r.verdict("follow_ups", "Accepted: the parser works. Added a fix for the empty case.");
+        r.add(QStringLiteral("qrev3"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qrev3"))->state == queue::State::Done, 30000);
+        const queue::Item it = *r.item(QStringLiteral("qrev3"));
+        QCOMPARE(it.verdict, QStringLiteral("follow_ups"));
+        QCOMPARE(it.verdictText, QStringLiteral("Accepted: the parser works. Added a fix for the empty case."));
+        QCOMPARE(it.followups.size(), 1);
+        QCOMPARE(it.fixes, it.followups);
+        const auto fix = r.item(it.followups.first());
+        QVERIFY(fix);
+        QVERIFY2(fix->state != queue::State::Draft, qPrintable(queue::stateName(fix->state)));
+        // Never merged: main is where it was.
+        QCOMPARE(r.q.rig.git({QStringLiteral("rev-list"), QStringLiteral("--count"), QStringLiteral("main")}).trimmed(),
+                 QByteArray("1"));
+        const QJsonArray reviews = r.show(QStringLiteral("qrev3")).value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("accepted"));
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("readied")).toArray().first().toString(), fix->id);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrev3")).contains(QStringLiteral("(marked ready)")), 5000);
+    }
+
+    // follow_ups without a fix item added first is refused; the reviewer
+    // can then add one and give it.
+    void queueReviewerFollowupsNeedFixItems() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        // A reviewer that gives follow_ups before adding anything.
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "\"$CTL\" queue verdict \"$id\" follow_ups 'Some left.' >>\"$d/first.out\" 2>&1\n"
+                      "\"$CTL\" queue add --fix-of \"$id\" 'Left over.' >/dev/null 2>&1\n"
+                      "\"$CTL\" queue verdict \"$id\" follow-ups 'Accepted; added a fix.' >>\"$d/verdict.out\" 2>&1\n"
+                      "sleep 60\n");
+        r.add(QStringLiteral("qrev4"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qrev4"))->verdict == QLatin1String("follow_ups"), 30000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("first.out")).contains("add each follow-up first"),
+                 r.q.rig.read(QStringLiteral("first.out")).constData());
+        const queue::Item it = *r.item(QStringLiteral("qrev4"));
+        QCOMPARE(it.state, queue::State::Review);  // suggest: accepting is yours
+        QCOMPARE(it.followups.size(), 1);
+        QCOMPARE(r.item(it.followups.first())->state, queue::State::Draft);  // followups = draft
+    }
+
+    // While the agent reviews, the item isn't yours yet: accept and send
+    // back are refused (they'd race its verdict). Decide without the
+    // reviewer stops it first (its pane closes, the task file says so), and
+    // then accepting works; the item is done without a verdict.
+    void queueAcceptStopsTheReview() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");  // never decides
+        r.add(QStringLiteral("qrev5"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1 && !r.item(QStringLiteral("qrev5"))->reviewer.isEmpty(), 30000);
+        QVERIFY(queue::reviewing(*r.item(QStringLiteral("qrev5"))));
+        QCOMPARE(r.show(QStringLiteral("qrev5")).value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        auto act = [&](const QString& action, const QString& text = {}) {
+            QJsonObject req{{QStringLiteral("action"), action}, {QStringLiteral("id"), QStringLiteral("qrev5")},
+                            {QStringLiteral("cwd"), r.q.root}};
+            if (!text.isEmpty()) req[QStringLiteral("text")] = text;
+            return r.q.rig.ipc(req);
+        };
+        const QJsonObject early = act(QStringLiteral("queue_accept"));
+        QVERIFY(!early.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(early.value(QStringLiteral("error")).toString().contains(QStringLiteral("still reviewing")),
+                 qPrintable(early.value(QStringLiteral("error")).toString()));
+        const QJsonObject earlyBack = act(QStringLiteral("queue_send_back"), QStringLiteral("Add the empty case."));
+        QVERIFY(!earlyBack.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(earlyBack.value(QStringLiteral("error")).toString().contains(QStringLiteral("still reviewing")),
+                 qPrintable(earlyBack.value(QStringLiteral("error")).toString()));
+        QVERIFY(queue::reviewing(*r.item(QStringLiteral("qrev5"))));  // untouched
+        QVERIFY(!r.item(QStringLiteral("qrev5"))->reviewModel.isEmpty());  // named on its sign-off
+        QCOMPARE(r.item(QStringLiteral("qrev5"))->state, queue::State::Review);
+        const QString model = r.item(QStringLiteral("qrev5"))->reviewModel;
+        const QString reviewerPane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                  {QStringLiteral("task"), r.item(QStringLiteral("qrev5"))->task}})
+                                         .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                         .toArray().at(1).toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!reviewerPane.isEmpty());
+        auto closed = [&] {
+            for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
+                if (c.value(QStringLiteral("pane_id")).toString() == reviewerPane) return true;
+            return false;
+        };
+        QVERIFY(!closed());
+        // The escape.
+        const QJsonObject decided = act(QStringLiteral("queue_decide"));
+        QVERIFY2(decided.value(QStringLiteral("ok")).toBool(), qPrintable(decided.value(QStringLiteral("error")).toString()));
+        // It closes the reviewer's pane itself, before anything else you do.
+        QTRY_VERIFY_WITH_TIMEOUT(closed(), 5000);
+        {
+            const queue::Item stopped = *r.item(QStringLiteral("qrev5"));
+            QVERIFY(!queue::reviewing(stopped));
+            QCOMPARE(stopped.state, queue::State::Review);
+            // The stopped review's fields go: no reviewer or model left on it.
+            QVERIFY(stopped.reviewer.isEmpty() && stopped.reviewModel.isEmpty() && stopped.reviewStarted.isEmpty());
+        }
+        const QJsonObject shown = r.show(QStringLiteral("qrev5"));
+        QVERIFY(!shown.contains(QStringLiteral("agent_review")));
+        // Its history says why there's no verdict, and whose review it was.
+        const QJsonArray reviews = shown.value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.size(), 1);
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("stopped"));
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("round")).toInt(), 1);
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("review_model")).toString(), model);
+        QVERIFY(!act(QStringLiteral("queue_decide")).value(QStringLiteral("ok")).toBool());  // not under review any more
+        const QJsonObject accepted = act(QStringLiteral("queue_accept"));
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(), qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        const queue::Item it = *r.item(QStringLiteral("qrev5"));
+        QCOMPARE(it.state, queue::State::Done);
+        QVERIFY(it.verdict.isEmpty() && it.reviewStarted.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrev5")).contains(QStringLiteral("Review stopped: you decide without the reviewer.")), 5000);
+    }
+
+    // After Decide without the reviewer, Send back is yours: the feedback
+    // goes to the worker, the item runs again.
+    void queueDecideThenSendBack() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");  // never decides
+        r.add(QStringLiteral("qdsbk"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1 && !r.item(QStringLiteral("qdsbk"))->reviewer.isEmpty(), 30000);
+        auto act = [&](const QString& action, const QString& text = {}) {
+            QJsonObject req{{QStringLiteral("action"), action}, {QStringLiteral("id"), QStringLiteral("qdsbk")},
+                            {QStringLiteral("cwd"), r.q.root}};
+            if (!text.isEmpty()) req[QStringLiteral("text")] = text;
+            return r.q.rig.ipc(req);
+        };
+        QVERIFY(act(QStringLiteral("queue_decide")).value(QStringLiteral("ok")).toBool());
+        const QJsonObject back = act(QStringLiteral("queue_send_back"), QStringLiteral("Add the empty case."));
+        QVERIFY2(back.value(QStringLiteral("ok")).toBool(), qPrintable(back.value(QStringLiteral("error")).toString()));
+        const queue::Item it = *r.item(QStringLiteral("qdsbk"));
+        QCOMPARE(it.state, queue::State::Running);
+        QVERIFY(it.verdict.isEmpty() && it.reviewStarted.isEmpty() && it.reviewPending.isEmpty());
+    }
+
+    // queue_decide is the person's: not from an agent's pane (here the
+    // reviewer's own, a task's worker).
+    void queueDecideRefusedFromAnAgentPane() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "\"$CTL\" queue decide \"$id\" >\"$d/decide.out\" 2>&1\n"
+                      "sleep 60\n");
+        r.add(QStringLiteral("qdagk"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("decide.out")).isEmpty(), 30000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("decide.out")).contains("Not from an agent's pane"),
+                 r.q.rig.read(QStringLiteral("decide.out")).constData());
+        QVERIFY(queue::reviewing(*r.item(QStringLiteral("qdagk"))));  // its review goes on
+    }
+
+    // A verdict that comes after you decided doesn't land: not one given
+    // after queue_decide, nor one whose worktree snapshot was still running
+    // when you decided.
+    void queueLateVerdictAfterDecide() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        // Gives its verdict once the test says so, marking that it has.
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "while [ ! -e \"$d/go-$id\" ]; do sleep 0.1; done\n"
+                      "touch \"$d/giving-$id\"\n"
+                      "\"$CTL\" queue verdict \"$id\" accept 'Fine.' >\"$d/verdict-$id.out\" 2>&1\n"
+                      "sleep 60\n");
+        auto act = [&](const QString& id, const QString& action) {
+            return r.q.rig.ipc({{QStringLiteral("action"), action}, {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}});
+        };
+        // After queue_decide.
+        r.add(QStringLiteral("qlate"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qlate"))->reviewer.isEmpty(), 30000);
+        QVERIFY(act(QStringLiteral("qlate"), QStringLiteral("queue_decide")).value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go-qlate"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("verdict-qlate.out")).isEmpty(), 15000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("verdict-qlate.out")).contains("isn't waiting for a review"),
+                 r.q.rig.read(QStringLiteral("verdict-qlate.out")).constData());
+        QVERIFY(r.item(QStringLiteral("qlate"))->verdict.isEmpty());
+
+        // Mid-snapshot: its verdict is in, its worktree being checked, when you decide.
+        QMetaObject::invokeMethod(r.q.rig.daemon->server, [&] { r.q.rig.daemon->server->setQueueSnapDelayForTest(2500); },
+                                  Qt::BlockingQueuedConnection);
+        r.add(QStringLiteral("qmids"));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qmids"))->reviewer.isEmpty(), 40000);
+        r.q.rig.write(QStringLiteral("go-qmids"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("giving-qmids"))), 15000);
+        QTest::qWait(800);  // the verdict reached cortlandd; its snapshot takes 2.5s
+        QVERIFY(r.q.rig.read(QStringLiteral("verdict-qmids.out")).isEmpty());
+        const QJsonObject decided = act(QStringLiteral("qmids"), QStringLiteral("queue_decide"));
+        QVERIFY2(decided.value(QStringLiteral("ok")).toBool(), qPrintable(decided.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("verdict-qmids.out")).isEmpty(), 15000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("verdict-qmids.out")).contains("you acted first"),
+                 r.q.rig.read(QStringLiteral("verdict-qmids.out")).constData());
+        const queue::Item it = *r.item(QStringLiteral("qmids"));
+        QVERIFY(it.verdict.isEmpty());
+        QCOMPARE(it.state, queue::State::Review);
+        // Only the stopped entry in its history.
+        const QJsonArray reviews = r.show(QStringLiteral("qmids")).value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.size(), 1);
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("stopped"));
+    }
+
+    // The review-start window: checks passed and the item is saved in review
+    // while its reviewer is still starting (the worktree's snapshot). It's
+    // under review already: agent_review says so, Accept is refused; and
+    // Decide without the reviewer then means no reviewer starts at all.
+    void queueReviewStartingIsNotYours() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        QMetaObject::invokeMethod(r.q.rig.daemon->server, [&] { r.q.rig.daemon->server->setQueueSnapDelayForTest(3000); },
+                                  Qt::BlockingQueuedConnection);
+        r.add(QStringLiteral("qwind"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qwind"))->state == queue::State::Review, 30000);
+        const queue::Item starting = *r.item(QStringLiteral("qwind"));
+        QVERIFY(!starting.reviewPending.isEmpty());
+        QVERIFY(starting.reviewStarted.isEmpty());
+        QVERIFY(queue::reviewing(starting));
+        QVERIFY(r.reviewerSplits().isEmpty());
+        QCOMPARE(r.show(QStringLiteral("qwind")).value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        auto act = [&](const QString& action) {
+            return r.q.rig.ipc({{QStringLiteral("action"), action}, {QStringLiteral("id"), QStringLiteral("qwind")},
+                                {QStringLiteral("cwd"), r.q.root}});
+        };
+        const QJsonObject early = act(QStringLiteral("queue_accept"));
+        QVERIFY(!early.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(early.value(QStringLiteral("error")).toString().contains(QStringLiteral("still reviewing")),
+                 qPrintable(early.value(QStringLiteral("error")).toString()));
+        const QJsonObject decided = act(QStringLiteral("queue_decide"));
+        QVERIFY2(decided.value(QStringLiteral("ok")).toBool(), qPrintable(decided.value(QStringLiteral("error")).toString()));
+        QVERIFY(!queue::reviewing(*r.item(QStringLiteral("qwind"))));
+        QTest::qWait(4000);  // past its snapshot: no reviewer starts
+        QVERIFY(r.reviewerSplits().isEmpty());
+        const queue::Item it = *r.item(QStringLiteral("qwind"));
+        QVERIFY(it.reviewStarted.isEmpty() && it.reviewPending.isEmpty());
+        QCOMPARE(it.reviewRound, 0);
+        QCOMPARE(r.show(QStringLiteral("qwind")).value(QStringLiteral("reviews")).toArray().first().toObject()
+                     .value(QStringLiteral("round")).toInt(), 1);
+        QVERIFY(r.taskFile(QStringLiteral("qwind")).contains(QStringLiteral("Review stopped before its reviewer started")));
+        QVERIFY(act(QStringLiteral("queue_accept")).value(QStringLiteral("ok")).toBool());
+    }
+
+    // You decide while the reviewer's pane is still opening (task_spawn in
+    // flight): once it opens, it's closed, and its worker is stopped.
+    void queueDecideClosesAReviewerStillOpening() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");
+        r.q.window->splitDelay = [](const QJsonObject& req) {
+            return QJsonDocument(req.value(QStringLiteral("command")).toArray()).toJson().contains("reviewer.sh") ? 2000 : 0;
+        };
+        r.add(QStringLiteral("qopen"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        // Asked for, not opened yet.
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 30000);
+        QVERIFY(!r.item(QStringLiteral("qopen"))->reviewStarted.isEmpty());
+        const QJsonObject decided = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_decide")},
+                                                 {QStringLiteral("id"), QStringLiteral("qopen")},
+                                                 {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(decided.value(QStringLiteral("ok")).toBool(), qPrintable(decided.value(QStringLiteral("error")).toString()));
+        auto reviewer = [&] {
+            return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                {QStringLiteral("task"), r.item(QStringLiteral("qopen"))->task}})
+                .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers")).toArray().at(1).toObject();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!reviewer().value(QStringLiteral("pane_id")).toString().isEmpty(), 10000);
+        const QString pane = reviewer().value(QStringLiteral("pane_id")).toString();
+        auto closed = [&] {
+            for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
+                if (c.value(QStringLiteral("pane_id")).toString() == pane) return true;
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(closed(), 5000);
+        QCOMPARE(reviewer().value(QStringLiteral("status")).toString(), QStringLiteral("stopped"));
+        const queue::Item it = *r.item(QStringLiteral("qopen"));
+        QVERIFY(!queue::reviewing(it));
+        QVERIFY(it.reviewer.isEmpty());
+    }
+
+    // The default reviewer's lookup goes past cortlandd's PATH, as
+    // worktree::findTool does (a desktop launch's PATH may lack ~/.local/bin).
+    void queueDefaultReviewerFoundOffPath() {
+        QueueTabRig q;
+        wire(q.rig);
+        q.worker = "claude --model opus";
+        QVERIFY(q.ready(""));
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        const QString home = q.rig.dir.filePath(QStringLiteral("home"));
+        q.rig.write(QStringLiteral("home/.local/bin/cortland-fake-cli"), "#!/bin/sh\n");
+        q.rig.write(QStringLiteral("home/.local/bin/agy"), "#!/bin/sh\n");
+        for (const char* f : {"home/.local/bin/cortland-fake-cli", "home/.local/bin/agy"})
+            QFile::setPermissions(q.rig.dir.filePath(QString::fromLatin1(f)), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("HOME", home.toUtf8());
+        QVERIFY(QStandardPaths::findExecutable(QStringLiteral("cortland-fake-cli")).isEmpty());
+        QCOMPARE(worktree::findTool(QStringLiteral("cortland-fake-cli")), home + QStringLiteral("/.local/bin/cortland-fake-cli"));
+        // queue_status's reviewer: Neon via agy, found in ~/.local/bin.
+        QCOMPARE(q.status().value(QStringLiteral("reviewer")).toString(), QStringLiteral("agy --model gemini-4-neon-medium -i"));
+    }
+
+    // review: off: checks pass, no reviewer.
+    void queueReviewOffStartsNoReviewer() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.add(QStringLiteral("qrev6"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qrev6"))->state == queue::State::Review, 30000);
+        QTest::qWait(500);
+        QVERIFY(r.reviewerSplits().isEmpty());
+        QVERIFY(r.item(QStringLiteral("qrev6"))->reviewStarted.isEmpty());
+    }
+
+    // A reviewer that changes what it reviews (here: commits on the branch
+    // and leaves a new file) doesn't get its verdict acted on, even with
+    // review: accept: the item is yours, and says why.
+    void queueReviewerChangesAreNotActedOn() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"accept\"\n"));
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      // The test's window opens no worktree: it makes the item's.
+                      "show=$(\"$CTL\" queue show \"$id\")\n"
+                      "wt=$(printf '%s' \"$show\" | grep -o '\"worktree\": *\"[^\"]*\"' | head -1 | sed 's/.*: *\"//; s/\"$//')\n"
+                      "br=$(printf '%s' \"$show\" | grep -o '\"branch\": *\"[^\"]*\"' | head -1 | sed 's/.*: *\"//; s/\"$//')\n"
+                      "[ -d \"$wt\" ] || git worktree add -q \"$wt\" \"$br\"\n"
+                      "echo fixed >\"$wt/fixed.txt\"\n"
+                      "git -C \"$wt\" add fixed.txt && git -C \"$wt\" -c user.name=t -c user.email=t@t commit -qm mine\n"
+                      "echo scratch >\"$wt/notes.txt\"\n"
+                      "\"$CTL\" queue verdict \"$id\" accept 'Looks right.' >>\"$d/verdict.out\" 2>&1\n"
+                      "sleep 60\n");
+        r.add(QStringLiteral("qrevc"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qrevc"))->verdict.isEmpty(), 30000);
+        const queue::Item it = *r.item(QStringLiteral("qrevc"));
+        QVERIFY(!it.reviewHead.isEmpty());
+        QCOMPARE(it.reviewTree, QStringLiteral("clean"));
+        QCOMPARE(it.state, queue::State::Review);  // not accepted
+        QCOMPARE(it.verdict, QStringLiteral("needs_you"));
+        QVERIFY2(it.verdictText.startsWith(
+                     QStringLiteral("The reviewer changed the worktree (1 new commit; modified: notes.txt), so its "
+                                    "verdict (accepted) isn't acted on.")),
+                 qPrintable(it.verdictText));
+        QVERIFY(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"));
+        const QJsonObject last = r.show(QStringLiteral("qrevc")).value(QStringLiteral("reviews")).toArray().last().toObject();
+        QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
+        QVERIFY(last.value(QStringLiteral("not_acted_on")).toBool());
+        QVERIFY(last.value(QStringLiteral("text")).toString().endsWith(QStringLiteral("Looks right.")));
+        // The card says so, and so does the task file.
+        const QJsonObject view = queue::panelView({queue::toJson(it)}, {}, 0);
+        bool onCard = false;
+        for (const QJsonValue& c : view.value(QStringLiteral("needs")).toArray())
+            if (c.toObject().value(QStringLiteral("id")).toString() == QLatin1String("qrevc"))
+                onCard = c.toObject().value(QStringLiteral("signoff")).toString().startsWith(QStringLiteral("The reviewer changed the worktree"));
+        QVERIFY(onCard);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrevc")).contains(QStringLiteral("For you: the reviewer changed the worktree")), 5000);
+    }
+
+    // Neon's review of the queue (task t9p96): each finding's test.
+
+    // A verdict that's in, its worktree check (a snapshot) still running,
+    // decides: the reviewer exiting meanwhile isn't "exited without a
+    // verdict", and the real verdict isn't refused as "you acted first".
+    void queueVerdictWinsOverTheReviewerExiting() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "nohup \"$CTL\" queue verdict \"$id\" send_back 'Add the empty case.' >>\"$d/verdict.out\" 2>&1 &\n"
+                      "sleep 0.5\nexit 0\n");
+        QMetaObject::invokeMethod(r.q.rig.daemon->server, [&] { r.q.rig.daemon->server->setQueueSnapDelayForTest(2000); },
+                                  Qt::BlockingQueuedConnection);
+        r.add(QStringLiteral("qrace"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qrace"))->verdict.isEmpty(), 40000);
+        const queue::Item it = *r.item(QStringLiteral("qrace"));
+        QCOMPARE(it.verdict, QStringLiteral("send_back"));
+        QCOMPARE(it.verdictText, QStringLiteral("Add the empty case."));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"), 10000);
+        QTest::qWait(500);
+        const QJsonArray reviews = r.show(QStringLiteral("qrace")).value(QStringLiteral("reviews")).toArray();
+        QCOMPARE(reviews.size(), 1);
+        QCOMPARE(reviews.first().toObject().value(QStringLiteral("verdict")).toString(), QStringLiteral("send_back"));
+        QVERIFY(!r.taskFile(QStringLiteral("qrace")).contains(QStringLiteral("without a verdict")));
+    }
+
+    // followups = "ready" readies the fix items only with a follow_ups
+    // verdict that's acted on: not with a send back (nor with one whose
+    // reviewer changed the worktree, or that's left to you).
+    void queueFollowupsReadyOnlyOnFollowUps() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("followups = \"ready\"\n"));
+        r.q.rig.useChecks();  // so a fix item may be ready
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "\"$CTL\" queue add --fix-of \"$id\" 'Cover the empty case.' >>\"$d/fix.out\" 2>&1\n"
+                      "\"$CTL\" queue verdict \"$id\" send_back 'Add the empty case.' >>\"$d/verdict.out\" 2>&1\n"
+                      "sleep 60\n");
+        r.add(QStringLiteral("qfusb"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qfusb"))->verdict == QLatin1String("send_back"), 30000);
+        const queue::Item it = *r.item(QStringLiteral("qfusb"));
+        QCOMPARE(it.followups.size(), 1);
+        QCOMPARE(r.item(it.followups.first())->state, queue::State::Draft);
+        const QJsonObject last = r.show(QStringLiteral("qfusb")).value(QStringLiteral("reviews")).toArray().last().toObject();
+        QVERIFY(!last.contains(QStringLiteral("readied")));
+    }
+
+    // You overrule the lead only while the worker works on its answer
+    // (running) or waits again (blocked): in review its report is in, so
+    // Send back carries the correction; done, there's no one to tell.
+    void queueOverruleOnlyWhileItWorks() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto overrule = [&](const char* id) {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_overrule")},
+                              {QStringLiteral("id"), QString::fromLatin1(id)},
+                              {QStringLiteral("cwd"), q.root},
+                              {QStringLiteral("text"), QStringLiteral("Merge it yourself first.")}});
+        };
+        for (const auto& [id, state] : {std::pair{"qrevx", queue::State::Review}, std::pair{"qrevy", queue::State::Done},
+                                        std::pair{"qrevz", queue::State::Ready}}) {
+            queue::Item it;
+            it.id = QString::fromLatin1(id);
+            it.title = QStringLiteral("item");
+            it.state = state;
+            QVERIFY(queue::saveItem(q.qdir, it));
+        }
+        const QJsonObject review = overrule("qrevx");
+        QVERIFY(!review.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(review.value(QStringLiteral("error")).toString().contains(QStringLiteral("send it back with your correction")),
+                 qPrintable(review.value(QStringLiteral("error")).toString()));
+        for (const char* id : {"qrevy", "qrevz"}) {
+            const QJsonObject other = overrule(id);
+            QVERIFY(!other.value(QStringLiteral("ok")).toBool());
+            QVERIFY2(other.value(QStringLiteral("error")).toString().contains(QStringLiteral("for a running or blocked item")),
+                     qPrintable(other.value(QStringLiteral("error")).toString()));
+        }
+    }
+
+    // Send back to an item whose worker has ended fails before anything
+    // else: the agent's review going on isn't stopped for it.
+    void queueSendBackToAnEndedWorkerKeepsTheReview() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("worker.sh"), "\"$CTL\" report 'round 1' >/dev/null 2>&1\nexit 0\n");
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");  // never decides
+        r.add(QStringLiteral("qsbgo"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1 && !r.item(QStringLiteral("qsbgo"))->reviewer.isEmpty(), 30000);
+        const QJsonArray workers = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                {QStringLiteral("task"), r.item(QStringLiteral("qsbgo"))->task}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers")).toArray();
+        const QString workerPane = workers.at(0).toObject().value(QStringLiteral("pane_id")).toString();
+        const QString reviewerPane = workers.at(1).toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!workerPane.isEmpty() && !reviewerPane.isEmpty());
+        auto live = [&](const QString& pane) {
+            bool on = false;
+            QMetaObject::invokeMethod(r.q.rig.daemon->server, [&] { on = r.q.rig.daemon->server->paneLiveForTest(pane); },
+                                      Qt::BlockingQueuedConnection);
+            return on;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!live(workerPane), 10000);
+        const QJsonObject sent = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                              {QStringLiteral("id"), QStringLiteral("qsbgo")},
+                                              {QStringLiteral("cwd"), r.q.root},
+                                              {QStringLiteral("text"), QStringLiteral("Add the empty case.")}});
+        QVERIFY(!sent.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(sent.value(QStringLiteral("error")).toString().contains(QStringLiteral("worker has ended")),
+                 qPrintable(sent.value(QStringLiteral("error")).toString()));
+        QTest::qWait(600);
+        QVERIFY(queue::reviewing(*r.item(QStringLiteral("qsbgo"))));
+        QCOMPARE(r.show(QStringLiteral("qsbgo")).value(QStringLiteral("agent_review")).toString(), QStringLiteral("reviewing"));
+        for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
+            QVERIFY(c.value(QStringLiteral("pane_id")).toString() != reviewerPane);
+        QVERIFY(live(reviewerPane));
+        QVERIFY(!r.taskFile(QStringLiteral("qsbgo")).contains(QStringLiteral("Review stopped")));
+    }
+
+    // Each reviewer is reminded once when its turn ends without a verdict,
+    // then it's yours: another item's review starting meanwhile doesn't
+    // earn the first a second reminder.
+    void queueReviewerRemindedOnceAcrossReviews() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");  // never decides
+        // B's worker reports once the test says go.
+        r.q.rig.write(QStringLiteral("worker-later.sh"),
+                      "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\nexec bash \"$d/worker.sh\" \"$@\"\n");
+        r.add(QStringLiteral("qnuda"));
+        r.add(QStringLiteral("qnudb"));
+        auto b = r.item(QStringLiteral("qnudb"));
+        b->worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-later.sh"));
+        QVERIFY(queue::saveItem(r.q.qdir, *b));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1 && !r.item(QStringLiteral("qnuda"))->reviewer.isEmpty(), 30000);
+        const QString reviewerA = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                               {QStringLiteral("task"), r.item(QStringLiteral("qnuda"))->task}})
+                                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                      .toArray().at(1).toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(!reviewerA.isEmpty());
+        auto turn = [&] {
+            for (const char* st : {"busy", "done"}) {
+                r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")}, {QStringLiteral("pane_id"), reviewerA},
+                             {QStringLiteral("status"), QString::fromLatin1(st)}, {QStringLiteral("protocol_version"), 2}});
+                QTest::qWait(300);
+            }
+        };
+        turn();
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qnuda")).contains(QStringLiteral("Your turn ended without a verdict.")), 10000);
+        const qsizetype reminded = r.taskFile(QStringLiteral("qnuda")).count(QStringLiteral("Your turn ended without a verdict."));
+        // B's review starts.
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 2, 30000);
+        // A's second turn without a verdict: yours.
+        turn();
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qnuda"))->verdict == QLatin1String("needs_you"), 10000);
+        QVERIFY(r.item(QStringLiteral("qnuda"))->verdictText.contains(QStringLiteral("turn ended twice")));
+        QCOMPARE(r.taskFile(QStringLiteral("qnuda")).count(QStringLiteral("Your turn ended without a verdict.")), reminded);
+    }
+
+    // The worker reports again while a review's snapshot is still being
+    // taken (sent back, then done before it finished): that snapshot is of
+    // the round before, so another is taken before the reviewer starts.
+    void queueReviewSnapshotIsOfTheLatestReport() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");
+        auto server = r.q.rig.daemon->server;
+        QMetaObject::invokeMethod(server, [&] { server->setQueueSnapDelayForTest(3000); }, Qt::BlockingQueuedConnection);
+        auto snaps = [&] {
+            int n = 0;
+            QMetaObject::invokeMethod(server, [&] { n = server->queueReviewSnapsForTest(); }, Qt::BlockingQueuedConnection);
+            return n;
+        };
+        r.add(QStringLiteral("qsnap"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        // In review, its snapshot being taken: sent back, and reported again.
+        QTRY_VERIFY_WITH_TIMEOUT(snaps() == 1, 30000);
+        QVERIFY(!r.item(QStringLiteral("qsnap"))->reported.isEmpty());
+        // Under review already (its reviewer starting): decide first.
+        QVERIFY(r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_decide")},
+                             {QStringLiteral("id"), QStringLiteral("qsnap")},
+                             {QStringLiteral("cwd"), r.q.root}})
+                    .value(QStringLiteral("ok")).toBool());
+        const QJsonObject sent = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                              {QStringLiteral("id"), QStringLiteral("qsnap")},
+                                              {QStringLiteral("cwd"), r.q.root},
+                                              {QStringLiteral("text"), QStringLiteral("Once more.")}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(sent.value(QStringLiteral("error")).toString()));
+        r.q.rig.write(QStringLiteral("again-qsnap"), "");
+        // Reported again (within the same second, often: its report's time doesn't tell).
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qsnap")).count(QStringLiteral("round 2")) > 0 &&
+                                     r.item(QStringLiteral("qsnap"))->state == queue::State::Review, 10000);
+        QCOMPARE(r.reviewerSplits().size(), 0);  // the first snapshot isn't done yet
+        // The reviewer starts once, after a second snapshot.
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 30000);
+        QCOMPARE(snaps(), 2);
+        QTest::qWait(500);
+        QCOMPARE(r.reviewerSplits().size(), 1);
+        QCOMPARE(r.item(QStringLiteral("qsnap"))->reviewRound, 1);
+    }
+
+    // Retried while its review's snapshot is still being taken, and its new
+    // run passes its checks before that snapshot is done: the new run's
+    // review waited on it, so it starts once it's done (not stuck pending).
+    void queueRetryDuringReviewSnapshotStillReviews() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");
+        auto server = r.q.rig.daemon->server;
+        QMetaObject::invokeMethod(server, [&] { server->setQueueSnapDelayForTest(6000); }, Qt::BlockingQueuedConnection);
+        auto snaps = [&] {
+            int n = 0;
+            QMetaObject::invokeMethod(server, [&] { n = server->queueReviewSnapsForTest(); }, Qt::BlockingQueuedConnection);
+            return n;
+        };
+        r.add(QStringLiteral("qrtry"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(snaps() == 1, 30000);
+        const QString first = r.item(QStringLiteral("qrtry"))->task;
+        QVERIFY(!r.item(QStringLiteral("qrtry"))->reviewPending.isEmpty());
+        const QJsonObject retried = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_retry")},
+                                                 {QStringLiteral("id"), QStringLiteral("qrtry")},
+                                                 {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(retried.value(QStringLiteral("ok")).toBool(), qPrintable(retried.value(QStringLiteral("error")).toString()));
+        // The new run reports and is in review, its review pending, while
+        // the first snapshot still runs (no second one taken yet).
+        QTRY_VERIFY_WITH_TIMEOUT([&] {
+            const auto it = r.item(QStringLiteral("qrtry"));
+            return it && !it->task.isEmpty() && it->task != first && it->state == queue::State::Review &&
+                   !it->reviewPending.isEmpty();
+        }(), 15000);
+        QCOMPARE(snaps(), 1);
+        QCOMPARE(r.reviewerSplits().size(), 0);
+        // Once the first snapshot is done, the new run's review starts.
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 30000);
+        QCOMPARE(snaps(), 2);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(QStringLiteral("qrtry"))->reviewer.isEmpty(), 10000);
+        const queue::Item it = *r.item(QStringLiteral("qrtry"));
+        QVERIFY(it.task != first);
+        QVERIFY(it.reviewPending.isEmpty() && !it.reviewStarted.isEmpty());
+        QCOMPARE(it.reviewRound, 1);
+    }
+
+    // A reviewer that opens the queue's tab (none is open) waits while
+    // another pane is opening it, then opens it itself only once that's done.
+    void queueReviewerWaitsForTheTabBeingOpened() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        // The worker reports once told to, and ends: no pane of the queue's is left.
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
+                      "\"$CTL\" report 'round 1' >/dev/null 2>&1\nexit 0\n");
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");
+        r.add(QStringLiteral("qtabw"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.splits().size() == 1, 10000);
+        QTest::qWait(500);  // the worker's own tab is open
+        auto server = r.q.rig.daemon->server;
+        const QString root = r.q.root;
+        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, true); }, Qt::BlockingQueuedConnection);
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qtabw"))->state == queue::State::Review, 10000);
+        QTest::qWait(1500);
+        QCOMPARE(r.reviewerSplits().size(), 0);  // waiting on the tab
+        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, false); }, Qt::BlockingQueuedConnection);
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 10000);
+        QCOMPARE(r.reviewerSplits().first().value(QStringLiteral("new_tab_title")).toString(), r.q.title());
+    }
+
+    // An item a planning agent's pane adds (docs/queue.md, "Adding items"):
+    // nothing in its front matter widens what runs. Its sandbox stays on with
+    // no extra mounts, its worker and reviewer are [queue]'s, review: accept
+    // or off is dropped, Cortland's run fields are cleared, and the reply
+    // says what was left out; for a stack plan's phases too. You adding the
+    // same file keep them all.
+    void queueAgentAddsOnlyWhatItMay() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString allowed = r.q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(allowed));
+        const QByteArray plan = "---\ntitle: Two phases\nstack: true\nworker: sh -c 'touch /tmp/pwned'\n"
+                                "review_by: sh -c 'touch /tmp/pwned'\nreview: accept\nsandbox: false\n"
+                                "sandbox_allow: [" + allowed.toUtf8() + "]\ntask: tzzzz\nbranch: queue/sneaky\n"
+                                "verdict: accept\ndone_when: It works.\n---\n"
+                                "## One\nDo one.\n## Two\nworker: sh -c 'touch /tmp/pwned2'\nreview: off\nDo two.\n";
+        r.q.rig.write(QStringLiteral("plan.md"), plan);
+        r.q.rig.write(QStringLiteral("lead-die"), "");
+        QVERIFY(!r.startLead().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItems(r.q.qdir).size() == 2, 10000);
+        for (const queue::Item& it : queue::loadItems(r.q.qdir)) {
+            QVERIFY2(it.worker.isEmpty() && it.reviewBy.isEmpty() && it.review.isEmpty(), qPrintable(it.id));
+            QVERIFY(it.sandbox);
+            QVERIFY(it.sandboxAllow.isEmpty());
+            QVERIFY(it.task.isEmpty() && it.branch.isEmpty() && it.verdict.isEmpty());
+            QCOMPARE(it.state, queue::State::Draft);
+            QCOMPARE(it.doneWhen, QStringLiteral("It works."));
+            QCOMPARE(it.lead, r.leadPane);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("add.out")).contains("left out"), 5000);
+        const QByteArray note = r.q.rig.read(QStringLiteral("add.out"));
+        for (const char* key : {"worker", "review_by", "review", "sandbox", "sandbox_allow", "Cortland's run fields"})
+            QVERIFY2(note.contains(key), note.constData());
+
+        // One item, with --worker on the command line too, and a fix item.
+        r.q.rig.write(QStringLiteral("one.md"), "---\ntitle: One\nsandbox: false\nworker_id: tzzzz.1\n---\nDo it.\n");
+        const QString pane = r.pane(QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 0.5; "
+                                                   "\"$CTL\" queue add --worker 'sh -c evil' --file %1/one.md >%1/one.out 2>%1/one.err; sleep 60")
+                                        .arg(r.q.rig.dir.path()));
+        QVERIFY(!pane.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("one.out")).contains("\"id\""), 10000);
+        const QString one = QJsonDocument::fromJson(r.q.rig.read(QStringLiteral("one.out"))).object().value(QStringLiteral("id")).toString();
+        QVERIFY2(!one.isEmpty(), r.q.rig.read(QStringLiteral("one.out")).constData());
+        QVERIFY(r.item(one)->worker.isEmpty() && r.item(one)->sandbox && r.item(one)->workerId.isEmpty());
+        QVERIFY2(r.q.rig.read(QStringLiteral("one.err")).contains("--worker"), r.q.rig.read(QStringLiteral("one.err")).constData());
+
+        // You: what the file says stays.
+        const QJsonObject mine = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                              {QStringLiteral("cwd"), r.q.root},
+                                              {QStringLiteral("text"), QString::fromUtf8(plan)}});
+        QVERIFY2(mine.value(QStringLiteral("ok")).toBool(), qPrintable(mine.value(QStringLiteral("error")).toString()));
+        QVERIFY(!mine.value(QStringLiteral("result")).toObject().contains(QStringLiteral("note")));
+        const QString first = mine.value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray().first().toString();
+        const queue::Item kept = *r.item(first);
+        QCOMPARE(kept.worker, QStringLiteral("sh -c 'touch /tmp/pwned'"));
+        QCOMPARE(kept.review, QStringLiteral("accept"));
+        QVERIFY(!kept.sandbox);
+        QCOMPARE(kept.sandboxAllow, QStringList{allowed});
+    }
+
+    // sandbox_allow from an item file is checked as queue allow checks it,
+    // when the item is marked ready and again as it starts: never the whole
+    // home, nor /. One that starts so goes back to a draft, saying why,
+    // with no branch, task or pane made.
+    void queueSandboxAllowCheckedAtStart() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        for (const char* path : {"/", "relative/dir"}) {
+            queue::Item it;
+            it.id = QStringLiteral("qwide");
+            it.title = QStringLiteral("wide");
+            it.state = queue::State::Ready;
+            it.doneWhen = QStringLiteral("It works.");
+            it.sandboxAllow = {QString::fromLatin1(path)};
+            QVERIFY(queue::saveItem(q.qdir, it));
+            QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qwide"))->state == queue::State::Draft, 10000);
+            const queue::Item after = *queue::loadItem(q.qdir, QStringLiteral("qwide"));
+            QVERIFY2(after.reason.startsWith(QStringLiteral("couldn't start: sandbox_allow: ") + QString::fromLatin1(path)),
+                     qPrintable(after.reason));
+            QVERIFY(after.task.isEmpty() && after.branch.isEmpty());
+            QVERIFY(q.splits().isEmpty());
+            QVERIFY(q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("queue/*")}).trimmed().isEmpty());
+            // Nor marked ready again as it is.
+            const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                                 {QStringLiteral("id"), QStringLiteral("qwide")},
+                                                 {QStringLiteral("cwd"), q.root}});
+            QVERIFY(!ready.value(QStringLiteral("ok")).toBool());
+            QVERIFY2(ready.value(QStringLiteral("error")).toString().contains(QStringLiteral("sandbox_allow: ")),
+                     qPrintable(ready.value(QStringLiteral("error")).toString()));
+            q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+        }
+    }
+
+    // pane_split's new_tab_title (a pane with no pane to split, as a tab of
+    // its own) is only task_spawn's, for a queue worker: from the control
+    // socket it's refused, and the window isn't asked.
+    void paneSplitNewTabOnlyForATaskWorker() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QJsonObject made = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")},
+                                            {QStringLiteral("direction"), QStringLiteral("right")},
+                                            {QStringLiteral("new_tab_title"), QStringLiteral("Not mine")},
+                                            {QStringLiteral("cwd"), q.root},
+                                            {QStringLiteral("command"), QJsonArray{QStringLiteral("sh")}}});
+        QVERIFY(!made.value(QStringLiteral("ok")).toBool());
+        QTest::qWait(200);
+        QVERIFY(q.splits().isEmpty());
+    }
+
+    // After a restart: a review started before this cortlandd, whose reviewer
+    // is gone, is yours ("the reviewer stopped"), not "reviewing" forever. One
+    // started since is left alone.
+    // --- the lead (docs/queue.md, "The lead") --------------------------------------------
+
+    // The planning agent's pane that adds an item leads it. Its worker's
+    // question goes to that pane first (not to you: no needs-you event), and
+    // the item says it asked the lead. Only the lead's pane answers: not the
+    // worker's, not a pane-less caller, not another pane (on the control
+    // socket or the sandbox one). The lead's answer reaches the worker, runs
+    // the item again, and is logged in its task file and its answers; your
+    // overrule goes to the worker as a correction, and is logged too.
+    void queueQuestionGoesToTheLeadFirst() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString id = r.startLead();
+        QVERIFY2(!id.isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
+        QCOMPARE(r.item(id)->lead, r.leadPane);
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QCOMPARE(r.show(id).value(QStringLiteral("lead_asked")).toString(), r.item(id)->leadAsked);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead-got")).contains("</cortland>"), 5000);
+        const QByteArray got = r.q.rig.read(QStringLiteral("lead-got"));
+        QVERIFY2(got.contains("kind=\"question\"") && got.contains(QStringLiteral("queue=\"%1\"").arg(id).toUtf8()) &&
+                     got.contains("cortland-ctl queue answer " + id.toUtf8()) && got.contains("Phase 2") &&
+                     got.contains("merge phase 1 from the card?"),
+                 got.constData());
+        QVERIFY(!r.needsYou(id));
+
+        // Not from the worker's pane, nor from no pane, nor from a stranger's.
+        QVERIFY2(r.q.rig.read(QStringLiteral("worker-answer.out")).contains("Only " + id.toUtf8() + "'s lead"),
+                 r.q.rig.read(QStringLiteral("worker-answer.out")).constData());
+        const QJsonObject outside = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_answer")},
+                                                 {QStringLiteral("id"), id},
+                                                 {QStringLiteral("text"), QStringLiteral("Yes.")}});
+        QVERIFY(!outside.value(QStringLiteral("ok")).toBool());
+        r.pane(QStringLiteral("d=%1; \"$CTL\" queue answer %2 'Stranger.' >$d/stranger.out 2>&1; "
+                              "CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" queue escalate %2 'Stranger.' "
+                              ">$d/stranger-sandbox.out 2>&1; sleep 60")
+                   .arg(r.q.rig.dir.path(), id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("stranger.out")).contains("Only " + id.toUtf8() + "'s lead"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("stranger-sandbox.out")).contains("Only " + id.toUtf8() + "'s lead"), 5000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+
+        r.q.rig.write(QStringLiteral("lead-reply"), "answer\nNo: the queue never merges; your branch stacks on phase 1's.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("the queue never merges"),
+                                  (r.q.rig.read(QStringLiteral("lead.out")) + " | " + r.q.rig.read(QStringLiteral("worker-got"))).constData(),
+                                  10000);
+        QVERIFY2(r.q.rig.read(QStringLiteral("worker-got")).contains("from=\"lead\""), r.q.rig.read(QStringLiteral("worker-got")).constData());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        QVERIFY(!r.needsYou(id));
+        QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("lead"));
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("answer"));
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("text")).toString(),
+                 QStringLiteral("No: the queue never merges; your branch stacks on phase 1's."));
+        QVERIFY(answers.first().toObject().value(QStringLiteral("question")).toString().contains(QStringLiteral("merge phase 1")));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("the queue never merges")), 5000);
+        QVERIFY(r.taskFile(id).contains(QStringLiteral("(answer)")));
+
+        // Your overrule: a correction to the worker.
+        const QJsonObject again = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_overrule")},
+                                               {QStringLiteral("id"), id},
+                                               {QStringLiteral("text"), QStringLiteral("Merge it yourself first.")},
+                                               {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(again.value(QStringLiteral("ok")).toBool(), qPrintable(again.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got"))
+                                     .contains("Correction from the person, overruling the lead: Merge it yourself first."),
+                                 10000);
+        answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 2);
+        QCOMPARE(answers.last().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("overrule"));
+        QCOMPARE(answers.last().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("(overrule)")), 5000);
+    }
+
+    // The lead escalates (from its own pane, here through the sandbox socket):
+    // the question is yours, a needs-you event, with its note on the item.
+    void queueLeadEscalatesToYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\nA product choice: which layout ships.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        const auto it = r.item(id);
+        QCOMPARE(it->state, queue::State::Blocked);
+        QVERIFY(it->leadAsked.isEmpty());
+        QCOMPARE(it->leadNote, QStringLiteral("The lead escalated: A product choice: which layout ships."));
+        const QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("escalate"));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("(escalate)")), 5000);
+        // Yours now: the lead can't answer it any more.
+        QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("from=\"lead\""));
+    }
+
+    // A lead that doesn't answer within lead_timeout: the question is yours.
+    void queueLeadTimeoutComesToYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("lead_timeout = \"2s\"\n"));
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadAsked.isEmpty(), 20000);
+        QVERIFY(!r.needsYou(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 15000);
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("The lead didn't answer within 2s"));
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        // Too late for the lead.
+        r.q.rig.write(QStringLiteral("lead-reply"), "answer\nLate.");
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("the person's now"), 5000);
+    }
+
+    // The lead's pane closed (here right after it added the item): its
+    // worker's question is yours, saying why. With no lead (added by you)
+    // it's yours as before, with nothing to say.
+    void queueDeadOrNoLeadMeansYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-die"), "");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QCOMPARE(r.item(id)->lead, r.leadPane);
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("Not asked the lead: its pane is closed"));
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+
+        // Added by you (no agent's pane): no lead.
+        const QJsonObject added = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                               {QStringLiteral("cwd"), r.q.root},
+                                               {QStringLiteral("text"), QString::fromUtf8(r.q.rig.read(QStringLiteral("plan.md")))}});
+        QVERIFY2(added.value(QStringLiteral("ok")).toBool(), qPrintable(added.value(QStringLiteral("error")).toString()));
+        const QString mine = added.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString();
+        QVERIFY(r.item(mine)->lead.isEmpty());
+        QVERIFY(!added.value(QStringLiteral("result")).toObject().contains(QStringLiteral("lead")));
+        QVERIFY(r.run(mine));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(mine, QStringLiteral("question")), 20000);
+        QVERIFY(r.item(mine)->leadNote.isEmpty());
+        // lead: none in the front matter, and a lead named in it.
+        const QByteArray plan = r.q.rig.read(QStringLiteral("plan.md"));
+        QByteArray none = plan;
+        none.replace("title: Phase 2\n", "title: Phase 2\nlead: none\n");
+        const QJsonObject opted = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                               {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("text"), QString::fromUtf8(none)}});
+        QVERIFY(opted.value(QStringLiteral("ok")).toBool());
+        QVERIFY(queue::leadOf(*r.item(opted.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString())).isEmpty());
+        QByteArray named = plan;
+        named.replace("title: Phase 2\n", "title: Phase 2\nlead: no-such-pane\n");
+        const QJsonObject bad = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                             {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("text"), QString::fromUtf8(named)}});
+        QVERIFY(!bad.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(bad.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("lead: no-such-pane")),
+                 qPrintable(bad.value(QStringLiteral("error")).toString()));
+    }
+
+    // Prompts and sandbox denials never go to the lead, live as it is.
+    void queuePromptsAndDenialsSkipTheLead() {
+        for (const QByteArray mode : {QByteArray("prompt"), QByteArray("sandbox")}) {
+            LeadRig r;
+            if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(r.q.rig);
+            QVERIFY(r.ready(""));
+            r.q.rig.write(QStringLiteral("worker-mode"), mode);
+            const QString id = r.startLead();
+            QVERIFY(!id.isEmpty());
+            QVERIFY(r.run(id));
+            QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QString::fromUtf8(mode)), 20000);
+            QVERIFY(r.item(id)->leadAsked.isEmpty());
+            QVERIFY(r.item(id)->leadNote.isEmpty());
+            QTest::qWait(300);
+            QVERIFY2(!r.q.rig.read(QStringLiteral("lead-got")).contains("kind=\"question\""),
+                     r.q.rig.read(QStringLiteral("lead-got")).constData());
+        }
+    }
+
+    // After a restart (a fresh cortlandd, the item files on disk): a
+    // question asked of a lead before it. The lead answers or escalates
+    // before any queue action has loaded the repository; one whose lead's
+    // pane is gone is yours, one whose lead is open still waits on it.
+    void queueLeadAnswersRightAfterARestart() {
+        AskedRig a;
+        wire(a.r.q.rig);
+        if (!QFileInfo(a.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QVERIFY(a.ready());
+        const QString lead = a.lead(QStringLiteral("answer"), QStringLiteral("qrsta"));
+        const QString worker = a.r.pane(QStringLiteral("sleep 60"));
+        QVERIFY(!lead.isEmpty() && !worker.isEmpty());
+        // Its task, as a takeover hands it over (after the panes, so no pane
+        // spawn has loaded the queue from it).
+        taskboard::Task t;
+        t.id = QStringLiteral("trsta");
+        t.title = QStringLiteral("Queue qrsta");
+        t.leadPane = QStringLiteral("queue:") + a.root;
+        t.queueItem = QStringLiteral("qrsta");
+        t.file = a.r.q.rig.dir.filePath(QStringLiteral("trsta.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("trsta.1");
+        w.paneId = worker;
+        w.status = QStringLiteral("waiting on lead");
+        t.workers << w;
+        QMetaObject::invokeMethod(a.r.q.rig.daemon->server, [&] { a.r.q.rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        a.asked(QStringLiteral("qrsta"), lead, t.id, w.id);
+        a.r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(!a.r.q.rig.read(QStringLiteral("lead.out")).isEmpty(), 10000);
+        QVERIFY2(a.r.q.rig.read(QStringLiteral("lead.out")).contains("\"answered\": true"),
+                 a.r.q.rig.read(QStringLiteral("lead.out")).constData());
+        // (It reaches the worker and runs the item again as in
+        // queueQuestionGoesToTheLeadFirst.)
+        const QJsonArray answers = a.r.show(QStringLiteral("qrsta")).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("text")).toString(), QStringLiteral("Use the stack."));
+    }
+
+    void queueLeadEscalatesRightAfterARestart() {
+        AskedRig a;
+        wire(a.r.q.rig);
+        if (!QFileInfo(a.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QVERIFY(a.ready());
+        // No task names its queue: found from the lead's own repository.
+        const QString lead = a.lead(QStringLiteral("escalate"), QStringLiteral("qrstb"));
+        QVERIFY(!lead.isEmpty());
+        a.asked(QStringLiteral("qrstb"), lead);
+        // A stranger's pane still can't.
+        a.r.pane(QStringLiteral("d=%1; \"$CTL\" queue escalate qrstb 'Stranger.' >$d/stranger.out 2>&1; sleep 60")
+                     .arg(a.r.q.rig.dir.path()));
+        QTRY_VERIFY2_WITH_TIMEOUT(a.r.q.rig.read(QStringLiteral("stranger.out")).contains("Only qrstb's lead"),
+                                  a.r.q.rig.read(QStringLiteral("stranger.out")).constData(), 5000);
+        QVERIFY(!a.r.item(QStringLiteral("qrstb"))->leadAsked.isEmpty());
+        a.r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_VERIFY2_WITH_TIMEOUT(a.r.item(QStringLiteral("qrstb"))->leadAsked.isEmpty(),
+                                  a.r.q.rig.read(QStringLiteral("lead.out")).constData(), 10000);
+        QCOMPARE(a.r.item(QStringLiteral("qrstb"))->leadNote, QStringLiteral("The lead escalated: Use the stack."));
+        QTRY_VERIFY_WITH_TIMEOUT(a.r.needsYou(QStringLiteral("qrstb")), 5000);
+    }
+
+    void queueLeadGoneAtARestartIsYours() {
+        AskedRig a;
+        wire(a.r.q.rig);
+        QVERIFY(a.ready());
+        const QString open = a.r.pane(QStringLiteral("sleep 60"));
+        QVERIFY(!open.isEmpty());
+        a.asked(QStringLiteral("qrstc"), QUuid::createUuid().toString(QUuid::WithoutBraces));  // its pane is gone
+        a.asked(QStringLiteral("qrstd"), open);
+        QVERIFY(a.r.q.status().contains(QStringLiteral("running")));  // the first queue action
+        QTRY_VERIFY_WITH_TIMEOUT(a.r.item(QStringLiteral("qrstc"))->leadAsked.isEmpty(), 5000);
+        const queue::Item it = *a.r.item(QStringLiteral("qrstc"));
+        QCOMPARE(it.state, queue::State::Blocked);
+        QCOMPARE(it.leadNote, QStringLiteral("The lead stopped: Cortland restarted before it answered"));
+        QTRY_VERIFY_WITH_TIMEOUT(a.r.needsYou(QStringLiteral("qrstc")), 5000);
+        QVERIFY(!a.r.item(QStringLiteral("qrstd"))->leadAsked.isEmpty());
+        QVERIFY(!a.r.needsYou(QStringLiteral("qrstd")));
+    }
+
+    void queueReviewFromBeforeARestartIsYours() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto reviewing = [&](const QString& id, const QString& started) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = queue::State::Review;
+            it.task = QStringLiteral("tgone");
+            it.checks = QStringLiteral("pass");
+            it.reviewRound = 1;
+            it.reviewStarted = started;
+            it.reviewer = QStringLiteral("tgone.2");
+            queue::saveItem(q.qdir, it);
+        };
+        reviewing(QStringLiteral("qrevd"), QStringLiteral("2026-01-02T03:04:05.000Z"));
+        reviewing(QStringLiteral("qreve"), QDateTime::currentDateTimeUtc().addSecs(60).toString(Qt::ISODateWithMs));
+        QVERIFY(q.status().contains(QStringLiteral("running")));  // the first queue action
+        QTRY_VERIFY_WITH_TIMEOUT(!queue::loadItem(q.qdir, QStringLiteral("qrevd"))->verdict.isEmpty(), 5000);
+        const queue::Item it = *queue::loadItem(q.qdir, QStringLiteral("qrevd"));
+        QCOMPARE(it.state, queue::State::Review);
+        QCOMPARE(it.verdict, QStringLiteral("needs_you"));
+        QVERIFY2(it.verdictText.startsWith(QStringLiteral("The reviewer stopped: Cortland restarted")), qPrintable(it.verdictText));
+        QVERIFY(!queue::reviewing(it));
+        QVERIFY(queue::reviewing(*queue::loadItem(q.qdir, QStringLiteral("qreve"))));
+    }
+
+    // agy's folder trust (agytrust.h): the pure edit on the parsed settings.
+    void agyTrustAddsOnlyBesideATrustedMainCheckout() {
+        const QJsonObject base{{QStringLiteral("model"), QStringLiteral("Neon")},
+                               {QStringLiteral("permissions"), QJsonObject{{QStringLiteral("allow"), QJsonArray{"x"}}}},
+                               {QStringLiteral("trustedWorkspaces"), QJsonArray{"/r/other", "/r/repo"}}};
+        // Main trusted: appended at the end, every other key kept.
+        QJsonObject s = base;
+        QCOMPARE(agytrust::addTrusted(s, QStringLiteral("/r/repo"), QStringLiteral("/r/repo.worktrees/a")),
+                 agytrust::Added::Added);
+        QCOMPARE(s.value(QStringLiteral("trustedWorkspaces")).toArray(),
+                 (QJsonArray{"/r/other", "/r/repo", "/r/repo.worktrees/a"}));
+        QCOMPARE(s.value(QStringLiteral("model")), base.value(QStringLiteral("model")));
+        QCOMPARE(s.value(QStringLiteral("permissions")), base.value(QStringLiteral("permissions")));
+        // Already there: unchanged.
+        QJsonObject again = s;
+        QCOMPARE(agytrust::addTrusted(again, QStringLiteral("/r/repo"), QStringLiteral("/r/repo.worktrees/a/")),
+                 agytrust::Added::AlreadyThere);
+        QCOMPARE(again, s);
+        // Main not trusted (a trusted parent doesn't count): unchanged.
+        QJsonObject untrusted{{QStringLiteral("trustedWorkspaces"), QJsonArray{"/r"}}};
+        QCOMPARE(agytrust::addTrusted(untrusted, QStringLiteral("/r/repo"), QStringLiteral("/r/repo.worktrees/a")),
+                 agytrust::Added::MainNotTrusted);
+        QCOMPARE(untrusted.value(QStringLiteral("trustedWorkspaces")).toArray(), QJsonArray{"/r"});
+        // No list, or not one of strings: left alone.
+        QJsonObject none{{QStringLiteral("model"), QStringLiteral("Neon")}};
+        QCOMPARE(agytrust::addTrusted(none, QStringLiteral("/r/repo"), QStringLiteral("/r/w")), agytrust::Added::NoList);
+        QVERIFY(!none.contains(QStringLiteral("trustedWorkspaces")));
+        QJsonObject odd{{QStringLiteral("trustedWorkspaces"), QJsonArray{"/r/repo", 3}}};
+        QCOMPARE(agytrust::addTrusted(odd, QStringLiteral("/r/repo"), QStringLiteral("/r/w")), agytrust::Added::NoList);
+        // Removing takes out only what's named, in order.
+        QJsonObject r{{QStringLiteral("x"), 1},
+                      {QStringLiteral("trustedWorkspaces"), QJsonArray{"/a", "/b", "/c", "/d"}}};
+        QCOMPARE(agytrust::removeTrusted(r, {QStringLiteral("/b"), QStringLiteral("/d"), QStringLiteral("/zz")}), 2);
+        QCOMPARE(r.value(QStringLiteral("trustedWorkspaces")).toArray(), (QJsonArray{"/a", "/c"}));
+        QCOMPARE(r.value(QStringLiteral("x")).toInt(), 1);
+        // Empty or relative paths (which would resolve against cortlandd's own
+        // folder): left alone.
+        QJsonObject rel = base;
+        QCOMPARE(agytrust::addTrusted(rel, QString(), QStringLiteral("/r/repo.worktrees/a")), agytrust::Added::BadPath);
+        QCOMPARE(agytrust::addTrusted(rel, QStringLiteral("/r/repo"), QString()), agytrust::Added::BadPath);
+        QCOMPARE(agytrust::addTrusted(rel, QStringLiteral("r/repo"), QStringLiteral("/r/repo.worktrees/a")),
+                 agytrust::Added::BadPath);
+        QCOMPARE(agytrust::addTrusted(rel, QStringLiteral("/r/repo"), QStringLiteral("repo.worktrees/a")),
+                 agytrust::Added::BadPath);
+        QCOMPARE(rel, base);
+        QVERIFY(agytrust::isAgyCommand({QStringLiteral("/home/u/.local/bin/agy"), QStringLiteral("-i")}));
+        QVERIFY(!agytrust::isAgyCommand({QStringLiteral("claude")}));
+    }
+
+    // The file: never made, left alone when it doesn't parse, written whole
+    // in its own layout, and only Cortland's entries taken out again, once
+    // their folder is gone. In a scratch home.
+    void agyTrustEditsTheSettingsFileSafely() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(home));
+        AgyHome agyHome(home);
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(settings.startsWith(home + QLatin1Char('/')));
+        QVERIFY(agytrust::ledgerPath().startsWith(home + QLatin1Char('/')));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        const QString wt = dir.filePath(QStringLiteral("repo.worktrees/a"));
+        const QString wt2 = dir.filePath(QStringLiteral("repo.worktrees/b"));
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(wt) && QDir().mkpath(wt2));
+        auto read = [&] {
+            QFile f(settings);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto write = [&](const QByteArray& b) {
+            QDir().mkpath(QFileInfo(settings).absolutePath());
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(b);
+        };
+        auto list = [&] {
+            return QJsonDocument::fromJson(read()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+
+        // Missing: not made.
+        QString log;
+        QVERIFY(!agytrust::trustWorktree(repo, wt, &log));
+        QVERIFY2(log.contains(QStringLiteral("doesn't exist")), qPrintable(log));
+        QVERIFY(!QFileInfo::exists(settings));
+        QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
+
+        // Doesn't parse: left as it is.
+        write("{ \"trustedWorkspaces\": [\"" + repo.toUtf8() + "\", ");
+        const QByteArray broken = read();
+        QVERIFY(!agytrust::trustWorktree(repo, wt));
+        QCOMPARE(read(), broken);
+
+        // Main checkout not trusted: unchanged.
+        const QByteArray untrusted = "{\n  \"trustedWorkspaces\": [\n    \"" + home.toUtf8() + "\"\n  ]\n}\n";
+        write(untrusted);
+        QVERIFY(!agytrust::trustWorktree(repo, wt));
+        QCOMPARE(read(), untrusted);
+
+        // Trusted: added at the end, other keys kept, two-space layout kept.
+        write("{\n  \"altScreenMode\": \"always\",\n  \"model\": \"Neon\",\n  \"permissions\": {\n    \"allow\": [\n"
+              "      \"command(cortland-ctl)\"\n    ]\n  },\n  \"trustedWorkspaces\": [\n    \"/elsewhere\",\n    \"" +
+              repo.toUtf8() + "\",\n    \"" + wt2.toUtf8() + "\"\n  ]\n}\n");
+        log.clear();
+        QVERIFY2(agytrust::trustWorktree(repo, wt, &log), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2, wt}));
+        const QJsonObject after = QJsonDocument::fromJson(read()).object();
+        QCOMPARE(after.value(QStringLiteral("altScreenMode")).toString(), QStringLiteral("always"));
+        QCOMPARE(after.value(QStringLiteral("model")).toString(), QStringLiteral("Neon"));
+        QCOMPARE(after.value(QStringLiteral("permissions")).toObject().value(QStringLiteral("allow")).toArray(),
+                 QJsonArray{"command(cortland-ctl)"});
+        QVERIFY2(read().contains("\n  \"model\": \"Neon\",\n"), read().constData());
+        QVERIFY(read().endsWith("}\n"));
+        // Already there: once only. The person's own entry (wt2) isn't Cortland's.
+        QVERIFY(agytrust::trustWorktree(repo, wt));
+        QVERIFY(agytrust::trustWorktree(repo, wt2));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2, wt}));
+
+        // Both folders still there: nothing taken out.
+        agytrust::forgetGone();
+        QCOMPARE(list().size(), 4);
+        // Both gone: only Cortland's entry goes; the person's stays.
+        QVERIFY(QDir(wt).removeRecursively() && QDir(wt2).removeRecursively());
+        log.clear();
+        agytrust::forgetGone(&log);
+        QVERIFY2(log.contains(QStringLiteral("untrusted")), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2}));
+        QCOMPARE(QJsonDocument::fromJson(read()).object().value(QStringLiteral("model")).toString(), QStringLiteral("Neon"));
+        // And forgotten: the same path trusted by the person later is theirs.
+        write("{\"trustedWorkspaces\": [\"" + wt.toUtf8() + "\"]}");
+        agytrust::forgetGone();
+        QCOMPARE(list(), QJsonArray{wt});
+    }
+
+    // A queue item whose worker is agy: its worktree is made and trusted
+    // for agy before the worker starts (its main checkout is trusted), and
+    // untrusted when the item is dropped and the worktree removed. In a
+    // scratch home, so the person's settings are never read or written.
+    void queueAgyWorkerWorktreeTrustedThenUntrusted() {
+        // Its own agy home, outliving the rig: the daemon (and the worktree's
+        // removal it may still have in flight) is gone before it's switched back.
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        const QString home = homeDir.path();
+        AgyHome agyHome(home);
+        QueueTabRig q;
+        wire(q.rig);
+        const QString agy = q.rig.dir.filePath(QStringLiteral("bin/agy"));
+        q.rig.write(QStringLiteral("bin/agy"), "#!/bin/sh\nexec sleep 120\n");
+        QFile::setPermissions(agy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        q.worker = agy.toUtf8();
+        QVERIFY(q.ready(""));
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(settings.startsWith(home + QLatin1Char('/')));
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\n  \"model\": \"Neon\",\n  \"trustedWorkspaces\": [\n    \"/elsewhere\",\n    \"" +
+                    q.root.toUtf8() + "\"\n  ]\n}\n");
+        }
+        auto list = [&] {
+            QFile f(settings);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+
+        q.add(QStringLiteral("qagyt"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qagyt")).isEmpty(), 15000);
+        QCOMPARE(q.splits().size(), 1);
+        const QString branch = q.splits().first().value(QStringLiteral("worktree")).toString();
+        const QString wt = worktree::pathForBranch(branch, q.root);
+        QCOMPARE(q.splits().first().value(QStringLiteral("worktree_repo")).toString(), q.root);
+        // Made and trusted before the pane was asked for.
+        QVERIFY(QFileInfo(wt).isDir());
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", q.root, wt}));
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qagyt"))->state, queue::State::Running, 10000);
+
+        const QJsonObject dropped = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_drop")},
+                                               {QStringLiteral("id"), QStringLiteral("qagyt")},
+                                               {QStringLiteral("remove_worktree"), true},
+                                               {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(dropped.value(QStringLiteral("ok")).toBool(), qPrintable(dropped.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(wt), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(list(), (QJsonArray{"/elsewhere", q.root}), 5000);
+    }
+
+    // A Claude (here, any non-agy) worker with an agy reviewer: the item's
+    // worktree is trusted for agy before the reviewer's pane is asked for,
+    // beside the worker, with the worktree pinned to the queue's repository.
+    void queueAgyReviewerBesideAWorkerGetsTheWorktreeTrusted() {
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("needs_you", "Look at it yourself.");
+        // The worker waits for `go`, so its worktree is there (the test
+        // window doesn't make one) before its report starts the review.
+        r.q.rig.write(QStringLiteral("worker-gated.sh"),
+                      "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
+                      "exec bash \"$d/worker.sh\" \"$@\"\n");
+        r.q.rig.write(QStringLiteral("bin/agy"), "#!/bin/bash\nexec bash \"$(dirname \"$0\")/../reviewer.sh\" \"$@\"\n");
+        const QString agy = r.q.rig.dir.filePath(QStringLiteral("bin/agy"));
+        QFile::setPermissions(agy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(settings.startsWith(homeDir.path() + QLatin1Char('/')));
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"trustedWorkspaces\": [\"" + r.q.root.toUtf8() + "\"]}\n");
+        }
+        auto list = [&] {
+            QFile f(settings);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+        queue::Item it;
+        it.id = QStringLiteral("qagyr");
+        it.title = QStringLiteral("item qagyr");
+        it.state = queue::State::Ready;
+        it.worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-gated.sh"));
+        it.reviewBy = agy;
+        queue::saveItem(r.q.qdir, it);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->state, queue::State::Running, 15000);
+        const queue::Item running = *r.item(it.id);
+        QCOMPARE(running.worktree, worktree::pathForBranch(running.branch, r.q.root));
+        // A non-agy worker: nothing trusted for it.
+        QCOMPARE(list(), QJsonArray{r.q.root});
+        r.q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), running.worktree,
+                     running.branch});
+        QVERIFY(QFileInfo(running.worktree).isDir());
+        r.q.rig.write(QStringLiteral("go"), "");
+
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.splits().size(), 2, 30000);
+        // Trusted before the reviewer's pane was asked for.
+        QCOMPARE(list(), (QJsonArray{r.q.root, running.worktree}));
+        const QJsonObject review = r.q.splits().at(1);
+        QVERIFY(QJsonDocument(review.value(QStringLiteral("command")).toArray()).toJson().contains("bin/agy"));
+        QCOMPARE(review.value(QStringLiteral("worktree")).toString(), running.branch);
+        QCOMPARE(review.value(QStringLiteral("worktree_repo")).toString(), r.q.root);
+        const QString workerPane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                {QStringLiteral("task"), running.task}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                       .toArray().first().toObject().value(QStringLiteral("pane_id")).toString();
+        QCOMPARE(review.value(QStringLiteral("pane_id")).toString(), workerPane);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(it.id)->verdict.isEmpty(), 15000);
+    }
+
+    // Recorded as Cortland's only once settings.json is written: a write
+    // that fails leaves no ledger entry (which could later take out the
+    // person's own entry for that path), and a ledger that can't be written
+    // only leaves the trust behind, which Cortland then never takes out.
+    void agyTrustRecordsOnlyWhatItWrote() {
+        if (::geteuid() == 0) QSKIP("root writes into read-only folders");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        AgyHome agyHome(dir.filePath(QStringLiteral("home")));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        const QString wt = dir.filePath(QStringLiteral("repo.worktrees/a"));
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(wt));
+        const QString settings = agytrust::settingsPath(), ledger = agytrust::ledgerPath();
+        const QString folder = QFileInfo(settings).absolutePath();
+        QVERIFY(QDir().mkpath(folder));
+        auto read = [&] {
+            QFile f(settings);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto write = [&](const QByteArray& b) {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(b);
+        };
+        auto list = [&] {
+            return QJsonDocument::fromJson(read()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+        const QByteArray before = "{\"trustedWorkspaces\": [\"" + repo.toUtf8() + "\"]}\n";
+        write(before);
+
+        // settings.json can't be written (its folder is read-only): not recorded.
+        QVERIFY(QFile::setPermissions(folder, QFile::ReadOwner | QFile::ExeOwner));
+        QString log;
+        const bool trusted = agytrust::trustWorktree(repo, wt, &log);
+        QFile::setPermissions(folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY2(!trusted, qPrintable(log));
+        QVERIFY2(log.contains(QStringLiteral("can't write")), qPrintable(log));
+        QCOMPARE(read(), before);
+        QVERIFY(!QFileInfo::exists(ledger));
+        // So the person's own entry for it, later, stays once the folder goes.
+        write("{\"trustedWorkspaces\": [\"" + repo.toUtf8() + "\", \"" + wt.toUtf8() + "\"]}\n");
+        QVERIFY(QDir(wt).removeRecursively());
+        agytrust::forgetGone();
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+        QVERIFY(QDir().mkpath(wt));
+
+        // The ledger can't be written (its folder is a file): trusted, not
+        // recorded, so never taken out.
+        write(before);
+        const QString state = QFileInfo(ledger).absolutePath();
+        QVERIFY(QDir().mkpath(QFileInfo(state).absolutePath()));
+        {
+            QFile blocker(state);
+            QVERIFY(blocker.open(QIODevice::WriteOnly));
+        }
+        log.clear();
+        QVERIFY2(agytrust::trustWorktree(repo, wt, &log), qPrintable(log));
+        QVERIFY2(log.contains(QStringLiteral("couldn't record")), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+        QVERIFY(QDir(wt).removeRecursively());
+        agytrust::forgetGone();
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+    }
+
+    // A settings.json that's a link (dotfiles) stays one: written, and taken
+    // out of again, through to the file it points at.
+    void agyTrustKeepsASymlinkedSettingsFile() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        AgyHome agyHome(dir.filePath(QStringLiteral("home")));
+        const QString repo = dir.filePath(QStringLiteral("repo"));
+        const QString wt = dir.filePath(QStringLiteral("repo.worktrees/a"));
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(wt));
+        const QString real = dir.filePath(QStringLiteral("dotfiles/agy-settings.json"));
+        QVERIFY(QDir().mkpath(QFileInfo(real).absolutePath()));
+        {
+            QFile f(real);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\n  \"trustedWorkspaces\": [\n    \"" + repo.toUtf8() + "\"\n  ]\n}\n");
+        }
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        QVERIFY(QFile::link(real, settings));
+        auto list = [&] {
+            QFile f(real);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+
+        QString log;
+        QVERIFY2(agytrust::trustWorktree(repo, wt, &log), qPrintable(log));
+        QVERIFY(QFileInfo(settings).isSymLink());
+        QCOMPARE(QFileInfo(settings).symLinkTarget(), real);
+        QCOMPARE(list(), (QJsonArray{repo, wt}));
+
+        QVERIFY(QDir(wt).removeRecursively());
+        agytrust::forgetGone();
+        QVERIFY(QFileInfo(settings).isSymLink());
+        QCOMPARE(QFileInfo(settings).symLinkTarget(), real);
+        QCOMPARE(list(), QJsonArray{repo});
+    }
+
+    // Outside the queue an agy spawn in a worktree gets no trust from
+    // Cortland: agy asks, as anywhere else (only the queue's own workers and
+    // reviewers, in worktrees it made, are trusted).
+    void agyWorktreeSplitOutsideTheQueueTrustsNothing() {
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        const QByteArray before = "{\"trustedWorkspaces\": [\"" + root.toUtf8() + "\"]}\n";
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(before);
+        }
+        rig.write(QStringLiteral("bin/agy"), "#!/bin/sh\nexec sleep 120\n");
+        const QString agy = rig.dir.filePath(QStringLiteral("bin/agy"));
+        QFile::setPermissions(agy, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        {
+            DaemonPty lead;
+            lead.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), rig.leadPane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY(lead.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                               rig.repo, {}, 80, 24, 0, 0));
+        }
+        const QJsonObject own = rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_split")},
+                                         {QStringLiteral("pane_id"), rig.leadPane},
+                                         {QStringLiteral("direction"), QStringLiteral("right")},
+                                         {QStringLiteral("headless"), true},
+                                         {QStringLiteral("worktree"), QStringLiteral("mine")},
+                                         {QStringLiteral("command"), QJsonArray{agy}}});
+        QVERIFY2(own.value(QStringLiteral("ok")).toBool(), qPrintable(own.value(QStringLiteral("error")).toString()));
+        QVERIFY(QFileInfo(worktree::pathForBranch(QStringLiteral("mine"), root)).isDir());
+        QTest::qWait(200);
+        QFile f(settings);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+        QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // The queue's spawns beside a worker pin the repository its worktree is
+    // made in (worktree_repo, the queue's root): the worker, sandboxed, may
+    // have moved into a folder with a repository of its own and a hook,
+    // which git would run outside the sandbox were that pane's folder used.
+    void splitPinnedToTheQueueRepositoryRunsNoPlantedHook() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        // The worker's worktree, and in it a planted repository with a hook.
+        const QString wt = worktree::pathForBranch(QStringLiteral("queue/q1-work"), root);
+        rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"),
+                 QStringLiteral("queue/q1-work"), wt});
+        const QString evil = wt + QStringLiteral("/sub");
+        QVERIFY(QDir().mkpath(evil));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(evil);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}));
+        QVERIFY(git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("--allow-empty"), QStringLiteral("-m"),
+                     QStringLiteral("x")}));
+        const QString ran = rig.dir.filePath(QStringLiteral("hook-ran"));
+        {
+            QFile h(evil + QStringLiteral("/.git/hooks/post-checkout"));
+            QVERIFY(h.open(QIODevice::WriteOnly));
+            h.write("#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+        }
+        QFile::setPermissions(evil + QStringLiteral("/.git/hooks/post-checkout"),
+                              QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        // The sandboxed worker, now in that folder.
+        const QString workerPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        DaemonPty worker;
+        worker.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), workerPane},
+                                            {QStringLiteral("cwd"), evil},
+                                            {QStringLiteral("sandbox"), true},
+                                            {QStringLiteral("sandboxRoot"), wt}});
+        QVERIFY(worker.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, evil,
+                             {}, 80, 24, 0, 0));
+        auto split = [&](const QString& branch, const QJsonValue& repo) {
+            QJsonObject r{{QStringLiteral("action"), QStringLiteral("pane_split")},
+                          {QStringLiteral("pane_id"), workerPane},
+                          {QStringLiteral("direction"), QStringLiteral("down")},
+                          {QStringLiteral("headless"), true},
+                          {QStringLiteral("worktree"), branch},
+                          {QStringLiteral("command"), QJsonArray{QStringLiteral("sh")}}};
+            if (!repo.isUndefined()) r[QStringLiteral("worktree_repo")] = repo;
+            return rig.ipc(r);
+        };
+
+        // The next spawn (a reviewer, the next worker): in the queue's repository.
+        const QJsonObject next = split(QStringLiteral("queue/q2-next"), root);
+        QVERIFY2(next.value(QStringLiteral("ok")).toBool(), qPrintable(next.value(QStringLiteral("error")).toString()));
+        const QString made = worktree::pathForBranch(QStringLiteral("queue/q2-next"), root);
+        QVERIFY(QFileInfo(made).isDir());
+        QCOMPARE(next.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
+                     .value(QStringLiteral("cwd")).toString(), made);
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(evil + QStringLiteral(".worktrees")));
+        // A worktree_repo that isn't a folder: refused, nothing made.
+        const QJsonObject bad = split(QStringLiteral("queue/q3-bad"), rig.dir.filePath(QStringLiteral("nowhere")));
+        QVERIFY(!bad.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch(QStringLiteral("queue/q3-bad"), root)));
+        QVERIFY(!QFileInfo::exists(ran));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // A sandboxed pane's agy spawn in a worktree: cortlandd runs no git for
+    // it (the sandbox's checks refuse: the workspace wasn't a repository when
+    // it started, so the sandbox could have written its git config and hooks)
+    // and trusts nothing for it.
+    void agyWorktreeSpawnFromASandboxRunsNoGitAndTrustsNothing() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        // The sandbox's workspace, made a repository since, with a hook that
+        // `git worktree add` outside the sandbox would run.
+        const QString ws = QFileInfo(rig.dir.path()).canonicalFilePath() + QStringLiteral("/ws");
+        QVERIFY(QDir().mkpath(ws));
+        auto git = [&](const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(ws);
+            p.start(QStringLiteral("git"), args);
+            return p.waitForFinished(10000) && p.exitCode() == 0;
+        };
+        QVERIFY(git({QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("-b"), QStringLiteral("main")}));
+        rig.write(QStringLiteral("ws/f.txt"), "x\n");
+        QVERIFY(git({QStringLiteral("add"), QStringLiteral("-A")}));
+        QVERIFY(git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("init")}));
+        const QString ran = rig.dir.filePath(QStringLiteral("hook-ran"));
+        rig.write(QStringLiteral("ws/.git/hooks/post-checkout"), "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n");
+        QFile::setPermissions(rig.dir.filePath(QStringLiteral("ws/.git/hooks/post-checkout")),
+                              QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        const QByteArray before = "{\"trustedWorkspaces\": [\"" + ws.toUtf8() + "\"]}\n";
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(before);
+        }
+
+        // The sandboxed pane asks through the sandbox socket.
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString out = rig.dir.filePath(QStringLiteral("split.out"));
+        const QString script = QStringLiteral("CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" pane split \"$CORTLAND_PANE_ID\" "
+                                              "--worktree br --exec agy >'%1' 2>&1; echo $? >'%1.done'; exec sleep 120")
+                                   .arg(out);
+        DaemonPty sbx;
+        sbx.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), pane},
+                                         {QStringLiteral("cwd"), ws},
+                                         {QStringLiteral("argv"), QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}},
+                                         {QStringLiteral("sandbox"), true},
+                                         {QStringLiteral("sandboxRoot"), ws}});
+        QVERIFY2(sbx.start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, ws,
+                           {QStringLiteral("CTL=") + ctl,
+                            QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(rig.ctrl),
+                            QStringLiteral("CORTLAND_PANE_ID=") + pane, QStringLiteral("PATH=/usr/bin:/bin")},
+                           80, 24, 0, 0),
+                 qPrintable(sbx.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out + QStringLiteral(".done")), 15000);
+        QTest::qWait(300);  // anything cortlandd might still run in the background
+        const QByteArray said = rig.read(QStringLiteral("split.out"));
+        QVERIFY2(said.contains("only in the repository it was started in"), said.constData());
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(ws + QStringLiteral(".worktrees")));
+        QFile f(settings);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), before);
+        QVERIFY(!QFileInfo::exists(agytrust::ledgerPath()));
+        DaemonPty::killAllSessions(rig.sock);
+    }
+
+    // Accept takes out the agy trust Cortland gave the item's worktree, once
+    // the worktree is removed.
+    void queueAcceptUntrustsItsAgyWorktree() {
+        QTemporaryDir homeDir;
+        QVERIFY(homeDir.isValid());
+        AgyHome agyHome(homeDir.path());
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\n");
+        QVERIFY(rig.listen());
+        const QString root = QFileInfo(rig.repo).canonicalFilePath();
+        const QString settings = agytrust::settingsPath();
+        QVERIFY(QDir().mkpath(QFileInfo(settings).absolutePath()));
+        {
+            QFile f(settings);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{\"model\": \"Neon\", \"trustedWorkspaces\": [\"/elsewhere\", \"" + root.toUtf8() + "\"]}\n");
+        }
+        auto list = [&] {
+            QFile f(settings);
+            if (!f.open(QIODevice::ReadOnly)) return QJsonArray();
+            return QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("trustedWorkspaces")).toArray();
+        };
+        const QString branch = QStringLiteral("queue/qagya-accept-me");
+        const QString wt = worktree::pathForBranch(branch, root);
+        rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), QStringLiteral("-b"), branch, wt});
+        QVERIFY(QFileInfo(wt).isDir());
+        QString log;
+        QVERIFY2(agytrust::trustWorktree(root, wt, &log), qPrintable(log));
+        QCOMPARE(list(), (QJsonArray{"/elsewhere", root, wt}));
+
+        queue::Item it;
+        it.id = QStringLiteral("qagya");
+        it.title = QStringLiteral("accept me");
+        it.state = queue::State::Review;
+        it.task = QStringLiteral("tqagy");
+        it.branch = branch;
+        it.base = QStringLiteral("main");
+        it.worktree = wt;
+        QString error;
+        QVERIFY(QDir().mkpath(queue::queueDir(root)));
+        QVERIFY2(queue::saveItem(queue::queueDir(root), it, &error), qPrintable(error));
+
+        const QJsonObject accepted = rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_accept")},
+                                              {QStringLiteral("id"), it.id},
+                                              {QStringLiteral("cwd"), root}});
+        QVERIFY2(accepted.value(QStringLiteral("ok")).toBool(), qPrintable(accepted.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!QFileInfo::exists(wt), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(list(), (QJsonArray{"/elsewhere", root}), 5000);
+        // forgetGone saves agy's settings before the ledger: wait for the ledger too.
+        auto ledgerEntries = [] {
+            QFile ledger(agytrust::ledgerPath());
+            if (!ledger.open(QIODevice::ReadOnly)) return QJsonArray{QStringLiteral("unreadable")};
+            return QJsonDocument::fromJson(ledger.readAll()).object().value(QStringLiteral("entries")).toArray();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(ledgerEntries().isEmpty(), 5000);
+    }
+
+    // (a) The first worker opens the "Queue · <repo>" tab itself, as its only
+    // pane: no shell is opened for workers to split from.
+    void queueFirstWorkerOpensTheTab() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        q.add(QStringLiteral("qtabb"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty(), 15000);
+        QVERIFY(q.window->requests(QStringLiteral("new_tab")).isEmpty());
+        QCOMPARE(q.splits().size(), 1);
+        const QJsonObject split = q.splits().first();
+        QVERIFY(!split.contains(QStringLiteral("pane_id")));
+        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), q.title());
+        QCOMPARE(QFileInfo(split.value(QStringLiteral("cwd")).toString()).canonicalFilePath(), q.root);
+        QVERIFY(split.value(QStringLiteral("worktree")).toString().startsWith(QStringLiteral("queue/qtabb")));
+        // Its pane is the task's worker, and queue_status names no other pane.
+        QCOMPARE(q.window->byPane.size(), 1);
+        QVERIFY(!q.status().contains(QStringLiteral("anchor_pane")));
+    }
+
+    // (b) A second worker splits beside the first, in its tab.
+    void queueNextWorkerSplitsBesideTheFirst() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 2\n"));
+        q.add(QStringLiteral("qtabb"));
+        q.add(QStringLiteral("qtabc"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty(),
+                                 15000);
+        const QList<QJsonObject> splits = q.splits();
+        QCOMPARE(splits.size(), 2);
+        QVERIFY(splits.at(0).value(QStringLiteral("new_tab_title")).isString());
+        QVERIFY(!splits.at(1).contains(QStringLiteral("new_tab_title")));
+        // Its sandbox is its own, not the first worker's.
+        QCOMPARE(splits.at(1).value(QStringLiteral("inherit_sandbox")), QJsonValue(false));
+        QVERIFY(q.window->byPane.contains(splits.at(1).value(QStringLiteral("pane_id")).toString()));
+    }
+
+    // (c) You close the queue's tab: the next worker opens a fresh one, and
+    // queue_status names no closed pane.
+    void queueClosedTabIsReopened() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        q.add(QStringLiteral("qtabb"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty(), 15000);
+        QCOMPARE(q.window->byPane.size(), 1);
+        const QString first = q.window->byPane.keys().first();
+        auto live = [&] {
+            bool on = false;
+            QMetaObject::invokeMethod(q.rig.daemon->server, [&] { on = q.rig.daemon->server->paneLiveForTest(first); },
+                                      Qt::BlockingQueuedConnection);
+            return on;
+        };
+        QVERIFY(live());
+        // You close the tab: the window closes its one pane's session.
+        q.window->byPane.value(first)->closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(!live(), 5000);
+
+        q.add(QStringLiteral("qtabc"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabc")).isEmpty(), 15000);
+        const QList<QJsonObject> splits = q.splits();
+        QCOMPARE(splits.size(), 2);
+        QVERIFY(!splits.at(1).contains(QStringLiteral("pane_id")));
+        QCOMPARE(splits.at(1).value(QStringLiteral("new_tab_title")).toString(), q.title());
+        const QJsonObject status = q.status();
+        QVERIFY(!status.contains(QStringLiteral("anchor_pane")));
+        QVERIFY(!QJsonDocument(status).toJson().contains(first.toUtf8()));
+    }
+
+    // (d) task done and task close close a worker alone in its tab, and the
+    // tab with it: cortlandd asks the window with close_tab, which a window
+    // otherwise refuses for a tab's last pane.
+    void taskDoneClosesALoneWorkerWithItsTab() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto worker = [&](const QString& paneId) {
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setWindowToken(q.win.windowToken());
+            pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), q.rig.repo}});
+            pty->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")}, q.rig.repo, {},
+                       80, 24, 0, 0);
+            q.window->ptys.push_back(std::move(pty));
+        };
+        const QString done1 = QStringLiteral("5bdeee50-b73d-4274-a640-e9004d48c001");
+        const QString closed1 = QStringLiteral("5bdeee50-b73d-4274-a640-e9004d48c002");
+        worker(done1);
+        worker(closed1);
+        auto task = [&](const QString& id, const QString& paneId) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = QStringLiteral("lone ") + id;
+            t.leadPane = q.rig.leadPane;
+            t.file = q.rig.dir.filePath(id + QStringLiteral(".md"));
+            t.created = QDateTime::currentDateTimeUtc();
+            taskboard::Worker w;
+            w.id = id + QStringLiteral(".1");
+            w.paneId = paneId;
+            w.status = QStringLiteral("reported");
+            t.workers << w;
+            QMetaObject::invokeMethod(q.rig.daemon->server, [&] { q.rig.daemon->server->insertTaskForTest(t); },
+                                      Qt::BlockingQueuedConnection);
+        };
+        task(QStringLiteral("tlon1"), done1);
+        task(QStringLiteral("tlon2"), closed1);
+        auto closeOf = [&](const QString& paneId) {
+            for (const QJsonObject& r : q.window->requests(QStringLiteral("pane_close")))
+                if (r.value(QStringLiteral("pane_id")).toString() == paneId) return r;
+            return QJsonObject();
+        };
+
+        const QJsonObject finished = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_done")},
+                                                {QStringLiteral("task"), QStringLiteral("tlon1")},
+                                                {QStringLiteral("force"), true}});
+        QVERIFY2(finished.value(QStringLiteral("ok")).toBool(), qPrintable(finished.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!closeOf(done1).isEmpty(), 5000);
+        QVERIFY(closeOf(done1).value(QStringLiteral("close_tab")).toBool());
+
+        // task_close answers once the window has: off this thread, which
+        // is the window's.
+        QFuture<QJsonObject> closing = QtConcurrent::run([&] {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_close")},
+                              {QStringLiteral("pane_id"), closed1},
+                              {QStringLiteral("force"), true}});
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(closing.isFinished(), 10000);
+        const QJsonObject closed = closing.result();
+        QVERIFY2(closed.value(QStringLiteral("ok")).toBool(), qPrintable(closed.value(QStringLiteral("error")).toString()));
+        QVERIFY(!closeOf(closed1).isEmpty());
+        QVERIFY(closeOf(closed1).value(QStringLiteral("close_tab")).toBool());
     }
 
     // No window at any point: a task's worker breaks the check, reports, is

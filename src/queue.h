@@ -1,0 +1,532 @@
+#pragma once
+
+#include <QDateTime>
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <functional>
+#include <optional>
+
+// The queue (experimental, docs/queue.md): a per-repository backlog of specs
+// that Cortland runs one task each. This is the pure core: item and stack
+// files, ids, the state machine, and the dependency, base, pick-next, stale
+// and fix rules. Nothing here touches git, the config or the runner; whether a
+// branch is merged and whether the repo has checks come in as inputs.
+namespace queue {
+
+enum class State { Draft, Ready, Running, Checking, Review, Blocked, Stale, Done, Dropped };
+enum class AfterMode { Accept, Checks };
+
+QString stateName(State s);
+std::optional<State> stateFromName(const QString& name);
+
+// What happens to an item; each is an arrow in queue.md's States diagram.
+enum class Event {
+    MarkReady,          // draft → ready
+    Start,              // ready → running (slot free, deps met)
+    Report,             // running → checking (worker reports)
+    ChecksPass,         // checking → review
+    ChecksFail,         // checking → running (one automatic round), then → review
+    Accept,             // review → done
+    SendBack,           // review → running (your feedback)
+    Retry,              // review | blocked | stale → ready
+    Ask,                // running → blocked (worker asks / stuck at a prompt)
+    Answer,             // blocked → running
+    Exit,               // running → review (worker exits)
+    Timeout,            // running → review (times out)
+    DependencyChanged,  // started → stale (a dependency was retried or dropped)
+    Drop,               // any → dropped
+};
+
+QString eventName(Event e);
+
+// How many automatic rounds a failed check gets before the item goes to
+// review marked failing.
+constexpr int kMaxAutoRounds = 1;
+
+struct Transition {
+    std::optional<State> state;  // unset: the event isn't allowed here
+    QString error;               // why not
+    bool ok() const { return state.has_value(); }
+};
+
+// The state machine. `autoRoundsUsed` only matters for ChecksFail: under
+// kMaxAutoRounds the failure goes back to the worker, after that to review.
+Transition next(State state, Event event, int autoRoundsUsed = 0);
+
+// One field of the front matter as it was in the file: its key and its full
+// text (the "key: value" line plus any indented lines under it), kept so a
+// rewrite leaves unknown and unchanged fields exactly as they were.
+struct Field {
+    QString key;
+    QString raw;
+};
+
+struct Item {
+    QString id;  // from the file name, "q7k2m"
+    QString title;
+    State state = State::Draft;
+    QString worker;
+    QStringList after;
+    AfterMode afterMode = AfterMode::Accept;
+    QString stack;
+    QString doneWhen = QStringLiteral("verify");
+    QString timeout;
+    QString budgetUsd;
+    std::optional<int> order;  // panel order, written by drag to reorder
+    bool sandbox = true;
+    QString created;
+    // Added by Cortland as the item runs.
+    QString task;
+    QString workerId;
+    QString branch;
+    QString base;
+    QString worktree;
+    QString started;
+    QString reported;
+    QString checks;  // "pass" | "fail" | "none" (the repo has no checks) | "" (not run yet)
+    QString checked;       // when the last checks finished
+    QString checksDetail;  // one line per failed check, "name: exit 1"
+    QString finished;      // when it was accepted or dropped
+    QString worktreeNote;  // why the worktree was left in place on accept
+    QString reason;  // why it's blocked, stale, or in review without passing
+    int autoRounds = 0;
+    QStringList fixes;
+    QString fixOf;
+    // Paths you allowed this item's sandbox to write (Allow for this item,
+    // after a "sandbox denied"), mounted read-write on its next run.
+    QStringList sandboxAllow;
+    // The agent review (docs/queue.md, "The reviewer"). Set by you (or a
+    // stack plan's front matter): who reviews and how far its verdict goes.
+    QString reviewBy;  // review_by: the reviewer's command
+    QString review;    // review: suggest | send_back | accept | off
+    // Added by Cortland: the review of this run.
+    QString reviewer;       // the reviewer's worker id ("tk3f9.2")
+    QString reviewModel;    // review_model: its model as the sign-off names it ("opus", "gemini-4-neon-medium")
+    QString reviewPending;  // review_pending: its reviewer is starting (checks passed, set before the item is saved in review)
+    QString reviewStarted;  // when the current review started (its reviewer spawned)
+    int reviewRound = 0;    // reviews of this run so far (the current one included)
+    QString verdict;        // accept | follow_ups | send_back | needs_you, once given
+    QString verdictText;    // its sign-off or feedback, on one line (whole in the reviews file)
+    QStringList followups;  // fix items the reviewer added with the verdict
+    // The branch's commit and the worktree's state ("clean", or a hash of its
+    // changes) when the review started: a reviewer must leave both as they were.
+    QString reviewHead;  // review_head
+    QString reviewTree;  // review_tree
+    // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
+    QString acceptedBy;  // accepted_by
+    // The lead (docs/queue.md, "The lead"): the planning agent's pane that
+    // answers the worker's questions first. Set by queue add from an agent's
+    // pane, or by front matter (a pane id or name; "none": no lead).
+    QString lead;
+    // Added by Cortland: when the worker's open question went to the lead
+    // (cleared once it's answered, escalated or falls back to you), and the
+    // note shown above it once it's yours (the lead's escalation, or why the
+    // lead wasn't asked or didn't answer).
+    QString leadAsked;  // lead_asked
+    QString leadNote;   // lead_note
+
+    QString body;          // the spec, verbatim
+    QList<Field> fields;   // front matter as parsed, in file order
+};
+
+struct Stack {
+    QString id;  // "s9qd2"
+    QString title;
+    QStringList items;  // in order
+    // The branch whose Stack ready card you dismissed: the card stays away
+    // until the stack's branch for a PR changes (a fix accepted later).
+    QString dismissed;
+    QString lead;       // the stack's lead: its plan's lead, else the pane that added it
+    QString body;       // text above the first phase in the stack file
+    QList<Field> fields;
+};
+
+// Ids: "q" (items) or "s" (stacks) plus four characters from the task id
+// alphabet, retried until `taken` says it's free.
+QString newItemId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+QString newStackId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random = {});
+bool isItemId(const QString& s);
+bool isStackId(const QString& s);
+
+// <repo>/.cortland/queue, its item files and stacks/<id>.md.
+QString queueDir(const QString& repoRoot);
+QString itemPath(const QString& queueDir, const QString& id);
+QString stackPath(const QString& queueDir, const QString& id);
+
+// An item file: front matter between "---" lines, then the spec verbatim. A
+// file without front matter is all spec, and a draft. Fails on a bad state or
+// after_mode, or front matter that never closes.
+std::optional<Item> parseItem(const QString& text, const QString& id, QString* error = nullptr);
+QString renderItem(const Item& item);
+
+std::optional<Stack> parseStackFile(const QString& text, const QString& id, QString* error = nullptr);
+QString renderStack(const Stack& stack);
+
+// A `stack: true` plan: one item per "##" section (outside code fences),
+// titled by its heading, each after the one before. The first phase is after
+// whatever the plan's own `after` names. The plan's other fields (worker,
+// after_mode, done_when, state, …) are every phase's defaults; a phase
+// overrides worker, done_when, after_mode, timeout, budget_usd or sandbox with
+// "key: value" lines right under its heading.
+struct ParsedStack {
+    Stack stack;
+    QList<Item> items;
+};
+bool isStackPlan(const QString& text);
+std::optional<ParsedStack> parseStackPlan(const QString& text, const std::function<bool(const QString&)>& taken,
+                                          const std::function<int(int)>& random = {}, QString* error = nullptr);
+
+// Moves the item along `event`, keeping its fields in step: ChecksPass/Fail
+// record `checks` and count the automatic round, Retry clears what the last
+// run left (branch, worktree, task, …), and Ask/Exit/Timeout/
+// DependencyChanged record `reason` (Ask: the question).
+bool apply(Item& item, Event event, QString* error = nullptr, const QString& reason = {});
+
+// An item an agent's pane adds (docs/queue.md, "Adding items"): the person
+// runs it, so nothing in its front matter may widen what runs. Its sandbox
+// stays on with no extra mounts, its worker and reviewer are [queue]'s
+// (not a command of the agent's), its review is suggest or send_back at
+// most, and the fields Cortland sets as it runs are cleared. Returns the
+// front matter keys it dropped or changed, for a note.
+QStringList limitAgentItem(Item& item);
+
+// Ready rule: an item can be marked ready only from draft, and in a repo with
+// no checks only if its done_when is a sentence (not "verify").
+bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
+
+using Lookup = std::function<const Item*(const QString& id)>;
+using IsMerged = std::function<bool(const QString& branch)>;
+
+// Dependency rule: accept mode needs every item it's after done; checks mode
+// needs each done or in review with passing checks.
+bool depsMet(const Item& item, const Lookup& lookup, QString* why = nullptr);
+
+// Base rule: every dependency merged → the default branch; one unmerged → its
+// branch; two or more → wait, with "merge qA or qB first".
+struct Base {
+    enum Kind { Default, Dependency, Wait } kind = Default;
+    QString branch;  // what to start from (empty when waiting)
+    QString waitReason;
+};
+Base decideBase(const Item& item, const Lookup& lookup, const IsMerged& isMerged, const QString& defaultBranch);
+
+// States that hold one of the runner's slots: the worker is at work.
+bool holdsSlot(State s);
+// Started on its branch, so a changed dependency leaves it stale.
+bool started(State s);
+
+// Items in panel order: by `order` (unordered last), then `created`, then id.
+QList<const Item*> panelOrder(const QList<Item>& items);
+
+// Pick-next: the first ready item in panel order whose dependencies are met
+// and whose base can be decided, if fewer than `maxRunning` hold a slot.
+// `waiting` says why each ready item that was passed over waits.
+struct Pick {
+    QString id;  // empty: nothing to start
+    Base base;
+    QHash<QString, QString> waiting;
+};
+Pick pickNext(const QList<Item>& items, int maxRunning, const IsMerged& isMerged, const QString& defaultBranch);
+// Pick-next's rule for every ready item, slots aside: why each one that
+// couldn't start now waits (dependencies not met, or no base yet). A ready
+// item not in it would start if the runner were on with a free slot: what a
+// paused runner holds back.
+QHash<QString, QString> readyButWaiting(const QList<Item>& items, const IsMerged& isMerged,
+                                        const QString& defaultBranch);
+
+// Stale rule: the ids of items after `depId` that have started, which a
+// retry or drop of `depId` leaves stale.
+QStringList staleAfter(const QList<Item>& items, const QString& depId);
+
+// Fix items: `fix` becomes a fix of `owner` (fix_of; owner's fixes gets it)
+// and a draft. With a stack it joins the stack's end, after its last item;
+// with none it stands alone, after the owner so it builds on its work.
+void addFix(Item& owner, Item& fix, Stack* stack);
+
+// Files: O_EXCL create and atomic save (taskboard's), with no .gitignore:
+// the queue folder is meant to be committable.
+bool createItem(const QString& queueDir, const Item& item, QString* error = nullptr);
+bool saveItem(const QString& queueDir, const Item& item, QString* error = nullptr);
+bool createStack(const QString& queueDir, const Stack& stack, QString* error = nullptr);
+bool saveStack(const QString& queueDir, const Stack& stack, QString* error = nullptr);
+// Every <id>.md in the folder that parses; the others go to `errors` as
+// "file: why".
+QList<Item> loadItems(const QString& queueDir, QStringList* errors = nullptr);
+std::optional<Item> loadItem(const QString& queueDir, const QString& id, QString* error = nullptr);
+std::optional<Stack> loadStack(const QString& queueDir, const QString& id, QString* error = nullptr);
+
+// ---- The runner's helpers (phase 2) ----
+
+// The worker's report, kept beside the item (reports/<id>.md) so the brief of
+// an item built on it can carry it: the item file's body never changes.
+QString reportPath(const QString& queueDir, const QString& id);
+// The item's evidence folder (reports/<id>, beside its report): screenshots,
+// recordings and other files its worker saves to show the work. Its worker's
+// sandbox may write it, its reviewer's read it; a retry keeps what's there.
+QString evidenceDir(const QString& queueDir, const QString& id);
+// What an evidence file is, by its extension: "image" (png, jpg, jpeg, gif,
+// webp), "video", "text", or "file".
+QString evidenceKind(const QString& name);
+// The files in an item's evidence folder, its subfolders too, by name, at
+// most `max`: {path, name (relative to the folder), kind, size}. Regular
+// files only: a link (to anything) isn't listed.
+QJsonArray evidence(const QString& queueDir, const QString& id, int max = 200);
+// An evidence file the system's own video player may open (a sandboxed agent
+// wrote it, and xdg-open goes by its content, not its name): checked when you
+// open it, not when it was listed. Its canonical path when it's a regular
+// file (not a link) inside the item's evidence folder (itself not a link)
+// whose content is a video; else empty, and `why` says why not.
+QString evidenceVideo(const QString& queueDir, const QString& id, const QString& path, QString* why = nullptr);
+
+// "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
+// characters, "item" when nothing is left.
+QString slug(const QString& title);
+// The branch a run works on: queue/<id>-<slug>, with "-2", "-3", … when
+// `taken` says an earlier run's branch is still there.
+QString branchFor(const Item& item, const std::function<bool(const QString&)>& taken = {});
+
+// The worker command as argv (shell-style quoting), the item's or else
+// `fallback`; empty when both are.
+QStringList workerArgv(const Item& item, const QString& fallback);
+
+// The task a run becomes: its request (what the worker reads verbatim: the
+// spec, then a handoff note per dependency with its report), and the
+// worker's part and done-when.
+struct Handoff {
+    QString id;
+    QString title;
+    QString branch;
+    QString file;    // the item file, for reference
+    QString report;  // the worker's report, or empty
+};
+QString taskRequest(const Item& item, const QList<Handoff>& deps);
+// `evidence` is the item's evidence folder, named in the brief (omitted when
+// empty).
+QString workerPart(const Item& item, const QString& evidence = {});
+QString workerDoneWhen(const Item& item);
+
+// The failure sent back to the worker on its automatic round.
+QString failureMessage(const QString& checksDetail, const QString& outputTail);
+
+// An item as queue_list / queue_show return it. `body` adds the spec.
+QJsonObject toJson(const Item& item, bool body = false);
+
+// ---- The reviewer (docs/queue.md, "The reviewer") ----
+
+// How far the reviewer's verdict goes on its own: suggest (it's drafted for
+// you), send_back (feedback goes back to the worker by itself, up to
+// max_review_rounds), accept (also accepts; never merges), or off (no agent
+// review).
+enum class ReviewMode { Suggest, SendBack, Accept, Off };
+std::optional<ReviewMode> reviewModeFromName(const QString& name);
+QString reviewModeName(ReviewMode m);
+// The item's review:, else `configured` ([queue] review), else suggest.
+ReviewMode reviewModeOf(const Item& item, const QString& configured);
+
+enum class Verdict { Accept, FollowUps, SendBack, NeedsYou };
+// "accept", "follow_ups", "send_back", "needs_you" (dashes for underscores too).
+std::optional<Verdict> verdictFromName(const QString& name);
+QString verdictName(Verdict v);
+// As the cards say it: "accepted", "accepted with follow-ups", "send back",
+// "needs you"; empty for an unknown name.
+QString verdictLabel(const QString& verdictName);
+
+// What the runner does with a verdict: leave it for you (drafted, with the
+// feedback in Send back), send the feedback back to the worker, or accept.
+enum class ReviewAction { ForYou, SendBack, Accept };
+struct ReviewDecision {
+    ReviewAction action = ReviewAction::ForYou;
+    QString why;  // for you: why it's yours
+};
+// `round` is the review that gave the verdict (1 for the first); a send back
+// goes by itself only while round <= maxRounds. needs_you is always yours.
+ReviewDecision decideReview(Verdict verdict, ReviewMode mode, int round, int maxRounds);
+
+// The agent review is running: in review, no verdict yet, and its reviewer
+// started or starting (review_pending, from the moment checks pass). It isn't
+// yours until the verdict lands: off Needs you, and Accept / Send back are
+// refused until then (or until you stop the reviewer: queue_decide).
+bool reviewing(const Item& item);
+// Its reviewer is at work: reviewing, and spawned (review_started), so a
+// verdict can come.
+bool reviewerStarted(const Item& item);
+
+// Whether a CLI is installed ("agy", "codex", "claude"); the caller looks, so
+// this stays pure.
+using Installed = std::function<bool(const QString& program)>;
+// The reviewer's command: the item's review_by, else `configured` ([queue]
+// reviewer), else defaultReviewer of the worker's command. As argv.
+QStringList reviewerArgv(const Item& item, const QString& configured, const QString& workerCommand,
+                         const Installed& installed = {});
+// A reviewer at least as capable as the worker, from another family when one
+// is installed; never a smaller model of the worker's family. A Claude worker
+// (any model, or bare claude) gets Neon via agy ("agy --model
+// gemini-4-neon-medium -i"), else Codex's top model ("codex"), else "claude
+// --model opus"; a Codex or agy/Gemini worker gets "claude --model opus" when
+// claude is installed, else the other family that is (Codex worker: Neon via
+// agy; agy/Gemini worker: codex), else "claude --model opus".
+// `installed` empty: nothing is known to be, so Opus.
+QString defaultReviewer(const QString& workerCommand, const Installed& installed = {});
+// The reviewer's model as the sign-off names it: shortWorker of its command
+// ("opus", "gemini-4-neon-medium", "codex").
+QString reviewerModel(const QStringList& argv);
+
+// The reviewer's part and done-when (its brief): read the diff against the
+// spec and the code, not the worker's report; the checks' result; the
+// verdicts and how to give one; follow-ups as fix items. `checks` is the
+// checks' result in a line.
+QString reviewerPart(const Item& item, const QString& checks, const QString& evidence = {});
+QString reviewerDoneWhen(const Item& item);
+// Whether the reviewer changed what it reviews: the branch's commit or the
+// worktree's state differ from when the review started. Empty when nothing
+// changed (or nothing was recorded); else the reason, "the reviewer changed
+// the worktree (2 new commits; modified: a.txt, b.txt)". `newCommits` and
+// `files` say what changed, for the summary.
+QString reviewerChange(const QString& headBefore, const QString& headNow, const QString& treeBefore,
+                       const QString& treeNow, int newCommits, const QStringList& files);
+// The fix items the reviewer added in this review: `item`'s fixes created
+// since its review started (`created` of each looked up).
+QStringList followupsOf(const Item& item, const Lookup& lookup);
+
+// ---- Stack ready (docs/queue.md, "Stack ready") ----
+
+// A stack's review as a whole, once every phase is accepted: the branch for
+// one PR (the newest accepted item's, which holds every phase before it),
+// what it goes onto, and its fix items. Open fix items don't hold it back:
+// they're listed as open, and aren't on `branch` until they're accepted.
+struct StackReady {
+    bool ready = false;      // every phase done (fix items may be open), with a branch
+    QString branch;          // the newest done item's branch, in the stack's order
+    QString base;            // what its first phase started from (else the default branch)
+    QStringList phases;      // its phases (not fixes, not dropped), in order
+    QStringList fixes;       // its fix items (not dropped), in order
+    QStringList openFixes;   // those not done: not on `branch` yet
+    bool dismissed = false;  // you dismissed the card for this branch
+};
+// The stack's items are those it lists, then any other item naming it; a fix
+// item is one whose fix_of is in the stack. Items in no stack never count.
+StackReady stackReady(const Stack& stack, const QList<Item>& items, const QString& defaultBranch);
+// queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
+// phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
+// verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
+// from_review, open}]}. cortlandd adds what git and the folder know.
+QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items);
+// GitHub's page for opening a PR of `branch` onto `base`:
+// <repoUrl>/compare/<base>...<branch>?expand=1, each part URL-encoded but
+// its slashes. Empty unless repoUrl is an https URL.
+QString compareUrl(const QString& repoUrl, const QString& base, const QString& branch);
+
+// ---- The panel and the folder (phase 3) ----
+
+// The spec "+ Add" and "Queue: Add item" open in the editor, for the
+// repository named `repoName`. Saved unchanged it stays a template: the folder
+// watcher only adopts it once it's been edited.
+QString newItemTemplate(const QString& repoName);
+bool isUnchangedTemplate(const QString& text, const QString& repoName);
+// A saved template's text without its note, and the title to give it when the
+// title line was left empty: its first line of spec that isn't one of the
+// template's headings.
+QString withoutTemplateNote(const QString& text);
+QString titleFromSpec(const QString& body);
+// The file name "+ Add" writes the template to, `n` making it unique.
+QString templateFileName(int n);
+
+// A file in the queue folder the watcher adopts: a visible "*.md" whose name
+// isn't an item id (an id's file is already an item).
+bool isDroppedFile(const QString& fileName);
+
+// Drag to reorder: `ids` in their new panel order get order 1, 2, 3, …; the
+// items whose order changed are returned (changed in `items`).
+QStringList applyOrder(QList<Item>& items, const QStringList& ids);
+
+// The tracks view (docs/queue.md, the approved mock), shaped from what
+// queue_list returns: `items` in panel order and their `stacks`. Returns
+//   needs:  stacks ready for a PR (stacks[].ready, not dismissed or merged), then review,
+//           blocked and stale items, as cards {id, title, kind, role, where, meta,
+//           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}; a
+//           stack's card has role stack_ready, id and stack its id, and its `ready`
+//   tracks: one per stack with an open item {stack, title, done, total, progress, worker, stations}
+//   loose:  items in no stack, not done or dropped, as stations
+//   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
+//           An item the agent is reviewing (agent_review: reviewing) isn't one: it
+//           isn't yours until its verdict lands, so it counts as `reviewing` instead.
+//   counts: {review, reviewing, blocked, stale, running, open, stack_ready}
+// A station is its item plus label, status, role (done | review | blocked |
+// stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
+// a stack's stations carry their fix items as `fixes`. `nowMs` is for a
+// running item's elapsed time.
+// `runnerOn` false: a ready item with nothing else to wait for says "Waiting
+// for the runner"; counts.startable is how many ready items would start now
+// (an item's `startable`, from cortlandd's queue::readyButWaiting).
+QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
+                      const QString& defaultWorker = {}, bool runnerOn = true);
+// "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.
+QString shortWorker(const QString& command);
+// "14m", "1h 05m" from an ISO time to `nowMs`.
+QString elapsedText(const QString& isoStart, qint64 nowMs);
+
+// ---- Blocked flow and limits (phase 4) ----
+
+// What a blocked item waits on, from the start of its reason: the runner's
+// "waiting on a prompt in pane N" (an approval or menu in the pane), a
+// "sandbox denied: …" (from the worker's question or its screen), a "usage
+// limit: …", or else a question from the worker. Empty unless blocked.
+inline constexpr char kPromptReason[] = "waiting on a prompt";
+inline constexpr char kSandboxReason[] = "sandbox denied";
+inline constexpr char kLimitReason[] = "usage limit";
+QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "question" | ""
+// A worker's question cut to the short reason the item file and the cards
+// keep: at most max characters, at a word, with an ellipsis when cut. The
+// whole question is in the task log; queue_show returns it as "question".
+QString shortReason(const QString& text, int max = 500);
+
+// "2h", "90m", "1h30m", "45s" → seconds; nullopt for anything else.
+std::optional<qint64> durationSeconds(const QString& text);
+// budget_usd as a number ("10", "$7.50"); nullopt when unset or not positive.
+std::optional<double> budgetUsd(const Item& item);
+// Why a running item must stop now: past its timeout since `started`, or its
+// worker's cost at or over budget_usd. Empty when it may go on.
+QString timeoutReason(const Item& item, const QDateTime& now);
+QString overBudgetReason(const Item& item, double costUsd);
+// The line on a worker's screen saying it hit a usage or rate limit, or that
+// the sandbox denied something; empty when there's none. Read when its turn
+// ends without a report.
+QString rateLimitLine(const QString& screen);
+QString sandboxDenialLine(const QString& screen);
+
+// ---- The lead (docs/queue.md, "The lead") ----
+
+// The item's lead pane: empty when it has none (unset, or "none").
+inline constexpr char kNoLead[] = "none";
+QString leadOf(const Item& item);
+// Where a blocked item's worker question goes. Only a question (blockedKind
+// "question") goes to a lead; prompts, sandbox denials and usage limits are
+// always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.
+struct LeadPane {
+    bool live = false;
+    bool agent = false;
+};
+struct LeadRoute {
+    bool toLead = false;
+    QString why;  // for you: why the lead wasn't asked (empty with no lead, or not a question)
+};
+LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
+// Why the lead's turn is over: blocked on a question it was asked more than
+// `timeout` ("10m"; a bad value means 10m) ago. Empty while it may still answer.
+QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);
+// What the lead reads: the item, the spec's title, the worker's whole question,
+// what to answer and what to escalate, and how to reply.
+QString leadQuestion(const Item& item, const QString& question);
+// What the worker gets when you overrule the lead's answer.
+QString overruleText(const QString& correction);
+
+// Whether an action may come from an agent's pane (a sandboxed pane, a task
+// worker, or one with an agent running): only adding drafts and reading.
+// (queue_verdict is the item's own reviewer's, queue_answer and
+// queue_escalate its lead's; cortlandd checks those.)
+bool agentMay(const QString& action);
+
+}  // namespace queue

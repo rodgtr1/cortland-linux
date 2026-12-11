@@ -273,3 +273,15 @@ bool PaneLayout::valid(const QVariantMap& tree) {
     QStringList ids = panes(tree);
     return ids.size() <= kMaxPanes && ids.removeDuplicates() == 0;
 }
+
+QStringList PaneLayout::closingWith(const QString& paneId, const QVariantList& panes) {
+    QStringList out;
+    if (paneId.isEmpty()) return out;
+    for (const QVariant& v : panes) {
+        const QVariantMap p = v.toMap();
+        if (p.value("kind").toString() == QLatin1String("changes") && p.value("followed").toString() == paneId &&
+            p.value("comments").toInt() == 0)
+            out << p.value("id").toString();
+    }
+    return out;
+}

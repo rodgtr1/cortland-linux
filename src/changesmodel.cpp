@@ -5,6 +5,7 @@
 #include "turncoordinator.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QSaveFile>
 #include <QUrl>
 
@@ -70,6 +71,17 @@ void ChangesModel::agentStatesChanged() {
         if (m->m_active) m->requestLoad();
         else m->m_stale = true;
     }
+}
+
+namespace {
+std::function<void(const QString&)>& beforeGitForTest() {
+    static std::function<void(const QString&)> hook;
+    return hook;
+}
+}  // namespace
+
+void ChangesModel::setBeforeGitForTest(std::function<void(const QString& root)> hook) {
+    beforeGitForTest() = std::move(hook);
 }
 
 ChangesModel::ChangesModel(QObject* parent) : QAbstractListModel(parent), m_watcher(this) {
@@ -142,6 +154,7 @@ void ChangesModel::setRepositoryRoot(const QString& root) {
         m_hasRewindUndo = false;
         m_lastRewind.reset();
         m_error.clear();
+        m_gone = false;
         m_focusPath.clear();
         m_comments.clear();
         m_loadedOnce = false;
@@ -223,6 +236,7 @@ QString ChangesModel::message() const {
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote() && b->gitMissing()) {
         return b->gitMissingMessage();
     }
+    if (m_gone) return tr("This folder was removed, so there are no changes to show.");
     if (!m_error.isEmpty()) return m_error;
     if (!m_loadedOnce) return tr("Loading changes…");
     if (m_noSnapshot) return tr("No agent turn recorded in this repository yet.");
@@ -318,8 +332,17 @@ void ChangesModel::requestLoad() {
         }
         emit contentChanged();
     });
+    // A local folder that's gone (a worktree removed under it) isn't asked
+    // of git: its error would name a folder nobody can do anything about.
+    const bool local = !WorkspaceBackend::current() || !WorkspaceBackend::current()->isRemote();
     watcher->setFuture(QtConcurrent::run([=] {
+        if (local && !QFileInfo(root).isDir())
+            return Loaded{git::Result<changes::Load>::failure({}), {}, {}, true};
+        if (beforeGitForTest()) beforeGitForTest()(root);
         Loaded out{changes::load(root, created, scope, followed, tabPanes, workingPanes, *snapshots), {}, {}};
+        // Removed while git ran: gone too, not git's error about it.
+        if (!out.load.ok() && local && !QFileInfo(root).isDir())
+            return Loaded{git::Result<changes::Load>::failure({}), {}, {}, true};
         if (out.load.ok())
             for (const changes::Section& s : out.load->sections) {
                 out.rows.insert(s.path, computeRows(s, fullyShown.contains(s.path)));
@@ -331,6 +354,31 @@ void ChangesModel::requestLoad() {
 
 void ChangesModel::applyLoad(const Loaded& loaded) {
     m_loadedOnce = true;
+    if (loaded.gone) {
+        // The binding goes: nothing of the folder to show or act on, and no
+        // turn of a pane that worked there to follow.
+        const bool wasGone = std::exchange(m_gone, true);
+        m_error.clear();
+        m_snapshot.reset();
+        m_noSnapshot = false;
+        m_hasRewindUndo = false;
+        m_lastRewind.reset();
+        if (!m_sections.isEmpty()) {
+            m_sections.clear();
+            m_rows.clear();
+            m_images.clear();
+            rebuildItems();
+        }
+        if (!m_followedPane.isEmpty()) {
+            m_followedPane.clear();
+            emit configChanged();
+        }
+        m_watcher.stop();
+        if (!wasGone) emit rewindChanged();
+        return;
+    }
+    // The folder is back (recreated at the same path): watch it again.
+    if (std::exchange(m_gone, false) && !m_root.isEmpty()) m_watcher.watchStatus(m_root);
     if (!loaded.load.ok()) {
         if (loaded.load.error.kind == git::Error::GitNotInstalled) {
             m_error.clear();

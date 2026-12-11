@@ -11,6 +11,7 @@ LIBS += $$GHOSTTY/lib/libghostty-vt.a -lutil
 HEADERS += \
     ../src/streamscanner.h \
     ../src/agentmail.h \
+    ../src/agytrust.h \
     ../src/agentstate.h \
     ../src/approvals.h \
     ../src/config.h \
@@ -52,6 +53,7 @@ HEADERS += \
     ../src/singleinstance.h \
     ../src/sshhosts.h \
     ../src/taskboard.h \
+    ../src/queue.h \
     ../src/textdiff.h \
     ../src/turncoordinator.h \
     ../src/turnsnapshots.h \
@@ -65,6 +67,7 @@ SOURCES += \
     ../src/streamscanner.cpp \
     daemon_tests.cpp \
     ../src/agentmail.cpp \
+    ../src/agytrust.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
     ../src/config.cpp \
@@ -102,6 +105,7 @@ SOURCES += \
     ../src/singleinstance.cpp \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
+    ../src/queue.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
     ../src/turnsnapshots.cpp \
@@ -111,6 +115,7 @@ SOURCES += \
     ../tools/daemon/daemonserver.cpp \
     ../tools/daemon/daemoncontrol.cpp \
     ../tools/daemon/daemontasks.cpp \
+    ../tools/daemon/daemonqueue.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \

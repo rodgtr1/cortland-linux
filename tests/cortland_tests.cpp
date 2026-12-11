@@ -1,3 +1,4 @@
+#include <functional>
 #include <QDir>
 #include <QFile>
 #include <QQuickWindow>
@@ -7,6 +8,9 @@
 #include <QQmlEngine>
 #include <QAbstractItemModelTester>
 #include <QSignalSpy>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTemporaryDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -31,6 +35,9 @@
 #include "agentstate.h"
 #include "approvals.h"
 #include "automation.h"
+#include "queuemodel.h"
+#include "markdowntext.h"
+#include "daemonprotocol.h"
 #include "sessionrecall.h"
 #include "terminalview.h"
 #include "sandbox.h"
@@ -66,6 +73,259 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include "sizeclaim.h"
+#include <QQmlPropertyMap>
+#include <QRegularExpression>
+#include <QQuickView>
+#include <QDesktopServices>
+#include <QImage>
+
+// Catches the URLs Qt.openUrlExternally opens (QDesktopServices' handler for
+// a scheme), so a test sees them and nothing opens.
+class UrlCatcher : public QObject {
+    Q_OBJECT
+public:
+    QList<QUrl> urls;
+public slots:
+    void open(const QUrl& url) { urls << url; }
+};
+
+// The queue panel's QueueModel, standing in for cortlandd: the view it shows
+// is set by the test, and each request is recorded (and answered with ok).
+class FakeQueueModel : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString directory MEMBER m_directory NOTIFY changed)
+    Q_PROPERTY(QString paneId MEMBER m_paneId NOTIFY changed)
+    Q_PROPERTY(bool active MEMBER m_active NOTIFY changed)
+    Q_PROPERTY(QString root READ root NOTIFY changed)
+    Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
+    Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
+    Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
+    Q_PROPERTY(QVariantMap status READ status NOTIFY changed)
+    Q_PROPERTY(QStringList errors READ errors NOTIFY changed)
+    Q_PROPERTY(QString error READ error NOTIFY changed)
+    Q_PROPERTY(bool loading READ loading NOTIFY changed)
+    Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+
+public:
+    static inline QVariantMap s_view;
+    static inline QStringList s_actions;  // each request's action, in order
+    static inline QStringList s_order;    // the last reorder's ids
+    static inline QVariantList s_loose;   // loose items the next harness shows
+    static inline QVariantList s_needs;   // Needs you cards the next harness shows
+    static inline QVariantList s_requests;  // each request, whole
+    static inline bool s_hasChecks = true;  // the repository has checks
+    static inline int s_checksFileCalls = 0;  // checksFile() (Set up checks)
+    static inline bool s_requestOk = false;  // requests succeed (else fail with "fake")
+    static inline QVariantMap s_result;      // what a request that succeeds answers
+    static inline bool s_gh = false;         // queue_status's gh
+    static inline QStringList s_videoOpens;  // openEvidenceVideo's "id path", each call
+    static inline bool s_videoOk = false;    // openEvidenceVideo opens it
+    // Requests answered later (flush()), as cortlandd's replies come.
+    static inline bool s_defer = false;
+    static inline QList<std::function<void()>> s_pending;
+    static void flush() {
+        const auto pending = std::exchange(s_pending, {});
+        for (const auto& f : pending) f();
+    }
+
+    using QObject::QObject;
+    QString root() const { return QStringLiteral("/tmp/fake-queue-repo"); }
+    QString repoName() const { return QStringLiteral("fake"); }
+    QString defaultBranch() const { return QStringLiteral("main"); }
+    QVariantMap view() const { return s_view; }
+    QVariantMap status() const { return {{"running", false}, {"has_checks", s_hasChecks}, {"gh", s_gh}}; }
+    QStringList errors() const { return {}; }
+    QString error() const { return {}; }
+    bool loading() const { return false; }
+    bool loaded() const { return true; }
+
+    Q_INVOKABLE void refresh() {}
+    Q_INVOKABLE void request(const QVariantMap& request, const QJSValue& callback = QJSValue()) {
+        s_actions << request.value("action").toString();
+        s_requests << request;
+        QJSValue cb = callback;
+        auto answer = [this, cb]() mutable {
+            if (cb.isCallable())
+                cb.call({QJSValue(s_requestOk), s_requestOk ? qjsEngine(this)->toScriptValue(s_result)
+                                                            : QJSValue(QStringLiteral("fake"))});
+        };
+        if (s_defer) s_pending << answer;
+        else answer();
+    }
+    Q_INVOKABLE bool openEvidenceVideo(const QString& id, const QString& path) {
+        s_videoOpens << id + QLatin1Char(' ') + path;
+        return s_videoOk;
+    }
+    Q_INVOKABLE void message(const QString&, const QString&, const QJSValue& = QJSValue()) {}
+    Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& = QJSValue()) { s_order = ids; }
+    Q_INVOKABLE QString checksFile() { ++s_checksFileCalls; return {}; }
+
+signals:
+    void changed();
+
+private:
+    QString m_directory;
+    QString m_paneId;
+    bool m_active = false;
+};
+
+// Preferences' Ollama model list, empty: the dialog loads without a server.
+class FakeOllamaModels : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool available READ available CONSTANT)
+    Q_PROPERTY(QStringList models READ models CONSTANT)
+public:
+    bool available() const { return false; }
+    QStringList models() const { return {}; }
+    Q_INVOKABLE void refresh() {}
+};
+
+// The window's `desktop` for the queue panel: what it copied.
+class FakeDesktop : public QObject {
+    Q_OBJECT
+public:
+    QStringList copied;
+    Q_INVOKABLE void copyText(const QString& text) { copied << text; }
+};
+
+// The queue panel in a window, over a stack of three with phase 3 running.
+struct QueueHarness {
+    FakeDesktop desktop;
+    QTemporaryDir themeDir;
+    Theme theme{themeDir.path()};
+    QQmlPropertyMap config;
+    QQuickView window;
+    QObject* view = nullptr;
+    QQuickItem* pane = nullptr;  // with inPane: the QueuePane around the view
+    // inPane: the view in a QueuePane (the full-width pane), beside an item
+    // that has the focus first.
+    explicit QueueHarness(int width, bool inPane = false) {
+        static const bool registered = [] {
+            qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
+            qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        auto station = [](const char* id, const char* role, const char* state, const char* dot) {
+            return QVariantMap{{"id", id}, {"role", role}, {"state", state}, {"dot", dot},
+                               {"label", QString("Phase ") + id[1]}, {"title", id}, {"status", state},
+                               {"file", QString("/tmp/fake-queue-repo/") + id + ".md"}};
+        };
+        const QVariantList stations{station("q1", "done", "done", "filled"),
+                                    station("q2", "done", "done", "filled"),
+                                    station("q3", "running", "running", "filled")};
+        // A second stack, one item ready, to drag the first one past.
+        FakeQueueModel::s_view = {
+            {"needs", FakeQueueModel::s_needs}, {"loose", FakeQueueModel::s_loose}, {"counts", QVariantMap{}},
+            {"units", QVariantList{QVariantMap{{"stack", "s"}, {"items", QStringList{"q1", "q2", "q3"}}},
+                                   QVariantMap{{"stack", "t"}, {"items", QStringList{"q4"}}}}},
+            {"tracks", QVariantList{QVariantMap{{"stack", "s"}, {"title", "Stack"}, {"done", 2}, {"total", 3},
+                                                {"progress", 0.66}, {"stations", stations}},
+                                    QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
+                                                {"progress", 0.0},
+                                                {"stations", QVariantList{station("q4", "waiting", "ready", "ring")}}}}}};
+        FakeQueueModel::s_actions.clear();
+        FakeQueueModel::s_requests.clear();
+        FakeQueueModel::s_checksFileCalls = 0;
+        FakeQueueModel::s_requestOk = false;
+        FakeQueueModel::s_result.clear();
+        FakeQueueModel::s_order.clear();
+        FakeQueueModel::s_videoOpens.clear();
+        FakeQueueModel::s_videoOk = false;
+        FakeQueueModel::s_defer = false;
+        FakeQueueModel::s_pending.clear();
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("queueEnabled", true);
+        config.insert("queueMaxRunning", 2);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("desktop", &desktop);
+        window.setResizeMode(QQuickView::SizeRootObjectToView);
+        window.resize(width, 700);
+        if (inPane) {
+            const QUrl url("qrc:/QueueFocusHarness.qml");
+            auto* c = new QQmlComponent(window.engine(), &window);
+            c->setData("import QtQuick\n"
+                       "Item { Item { objectName: \"other\"; focus: true }\n"
+                       "  QueuePane { objectName: \"pane\"; anchors.fill: parent; root: \"/tmp/fake-queue-repo\" } }",
+                       url);
+            window.setContent(url, c, c->create());
+            pane = window.rootObject()->findChild<QQuickItem*>("pane");
+            view = pane ? pane->property("view").value<QObject*>() : nullptr;
+        } else {
+            window.setSource(QUrl("qrc:/QueueView.qml"));
+            view = window.rootObject();
+        }
+        window.show();
+    }
+    // The visible Text showing exactly `text`, through the item tree.
+    QQuickItem* findText(const QString& text, QQuickItem* in = nullptr) {
+        if (!in) in = qobject_cast<QQuickItem*>(view);
+        if (in->isVisible() && in->inherits("QQuickText") && in->property("text").toString() == text) return in;
+        for (QQuickItem* c : in->childItems())
+            if (QQuickItem* hit = findText(text, c)) return hit;
+        return nullptr;
+    }
+    // By object name, through the item tree (a Repeater's rows aren't QObject children).
+    QQuickItem* find(const QString& name, QQuickItem* in = nullptr) {
+        if (!in) in = qobject_cast<QQuickItem*>(view);
+        if (in->objectName() == name) return in;
+        for (QQuickItem* c : in->childItems())
+            if (QQuickItem* hit = find(name, c)) return hit;
+        return nullptr;
+    }
+    void tap(QQuickItem* item) {
+        const QPointF c = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        QTest::mouseClick(&window, Qt::LeftButton, {}, c.toPoint());
+    }
+    // Show `view` (QueueModel.view) instead of the harness's own.
+    void setView(const QVariantMap& v) {
+        FakeQueueModel::s_view = v;
+        QMetaObject::invokeMethod(view->property("model").value<QObject*>(), "changed");
+        QTest::qWait(100);  // laid out before a tap aims at it
+    }
+    // The text `item`'s tooltip shows on hover (its attached ToolTip; a
+    // hover offscreen doesn't open one).
+    QString tooltipOf(QQuickItem* item) {
+        for (QObject* o : item->children())
+            if (o->inherits("QQuickToolTipAttached")) return o->property("text").toString();
+        return {};
+    }
+};
+
+// A stack of four with a fix: phase 1 done (its fix a draft), phase 2 in
+// review, phases 3 and 4 drafts (phase 3 `next`); a second stack, ready;
+// and a loose draft.
+static QVariantMap stackedQueueView(const QString& next = "draft") {
+    auto item = [](const QString& id, const QString& role, const QString& state, const QString& dot,
+                   const QString& label) {
+        return QVariantMap{{"id", id}, {"role", role}, {"state", state}, {"dot", dot}, {"label", label},
+                           {"title", "Title " + id}, {"status", state == "draft" ? "Draft" : state},
+                           {"file", "/tmp/fake-queue-repo/" + id + ".md"}};
+    };
+    QVariantMap q1 = item("q1", "done", "done", "filled", "1 · One");
+    QVariantMap fix = item("f1", "draft", "draft", "dashed", "Fix one");
+    fix["status"] = "Draft · fix for phase 1";
+    fix["fix_of"] = "q1";
+    q1["fixes"] = QVariantList{fix};
+    QVariantMap q2 = item("q2", "review", "review", "halo", "2 · Two");
+    q2["kind"] = "Review";
+    q2["where"] = "Stack";
+    const QVariantMap q3 = item("q3", next == "draft" ? "draft" : "waiting", next,
+                                next == "draft" ? "dashed" : "ring", "3 · Three");
+    const QVariantMap q4 = item("q4", "draft", "draft", "dashed", "4 · Four");
+    const QVariantMap q5 = item("q5", "waiting", "ready", "ring", "1 · Five");
+    const QVariantMap q9 = item("q9", "draft", "draft", "dashed", "Loose");
+    return {{"needs", QVariantList{q2}}, {"loose", QVariantList{q9}}, {"counts", QVariantMap{{"review", 1}}},
+            {"units", QVariantList{QVariantMap{{"stack", "s"}, {"items", QStringList{"q1", "q2", "q3", "q4", "f1"}}},
+                                   QVariantMap{{"stack", "t"}, {"items", QStringList{"q5"}}},
+                                   QVariantMap{{"item", "q9"}}}},
+            {"tracks", QVariantList{QVariantMap{{"stack", "s"}, {"title", "Stack"}, {"done", 1}, {"total", 4},
+                                                {"progress", 0.25}, {"stations", QVariantList{q1, q2, q3, q4}}},
+                                    QVariantMap{{"stack", "t"}, {"title", "Other"}, {"done", 0}, {"total", 1},
+                                                {"progress", 0.0}, {"stations", QVariantList{q5}}}}}};
+}
 
 class CortlandTests : public QObject {
     Q_OBJECT
@@ -78,6 +338,20 @@ private slots:
     }
 
     // --- theme -------------------------------------------------------------------
+
+    // The window and cortlandd name the sandbox socket the same way, for any
+    // control socket name (a dev build's cortland-dev.sock as well).
+    void sandboxSocketPathMatchesDaemon() {
+        const QString saved = Automation::socketPath();
+        for (const QString& path : {QStringLiteral("/run/user/1000/cortland-qa.sock"),
+                                    QStringLiteral("/home/u/.config/cortland/cortland.sock")}) {
+            Automation::setSocketPath(path);
+            QCOMPARE(Automation::sandboxSocketPath(), cortlandd::sandboxControlSocketPath(path));
+        }
+        QCOMPARE(cortlandd::sandboxControlSocketPath(QStringLiteral("/x/cortland.sock")),
+                 QStringLiteral("/x/cortland-sandbox.sock"));
+        Automation::setSocketPath(saved);
+    }
 
     void themeFallsBack() {
         QTemporaryDir dir;
@@ -429,6 +703,31 @@ private slots:
 
 
     // --- pane layout -------------------------------------------------------------------
+
+    // Cortland closing a worker's pane with its tab takes the changes pane
+    // following its turns, so the tab empties and closes. Not one the person
+    // opened (following no one), one following another pane, one holding
+    // unsent review comments, nor an editor.
+    void layoutChangesPanesCloseWithTheirWorker() {
+        auto pane = [](const QString& id, const QString& kind, const QString& followed = {}, int comments = 0) {
+            return QVariantMap{{"id", id}, {"kind", kind}, {"followed", followed}, {"comments", comments}};
+        };
+        // The worker alone with its turn's diff: the diff goes too.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes", "w")}), QStringList({"c"}));
+        // With the reviewer still there, the same: the reviewer's close next
+        // takes the tab.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("r", "terminal"), pane("c", "changes", "w")}),
+                 QStringList({"c"}));
+        // The person's own changes pane, on the same checkout, stays.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes")}), QStringList());
+        // One following another pane stays.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes", "r")}), QStringList());
+        // One with unsent review comments stays.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("c", "changes", "w", 2)}), QStringList());
+        // An editor, a queue pane: stay.
+        QCOMPARE(PaneLayout::closingWith("w", {pane("w", "terminal"), pane("e", "editor"), pane("q", "queue")}),
+                 QStringList());
+    }
 
     void layoutSplitsAndNests() {
         QVariantMap t = PaneLayout::leaf("a");
@@ -796,6 +1095,41 @@ private slots:
         t.request = QString(50000, 'x');
         QVERIFY(taskboard::brief(t, t.workers.first()).size() < 30000);
         QVERIFY(taskboard::render(t).contains(QString(50000, 'x')));
+    }
+
+    // A queue run's task carries its item as a field, kept in the file's
+    // trailer, so a renamed task still knows its item.
+    void queueTaskKeepsItsItemInTheTrailer() {
+        taskboard::Task t;
+        t.id = "tq7aa";
+        t.title = "Renamed by hand";
+        t.leadPane = "queue:/repo";
+        t.queueItem = "q2b3c";
+        t.file = "/repo/.cortland/tasks/tq7aa.md";
+        t.created = QDateTime::currentDateTimeUtc();
+        const auto back = taskboard::parse(taskboard::render(t));
+        QVERIFY(back);
+        QCOMPARE(back->queueItem, QStringLiteral("q2b3c"));
+        QCOMPARE(taskboard::queueRoot(*back), QStringLiteral("/repo"));
+        QCOMPARE(taskboard::fromJson(taskboard::toJson(t)).queueItem, QStringLiteral("q2b3c"));
+
+        // A file from before the field: it loads, with no item.
+        const QString old =
+            "# tq7aa · Queue q2b3c: old\n\n<!-- cortland-task:{\"createdMs\":1796920350668,\"done\":false,"
+            "\"file\":\"/repo/.cortland/tasks/tq7aa.md\",\"id\":\"tq7aa\",\"leadPane\":\"queue:/repo\",\"log\":[],"
+            "\"nextWorker\":1,\"request\":\"r\",\"summary\":\"\",\"title\":\"Queue q2b3c: old\",\"workers\":[]} -->\n";
+        const auto legacy = taskboard::parse(old);
+        QVERIFY(legacy);
+        QCOMPARE(legacy->id, QStringLiteral("tq7aa"));
+        QVERIFY(legacy->queueItem.isEmpty());
+        QCOMPARE(taskboard::queueRoot(*legacy), QStringLiteral("/repo"));
+
+        // Any other task: no item, no root, and no new key in its file.
+        taskboard::Task plain = t;
+        plain.leadPane = "71717171-7171-4717-8717-717171717001";
+        plain.queueItem.clear();
+        QVERIFY(taskboard::queueRoot(plain).isEmpty());
+        QVERIFY(!taskboard::toJson(plain).contains("queueItem"));
     }
 
     void workerIdsResolveAndSignMessages() {
@@ -1797,6 +2131,10 @@ private slots:
         QVERIFY(skill.readAll().contains("name: cortland-panes"));
         QVERIFY(QFileInfo::exists(home + "/.claude/skills/cortland-panes/agents/openai.yaml"));
         QVERIFY(!QFileInfo::exists(home + "/.claude/skills/sidekick-panes"));
+        // The queue's skill goes beside it.
+        QFile queueSkill(home + "/.claude/skills/cortland-queue/SKILL.md");
+        QVERIFY(queueSkill.open(QIODevice::ReadOnly));
+        QVERIFY(queueSkill.readAll().contains("name: cortland-queue"));
         QVERIFY(QDir(elsewhere).isEmpty());  // a symlinked skill is theirs
 
         // A refresh restores a stale copy but never creates a removed one.
@@ -2607,6 +2945,35 @@ private slots:
         QVERIFY(!QFileInfo::exists(wt + "/.claude/settings.local.json"));
     }
 
+    void sandboxTrustsWorkspaceInTheCopy() {
+        QTemporaryDir dir;
+        const QString state = dir.path() + "/copy.claude.json";
+        write(state, R"({"numStartups": 7, "projects": {"/a": {"hasTrustDialogAccepted": false, "x": 1}}})");
+        QString error;
+        QVERIFY2(Sandbox::trustInClaudeState(state, {"/a", "/b/c/", ""}, &error), qPrintable(error));
+        QFile f(state);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+        const QJsonObject projects = root.value("projects").toObject();
+        QCOMPARE(root.value("numStartups").toInt(), 7);  // the rest kept
+        QVERIFY(projects.value("/a").toObject().value("hasTrustDialogAccepted").toBool());
+        QCOMPARE(projects.value("/a").toObject().value("x").toInt(), 1);
+        QVERIFY(projects.value("/b/c").toObject().value("hasTrustDialogAccepted").toBool());
+        QCOMPARE(projects.size(), 2);
+        QCOMPARE(QFile::permissions(state) & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions{});
+        write(dir.path() + "/bad.json", "not json");
+        QVERIFY(!Sandbox::trustInClaudeState(dir.path() + "/bad.json", {"/a"}));
+        // A pane's own read-only paths join [sandbox] extra_ro; trust is carried.
+        panelaunch::ConfigFields cfg;
+        cfg.sandboxExtraRo = {"/cfg"};
+        panelaunch::Request req;
+        req.sandboxExtraRo = {"/tasks"};
+        req.sandboxTrustWorkspace = true;
+        const panelaunch::Spec spec = panelaunch::buildSpec(cfg, req);
+        QCOMPARE(spec.sandboxExtraRo, (QStringList{"/cfg", "/tasks"}));
+        QVERIFY(spec.sandboxTrustWorkspace);
+    }
+
     void sandboxProtectsWhatRunsLater() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home";
@@ -3260,6 +3627,83 @@ private slots:
         QCOMPARE(list.size(), 2);
         QCOMPARE(list[0].branch, QString("main"));
         QVERIFY(list[1].detached && list[1].locked);
+    }
+
+    // A split's worktree_repo (cortlandd's queue: its root) pins the
+    // repository the worktree is made in, in place of the source pane's
+    // folder: a sandboxed worker beside it may have moved into a repository
+    // of its own, whose hooks git would run here, outside the sandbox. Only
+    // from an unrestricted connection.
+    void splitWorktreePinnedToItsRepository() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        auto git = [&](const QString& in, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(in);
+            p.start("git", QStringList{"-c", "user.email=t@example.com", "-c", "user.name=Test"} + args);
+            p.waitForFinished(10000);
+            return p.exitCode() == 0;
+        };
+        auto write = [](const QString& path, const QByteArray& bytes) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+        };
+        // The queue's repository, and a worker's worktree with a repository
+        // of its own planted in a folder, with a post-checkout hook.
+        const QString repo = base + "/proj", evil = base + "/proj.worktrees/w1/sub";
+        QVERIFY(QDir().mkpath(repo) && QDir().mkpath(evil));
+        for (const QString& r : {repo, evil}) {
+            QVERIFY(git(r, {"init", "-q", "-b", "main"}));
+            QVERIFY(write(r + "/a.txt", "one\n"));
+            QVERIFY(git(r, {"add", "a.txt"}));
+            QVERIFY(git(r, {"commit", "-qm", "init"}));
+        }
+        const QString ran = base + "/hook-ran";
+        QVERIFY(write(evil + "/.git/hooks/post-checkout", "#!/bin/sh\ntouch '" + ran.toUtf8() + "'\n"));
+        QFile::setPermissions(evil + "/.git/hooks/post-checkout", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Automation automation;
+        TerminalView worker;
+        worker.setPaneId("44444444-4444-4444-8444-444444444401");
+        worker.setWorkingDirectory(evil);  // where its agent has moved to
+        automation.registerPane(&worker);
+        QSignalSpy split(&automation, &Automation::splitRequested);
+        QList<QJsonObject> replies;
+        auto ask = [&](bool restricted, const QJsonObject& extra) {
+            auto* c = new IpcConnection([&](const QJsonObject& r) { replies << r; }, &automation);
+            c->setRestricted(restricted);
+            QJsonObject r{{"action", "pane_split"}, {"pane_id", worker.paneId()}, {"direction", "down"},
+                          {"worktree", "queue/q1-review"}, {"command", QJsonArray{"agy"}}};
+            for (auto it = extra.begin(); it != extra.end(); ++it) r[it.key()] = it.value();
+            automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+        };
+
+        ask(false, {{"worktree_repo", repo}});
+        QTRY_COMPARE_WITH_TIMEOUT(split.size(), 1, 15000);
+        const QString wt = worktree::pathForBranch("queue/q1-review", repo);
+        QCOMPARE(split.first().at(1).toString(), worker.paneId());  // still beside the worker
+        QCOMPARE(split.first().at(3).toString(), wt);
+        QVERIFY(QFileInfo(wt).isDir());
+        QVERIFY(!QFileInfo::exists(ran));
+        QVERIFY(!QFileInfo::exists(evil + ".worktrees"));
+
+        // Not a folder: refused before any git.
+        ask(false, {{"worktree_repo", base + "/nowhere"}});
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(!replies.last().value("ok").toBool());
+        QCOMPARE(split.size(), 1);
+
+        // From the sandbox socket it counts for nothing: refused here (no
+        // sandboxed caller it may act for), and no git runs.
+        ask(true, {{"worktree_repo", repo}, {"worktree", "queue/q2-other"}});
+        QTRY_COMPARE(replies.size(), 2);
+        QVERIFY(!replies.last().value("ok").toBool());
+        QTest::qWait(200);
+        QCOMPARE(split.size(), 1);
+        QVERIFY(!QFileInfo::exists(worktree::pathForBranch("queue/q2-other", repo)));
+        QVERIFY(!QFileInfo::exists(ran));
     }
 
     void worktreeLifecycle() {
@@ -6407,6 +6851,1350 @@ private slots:
         QFile::remove(b + "/.complete");
         QCOMPARE(portableruntime::stage(bundle, root, "0.1.3-bbb"), b);
         QVERIFY(QFileInfo::exists(b + "/.complete"));
+    }
+
+    // After Accept the panel keeps showing the queue: the focused worker's
+    // pane is left in a worktree Accept removed, so the panel asks with the
+    // last root it showed (and names the pane, whose queue cortlandd knows),
+    // and the daemon's wording for a folder that's gone never shows.
+    void queueModelOutlivesRemovedWorktree() {
+        QTemporaryDir dir;
+        const QString root = dir.path() + "/repo";
+        const QString worktree = dir.path() + "/repo.worktrees/queue-q1abc";
+        const QString pane = "4bdeee50-b73d-4274-a640-e9004d48c047";
+        QVERIFY(QDir().mkpath(root) && QDir().mkpath(worktree));
+        // cortlandd, as far as the panel sees it: a folder that's gone is
+        // "Invalid arguments" (daemonqueue.cpp), any other is the repo's.
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        QList<QJsonObject> asked;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray& line) {
+            const QJsonObject r = QJsonDocument::fromJson(line).object();
+            asked << r;
+            const QString action = r.value("action").toString();
+            if (!QFileInfo(r.value("cwd").toString()).isDir())
+                return c->reply({{"ok", false},
+                                 {"error", QString("Invalid arguments for command: %1 (cwd: an absolute directory in "
+                                                   "the repository)").arg(action)}});
+            if (action == "queue_list")
+                return c->reply({{"ok", true},
+                                 {"result", QJsonObject{{"root", root}, {"default_branch", "main"},
+                                                        {"items", QJsonArray{}}, {"stacks", QJsonArray{}}}}});
+            c->reply({{"ok", true}, {"result", QJsonObject{{"running", true}}}});
+        });
+        const QString savedSocket = QueueModel::socketPath();
+        QueueModel::setSocketPath(server.path());
+        auto restore = qScopeGuard([&] { QueueModel::setSocketPath(savedSocket); });
+
+        QueueModel model;
+        model.setActive(true);
+        model.setPaneId(pane);
+        model.setDirectory(worktree);
+        QTRY_COMPARE(model.root(), root);
+        QVERIFY(model.error().isEmpty());
+
+        // Accept removes the worktree; the worker's pane is still focused.
+        QVERIFY(QDir(worktree).removeRecursively());
+        asked.clear();
+        model.refresh();
+        QTRY_VERIFY(asked.size() == 2 && !model.loading());
+        for (const QJsonObject& r : asked) {
+            QCOMPARE(r.value("cwd").toString(), root);
+            QCOMPARE(r.value("pane_id").toString(), pane);
+        }
+        QCOMPARE(model.root(), root);
+        QVERIFY2(model.error().isEmpty(), qPrintable(model.error()));
+
+        // A panel that never showed a queue there: a plain message, not the daemon's.
+        QueueModel fresh;
+        fresh.setActive(true);
+        fresh.setDirectory(worktree);
+        QTRY_VERIFY(fresh.loaded() && !fresh.loading());
+        QVERIFY(!fresh.error().isEmpty());
+        QVERIFY2(!fresh.error().contains("Invalid arguments"), qPrintable(fresh.error()));
+    }
+
+    // Ending a queue item's run closes its worker's pane even when it's the
+    // last in its tab (the queue's shell was closed): cortlandd asks with
+    // close_tab, and the tab goes with it. Without, a last pane stays.
+    void paneCloseTakesLastPaneOnlyWithCloseTab() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        Automation automation;
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        const QString paneA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        TerminalView alone;
+        alone.setPaneId(paneA);
+        alone.setTabId("11111111-1111-1111-1111-111111111111");
+        automation.registerPane(&alone);
+        QSignalSpy closing(&automation, &Automation::closeRequested);
+        auto sendReq = [&](const QJsonObject& req) -> QJsonObject {
+            const int fd = connectTo(server.path());
+            if (fd < 0) return {};
+            const QByteArray payload = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+            if (::send(fd, payload.constData(), size_t(payload.size()), MSG_NOSIGNAL) != payload.size()) {
+                ::close(fd);
+                return {};
+            }
+            const QByteArray raw = drain(fd, 5000);
+            ::close(fd);
+            return QJsonDocument::fromJson(raw.trimmed()).object();
+        };
+
+        const QJsonObject refused = sendReq({{"action", "pane_close"}, {"pane_id", paneA}});
+        QVERIFY(!refused.value("ok").toBool());
+        QCOMPARE(closing.count(), 0);
+
+        const QJsonObject closed = sendReq({{"action", "pane_close"}, {"pane_id", paneA}, {"close_tab", true}});
+        QVERIFY2(closed.value("ok").toBool(), qPrintable(closed.value("error").toString()));
+        QCOMPARE(closing.count(), 1);
+        QCOMPARE(closing.first().at(0).toString(), paneA);
+        // With its tab: the changes pane following it goes too.
+        QCOMPARE(closing.first().at(1).toBool(), true);
+
+        // A plain close (cortland-ctl pane close) of a pane not alone in its
+        // tab takes only that pane.
+        TerminalView other;
+        other.setPaneId("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+        other.setTabId("11111111-1111-1111-1111-111111111111");
+        automation.registerPane(&other);
+        const QJsonObject plain = sendReq({{"action", "pane_close"}, {"pane_id", paneA}});
+        QVERIFY2(plain.value("ok").toBool(), qPrintable(plain.value("error").toString()));
+        QCOMPARE(closing.count(), 2);
+        QCOMPARE(closing.last().at(0).toString(), paneA);
+        QCOMPARE(closing.last().at(1).toBool(), false);
+    }
+
+    // The queue panel's controls take their own tap: one under another
+    // (a dot on a track's line, the drawer's X over + Add) never also acts.
+    void queueDrawerCloseDoesNotAddItem() {
+        QueueHarness h(400);
+        QVERIFY2(h.view, qPrintable(h.window.errors().isEmpty() ? QString() : h.window.errors().first().toString()));
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QVERIFY(h.view->property("narrow").toBool());
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* close = h.find("queueDrawerClose");
+        QQuickItem* add = h.find("queueNarrowAdd");
+        QVERIFY(close && add);
+        QTRY_COMPARE(close->window(), &h.window);
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        // The X sits over + Add, so the tap would reach both.
+        const QPointF c = close->mapToScene(QPointF(close->width() / 2, close->height() / 2));
+        QVERIFY(add->contains(add->mapFromScene(c)));
+        FakeQueueModel::s_actions.clear();
+        // The drawer's blank space over + Add (beside the X) doesn't add either.
+        const QPointF beside = add->mapToScene(QPointF(4, add->height() / 2));
+        QVERIFY(!close->contains(close->mapFromScene(beside)));
+        QTest::mouseClick(&h.window, Qt::LeftButton, {}, beside.toPoint());
+        QTest::qWait(50);
+        QVERIFY(h.view->property("drawerOpen").toBool());
+        QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
+        h.tap(close);
+        QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+        QTest::qWait(50);
+        QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
+    }
+
+    // Preferences > Agents > Work queue: the checkbox shows [queue] enabled
+    // and writes it; an edit to the file by hand shows in it too.
+    void preferencesQueueCheckboxWritesQueueEnabled() {
+        static const bool registered = [] {
+            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
+            return true;
+        }();
+        Q_UNUSED(registered);
+        // The stubs leave most of the dialog's bindings undefined; that noise
+        // isn't what this test is about.
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            if (!msg.contains(QLatin1String("PreferencesDialog.qml"))) previous(t, ctx, msg);
+        });
+        const auto restore = qScopeGuard([] { qInstallMessageHandler(previous); });
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        Config config(path);
+        QVERIFY(!config.queueEnabled());
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap stub;
+        stub.insert("userDelegateAgents", QStringList());
+        stub.insert("lastError", QString());
+        stub.insert("ignored", QVariantList());
+        stub.insert("ignoredError", QString());
+        QQuickView window;
+        for (const char* name : {"agentInstaller", "integrations", "riskCenter", "desktop", "automation",
+                                 "daemonControl", "remoteHelper", "approvals"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        const QUrl url("qrc:/PreferencesHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { width: 900; height: 700\n"
+                   "  PreferencesDialog { objectName: \"prefs\"; page: 3 } }",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(900, 700);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QObject* prefs = root->findChild<QObject*>("prefs");
+        QVERIFY(prefs);
+        QMetaObject::invokeMethod(prefs, "open");
+        QObject* check = nullptr;
+        QTRY_VERIFY((check = prefs->findChild<QObject*>("queueEnabledCheck")) != nullptr);
+        QCOMPARE(check->property("text").toString(),
+                 QString("Run queued specs as agent tasks, checked and reviewed by another model"));
+        QVERIFY(!check->property("checked").toBool());
+
+        // Checking it writes [queue] enabled = true, and the config reloads.
+        check->setProperty("checked", true);
+        QMetaObject::invokeMethod(check, "toggled");
+        QTRY_VERIFY(config.queueEnabled());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(f.readAll());
+        QVERIFY2(QRegularExpression("\\[queue\\][^\\[]*\\benabled = true").match(text).hasMatch(), qPrintable(text));
+
+        // Unchecking writes false.
+        check->setProperty("checked", false);
+        QMetaObject::invokeMethod(check, "toggled");
+        QTRY_VERIFY(!config.queueEnabled());
+
+        // An edit made elsewhere shows in the box.
+        QVERIFY(config.setBool("queue", "enabled", true));
+        QTRY_VERIFY(check->property("checked").toBool());
+    }
+
+    void queueCompactTrackDotOpensItsPhase() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* dot = nullptr;
+        QTRY_VERIFY((dot = h.find("queueTrackDot:q1")) && dot->isVisible() && dot->width() > 0);
+        h.tap(dot);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q1"));
+        QTest::qWait(50);
+        QCOMPARE(h.view->property("selected").toString(), QString("q1"));
+        // The line around the dots still opens its running phase.
+        QQuickItem* title = h.find("queueTrackTitle:s");
+        QVERIFY(title);
+        QMetaObject::invokeMethod(h.view, "closeDrawer");
+        QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+        h.tap(title);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q3"));
+    }
+
+    // A drag on a compact line that starts on a dot still moves the line:
+    // the line's DragHandler takes over from the dot's tap.
+    void queueCompactTrackDragFromDotReorders() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* dot = nullptr;
+        QTRY_VERIFY((dot = h.find("queueTrackDot:q1")) && dot->isVisible() && dot->width() > 0);
+        QQuickItem* other = h.find("queueTrackTitle:t");
+        QVERIFY(other);
+        const QPoint from = dot->mapToScene(QPointF(dot->width() / 2, dot->height() / 2)).toPoint();
+        const int toY = int(other->mapToScene(QPointF(0, other->height())).y()) + 20;
+        QTest::mousePress(&h.window, Qt::LeftButton, {}, from);
+        for (int y = from.y() + 4; y <= toY; y += 4) QTest::mouseMove(&h.window, QPoint(from.x(), y), 5);
+        QTest::mouseRelease(&h.window, Qt::LeftButton, {}, QPoint(from.x(), toY));
+        QTRY_COMPARE(FakeQueueModel::s_order, QStringList({"q4", "q1", "q2", "q3"}));
+        QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // A fix tick on a compact track hangs below the phase it fixes (it runs
+    // where it sits in the stack, not next), opens the fix, and says whose
+    // fix it is and its state.
+    void queueCompactTrackFixTick() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        QQuickItem *fix = nullptr, *q1 = nullptr, *q2 = nullptr;
+        QTRY_VERIFY((fix = h.find("queueTrackFix:f1")) && fix->isVisible() && fix->width() > 0);
+        q1 = h.find("queueTrackDot:q1");
+        q2 = h.find("queueTrackDot:q2");
+        QVERIFY(q1 && q2);
+        const QRectF f = fix->mapRectToScene(QRectF(0, 0, fix->width(), fix->height()));
+        const QRectF d1 = q1->mapRectToScene(QRectF(0, 0, q1->width(), q1->height()));
+        const QRectF d2 = q2->mapRectToScene(QRectF(0, 0, q2->width(), q2->height()));
+        // Below the line, under phase 1, not a stop between phases 1 and 2.
+        QVERIFY2(f.center().y() > d1.bottom() - 2, qPrintable(QString("%1 %2").arg(f.center().y()).arg(d1.bottom())));
+        QVERIFY(f.left() >= d1.left() && f.right() <= d2.right());
+        QCOMPARE(h.tooltipOf(fix), QString("Fix for phase 1 · draft\nTitle f1"));
+        h.tap(fix);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("f1"));
+        QTest::qWait(50);
+        QCOMPARE(h.view->property("selected").toString(), QString("f1"));
+    }
+
+    // A track's count counts its fix ticks too, as they show as dots; its
+    // tooltip (and the wide track's line) says which are phases and fixes.
+    void queueTrackCountIncludesFixes() {
+        {
+            QueueHarness h(400);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(stackedQueueView());
+            QQuickItem* count = nullptr;
+            QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
+            QCOMPARE(count->property("text").toString(), QString("1/5"));
+            QCOMPARE(h.tooltipOf(count), QString("1 of 4 phases done · 1 fix, open"));
+            QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0/1"));
+        }
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        QQuickItem* count = nullptr;
+        QTRY_VERIFY((count = h.find("queueTrackCount:s")) && count->isVisible());
+        QCOMPARE(count->property("text").toString(), QString("1 of 4 phases done · 1 fix, open"));
+        QCOMPARE(h.find("queueTrackCount:t")->property("text").toString(), QString("0 of 1 phase done"));
+    }
+
+    // A compact track's chevron shows each phase, its fixes under it, and
+    // hides them again; it doesn't open a phase, and a row does.
+    void queueCompactTrackExpands() {
+        QueueHarness h(400);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        QQuickItem *chevron = nullptr, *phases = nullptr;
+        QTRY_VERIFY((chevron = h.find("queueTrackExpand:s")) && chevron->isVisible() && chevron->width() > 0);
+        phases = h.find("queueTrackPhases:s");
+        QVERIFY(phases && !phases->isVisible());
+        QCOMPARE(h.tooltipOf(chevron), QString("Expand: each phase and fix"));
+        h.tap(chevron);
+        QTRY_VERIFY(phases->isVisible() && phases->height() > 0);
+        QTest::qWait(50);
+        QCOMPARE(h.view->property("selected").toString(), QString());
+        auto top = [&](const char* name) {
+            QQuickItem* r = h.find(name);
+            return r && r->isVisible() ? r->mapToScene(QPointF(0, 0)).y() : -1.0;
+        };
+        const qreal r1 = top("queueTrackRow:q1"), rf = top("queueTrackRow:f1"), r2 = top("queueTrackRow:q2"),
+                    r3 = top("queueTrackRow:q3"), r4 = top("queueTrackRow:q4");
+        QVERIFY(r1 >= 0 && r1 < rf && rf < r2 && r2 < r3 && r3 < r4);
+        // The other track below moved down to make room.
+        QVERIFY(h.find("queueTrackTitle:t")->mapToScene(QPointF(0, 0)).y() > r4);
+        h.tap(h.find("queueTrackRow:q3"));
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("q3"));
+        QMetaObject::invokeMethod(h.view, "closeDrawer");
+        QTRY_VERIFY(!h.find("queueDrawer")->isVisible());
+        h.tap(chevron);
+        QTRY_VERIFY(!phases->isVisible());
+        QCOMPARE(h.view->property("selected").toString(), QString());
+    }
+
+    // Mark ready from the tracks list: a track's button marks its stack
+    // ready (every draft on it), a draft's its own item; neither opens it,
+    // and Start runner stays apart. A track without drafts has none.
+    void queueMarkReadyFromTracks() {
+        auto lastRequest = [] { return FakeQueueModel::s_requests.isEmpty() ? QVariantMap() : FakeQueueModel::s_requests.last().toMap(); };
+        auto ready = [](const QString& id) { return QVariantMap{{"action", "queue_ready"}, {"id", id}}; };
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.resize(width, 1000);  // the wide loose row on screen too
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(stackedQueueView());
+            QQuickItem* track = nullptr;
+            QTRY_VERIFY((track = h.find("queueTrackReady:s")) && track->isVisible() && track->width() > 0);
+            QVERIFY(!h.find("queueTrackReady:t")->isVisible());
+            FakeQueueModel::s_requests.clear();
+            h.tap(track);
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QCOMPARE(lastRequest(), ready("s"));
+            if (width < 620) {
+                h.tap(h.find("queueTrackExpand:s"));
+                QTest::qWait(100);  // the rows laid out before a tap aims at one
+            }
+            QQuickItem* q3 = nullptr;
+            QTRY_VERIFY((q3 = h.find("queueReady:q3")) && q3->isVisible() && q3->width() > 0);
+            for (const char* notDraft : {"queueReady:q1", "queueReady:q2", "queueReady:q5"})
+                QVERIFY2(!h.find(notDraft) || !h.find(notDraft)->isVisible(), notDraft);
+            h.tap(q3);
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
+            QCOMPARE(lastRequest(), ready("q3"));
+            // A fix's own, and a loose draft's.
+            for (const char* id : {"f1", "q9"}) {
+                QQuickItem* b = nullptr;
+                QTRY_VERIFY2((b = h.find(QString("queueReady:") + id)) && b->isVisible() && b->width() > 0, id);
+                const int before = FakeQueueModel::s_requests.size();
+                h.tap(b);
+                QTRY_COMPARE(FakeQueueModel::s_requests.size(), before + 1);
+                QCOMPARE(lastRequest(), ready(id));
+            }
+            QTest::qWait(50);
+            QCOMPARE(h.view->property("selected").toString(), QString());
+            QVERIFY(!FakeQueueModel::s_actions.contains("queue_start"));
+        }
+    }
+
+    // Accept & start next, on a stack whose next phase is a draft: Accept,
+    // then Mark ready on that phase, from the review box and the drawer;
+    // not offered when the next phase isn't a draft, or off a stack.
+    void queueAcceptAndStartNext() {
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        h.setView(stackedQueueView());
+        FakeQueueModel::s_requestOk = true;
+        const QVariantList want{QVariantMap{{"action", "queue_accept"}, {"id", "q2"}},
+                                QVariantMap{{"action", "queue_ready"}, {"id", "q3"}}};
+        QTRY_VERIFY(h.find("queueNeedsCard:q2"));
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q2"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QQuickItem* next = h.find("queueReviewAcceptNext");
+        QTRY_VERIFY(next && next->isVisible() && next->width() > 0);
+        QVERIFY(h.find("queueReviewAccept")->isVisible());  // plain Accept stays
+        QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+        FakeQueueModel::s_requests.clear();
+        h.tap(next);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 2);
+        QCOMPARE(FakeQueueModel::s_requests, want);
+        QTRY_VERIFY(!h.view->property("reviewOpen").toBool());
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q2"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* drawerNext = h.find("queueDrawerAcceptNext");
+        QTRY_VERIFY(drawerNext && drawerNext->isVisible());
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(drawerNext, "clicked");
+        QCOMPARE(FakeQueueModel::s_requests, want);
+
+        // The next phase is ready already: plain Accept only.
+        h.setView(stackedQueueView("ready"));
+        QTRY_VERIFY(!drawerNext->isVisible());
+        QVERIFY(h.find("queueDrawerAccept")->isVisible());
+        QVERIFY(h.view->property("selected").toString() == "q2");
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q2"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        QVERIFY(!h.find("queueReviewAcceptNext")->isVisible());
+        // The last phase has no next; a loose item no stack.
+        QVariant got;
+        h.setView(stackedQueueView());
+        QMetaObject::invokeMethod(h.view, "nextDraftAfter", Q_RETURN_ARG(QVariant, got), Q_ARG(QVariant, "q2"));
+        QCOMPARE(got.toMap().value("id").toString(), QString("q3"));
+        QMetaObject::invokeMethod(h.view, "nextDraftAfter", Q_RETURN_ARG(QVariant, got), Q_ARG(QVariant, "q4"));
+        QVERIFY(got.isNull());
+        QMetaObject::invokeMethod(h.view, "nextDraftAfter", Q_RETURN_ARG(QVariant, got), Q_ARG(QVariant, "q9"));
+        QVERIFY(got.isNull());
+    }
+
+    // The drawer renders an item's spec and report as Markdown: no raw
+    // `##`, `**` or backticks, in the sidebar and in a pane; and a link opens
+    // a repository file in the editor, a web link outside.
+    void queueDrawerRendersMarkdown() {
+        QTemporaryDir repo;
+        QVERIFY(repo.isValid());
+        QDir(repo.path()).mkpath("src");
+        write(repo.path() + "/src/thing.cpp", "int x;\n");
+        const QString spec = "## Goal\n\nMake **this** work with `code`.\n\n"
+                             "- one\n- two\n\n1. first\n2. second\n\n"
+                             "```\nmake test\n```\n\nSee [the file](src/thing.cpp) and [docs](https://example.com).\n";
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QCOMPARE(h.view->property("narrow").toBool(), width < 620);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"spec", spec}, {"file", repo.path() + "/q3.md"},
+                                                     {"report", "# Done\n\n* **Built** it; ran `make`."}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            for (const char* name : {"queueSpec", "queueReport"}) {
+                QQuickItem* md = h.find(name);
+                QVERIFY2(md, name);
+                QString shown;
+                QTRY_VERIFY((shown = md->property("edit").value<QQuickItem*>()->property("textDocument")
+                                         .value<QQuickTextDocument*>()->textDocument()->toPlainText()).length() > 0);
+                QVERIFY2(!shown.contains("##") && !shown.contains("**") && !shown.contains('`') && !shown.startsWith("# "),
+                         qPrintable(shown));
+                QTRY_VERIFY2(md->height() > 0 && md->isVisible(), qPrintable(QString("%1 h=%2 vis=%3 w=%4").arg(name).arg(md->height()).arg(md->isVisible()).arg(md->width())));
+            }
+            QQuickItem* specItem = h.find("queueSpec");
+            QTextDocument* doc = specItem->property("edit").value<QQuickItem*>()->property("textDocument")
+                                     .value<QQuickTextDocument*>()->textDocument();
+            QVERIFY(doc->toPlainText().contains("Goal"));
+            QVERIFY(doc->toPlainText().contains("make test"));
+            // A heading, a list, bold text and a code block survive as structure.
+            int headings = 0, listed = 0;
+            bool bold = false;
+            for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+                if (b.blockFormat().headingLevel() > 0) ++headings;
+                if (b.textList()) ++listed;
+                for (auto it = b.begin(); !it.atEnd(); ++it)
+                    if (it.fragment().text() == "this" && it.fragment().charFormat().fontWeight() >= QFont::Bold) bold = true;
+            }
+            QCOMPARE(headings, 1);
+            QCOMPARE(listed, 4);
+            QVERIFY(bold);
+
+            // Links: a relative path opens in the editor, a web link outside.
+            QSignalSpy opened(h.view, SIGNAL(openFile(QString)));
+            QVariant routed;
+            QMetaObject::invokeMethod(specItem, "route", Q_RETURN_ARG(QVariant, routed), Q_ARG(QVariant, "src/thing.cpp"));
+            QCOMPARE(routed.toMap().value("kind").toString(), QString("file"));
+            QMetaObject::invokeMethod(specItem, "route", Q_RETURN_ARG(QVariant, routed), Q_ARG(QVariant, "https://example.com"));
+            QCOMPARE(routed.toMap().value("kind").toString(), QString("url"));
+            QMetaObject::invokeMethod(specItem, "route", Q_RETURN_ARG(QVariant, routed), Q_ARG(QVariant, "nope/missing.md"));
+            QCOMPARE(routed.toMap().value("kind").toString(), QString("none"));
+            QMetaObject::invokeMethod(specItem, "follow", Q_ARG(QVariant, "src/thing.cpp"));
+            QCOMPARE(opened.count(), 1);
+            QCOMPARE(opened.first().first().toString(), QFileInfo(repo.path() + "/src/thing.cpp").absoluteFilePath());
+            // Clicking the link in the rendered text does the same.
+            QQuickItem* edit = specItem->property("edit").value<QQuickItem*>();
+            QTextCursor find = doc->find("the file");
+            QVERIFY(!find.isNull());
+            QRectF r;
+            QMetaObject::invokeMethod(edit, "positionToRectangle", Q_RETURN_ARG(QRectF, r),
+                                      Q_ARG(int, find.selectionStart() + 2));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            const QPointF at = edit->mapToScene(QPointF(r.x() + 1, r.y() + r.height() / 2));
+            QVERIFY(at.y() > 0 && at.y() < h.window.height());
+            QTest::mouseClick(&h.window, Qt::LeftButton, {}, at.toPoint());
+            QTRY_COMPARE(opened.count(), 2);
+        }
+    }
+
+    // A blocked item's question is shown whole in the drawer, rendered (no
+    // raw markdown, every numbered point, past the reason's 500 characters),
+    // and the answer box below it is still reachable: Answer scrolls to it.
+    void queueDrawerShowsTheWholeQuestion() {
+        QString question = "I need a decision before I go on:\n\n";
+        for (int i = 1; i <= 12; ++i)
+            question += QString("%1. **Point %1**: should `thing%1` keep its old behaviour, or move to the new "
+                                "one the spec describes in its second section, with the migration?\n")
+                            .arg(i);
+        question += "\nWhich do you want for each?";
+        QVERIFY(question.size() > 600);
+        const QString reason = question.left(480) + QChar(0x2026);
+        FakeQueueModel::s_loose = {QVariantMap{{"id", "q9"}, {"title", "ask me"}, {"state", "blocked"},
+                                               {"status", "blocked"}, {"role", "blocked"}, {"dot", "filled"}, {"reason", reason},
+                                               {"blocked_kind", "question"}, {"pane", "p9"}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.requestActivate();
+            QVERIFY(QTest::qWaitForWindowActive(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q9"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q9"}, {"state", "blocked"}, {"reason", reason},
+                                                     {"blocked_kind", "question"}, {"question", question},
+                                                     {"spec", "## Goal\n\nA long spec.\n" + QString("More.\n\n").repeated(40)}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QQuickItem* md = h.find("queueQuestion");
+            QVERIFY(md);
+            QTRY_VERIFY(md->isVisible() && md->height() > 0);
+            QString shown;
+            QTRY_VERIFY((shown = md->property("edit").value<QQuickItem*>()->property("textDocument")
+                                     .value<QQuickTextDocument*>()->textDocument()->toPlainText()).contains("Which do you want"));
+            for (int i = 1; i <= 12; ++i) QVERIFY2(shown.contains(QString("Point %1").arg(i)), qPrintable(shown));
+            QVERIFY2(!shown.contains("**") && !shown.contains('`'), qPrintable(shown));
+            QVERIFY(!shown.contains(QChar(0x2026)));
+
+            // Answer (the needs-you card's tap) focuses the box and scrolls it,
+            // and Send answer, into the drawer's view.
+            QQuickItem* drawer = h.find("queueDrawer");
+            QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
+            QMetaObject::invokeMethod(drawer, "focusAnswer");
+            QQuickItem* answer = h.find("queueAnswer");
+            QVERIFY(answer && answer->isVisible());
+            QTRY_VERIFY(answer->property("textArea").value<QQuickItem*>()->hasActiveFocus());
+            QTRY_VERIFY2([&] {
+                const QRectF r = answer->mapRectToItem(drawer, QRectF(0, 0, answer->width(), answer->height()));
+                return r.top() >= 0 && r.bottom() <= drawer->height();
+            }(), "the answer box is out of the drawer's view");
+        }
+    }
+
+    // The lead (docs/queue.md, "The lead"): the drawer shows what the lead
+    // answered ("Answered by lead: …"), and Overrule sends your correction to
+    // the worker (queue_overrule); a question the lead still has says so, and
+    // one it escalated shows its note above the question.
+    void queueDrawerShowsTheLeadsAnswers() {
+        FakeQueueModel::s_loose = {QVariantMap{{"id", "q5"}, {"title", "phase 2"}, {"state", "running"},
+                                               {"status", "Running"}, {"role", "running"}, {"dot", "filled"},
+                                               {"pane", "p5"}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_requestOk = false; });
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            FakeQueueModel::s_requestOk = true;
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+            h.view->setProperty("detail", QVariantMap{
+                {"id", "q5"}, {"state", "running"}, {"spec", "Phase two."},
+                {"answers", QVariantList{
+                    QVariantMap{{"by", "Cortland"}, {"kind", "fallback"}, {"text", "Not asked the lead: its pane is closed"}},
+                    QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"question", "Merge phase 1 from the card?"},
+                                {"text", "No: the queue never merges; your branch stacks on phase 1's."}}}}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QQuickItem* drawer = h.find("queueDrawer");
+            QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
+            QTRY_VERIFY(h.find("queueLeadAnswers") && h.find("queueLeadAnswers")->isVisible());
+            QQuickItem* shown = nullptr;
+            QTRY_VERIFY((shown = h.find("queueLeadAnswer")));
+            QCOMPARE(shown->property("text").toString(),
+                     QString("Answered by lead: No: the queue never merges; your branch stacks on phase 1's."));
+            QVERIFY(h.findText("Asked: Merge phase 1 from the card?"));
+            // A fallback isn't an answer: not listed.
+            QVERIFY(!h.findText("Not asked the lead: its pane is closed"));
+
+            QQuickItem* overrule = h.find("queueOverrule");
+            QVERIFY(overrule && overrule->isVisible());
+            QMetaObject::invokeMethod(overrule, "clicked");
+            QQuickItem* text = h.find("queueOverruleText");
+            QTRY_VERIFY(text && text->isVisible());
+            text->setProperty("text", "Merge it yourself first, then rebase.");
+            FakeQueueModel::s_requests.clear();
+            QMetaObject::invokeMethod(h.find("queueSendOverrule"), "clicked");
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QCOMPARE(FakeQueueModel::s_requests.first(),
+                     QVariant(QVariantMap{{"action", "queue_overrule"}, {"id", "q5"},
+                                          {"text", "Merge it yourself first, then rebase."}}));
+            QTRY_VERIFY(!text->isVisible());
+
+        }
+    }
+
+    // Overrule shows only while the worker works on the lead's answer
+    // (running) or waits again (blocked): in review, Send back carries a
+    // correction, and once it's done there's no one to tell.
+    void queueOverruleOnlyWhileItWorks() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        const QVariantList answers{QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"question", "Merge?"},
+                                               {"text", "No: stack on phase 1."}}};
+        for (const char* state : {"running", "blocked", "review", "done"}) {
+            FakeQueueModel::s_loose = {QVariantMap{{"id", "q5"}, {"title", "phase 2"}, {"state", state},
+                                                   {"status", state}, {"role", state}, {"dot", "filled"},
+                                                   {"pane", "p5"}}};
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q5"}, {"state", state}, {"spec", "x"}, {"answers", answers}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_VERIFY(h.find("queueLeadAnswer"));
+            const bool want = QByteArray(state) == "running" || QByteArray(state) == "blocked";
+            QQuickItem* overrule = h.find("queueOverrule");
+            QVERIFY(overrule);
+            if (want) QTRY_VERIFY2(overrule->isVisible(), state);
+            QTest::qWait(100);
+            QVERIFY2(overrule->isVisible() == want, state);
+        }
+    }
+
+    // What an item's own front matter changes about how it runs (its
+    // sandbox off or widened, its reviewer, its review mode) shows in the
+    // drawer, so Mark ready isn't blind to it; nothing shows for the defaults.
+    void queueDrawerShowsWhatTheItemChanges() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        FakeQueueModel::s_loose = {
+            QVariantMap{{"id", "qw1"}, {"title", "plain"}, {"state", "draft"}, {"status", "draft"}, {"role", "draft"},
+                        {"dot", "empty"}},
+            QVariantMap{{"id", "qw2"}, {"title", "widened"}, {"state", "draft"}, {"status", "draft"}, {"role", "draft"},
+                        {"dot", "empty"}, {"sandbox_allow", QVariantList{"/srv/data", "/opt/x"}},
+                        {"review_by", "claude --model sonnet"}, {"review", "accept"}},
+            QVariantMap{{"id", "qw3"}, {"title", "unsandboxed"}, {"state", "draft"}, {"status", "draft"}, {"role", "draft"},
+                        {"dot", "empty"}, {"sandbox", false}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        auto shown = [&](const char* name) { return h.find(name) && h.find(name)->isVisible(); };
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qw1"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(!shown("queueDrawerSandbox") && !shown("queueDrawerReviewBy") && !shown("queueDrawerReviewMode"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qw2"));
+        QTRY_VERIFY(shown("queueDrawerSandbox"));
+        QVERIFY(shown("queueDrawerReviewBy") && shown("queueDrawerReviewMode"));
+        QVERIFY(h.findText("on, and it may write: /srv/data, /opt/x"));
+        QVERIFY(h.findText("claude --model sonnet"));
+        QVERIFY(h.findText("accept"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qw3"));
+        QTRY_VERIFY(h.findText("off: it runs unsandboxed"));
+        QVERIFY(shown("queueDrawerSandbox"));
+        QVERIFY(!shown("queueDrawerReviewBy"));
+    }
+
+    // An action's reply that comes once you've moved to another item acts
+    // on the item it went for only: it doesn't close the other's drawer or
+    // empty the other's text box.
+    void queueRepliesKeepToTheirItem() {
+        auto item = [](const char* id, const char* state) {
+            return QVariantMap{{"id", id}, {"title", QString("item %1").arg(id)}, {"state", state}, {"status", state},
+                               {"role", state}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                               {"checks", "pass"}, {"pane", QString("p-%1").arg(id)}};
+        };
+        FakeQueueModel::s_loose = {item("q8", "review"), item("q9", "review"), item("q5", "running"),
+                                   item("q6", "running")};
+        FakeQueueModel::s_needs = {item("q8", "review"), item("q9", "review")};
+        auto reset = qScopeGuard([] {
+            FakeQueueModel::s_loose.clear();
+            FakeQueueModel::s_needs.clear();
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::s_defer = false;
+            FakeQueueModel::s_pending.clear();
+        });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_defer = true;
+
+        // Accept and Send back in the review box, then on to q9 before the reply.
+        for (const char* button : {"queueReviewAccept", "queueReviewSendBack"}) {
+            QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+            h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"state", "review"}, {"spec", "x"}});
+            QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+            QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+            QQuickItem* fb = nullptr;
+            for (QObject* o : h.find("queueReviewBox")->findChildren<QObject*>())
+                if (o->property("placeholderText").toString().startsWith("Feedback for the worker")) fb = qobject_cast<QQuickItem*>(o);
+            QVERIFY(fb);
+            fb->setProperty("text", "Add the empty case.");
+            FakeQueueModel::s_requests.clear();
+            QMetaObject::invokeMethod(h.find(button), "clicked");
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q9"));
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            FakeQueueModel::flush();
+            QTest::qWait(50);
+            QVERIFY2(h.view->property("drawerOpen").toBool(), button);
+            QCOMPARE(h.view->property("selected").toString(), QString("q9"));
+            h.view->setProperty("selected", QString());
+        }
+
+        // The overrule's correction box: q6's text stays when q5's reply comes.
+        const QVariantList answers{QVariantMap{{"by", "lead"}, {"kind", "answer"}, {"question", "Merge?"},
+                                               {"text", "No."}}};
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q5"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q5"}, {"state", "running"}, {"spec", "x"}, {"answers", answers}});
+        QTRY_VERIFY(h.find("queueOverrule") && h.find("queueOverrule")->isVisible());
+        QMetaObject::invokeMethod(h.find("queueOverrule"), "clicked");
+        QQuickItem* text = h.find("queueOverruleText");
+        QTRY_VERIFY(text && text->isVisible());
+        text->setProperty("text", "For q5.");
+        FakeQueueModel::s_requests.clear();
+        QMetaObject::invokeMethod(h.find("queueSendOverrule"), "clicked");
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q6"}, {"state", "running"}, {"spec", "x"}, {"answers", answers}});
+        QTRY_VERIFY(h.find("queueOverrule") && h.find("queueOverrule")->isVisible());
+        QMetaObject::invokeMethod(h.find("queueOverrule"), "clicked");
+        QTRY_VERIFY(text->isVisible());
+        text->setProperty("text", "For q6.");
+        FakeQueueModel::flush();
+        QTest::qWait(50);
+        QCOMPARE(text->property("text").toString(), QString("For q6."));
+        QVERIFY(h.find("queueDrawer")->property("overruling").toBool());
+    }
+
+    // A question the stack's lead has: the drawer says so; once it's yours,
+    // the lead's note (its escalation) shows above the question.
+    void queueDrawerAskedTheLead() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        const QVariantMap blocked{{"id", "q6"}, {"title", "phase 3"}, {"state", "blocked"}, {"role", "blocked"},
+                                  {"dot", "halo"}, {"reason", "Which way?"}, {"blocked_kind", "question"}, {"pane", "p6"}};
+        QVariantMap asked = blocked;
+        asked["status"] = "Blocked · asked the lead";
+        asked["lead_asked"] = "2026-12-10T10:00:00Z";
+        QVariantMap escalated = blocked;
+        escalated["status"] = "Blocked · asks you";
+        escalated["lead_note"] = "The lead escalated: a product choice";
+        for (const QVariantMap& item : {asked, escalated}) {
+            FakeQueueModel::s_loose = {item};
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q6"}, {"state", "blocked"}, {"blocked_kind", "question"},
+                                                     {"question", "Which way?"}, {"spec", "Phase three."}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QQuickItem* heading = nullptr;
+            QTRY_VERIFY((heading = h.find("queueBlockedHeading")) && heading->isVisible());
+            QQuickItem* note = h.find("queueLeadNote");
+            QVERIFY(note);
+            if (item.contains("lead_asked")) {
+                QCOMPARE(heading->property("text").toString(), QString("The worker asks · asked the lead"));
+                QVERIFY(!note->isVisible());
+            } else {
+                QCOMPARE(heading->property("text").toString(), QString("The worker asks"));
+                QTRY_VERIFY(note->isVisible());
+                QCOMPARE(note->property("text").toString(), QString("The lead escalated: a product choice"));
+            }
+            // You can still answer it yourself.
+            QVERIFY(h.find("queueAnswer")->isVisible());
+        }
+    }
+
+    // Text that acts on a tap: "Set up checks →" sets up checks, and a
+    // Needs you card's title opens its item (a blocked one the drawer, a
+    // review one the review box), each on its own, not through a handler
+    // on the whole card.
+    void queueTextTapsAct() {
+        FakeQueueModel::s_hasChecks = false;
+        FakeQueueModel::s_needs = {
+            QVariantMap{{"id", "q7"}, {"title", "Blocked one"}, {"state", "blocked"}, {"status", "blocked"},
+                        {"role", "blocked"}, {"dot", "filled"}, {"kind", "Blocked"}, {"where", "loose"},
+                        {"reason", "Which way?"}, {"blocked_kind", "question"}, {"pane", "p7"}},
+            QVariantMap{{"id", "q8"}, {"title", "Review one"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                        {"checks", "pass"}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_hasChecks = true; FakeQueueModel::s_needs.clear(); });
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            // Each tap on its own, so a failure names every one that didn't act.
+            QStringList failed;
+            QQuickItem* setUp = nullptr;
+            QTRY_VERIFY((setUp = h.findText(QString("Set up checks ") + QChar(0x2192))) && setUp->width() > 0);
+            h.tap(setUp);
+            if (!QTest::qWaitFor([] { return FakeQueueModel::s_checksFileCalls == 1; }, 1000))
+                failed << "Set up checks";
+
+            QQuickItem* blocked = h.findText("Blocked one");
+            QVERIFY(blocked);
+            h.tap(blocked);
+            if (!QTest::qWaitFor([&] { return h.view->property("selected").toString() == "q7"
+                                              && h.view->property("drawerOpen").toBool(); }, 1000))
+                failed << "a blocked card's title";
+            QMetaObject::invokeMethod(h.view, "closeDrawer");
+            QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+            // Gone, not fading out over the next card.
+            QQuickItem* drawer = h.find("queueDrawer");
+            QTRY_VERIFY(!drawer || !drawer->isVisible());
+
+            QQuickItem* review = h.findText("Review one");
+            QVERIFY(review);
+            // Laid out again across the whole width (the drawer's gone).
+            QTRY_VERIFY(review->mapToScene(QPointF(review->width(), 0)).x() <= h.window.width());
+            h.tap(review);
+            if (!QTest::qWaitFor([&] { return h.view->property("selected").toString() == "q8"
+                                              && h.view->property("reviewOpen").toBool(); }, 1000))
+                failed << "a review card's title";
+            QVERIFY2(failed.isEmpty(), qPrintable(QString("width %1, no effect: %2").arg(width).arg(failed.join(", "))));
+        }
+    }
+
+    // A Needs you review card opens the compact review box, not the drawer:
+    // the title, the checks' result, what it's done when (the spec's own
+    // section), the report in a line, and Accept, Send back and View diff,
+    // which send what the drawer's do. Full details opens the drawer, which
+    // shows Done when for an item in review.
+    void queueReviewCardOpensTheReviewBox() {
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
+                                 {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"meta", "Checks pass"}, {"checks", "pass"}, {"worktree", "/tmp/wt-q8"},
+                                 {"base", "main"}, {"pane", "p8"}};
+        FakeQueueModel::s_loose = {review};
+        FakeQueueModel::s_needs = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        const QString spec = "## Goal\n\nA box.\n\n## How to tell it's done\n\n- the **box** opens\n- it has Accept\n\n"
+                             "## Notes\n\nNot this.\n";
+        const QVariantMap detail{
+            {"id", "q8"}, {"state", "review"}, {"spec", spec}, {"checks", "pass"},
+            {"report", "# Report\n\n**Built** the review box, with `tests`. Then more words that aren't the summary.\n"},
+            {"checks_results", QVariantList{QVariantMap{{"name", "build"}, {"state", "passed"}, {"output_tail", "built ok"}}}}};
+        auto plain = [](QQuickItem* md) {
+            return md->property("edit").value<QQuickItem*>()->property("textDocument")
+                .value<QQuickTextDocument*>()->textDocument()->toPlainText();
+        };
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.requestActivate();
+            QVERIFY(QTest::qWaitForWindowActive(&h.window));
+            QQuickItem* card = nullptr;
+            QTRY_VERIFY((card = h.find("queueNeedsCard:q8")) && card->isVisible() && card->width() > 0);
+            // The card's own space (above its first line), not a button.
+            QTest::mouseClick(&h.window, Qt::LeftButton, {}, card->mapToScene(QPointF(card->width() / 2, 5)).toPoint());
+            QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+            QCOMPARE(h.view->property("selected").toString(), QString("q8"));
+            QVERIFY(!h.view->property("drawerOpen").toBool());
+            QQuickItem* box = h.find("queueReviewBox");
+            QTRY_COMPARE(box->property("opacity").toReal(), 1.0);
+            QVERIFY(!h.find("queueDrawer")->isVisible());
+            h.view->setProperty("detail", detail);
+
+            QCOMPARE(h.find("queueReviewTitle")->property("text").toString(), QString("Make the box"));
+            QCOMPARE(h.find("queueReviewChecks")->property("text").toString(), QString("All checks pass."));
+            QString done;
+            QTRY_VERIFY((done = plain(h.find("queueReviewDoneWhen"))).contains("box opens"));
+            QVERIFY2(done.contains("it has Accept") && !done.contains("Not this") && !done.contains("A box.")
+                     && !done.contains("**"), qPrintable(done));
+            QCOMPARE(h.find("queueReviewSummary")->property("text").toString(), QString("Built the review box, with tests."));
+            for (const char* name : {"queueReviewAccept", "queueReviewSendBack", "queueReviewDiff", "queueReviewFullDetails",
+                                     "queueReviewFeedback"}) {
+                QQuickItem* b = h.find(name);
+                QVERIFY2(b && b->isVisible() && b->width() > 0, name);
+                const QRectF r = b->mapRectToItem(box, QRectF(0, 0, b->width(), b->height()));
+                QVERIFY2(r.left() >= 0 && r.right() <= box->width() && r.top() >= 0 && r.bottom() <= box->height(), name);
+            }
+            // Check output lists each check with what it printed.
+            QQuickItem* list = h.find("queueReviewCheckList");
+            QVERIFY(!list->isVisible());
+            h.tap(h.find("queueReviewCheckOutput"));
+            QTRY_VERIFY(list->isVisible() && list->height() > 0);
+
+            // Accept, Send back (only with feedback), View diff.
+            FakeQueueModel::s_requests.clear();
+            h.tap(h.find("queueReviewAccept"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            const QVariantMap boxAccept = FakeQueueModel::s_requests.takeFirst().toMap();
+            QCOMPARE(boxAccept.value("action").toString(), QString("queue_accept"));
+            QCOMPARE(boxAccept.value("id").toString(), QString("q8"));
+            h.tap(h.find("queueReviewSendBack"));
+            QTest::qWait(50);
+            QVERIFY(FakeQueueModel::s_requests.isEmpty());
+            QQuickItem* feedback = h.find("queueReviewFeedback");
+            QTRY_VERIFY(feedback->property("textArea").value<QQuickItem*>()->hasActiveFocus());
+            feedback->setProperty("text", "Fix the thing.");
+            h.tap(h.find("queueReviewSendBack"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+            const QVariantMap boxSendBack = FakeQueueModel::s_requests.takeFirst().toMap();
+            QCOMPARE(boxSendBack.value("action").toString(), QString("queue_send_back"));
+            QCOMPARE(boxSendBack.value("id").toString(), QString("q8"));
+            QCOMPARE(boxSendBack.value("text").toString(), QString("Fix the thing."));
+            QSignalSpy diff(h.view, SIGNAL(openDiff(QString, QString)));
+            h.tap(h.find("queueReviewDiff"));
+            QTRY_COMPARE(diff.count(), 1);
+            QCOMPARE(diff.first().at(0).toString(), QString("/tmp/wt-q8"));
+            QCOMPARE(diff.first().at(1).toString(), QString("main"));
+
+            // Full details: the drawer, with Done when beside the report.
+            h.tap(h.find("queueReviewFullDetails"));
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QVERIFY(!h.view->property("reviewOpen").toBool());
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QTRY_VERIFY(!box->isVisible());
+            QQuickItem* drawerDone = h.find("queueDoneWhen");
+            QVERIFY(drawerDone && drawerDone->isVisible());
+            QTRY_VERIFY(plain(drawerDone).contains("box opens"));
+            QQuickItem* report = h.find("queueReport");
+            QVERIFY(drawerDone->mapToScene(QPointF(0, 0)).y() < report->mapToScene(QPointF(0, 0)).y());
+            // The drawer's Accept and Send back send the same requests.
+            FakeQueueModel::s_requests.clear();
+            h.find("queueFeedback")->setProperty("text", "Fix the thing.");
+            QMetaObject::invokeMethod(h.find("queueDrawerAccept"), "clicked");
+            QMetaObject::invokeMethod(h.find("queueDrawerSendBack"), "clicked");
+            QCOMPARE(FakeQueueModel::s_requests.size(), 2);
+            QCOMPARE(FakeQueueModel::s_requests.at(0).toMap(), boxAccept);
+            QCOMPARE(FakeQueueModel::s_requests.at(1).toMap(), boxSendBack);
+
+            // Without a section in the spec: its done_when, or the checks.
+            QVariantMap bare = detail;
+            bare["spec"] = "## Goal\n\nA box.\n";
+            bare["done_when"] = "The box shows the spec's ask.";
+            h.view->setProperty("detail", bare);
+            QTRY_COMPARE(plain(drawerDone).trimmed(), QString("The box shows the spec's ask."));
+            bare.remove("done_when");
+            h.view->setProperty("detail", bare);
+            QTRY_COMPARE(plain(drawerDone).trimmed(), QString("The repository's checks pass."));
+            // Not in review (a running item): no Done when.
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            QTRY_VERIFY(!h.find("queueDrawerDoneWhen")->isVisible());
+
+            // The card's Send back: the box, its feedback box focused.
+            QMetaObject::invokeMethod(h.view, "closeDrawer");
+            QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, true));
+            QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+            QVERIFY(!h.view->property("drawerOpen").toBool());
+            QTRY_VERIFY(h.find("queueReviewFeedback")->property("textArea").value<QQuickItem*>()->hasActiveFocus());
+            // A tap outside closes it.
+            QTest::mouseClick(&h.window, Qt::LeftButton, {}, QPoint(3, h.window.height() - 3));
+            QTRY_VERIFY(!h.view->property("reviewOpen").toBool());
+            QVERIFY(!h.view->property("drawerOpen").toBool());
+        }
+    }
+
+    // The agent review on the review card, the review box and the drawer:
+    // the verdict in a line ("Checks passed · reviewed by agent: …") and its
+    // sign-off or feedback; a send back fills Send back with the reviewer's
+    // whole feedback, once; the drawer lists every verdict; while it runs,
+    // "agent reviewing…".
+    void queueReviewShowsTheAgentVerdict() {
+        const QString feedback = "The empty case isn't handled.\n\nAdd it to `parse()` and a test for it.";
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
+                                 {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"meta", "Checks passed · reviewed by agent: send back"},
+                                 {"signoff", "The empty case isn't handled. Add it to parse() and a test for it."},
+                                 {"checks", "pass"}, {"verdict", "send_back"}, {"verdict_label", "send back"},
+                                 {"verdict_text", "The empty case isn't handled. Add it to parse() and a test for it."},
+                                 {"review_round", 2}, {"worktree", "/tmp/wt-q8"}, {"base", "main"}};
+        FakeQueueModel::s_loose = {review};
+        FakeQueueModel::s_needs = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        const QVariantMap detail{
+            {"id", "q8"}, {"state", "review"}, {"spec", "## Goal\n\nA box.\n"}, {"checks", "pass"},
+            {"reviews", QVariantList{QVariantMap{{"round", 1}, {"verdict", "send_back"}, {"label", "send back"},
+                                                 {"action", "sent_back"}, {"text", "First: no tests."}},
+                                     QVariantMap{{"round", 2}, {"verdict", "send_back"}, {"label", "send back"},
+                                                 {"action", "for_you"}, {"text", feedback},
+                                                 {"review_model", "opus"}}}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* signoff = nullptr;
+        QTRY_VERIFY((signoff = h.find("queueNeedsSignoff:q8")) && signoff->isVisible());
+        QCOMPARE(signoff->property("text").toString(), review.value("signoff").toString());
+        QCOMPARE(h.find("queueNeedsMeta:q8")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
+
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QCOMPARE(h.find("queueReviewVerdict")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
+        QTRY_COMPARE(h.find("queueReviewSignoff")->property("text").toString(), feedback);
+        // Send back is filled with the whole feedback, to edit and send.
+        QQuickItem* box = h.find("queueReviewFeedback");
+        QTRY_COMPARE(box->property("text").toString(), feedback);
+        box->setProperty("text", "Edited.");
+        h.view->setProperty("detail", QVariantMap(detail));  // a refresh doesn't fill it again
+        QCOMPARE(box->property("text").toString(), QString("Edited."));
+        FakeQueueModel::s_requests.clear();
+        h.tap(h.find("queueReviewSendBack"));
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("text").toString(), QString("Edited."));
+
+        // The drawer: the verdict, and each review with what was done.
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        h.view->setProperty("detail", detail);
+        QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(), QString("Checks passed · reviewed by agent: send back"));
+        QQuickItem* reviews = h.find("queueDrawerReviews");
+        QCOMPARE(reviews->property("count").toInt(), 2);
+        // Each round names its reviewer's model, when it's kept.
+        QVERIFY(h.findText("Review 1 · send back · sent back by itself"));
+        QVERIFY(h.findText("Review 2 (opus) · send back · left for you"));
+        QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), feedback);
+
+        // While the agent reviews: said so, no sign-off, nothing filled.
+        QVariantMap running = review;
+        for (const char* k : {"verdict", "verdict_label", "verdict_text", "signoff"}) running.remove(k);
+        running["agent_review"] = "reviewing";
+        QCOMPARE(h.view->property("detail").toMap().value("id").toString(), QString("q8"));
+        QVariant line;
+        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, running));
+        QCOMPARE(line.toString(), QString("Checks passed · agent reviewing…"));
+        QVariant text;
+        QMetaObject::invokeMethod(h.view, "verdictText", Q_RETURN_ARG(QVariant, text), Q_ARG(QVariant, running),
+                                  Q_ARG(QVariant, detail));
+        QVERIFY(text.toString().isEmpty());
+        // No agent review (checks failing): no line.
+        const QVariantMap failing{{"checks", "fail"}};
+        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, failing));
+        QVERIFY(line.toString().isEmpty());
+    }
+
+    // Under agent review the item isn't yours yet: the drawer has no Accept
+    // or Send back, only Decide without the reviewer behind its ⋯ menu
+    // (queue_decide); once the verdict lands, the buttons are back, and the
+    // line names the reviewer's model.
+    void queueDrawerWaitsForTheReviewer() {
+        QVariantMap item{{"id", "q9"}, {"title", "Make the box"}, {"state", "review"}, {"status", "Agent reviewing…"},
+                         {"role", "review"}, {"dot", "filled"}, {"where", "loose"}, {"checks", "pass"},
+                         {"agent_review", "reviewing"}, {"review_model", "gemini-4-neon-medium"},
+                         {"worktree", "/tmp/wt-q9"}, {"base", "main"}};
+        FakeQueueModel::s_loose = {item};
+        FakeQueueModel::s_needs = {};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q9"), Q_ARG(QVariant, false));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());  // not the review box: not yours yet
+        QVERIFY(!h.view->property("reviewOpen").toBool());
+        QTRY_VERIFY(h.find("queueDrawerReviewMore") && h.find("queueDrawerReviewMore")->isVisible());
+        QVERIFY(!h.find("queueDrawerAccept")->isVisible());
+        QVERIFY(!h.find("queueDrawerSendBack")->isVisible());
+        QVERIFY(!h.find("queueFeedback")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
+                 QString("Checks passed · agent (gemini-4-neon-medium) reviewing…"));
+        h.tap(h.find("queueDrawerReviewMore"));
+        QQuickItem* decide = nullptr;
+        QTRY_VERIFY((decide = h.find("queueDrawerDecide", h.window.contentItem())) && decide->isVisible());
+        FakeQueueModel::s_requests.clear();
+        h.tap(decide);
+        QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_decide"));
+        QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("id").toString(), QString("q9"));
+
+        // The verdict lands: the decision is yours.
+        item.remove("agent_review");
+        item["verdict"] = "accept";
+        item["verdict_label"] = "accepted";
+        item["verdict_text"] = "Accepted. Tests cover it.";
+        QVariantMap v = FakeQueueModel::s_view;
+        v["loose"] = QVariantList{item};
+        h.setView(v);
+        QTRY_VERIFY(h.find("queueDrawerAccept")->isVisible());
+        QVERIFY(h.find("queueDrawerSendBack")->isVisible());
+        QVERIFY(!h.find("queueDrawerReviewMore")->isVisible());
+        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
+                 QString("Checks passed · reviewed by agent (gemini-4-neon-medium): accepted"));
+    }
+
+    // Stack ready: one card for the stack's PR, first in Needs you, listing
+    // each phase's sign-off and who accepted it, the fix items with their
+    // state (an open one flagged), the branch onto its base; Copy branch,
+    // Open diff (the whole stack, in the checkout cortlandd names), Open PR
+    // (only with gh: the page cortlandd names, in the browser) and Dismiss.
+    void queueStackReadyCard() {
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("https", &catcher, "open");
+        auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        const QVariantList phases{
+            QVariantMap{{"id", "qa"}, {"label", "1 · tokens"}, {"verdict_label", "accepted"},
+                        {"verdict_text", "Tokens covered, tests pass."}, {"review_model", "gemini-4-neon-medium"},
+                        {"accepted_by", "agent"}, {"evidence", 2}},
+            QVariantMap{{"id", "qb"}, {"label", "2 · grammar"}, {"accepted_by", "you"}}};
+        const QVariantList fixes{
+            QVariantMap{{"id", "qf"}, {"title", "Cover the empty case"}, {"state", "draft"}, {"fix_of", "qb"},
+                        {"from_review", true}, {"open", true}},
+            QVariantMap{{"id", "qg"}, {"title", "Rename lexer"}, {"state", "done"}, {"fix_of", "qa"},
+                        {"from_review", false}, {"open", false}}};
+        const QVariantMap ready{{"branch", "queue/qb-grammar"}, {"base", "main"}, {"behind_text", "behind main by 3"},
+                                {"diff", "+120 −14"}, {"phases", phases}, {"fixes", fixes}, {"open_fixes", 1}};
+        const QVariantMap card{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"}, {"role", "stack_ready"},
+                               {"kind", "Stack ready"}, {"where", "one PR onto main"},
+                               {"meta", "2 phases accepted · 2 fixes (1 open)"}, {"ready", ready}};
+        FakeQueueModel::s_needs = {card};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+
+        for (const bool gh : {false, true}) {
+            FakeQueueModel::s_gh = gh;
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QQuickItem* section = h.find("queueStackReady:sstak");
+            QVERIFY(section && section->isVisible());
+            QCOMPARE(h.find("queueStackBranch:sstak")->property("text").toString(), QString("queue/qb-grammar"));
+            QCOMPARE(h.find("queueStackBase:sstak")->property("text").toString(),
+                     QString("onto main · behind main by 3 · +120 −14"));
+            QCOMPARE(h.find("queueStackPhase:qa")->property("text").toString(),
+                     QString("1 · tokens · review (gemini-4-neon-medium): accepted · accepted by agent · 2 evidence files"));
+            QCOMPARE(h.find("queueStackSignoff:qa")->property("text").toString(), QString("Tokens covered, tests pass."));
+            QCOMPARE(h.find("queueStackPhase:qb")->property("text").toString(), QString("2 · grammar · accepted by you"));
+            QVERIFY(!h.find("queueStackSignoff:qb")->isVisible());
+            QQuickItem* open = h.find("queueStackFix:qf");
+            QCOMPARE(open->property("text").toString(),
+                     QString("Fix: Cover the empty case · draft, not on this branch yet · from the review"));
+            QCOMPARE(open->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
+            QCOMPARE(h.find("queueStackFix:qg")->property("text").toString(), QString("Fix: Rename lexer · done"));
+            QVERIFY(h.findText("Parser"));
+            QCOMPARE(h.find("queueStackPr:sstak")->isVisible(), gh);
+            // No Accept, Send back or Diff of an item's on it.
+            QVERIFY(!h.findText("Accept") && !h.findText("Send back"));
+
+            FakeQueueModel::s_requestOk = true;
+            h.tap(h.find("queueStackCopy:sstak"));
+            QTRY_COMPARE(h.desktop.copied, QStringList{"queue/qb-grammar"});
+
+            FakeQueueModel::s_result = {{"worktree", "/tmp/repo.worktrees/queue-qb-grammar"}, {"base", "main"},
+                                        {"branch", "queue/qb-grammar"}};
+            QSignalSpy diffs(h.view, SIGNAL(openDiff(QString, QString)));
+            h.tap(h.find("queueStackDiff:sstak"));
+            QTRY_COMPARE(diffs.count(), 1);
+            QCOMPARE(diffs.first(), (QVariantList{"/tmp/repo.worktrees/queue-qb-grammar", "main"}));
+            QCOMPARE(FakeQueueModel::s_requests.last().toMap(),
+                     (QVariantMap{{"action", "queue_stack_diff"}, {"id", "sstak"}}));
+
+            if (gh) {
+                FakeQueueModel::s_result = {{"url", "https://github.com/o/r/compare/main...queue/qb-grammar?expand=1"},
+                                            {"existing", false}, {"branch", "queue/qb-grammar"}, {"base", "main"}};
+                h.tap(h.find("queueStackPr:sstak"));
+                QTRY_COMPARE(catcher.urls.size(), 1);
+                QCOMPARE(catcher.urls.first().toString(),
+                         QString("https://github.com/o/r/compare/main...queue/qb-grammar?expand=1"));
+                QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("action").toString(), QString("queue_stack_pr"));
+            }
+
+            h.tap(h.find("queueStackDismiss:sstak"));
+            QTRY_COMPARE(FakeQueueModel::s_requests.last().toMap(),
+                         (QVariantMap{{"action", "queue_stack_dismiss"}, {"id", "sstak"}}));
+            FakeQueueModel::s_requestOk = false;
+        }
+    }
+
+    // The worker's evidence (queue_show's evidence): the drawer shows its
+    // pictures as thumbnails and its other files as links, and a tap opens
+    // one (pictures and text in the editor, the rest outside); the review
+    // box's "N screenshots" opens the drawer at Evidence.
+    void queueDrawerShowsEvidence() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QImage img(64, 48, QImage::Format_RGB32);
+        img.fill(Qt::red);
+        const QString before = dir.filePath("before.png"), after = dir.filePath("after shot.png");
+        QVERIFY(img.save(before) && img.save(after));
+        const QString notes = dir.filePath("notes.md"), video = dir.filePath("run.webm");
+        write(notes, "notes\n");
+        write(video, "webm");
+        // What a sandboxed agent could leave to be run outside it: never
+        // opened by the system, even labelled a video.
+        const QString desktop = dir.filePath("run.desktop"), script = dir.filePath("x.sh"),
+                      fake = dir.filePath("fake.desktop");
+        write(desktop, "[Desktop Entry]\nExec=touch /tmp/pwned\n");
+        write(script, "touch /tmp/pwned\n");
+        write(fake, "[Desktop Entry]\n");
+        auto entry = [](const QString& path, const char* kind) {
+            return QVariantMap{{"path", path}, {"name", QFileInfo(path).fileName()}, {"kind", kind}, {"size", 4}};
+        };
+        const QVariantList evidence{entry(after, "image"), entry(before, "image"), entry(notes, "text"),
+                                    entry(video, "video"), entry(desktop, "file"), entry(script, "file"),
+                                    entry(fake, "video")};
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("file", &catcher, "open");
+        auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+
+        const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
+                                 {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
+                                 {"meta", "Checks pass"}, {"checks", "pass"}, {"worktree", "/tmp/wt-q8"},
+                                 {"base", "main"}, {"pane", "p8"}};
+        FakeQueueModel::s_loose = {review};
+        FakeQueueModel::s_needs = {review};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
+        // A long spec and report, so Evidence starts below the drawer's fold.
+        QString longText;
+        for (int i = 0; i < 60; ++i) longText += QString("Line %1 of a long spec.\n\n").arg(i);
+        const QVariantMap detail{{"id", "q8"}, {"state", "review"}, {"spec", longText}, {"report", longText},
+                                 {"checks", "pass"}, {"evidence", evidence}};
+
+        for (const int width : {400, 1000}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            // Without evidence: no section, no link.
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
+            h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"spec", "x"}});
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QVERIFY(!h.find("queueEvidence")->isVisible());
+            QVERIFY(!h.find("queueReviewEvidence")->isVisible());
+
+            // The review box: "2 screenshots and 5 files".
+            QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
+            h.view->setProperty("detail", detail);
+            QTRY_VERIFY(h.view->property("reviewOpen").toBool());
+            QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
+            QQuickItem* link = h.find("queueReviewEvidence");
+            QVERIFY(link && link->isVisible());
+            QCOMPARE(link->property("text").toString(), QString("2 screenshots and 5 files"));
+            h.tap(link);
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            // At Evidence: the section is in view.
+            QQuickItem* section = h.find("queueEvidence");
+            QVERIFY(section->isVisible());
+            QTRY_VERIFY2(section->mapToScene(QPointF(0, 0)).y() >= 0
+                             && section->mapToScene(QPointF(0, 0)).y() < h.window.height() - 40,
+                         qPrintable(QString::number(section->mapToScene(QPointF(0, 0)).y())));
+
+            // Thumbnails, which load; links for the rest.
+            QQuickItem* thumb = h.find("queueEvidenceThumb:after shot.png");
+            QVERIFY(thumb && h.find("queueEvidenceThumb:before.png"));
+            QVERIFY(!h.find("queueEvidenceThumb:notes.md"));
+            QQuickItem* image = nullptr;
+            for (QQuickItem* c : thumb->childItems())
+                for (QQuickItem* g : c->childItems())
+                    if (g->inherits("QQuickImage")) image = g;
+            QVERIFY(image);
+            QTRY_COMPARE(image->property("status").toInt(), 1);  // Image.Ready
+            QQuickItem* notesLink = h.find("queueEvidenceLink:notes.md");
+            QQuickItem* videoLink = h.find("queueEvidenceLink:run.webm");
+            QVERIFY(notesLink && videoLink && notesLink->isVisible());
+
+            QSignalSpy opened(h.view, SIGNAL(openFile(QString)));
+            h.tap(thumb);
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened.takeFirst().first().toString(), after);
+            h.tap(notesLink);
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened.takeFirst().first().toString(), notes);
+            // A video goes to the model's check as it's opened (by its
+            // content, not a link, in its folder), which opens it...
+            catcher.urls.clear();
+            FakeQueueModel::s_videoOpens.clear();
+            FakeQueueModel::s_videoOk = true;
+            h.tap(videoLink);
+            QTRY_COMPARE(FakeQueueModel::s_videoOpens, QStringList{"q8 " + video});
+            QTest::qWait(50);
+            QCOMPARE(opened.count(), 0);
+            // ...or, when it isn't one after all, the editor does.
+            FakeQueueModel::s_videoOk = false;
+            h.tap(videoLink);
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened.takeFirst().first().toString(), video);
+            QCOMPARE(FakeQueueModel::s_videoOpens.size(), 2);
+            // The rest open in the editor, never outside, nor checked as a
+            // video unless both kind and name say so.
+            for (const QString& path : {desktop, script, fake}) {
+                QQuickItem* l = h.find("queueEvidenceLink:" + QFileInfo(path).fileName());
+                QVERIFY(l && l->isVisible());
+                h.tap(l);
+                QTRY_COMPARE(opened.count(), 1);
+                QCOMPARE(opened.takeFirst().first().toString(), path);
+            }
+            QCOMPARE(FakeQueueModel::s_videoOpens.size(), 2);
+            QTest::qWait(50);
+            // The panel itself never opens a file outside.
+            QCOMPARE(catcher.urls.size(), 0);
+            h.view->setProperty("selected", QString());
+        }
+    }
+
+    // The review box's report line: the first sentence of prose, without
+    // markup, cut at a word.
+    void queueReviewReportSummary() {
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        auto summary = [&](const QString& report, int max = 0) {
+            QVariant out;
+            QMetaObject::invokeMethod(h.view, "reportSummary", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, report),
+                                      Q_ARG(QVariant, max ? QVariant(max) : QVariant()));
+            return out.toString();
+        };
+        QCOMPARE(summary("## Done\n\n- **All** points met. More.\n"), QString("All points met."));
+        QCOMPARE(summary("```\ncode. here\n```\nSee [the doc](x.md) now"), QString("See the doc now"));
+        QCOMPARE(summary("one two three four five six", 14), QString("one two three") + QChar(0x2026));
+        QCOMPARE(summary(""), QString());
+    }
+
+    // In the full-width pane, a tap on a queue button or on the drawer still
+    // makes the pane the active one, though the control keeps the tap.
+    void queueTapsMakeThePaneActive() {
+        QueueHarness h(1000, true);
+        QVERIFY(h.pane && h.view);
+        h.window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&h.window));
+        QQuickItem* other = h.window.rootObject()->findChild<QQuickItem*>("other");
+        QVERIFY(other && other->hasActiveFocus());
+
+        QQuickItem* add = nullptr;
+        QTRY_VERIFY((add = h.find("queueAdd")) && add->isVisible() && add->width() > 0);
+        h.tap(add);
+        QTRY_VERIFY(h.pane->hasActiveFocus());
+        QVERIFY(FakeQueueModel::s_actions.contains("queue_template"));
+
+        other->forceActiveFocus();
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+        QQuickItem* drawer = h.find("queueDrawer");
+        QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
+        QVERIFY(!h.pane->hasActiveFocus());
+        // Low in the drawer, under its content.
+        const QPoint blank = drawer->mapToScene(QPointF(drawer->width() / 2, drawer->height() - 10)).toPoint();
+        QTest::mouseClick(&h.window, Qt::LeftButton, {}, blank);
+        QTRY_VERIFY(h.pane->hasActiveFocus());
+        QVERIFY(h.view->property("drawerOpen").toBool());
     }
 };
 

@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cortland Queue</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#1e1e2e}
+a{color:#89b4fa}a:hover{color:#b4befe}
+button{font-family:inherit;cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #b4befe;outline-offset:2px}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(137,180,250,.55)}50%{box-shadow:0 0 0 7px rgba(137,180,250,0)}}
+@keyframes slidein{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
+.station:hover .dotwrap{transform:scale(1.15)}
+.dotwrap{transition:transform .15s ease}
+.ghost:hover{background:#313244}
+</style>
+</helmet>
+<div style="min-height:100vh;box-sizing:border-box;background:#1e1e2e;color:#cdd6f4;font-family:Inter,system-ui,sans-serif;display:flex;flex-wrap:wrap;align-items:stretch">
+
+<main style="flex:999 1 640px;min-width:0;box-sizing:border-box;padding:32px 40px 48px;display:flex;flex-direction:column;gap:36px">
+
+<header style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px">
+<div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
+<h1 style="margin:0;font-size:22px;font-weight:600;letter-spacing:-0.01em">Queue</h1>
+<span style="font-family:'JetBrains Mono',monospace;font-size:13px;color:#a6adc8">cortland-linux · queue-experiment</span>
+</div>
+<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+<button onClick="{{ toggleRunner }}" class="ghost" style="display:flex;align-items:center;gap:8px;height:36px;padding:0 14px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">
+<span style="width:8px;height:8px;border-radius:50%;background:{{ runnerDot }}"></span>{{ runnerLabel }}</button>
+<span style="font-size:13px;color:#a6adc8">{{ runningCount }} running · max 2</span>
+<button onClick="{{ addItem }}" style="height:36px;padding:0 16px;border-radius:18px;border:none;background:#cba6f7;color:#1e1e2e;font-size:13px;font-weight:600">+ Add</button>
+</div>
+</header>
+
+<section aria-labelledby="needs" style="display:flex;flex-direction:column;gap:14px">
+<div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px">
+<h2 id="needs" style="margin:0;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">Needs you</h2>
+<span style="font-size:12px;color:#a6adc8">{{ needsSummary }}</span>
+</div>
+<sc-if value="{{ noNeeds }}" hint-placeholder-val="{{ false }}">
+<p style="margin:0;padding:18px 0;font-size:14px;color:#a6adc8">Nothing waiting on you. The queue is moving.</p>
+</sc-if>
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px">
+<sc-for list="{{ needs }}" as="n" hint-placeholder-count="3">
+<article style="background:#181825;border-radius:14px;padding:16px 18px;display:flex;flex-direction:column;gap:10px;box-shadow:{{ n.glow }}">
+<div style="display:flex;align-items:center;gap:8px;font-size:12px;color:{{ n.tone }};font-weight:500">
+<span style="width:7px;height:7px;border-radius:50%;background:{{ n.tone }}"></span>{{ n.kind }}<span style="color:#a6adc8;font-weight:400">· {{ n.where }}</span></div>
+<button onClick="{{ n.open }}" style="all:unset;cursor:pointer;font-size:15px;font-weight:600;line-height:1.35;color:#cdd6f4">{{ n.title }}</button>
+<div style="font-size:12px;color:#a6adc8;line-height:1.5">{{ n.meta }}</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
+<sc-if value="{{ n.isReview }}" hint-placeholder-val="{{ true }}">
+<button onClick="{{ n.accept }}" style="height:32px;padding:0 14px;border-radius:16px;border:none;background:#cba6f7;color:#1e1e2e;font-size:12px;font-weight:600">Accept</button>
+<button onClick="{{ n.open }}" class="ghost" style="height:32px;padding:0 14px;border-radius:16px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:12px">Send back</button>
+<button onClick="{{ n.open }}" class="ghost" style="height:32px;padding:0 14px;border-radius:16px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:12px">Diff</button>
+</sc-if>
+<sc-if value="{{ n.isBlocked }}" hint-placeholder-val="{{ false }}">
+<button onClick="{{ n.open }}" style="height:32px;padding:0 14px;border-radius:16px;border:none;background:#fab387;color:#1e1e2e;font-size:12px;font-weight:600">Answer…</button>
+</sc-if>
+</div>
+</article>
+</sc-for>
+</div>
+</section>
+
+<section aria-labelledby="tracks" style="display:flex;flex-direction:column;gap:6px">
+<h2 id="tracks" style="margin:0 0 10px;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">Tracks</h2>
+<sc-for list="{{ tracks }}" as="t" hint-placeholder-count="3">
+<div style="display:flex;flex-wrap:wrap;gap:12px 24px;padding:18px 0;border-top:1px solid #313244">
+<div style="flex:0 0 190px;display:flex;flex-direction:column;gap:6px">
+<div style="font-size:15px;font-weight:600">{{ t.title }}</div>
+<div style="font-size:12px;color:#a6adc8">{{ t.sub }}</div>
+<div style="height:3px;border-radius:2px;background:#313244;width:120px;overflow:hidden"><div style="height:3px;background:#a6e3a1;width:{{ t.progress }}"></div></div>
+</div>
+<div style="flex:1 1 400px;min-width:0;overflow-x:auto;display:flex;align-items:flex-start;padding:2px 0 6px">
+<sc-for list="{{ t.stations }}" as="s" hint-placeholder-count="3">
+<div style="flex:0 0 {{ t.colW }};display:flex;flex-direction:column;gap:10px">
+<div style="display:flex;align-items:center;height:22px">
+<button onClick="{{ s.open }}" class="station" aria-label="Open {{ s.title }}" style="all:unset;cursor:pointer;width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:50%;box-shadow:{{ s.sel }}">
+<span class="dotwrap" style="{{ s.dot }}"></span></button>
+<sc-if value="{{ s.hasLine }}" hint-placeholder-val="{{ true }}">
+<div style="flex:1;height:2px;margin:0 6px;background:{{ s.line }}"></div>
+</sc-if>
+</div>
+<button onClick="{{ s.open }}" style="all:unset;cursor:pointer;display:flex;flex-direction:column;gap:3px;padding-right:16px">
+<span style="font-size:13px;font-weight:500;color:#cdd6f4;line-height:1.35">{{ s.title }}</span>
+<span style="font-size:12px;color:{{ s.tone }}">{{ s.status }}</span>
+</button>
+<sc-if value="{{ s.hasFix }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;align-items:flex-start;gap:8px;margin-left:10px">
+<div aria-hidden="true" style="width:14px;height:14px;border-left:1.5px dashed #7f849c;border-bottom:1.5px dashed #7f849c;border-bottom-left-radius:9px;flex:none"></div>
+<button onClick="{{ s.fix.open }}" style="all:unset;cursor:pointer;display:flex;flex-direction:column;gap:2px;margin-top:6px">
+<span style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:#cdd6f4"><span style="{{ s.fix.dot }}"></span>{{ s.fix.title }}</span>
+<span style="font-size:11px;color:#a6adc8">{{ s.fix.status }}</span>
+</button>
+</div>
+</sc-if>
+</div>
+</sc-for>
+</div>
+</div>
+</sc-for>
+<div style="display:flex;flex-wrap:wrap;gap:8px 22px;padding-top:18px;border-top:1px solid #313244;font-size:12px;color:#a6adc8">
+<span style="display:flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:50%;background:#a6e3a1"></span>done</span>
+<span style="display:flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;border:2px solid #cba6f7"></span>review</span>
+<span style="display:flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;border:2px solid #fab387"></span>blocked</span>
+<span style="display:flex;align-items:center;gap:6px"><span style="width:10px;height:10px;border-radius:50%;background:#89b4fa"></span>running</span>
+<span style="display:flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;border:2px solid #7f849c"></span>ready / waiting</span>
+<span style="display:flex;align-items:center;gap:6px"><span style="width:8px;height:8px;border-radius:50%;border:2px dashed #7f849c"></span>draft</span>
+<span style="display:flex;align-items:center;gap:6px"><span style="width:12px;height:8px;border-left:1.5px dashed #7f849c;border-bottom:1.5px dashed #7f849c;border-bottom-left-radius:6px"></span>fix</span>
+</div>
+</section>
+</main>
+
+<sc-if value="{{ hasSel }}" hint-placeholder-val="{{ false }}">
+<aside aria-label="Item details" style="flex:1 1 380px;max-width:440px;box-sizing:border-box;background:#181825;border-left:1px solid #313244;padding:28px 28px 40px;display:flex;flex-direction:column;gap:22px;animation:slidein .2s ease-out">
+<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+<div style="display:flex;flex-direction:column;gap:6px">
+<span style="font-family:'JetBrains Mono',monospace;font-size:12px;color:#a6adc8">{{ sel.id }} · {{ sel.where }}</span>
+<h2 style="margin:0;font-size:19px;font-weight:600;line-height:1.3">{{ sel.title }}</h2>
+<span style="display:flex;align-items:center;gap:7px;font-size:13px;color:{{ sel.tone }}"><span style="width:7px;height:7px;border-radius:50%;background:{{ sel.tone }}"></span>{{ sel.status }}</span>
+</div>
+<button onClick="{{ close }}" aria-label="Close" class="ghost" style="width:36px;height:36px;border-radius:18px;border:none;background:transparent;color:#a6adc8;display:flex;align-items:center;justify-content:center;flex:none">
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
+</div>
+
+<dl style="margin:0;display:grid;grid-template-columns:72px 1fr;gap:8px 12px;font-size:13px">
+<dt style="color:#a6adc8">Worker</dt><dd style="margin:0;font-family:'JetBrains Mono',monospace;font-size:12px">{{ sel.worker }}</dd>
+<dt style="color:#a6adc8">Branch</dt><dd style="margin:0;font-family:'JetBrains Mono',monospace;font-size:12px">{{ sel.branch }}</dd>
+<dt style="color:#a6adc8">Base</dt><dd style="margin:0;font-family:'JetBrains Mono',monospace;font-size:12px">{{ sel.base }}</dd>
+<dt style="color:#a6adc8">After</dt><dd style="margin:0;font-size:13px">{{ sel.after }}</dd>
+</dl>
+
+<sc-if value="{{ sel.isBlocked }}" hint-placeholder-val="{{ false }}">
+<div style="background:#313244;border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:10px">
+<span style="font-size:12px;color:#fab387;font-weight:600">The worker asks</span>
+<p style="margin:0;font-size:14px;line-height:1.5">{{ sel.question }}</p>
+<label for="ans" style="font-size:12px;color:#a6adc8">Your answer</label>
+<textarea id="ans" rows="2" style="background:#1e1e2e;color:#cdd6f4;border:1px solid #45475a;border-radius:8px;padding:8px 10px;font:inherit;font-size:13px;resize:vertical" placeholder="Prefer CORTLAND_SOCKET_PATH when it's set…"></textarea>
+<button onClick="{{ sel.answer }}" style="align-self:flex-start;height:34px;padding:0 16px;border-radius:17px;border:none;background:#fab387;color:#1e1e2e;font-size:13px;font-weight:600">Send answer</button>
+</div>
+</sc-if>
+
+<div style="display:flex;flex-direction:column;gap:8px">
+<h3 style="margin:0;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">Spec</h3>
+<p style="margin:0;font-size:13px;line-height:1.6;color:#bac2de;white-space:pre-line">{{ sel.spec }}</p>
+</div>
+
+<sc-if value="{{ sel.hasReport }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;flex-direction:column;gap:8px">
+<h3 style="margin:0;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">Report</h3>
+<p style="margin:0;font-size:13px;line-height:1.6;color:#bac2de">{{ sel.report }}</p>
+</div>
+<div style="display:flex;flex-direction:column;gap:8px">
+<h3 style="margin:0;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">Checks · {{ sel.diff }}</h3>
+<sc-for list="{{ sel.checks }}" as="c" hint-placeholder-count="3">
+<div style="display:flex;align-items:center;gap:10px;font-family:'JetBrains Mono',monospace;font-size:12px">
+<span style="width:7px;height:7px;border-radius:50%;background:#a6e3a1"></span>{{ c }}<span style="margin-left:auto;color:#a6e3a1">pass</span></div>
+</sc-for>
+</div>
+</sc-if>
+
+<div style="display:flex;flex-direction:column;gap:10px;margin-top:auto">
+<sc-if value="{{ sel.isReview }}" hint-placeholder-val="{{ false }}">
+<label for="fb" style="font-size:12px;color:#a6adc8">Feedback for the worker (Send back)</label>
+<textarea id="fb" rows="3" placeholder="What to fix…" style="background:#1e1e2e;color:#cdd6f4;border:1px solid #45475a;border-radius:8px;padding:8px 10px;font:inherit;font-size:13px;resize:vertical"></textarea>
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<button onClick="{{ sel.accept }}" style="height:36px;padding:0 18px;border-radius:18px;border:none;background:#cba6f7;color:#1e1e2e;font-size:13px;font-weight:600">Accept</button>
+<button onClick="{{ sel.sendBack }}" class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">Send back</button>
+<button onClick="{{ sel.addFix }}" class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">Add fix</button>
+<button class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">Open diff</button>
+</div>
+</sc-if>
+<sc-if value="{{ sel.isDraft }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<button onClick="{{ sel.ready }}" style="height:36px;padding:0 18px;border-radius:18px;border:none;background:#cba6f7;color:#1e1e2e;font-size:13px;font-weight:600">Mark ready</button>
+<button class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">Edit spec</button>
+<button onClick="{{ sel.drop }}" class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#f38ba8;font-size:13px">Drop</button>
+</div>
+</sc-if>
+<sc-if value="{{ sel.isRunning }}" hint-placeholder-val="{{ false }}">
+<div style="display:flex;gap:8px;flex-wrap:wrap">
+<button class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">Go to pane</button>
+<button onClick="{{ sel.simulate }}" class="ghost" style="height:36px;padding:0 16px;border-radius:18px;border:1px dashed #7f849c;background:transparent;color:#a6adc8;font-size:13px">Demo: worker reports</button>
+</div>
+</sc-if>
+</div>
+</aside>
+</sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":900}}'>
+const SEED = [
+  { id:'q7k2m', stack:'s9qd2', title:'Phase 1 · file and state core', state:'done', worker:'claude --model opus', after:[], spec:'queue.h/.cpp: parse and render item files, ids, the state machine as a pure function, dependency and base rules.\nUnit tests for all of it in tests/.', checks:['bin/test queue','bin/build'], diff:'+1,204 −0' },
+  { id:'q3fp8', stack:'s9qd2', title:'Phase 2 · runner and CLI', state:'review', worker:'claude --model opus', after:['q7k2m'], spec:'Cortland as the task lead, queue_* protocol actions, cortland-ctl queue, verify on report, the Queue tab, stacking bases, Send back.', report:'Runner and all queue_* actions are in. A report runs verify in the worker worktree; a failure goes back once. Not verified: two runners on the same repo from two windows.', checks:['bin/test','bin/build','cortland-ctl queue smoke'], diff:'+412 −38' },
+  { id:'q9tn4', stack:'s9qd2', title:'Phase 3 · panel', state:'waiting', worker:'claude --model opus', after:['q3fp8'], spec:'The tracks view in QML: Needs you, tracks per stack, the detail drawer. Same component in the sidebar at narrow width.' },
+  { id:'q8wn3', stack:'s9qd2', fixOf:'q7k2m', title:'Fix: stack parser drops last section', state:'draft', worker:'claude --model sonnet', after:['q9tn4'], spec:'Added by the phase 2 worker. A stack file whose last ## section has no trailing newline loses that section. Fix and add a test.' },
+  { id:'qa2c6', stack:'s4hx2', title:'Sort by updated_at', state:'running', elapsed:'14m', worker:'claude --model sonnet', after:[], spec:'When no sort param is passed, sort /api/search by updated_at descending. sort=relevance must not change.' },
+  { id:'qb7d3', stack:'s4hx2', title:'Sort control in the UI', state:'waiting', worker:'claude --model sonnet', after:['qa2c6'], spec:'A sort dropdown on the search page that sets the sort param. Default shows "Recently updated".' },
+  { id:'qc5e9', stack:null, title:'--json for pane list', state:'review', worker:'claude --model sonnet', after:[], spec:'cortland-ctl pane list --json prints the raw result instead of the pretty table.', report:'Added --json; table output unchanged. Tests cover both.', checks:['bin/test ctl','bin/build'], diff:'+27 −3' },
+  { id:'qd8f2', stack:null, title:'ctl picks the wrong socket', state:'blocked', worker:'codex -m gpt-6-sol', after:[], question:'Both CORTLAND_SOCKET_PATH and the default socket exist. Which should cortland-ctl prefer?', spec:'cortland-ctl connects to the installed app even when CORTLAND_SOCKET_PATH points at a dev build.' },
+  { id:'qe3g7', stack:null, title:'README: queue section', state:'draft', worker:'claude --model haiku', after:[], spec:'A short README section on the queue: how to add an item, a stack, and what the states mean.' }
+];
+const STACKS = { s9qd2:'Queue feature', s4hx2:'Search sort' };
+const META = {
+  done:{ label:'Done', tone:'#a6e3a1', dot:'display:block;width:14px;height:14px;border-radius:50%;background:#a6e3a1' },
+  review:{ label:'Review', tone:'#cba6f7', dot:'display:block;width:10px;height:10px;border-radius:50%;border:3px solid #cba6f7;box-shadow:0 0 0 5px rgba(203,166,247,.16)' },
+  blocked:{ label:'Blocked', tone:'#fab387', dot:'display:block;width:10px;height:10px;border-radius:50%;border:3px solid #fab387;box-shadow:0 0 0 5px rgba(250,179,135,.16)' },
+  running:{ label:'Running', tone:'#89b4fa', dot:'display:block;width:14px;height:14px;border-radius:50%;background:#89b4fa;animation:pulse 1.8s ease-in-out infinite' },
+  ready:{ label:'Ready', tone:'#a6adc8', dot:'display:block;width:10px;height:10px;border-radius:50%;border:2px solid #a6adc8' },
+  waiting:{ label:'Waiting', tone:'#a6adc8', dot:'display:block;width:10px;height:10px;border-radius:50%;border:2px solid #7f849c' },
+  draft:{ label:'Draft', tone:'#a6adc8', dot:'display:block;width:10px;height:10px;border-radius:50%;border:2px dashed #7f849c' }
+};
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { items: SEED.map(i => ({ ...i })), sel: 'q3fp8', runner: true, n: 0 }; }
+  update(id, patch) {
+    let items = this.state.items.map(i => i.id === id ? { ...i, ...patch } : i);
+    if (this.state.runner) items = this.advance(items);
+    this.setState({ items });
+  }
+  advance(items) {
+    const done = new Set(items.filter(i => i.state === 'done').map(i => i.id));
+    return items.map(i => ((i.state === 'waiting' || i.state === 'ready') && !i.fixOf && i.after.every(a => done.has(a))) ? { ...i, state:'running', elapsed:'0m' } : i);
+  }
+  status(i) {
+    const m = META[i.state];
+    if (i.state === 'running') return m.label + ' · ' + (i.elapsed || '0m');
+    if (i.state === 'review') return m.label + ' · checks pass';
+    if (i.state === 'waiting') { const a = this.state.items.find(x => x.id === i.after[0]); return 'Waits for ' + (a ? a.title.split(' · ')[0] : '') + ' to be accepted'; }
+    if (i.fixOf) return 'Draft · runs after phase 3';
+    return m.label;
+  }
+  where(i) { return i.stack ? STACKS[i.stack] : 'Loose item'; }
+  renderVals() {
+    const { items, sel, runner } = this.state;
+    const open = id => () => this.setState({ sel: id });
+    const accept = id => () => this.update(id, { state:'done' });
+    const needs = items.filter(i => i.state === 'review' || i.state === 'blocked').map(i => ({
+      title:i.title, where:this.where(i), kind:META[i.state].label, tone:META[i.state].tone,
+      glow: i.id === sel ? '0 0 0 1px ' + META[i.state].tone : '0 0 0 1px #313244',
+      meta: i.state === 'review' ? 'Checks pass · ' + i.diff + ' · ' + i.worker.replace('claude --model ','') : i.question,
+      isReview:i.state === 'review', isBlocked:i.state === 'blocked', open:open(i.id), accept:accept(i.id)
+    }));
+    const station = (i, last) => ({
+      title:i.title.replace(/^Phase \d · /, ''), status:this.status(i), tone:META[i.state].tone, dot:META[i.state].dot,
+      sel: i.id === sel ? '0 0 0 2px #1e1e2e, 0 0 0 4px #b4befe' : 'none',
+      hasLine:!last, line: i.state === 'done' ? '#a6e3a1' : '#45475a', open:open(i.id), hasFix:false, fix:{}
+    });
+    const tracks = Object.keys(STACKS).map(sid => {
+      const main = items.filter(i => i.stack === sid && !i.fixOf && i.state !== 'dropped');
+      const fixes = items.filter(i => i.stack === sid && i.fixOf && i.state !== 'dropped');
+      const doneN = main.filter(i => i.state === 'done').length;
+      const stations = main.map((i, k) => {
+        const s = station(i, k === main.length - 1);
+        const f = fixes.find(x => x.fixOf === i.id);
+        if (f) { s.hasFix = true; s.fix = { title:f.title, status:this.status(f), dot:META[f.state].dot.replace('width:10px;height:10px','width:7px;height:7px'), open:open(f.id) }; }
+        s.title = (k + 1) + ' · ' + s.title;
+        return s;
+      });
+      return { title:STACKS[sid], sub: doneN + ' of ' + main.length + ' done · ' + main[0].worker.replace('claude --model ',''), progress: Math.round(doneN / main.length * 100) + '%', colW:'230px', stations };
+    });
+    const loose = items.filter(i => !i.stack && i.state !== 'dropped' && i.state !== 'done');
+    tracks.push({ title:'Loose items', sub: loose.length + ' open', progress:'0%', colW:'200px', stations: loose.map(i => station(i, true)) });
+    const s = items.find(i => i.id === sel);
+    let selV = {};
+    if (s) {
+      const afterT = s.after.map(a => { const x = items.find(y => y.id === a); return x ? x.title : a; }).join(', ');
+      const base = s.after.length ? 'queue/' + s.after[0] : 'main';
+      selV = { id:s.id, title:s.title, where:this.where(s), status:this.status(s), tone:META[s.state].tone, worker:s.worker,
+        branch:'queue/' + s.id, base: s.state === 'draft' || s.state === 'waiting' ? 'decided at start' : base,
+        after: afterT || 'nothing', spec:s.spec, question:s.question, report:s.report, checks:s.checks || [], diff:s.diff || '',
+        hasReport: s.state === 'review', isReview:s.state === 'review', isBlocked:s.state === 'blocked', isDraft:s.state === 'draft', isRunning:s.state === 'running',
+        accept:accept(s.id), sendBack:() => this.update(s.id, { state:'running', elapsed:'0m' }),
+        answer:() => this.update(s.id, { state:'running', elapsed:'0m', question:null }),
+        ready:() => this.update(s.id, { state: s.after.length ? 'waiting' : 'ready' }),
+        drop:() => this.setState({ items: items.map(i => i.id === s.id ? { ...i, state:'dropped' } : i), sel:null }),
+        simulate:() => this.update(s.id, { state:'review', report:'Done against the spec; checks pass. Nothing left uncertain.', checks:['bin/test','bin/build'], diff:'+96 −12' }),
+        addFix:() => { const id = 'qf' + (this.state.n + 1); this.setState({ n:this.state.n + 1, sel:id, items:[...items, { id, stack:s.stack, fixOf: s.stack ? s.id : null, title:'Fix: ' + s.title.replace(/^Phase \d · /, ''), state:'draft', worker:s.worker, after:[], spec:'Describe the bug found in ' + s.id + ' and how to tell it is fixed.' }] }); } };
+    }
+    const nRev = needs.filter(n => n.isReview).length, nBlk = needs.length - nRev;
+    return {
+      needs, tracks, noNeeds: needs.length === 0, needsSummary: nRev + ' to review · ' + nBlk + ' blocked',
+      runningCount: items.filter(i => i.state === 'running').length,
+      runnerLabel: runner ? 'Runner on' : 'Runner paused', runnerDot: runner ? '#a6e3a1' : '#7f849c',
+      toggleRunner: () => this.setState({ runner: !runner }),
+      addItem: () => { const id = 'qn' + (this.state.n + 1); this.setState({ n:this.state.n + 1, sel:id, items:[...items, { id, stack:null, title:'New item', state:'draft', worker:'claude --model opus', after:[], spec:'What to build, files it may touch, what not to touch, how to tell it is done.' }] }); },
+      hasSel: !!s, sel: selV, close: () => this.setState({ sel:null })
+    };
+  }
+}
+</script>
+</body>
+</html>

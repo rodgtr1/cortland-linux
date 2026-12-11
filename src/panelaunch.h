@@ -40,6 +40,12 @@ struct Request {
     std::optional<bool> sandboxed;
     std::optional<bool> sandboxAllowNetwork;
     QVariantMap sandboxConfine;
+    // A queue worker: its workspace is trusted in the sandbox's copy of
+    // ~/.claude.json, so Claude Code starts without its trust prompt.
+    bool sandboxTrustWorkspace = false;
+    // More paths for this pane only, on top of [sandbox] extra_ro / extra_rw.
+    QStringList sandboxExtraRo;
+    QStringList sandboxExtraRw;
 };
 
 struct Spec {
@@ -60,6 +66,7 @@ struct Spec {
     bool sandboxAllowNetwork = true;
     QVariantMap sandboxConfine;
     bool sandboxClaudeState = true;  // give the sandbox its own copy of ~/.claude.json
+    bool sandboxTrustWorkspace = false;  // Request::sandboxTrustWorkspace
     QVariantList sandboxProfiles;
     QStringList sandboxExtraRw;
     QStringList sandboxExtraRo;

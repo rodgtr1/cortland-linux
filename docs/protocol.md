@@ -210,6 +210,10 @@ ignored. `null` counts as absent.
 | `worktree` | string | `pane_split`, `worktree_remove` |
 | `sandbox` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
 | `sandbox_network` | bool | `pane_split`, `new_tab`, `task_spawn` (Linux only) |
+| `sandbox_trust` | bool | `pane_split` (Linux only; cortlandd's queue) |
+| `new_tab_title` | string | `pane_split` (Linux only; cortlandd's queue) |
+| `close_tab` | bool | `pane_close` (Linux only; cortlandd) |
+| `inherit_sandbox` | bool | `pane_split` (Linux only; cortlandd's queue) |
 | `exec` | string | `new_tab` (Linux only) |
 | `raise` | bool | `new_tab` (Linux only) |
 | `force` | bool | `worktree_remove` |
@@ -516,6 +520,11 @@ the focused pane. Without the variable, it means the focused pane.
 | `worktree` | string | no | none | Branch name, checked with the branch rule. It overrides `cwd` (see below). |
 | `sandbox` | bool | no | the source pane's, else `[sandbox] enabled` | Linux only, ignored on macOS. Runs the new pane inside bwrap: the system read-only, its repository or worktree read-write, an empty home with only shell startup files and agent state. A request from a sandboxed pane always gets a sandboxed pane. |
 | `sandbox_network` | bool | no | `[sandbox] allow_network` | Linux only. `false` also cuts the sandboxed pane off from the network. A request from an offline sandboxed pane can't turn it back on. |
+| `sandbox_trust` | bool | no | `false` | Linux only; what the queue's runner sends for its workers (§13.9). Marks the new sandboxed pane's workspace trusted (`projects[<path>].hasTrustDialogAccepted`) in the sandbox's private copy of `~/.claude.json`, so Claude Code starts without its folder trust prompt. The real file is never changed. Ignored from a sandboxed pane or the sandbox socket. |
+| `env` | array of strings | no | none | `"KEY=VALUE"` entries for the new pane's environment (kept inside a sandbox). From the window, ignored from a sandboxed pane or the sandbox socket. |
+| `sandbox_ro` / `sandbox_rw` | array of strings | no | none | Linux only. Absolute paths mounted read-only / read-write in this pane's sandbox on top of `[sandbox] extra_ro` / `extra_rw`. Ignored from a sandboxed pane or the sandbox socket. |
+| `inherit_sandbox` | bool | no | `true` | Linux only; cortlandd sends `false` for the queue's workers (§13.9). `false`: the new pane doesn't take on a sandboxed source pane's sandbox and workspace; it gets its own from `sandbox` and its directory, as any pane does. Ignored from a sandboxed pane or the sandbox socket, whose splits are always at least as confined. |
+| `new_tab_title` | string | no | none | Linux only; what cortlandd sends for the queue's first worker (§13.9), never from the sandbox socket. With no `pane_id`, the new pane opens as the only pane of a new background tab with this title (at most 80 characters) rather than beside a pane; `cwd` is then required and is the repository for `worktree`. Fails with `"Tab limit (20) reached; close a tab first"` at the tab cap. |
 
 Behavior:
 
@@ -597,7 +606,9 @@ Errors, checked in this order:
 1. `"Pane has unsaved changes; save or close it in Cortland first"`, for an
    editor pane with unsaved edits.
 2. `"Pane not found or cannot close the last pane"`, for an unknown id, or
-   when this is the only pane in its tab.
+   when this is the only pane in its tab, unless `close_tab` (bool, Linux)
+   is set: cortlandd sends it to close a task or queue worker alone in its
+   tab, which closes with it. It's ignored from the sandbox socket.
 
 On success the pane closes and its process is killed. Every `wait_*` request
 waiting on that pane fails (§3.19). Reply `{"ok":true}`.
@@ -1956,8 +1967,8 @@ any pane that isn't some task's worker (the person).
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
 | `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
-| `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). |
-| `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane. Worktrees stay. |
+| `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). A worker alone in its tab closes with its tab. |
+| `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane (one alone in its tab with its tab). Worktrees stay. |
 
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
 `pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or
@@ -2212,3 +2223,196 @@ No control-socket action reads or ignores its warnings: they are for the
 person, and an agent could otherwise silence its own. Windows and `cortlandd`
 exchange them on the window control channel (`docs/cortlandd.md`, "Risky Change
 Alarm"). They're also not in `agent_list` or `agent_summary`.
+
+### 13.9 The queue (`queue_*`, experimental)
+
+The queue (`docs/queue.md`) is a per-repository backlog of specs, one
+Markdown file per item in `<repo>/.cortland/queue/<id>.md`, that `cortlandd`
+runs one task each. Every action fails with `"The queue is experimental and
+off: set [queue] enabled = true in config.toml"` unless that is set.
+
+**Which repository.** `cwd` (an absolute directory; `cortland-ctl` sends its
+own) names it, else the calling pane's directory; from the sandbox socket it
+is always the caller's workspace. A worktree's queue is its main checkout's,
+so `cwd` may be inside any worktree.
+
+**Who may do what.** From an agent's pane (the sandbox socket, a sandboxed
+pane, any task's worker, or a pane running an agent) only `queue_add`,
+`queue_list`, `queue_show` and `queue_status` work; `queue_add` there always
+makes drafts, whatever `ready` says, and replies with a `note` saying so.
+Everything else fails with `"Not from an agent's pane: …"`, except
+`queue_verdict`, which works only from the pane of the item's current
+reviewer (and from nowhere else), and `queue_answer` / `queue_escalate`,
+which work only from the item's lead's pane (its `lead`; through the sandbox
+socket too). A `queue_add` from a pane running an agent (not a queue
+worker's or reviewer's) records that pane as the `lead` of what it adds,
+unless the text's front matter has `lead:` (a pane id or anything pane
+commands resolve: name, short id, worker id; `none` for no lead; from the
+sandbox socket only the caller's pane or `none`). A fix item (`fix_of`) has
+its owner's lead. The reply adds `lead` when there is one.
+
+**Items** come back as `{id, title, state, file, worker?, after?, after_mode?
+("checks"), stack?, done_when? (when not "verify"), order?, sandbox? (false),
+created, task?, worker_id?, branch?, base?, worktree?, started?, reported?,
+checks? ("pass" | "fail" | "none"), checked?, checks_detail?, reason?,
+finished?, worktree_note?, auto_rounds?, fixes?, fix_of?, timeout?,
+budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
+"limit" | "sandbox", while blocked), behind?, behind_text? ("behind main by
+3"), waiting? (why a ready item hasn't started), review_by?, review?
+("suggest" | "send_back" | "accept" | "off"), reviewer? (its worker id),
+review_model? (the reviewer's model: "opus", "gemini-4-neon-medium"),
+review_pending? (checks passed, its reviewer starting), review_started?, review_round?, verdict? ("accept" | "follow_ups" |
+"send_back" | "needs_you"), verdict_label? ("accepted", "accepted with
+follow-ups", "send back", "needs you"), verdict_text? (the sign-off or
+feedback, on one line, at most 2000 characters), followups? (fix item ids
+the reviewer added), agent_review? ("reviewing", while the agent review
+runs), accepted_by? ("you" | "agent": who accepted it; cleared by retry),
+lead? (its lead's pane id), lead_asked? (while blocked: when its question went
+to the lead), lead_note? (while blocked: why the question is yours and not the
+lead's: "The lead escalated: …", "Not asked the lead: its pane is closed",
+"The lead didn't answer within 10m", …)}`. A stack file has `lead` too. States: `draft`, `ready`, `running`, `checking`, `review`,
+`blocked`, `stale`, `done`, `dropped`.
+
+| Action | Fields | Does |
+|---|---|---|
+| `queue_add` | `text` (a spec, or a whole item or stack-plan file, required), `title`, `after` (array of item ids), `after_mode` (`accept` \| `checks`), `worker` (command line), `done_when`, `ready` (bool), `fix_of` (item id) | A `stack: true` file becomes a stack: one item per `## ` section, each after the one before; replies `{stack, items, state, dir}`. Otherwise one item (a file's front matter is kept; only `draft` or `ready` states come in), replies `{id, state, file, stack?, after?}`. `ready` checks the ready rule (no checks in the repo needs a sentence `done_when`). `fix_of` makes a draft fix item at the end of the owner's stack (after its last item), or after the owner when it has none, and adds it to the owner's `fixes`. |
+| `queue_list` | `state`, `stack` | `{root, default_branch, items: [Item…], stacks: [Stack…], errors?}` in panel order (`order`, then `created`). A Stack is `{id, title, items (its order), ready?}` for each stack an item listed belongs to. `ready` is there once every phase of the stack is done (accepted; dropped ones don't count; its fix items may still be open), the stack's review as a whole: `{branch (the newest done item's branch in the stack's order, which holds every phase before it: the branch for one PR), base (its first phase's base, else the default branch), dismissed (the stack file's `dismissed` is this branch), open_fixes (n), phases: [{id, title, label ("1 · title"), branch?, verdict?, verdict_label?, verdict_text?, review_model? (its reviewer's model), accepted_by?, finished?, evidence (files in its evidence folder)}], fixes: [{id, title, state, fix_of, from_review (a reviewer's follow-up), open (not done: not on `branch` yet)}], exists (the branch is there), merged (into the default branch), behind?, behind_text?, diff? ("+12 −3", base...branch), evidence (all phases')}`. |
+| `queue_show` | `id` | `{item}`: the Item plus `spec` (the body), `report` (the worker's last report), `answers` (the lead's answers and escalations, the fallbacks to the person and their overrules, in order: `{by ("lead" \| "you" \| "Cortland"), kind ("answer" \| "escalate" \| "fallback" \| "overrule"), text, question?, overrules?, at}`, from `.cortland/queue/reports/<id>.answers.json`; a retry starts it over), `reviews` (every agent review of this run, in order: `{round, verdict, label, text (whole), by, mode, action ("accepted" \| "sent_back" \| "for_you" \| "stopped"), review_model? (the reviewer's model), why? (for you: why), followups?, readied?, at}`), `evidence` when its evidence folder (`.cortland/queue/reports/<id>/`) has files: `[{path (absolute), name (relative to the folder), kind ("image" \| "video" \| "text" \| "file"), size (bytes)}]`, by name, regular files only (no links), its subfolders too, at most 200, `question` while it's blocked on the worker's question (`blocked_kind` `question`, or `sandbox` when the worker asked about a denial): the whole latest question from the task log, where `reason` keeps it cut to 500 characters at a word with an ellipsis, and, while it's blocked on something in its pane (`blocked_kind` other than `question`), `screen`: the pane's last lines, such as the prompt it waits at. |
+| `queue_ready` | `id` (item or stack) | draft → ready (a stack: each draft in it). Replies `{ready: [ids]}`. |
+| `queue_accept` | `id` | review → done: the worker's pane closes, its task is done, and its worktree is removed if it has no uncommitted or untracked changes (the branch stays); otherwise it's left and `worktree_note` says why. Never merges. |
+| `queue_send_back` | `id`, `text` (feedback) | review → running: `text` is typed into the same worker's pane (`<cortland from="you" kind="feedback">`). Fails when the worker has ended: retry instead. Refused while the agent review runs (`agent_review: "reviewing"`), as `queue_accept` is: `queue_decide` first. |
+| `queue_decide` | `id` | While the agent reviews the item: stop its reviewer (its pane closes, the task file logs "Review stopped: you decide without the reviewer.", its reviews get an entry with `action: "stopped"`); the item stays in review and is the person's. Fails when it isn't under agent review. Not from agent panes. |
+| `queue_verdict` | `id`, `verdict` (`accept` \| `follow_ups` \| `send_back` \| `needs_you`; dashes work too), `text` (required: the sign-off, the feedback, or what the person must decide; under 20000 characters) | Only from the pane of the item's current reviewer, while its review runs: anything else fails (`"A verdict comes only from the pane of <id>'s reviewer …"`, `"<id> has its verdict already"`, …). `follow_ups` needs a fix item of `id` added since the review started (`queue_add` with `fix_of`). The branch and worktree are compared with the item's `review_head` / `review_tree` first (git, off the event loop, so the reply waits for it): if the reviewer changed them, the verdict is recorded as `needs_you` with the text "The reviewer changed the worktree (<new commits; modified: files>), so its verdict (<label>) isn't acted on." and then the reviewer's text, nothing else happens, and the reply adds `changed` (the reason); the reviews entry has `not_acted_on: true`. Records the verdict on the item, in its reviews file and in its task log, closes the reviewer's pane, marks the follow-ups ready with `[queue] followups = "ready"`, and acts as the review mode lets (the runner, below). Replies `{id, verdict, action ("accepted" \| "sent_back" \| "for_you"), state, note? (for you: why), followups?}`. |
+| `queue_answer` | `id`, `text` (the answer, under 20000 characters) | Only from the item's lead's pane, while its worker's question waits on the lead (`lead_asked`): anything else fails (`"Only <id>'s lead answers or escalates its questions, from its own pane …"`, `"<id> isn't waiting on a question …"`, `"<id>'s question is the person's now (…)"`). Types the answer into the worker's pane (`<cortland from="lead" task=… kind="answer">`), logs it in the task file and the item's answers, and the item runs again. Replies `{id, answered: true}`. |
+| `queue_escalate` | `id`, `text` (why it's the person's) | As `queue_answer`, but the question becomes the person's: `lead_note` "The lead escalated: <text>", logged, and a needs-you event (kind `question`). Replies `{id, escalated: true, note}`. |
+| `queue_overrule` | `id`, `text` (your correction) | Not from an agent's pane. Needs a lead answer in the item's answers and its worker's pane open. Types "Correction from the person, overruling the lead: <text>" into the worker's pane (`<cortland from="the person" kind="correction">`), logs it (task file, answers: `{by: "you", kind: "overrule", text, overrules}`), and answers a blocked item. Replies `{id, sent: true}`. |
+| `queue_retry` | `id`, `unsandboxed` (bool) | review \| blocked \| stale → ready: the pane closes, the task ends, a clean worktree is removed, and the next run starts on a fresh branch (`queue/<id>-<slug>-2`, …). Started items after it go stale, and their workers are told to stop. `unsandboxed` sets the item's `sandbox: false` first (after a sandbox denial). Replies `{id, state, sandbox?, sandbox_allow?}`. |
+| `queue_allow` | `id`, `path` (absolute, existing) | After a sandbox denial: adds `path` to the item's `sandbox_allow` (mounted read-write on its runs) and retries it, as `queue_retry`. Refused for home itself, anything holding it, or `/`. Not from an agent's pane. |
+| `queue_drop` | `id` (item or stack), `remove_worktree` (bool) | → dropped (a stack: everything in it not done). Closes the pane and ends the task; `remove_worktree` removes the worktree even with changes. Started items after it go stale. |
+| `queue_order` | `ids` (item ids, in their new panel order) | Drag to reorder: the items get `order` 1, 2, 3, … in that order (others keep theirs). Replies `{order, changed}`. Not from an agent's pane. |
+| `queue_template` | | "+ Add": writes a new spec from the template to `new-item.md` (`new-item-2.md`, …) in the queue folder and replies `{file, root}` for the editor. The folder watcher leaves it alone until it's saved with changes. Not from an agent's pane. |
+| `queue_start` / `queue_stop` | | Turns this repository's runner on or off (off at first, and after a restart). Stopping starts nothing new; workers at work carry on. Replies as `queue_status`. |
+| `queue_stack_dismiss` | `id` (stack) | A ready stack's card goes: the stack file records `dismissed: <branch>`. It's back (and a new `needs` event is sent) only when the stack's branch changes, a fix item accepted later. Fails unless the stack is ready. Replies `{id, dismissed (the branch)}`. Not from an agent's pane. |
+| `queue_stack_diff` | `id` (stack) | For Open diff on the whole stack: a checkout of its branch, the worktree already on it or a new one (`worktree::ensure`, as `pane_split --worktree`). Replies `{worktree, base, branch}`; the window opens a changes pane on `worktree` against `base`. Fails unless the stack is ready and its branch exists. Not from an agent's pane. |
+| `queue_stack_pr` | `id` (stack) | For Open PR: the page to open in the browser, never a push, a `gh pr create` or a merge. Needs `gh` on `cortlandd`'s PATH. An open PR for the branch (`gh pr view <branch>`): its URL, `existing: true`. Else, with the branch on `origin` (`git ls-remote`): GitHub's compare page, `<gh repo view's url>/compare/<base>...<branch>?expand=1`. Else it fails with "<branch> isn't on GitHub yet: push it first (git push -u origin <branch>), then Open PR again. …". Replies `{url, existing, branch, base}`. Not from an agent's pane. |
+| `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
+
+**Items** also carry `pane` (the worker's pane, while it exists) in
+`queue_list` and `queue_show`, for the panel's Go to pane.
+
+**The folder watcher.** Any queue action makes `cortlandd` watch that
+repository's queue folder (made if missing) and its item files. A visible
+`*.md` whose name isn't an item id is adopted: it gets an id and becomes
+`<id>.md` (a `stack: true` plan becomes its stack and items), a draft unless
+it says `state: ready` and the ready rule allows it; the original file is
+removed. One that can't be adopted stays, and `queue_list`'s `errors` says
+why. After every change to the folder (an edit, a drop, the runner saving an
+item) and when the runner starts, stops or its `why` changes, attached
+windows get the state event `{kind: "queue", root, renamed?: [{from, to, id,
+stack?}], needs?}`. `needs` is set when an item just came to need you
+(blocked, stale, stopped by a limit, or a reviewer's verdict left for you,
+`kind` `review`; or its reviewer waits at a prompt in its pane, `kind`
+`reviewer_prompt`, the item still under review): `{id, title, state, kind?, reason, repo, pane?}`, for the window's desktop notification (`[notifications]
+needs_input`). When a `queue_accept` (yours or the reviewer's) or `queue_drop` leaves a stack ready with a branch it didn't
+have ready before (its last phase accepted, or a fix item accepted after), and you haven't dismissed that branch, `needs` is
+`{kind: "stack_ready", id (the stack), stack, title (the stack's), state: "done", branch, base, open_fixes, reason, repo}`,
+once; the window notifies "Queue: stack <title> is ready for a PR"; the panel refreshes on it, and an editor showing a renamed file
+follows it to its new name.
+
+**The runner** (in `cortlandd`) starts the first ready item, in panel
+order, whose dependencies are met and whose base can be decided, while
+fewer than `[queue] max_running` hold a slot (running, checking, blocked).
+It creates the branch `queue/<id>-<slug>` on the base (the default branch,
+or the one unmerged dependency's branch), a task whose `leadPane` is
+`queue:<repo root>` and whose request is the spec plus a handoff note per
+dependency, and starts the worker with `task_spawn` (`role` = the item id,
+`brief`, `worktree` = the branch, `sandbox` = the item's, default true, and,
+passed on to `pane_split` only for a queue-led task, `sandbox_trust`, `env`
+with the person's git identity as `GIT_AUTHOR_*` / `GIT_COMMITTER_*` from the
+repository's git config, `sandbox_ro` with the main checkout's task folder,
+and `sandbox_rw` with the item's `sandbox_allow`),
+in the window's `Queue · <repo>` tab: split beside the newest of the queue's
+worker panes still open (`task_spawn`'s `split_from`, only it sends), else,
+with none open (the first worker, or you closed the tab), as the only pane of
+a new background tab of that name (`pane_split`'s `new_tab_title`, §3.12). A worker that
+starts while another is opening the tab waits for it and splits beside it.
+There is no other pane in the tab, so it closes with its last worker
+(`pane_close` with `close_tab`). With no window attached nothing starts, and
+`why` says so.
+
+For a task led by `queue:<root>` nothing is typed into a lead: `report` moves
+the item to checking and runs `verify_run` on the worker's pane (failures go
+back to the worker once, as `<cortland from="Cortland" kind="checks">`, then
+the item goes to review marked failing); `question` blocks it (an answer by
+`pane_message` to the worker unblocks it); the worker's exit puts it in
+review with the reason; agent state `ready` blocks it with "waiting on a
+prompt in pane N" until the agent works again. Agent state `done` while it's
+still running (its turn ended with no report) reads the pane: a usage or
+rate limit blocks it with "usage limit: <line>" and pauses the runner
+(`paused_why`); in a sandboxed item, a denial (a read-only file system,
+permission denied, `bwrap:`) blocks it with "sandbox denied: <line>". A
+question starting "sandbox denied" is one too. `timeout` (`2h`, `90m`,
+`1h30m`, `45s`) counted from `started` while running, and `budget_usd`
+against the worker's cost from its telemetry and the rate card, stop the
+worker's process (the pane stays) and put the item in review with the
+reason. `task_ask` / `task_report` reply `delivered: true` with a `note`.
+
+**The reviewer.** Once checks pass (or the repo has none), unless the item's
+`review` (else `[queue] review`) is `off`, the runner records a new
+`review_round` and `review_started`, the branch's commit as `review_head` and
+the worktree's state as `review_tree` (`clean`, or a hash of every changed or
+untracked file's status and content, and its HEAD when that isn't the branch
+tip; the files themselves in `reports/<id>.review-state.json`; both kept in
+the item file only), and starts a reviewer with `task_spawn`
+in the item's task: `role` `reviewer`, the item's `review_by` (else `[queue]
+reviewer`, else the default reviewer: docs/queue.md, "Who reviews") as its command, `brief`, `worktree` = the item's branch,
+`direction` `down` and `split_from` = the worker's pane (else as a worker
+opens), the item's `sandbox`, `sandbox_trust` and the task folder in
+`sandbox_ro`. Its part says to read `git diff <base>...<branch>`, not the
+report, change nothing, and give one verdict with `queue_verdict`. The item
+stays in review (`agent_review: "reviewing"`) until it does. What the
+verdict leads to: `needs_you` is always the person's; `accept` and
+`follow_ups` accept only with `review: accept` (`queue_accept`'s path, logged
+from the reviewer; never a merge); `send_back` goes to the worker as
+`queue_send_back` does (`<cortland from="<task>.<n> reviewer"
+kind="feedback">`) with `review: send_back` or `accept` while `review_round`
+≤ `[queue] max_review_rounds` (default 2); anything else is left for the
+person with a `needs` event of `kind` `review`. A send back clears
+`verdict`, `verdict_text`, `followups`, `reviewer` and `review_started` (the
+round counts on); retry clears them all with `review_round`. For the
+reviewer, `report` gets a reminder typed into its pane; `question` becomes
+`needs_you` with the question; its exit, or a second turn ending
+(`agent_state done`) without a verdict, becomes `needs_you`; agent state
+`ready` sends a `needs` event of `kind` `reviewer_prompt` (the reviewer
+waits at a prompt in its pane; the item stays under review). `queue_accept` and `queue_send_back` while it
+reviews are refused; `queue_decide` stops it (its pane closes) and leaves the
+item to the person (a reviewer whose `task_spawn` is still in flight gets its
+pane closed and its worker marked `stopped` once it opens). The item counts
+as reviewing (`agent_review: "reviewing"`, refusals and all) from the moment
+its checks pass: `review_pending` is saved with the review state and cleared
+when the reviewer spawns (`review_started`), or when it can't start (then
+it's the person's). `queue_decide` clears `review_pending`,
+`review_started`, `reviewer` and `review_model`. A verdict counts only for
+the review it was given in (the same `review_started` and `review_round`
+once its worktree snapshot is done). The first queue action for a repository
+after `cortlandd` starts records `needs_you` ("The reviewer stopped: Cortland
+restarted before its verdict. …", why "the reviewer stopped: Cortland
+restarted") for every review started before it whose reviewer's pane isn't
+live.
+
+A worker's `question` (not "sandbox denied: …") on an item with a `lead`
+goes to the lead first when its pane is live and runs an agent: typed into it
+as `<cortland from="<task>.<n> <id>" task=… queue="<id>" kind="question">`
+(the item, the spec's title, the whole question, how to answer or escalate),
+with `lead_asked` set, a task-log note, and a `queue` event with no `needs`
+(the panel's `counts.with_lead`; the station's status "Blocked · asked the
+lead"; no card). Otherwise, and for prompts, limits and denials, it's the
+person's as before (`needs`), with `lead_note` saying why when there was a
+lead ("Not asked the lead: its pane is closed" / "…: no agent runs in its
+pane"). While the lead has it, the runner's clock (every 5 s) hands it to the
+person when the lead's pane is gone ("The lead's pane closed before it
+answered") or after `[queue] lead_timeout` (a duration, default `10m`; "The
+lead didn't answer within 10m"), logged as `fallback` in the answers. An
+answer to the worker by any path (the person's `pane_message`, the lead's
+`queue_answer`) clears `lead_asked` and `lead_note`, as do a new question and
+a retry.

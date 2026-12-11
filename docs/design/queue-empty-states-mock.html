@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Queue sidebar: empty and first-item states</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#11111b}
+a{color:#89b4fa}a:hover{color:#b4befe}
+button{font-family:inherit;cursor:pointer}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(137,180,250,.55)}50%{box-shadow:0 0 0 6px rgba(137,180,250,0)}}
+</style>
+</helmet>
+<div style="width:1240px;height:1060px;box-sizing:border-box;padding:40px 48px;background:#11111b;color:#cdd6f4;font-family:Inter,system-ui,sans-serif;display:flex;flex-direction:column;gap:28px">
+
+<div style="display:flex;flex-direction:column;gap:6px">
+<h1 style="margin:0;font-size:22px;font-weight:600">Queue sidebar · empty and first-item states</h1>
+<p style="margin:0;font-size:14px;color:#a6adc8">One calm message when nothing is queued. The runner control and sections appear only once there is something to run or review.</p>
+</div>
+
+<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start">
+
+<!-- 1. Empty, checks set up -->
+<div style="display:flex;flex-direction:column;gap:10px">
+<span style="font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">1 · Empty queue</span>
+<div style="height:660px;background:#1e1e2e;border-radius:12px;box-shadow:0 0 0 1px #313244;display:flex;flex-direction:column;overflow:hidden">
+<div style="height:44px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 14px 0 18px;background:#181825">
+<span style="font-size:13px;font-weight:600;letter-spacing:.06em">QUEUE <span style="font-weight:400;letter-spacing:0;color:#a6adc8">· queue-testbed</span></span>
+<button aria-label="Open full width" style="width:32px;height:32px;border:none;border-radius:16px;background:transparent;color:#a6adc8;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9"/></svg></button>
+</div>
+<div style="flex:none;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:16px;padding:40px 32px 0;text-align:center">
+<svg width="44" height="44" viewBox="0 0 44 44" fill="none" aria-hidden="true"><circle cx="9" cy="22" r="5" stroke="#585b70" stroke-width="2"/><circle cx="22" cy="22" r="5" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/><circle cx="35" cy="22" r="5" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/><path d="M14 22h3M27 22h3" stroke="#45475a" stroke-width="2"/></svg>
+<h2 style="margin:0;font-size:17px;font-weight:600">Nothing queued here yet</h2>
+<p style="margin:0;font-size:13px;line-height:1.55;color:#a6adc8">Queue work and Cortland runs it in the background, one worktree per item, then brings each result back for your review.</p>
+<button style="height:38px;padding:0 20px;border-radius:19px;border:none;background:#cba6f7;color:#1e1e2e;font-size:13px;font-weight:600">+ Add item</button>
+<p style="margin:0;font-size:12px;line-height:1.55;color:#a6adc8">or ask Claude to <span style="color:#cdd6f4">“queue this”</span>,<br>or drop a .md file into <span style="font-family:'JetBrains Mono',monospace;font-size:11px">.cortland/queue/</span></p>
+</div>
+</div>
+</div>
+
+<!-- 2. Empty, no checks -->
+<div style="display:flex;flex-direction:column;gap:10px">
+<span style="font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">2 · Empty, repo has no checks</span>
+<div style="height:660px;background:#1e1e2e;border-radius:12px;box-shadow:0 0 0 1px #313244;display:flex;flex-direction:column;overflow:hidden">
+<div style="height:44px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 14px 0 18px;background:#181825">
+<span style="font-size:13px;font-weight:600;letter-spacing:.06em">QUEUE <span style="font-weight:400;letter-spacing:0;color:#a6adc8">· cortland-linux</span></span>
+<button aria-label="Open full width" style="width:32px;height:32px;border:none;border-radius:16px;background:transparent;color:#a6adc8;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9"/></svg></button>
+</div>
+<div style="flex:none;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:16px;padding:40px 32px 0;text-align:center">
+<svg width="44" height="44" viewBox="0 0 44 44" fill="none" aria-hidden="true"><circle cx="9" cy="22" r="5" stroke="#585b70" stroke-width="2"/><circle cx="22" cy="22" r="5" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/><circle cx="35" cy="22" r="5" stroke="#585b70" stroke-width="2" stroke-dasharray="3 3"/><path d="M14 22h3M27 22h3" stroke="#45475a" stroke-width="2"/></svg>
+<h2 style="margin:0;font-size:17px;font-weight:600">Nothing queued here yet</h2>
+<p style="margin:0;font-size:13px;line-height:1.55;color:#a6adc8">Queue work and Cortland runs it in the background, one worktree per item, then brings each result back for your review.</p>
+<button style="height:38px;padding:0 20px;border-radius:19px;border:none;background:#cba6f7;color:#1e1e2e;font-size:13px;font-weight:600">+ Add item</button>
+<p style="margin:0;font-size:12px;line-height:1.55;color:#a6adc8">or ask Claude to <span style="color:#cdd6f4">“queue this”</span>,<br>or drop a .md file into <span style="font-family:'JetBrains Mono',monospace;font-size:11px">.cortland/queue/</span></p>
+</div>
+<div style="flex:none;margin:24px 32px 0;padding:12px 14px;border-radius:10px;background:#181825;display:flex;gap:10px;align-items:flex-start;text-align:left">
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#a6adc8" stroke-width="1.5" aria-hidden="true" style="flex:none;margin-top:1px"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.2v4M8 4.9v.1" stroke-linecap="round"/></svg>
+<div style="display:flex;flex-direction:column;gap:4px;font-size:12px;line-height:1.5;color:#a6adc8">
+<span><span style="color:#cdd6f4">No checks set up.</span> Results come back with the worker's report only.</span>
+<a href="#" style="font-weight:500;text-decoration:none">Set up checks →</a>
+</div>
+</div>
+</div>
+</div>
+
+<!-- 3. First items -->
+<div style="display:flex;flex-direction:column;gap:10px">
+<span style="font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">3 · First items, runner paused</span>
+<div style="height:660px;background:#1e1e2e;border-radius:12px;box-shadow:0 0 0 1px #313244;display:flex;flex-direction:column;overflow:hidden">
+<div style="height:44px;flex:none;display:flex;align-items:center;justify-content:space-between;padding:0 14px 0 18px;background:#181825">
+<span style="font-size:13px;font-weight:600;letter-spacing:.06em">QUEUE <span style="font-weight:400;letter-spacing:0;color:#a6adc8">· queue-testbed</span></span>
+<button aria-label="Open full width" style="width:32px;height:32px;border:none;border-radius:16px;background:transparent;color:#a6adc8;display:flex;align-items:center;justify-content:center"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9"/></svg></button>
+</div>
+<div style="padding:16px 18px;display:flex;flex-direction:column;gap:22px">
+
+<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+<button style="display:flex;align-items:center;gap:7px;height:34px;padding:0 14px 0 12px;border-radius:17px;border:none;background:#89b4fa;color:#1e1e2e;font-size:13px;font-weight:600">
+<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1l7 4-7 4z" fill="currentColor"/></svg>Start runner</button>
+<button style="height:34px;padding:0 14px;border-radius:17px;border:1px solid #45475a;background:transparent;color:#cdd6f4;font-size:13px">+ Add</button>
+</div>
+
+<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-radius:10px;background:#181825;font-size:12px;line-height:1.5;color:#a6adc8">
+<span style="width:7px;height:7px;border-radius:50%;background:#7f849c;margin-top:6px;flex:none"></span>
+<span><span style="color:#cdd6f4">Runner paused.</span> 2 ready items won't start until you start it.</span>
+</div>
+
+<div style="display:flex;flex-direction:column;gap:10px">
+<h3 style="margin:0;font-size:12px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#a6adc8">Tracks</h3>
+<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid #313244">
+<span style="flex:1;min-width:0;font-size:13px;font-weight:600">Multiply, then document</span>
+<span style="display:flex;align-items:center;gap:0">
+<span style="width:8px;height:8px;border-radius:50%;border:2px solid #a6adc8"></span><span style="width:12px;height:2px;background:#45475a"></span><span style="width:8px;height:8px;border-radius:50%;border:2px solid #7f849c"></span>
+</span>
+<span style="font-size:12px;color:#a6adc8;width:24px;text-align:right">0/2</span>
+</div>
+<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid #313244">
+<span style="width:8px;height:8px;border-radius:50%;border:2px solid #a6adc8;flex:none"></span>
+<span style="flex:1;min-width:0;font-size:13px">Subtract</span>
+<span style="font-size:12px;color:#a6adc8">Waiting for the runner</span>
+</div>
+<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid #313244">
+<span style="width:8px;height:8px;border-radius:50%;border:2px dashed #7f849c;flex:none"></span>
+<span style="flex:1;min-width:0;font-size:13px">Divide</span>
+<span style="font-size:12px;color:#a6adc8">Draft</span>
+</div>
+</div>
+
+</div>
+</div>
+</div>
+
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1240,"height":1060}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

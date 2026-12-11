@@ -1615,6 +1615,76 @@ private slots:
         QCOMPARE(rig.status(rig.at("one")), QString(" M src/a.txt\n"));
     }
 
+    // A changes pane whose folder is removed under it (a queue worktree
+    // Accept removed): no git error, and nothing of it to act on.
+    void changesPaneOnARemovedFolderShowsNoGitError() {
+        WorktreeRig rig({"gone"});
+        rig.write(rig.at("gone") + "/src/a.txt", "changed\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(rig.at("gone"));
+        m.setFollowedPane("11111111-1111-1111-1111-111111111111");
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        QVERIFY(QDir(rig.at("gone")).removeRecursively());
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QCOMPARE(m.error(), QString());
+        QCOMPARE(m.fileCount(), 0);
+        QCOMPARE(m.followedPane(), QString());
+        QVERIFY2(!m.message().contains("git") && !m.message().contains("Couldn't"), qPrintable(m.message()));
+        // Each scope the same, "this turn" included.
+        m.setScope(1);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), 5000);
+        QVERIFY(m.gone());
+        QCOMPARE(m.error(), QString());
+    }
+
+    // Removed while git was reading it (the folder was there when the load
+    // began): gone as well, not git's "cannot change to" error.
+    void changesPaneOnAFolderRemovedMidLoadIsGone() {
+        WorktreeRig rig({"mid"});
+        rig.write(rig.at("mid") + "/src/a.txt", "changed\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(rig.at("mid"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), 5000);
+        ChangesModel::setBeforeGitForTest([](const QString& root) { QDir(root).removeRecursively(); });
+        auto unhook = qScopeGuard([] { ChangesModel::setBeforeGitForTest({}); });
+        // Never an error along the way, not just once a later load saw it gone.
+        QStringList errors;
+        connect(&m, &ChangesModel::contentChanged, this, [&] {
+            if (!m.error().isEmpty()) errors << m.error();
+        });
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join('\n')));
+        QCOMPARE(m.error(), QString());
+        QVERIFY2(!m.message().contains("git") && !m.message().contains("Couldn't"), qPrintable(m.message()));
+    }
+
+    // A folder briefly missing (moved away and back): once it's back, the
+    // pane loads it and follows its changes again without being asked.
+    void changesPaneWatchesAFolderThatComesBack() {
+        WorktreeRig rig({"back"});
+        const QString path = rig.at("back");
+        rig.write(path + "/src/a.txt", "changed\n");
+        ChangesModel m;
+        m.setActive(true);
+        m.setRepositoryRoot(path);
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 1, 5000);
+        QVERIFY(QDir().rename(path, path + ".away"));
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(m.gone(), 5000);
+        QVERIFY(QDir().rename(path + ".away", path));
+        m.refresh();
+        QTRY_VERIFY_WITH_TIMEOUT(!m.gone() && m.fileCount() == 1, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!m.loading(), 5000);
+        // A change it's told of only by its watcher.
+        rig.write(path + "/src/b.txt", "new\n");
+        QTRY_COMPARE_WITH_TIMEOUT(m.fileCount(), 2, 10000);
+    }
+
     // MARK: - Turn coordinator
 
     void coordinatorSnapshotsHookedTurnStarts() {
@@ -5221,6 +5291,39 @@ max_auto_rounds = 3
         QVERIFY(verify::parseRepoFile("a = 1\n").hash != verify::parseRepoFile("a = 2\n").hash);
     }
 
+    // The queue's has_checks: a command to run, not just a verify.toml.
+    void verifyHasCommandsNeedsACommand() {
+        QTemporaryDir dir;
+        const QString root = dir.path();
+        QVERIFY(QDir().mkpath(root + "/.cortland"));
+        const auto write = [&](const QByteArray& text) {
+            QFile f(root + "/.cortland/verify.toml");
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(text);
+        };
+        const QVariantMap noGlobal;
+        const QVariantMap global = tomlTable("commands = [\"make test\"]\n");
+        // No file: the global list decides.
+        QVERIFY(!verify::hasCommands(root, noGlobal));
+        QVERIFY(verify::hasCommands(root, global));
+        // The starter Set up checks writes: every command commented out.
+        write(verify::starterFile());
+        QVERIFY(verify::parseRepoFile(verify::starterFile()).error.isEmpty());
+        QVERIFY(!verify::hasCommands(root, noGlobal));
+        // ...and its explicit empty list replaces the global one.
+        QVERIFY(!verify::hasCommands(root, global));
+        // One command uncommented.
+        write("commands = [\n  \"make test\",\n]\n");
+        QVERIFY(verify::hasCommands(root, noGlobal));
+        // Settings but no commands of its own: the global list stays.
+        write("timeout_seconds = 5\n");
+        QVERIFY(!verify::hasCommands(root, noGlobal));
+        QVERIFY(verify::hasCommands(root, global));
+        // A broken file runs nothing.
+        write("commands = [\n");
+        QVERIFY(!verify::hasCommands(root, global));
+    }
+
     void verifyTrustStoreAllowsExactContent() {
         QTemporaryDir state;
         verify::TrustStore store(state.filePath("cortland/verify-trust.json"));
@@ -5395,6 +5498,24 @@ max_auto_rounds = 3
         QVERIFY(error.contains("workspace"));
         QVERIFY(verify::sandboxedArgs(pane, "", "/w/repo", "x", &error).isEmpty());
         QVERIFY(verify::sandboxedArgs({"--bind", "a", "b"}, "/w/repo", "/w/repo", "x", &error).isEmpty());
+    }
+
+    // Another worktree removed after the pane started: its pointers, kept
+    // read-only under a read-only .git/worktrees, are gone and left out.
+    // Something gone under a read-write mount still fails the run.
+    void verifySandboxedArgsSkipVanishedProtects() {
+        QTemporaryDir tmp;
+        const QString git = tmp.path() + "/repo/.git";
+        QVERIFY(QDir().mkpath(git + "/worktrees/mine"));
+        const QString gone = git + "/worktrees/gone/commondir";
+        const QString hooks = git + "/hooks";
+        const QStringList pane{"--bind", git, git, "--ro-bind", git + "/worktrees", git + "/worktrees",
+                               "--ro-bind", gone, gone, "--ro-bind", hooks, hooks,
+                               "--bind", git + "/worktrees/mine", git + "/worktrees/mine", "--", "claude"};
+        const QStringList a = verify::sandboxedArgs(pane, tmp.path() + "/repo", tmp.path() + "/repo", "true");
+        QVERIFY(!a.contains(gone));
+        QCOMPARE(a.count(hooks), 2);
+        QVERIFY(a.contains(git + "/worktrees/mine"));
     }
 
     void verifyMainRepositoryOfAWorktree() {

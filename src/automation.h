@@ -199,7 +199,9 @@ signals:
     // every pane's agent.
     void paneRegistered(TerminalView* view);
     // `options`: "sandbox" and "sandboxNetwork" (bools) when the request
-    // set them; QML falls back to [sandbox] for whatever is missing.
+    // set them; QML falls back to [sandbox] for whatever is missing. An
+    // empty `paneId` with options.newTabTitle: the pane opens a background
+    // tab of its own with that title (the queue's first worker).
     void splitRequested(int requestId, const QString& paneId, const QString& direction, const QString& cwd,
                         const QStringList& argv, bool focus, const QVariantMap& options);
     void focusRequested(const QString& paneId);
@@ -208,7 +210,9 @@ signals:
     // nowhere in particular when it is empty; `approvals` says edits are
     // waiting for review.
     void attentionRequested(const QString& paneId, bool approvals);
-    void closeRequested(const QString& paneId);
+    // withTab: Cortland's own close of a run's pane (queue close_tab, task
+    // close or done), which takes the changes pane following it too.
+    void closeRequested(const QString& paneId, bool withTab);
     // `options` as for splitRequested.
     void newTabRequested(const QString& cwd, const QVariantMap& options);
     // show_diff with empty old and new: open the file for reading.
@@ -250,6 +254,9 @@ private:
     // pane_split's work, shared with task_spawn (`worker`: "task worker-id"
     // to register the new pane as that worker, or empty).
     void splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker);
+    // pane_split with new_tab_title and no pane_id: the pane opens a tab of
+    // its own (splitRequested with an empty paneId and options.newTabTitle).
+    void newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const QString& worker);
     // A request's sandbox and sandbox_network, as splitRequested's options;
     // a request from a sandboxed pane always gets a sandboxed pane.
     QVariantMap sandboxOptions(IpcConnection* c, const QJsonObject& r) const;

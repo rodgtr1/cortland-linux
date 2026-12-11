@@ -2,11 +2,14 @@
 
 #include "daemonprotocol.h"
 #include "panenames.h"
+#include "queue.h"
 #include "streamscanner.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 
 #include <QByteArray>
+#include <QDateTime>
+#include <QFileSystemWatcher>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -223,6 +226,20 @@ public:
     QJsonObject riskForTest(const QString& sessionId) const;
     int riskScansForTest() const { return m_riskScans; }
     int taskFileWritesForTest() const { return m_taskFileWrites; }
+    // The queue's worktree snapshots (a review's start, a verdict's check)
+    // take this long more; and how many a review's start has taken.
+    void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }
+    int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
+    // As if a pane were opening root's queue tab (on), or had opened it (off).
+    void setQueueOpeningTabForTest(const QString& root, bool on) {
+        if (on) m_queues[root].openingTab = true;
+        else queueTabOpened(root, QString());
+    }
+    void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
+    bool paneLiveForTest(const QString& paneId) const {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s && !s->exited;
+    }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
     void flushDirtyTasks();
@@ -368,10 +385,17 @@ private:
                             const DaemonSession* callerSession);
     void handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& workerKey,
                             const QString& callerPane, const DaemonSession* callerSession);
+    // A queue worker's start (pane_split's sandbox_trust and sandbox_ro).
+    struct SpawnExtras {
+        bool trustWorkspace;  // no initializers: `= {}` below value-initializes (false)
+        QStringList extraRo;
+        QStringList extraRw;
+    };
     DaemonSession* spawnHeadlessSession(const QString& paneId, const QString& cwd, const QStringList& argv,
                                         const QString& name, const QStringList& extraEnv, bool sandboxed,
                                         bool sandboxAllowNetwork, const QVariantMap& sandboxConfine,
-                                        const QString& worktreeBranch, QString* error);
+                                        const QString& worktreeBranch, QString* error,
+                                        const SpawnExtras& extras = {});
     void reloadOpenTasksFromSessions();
     void handleWorktree(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
                         const DaemonSession* callerSession);
@@ -394,6 +418,161 @@ private:
     void setTabLayout(const QString& tabId, const QJsonObject& layout, qint64 atMs = 0);
     void forgetSessionInTabLayouts(const QString& sessionId);
     QJsonArray tabLayoutsJson() const;
+
+    // The queue's runner (docs/queue.md, daemonqueue.cpp): one per repository,
+    // off until queue_start, only with [queue] enabled. Cortland leads each
+    // item's task: its leadPane is "queue:<repo root>", and what a worker
+    // sends its lead comes here instead of into a pane.
+    struct QueueRunner {
+        QString root;
+        bool on = false;
+        // A worker's pane is opening the "Queue · <repo>" tab; the next
+        // workers wait for it so they split beside it (tabWaiters).
+        bool openingTab = false;
+        QList<std::function<void()>> tabWaiters;
+        QString why;  // why nothing is starting, for queue_status
+        QString paused;  // why the runner paused itself (a usage limit); you resume it
+        bool ticking = false;
+        bool tickAgain = false;
+        QSet<QString> starting;  // items being started (worktree, task, pane)
+        QSet<QString> checking;  // items whose checks are running
+        QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
+        QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
+        QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
+        QSet<QString> reviewStarting;  // items whose review is starting (the worktree's snapshot)
+        QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
+        QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
+        bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+    };
+    static bool isQueueLead(const QString& leadPane);
+    static QString queueRootOf(const QString& leadPane);
+    void handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane,
+                     const DaemonSession* callerSession);
+    // `adder`: the agent's pane a queue_add comes from, which leads what it adds.
+    void queueAction(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& root, bool agent,
+                     const QString& adder = {}, bool restricted = false);
+    // queue_add's work: the reply ({ok, result} or {ok: false, error}).
+    // `dropped`: a file dropped into the folder, adopted as it says (a draft
+    // unless it says ready and may be).
+    QJsonObject queueAdd(const QString& root, const QJsonObject& r, bool agent, bool dropped = false,
+                         const QString& adder = {}, bool restricted = false);
+    // The folder watcher (phase 3): watches root's queue folder and its item
+    // files; a change adopts dropped files (an id, a rename, draft) and tells
+    // the windows ({kind: "queue", root, renamed?}) so their panels refresh.
+    void queueWatch(const QString& root);
+    void queueFolderChanged(const QString& root);
+    // `needs`: an item that just came to need you ({id, title, kind, reason,
+    // pane}), for the window's desktop notification.
+    void queueChanged(const QString& root, const QJsonArray& renamed = {}, const QJsonObject& needs = {});
+    // `kind` and `reason` override the item's (a review's: "review" and the
+    // verdict).
+    void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
+                       const QString& reason = {});
+    // Stack ready (docs/queue.md): the branch for one PR of `stack` once every
+    // phase is accepted, else empty; and, after an accept or drop, the needs
+    // event {kind: "stack_ready", …} when that branch is new (it wasn't ready
+    // before, or a fix moved it) and you haven't dismissed it.
+    QString queueStackReadyBranch(const QString& root, const QString& stack);
+    void queueStackReadyCheck(const QString& root, const QString& stack, const QString& branchBefore);
+    // A worker's turn ended without a report: a usage limit pauses the
+    // runner, a sandbox denial blocks the item (never silent).
+    void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);
+    // Stops a running item's worker (its process; the pane stays to read)
+    // and sends the item to review with `reason`: timeout and budget_usd.
+    void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
+    // Every few seconds while items run: their timeouts.
+    void queueCheckLimits();
+    // A worker's cost from its telemetry: budget_usd.
+    void queueWorkerCost(const QString& paneId, double costUsd);
+    QTimer* m_queueClock = nullptr;
+    QFileSystemWatcher* m_queueWatcher = nullptr;
+    // Mail and events for a queue lead; true when `childId` reports to one.
+    bool queueWorkerEvent(const QString& childId, const QJsonObject& event);
+    // A message reached a worker pane: a blocked item's answer.
+    void queueMessaged(const QString& paneId);
+    void queueTick(const QString& root);
+    void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
+                    const QStringList& handoffReports);
+    void queueRunChecks(const QString& root, const QString& id);
+    // The queue's tab was opened (its first pane `opened`, or none: it failed):
+    // once that pane is in a window, the panes waiting on it (tabWaiters) go on.
+    void queueTabOpened(const QString& root, const QString& opened);
+    static QString queueTabTitle(const QString& root);
+    // A live worker pane in root's "Queue · <repo>" tab to split the next
+    // worker from; empty when there's none (the next worker opens the tab).
+    QString queueTabPane(const QString& root) const;
+    // Ends an item's run: closes its pane, finishes its task, and removes the
+    // worktree (`force`: even with changes; else only a clean one, noting why
+    // not in the item). Saves the item.
+    void queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force);
+    // Items started on `id`'s work go stale (it was retried or dropped).
+    void queueMarkStale(const QString& root, const QString& id);
+    // Accept and send back, as you (queue_accept, queue_send_back) or the
+    // reviewer (its verdict, as far as [queue] review lets it): the item is
+    // saved, its task logged, and the worker's run ended or messaged. Empty
+    // when done, else why not (the item is left as it was).
+    QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    // Why send back can't go now (not in review, or its worker has ended), if it can't.
+    QString queueSendBackError(const queue::Item& item) const;
+    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    // Closes a queue pane (a worker's or reviewer's) in its window, its tab
+    // too when it's the last there.
+    void queueClosePane(const QString& paneId);
+    // The agent review (docs/queue.md, "The reviewer"): once checks pass, a
+    // reviewer worker in the item's task, beside its worker; its verdict
+    // (queue_verdict, from its pane only) goes as far as [queue] review lets.
+    // It snapshots the branch and worktree first (off the event loop), so a
+    // verdict from a reviewer that changed them isn't acted on.
+    // An item counts as reviewing from the moment its checks pass
+    // (review_pending, saved with its review state), not only once its
+    // reviewer spawns, so it's never yours in between.
+    void queueStartReview(const QString& root, const QString& id);
+    // Whether the item's review can start: [queue] review isn't off, and its
+    // task and worker are there.
+    bool queueCanReview(const queue::Item& item) const;
+    // Its review won't start after all: review_pending cleared, so it's yours.
+    void queueReviewNotStarting(const QString& root, queue::Item& item);
+    void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
+    // Reviews started before this cortlandd whose reviewer is gone become
+    // the person's ("the reviewer stopped: Cortland restarted"). Once per
+    // repository, from queueWatch.
+    // Also a question asked of a lead before it, whose lead's pane is gone.
+    void queueRecoverReviews(const QString& root);
+    // After a restart: the queues open queue tasks name are loaded, so
+    // their timeouts and lead_timeout run before any queue action.
+    void queueLoadTaskRoots();
+    void queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane);
+    // Records `verdict` (and its whole text) on the item, in its reviews
+    // file and its task, closes the reviewer's pane, and acts on it.
+    // `forYou`: not acted on whatever the mode, for this reason (the
+    // reviewer changed the worktree, or it stopped).
+    QJsonObject queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict, const QString& text,
+                                  const QString& by, const QString& forYou = QString());
+    // What the item's reviewer sends its lead: a report or question isn't a
+    // verdict, an exit or a second turn without one hands it to you.
+    void queueReviewerEvent(const QString& root, taskboard::Task& task, taskboard::Worker& reviewer,
+                            const QJsonObject& event);
+    // Stops the item's running (or starting) review (you acted first): its
+    // pane closes, and the review's fields (reviewer, model, pending,
+    // started) are cleared; one still spawning closes when its pane opens.
+    void queueStopReview(const QString& root, queue::Item& item, const QString& why);
+    // The lead (docs/queue.md, "The lead"): a worker's question goes to its
+    // item's lead first (the planning agent's pane), else to you with why.
+    // `question` is the whole question.
+    void queueRouteQuestion(const QString& root, queue::Item& item, const QString& workerPane, const QString& question);
+    // The lead's question is yours now (it didn't answer in time, its pane
+    // closed, or it escalated): `note` shows above the question.
+    void queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,
+                           const QString& by, const QString& text = {});
+    // queue_answer and queue_escalate, from the item's lead's pane only.
+    void queueLeadReply(IpcConnection* conn, const QString& action, const QJsonObject& r, const QString& callerPane);
+    // The rest, once the item and its repository are found (and loaded).
+    void queueLeadReplyIn(IpcConnection* conn, const QString& action, const QString& id, const QString& text,
+                          const QString& root, queue::Item item);
+    // The item's worker's pane, if it's open.
+    QString queueWorkerPane(const queue::Item& item) const;
+    QHash<QString, QueueRunner> m_queues;
+    const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 
     // Checks for sessions with no pane (daemonchecks.cpp): the project's
     // commands after a turn that changed files, as a window runs them for its
@@ -563,6 +742,8 @@ private:
     QTimer m_taskSaveTimer;
     QSet<QString> m_dirtyTasks;
     int m_taskFileWrites = 0;
+    int m_queueSnapDelayMs = 0;
+    int m_queueReviewSnaps = 0;
     QString m_lastError;
 };
 

@@ -59,9 +59,10 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "name", "task", "role", "part",
-                                        "done_when", "exec", "log_path", "agent", "remember"};
+                                        "done_when", "exec", "log_path", "agent", "remember", "new_tab_title"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
-                                      "raise", "accepted", "wait"};
+                                      "raise", "accepted", "wait", "sandbox_trust", "close_tab",
+                                      "inherit_sandbox"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -736,8 +737,16 @@ QVariantList Automation::agentInbox() const {
                                         beingFixed.contains(f.checks.value("root").toString()));
         const QVariantMap risk = m_riskSummary ? m_riskSummary(f.paneId) : QVariantMap();
         bucket = agentinbox::withRisk(bucket, risk.value("counts").toBool());
-        if (w && (w->status == "waiting on lead" || w->status == "reported"))
+        // A queue worker's lead is you (cortlandd's runner): its question needs
+        // you, like an agent at a prompt, until it's answered.
+        const bool queueAsks = w && task && task->leadPane.startsWith(QLatin1String("queue:")) &&
+                               w->status == "waiting on lead" && !f.exited;
+        if (queueAsks) {
+            bucket = agentinbox::Asking;
+            status = tr("Asks you (queue) · %1").arg(clock);
+        } else if (w && (w->status == "waiting on lead" || w->status == "reported")) {
             status += QStringLiteral(" · ") + (w->status == "reported" ? tr("reported") : tr("asked its lead"));
+        }
 
         // Its last word: what it last told its lead, else its session's title.
         QString lastReply;
@@ -1390,8 +1399,11 @@ QJsonObject Automation::taskJson(const taskboard::Task& t) const {
         }
         workers << o;
     }
-    return {{"task", t.id}, {"title", t.title}, {"file", t.file}, {"done", t.done}, {"lead", t.leadPane},
-            {"workers", workers}};
+    QJsonObject out{{"task", t.id}, {"title", t.title}, {"file", t.file}, {"done", t.done}, {"lead", t.leadPane},
+                    {"workers", workers}};
+    if (!t.queueItem.isEmpty()) out["queue_item"] = t.queueItem;
+    if (const QString root = taskboard::queueRoot(t); !root.isEmpty()) out["queue_root"] = root;
+    return out;
 }
 
 QString Automation::closeBlocker(const taskboard::Worker& w) const {
@@ -1554,7 +1566,8 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         if (!r.value("force").toBool())
             if (const QString why = closeBlocker(*w); !why.isEmpty())
                 return c->reply(fail(QStringLiteral("%1 is %2; pass --force to close it anyway").arg(w->id, why)));
-        if (TerminalView* v = pane(w->paneId); v && tabPaneCount(v->tabId()) > 1) emit closeRequested(w->paneId);
+        // A worker alone in its tab goes with its tab.
+        if (pane(w->paneId)) emit closeRequested(w->paneId, true);
         return c->reply(ok());
     }
 
@@ -1573,10 +1586,11 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         task->done = true;
         logToTask(*task, caller == task->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), QString(), "done",
                   QStringLiteral("Task finished; its workers' panes are closed."));
+        // A worker alone in its tab goes with its tab.
         QStringList closing;
         for (const taskboard::Worker& w : task->workers)
-            if (TerminalView* v = pane(w.paneId); v && tabPaneCount(v->tabId()) > 1) closing << w.paneId;
-        for (const QString& p : closing) emit closeRequested(p);
+            if (pane(w.paneId)) closing << w.paneId;
+        for (const QString& p : closing) emit closeRequested(p, true);
         return c->reply(ok({{"task", id}, {"file", m_tasks.value(id).file}}));
     }
 
@@ -1596,7 +1610,27 @@ QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) c
     if ((c && c->restricted()) || (caller && caller->sandboxed())) {
         options["sandbox"] = true;
         if (!caller || !caller->sandboxAllowNetwork()) options["sandboxNetwork"] = false;
+        return options;
     }
+    // A queue worker's start (cortlandd's task_spawn for the queue): its
+    // worktree trusted in the sandbox's copy of ~/.claude.json, the git
+    // identity in its environment, its task file's folder read-only, and
+    // what you allowed it after a sandbox denial read-write.
+    // Never from a sandboxed caller, which could otherwise widen a sandbox.
+    if (r.value("sandbox_trust").toBool()) options["trustWorkspace"] = true;
+    // inherit_sandbox false: a split doesn't take on the source pane's
+    // sandbox (a queue worker beside another, each in its own worktree).
+    if (r.contains("inherit_sandbox") && !r.value("inherit_sandbox").toBool()) options["inheritSandbox"] = false;
+    QStringList env, ro, rw;
+    for (const QJsonValue& v : r.value("env").toArray())
+        if (const QString e = v.toString(); e.indexOf('=') > 0 && e.size() < 4096) env << e;
+    for (const QJsonValue& v : r.value("sandbox_ro").toArray())
+        if (const QString p = v.toString(); p.startsWith('/')) ro << QDir::cleanPath(p);
+    for (const QJsonValue& v : r.value("sandbox_rw").toArray())
+        if (const QString p = v.toString(); p.startsWith('/')) rw << QDir::cleanPath(p);
+    if (!env.isEmpty()) options["env"] = env;
+    if (!ro.isEmpty()) options["extraRo"] = ro;
+    if (!rw.isEmpty()) options["extraRw"] = rw;
     return options;
 }
 
@@ -1681,6 +1715,12 @@ QString Automation::confinedDirectory(const TerminalView* caller, const QString&
 
 void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QString& paneId, const QString& worker) {
     const QString dir = r.value("direction").toString();
+    // new_tab_title (cortlandd, the queue's first worker): no pane to split
+    // from; the new pane opens a tab of its own with that title, in the
+    // background (docs/queue.md, "Where workers live"). Never from the
+    // sandbox socket.
+    if (!r.value("pane_id").isString() && r.value("new_tab_title").isString() && !(c && c->restricted()))
+        return newTabPaneRequest(c, r, worker);
     if (!isUuid(paneId) || (dir != "right" && dir != "horizontal" && dir != "down" && dir != "vertical"))
         return c->reply(fail("Invalid arguments for command: pane_split"));
     QString cwd;
@@ -1741,14 +1781,23 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
             worktreeRepo = caller->sandboxRoot();
         }
     }
+    // worktree_repo: the repository cortlandd's queue pins for the worktree
+    // (its root), in place of the source pane's folder, which a sandboxed
+    // worker beside it chooses. Only from an unrestricted caller.
+    QString pinnedRepo;
+    if (!(c && c->restricted()) && r.contains("worktree_repo")) {
+        pinnedRepo = validatedDirectory(r.value("worktree_repo").toString());
+        if (pinnedRepo.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
+    }
     const QString sourceDir = !from.isEmpty() && from != "~" ? from : QString();
     const QString direction = dir == "right" || dir == "horizontal" ? "row" : "column";
     const bool focus = r.value("focus").toBool(true);
     const QVariantMap options = sandboxOptions(c, r);
     if (r.contains("worktree")) {
-        // The repository is the source pane's, else the request's cwd, else
-        // ours; the worktree path overrides cwd.
+        // The repository is the one pinned, else the source pane's, else the
+        // request's cwd, else ours; the worktree path overrides cwd.
         const QString repoDir = !worktreeRepo.isEmpty() ? worktreeRepo
+                              : !pinnedRepo.isEmpty()  ? pinnedRepo
                               : !sourceDir.isEmpty()   ? sourceDir
                               : !cwd.isEmpty()         ? cwd
                                                        : QDir::currentPath();
@@ -1799,6 +1848,50 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
     if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
     emit splitRequested(id, paneId, direction, cwd, argv, focus, options);
+}
+
+void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const QString& worker) {
+    const QString cwd = validatedDirectory(r.value("cwd").toString());
+    if (cwd.isEmpty()) return c->reply(fail("Invalid arguments for command: pane_split"));
+    QStringList argv;
+    const QJsonArray a = r.value("command").toArray();
+    if (a.size() > 256) return c->reply(fail("Invalid arguments for command: pane_split"));
+    for (const QJsonValue& v : a) {
+        if (v.toString().size() > 32768) return c->reply(fail("Invalid arguments for command: pane_split"));
+        argv << v.toString();
+    }
+    const QString branch = r.value("worktree").toString();
+    if (r.contains("worktree") && !worktree::isValidBranchName(branch))
+        return c->reply(fail("Invalid arguments for command: pane_split"));
+    QString name;
+    if (r.contains("name")) {
+        QString error;
+        name = panenames::normalized(r.value("name").toString(), &error);
+        if (name.isNull()) return c->reply(fail(error));
+        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
+            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+    }
+    QSet<QString> tabs;
+    for (TerminalView* v : panes()) tabs.insert(v->tabId());
+    if (tabs.size() >= 20) return c->reply(fail("Tab limit (20) reached; close a tab first"));
+    QVariantMap options = sandboxOptions(c, r);
+    options["newTabTitle"] = r.value("new_tab_title").toString().left(80);
+    QPointer<IpcConnection> conn(c);
+    auto open = [this, conn, argv, options, name, worker](const QString& dir) {
+        if (!conn) return;
+        const int id = m_nextRequest++;
+        m_pendingSplits.insert(id, conn);
+        if (!name.isEmpty()) m_pendingNames.insert(id, name);
+        if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
+        emit splitRequested(id, QString(), "row", dir, argv, false, options);
+    };
+    if (!r.contains("worktree")) return open(cwd);
+    inBackground(this, [branch, cwd]() { return worktree::ensure(branch, cwd); },
+                 [conn, open](const worktree::Result<QString>& res) {
+                     if (!conn) return;
+                     if (!res.value) return conn->reply(fail(res.error));
+                     open(*res.value);
+                 });
 }
 
 // --- dispatch ---------------------------------------------------------------------------
@@ -2188,9 +2281,12 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
     if (action == "pane_close") {
         if (!isUuid(paneId)) return invalid();
         TerminalView* v = pane(paneId);
-        if (!v || tabPaneCount(v->tabId()) <= 1)
+        // close_tab (cortlandd, ending a queue item's run): a tab's last pane
+        // goes with its tab. Never from the sandbox socket.
+        const bool closeTab = !restricted && r.value("close_tab").toBool();
+        if (!v || (tabPaneCount(v->tabId()) <= 1 && !closeTab))
             return c->reply(fail("Pane not found or cannot close the last pane"));
-        emit closeRequested(paneId);
+        emit closeRequested(paneId, closeTab);
         return c->reply(ok());
     }
 
@@ -2702,7 +2798,8 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
     }
     if (kind == QLatin1String("close_pane")) {
         const QString paneId = event.value(QStringLiteral("paneId")).toString();
-        if (TerminalView* v = pane(paneId); v && tabPaneCount(v->tabId()) > 1) emit closeRequested(paneId);
+        // task done's: a worker alone in its tab goes with its tab.
+        if (pane(paneId)) emit closeRequested(paneId, true);
         return;
     }
 }

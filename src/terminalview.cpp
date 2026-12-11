@@ -899,6 +899,7 @@ void TerminalView::start() {
     launchReq.sandboxed = m_sandboxed;
     launchReq.sandboxAllowNetwork = m_sandboxAllowNetwork;
     launchReq.sandboxConfine = m_sandboxConfine;
+    launchReq.sandboxTrustWorkspace = m_sandboxTrustWorkspace;
 
     const panelaunch::Spec launchSpec = panelaunch::buildSpec(launchCfg, launchReq);
     const panelaunch::Result launch = panelaunch::prepare(launchSpec);

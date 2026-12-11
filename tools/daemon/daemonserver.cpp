@@ -18,6 +18,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSocketNotifier>
+#include <QScopeGuard>
 #include <QTimeZone>
 #include <QUuid>
 
@@ -249,6 +250,7 @@ void DaemonClient::closeNow() {
 
 void DaemonClient::onReadable() {
     char buf[65536];
+    bool hungUp = false;
     while (m_fd >= 0) {
         const ssize_t n = ::recv(m_fd, buf, sizeof buf, 0);
         if (n > 0) {
@@ -257,9 +259,16 @@ void DaemonClient::onReadable() {
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        closeNow();
-        return;
+        hungUp = true;
+        break;
     }
+    // The frames that came before a hang-up still count: a window closing a
+    // pane sends Kill and closes its socket, often before reading the Ack, so
+    // the Kill and the hang-up can arrive in one read. Dropping it left the
+    // closed pane's shell running, detached.
+    auto hangUp = qScopeGuard([&] {
+        if (hungUp) closeNow();
+    });
     while (m_fd >= 0) {
         Frame frame;
         const DecodeResult res = decodeFrame(m_inbuf, frame);

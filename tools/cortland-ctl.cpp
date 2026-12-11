@@ -275,6 +275,171 @@ QJsonObject taskRequest(const QStringList& args) {
     throw CliError{"task requires a subcommand: new | spawn | status | note | accept | close | done"};
 }
 
+// cortland-ctl queue … (docs/queue.md): every request names the repository by
+// this shell's directory.
+QJsonObject queueRequest(const QStringList& args) {
+    const QString sub = args.value(0);
+    QJsonObject r{{"cwd", QDir::currentPath()}};
+    auto needId = [&](const QString& what) {
+        if (args.size() < 2 || args[1].startsWith("--")) throw CliError{"queue " + sub + " requires " + what};
+        r["id"] = args[1];
+    };
+    if (sub == "add") {
+        r["action"] = "queue_add";
+        QStringList words;
+        QJsonArray after;
+        for (int i = 1; i < args.size(); ++i) {
+            const QString a = args[i];
+            auto value = [&]() -> QString {
+                if (++i >= args.size()) throw CliError{a + " requires a value"};
+                return args[i];
+            };
+            if (a == "--file") {
+                const QString path = expandTilde(value());
+                QFile f(path == "-" ? QString() : path);
+                if (path == "-") {
+                    if (!f.open(stdin, QIODevice::ReadOnly)) throw CliError{"Couldn't read stdin"};
+                } else if (!f.open(QIODevice::ReadOnly)) {
+                    throw CliError{"Couldn't read " + path};
+                }
+                r["text"] = QString::fromUtf8(f.readAll());
+            } else if (a == "--title") {
+                r["title"] = value();
+            } else if (a == "--after") {
+                for (const QString& id : value().split(',', Qt::SkipEmptyParts)) after << id.trimmed();
+            } else if (a == "--after-mode") {
+                r["after_mode"] = value();
+            } else if (a == "--worker") {
+                r["worker"] = value();
+            } else if (a == "--done-when") {
+                r["done_when"] = value();
+            } else if (a == "--fix-of") {
+                r["fix_of"] = value();
+            } else if (a == "--ready") {
+                r["ready"] = true;
+            } else if (a.startsWith("--")) {
+                throw CliError{"Unknown queue add option: " + a};
+            } else {
+                words << a;
+            }
+        }
+        if (!after.isEmpty()) r["after"] = after;
+        if (!words.isEmpty()) {
+            if (r.contains("text")) throw CliError{"queue add takes a spec or --file, not both"};
+            r["text"] = textArg(words);
+        }
+        if (!r.contains("text")) throw CliError{"queue add requires the spec (or - to read it from stdin), or --file"};
+        return r;
+    }
+    if (sub == "list") {
+        r["action"] = "queue_list";
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--json") continue;
+            if ((args[i] == "--state" || args[i] == "--stack") && i + 1 < args.size()) {
+                const QString key = args[i].mid(2);
+                r[key] = args[++i];
+            } else {
+                throw CliError{"queue list supports only --state S, --stack s… and --json"};
+            }
+        }
+        return r;
+    }
+    if (sub == "show") {
+        r["action"] = "queue_show";
+        needId("an item id");
+        return r;
+    }
+    if (sub == "retry") {
+        r["action"] = "queue_retry";
+        needId("an item id");
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--unsandboxed") r["unsandboxed"] = true;
+            else throw CliError{"queue retry supports only --unsandboxed"};
+        }
+        return r;
+    }
+    if (sub == "allow") {
+        r["action"] = "queue_allow";
+        needId("an item id and a path");
+        if (args.size() != 3) throw CliError{"queue allow takes an item id and one path"};
+        r["path"] = QFileInfo(args[2]).absoluteFilePath();
+        return r;
+    }
+    if (sub == "ready" || sub == "accept" || sub == "decide") {
+        r["action"] = "queue_" + sub;
+        needId(sub == "ready" ? "an item or stack id" : "an item id");
+        if (args.size() > 2) throw CliError{"queue " + sub + " takes one id"};
+        return r;
+    }
+    if (sub == "send-back") {
+        r["action"] = "queue_send_back";
+        needId("an item id and your feedback");
+        if (args.size() < 3) throw CliError{"queue send-back requires your feedback (or - to read it from stdin)"};
+        r["text"] = textArg(args.mid(2));
+        return r;
+    }
+    if (sub == "verdict") {
+        // The item's reviewer's, from its pane: accept | follow_ups | send_back | needs_you.
+        r["action"] = "queue_verdict";
+        needId("an item id, a verdict and its text");
+        if (args.size() < 4)
+            throw CliError{"queue verdict requires the verdict (accept | follow_ups | send_back | needs_you) and its "
+                           "text (or - to read it from stdin)"};
+        r["verdict"] = args[2];
+        r["text"] = textArg(args.mid(3));
+        return r;
+    }
+    if (sub == "answer" || sub == "escalate") {
+        // The item's lead's, from its pane: the answer goes to the worker, an
+        // escalation hands the question to the person.
+        r["action"] = "queue_" + sub;
+        needId(sub == "answer" ? "an item id and the answer" : "an item id and why it's the person's");
+        if (args.size() < 3)
+            throw CliError{sub == "answer" ? "queue answer requires the answer (or - to read it from stdin)"
+                                           : "queue escalate requires why it's the person's to decide (or - to read it "
+                                             "from stdin)"};
+        r["text"] = textArg(args.mid(2));
+        return r;
+    }
+    if (sub == "overrule") {
+        r["action"] = "queue_overrule";
+        needId("an item id and your correction");
+        if (args.size() < 3) throw CliError{"queue overrule requires your correction (or - to read it from stdin)"};
+        r["text"] = textArg(args.mid(2));
+        return r;
+    }
+    if (sub == "drop") {
+        r["action"] = "queue_drop";
+        needId("an item or stack id");
+        for (int i = 2; i < args.size(); ++i) {
+            if (args[i] == "--remove-worktree") r["remove_worktree"] = true;
+            else throw CliError{"queue drop supports only --remove-worktree"};
+        }
+        return r;
+    }
+    if (sub == "new") {
+        if (args.size() > 1) throw CliError{"queue new takes no arguments"};
+        r["action"] = "queue_template";
+        return r;
+    }
+    if (sub == "order") {
+        r["action"] = "queue_order";
+        QJsonArray ids;
+        for (const QString& a : args.mid(1))
+            for (const QString& id : a.split(',', Qt::SkipEmptyParts)) ids << id.trimmed();
+        if (ids.isEmpty()) throw CliError{"queue order requires item ids in their new order"};
+        r["ids"] = ids;
+        return r;
+    }
+    if (sub == "start" || sub == "stop" || sub == "status") {
+        if (args.size() > 1) throw CliError{"queue " + sub + " takes no arguments"};
+        r["action"] = "queue_" + sub;
+        return r;
+    }
+    throw CliError{"queue requires a subcommand: add | list | show | ready | accept | send-back | decide | retry | "
+                   "drop | order | new | start | stop | status | verdict | answer | escalate | overrule"};
+}
+
 QJsonObject waitRequest(const QStringList& args) {
     if (args.value(0) == "children") {
         QJsonObject r{{"action", "wait_children"}, {"timeout_ms", 30000}};
@@ -423,6 +588,7 @@ QJsonObject makeRequest(const QStringList& args) {
     if (cmd == "pane") return paneRequest(args.mid(1));
     if (cmd == "run") return runRequest(args.mid(1));
     if (cmd == "task") return taskRequest(args.mid(1));
+    if (cmd == "queue") return queueRequest(args.mid(1));
     if (cmd == "ask" || cmd == "report") {
         if (args.size() < 2) throw CliError{cmd + " requires the text (or - to read it from stdin)"};
         return {{"action", "task_" + cmd}, {"text", textArg(args.mid(1))}};
@@ -482,6 +648,26 @@ QJsonObject makeRequest(const QStringList& args) {
                       ask, report and wait work the same), --pane overrides [tasks] headless_workers
   task status [task] | task note <task> <text> | task accept <worker> [message]
   task close <worker> [--force] | task done <task> [--summary text] [--force]
+  queue add <spec | -> | --file spec.md [--title t] [--after q…[,q…]] [--after-mode accept|checks]
+            [--worker command] [--done-when text] [--ready] [--fix-of q…]
+                      add an item (experimental, [queue] enabled) to this repository's queue as a
+                      draft (--ready: ready to start; never from an agent's pane); a --file with
+                      stack: true and one "## " section per phase adds a stack
+  queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
+  queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
+  queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
+  queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
+  queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
+                          from the item's reviewer only: its one verdict, with a sign-off or feedback
+  queue answer <id> <answer | ->   queue escalate <id> <why | ->
+                          from the item's lead only (the pane that added it): answer its worker's
+                          question, or hand it to the person (scope changes, product choices)
+  queue overrule <id> <correction | ->
+                          yours: correct the lead's answer; the worker gets it as a correction
+  queue drop <id|stack> [--remove-worktree] | queue start | stop | status
+  queue order <id> <id>…  the panel order (what starts first), as drag to reorder writes it
+  queue new               write a new spec from the template into the queue folder and print its
+                          path; saved with changes, it becomes a draft
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
   pane list | current
   pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus]
@@ -714,6 +900,14 @@ int main(int argc, char** argv) {
     } else if (a0 == "worktree" && a1 == "prune") {
         const QString text = result.value("text").toString();
         if (!text.isEmpty()) printLine(text);
+    } else if (a0 == "queue") {
+        if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
+        else if (a1 == "new") printLine(result.value("file").toString());
+        else if (a1 == "show") printJson(result.value("item"));
+        else printJson(result);
+        if (result.contains("errors"))
+            for (const QJsonValue& e : result.value("errors").toArray()) warn(e.toString());
+        if (result.contains("note")) warn(result.value("note").toString());
     } else if (a0 == "ask" || a0 == "report") {
         // Say it went, so a worker doesn't send its report again.
         const bool delivered = result.value("delivered").toBool();
@@ -721,7 +915,8 @@ int main(int argc, char** argv) {
         if (delivered || queued) {
             printLine(a0 == "ask" ? QStringLiteral("Sent to the lead. The answer arrives in your input.")
                                   : QStringLiteral("Sent to the lead."));
-            if (queued) warn(result.value("note").toString());
+            // The queued note, or the queue runner's ("Cortland's queue has your report…").
+            if (queued || result.contains("note")) warn(result.value("note").toString());
         } else {
             printLine(QStringLiteral("Saved in the task file."));
             warn(QStringLiteral("The lead's pane is gone: the message is only in the task file"));

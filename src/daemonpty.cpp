@@ -1849,10 +1849,16 @@ void DaemonPty::closeSession() {
     }
     if (m_fd >= 0) {
         const QByteArray killFrame = cortlandd::encodeFrame(cortlandd::FrameType::Kill);
-        writeAllSync(killFrame, 500);
-        cortlandd::Frame ack;
-        // Wait briefly for Ack so the daemon finishes killing before we close.
-        readFrameSync(ack, 500);
+        if (writeAllSync(killFrame, 500)) {
+            // Wait briefly for the Ack so the daemon finishes killing before
+            // we close, past the session's output still on its way.
+            QElapsedTimer waited;
+            waited.start();
+            cortlandd::Frame frame;
+            while (waited.elapsed() < 500 && readFrameSync(frame, int(500 - waited.elapsed())) &&
+                   frame.type != cortlandd::FrameType::Ack) {
+            }
+        }
         closeSocket();
     } else if (wasReconnecting && !m_sessionId.isEmpty()) {
         const QString sid = m_sessionId;

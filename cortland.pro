@@ -71,6 +71,9 @@ HEADERS += \
     src/agentmail.h \
     src/agentinbox.h \
     src/taskboard.h \
+    src/queue.h \
+    src/queuemodel.h \
+    src/markdowntext.h \
     src/sessionstore.h \
     src/sandbox.h \
     src/shellintegration.h \
@@ -159,6 +162,9 @@ SOURCES += \
     src/agentmail.cpp \
     src/agentinbox.cpp \
     src/taskboard.cpp \
+    src/queue.cpp \
+    src/queuemodel.cpp \
+    src/markdowntext.cpp \
     src/sessionstore.cpp \
     src/sandbox.cpp \
     src/shellintegration.cpp \

@@ -44,6 +44,12 @@ ApplicationWindow {
         if (sidebarPanel === id) sidebarVisible = !sidebarVisible
         else { sidebarPanel = id; sidebarVisible = true }
     }
+    // The queue's panel only while [queue] enabled is on.
+    onSidebarPanelChanged: if (sidebarPanel === "queue" && !config.queueEnabled) sidebarPanel = "agents"
+    Connections {
+        target: config
+        function onChanged() { if (win.sidebarPanel === "queue" && !config.queueEnabled) win.sidebarPanel = "agents" }
+    }
     function togglePanel(id) {
         if (sidebarVisible && sidebarPanel === id) sidebarVisible = false
         else { sidebarPanel = id; sidebarVisible = true }
@@ -934,6 +940,8 @@ ApplicationWindow {
                 onOpenTerminal: (directory) => win.openTab(null, directory, "")
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
+                onOpenQueue: (root) => win.openQueue(root)
+                onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base })
 
                 // Drag the sidebar's right edge to resize it.
                 Item {
@@ -1039,6 +1047,7 @@ ApplicationWindow {
                             for (const id of ids) {
                                 const p = (state.panes || {})[id] || {}
                                 if (p.changes) addChangesPane(id, p.changes.root, p.changes)
+                                else if (p.queue) addQueuePane(id, p.queue.root)
                                 else if (p.editor) addEditorPane(id, p.editor.path, p.editor.line || 0, p.editor.column || 0, p.editor.term || "")
                                 else addPane(id, p.cwd || "", p.command || "", p.argv || [], p.name || "", p.sandbox, p.sessionId || "")
                             }
@@ -1053,6 +1062,8 @@ ApplicationWindow {
                         onCustomTitleChanged: win.scheduleTabLayouts()
                         onOpenFile: (path, line, column) => win.openInEditor(path, line, column)
                         onClosePaneRequested: (paneId) => win.closePaneIn(grid, paneId)
+                        onQueueGoToPane: (paneId) => win.focusPaneAnywhere(paneId)
+                        onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base })
                         onConfirmLink: (url) => win.askThen(qsTr("Open this link?"),
                             qsTr("A program in this pane printed a link to %1, which isn't a web page.").arg(url),
                             () => Qt.openUrlExternally(url))
@@ -1128,7 +1139,8 @@ ApplicationWindow {
             zoomReset: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2M10 9l1.5-1v6"/>',
             handoff: '<path d="M4 12h12M12 6l6 6-6 6"/><path d="M20 5v14"/>',
             gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/>',
-            config: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>'
+            config: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+            queue: '<path d="M3.5 6l1.5 1.5 3-3M11 6h9.5M11 12h9.5M11 18h9.5"/><circle cx="5.5" cy="12" r="1.5"/><circle cx="5.5" cy="18" r="1.5"/>'
         }
         const list = [
             { title: qsTr("New Tab"), shortcut: "Ctrl+Shift+T", icon: icon.plus, run: () => win.newTab() },
@@ -1182,6 +1194,13 @@ ApplicationWindow {
             { title: qsTr("End All Sessions"), shortcut: "", icon: icon.close,
               run: () => win.stopAllSessions() }
         ]
+        // The queue (experimental), for the focused pane's repository.
+        if (config.queueEnabled && !remoteHelper.isRemote) {
+            list.push({ title: qsTr("Queue: Add item"), shortcut: "", icon: icon.plus, run: () => sidebar.addQueueItem() })
+            list.push({ title: qsTr("Queue: Show Panel"), shortcut: "", icon: icon.queue, run: () => win.showPanel("queue") })
+            list.push({ title: qsTr("Queue: Open Full Width"), shortcut: "", icon: icon.queue,
+                        run: () => win.openQueue(sidebar.directory) })
+        }
         if (remoteHelper.isRemote) {
             list.push({ title: qsTr("Remove cortlandd from %1…").arg(remoteHelper.hostName),
                         shortcut: "", icon: icon.close,
@@ -1300,6 +1319,42 @@ ApplicationWindow {
         const panes = {}
         panes[paneId] = { changes: Object.assign({ root: root }, opts) }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
+    }
+
+    // The queue full width for the repository holding `root` (docs/queue.md):
+    // the queue pane already open on it, or a new tab.
+    function openQueue(root) {
+        if (!config.queueEnabled || !root) return
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const v of g.queuePanes()) {
+                if (v.workingDirectory !== root && v.root !== root) continue
+                win.selectTab(i)
+                g.focusPane(v.paneId)
+                return
+            }
+        }
+        const paneId = newPaneId()
+        const panes = {}
+        panes[paneId] = { queue: { root: root } }
+        openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
+    }
+
+    // An editor showing a file the queue's folder watcher adopted follows it
+    // to its new name (new-item.md → q7k2m.md).
+    Connections {
+        target: queueEvents
+        function onChanged(root, renamed) {
+            for (const r of renamed || []) {
+                for (let i = 0; i < grids.count; ++i) {
+                    const g = grids.itemAt(i)
+                    if (!g) continue
+                    for (const v of g.editors())
+                        if (v.filePath === r.from && !v.modified) v.openPath(r.to, 0, 0)
+                }
+            }
+        }
     }
 
     // A worktree picked in the Changes panel: this tab's changes pane shows it
@@ -2497,6 +2552,17 @@ ApplicationWindow {
     Connections {
         target: automation
         function onSplitRequested(requestId, paneId, direction, cwd, argv, focus, options) {
+            // The queue's first worker: its pane is a new background tab's
+            // only pane, named as cortlandd asks; later workers split from it.
+            if (paneId === "" && options.newTabTitle) {
+                const newId = win.newPaneId()
+                const panes = {}
+                panes[newId] = { cwd: cwd || "", command: "", argv: argv, sandbox: options }
+                win.openTab({ tree: paneLayout.leaf(newId), activePane: newId, title: options.newTabTitle,
+                              panes: panes }, cwd, "", false)
+                automation.splitDone(requestId, newId, "")
+                return
+            }
             const i = win.gridIndexFor(paneId)
             if (i < 0) {
                 automation.splitDone(requestId, "", qsTr("Pane not found"))
@@ -2515,9 +2581,18 @@ ApplicationWindow {
             else if (paneId.length > 0) win.showAgentView(paneId)  // a worker with no pane
             if (approvals) win.showPanel("agents")
         }
-        function onCloseRequested(paneId) {
+        // Cortland closing a pane. With its tab (a queue item's run ending,
+        // task close or done), the changes pane following its turns goes
+        // too, so a worker alone in its tab with its turn's diff takes the
+        // tab with it.
+        function onCloseRequested(paneId, withTab) {
             const i = win.gridIndexFor(paneId)
-            if (i >= 0) grids.itemAt(i).removePane(paneId)
+            if (i < 0) return
+            const g = grids.itemAt(i)
+            const companions = withTab && !g.agentView ? g.panesClosingWith(paneId) : []
+            g.removePane(paneId)
+            // The last of them empties the tab, which closes it.
+            for (const id of companions) if (g.hasPane(id)) g.removePane(id)
         }
         // cortland-ctl open-diff: read the file in the person's editor.
         function onOpenFileRequested(path) { win.openInEditor(path) }

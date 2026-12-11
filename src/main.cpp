@@ -60,6 +60,8 @@
 #include "notifier.h"
 #include "ollamamodels.h"
 #include "palette.h"
+#include "queuemodel.h"
+#include "markdowntext.h"
 #include "panelaunch.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
@@ -270,7 +272,8 @@ int main(int argc, char* argv[]) {
     Config config(qEnvironmentVariable("CORTLAND_CONFIG_FILE"));
     // At launch, bring existing integrations up to this build (never create one)
     // and keep optional skills in sync with [skills] in config.toml.
-    if (!parser.isSet(scriptOpt) && !isRemote) {
+    // CORTLAND_SKIP_AGENT_REFRESH=1: test runs with the real HOME write nothing under ~/.claude.
+    if (!parser.isSet(scriptOpt) && !isRemote && qgetenv("CORTLAND_SKIP_AGENT_REFRESH") != "1") {
         agentInstaller.setDelegateSkillEnabled(config.skillsDelegate());
         agentInstaller.refresh();
         QObject::connect(&config, &Config::changed, &agentInstaller, [&] {
@@ -333,6 +336,8 @@ int main(int argc, char* argv[]) {
     const QString resolvedControlSock =
         socketPath.isEmpty() ? cortlandd::defaultControlSocketPath(QString()) : socketPath;
     if (!isRemote) Automation::setSocketPath(resolvedControlSock);
+    // The queue panel asks cortlandd on the control socket (docs/queue.md).
+    if (!isRemote) QueueModel::setSocketPath(resolvedControlSock);
     const QString daemonSock = cortlandd::resolveSocketPath(resolvedControlSock);
     if (!isRemote) {
         DaemonPty::setSocketPathOverride(daemonSock);
@@ -604,6 +609,9 @@ int main(int argc, char* argv[]) {
                                             {QStringLiteral("enabled"), desk.sessionAutoApprove()}});
         });
         QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation, hydrateSnapshot);
+        // A restarted cortlandd forgot which queue folders it watched.
+        QObject::connect(&daemonControl, &DaemonControlClient::reattached, QueueEvents::instance(),
+                         [] { QueueEvents::instance()->notify(QString()); });
         QObject::connect(&daemonControl, &DaemonControlClient::disconnected, &automation, [&] {
             if (isRemote || daemonControl.alreadyAttached() || daemonControl.isDisplaced()) return;
             if (DaemonControlClient::isControlSocketAlive(resolvedControlSock)) {
@@ -646,6 +654,13 @@ int main(int argc, char* argv[]) {
                                    ev.value(QStringLiteral("paneId")).toString(),
                                    ev.value(QStringLiteral("path")).toString(),
                                    ev.value(QStringLiteral("decision")).toString());
+                return;
+            }
+            if (kind == QLatin1String("queue")) {
+                QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
+                                                ev.value(QStringLiteral("renamed")).toArray().toVariantList());
+                if (ev.value(QStringLiteral("needs")).isObject())
+                    QueueEvents::instance()->notifyNeeds(ev.value(QStringLiteral("needs")).toObject().toVariantMap());
                 return;
             }
             const QString sizedSid = multiWindow.applyStateEvent(ev);
@@ -820,6 +835,8 @@ int main(int argc, char* argv[]) {
     applyHandoff();
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
+    qmlRegisterType<QueueModel>("Cortland", 1, 0, "QueueModel");
+    qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
     qmlRegisterType<OllamaModels>("Cortland", 1, 0, "OllamaModels");
     ChangesModel::setEnvironment({
         &turnCoordinator,
@@ -1084,6 +1101,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("remoteHelper", &remoteHelper);
     engine.rootContext()->setContextProperty("daemonControl", &daemonControl);
     engine.rootContext()->setContextProperty("multiWindow", &multiWindow);
+    engine.rootContext()->setContextProperty("queueEvents", QueueEvents::instance());
     engine.rootContext()->setContextProperty("integrations", &integrations);
     engine.rootContext()->setContextProperty("turnTracker", &turnCoordinator);
     engine.rootContext()->setContextProperty("launch", launch);

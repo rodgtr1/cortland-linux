@@ -1,0 +1,719 @@
+# Queue (experimental)
+
+Status: plan. Branch `queue-experiment`, a long-lived worktree for testing.
+Everything sits behind `[queue] enabled = true` and ships in no release until
+it has proved itself. Work list: [queue-todo.md](queue-todo.md).
+
+To turn it on, check **Preferences > Agents > Work queue** (it writes
+`[queue] enabled` in config.toml). It takes effect at once, with no restart:
+the queue panel appears in the sidebar, and cortlandd, which reloads
+config.toml when it changes, takes queue requests. Off, every queue request
+(`cortland-ctl queue …`, the panel) fails with "The queue is off: turn it on
+in Preferences > Agents > Work queue".
+
+## What it is
+
+A per-repository backlog of specs. Each spec waits its turn, then Cortland
+turns it into a task with one worker in its own worktree. When the worker
+reports, Cortland runs the repo's checks, and the item waits for you to
+accept it. A queue never merges, pushes or accepts anything by itself.
+
+It sits on top of what exists: tasks (`taskboard`), workers (`task_spawn`),
+worktrees (`pane_split --worktree`) and checks (`verify`). The new piece is
+the **runner**: Cortland acts as the task's lead, so no agent has to sit in a
+pane supervising.
+
+Overnight runs are a later addition: a time window on the runner (phase 5).
+
+## Queue items
+
+One file per item: `<repo>/.cortland/queue/<id>.md`. Ids are `q` plus four
+characters (same alphabet as task ids). The file is Markdown with front
+matter, so you or an agent can write and edit it in the editor pane:
+
+```markdown
+---
+title: Sort search results by updated_at
+state: ready            # see States
+worker: claude --model opus
+after: [q7k2m]          # optional: items this builds on
+after_mode: accept      # accept (default) | checks
+stack: s9qd2            # set when the item belongs to a stack
+done_when: verify       # default; or a sentence the worker reports against
+timeout: 2h             # phase 4
+budget_usd: 10          # phase 4
+review_by: claude --model sonnet   # optional: who reviews it (The reviewer)
+review: suggest         # optional: suggest | send_back | accept | off
+lead: none              # optional: who answers its worker's questions (The lead)
+---
+<the spec, verbatim: what to build, files it may touch, what not to touch,
+how to tell it's done, what to do if stuck>
+```
+
+Cortland adds fields as the item runs: `task`, `worker_id`, `branch`, `base`
+(branch it started from), `worktree`, `started`, `reported`, `checks`,
+`fixes` (follow-up fix items) and `fix_of` (on a fix item). The spec body
+never changes once the item is running. If a spec turns out wrong, you edit
+it and use `retry`.
+
+Unlike `.cortland/tasks/`, the queue folder is **not** gitignored by default.
+Specs are worth keeping, and committing them is your choice.
+
+## Creating items
+
+All four ways end up as the same file. Every new item is a **draft**, except
+`queue add --ready` run by you.
+
+1. **Terminal:** `cortland-ctl queue add "<spec>"` or `--file spec.md`, with
+   `--title`, `--after`, `--worker`, `--ready`. Prints the new id.
+2. **Panel / palette:** "+ Add" in the Queue panel, or "Queue: Add item" in
+   the command palette, opens a new spec from a template in the editor pane,
+   with the current repo already filled in. Saving creates the draft.
+3. **A planning agent:** with the `cortland-queue` skill, an agent turns what
+   you've decided into a spec and runs `queue add`. Items added from agent
+   (restricted) panes are always drafts, even with `--ready`. A planning
+   agent can fill the queue, but it can't start anything, nor widen what
+   runs once you do: from an agent's pane (sandboxed, a task's worker or
+   reviewer, or running an agent), `queue add` leaves out `worker:` and
+   `--worker`, `review_by:`, `review: accept` and `review: off` (`suggest`
+   and `send_back` stay), `sandbox: false` and `sandbox_allow:`, and every
+   field Cortland sets as an item runs (`task`, `branch`, `worktree`,
+   `verdict`, `fixes`, `fix_of`, …), for each phase of a stack plan too. The
+   item runs sandboxed with `[queue]`'s worker and reviewer, and the reply's
+   `note` says what was left out. Items you add (the terminal, the panel, a
+   dropped file) keep them all; the drawer shows an item's own `sandbox`,
+   `sandbox_allow`, `review_by` and `review` when it sets them, so Mark ready
+   isn't blind to them.
+4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
+   folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
+   and becomes a draft if it has no `state`.
+
+## Dependencies
+
+`after: [q7k2m]` means this item builds on q7k2m's work. That decides two
+things: when it starts, and what branch it starts from.
+
+**When it starts** (`after_mode`):
+- `accept` (default): once you accept every item it's after. Safe, because
+  it builds only on work you've approved, and you can still send a phase back
+  before anything sits on top of it.
+- `checks`: once every item it's after passes its checks (reaches review).
+  Use this for chains that should keep moving with nobody around (overnight).
+  The risk is that more bugs get found after something is already built on
+  top (see "When a phase surfaces a bug").
+
+**What it starts from** (the `base`):
+- All dependencies merged into the default branch: start from the default
+  branch head.
+- Exactly one dependency unmerged: start from that item's branch (stacking).
+  The new branch holds the dependency's commits plus its own.
+- Two or more unmerged: the item waits, with "merge q… or q… first" in the
+  panel. Combining branches automatically would mean resolving conflicts
+  with nobody watching, so v1 doesn't do it.
+
+**Handoff:** the worker's brief names each dependency (id, title, file path)
+and says to read its spec and report first, so it knows what already exists.
+
+**Stale:** if a dependency is retried or dropped after this item has started
+on its branch (running, checking, blocked or review), this item becomes
+`stale` ("base changed"). You retry it on
+the new base or drop it. Nothing is rebased automatically.
+
+**Review of a stacked item** shows only its own changes on top of its base,
+not the dependency's again. You merge in order.
+
+## Stacks
+
+A piece of work with several phases is **several items in a chain**, shown
+together as a stack. It isn't one big item. Each phase gets its own checks,
+review and branch, so you get a checkpoint after every phase and a failure
+points at one phase.
+
+Create one from a single file with `stack: true` and one `##` section per
+phase:
+
+```markdown
+---
+title: Queue feature
+stack: true
+worker: claude --model opus   # default for every phase; a phase may override
+---
+## Phase 1: file format and state core
+...
+## Phase 2: runner and CLI
+...
+## Phase 3: panel
+...
+```
+
+`queue add --file plan.md` (or dropping the file in) splits it into one item
+per section. All of them get `stack: s9qd2`, and each is `after` the one
+before. Ids for stacks are `s` plus four characters. The panel shows the
+stack as one indented group with progress ("1 of 3 done"). You still review
+and accept each phase on its own. A small `stacks/<id>.md` file records the
+stack's title and its order. Items can be added to the end later, which is
+how fix items join.
+
+## Stack ready
+
+Each phase gets its own review, but what lands on main is the stack, so
+that's the review that matters. Once a stack's last phase is accepted
+(every phase done; dropped ones don't count), one **Stack ready** card leads
+Needs you:
+
+- the stack's title, and the **branch for one PR**: the newest accepted
+  item's branch in the stack's order, which holds every phase before it,
+  with the base it goes onto (the first phase's), "behind main by N" and
+  "+N −M" for the whole stack;
+- **each phase's sign-off:** the agent review's verdict and its sign-off
+  text, who accepted it (agent or you; recorded as `accepted_by` on the
+  item), and how many evidence files it has;
+- **the fix items** added to the stack (by the reviewer's follow-ups, a
+  worker, or you) with their state.
+
+**Open fix items don't hold the card back.** It appears once every phase
+is accepted; an open fix is listed in the warning colour as "draft, not on
+this branch yet", because the branch the card names doesn't have it. When
+that fix is accepted later, its branch (built on top) becomes the stack's
+branch, and the card comes back with it, even if you'd dismissed it. Drop a
+fix you don't want.
+
+Actions: **Copy branch**; **Open diff**, the whole stack against its base in
+a changes pane (on the last item's worktree if it's still there, else a
+worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
+installed, opens the browser on the branch's open PR, or else on GitHub's
+compare page to open one (`…/compare/<base>...<branch>?expand=1`), where you
+write and create it. Cortland never pushes, creates a PR or merges: a branch
+that isn't on GitHub yet gets "push it first (git push -u origin <branch>)".
+**Dismiss** hides the card (the stack stays); the stack file records the
+branch it was dismissed for (`dismissed:`), so it stays gone after a
+restart, until a fix moves the branch. Once the branch is merged into main
+the card goes by itself.
+
+The card comes with one desktop notification, "Queue: stack <title> is
+ready for a PR" (with `[notifications] needs_input` on). Loose items (no
+stack) have no such card: their own review is the whole review.
+
+## When a phase surfaces a bug
+
+The rule: **fix in place while nothing is built on top yet. Once something
+is, fix on top.**
+
+1. **You find it reviewing phase 1, before accepting.** Use **Send back**:
+   your feedback goes to phase 1's worker, which is still in its pane with all
+   its context. The item returns to `running`, the worker fixes it, reports,
+   checks run, and the item is back in review. With `after_mode: accept`,
+   phase 2 hasn't started, so nothing else is affected. (Send back is
+   different from Retry, which throws the work away and starts fresh.)
+2. **Phase 2's worker finds a bug in phase 1's code.** That's outside its
+   part, so it doesn't fix it quietly (its diff would fill up with unreviewed
+   phase-1 changes):
+   - The bug blocks its work: it asks with `cortland-ctl ask`. The item
+     becomes `blocked`, and you answer "fix it in your branch" or "wait".
+   - The bug doesn't block it: it runs `cortland-ctl queue add --fix-of <id>`
+     and carries on. That creates a draft fix item at the end of the item's
+     stack, after its last item. With no stack the fix stands alone, after
+     the item it fixes, so it builds on that item's branch.
+3. **You find it after phase 1 was accepted and phase 2 is built on it.**
+   Don't slide a fix underneath phase 2, because that means rebasing a branch
+   an agent is working on. Add a fix item (Panel: "Add fix" on phase 1, or
+   `queue add --fix-of q7k2m`). It goes at the end of the stack, built on the
+   newest branch. Phase 1 shows "follow-up fix: q8wn3", and merging the stack
+   in order takes the fix with it.
+
+## States
+
+```
+draft ──ready──▶ ready ──(slot free, deps met)──▶ running
+running ──worker reports──▶ checking ──pass──▶ review (agent review, then you) ──accept──▶ done
+                                    └─fail──▶ running (failure sent back, max 1 automatic round)
+                                              └─fails again──▶ review (marked failing)
+review ──send back (your feedback)──▶ running
+review | blocked | stale ──retry──▶ ready (fresh worktree, spec possibly edited)
+running ──worker asks / stuck at a prompt──▶ blocked ──you answer──▶ running
+running ──worker exits / times out──▶ review (with reason)
+running | checking | blocked | review ──dependency retried or dropped──▶ stale
+any ──drop──▶ dropped
+```
+
+- **Review gate:** passing checks only gets an item to `review`. Only you
+  move it to `done`, unless you let the reviewer accept (`review: accept`,
+  see The reviewer). Done means accepted, and it doesn't merge. Merging
+  stays an ordinary git step (the Changes panel already has one for a
+  worktree).
+- **No checks configured:** an item can't be marked ready unless its
+  `done_when` is a sentence. In that case review shows the worker's report
+  and no check result, and the panel notes that this repo has no checks.
+- **Send back count:** there's no limit when you're the one sending. The
+  reviewer's own send backs stop at `max_review_rounds`, and the automatic
+  round on failed checks is limited to one.
+
+## The runner
+
+Lives in `cortlandd`, beside its tasks (`tools/daemon/daemonqueue.cpp`). Queue
+tasks are ordinary daemon tasks, so the runner was moved there from the
+window early (it was planned for phase 5): a second copy of the task system
+in the window would drift. It still needs a window to show workers in (see
+below), and the overnight window, prompt policy and summary stay in phase 5.
+
+- One runner per repository, started by `cortland-ctl queue start` or the
+  panel. It's off by default, and off again whenever `cortlandd` restarts.
+  Stopping starts nothing new; workers already at work carry on.
+- **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
+  checking and blocked items. Capped by the 16-pane tab limit.
+- **Where workers live:** one tab per repo named `Queue · <repo>`, one pane
+  per item, and nothing else. The first worker's pane opens the tab, in the
+  background; later workers split beside a worker there. You can click in and
+  watch any time. A worker's pane stays open through review so Send back
+  reaches the same session. It closes on accept, drop or retry, and the tab
+  closes with its last worker. If you close the tab, the next worker opens a
+  new one. With no window attached, nothing starts and `queue status` says
+  why (headless workers can come later).
+- **Worker:** the item's `worker:` command, else `[queue] worker` (default
+  `claude`), started with `task_spawn` and Cortland's brief. The task's
+  request is the spec verbatim plus a handoff note per dependency (its id,
+  title, branch, spec file and report); the report is kept in
+  `.cortland/queue/reports/<id>.md` because a sandboxed worker can't read the
+  main checkout. The worker's role is the item id.
+- **Evidence:** each item has an evidence folder,
+  `.cortland/queue/reports/<id>/`, made when its run starts. The worker's
+  brief says to save screenshots, recordings and other evidence there (not in
+  a scratch folder, which is gone by review) and to cite them in the report
+  by that path. Its sandbox gets that folder read-write (and no more of the
+  main checkout than that and the task folder); the reviewer's gets it
+  read-only, and its brief points at it for interface changes. A retry keeps
+  what's there: the new run adds to it. `queue show` lists the files
+  (`evidence`), the drawer shows them under Evidence (pictures as thumbnails,
+  other files as links; a tap opens one in the editor). A sandboxed agent
+  wrote them, so they never open in the system's apps, where a `.desktop` or
+  a script would run outside the sandbox; only a video does (its kind and its
+  extension both say so: mp4, webm, mkv, mov, avi), and only once it's
+  checked again as you open it: a regular file, not a link, inside the
+  evidence folder (itself not a link), whose content (not its name) is a
+  video. Anything else opens in the editor. The review box links to them ("3
+  screenshots", which opens the drawer at Evidence).
+- **Cortland as lead:** the task's `leadPane` is the sentinel
+  `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
+  runner instead of into a pane:
+  - `report` → `checking`, then `verify_run` on the worker's pane (the same
+    checks a window runs for task workers, forwarded to the window as
+    today). Pass → `review`; fail → the failure goes back to the worker once
+    and the item returns to `running`; failing again → `review` marked
+    failing. A repo with no checks goes to `review` with `checks: none`.
+  - `question` → `blocked`, with the question as the reason. Your answer goes
+    back from the drawer's answer box or `cortland-ctl send <pane> …`, which
+    unblocks it. The item leads Needs you, the worker's row in the Agents
+    inbox moves to Needs input ("Asks you (queue)"), and a desktop
+    notification goes out (with `[notifications] needs_input` on).
+  - `exit` → `review` with the exit code as the reason.
+  - `agent_state ready` (stuck at an approval prompt) → `blocked`, with
+    "waiting on a prompt in pane N", until the agent works again. The drawer
+    shows the pane's text and Go to pane instead of an answer box, which
+    can't pick a menu option.
+  - `agent_state done` with no report (the turn ended): the runner reads the
+    pane. A usage limit pauses the runner with the reason in the panel
+    header ("you resume") and blocks the item; tell it to go on once the
+    limit resets. A sandbox denial blocks the item with "sandbox denied:
+    <what>"; Allow for this item (`queue allow <id> <path>`: the path is
+    mounted read-write on a fresh run) or re-run it unsandboxed (`queue retry
+    <id> --unsandboxed`). Workers are told to ask "sandbox denied: …" too.
+    An item file's own `sandbox_allow:` is checked the same way when it's
+    marked ready and again as it starts (never your whole home, nor `/`): one
+    that fails goes back to a draft, saying why, before any branch is made.
+- **No human gate at a worker's start:** the worktree is marked trusted in
+  the sandbox's throwaway copy of `~/.claude.json` (never the real file), the
+  person's git identity (from the repo's git config, which may link outside
+  home where a sandbox can't follow) goes in as `GIT_AUTHOR_*` /
+  `GIT_COMMITTER_*`, and the main checkout's task folder is mounted
+  read-only so the brief's task file can be read. The brief says never to
+  invent an identity, and how to add a fix item (`queue add --fix-of`).
+  agy trusts folders by exact path (`trustedWorkspaces` in
+  `~/.gemini/antigravity-cli/settings.json`; a trusted parent doesn't
+  count), so each new worktree would stop an agy worker or reviewer at "is
+  this folder safe?" with nobody there to answer. So the queue, just before
+  it starts an agy worker or an agy reviewer (whatever the worker was), adds
+  the item's worktree to that list: only the worktree cortlandd made for the
+  item's branch beside the queue's repository, `<repo>.worktrees/<branch>`
+  (never a folder a pane is in; a branch already checked out elsewhere
+  starts there untrusted), and only when the repository's main checkout is
+  already in the list (the same repository, so no new trust: an untrusted
+  repository still asks). Nothing else is trusted for agy: a `task spawn
+  --worktree` or `split --worktree` running agy outside the queue gets no
+  trust from Cortland, and agy asks there as it would anywhere. It never
+  creates the file, leaves alone one that doesn't parse, keeps every other
+  key and entry, and writes it whole (temp file, then rename; through a
+  symlinked file to where it points, so the link stays). What it added is
+  listed, once the file is written, in
+  `~/.local/state/cortland/agy-trusted.json`, and only those entries are
+  taken out again once their folder is gone (Accept, Drop, retry, `worktree
+  remove`; a worktree removed from the window is caught at the queue's next
+  agy start). Claude needs nothing of the kind outside the sandbox (it
+  honors a trusted parent folder), nor Codex (it keys a worktree's trust to
+  its main checkout).
+  The queue's later workers and its reviewers open beside a worker's pane,
+  but their worktree is made in the queue's repository (`worktree_repo` on
+  the split, honored only from a caller outside any sandbox), never in that
+  pane's current folder: a sandboxed worker could move into a folder holding
+  a repository of its own, whose hooks `git worktree add` would run outside
+  the sandbox.
+- **Limits:** `timeout` stops the worker (its process; the pane stays) and
+  puts the item in review with the reason; `budget_usd` does the same once
+  the worker's cost, priced from its telemetry with the rate card, crosses
+  it. Blocked items don't time out: they wait on you.
+- **Stale:** a dependency retried or dropped makes started dependents stale,
+  and their workers are told to stop.
+- **Picking the next item:** the first ready item, in panel order, whose
+  dependencies are met and whose base can be decided. Dragging to reorder
+  writes an `order:` field. No priority system in v1.
+- **Worktree:** branch `queue/<id>-<slug>` created on its base (see
+  Dependencies), then opened through the same path as `pane_split
+  --worktree`, so sandbox rules apply unchanged. A retried item gets a fresh
+  branch (`…-2`, `…-3`); the old one stays.
+- **Ending a run:** accept, retry and drop close the pane and finish the
+  task. Accept and retry remove the worktree folder if it's clean and leave
+  it (noted in `worktree_note`) if not; drop removes it only with
+  `--remove-worktree`. Branches always stay.
+- **Item file:** the runner records `task`, `worker_id`, `branch`, `base`,
+  `worktree`, `started`, `reported`, `checks`, `checked`, `checks_detail`,
+  `reason`, `finished`, `worktree_note` and `accepted_by` (you or agent),
+  and the review's fields (The reviewer). `queue show` and `queue list`
+  add "behind main by N" from git.
+
+## The reviewer
+
+Delegating usually means another agent reviews; the queue's runner does too.
+Once an item's checks pass (or the repo has none), the runner starts a
+**reviewer**: a second worker in the item's task (role `reviewer`), in a pane
+below the item's worker in the queue's tab, sandboxed like it and in the
+same worktree. Its brief is the spec (the task's request) and what it's done
+when, the base and branch, the checks' result, and how to give a verdict. It
+reads `git diff <base>...<branch>` and the code, not the worker's report, and
+mustn't change anything. From the moment its checks pass (while its
+reviewer is still starting, too: `review_pending`) until its verdict, the
+item stays in `review` but isn't yours yet: it's off Needs you, its station says "Agent reviewing…"
+with no Accept or Send back, and `queue accept` / `queue send-back` are
+refused (deciding then would race its verdict: it would land on an accepted
+item, or its send back and fix items apply to work you approved). Once the
+verdict lands it moves to Needs you with the sign-off (with `review:
+suggest` the buttons are still yours there). The escape, behind the
+drawer's ⋯ menu: **Decide without the reviewer** (`cortland-ctl queue
+decide <id>`) stops the reviewer first (its pane closes; the task file says
+"Review stopped: you decide without the reviewer." and its reviews list
+"stopped by you"), and then the item is yours. A reviewer whose pane was
+still opening closes as soon as it opens. With `review: off`, or when the
+reviewer can't start, the item is yours as soon as its checks pass.
+
+- **Who reviews:** the item's `review_by:` (or the stack plan's, as for
+  `worker:`), else `[queue] reviewer`, else a reviewer at least as capable
+  as the worker, from another family when one is installed (a weaker
+  model's sign-off means little: it can't catch what it couldn't have
+  written). A Claude worker (Opus, Sonnet, Haiku or bare `claude`) gets Neon
+  via agy (`agy --model gemini-4-neon-medium -i`) if `agy` is installed,
+  else Codex's top model (`codex`) if installed, else `claude --model opus`;
+  a Codex or agy worker gets `claude --model opus` if `claude` is installed,
+  else the third family if that is (a Codex worker Neon via agy, an agy
+  worker `codex`), else `claude --model opus`. Never a smaller model of the
+  worker's family. Installed means on cortlandd's PATH or in
+  `~/.local/share/mise/shims`, `~/.local/bin`, `/usr/local/bin` or
+  `/usr/bin` (a desktop launch's PATH may lack them). Set `[queue] reviewer`
+  to change it for every item.
+- **One verdict,** with `cortland-ctl queue verdict <id> <verdict> "<text>"`,
+  accepted only from that item's current reviewer's pane:
+  - `accept`, with a short sign-off: what it checked, why it passes.
+  - `follow_ups`: it passes, and what's left becomes fix items the reviewer
+    adds itself first (`queue add --fix-of <id>`), named in the sign-off.
+    They start as drafts, or ready with `[queue] followups = "ready"`
+    (only on a `follow_ups` verdict that's acted on: with any other verdict,
+    or one not acted on because the reviewer changed the worktree, they stay
+    drafts).
+    `follow_ups` with no fix item added since the review started is refused.
+  - `send_back`, with its feedback to the worker.
+  - `needs_you`: only for a change of scope, a product choice, something it
+    can't judge, or an interface change it can't see (no screenshots in the
+    item's evidence folder, which its brief names).
+  A question from the reviewer counts as `needs_you`; a report isn't a
+  verdict (it's told so). If its turn ends without one it's reminded once,
+  and the second time, or if it exits, the item is yours (`needs_you`).
+- **How far it goes on its own:** the item's `review:`, else `[queue]
+  review`:
+  - `suggest` (default): the verdict is shown, and a send back's feedback
+    fills the Send back box; you click.
+  - `send_back`: a send back goes to the worker by itself (from the
+    reviewer, logged as feedback) up to `[queue] max_review_rounds` reviews
+    (default 2); the next one is yours. Accepting stays yours.
+  - `accept`: also accepts on `accept` and `follow_ups`. Accept never
+    merges: it lets the next phase start, so a stack can run overnight.
+  - `off`: no reviewer.
+  `needs_you` is always yours, with a desktop notification ("is yours to
+  review"). A reviewer stopped at a prompt in its pane notifies too ("'s
+  reviewer waits at a prompt"), but the item stays its until the verdict.
+- **Read-only, checked:** its sandbox is the item's worktree, which it could
+  write to, so as the review starts Cortland records the branch's commit
+  (`review_head`) and the worktree's state (`review_tree`: `clean`, or a
+  hash of each changed or untracked file the worker left; the files are in
+  `reports/<id>.review-state.json`). If either differs when the verdict
+  comes (new commits, a moved branch, files changed, added or removed,
+  another checkout), the verdict isn't acted on in any mode: the item is
+  yours (`needs_you`), its sign-off starts "The reviewer changed the worktree
+  (1 new commit; modified: notes.txt), so its verdict (accepted) isn't acted
+  on.", followed by what it said, and the task file says "For you: the
+  reviewer changed the worktree (…)". Files git ignores (build output) don't
+  count; anything else it leaves does.
+- **After a restart:** the first queue action for a repository after
+  `cortlandd` starts finds reviews started before it whose reviewer's pane
+  is gone and makes them yours: "The reviewer stopped: Cortland restarted
+  before its verdict." Send it back for a fresh review, or review it
+  yourself.
+- **After the verdict** the reviewer's pane closes. A send back (yours or
+  its) starts the worker's next round, and its next report gets checks and
+  a fresh review (`review_round` counts on). Accepting or sending back
+  while the agent still reviews is refused: Decide without the reviewer
+  first.
+- **Kept:** the item records `review_pending` (while its reviewer starts),
+  `reviewer` (its worker id), `review_model` (the reviewer's model, as the
+  sign-off names it), `review_started`, `review_round`, `review_head`,
+  `review_tree`, `verdict`, `verdict_text` (the sign-off or feedback on one
+  line) and `followups`; a send back clears the verdict, retry clears them
+  all, Decide without the reviewer clears the reviewer, its model and
+  start, and a done item keeps its sign-off. Every verdict, whole, with its
+  round, mode, model (`review_model`), follow-ups and what the runner did
+  with it (`accepted`, `sent_back`, or `for_you` and why), goes in
+  `.cortland/queue/reports/<id>.reviews.json` (`queue show`'s `reviews`) and
+  in the task file: the review's start, the verdict with its text, the
+  feedback it sent, and "For you: …".
+- **Shown:** the review card says "Checks passed · reviewed by agent
+  (gemini-4-neon-medium): accepted", naming the reviewer's model, with the
+  sign-off under it; the review box shows the same; the drawer's Agent
+  review lists every verdict ("Review 1 (opus) · accepted · left for you";
+  and says "agent (opus) reviewing…" while it runs); the Stack ready card's
+  phases say "review (opus): accepted".
+
+## The lead
+
+The agent that planned a stack knows what was decided and why; a fresh
+worker doesn't, and neither does the reviewer (on purpose: it reads the diff
+with fresh eyes). So the planning agent is the stack's **lead**: its worker's
+questions go to it first, and you read its decisions instead of relaying
+them. Two roles, kept apart: the lead knows the intent and answers
+questions; the reviewer checks the work.
+
+- **Who leads:** `queue add` from an agent's pane makes that pane the lead of
+  what it adds: the stack file and each item get `lead: <pane id>`. A plan's
+  front matter `lead:` overrides it (a pane id or anything `pane` commands
+  take: a name, a short id, a worker id), and `lead: none` opts out. Items
+  you add (no agent in the pane, or a file dropped in the folder) have no
+  lead. A fix item has its owner's lead, whoever adds it (its worker, its
+  reviewer). From a sandboxed pane, `lead:` may only name that pane or none.
+- **What goes to it:** a worker's question (`cortland-ctl ask`), when the
+  item has a lead whose pane is open and runs an agent. It's typed into the
+  lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
+  with the item, the spec's title, the whole question, and how to reply. The
+  item is blocked and says "Blocked · asked the lead": no Needs you card, no
+  notification (you can still answer it from the drawer first). Prompts in
+  the worker's pane, sandbox denials ("sandbox denied: …" questions too) and
+  usage limits are always yours.
+- **Its reply,** from the lead's own pane only (the item's recorded lead; its
+  sandbox socket too), never the worker's or another pane's:
+  - `cortland-ctl queue answer <id> "<answer>"`: what the plan settles. It
+    goes to the worker as the drawer's answer box sends it (`from="lead"`),
+    and the item runs again.
+  - `cortland-ctl queue escalate <id> "<why>"`: scope changes, product
+    choices and anything the plan doesn't settle. The question is yours (a
+    Needs you card and notification, as before), with "The lead escalated:
+    <why>" above it.
+- **Falls back to you** with the reason above the question when the lead's
+  pane is closed or runs no agent ("Not asked the lead: its pane is
+  closed"), when its pane closes before it answers, or when it doesn't answer
+  within `[queue] lead_timeout` (default `10m`: "The lead didn't answer within
+  10m"). Once it's yours the lead can't answer it any more.
+- **Logged and shown:** every answer, escalation and fallback goes in the
+  task file and in `.cortland/queue/reports/<id>.answers.json` (`queue
+  show`'s `answers`: `{by, kind, text, question, at}`); a retry starts the
+  file over (the task file keeps them). The drawer lists them, "Answered by
+  lead: …" with what was asked, and **Overrule…** sends your correction to the
+  worker as "Correction from the person, overruling the lead: …"
+  (`queue_overrule`, or `cortland-ctl queue overrule <id> "<correction>"`),
+  logged in both too. Only while the item is running or blocked (the worker
+  is on the answer): in review its report is in, so Send back carries a
+  correction, and the drawer hides Overrule. The item keeps `lead`, and while it's blocked
+  `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
+
+## cortland-ctl
+
+```
+cortland-ctl queue add "<spec>" | --file spec.md  [--title T] [--after q…] [--after-mode accept|checks]
+                                                  [--worker CMD] [--ready] [--fix-of q…]
+cortland-ctl queue list [--state S] [--stack s…] [--json]
+cortland-ctl queue show <id>
+cortland-ctl queue ready <id|stack>        # draft → ready      (not from agent panes)
+cortland-ctl queue accept <id>             # review → done      (not from agent panes)
+cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)
+cortland-ctl queue decide <id>             # stop the agent reviewing it: it's yours (not from agent panes)
+cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
+cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
+cortland-ctl queue drop <id|stack> [--remove-worktree]
+cortland-ctl queue start | stop | status
+cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
+                                           # the item's reviewer only, from its pane
+cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
+cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
+cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
+```
+
+The protocol actions (`queue_add`, `queue_list`, …) go into `docs/protocol.md`
+so the Mac app can implement the same wire format later. File format and
+actions stay identical across both. Mac parity isn't part of this
+experiment.
+
+A `cortland-queue` skill (like `cortland-panes`) teaches a planning agent to
+write good specs and stacks and `queue add` them as drafts, and teaches a
+worker when to ask and when to add a fix item.
+
+## Queue panel: the tracks view
+
+**Approved design:** the clickable mock at
+https://claude.ai/artifact/33Mqj3RX37fQ9bdjgnDym1 (Catppuccin colours, taken
+from the Omarchy theme). Build to that mock. It replaces the list layout
+sketched below where they differ.
+
+- **Needs you** strip at the top: a ready stack's card first (Stack
+  ready), then review and blocked items as a few large cards with their
+  actions (Accept, Send back, Diff / Answer).
+- **Tracks:** one quiet line per stack, with stations for items. A filled
+  green dot is done, a ring is review or blocked, a pulsing blue dot is
+  running, a hollow dot is waiting or ready, and a dashed dot is draft. A fix
+  item branches off the station it fixes on a dashed spur. Each track's
+  header has a progress bar. Loose items get their own row.
+- **Detail drawer** slides in from the right (no modal): id, stack, status,
+  worker, branch, base, after, spec, report, evidence, checks, and actions by state
+  (feedback box for Send back, answer box for Blocked).
+- No boxes or gridlines on the tracks. The accent colour appears only on
+  what needs you. Small motion: running pulses, the drawer slides.
+- The same component in the sidebar at narrow width (tracks shrink to one
+  line per stack) and full width as a pane.
+- **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
+  an empty queue shows one centred message with "+ Add item" and the other
+  ways in (ask Claude, drop a .md), and no runner control or counts. The
+  runner, the counts and the Needs you and Tracks sections appear only once
+  there's something in them. The sidebar's title bar is one row (QUEUE ·
+  repo, and the icon that opens it full width); with items, one row holds
+  Start/Pause runner and + Add. A repo without checks gets one muted note,
+  "No checks set up", with "Set up checks →" (opens `.cortland/verify.toml`,
+  writing a starter when there's none); the `done_when` rule is explained
+  only when marking an item ready is refused for it.
+
+Earlier list layout, kept for its action list:
+
+A sidebar panel (QML, next to Agents) for the focused pane's repo:
+
+- Sections by state: **Review** first (that's where your attention goes),
+  then Blocked, Stale, Running, Ready, Draft, then collapsed Done/Dropped.
+  Stacks show as an indented group inside the section of their current
+  phase, with progress.
+- Row: title, worker model, elapsed time, check status, base ("on q7k2m"),
+  follow-up fixes.
+- Actions by state:
+  - Draft: Edit (opens file), Ready, Drop.
+  - Running: Go to pane.
+  - Blocked: the question inline with an answer field, Go to pane.
+  - Review: Open diff (Changes panel on the worktree, against its base),
+    Check output, Accept, Send back, Add fix, Retry, Drop.
+  - Stale: Retry, Drop.
+- Header: "Start runner" / "Pause runner", `n running / max`, "+ Add" (opens
+  a spec from a template). While paused with ready items: "Runner paused · N
+  ready items won't start · Start"; ready items say "Waiting for the runner",
+  and the drawer has its own Start (the sidebar's drawer covers the header).
+
+## Phases
+
+1. **File and state core.** Pure code with unit tests, no UI and no runner:
+   item and stack files, ids, the state machine, dependency, base and
+   pick-next rules.
+2. **Runner and CLI.** Cortland-as-lead, `queue_*` actions, `cortland-ctl
+   queue`, verify on report, the Queue tab, stacking bases, Send back. Dogfood
+   by queueing small Cortland fixes from the terminal.
+3. **Panel.** The QML panel, the palette command, the folder watcher for
+   dropped files.
+4. **Blocked flow and limits.** Questions in the inbox and notifications,
+   the one automatic feedback round, fix items, stale detection, `timeout`,
+   `budget_usd`, the `cortland-queue` skill.
+5. **Unattended.** Runner in `cortlandd`, `[queue] window = "23:00-06:00"`,
+   a policy for prompts nobody is awake to answer (block and move on), and a
+   "Last night" summary in the panel.
+
+6. **Trustworthy checks (to sort out later).** Ideas taken from Shopify's
+   agent "factory" for the Rust storefront rewrite
+   (https://shopify.engineering/rust), not yet decided or ordered:
+   - Declared files: `touch:` / `dont_touch:` patterns in the spec. A diff
+     outside them can't pass checks, and the runner won't run two items with
+     overlapping patterns at once (it shows "waits: overlaps q…").
+   - A failing test as done-when: `done_when: test <name>` must fail on the
+     base and pass after the report, with the test file unchanged by the
+     worker. Plus a "test first" stack template (write the failing test,
+     you accept it, then make it pass).
+   - Tests not weakened: deleted or changed existing tests, or new skips,
+     block the item unless its spec allows it.
+   - "Find work" items whose output is draft items (from TO-CHECK.md, from
+     running the dev build, from failing CI).
+   - Show how long checks take, per item and per queue.
+
+Each phase ends usable on its own. Phase 2 alone already lets you queue
+work from a planning session and come back to branches with passing checks.
+
+## Trying it
+
+```sh
+cd ~/Repos/cortland-linux.worktrees/queue-experiment
+bin/build
+CORTLAND_SOCKET_PATH=$XDG_RUNTIME_DIR/cortland-dev.sock build/cortland
+```
+
+The dev build gets its own socket and daemon, so the installed Cortland is
+untouched. Point it at a throwaway repo with a `.cortland/verify.toml` first.
+
+Cortland reads `$HOME/.config/cortland/config.toml` (not `$XDG_CONFIG_HOME`),
+so `[queue] enabled = true` there (or the Preferences checkbox) turns the queue
+on for the installed app's cortlandd too, once it has this code. For a fully
+separate run, give the dev build its own `HOME`, as the end-to-end script does:
+
+```sh
+tests/queue_e2e.sh            # ~/Repos/queue-testbed by default
+```
+
+It starts the dev build offscreen on `$XDG_RUNTIME_DIR/cortland-qa.sock` with
+a scratch `HOME` and config (`[queue] enabled`, fake workers from
+`tests/fixtures/fake-queue-worker.sh`), runs every runner path (add, ready,
+start, report → checks → review, the automatic round, send back, accept with
+worktree cleanup, a two-phase stack, a fix item, retry, drop, a question and
+its answer, an early exit, `sandbox: false`, a sandboxed pane's add, and
+phase 4: no trust prompt, the person's git identity, the task file, a worker's
+fix item, a prompt, a usage limit, a sandbox denial with allow and
+unsandboxed re-run, timeout, budget, stale), prints a
+line per step and a summary, then stops the app and its cortlandd and puts the
+testbed back on a clean `main`.
+
+## How it will be used first
+
+Daytime: queue things up, go do something else, come back to review. Not
+overnight yet. Phase 5 (unattended) stays in the plan but is the lowest
+priority, and may wait until daytime use has proved the queue.
+
+## Decisions (2026-12-09)
+
+- **Usage limits:** when a worker hits a rate limit, the runner pauses
+  (starts nothing new) and says why in the panel header. You resume it.
+  If this turns out to be a real constraint, revisit: more capacity, spreading
+  items across providers, or a resume-after time.
+- **Worktree cleanup:** on accept, if the item's worktree is clean (no
+  uncommitted or untracked files), Cortland removes the worktree folder. The
+  branch stays, so nothing is lost. A dirty worktree is left alone and the
+  drawer says so. Drop keeps its `--remove-worktree` choice.
+- **Sandboxed panes:** queue workers run sandboxed by default. The risk is
+  that the sandbox denies something and nobody is there to see it. So a
+  sandbox denial must never fail silently: the item goes to `blocked` with
+  "sandbox denied: <what>", and you either allow it for that item or re-run
+  it unsandboxed. An item can set `sandbox: false`. Revisit the default
+  after some real use.
+- **Base branch drift:** review shows "behind main by N". Nothing is ever
+  rebased automatically.
+- **Stacks:** a fresh worker per phase, with the handoff note.

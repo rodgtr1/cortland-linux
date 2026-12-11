@@ -59,14 +59,20 @@ Item {
     signal closePaneRequested(string paneId)
     // A link from a pane that isn't a web or mail link: the window asks first.
     signal confirmLink(string url)
+    // The queue pane's Go to pane and Open diff.
+    signal queueGoToPane(string paneId)
+    signal queueOpenDiff(string worktree, string base)
 
     ListModel { id: panes }
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope}
     ListModel { id: changePanes }
     // Editor panes: {entryId, path, line, column, term}
     ListModel { id: editorPanes }
+    // Queue panes (the queue full width): {entryId, queueRoot}
+    ListModel { id: queuePanesModel }
 
-    // `sandbox`: {sandbox, sandboxNetwork, confine}; what's missing follows
+    // `sandbox`: {sandbox, sandboxNetwork, confine, trustWorkspace, env,
+    // extraRo, extraRw}; what's missing follows
     // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
     // pane gets exactly that workspace (TerminalView.sandboxConfine).
     function addPane(paneId, cwd, command, argv, name, sandbox, sessionId) {
@@ -78,7 +84,11 @@ Item {
                        startSandbox: sandbox.sandbox !== undefined ? !!sandbox.sandbox : config.sandboxEnabled,
                        startSandboxNetwork: sandbox.sandboxNetwork !== undefined ? !!sandbox.sandboxNetwork
                                                                                  : config.sandboxAllowNetwork,
-                       startSessionId: sessionId || "" })
+                       startSessionId: sessionId || "",
+                       startTrust: !!sandbox.trustWorkspace,
+                       startEnv: JSON.stringify(sandbox.env || []),
+                       startExtraRo: JSON.stringify(sandbox.extraRo || []),
+                       startExtraRw: JSON.stringify(sandbox.extraRw || []) })
     }
 
     // A changes pane on `root`. `opts`: {sourceKind, defaultBranch,
@@ -130,6 +140,21 @@ Item {
         return editors().filter(v => v.modified).map(v => v.document.fileName)
     }
 
+    // The queue full width on `root` (any directory in the repository).
+    function addQueuePane(paneId, root) {
+        queuePanesModel.append({ entryId: paneId, queueRoot: root })
+    }
+
+    // The queue panes of this tab, for reuse.
+    function queuePanes() {
+        const out = []
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (v && v.isQueuePane) out.push(v)
+        }
+        return out
+    }
+
     // The changes panes of this tab, for reuse.
     function changesPanes() {
         const out = []
@@ -160,7 +185,9 @@ Item {
         if (!paneLayout.canSplitIn(tree, target, direction, grid.width, grid.height, gap)) return false
         const from = views[target]
         sandbox = Object.assign({}, sandbox || {})
-        if (from && from.isTerminal && from.sandboxed) {
+        // inheritSandbox false (cortlandd's queue workers, Automation::
+        // sandboxOptions): the pane's sandbox is its own, not its neighbour's.
+        if (from && from.isTerminal && from.sandboxed && sandbox.inheritSandbox !== false) {
             sandbox.sandbox = true
             if (!from.sandboxAllowNetwork) sandbox.sandboxNetwork = false
             // Its workspace, not one worked out from its directory, which
@@ -176,6 +203,22 @@ Item {
     function split(direction, newId) { return splitPane(activePane, direction, newId, "", [], true) }
 
     function hasPane(paneId) { return paneLayout.panes(tree).indexOf(paneId) >= 0 }
+
+    // The changes panes that go with pane `paneId` when Cortland closes it
+    // with its tab (PaneLayout::closingWith): beside a queue worker, its
+    // turn's diff, bound to a worktree Accept removes, would otherwise keep
+    // the tab.
+    function panesClosingWith(paneId) {
+        const list = []
+        for (const id of paneLayout.panes(tree)) {
+            const v = views[id]
+            if (!v) continue
+            const kind = v.isTerminal ? "terminal" : v.isChangesPane ? "changes" : v.isEditorPane ? "editor" : "queue"
+            list.push({ id: id, kind: kind, followed: v.isChangesPane ? v.model.followedPane : "",
+                        comments: v.isChangesPane ? v.model.commentCount : 0 })
+        }
+        return paneLayout.closingWith(paneId, list)
+    }
 
     function removePane(paneId, userInitiated) {
         const closing = views[paneId]
@@ -195,6 +238,12 @@ Item {
         for (let i = 0; i < editorPanes.count; ++i) {
             if (editorPanes.get(i).entryId === paneId) {
                 editorPanes.remove(i)
+                break
+            }
+        }
+        for (let i = 0; i < queuePanesModel.count; ++i) {
+            if (queuePanesModel.get(i).entryId === paneId) {
+                queuePanesModel.remove(i)
                 break
             }
         }
@@ -257,14 +306,14 @@ Item {
         return out
     }
 
-    // Changes panes are not restored: they are left out of the saved tree.
+    // Changes and queue panes are not restored: they are left out of the saved tree.
     // Editors are, by the file they show.
     function sessionState() {
         const paneStates = {}
         let saved = tree
         for (const id of paneLayout.panes(tree)) {
             const v = views[id]
-            if (v && (v.isChangesPane || (v.isEditorPane && v.filePath.length === 0))) {
+            if (v && (v.isChangesPane || v.isQueuePane || (v.isEditorPane && v.filePath.length === 0))) {
                 saved = paneLayout.remove(saved, id)
                 continue
             }
@@ -321,6 +370,12 @@ Item {
             required property bool startSandboxNetwork
             required property string startConfine
             required property string startSessionId
+            // A queue worker's: trusted workspace, environment, read-only paths
+            // (Automation::sandboxOptions).
+            required property bool startTrust
+            required property string startEnv
+            required property string startExtraRo
+            required property string startExtraRw
             readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
             readonly property bool isTerminal: true
             // A task's lead and workers, and every pane in a split tab, get a
@@ -343,8 +398,10 @@ Item {
             sandboxed: startSandbox
             sandboxAllowNetwork: startSandboxNetwork
             sandboxConfine: JSON.parse(startConfine)
-            sandboxExtraRw: config.sandboxExtraRw
-            sandboxExtraRo: config.sandboxExtraRo
+            sandboxExtraRw: config.sandboxExtraRw.concat(JSON.parse(startExtraRw))
+            sandboxExtraRo: config.sandboxExtraRo.concat(JSON.parse(startExtraRo))
+            sandboxTrustWorkspace: startTrust
+            environment: JSON.parse(startEnv)
             sandboxEnv: config.sandboxEnv
             sandboxProfiles: config.sandboxProfiles
 
@@ -788,6 +845,34 @@ Item {
             onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
             onCloseRequested: grid.closePaneRequested(entryId)
             onConfirmLink: (url) => grid.confirmLink(url)
+        }
+    }
+
+    Repeater {
+        model: queuePanesModel
+        delegate: QueuePane {
+            id: queueView
+            required property string entryId
+            required property string queueRoot
+            root: queueRoot
+            readonly property var rect: grid.rects[entryId] || ({ x: 0, y: 0, width: 0, height: 0 })
+            x: rect.x
+            y: rect.y
+            width: rect.width
+            height: rect.height
+            visible: grid.current && width > 0 && height > 0
+            dimmed: paneLayout.count(grid.tree) > 1 && grid.activePane !== entryId
+            paneId: entryId
+            Component.onCompleted: {
+                grid.setView(entryId, queueView)
+                if (grid.activePane.length === 0) grid.activePane = entryId
+                if (grid.current && grid.activePane === entryId) Qt.callLater(grid.focusActivePane)
+            }
+            onActiveFocusChanged: if (activeFocus) grid.activePane = entryId
+            onOpenFile: (path) => grid.openFile(path, 0, 0)
+            onGoToPane: (id) => grid.queueGoToPane(id)
+            onOpenDiff: (worktree, base) => grid.queueOpenDiff(worktree, base)
+            onCloseRequested: Qt.callLater(grid.removePane, entryId)
         }
     }
 
