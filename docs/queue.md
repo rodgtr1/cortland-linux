@@ -355,6 +355,18 @@ is, fix on top.**
    newest branch. Phase 1 shows "follow-up fix: q8wn3", and merging the stack
    in order takes the fix with it.
 
+**Marking a fix ready moves it up.** A fix is added as a draft at the end
+of its stack. When you mark it ready, it moves in front of the first item
+after the phase it fixes that hasn't started yet, so it runs next. It takes
+that item's place in the chain, and the item then runs after the fix, on
+top of it. With phases 1 to 4 and a fix for phase 1: if nothing after
+phase 1 has started, it goes before phase 2. If phase 3 found it and 1 to 3
+have started, it goes before phase 4, built on phase 3's branch. If
+everything has started, it stays at the end. Fixes already moved up keep
+their place, so a second fix for phase 1 runs after the first. On the
+track a fix still hangs off the phase it fixes; its tooltip says what it
+runs before, and the panel says where it went when it moves.
+
 ## States
 
 ```
