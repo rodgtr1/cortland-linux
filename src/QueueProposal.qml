@@ -220,6 +220,11 @@ Rectangle {
                     color: qv.cNeeds
                     font.pixelSize: qv.px(12)
                     font.weight: Font.Medium
+                    HoverHandler { id: planTermsHover }
+                    ToolTip.visible: planTermsHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: card.phases.length === 1 ? qv.termTip("item")
+                                                           : qv.termTip("stack") + "\n" + qv.termTip("phase")
                 }
             }
             Text {
@@ -337,6 +342,10 @@ Rectangle {
                     wrapMode: Text.WordWrap
                     font.pixelSize: qv.px(14)
                     font.weight: Font.DemiBold
+                    HoverHandler { id: phaseTermHover; enabled: card.phases.length > 1 }
+                    ToolTip.visible: phaseTermHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qv.termTip("phase")
                 }
                 QueueMarkdown {
                     qv: card.qv

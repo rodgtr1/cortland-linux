@@ -62,6 +62,8 @@ Item {
     // The queue pane's Go to pane and Open diff.
     signal queueGoToPane(string paneId)
     signal queueOpenDiff(string worktree, string base)
+    // The queue pane's Plan work with an agent: a new agent pane.
+    signal queueOpenAgent(string directory, var argv, string title)
 
     ListModel { id: panes }
     // Changes panes: {entryId, root, sourceKind, defaultBranch, followedPane, focusPath, scope}
@@ -939,6 +941,7 @@ Item {
             onOpenFile: (path) => grid.openFile(path, 0, 0)
             onGoToPane: (id) => grid.queueGoToPane(id)
             onOpenDiff: (worktree, base) => grid.queueOpenDiff(worktree, base)
+            onOpenAgent: (directory, argv, title) => grid.queueOpenAgent(directory, argv, title)
             onCloseRequested: Qt.callLater(grid.removePane, entryId)
         }
     }

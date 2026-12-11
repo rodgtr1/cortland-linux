@@ -100,6 +100,9 @@ public:
     // starter (every command commented out) when there's none. Its path, or
     // empty when it couldn't be written.
     Q_INVOKABLE QString checksFile();
+    // "Plan work with an agent": the default worker command with the
+    // planning brief as its first prompt (queue::planAgentArgv).
+    Q_INVOKABLE QStringList planAgentArgv() const;
     // Opens an item's evidence video in the system's player, checked now
     // (queue::evidenceVideo: a regular file in its evidence folder whose
     // content is a video). False when it isn't one: the caller opens it in

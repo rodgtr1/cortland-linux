@@ -202,6 +202,10 @@ bool QueueModel::openEvidenceVideo(const QString& id, const QString& path) {
     return !video.isEmpty() && QDesktopServices::openUrl(QUrl::fromLocalFile(video));
 }
 
+QStringList QueueModel::planAgentArgv() const {
+    return queue::planAgentArgv(m_status.value(QStringLiteral("default_worker")).toString());
+}
+
 QString QueueModel::checksFile() {
     if (m_root.isEmpty()) return {};
     const QString dir = QDir(m_root).filePath(QStringLiteral(".cortland"));

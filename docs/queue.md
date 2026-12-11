@@ -69,8 +69,9 @@ All four ways end up as the same file. Every new item is a **draft**, except
 2. **Panel / palette:** "+ Add" in the Queue panel, or "Queue: Add item" in
    the command palette, opens a new spec from a template in the editor pane,
    with the current repo already filled in. Saving creates the draft.
-3. **A planning agent:** with the `cortland-queue` skill, an agent turns what
-   you've decided into a spec and runs `queue add`. Items added from agent
+3. **A planning agent:** with the `cortland-queue` skill, an agent plans the
+   work with you and proposes it (Plan work with an agent, below); it can
+   also run `queue add` directly. Items added from agent
    (restricted) panes are always drafts, even with `--ready`. A planning
    agent can fill the queue, but it can't start anything, nor widen what
    runs once you do: from an agent's pane (sandboxed, a task's worker or
@@ -87,6 +88,33 @@ All four ways end up as the same file. Every new item is a **draft**, except
 4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
    and becomes a draft if it has no `state`.
+
+## Plan work with an agent
+
+The empty queue panel's primary action is **Plan work with an agent** (+ Add
+item stays, below it). It opens a new tab with an agent in the queue's
+repository: `[queue] worker`'s command (claude when unset), the same default
+a queue item without `worker:` runs and the preview's "default" choice. Its
+first prompt is a short brief (`queue::planBrief`): plan work for this
+repository's queue with the cortland-queue skill, start by asking what the
+person wants done, then read the code and `queue propose`.
+
+The skill makes planning agent-led, not a form. The agent reads the code and
+proposes; it asks only what's the person's, each with a line on why it
+matters, and its own proposed answer:
+
+- the goal, and what "done" looks like;
+- one change or several steps (it proposes the split and says why);
+- where it starts: main, or on top of unfinished work (`after:`);
+- how hands-off: check each step, agent signs off, or overnight (below);
+- which models, with a recommendation and its trade-off.
+
+A small request gets one proposed item and "Add it?", not an interview. The
+first time it uses item, stack, phase or track with the person it explains
+the word in a line; the panel shows the same lines on hover (the Tracks
+heading, Loose items, a track's phase count, the preview's header and phase
+headings). Planning always ends with `queue propose`, never `queue add`, and
+the agent tells the person the preview is waiting in the queue panel.
 
 ## Proposed plans
 
@@ -649,8 +677,10 @@ sketched below where they differ.
 - The same component in the sidebar at narrow width (tracks shrink to one
   line per stack) and full width as a pane.
 - **Empty and first-item states** (`docs/design/queue-empty-states-mock.html`):
-  an empty queue shows one centred message with "+ Add item" and the other
-  ways in (ask Claude, drop a .md), and no runner control or counts. The
+  an empty queue shows one centred message with "Plan work with an agent"
+  (the primary action; Plan work with an agent), "+ Add item" under it, and
+  the other ways in (ask an agent in any pane, drop a .md), and no runner
+  control or counts. The
   runner, the counts and the Needs you and Tracks sections appear only once
   there's something in them. The sidebar's title bar is one row (QUEUE ·
   repo, and the icon that opens it full width); with items, one row holds

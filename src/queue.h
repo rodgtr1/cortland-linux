@@ -293,6 +293,12 @@ QString branchFor(const Item& item, const std::function<bool(const QString&)>& t
 // `fallback`; empty when both are.
 QStringList workerArgv(const Item& item, const QString& fallback);
 
+// "Plan work with an agent" (the queue panel): the brief a new agent pane
+// starts with, and its argv: `worker` (the default worker command, "claude"
+// when empty) with the brief as its first prompt.
+QString planBrief();
+QStringList planAgentArgv(const QString& worker);
+
 // The task a run becomes: its request (what the worker reads verbatim: the
 // spec, then a handoff note per dependency with its report), and the
 // worker's part and done-when.

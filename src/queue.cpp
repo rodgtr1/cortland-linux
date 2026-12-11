@@ -1052,6 +1052,20 @@ QStringList workerArgv(const Item& it, const QString& fallback) {
     return QProcess::splitCommand(cmd);
 }
 
+QString planBrief() {
+    return QStringLiteral(
+        "Plan work for this repository's Cortland queue, using the cortland-queue skill. I opened you from the queue "
+        "panel's \"Plan work with an agent\". Start by asking me, in a line, what I'd like done. Then read the code "
+        "and propose a plan with cortland-ctl queue propose (not queue add), so I can preview it in the queue panel.");
+}
+
+QStringList planAgentArgv(const QString& worker) {
+    QStringList argv = QProcess::splitCommand(worker.trimmed());
+    if (argv.isEmpty()) argv << QStringLiteral("claude");
+    argv << planBrief();
+    return argv;
+}
+
 QString taskRequest(const Item& it, const QList<Handoff>& deps) {
     QString out = QStringLiteral("Queue item %1: %2\n\n").arg(it.id, it.title.isEmpty() ? it.id : it.title);
     out += it.body.trimmed() + QLatin1Char('\n');

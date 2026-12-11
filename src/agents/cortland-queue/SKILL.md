@@ -1,11 +1,11 @@
 ---
 name: cortland-queue
-description: Write specs and stacks for Cortland's work queue and add them as drafts, answer their workers' questions as the stack's lead, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue, turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
+description: Plan work with the person for Cortland's work queue and propose it for their preview, answer queue workers' questions as the stack's lead, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
 ---
 
 # Cortland Queue
 
-The queue is a per-repository backlog of specs in `<repo>/.cortland/queue/`. Cortland
+The queue is a per-repository backlog of work in `<repo>/.cortland/queue/`. Cortland
 runs each ready item as a task with one worker in its own worktree and branch, runs the
 repository's checks when the worker reports, has a reviewer agent (another model) read
 the diff, and holds the result for the person to review. Nothing is merged or pushed
@@ -15,27 +15,92 @@ Check first: `test "$CORTLAND_ENV" = 1 && cortland-ctl queue status`. If that fa
 "The queue is off", tell the person it's turned on in Preferences > Agents > Work queue;
 don't work around it.
 
-From an agent's pane you can only **propose, add drafts and read** (`propose`, `add`,
-`list`, `show`, `status`). Marking ready, starting the runner, accepting and sending back
-are the person's. Say what you proposed or added, and what waits on them.
+From an agent's pane you can **propose and read** (`propose`, `list`, `show`, `status`),
+and a queue worker or reviewer can add fix items (`add --fix-of`). Adding a plan, marking
+ready, starting the runner, accepting and sending back are the person's.
 
-## Planning: writing a spec
+## Planning work with the person
+
+You're here because the person asked to queue something, said "add it to my queue", or
+opened you from the queue panel's **Plan work with an agent** (then your first prompt says
+so, and you don't know the goal yet: ask for it in a line, nothing more).
+
+Planning is led by you, not a form to fill in. Read the code first, then propose a
+plan. Ask only what is the person's to decide, and only what the conversation hasn't
+already settled. Each question gets one line saying why it matters, so someone who has
+never used the queue can answer it. Ask them together in one message, each with your
+proposed answer, so the person can reply "yes" or change only one:
+
+1. **The goal, and what "done" looks like.** "What should be true when this is finished?
+   The worker is judged against it." In a repository with checks
+   (`.cortland/verify.toml`), "the checks pass and it's committed" is the default; add
+   what else should be true (a test, a screenshot).
+2. **One change or several steps.** Propose the split yourself and say why: "I'd do
+   this in 2 phases: the query layer first, then the UI, so each is small enough to
+   review in one sitting and the first is checked before the second builds on it." One
+   reviewable change is one item; more than a reviewer can read in one sitting is a
+   stack.
+3. **Where it starts.** "Start from main, or on top of q7k2m (not merged yet), which
+   this needs?" Look at `cortland-ctl queue list` for unfinished work it builds on.
+   Starting on top (`after: [q7k2m]`) lets it use that work before it's merged; it then
+   waits for that work and has to change if that work is sent back.
+4. **How hands-off.** "How much do you want to check along the way?"
+   - *Check each step*: you review each phase before the next one starts. Most
+     control, most of your time.
+   - *Agent signs off*: a reviewer agent checks each phase and lets the next start;
+     you review the whole stack once at the end.
+   - *Overnight*: every phase is ready as soon as it's added, and each starts once the
+     one before passes its checks. Start the runner and come back to it all.
+5. **Which models.** Recommend one for the work and one for the review, with the
+   trade-off: "Opus works and Neon reviews: a strong model for the work and a
+   different one reviewing catches more than a model reviewing itself. Sonnet is
+   cheaper and faster for small, mechanical phases." `cortland-ctl queue status`
+   shows the default worker.
+
+**A small request** (one clear change, nothing open) gets no interview: read the code,
+write one item, show it in a few lines and ask "Add it?". Ask about hands-off or models
+only if the person brings them up; the preview offers them anyway.
+
+**The words.** The first time you use one of these with the person, explain it in a
+line (once each, not every time):
+
+- **item**: one piece of work: a spec that one worker does in its own worktree and
+  branch, then you review it.
+- **stack**: a change split into phases, each building on the one before.
+- **phase**: one item in a stack. It starts from the phase before it, and is checked
+  and reviewed on its own.
+- **track**: how the queue panel draws a stack: a line with a station per phase, in the
+  order they run.
+
+**It always ends with `cortland-ctl queue propose`, never `queue add`.** Then tell the
+person the plan is waiting as a preview at the top of their queue panel (the Queue
+icon in the sidebar), where they pick the worker, reviewer and how hands-off, and click
+Add, Change or Discard. Nothing is queued until they click Add.
+
+## Writing the spec
 
 A worker gets the spec verbatim and nothing else from this conversation, so write it for
 a capable engineer who has never seen the discussion:
 
 - **What to build**, and why, in a few sentences.
 - **Where**: files and modules it may touch; what it must not touch.
-- **Done when**: what's true when it's finished. In a repository with checks
-  (`.cortland/verify.toml`) the default `done_when: verify` means the checks pass and
-  the work is committed. Without checks, `done_when` must be a sentence the worker can
-  report against, or the item can't be marked ready.
+- **Done when**: what's true when it's finished. In a repository with checks the default
+  `done_when: verify` means the checks pass and the work is committed. Without checks,
+  `done_when` must be a sentence the worker can report against, or the item can't be
+  marked ready.
 - **If stuck**: what to ask about rather than guess.
 - One reviewable change per item. If it would take a reviewer more than one sitting,
   split it into phases.
 
+One item:
+
 ```sh
-cortland-ctl queue add --title "Sort search results by updated_at" - <<'SPEC'
+cortland-ctl queue propose - <<'SPEC'
+---
+title: Sort search results by updated_at
+worker: claude --model opus          # your suggestion; the person picks
+review_by: codex                     # likewise
+---
 When no sort is given, search results are sorted newest first by updated_at.
 Touch src/search/ only. Don't change the API's response shape.
 Done when the checks pass and a test covers the default sort.
@@ -43,34 +108,29 @@ If the index has no updated_at, ask.
 SPEC
 ```
 
-Options: `--worker "claude --model opus"` (else `[queue] worker`), `--after q…[,q…]`
-(builds on those items; starts from the branch of the one unmerged dependency),
-`--after-mode checks` (start once dependencies pass their checks instead of once
-they're accepted; for chains meant to keep moving unattended), `--done-when "…"`.
-
-A spec file can carry front matter too:
+Front matter a plan can carry:
 
 ```markdown
 ---
 title: Sort search results by updated_at
-worker: claude --model sonnet
+worker: claude --model sonnet   # who does it (suggested; the person picks in the preview)
+review_by: claude --model opus  # who reviews it once checks pass (suggested; default: another model)
+after: [q7k2m]       # start on top of this unfinished item instead of main
+after_mode: checks   # start once what it's after passes its checks (default: once accepted)
+done_when: "…"       # when not "the checks pass" (verify)
 timeout: 2h          # the worker is stopped after this, and the item goes to review
 budget_usd: 10       # likewise once its cost crosses this
 sandbox: false       # only when it truly needs the host (sandboxed is the default)
-review_by: claude --model opus   # who reviews it once checks pass (default: another model)
-review: suggest      # suggest (default) | send_back | accept | off: the person's call
 ---
-<the spec>
 ```
 
-`cortland-ctl queue add --file spec.md`.
+The hands-off choice sets `review` and `after_mode` for every phase, and the person
+makes it in the preview: write your recommendation in your message, not in the file.
 
-## Planning: a stack (several phases)
-
-Work with phases is several items in a chain, each with its own checks, review and
-branch. Write one file with `stack: true` and one `##` section per phase; each phase
-builds on the one before it. A phase can override `worker`, `done_when`, `after_mode`,
-`timeout`, `budget_usd` or `sandbox` with `key: value` lines right under its heading.
+A stack is one file with `stack: true` and one `##` section per phase; each phase
+builds on the one before it, and `after:` at the top applies to the first. A phase can
+override `worker`, `review_by`, `done_when`, `after_mode`, `timeout`, `budget_usd` or
+`sandbox` with `key: value` lines right under its heading:
 
 ```markdown
 ---
@@ -78,6 +138,7 @@ title: Search sort
 stack: true
 worker: claude --model opus
 ---
+Why this work, in a few lines (every phase's worker reads it).
 ## Phase 1: sort in the query layer
 ...spec...
 ## Phase 2: sort control in the UI
@@ -85,35 +146,26 @@ worker: claude --model sonnet
 ...spec, which can rely on phase 1's work...
 ```
 
-`cortland-ctl queue add --file plan.md` adds the stack and prints its id (`s…`) and the
-items. Each phase's worker is told what the phases before it did (their spec and report).
-Order phases so each one leaves the repository working and reviewable.
+`cortland-ctl queue propose --file plan.md`. Each phase's worker is told what the
+phases before it did (their spec and report). Order phases so each one leaves the
+repository working and reviewable.
 
-## Propose, so the person previews it
+## After you propose
 
-When you plan work with the person, **propose** the plan instead of adding it:
-
-```sh
-cortland-ctl queue propose --file plan.md     # same formats as add: one item, or stack: true
-```
-
-Nothing is added. The plan shows at the top of their queue panel as a preview (the
-phases, each spec, done-when), where they pick each phase's worker and reviewer, the
-review mode, the sandbox, and how hands-off (check each step; the agent reviewer signs
-off and they review at the end; or overnight, every phase marked ready), then click
-Add. What you write for `worker:` / `review_by:` is shown as "suggested by the agent"
-and preselected; recommend models in a line of your own if it helps (e.g. "Opus works,
-Neon reviews"). Tell the person it's waiting in the queue panel.
+The plan shows at the top of the person's queue panel as a preview: its phases on a
+track, each spec, done-when, and one-click choices for each phase's worker and
+reviewer (yours preselected and marked "suggested by the agent"), the sandbox, and how
+hands-off. Nothing is added until they click Add.
 
 - If they want changes, `<cortland from="the person" kind="proposal_change">` arrives in
   your input with what to change. Revise and `queue propose` again: a newer proposal
   from your pane replaces the older one.
 - When they add it, `kind="proposal_added"` tells you the ids; you lead the stack (below).
-- `queue add` still works for a quick draft the person asked for directly.
+  Keep your pane open while it runs.
 
 ## You'll be asked: the stack's lead
 
-What you add from your pane, you lead: its workers' questions come to you first, since
+What you propose and the person adds, you lead: its workers' questions come to you first, since
 you know what was decided and why and a fresh worker doesn't. `lead: none` in the front
 matter opts out (questions go to the person); `lead: <pane>` names another pane. Keep
 your pane open while the stack runs; once it closes, or if you don't answer within

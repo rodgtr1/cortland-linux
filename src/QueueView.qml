@@ -40,6 +40,8 @@ Rectangle {
     signal openFile(string path)
     signal goToPane(string paneId)
     signal openDiff(string worktree, string base)
+    // Plan work with an agent: a new agent pane in `directory` running `argv`.
+    signal openAgent(string directory, var argv, string title)
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
     signal activated()
@@ -421,6 +423,25 @@ Rectangle {
         return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
     }
 
+    // A new agent pane in the repository, the default worker ([queue]
+    // worker) started with a brief to plan work with the cortland-queue
+    // skill; it proposes, and its plan shows here as a preview.
+    function planWithAgent() {
+        if (!qm.root) return
+        view.openAgent(qm.root, qm.planAgentArgv(), qsTr("Plan work"))
+    }
+
+    // The queue's words, a line each, for tooltips where they show.
+    function termTip(term) {
+        switch (term) {
+        case "item": return qsTr("An item is one piece of work: a spec one worker does in its own worktree and branch, then you review it.")
+        case "phase": return qsTr("A phase is one item in a stack. It starts from the phase before it, and is checked and reviewed on its own.")
+        case "stack": return qsTr("A stack is a change split into phases, each building on the one before.")
+        case "track": return qsTr("A track is a stack drawn as a line: a station per phase, in the order they run.")
+        }
+        return ""
+    }
+
     function addItem() {
         qm.request({ action: "queue_template" }, (ok, res) => {
             if (ok) view.openFile(res.file)
@@ -536,6 +557,12 @@ Rectangle {
     }
 
     component SectionTitle: Text {
+        id: sectionTitle
+        property string tip: ""  // a term's line (termTip), on hover
+        HoverHandler { id: sectionHover; enabled: sectionTitle.tip.length > 0 }
+        ToolTip.visible: sectionHover.hovered
+        ToolTip.delay: 600
+        ToolTip.text: tip
         color: view.cSub
         font.pixelSize: view.px(12)
         font.weight: Font.DemiBold
@@ -1215,6 +1242,7 @@ Rectangle {
                 spacing: view.px(6)
                 SectionTitle {
                     text: qsTr("Tracks")
+                    tip: view.termTip("track") + "\n" + view.termTip("stack")
                     bottomPadding: view.px(view.narrow ? 4 : 10)
                 }
 
@@ -1267,6 +1295,10 @@ Rectangle {
                                               + (track.t.worker ? " · " + track.t.worker : "")
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
+                                        HoverHandler { id: trackCountHover }
+                                        ToolTip.visible: trackCountHover.hovered
+                                        ToolTip.delay: 600
+                                        ToolTip.text: view.termTip("phase")
                                     }
                                     Rectangle {
                                         width: view.px(120); height: 3; radius: 2
@@ -1363,6 +1395,10 @@ Rectangle {
                                     color: view.cText
                                     font.pixelSize: view.px(15)
                                     font.weight: Font.DemiBold
+                                    HoverHandler { id: looseHover }
+                                    ToolTip.visible: looseHover.hovered
+                                    ToolTip.delay: 600
+                                    ToolTip.text: view.termTip("item") + "\n" + qsTr("Loose items aren't part of a stack.")
                                 }
                                 Text {
                                     text: qsTr("%1 open").arg(view.loose.length)
@@ -1624,7 +1660,7 @@ Rectangle {
                                         HoverHandler { id: countHover }
                                         ToolTip.visible: countHover.hovered
                                         ToolTip.delay: 300
-                                        ToolTip.text: line.isStack ? view.trackCountTip(line.r.t) : ""
+                                        ToolTip.text: line.isStack ? view.trackCountTip(line.r.t) + "\n" + view.termTip("phase") : ""
                                     }
                                     QueueButton {
                                         id: trackReady
@@ -1867,15 +1903,39 @@ Rectangle {
                 text: qsTr("Queue work and Cortland runs it in the background, one worktree per item, then brings each result back for your review.")
                 color: view.cSub
                 font.pixelSize: view.px(13)
+                HoverHandler { id: emptyTermsHover }
+                ToolTip.visible: emptyTermsHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: view.termTip("item") + "\n" + view.termTip("stack")
             }
-            QueueButton {
-                objectName: "queueEmptyAdd"
-                qv: view
+            // Planning with an agent first: it reads the code and proposes,
+            // and its plan shows here as a preview to change or add.
+            Column {
                 anchors.horizontalCenter: parent.horizontalCenter
-                size: 38
-                primary: true
-                text: qsTr("+ Add item")
-                onClicked: view.addItem()
+                spacing: view.px(10)
+                QueueButton {
+                    objectName: "queuePlanWithAgent"
+                    qv: view
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 38
+                    primary: true
+                    text: qsTr("Plan work with an agent")
+                    onClicked: view.planWithAgent()
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Opens an agent in this repository. Tell it what you want done: it reads the code, asks what's yours to decide, and proposes a plan you preview here before anything is queued.")
+                }
+                QueueButton {
+                    objectName: "queueEmptyAdd"
+                    qv: view
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    size: 32
+                    text: qsTr("+ Add item")
+                    onClicked: view.addItem()
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Write a spec yourself, from a template")
+                }
             }
             Text {
                 width: parent.width
@@ -1883,7 +1943,7 @@ Rectangle {
                 wrapMode: Text.WordWrap
                 lineHeight: 1.2
                 textFormat: Text.StyledText
-                text: qsTr("or ask Claude to %1,<br>or drop a .md file into %2")
+                text: qsTr("or ask an agent in any pane to %1,<br>or drop a .md file into %2")
                         .arg("<font color='" + view.cText + "'>“" + qsTr("queue this") + "”</font>")
                         .arg("<font face='" + view.mono + "'>.cortland/queue/</font>")
                 color: view.cSub

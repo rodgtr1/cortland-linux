@@ -771,6 +771,18 @@ private slots:
         QVERIFY(workerArgv(it, QString()).isEmpty());
     }
 
+    // "Plan work with an agent": the default worker with the brief as its
+    // first prompt, claude when none is set; the brief names the skill and
+    // propose, never add.
+    void planAgentArgv_workerThenBrief() {
+        QCOMPARE(planAgentArgv(QString()), (QStringList{QStringLiteral("claude"), planBrief()}));
+        QCOMPARE(planAgentArgv(QStringLiteral("codex -m \"gpt 5\"")),
+                 (QStringList{QStringLiteral("codex"), QStringLiteral("-m"), QStringLiteral("gpt 5"), planBrief()}));
+        QVERIFY(planBrief().contains(QStringLiteral("cortland-queue skill")));
+        QVERIFY(planBrief().contains(QStringLiteral("queue propose")));
+        QVERIFY(planBrief().contains(QStringLiteral("not queue add")));
+    }
+
     void taskRequest_specThenHandoff() {
         Item it = make(QStringLiteral("q2222"), State::Ready, {QStringLiteral("q1111")});
         it.title = QStringLiteral("Phase two");
