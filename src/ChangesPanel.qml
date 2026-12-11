@@ -172,14 +172,6 @@ Item {
             if (success && title === qsTr("Commit")) return
             resultDialog.show(title, success, output, root)
         }
-        function onCommitMessageGenerated(message, error, root) {
-            if (message.length > 0) {
-                panel.setDraft(root, message)
-                if (root === panel.root && panel.shown) commitField.forceActiveFocus()
-            } else if (error.length > 0) {
-                resultDialog.show(qsTr("Generate commit message"), false, error, root)
-            }
-        }
         // A verify.toml added, edited or committed changes what runs.
         function onChanged() { if (panel.root.length > 0) verifyModel.refresh(panel.root) }
     }
@@ -1392,21 +1384,13 @@ Item {
             Text {
                 anchors.left: parent.left
                 anchors.leftMargin: 7
-                anchors.verticalCenter: generateButton.verticalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 4
+                height: Math.round(20 * config.sidebarTextScale)
+                verticalAlignment: Text.AlignVCenter
                 text: qsTr("%1 staged").arg(gitModel.stagedCount)
                 color: appTheme.overlay0
                 font.pixelSize: panel.small
-            }
-            SmallButton {
-                id: generateButton
-                visible: config.commitMessageProvider !== "off"
-                anchors.right: parent.right
-                anchors.bottom: parent.bottom
-                anchors.margins: 4
-                implicitHeight: Math.round(20 * config.sidebarTextScale)
-                label: gitModel.operation === "generate" ? qsTr("Drafting…") : qsTr("Generate")
-                enabled: !gitModel.clean && gitModel.operation.length === 0
-                onClicked: gitModel.generateCommitMessage()
             }
         }
         RowLayout {
@@ -1592,7 +1576,6 @@ Item {
         property bool checking: false
         property var files: []
         property bool moreFiles: false
-        property string genError: ""
         readonly property bool willCommitAndMerge: hasUncommitted && mergeCommitField.text.trim().length > 0
         // The main checkout and its branch when asked.
         property string primary: ""
@@ -1610,7 +1593,6 @@ Item {
             hasUncommitted = false
             files = []
             moreFiles = false
-            genError = ""
             mergeCommitField.text = ""
             worktreeModel.checkMerge(r.path, r.branch, target)
             open()
@@ -1677,35 +1659,12 @@ Item {
                         }
                     }
                 }
-                Row {
+                TextField {
+                    id: mergeCommitField
                     width: parent.width
-                    spacing: 6
-                    TextField {
-                        id: mergeCommitField
-                        width: parent.width - (mergeGenButton.visible ? mergeGenButton.implicitWidth + 6 : 0)
-                        placeholderText: qsTr("Commit message to stage all, commit & merge…")
-                        onTextChanged: mergeDialog.syncOkButton()
-                        onAccepted: if (mergeDialog.willCommitAndMerge) mergeDialog.accept()
-                    }
-                    SmallButton {
-                        id: mergeGenButton
-                        visible: config.commitMessageProvider !== "off"
-                        anchors.verticalCenter: parent.verticalCenter
-                        label: worktreeModel.generatingMessage ? qsTr("Drafting…") : qsTr("Generate")
-                        enabled: !worktreeModel.generatingMessage && mergeDialog.row !== null
-                        onClicked: {
-                            mergeDialog.genError = ""
-                            worktreeModel.generateCommitMessage(mergeDialog.row.path)
-                        }
-                    }
-                }
-                Label {
-                    visible: mergeDialog.genError.length > 0
-                    width: parent.width
-                    wrapMode: Text.WordWrap
-                    color: appTheme.error
-                    font.pixelSize: 11
-                    text: mergeDialog.genError
+                    placeholderText: qsTr("Commit message to stage all, commit & merge…")
+                    onTextChanged: mergeDialog.syncOkButton()
+                    onAccepted: if (mergeDialog.willCommitAndMerge) mergeDialog.accept()
                 }
             }
         }
@@ -1720,15 +1679,6 @@ Item {
                 mergeDialog.moreFiles = check.moreFiles
                 mergeDialog.checking = false
                 mergeDialog.syncOkButton()
-            }
-            function onCommitMessageGenerated(path, msg, err) {
-                if (!mergeDialog.visible || !mergeDialog.row || mergeDialog.row.path !== path) return
-                if (msg.length > 0) {
-                    mergeCommitField.text = msg
-                    mergeCommitField.forceActiveFocus()
-                } else if (err.length > 0) {
-                    mergeDialog.genError = err
-                }
             }
         }
         onApplied: {

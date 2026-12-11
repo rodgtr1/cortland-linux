@@ -78,8 +78,7 @@ and building from source.
   PR. It shows the focused pane's; click another to see its files, stage,
   commit, push and pull there, and double-click to go to its pane. **+** opens
   a branch as a new worktree, and **Finish** opens its PR, merges it, or
-  removes it. A commit message can be drafted locally with Ollama, or by the
-  Claude or Codex CLI.
+  removes it.
 - **Sandboxed panes.** A pane can run in a bubblewrap sandbox: read-write in
   its repository or worktree, read-only system, and an empty home without
   `~/.ssh`, `~/.aws`, or the rest of your files. It can also run offline.
@@ -416,7 +415,7 @@ time Cortland starts.
   removes a `delegate` skill directory you already have.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
-`bubblewrap` (sandboxed panes), `ollama` (local commit messages), `qt6-svg`
+`bubblewrap` (sandboxed panes), `ollama` (local session titles), `qt6-svg`
 and `qt6-imageformats` (more image types in diffs), and Prettier, ruff,
 gofmt, or rustfmt for Format Document.
 
