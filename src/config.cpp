@@ -110,6 +110,16 @@ QString Config::str(const char* section, const char* key, const QString& fallbac
     return v.typeId() == QMetaType::QString ? v.toString() : fallback;
 }
 
+QString Config::span(const char* section, const char* key, const QString& fallback) const {
+    const QVariant v = value(section, key);
+    if (v.typeId() == QMetaType::QString) return v.toString();
+    if (v.typeId() == QMetaType::Bool) return v.toBool() ? fallback : QStringLiteral("off");
+    bool ok = false;
+    const double n = v.toDouble(&ok);
+    if (!v.isValid() || !ok) return fallback;
+    return n <= 0 ? QStringLiteral("0") : QStringLiteral("%1s").arg(qint64(n));
+}
+
 qreal Config::num(const char* section, const char* key, qreal fallback) const {
     const QVariant v = value(section, key);
     bool ok = false;

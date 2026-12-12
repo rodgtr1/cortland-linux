@@ -737,8 +737,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             [this, c, root](QJsonObject res) {
                 if (!c || c->closed()) return;
                 if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
-                // The worker's pane, for the panel's Go to pane.
-                auto withPane = [this](QJsonObject o) {
+                // The worker's pane, for the panel's Go to pane; and the
+                // background shells its turn ended with, while it runs.
+                auto withPane = [this, root](QJsonObject o) {
+                    if (const auto q = m_queues.constFind(root);
+                        q != m_queues.cend() && o.value(QStringLiteral("state")).toString() == QLatin1String("running"))
+                        if (const int n = q->shells.value(o.value(QStringLiteral("id")).toString()); n > 0)
+                            o[QStringLiteral("shells")] = n;
                     const QString task = o.value(QStringLiteral("task")).toString();
                     if (task.isEmpty() || !m_tasks.contains(task)) return o;
                     const taskboard::Worker* w = m_tasks[task].worker(o.value(QStringLiteral("worker_id")).toString());
@@ -2247,6 +2252,9 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
         return QString();
     };
 
+    // Anything but its turn ending without a report: no idle clock.
+    if (type == QLatin1String("report") || type == QLatin1String("question") || type == QLatin1String("exit"))
+        queueWorkerActive(root, w->id, item->id);
     if (type == QLatin1String("report")) {
         if (item->state == queue::State::Blocked && queue::apply(*item, queue::Event::Answer))
             queue::saveItem(qdir, *item);
@@ -2285,9 +2293,13 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
             }
         } else if (state == QLatin1String("done") && item->state == queue::State::Running) {
             queueTurnEnded(root, *item, childId);
-        } else if (state == QLatin1String("working") && item->state == queue::State::Blocked &&
-                   queue::blockedKind(*item) == QLatin1String("prompt")) {
-            if (queue::apply(*item, queue::Event::Answer)) queue::saveItem(qdir, *item);
+        } else if (state == QLatin1String("working")) {
+            queueWorkerActive(root, w->id, item->id);
+            // At work again: a prompt it waited on is answered, an idle block is over.
+            const QString kind = queue::blockedKind(*item);
+            if ((kind == QLatin1String("prompt") || kind == QLatin1String("idle")) &&
+                queue::apply(*item, queue::Event::Answer))
+                queue::saveItem(qdir, *item);
         }
         return true;
     }
@@ -2334,9 +2346,60 @@ void DaemonServer::queueTurnEnded(const QString& root, queue::Item& item, const 
             if (queue::apply(item, queue::Event::Ask, nullptr, QLatin1String(queue::kSandboxReason) + QStringLiteral(": ") + line)) {
                 queue::saveItem(qdir, item);
                 queueNeedsYou(root, item, paneId);
+                return;
             }
         }
     }
+    // Nothing else took it: idle without a report. The clock starts
+    // (queueCheckIdle), and background shells still running go on the item.
+    QueueRunner& run = m_queues[root];
+    run.idle[item.workerId].turnEnded(QDateTime::currentMSecsSinceEpoch());
+    if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();  // queueCheckIdle runs on it
+    const int shells = queue::backgroundShells(screen);
+    if (shells != run.shells.value(item.id)) {
+        if (shells > 0) run.shells.insert(item.id, shells);
+        else run.shells.remove(item.id);
+        queueChanged(root);
+    }
+}
+
+void DaemonServer::queueWorkerActive(const QString& root, const QString& workerId, const QString& itemId) {
+    if (!m_queues.contains(root)) return;
+    QueueRunner& run = m_queues[root];
+    if (auto c = run.idle.find(workerId); c != run.idle.end()) c->clear();  // its nudge stays spent
+    if (run.shells.remove(itemId)) queueChanged(root);
+}
+
+void DaemonServer::queueCheckIdle(const QString& root, queue::Item& item, qint64 nowMs) {
+    QueueRunner& run = m_queues[root];
+    const auto c = run.idle.find(item.workerId);
+    if (c == run.idle.end() || item.state != queue::State::Running) return;
+    const qint64 limit = queue::idleTimeoutSeconds(m_config ? m_config->queueIdleTimeout() : QString());
+    const queue::IdleClock::Due due = c->due(nowMs, limit);
+    if (due == queue::IdleClock::Due::Nothing) return;
+    const QString pane = queueWorkerPane(item);
+    if (pane.isEmpty()) return;  // gone: queueSweepGoneWorkers has it
+    taskboard::Task* t = m_tasks.contains(item.task) ? &m_tasks[item.task] : nullptr;
+    taskboard::Worker* w = t ? t->worker(item.workerId) : nullptr;
+    if (due == queue::IdleClock::Due::Nudge) {
+        const QString text = queue::idleNudgeText((nowMs - c->sinceMs) / 1000);
+        c->nudgedAt(nowMs);
+        deliverMail(pane, agentmail::wrap(QStringLiteral("Cortland"), text,
+                                          {{QStringLiteral("task"), item.task}, {QStringLiteral("kind"), QStringLiteral("idle")}}));
+        if (t && w) logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("idle"), text);
+        return;
+    }
+    // Idle again for as long after its nudge: yours, as a prompt block is.
+    c->clear();
+    run.shells.remove(item.id);
+    if (!queue::apply(item, queue::Event::Ask, nullptr, queue::idleBlockedReason(shortIdOf(pane)))) return;
+    queue::saveItem(queue::queueDir(root), item);
+    if (t && w)
+        logToTask(*t, QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
+                  QStringLiteral("%1 went idle again without reporting, after its reminder: it's yours. Go to its "
+                                 "pane, or message it.")
+                      .arg(taskboard::label(*w)));
+    queueNeedsYou(root, item, pane);
 }
 
 void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const QString& reason) {
@@ -2453,7 +2516,10 @@ void DaemonServer::queueCheckLimits() {
         for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
-            if (const QString why = queue::timeoutReason(it, nowUtc); !why.isEmpty()) queueStopWorker(root, it, why);
+            if (const QString why = queue::timeoutReason(it, nowUtc, m_config ? m_config->queueTimeout() : QString());
+                !why.isEmpty())
+                queueStopWorker(root, it, why);
+            if (it.state == queue::State::Running) queueCheckIdle(root, it, nowUtc.toMSecsSinceEpoch());
             // A question the lead has: past lead_timeout, or its pane gone, it's yours.
             if (it.state != queue::State::Blocked || it.leadAsked.isEmpty()) continue;
             const DaemonSession* lead = findSessionByPaneId(queue::leadOf(it));

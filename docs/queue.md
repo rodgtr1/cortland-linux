@@ -399,6 +399,7 @@ running ──worker reports──▶ checking ──pass──▶ review (agent
 review ──send back (your feedback)──▶ running
 review | blocked | stale ──retry──▶ ready (fresh worktree, spec possibly edited)
 running ──worker asks / stuck at a prompt──▶ blocked ──you answer──▶ running
+running ──idle without reporting, nudged, idle again──▶ blocked ──it works again / you message it──▶ running
 running ──worker exits / times out / its pane or session is gone──▶ review (with reason)
 running | checking | blocked | review ──dependency retried or dropped──▶ stale
 any ──drop──▶ dropped
@@ -517,6 +518,13 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     <what>"; Allow for this item (`queue allow <id> <path>`: the path is
     mounted read-write on a fresh run) or re-run it unsandboxed (`queue retry
     <id> --unsandboxed`). Workers are told to ask "sandbox denied: …" too.
+    Neither: the worker is idle without a report, and its idle clock starts
+    (see Limits). Claude Code's footer is read too: "2 shells still
+    running" (or "1 shell", or "· 2 shells" in its status line) puts
+    "waiting on 2 background shells" on the item's running line in the
+    panel and the drawer (`shells` in `queue list`), until the worker works
+    again, reports, asks or exits. The idle clock still runs: a background
+    shell has no time limit, and a stuck one is what the clock is for.
     An item file's own `sandbox_allow:` is checked the same way when it's
     marked ready and again as it starts (never your whole home, nor `/`): one
     that fails goes back to a draft, saying why, before any branch is made.
@@ -560,7 +568,26 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
 - **Limits:** `timeout` stops the worker (its process; the pane stays) and
   puts the item in review with the reason; `budget_usd` does the same once
   the worker's cost, priced from its telemetry with the rate card, crosses
-  it. Blocked items don't time out: they wait on you.
+  it. Blocked items don't time out: they wait on you. An item whose file
+  sets no `timeout:` gets `[queue] timeout` (default `3h`; `0` or `off`:
+  none); its own `timeout:` always wins.
+- **Idle without reporting:** a running item's worker whose turn ended
+  without a report (and no usage limit or sandbox denial) starts an idle
+  clock. Working again (`busy`/`working`), a report, a question or its exit
+  clears it. After `[queue] idle_timeout` (default `15m`, parsed like
+  `lead_timeout`; `0` or `off` turns it off) of idling, the worker gets one
+  message, logged to the task as `idle`: "Your turn ended <N> ago without a
+  report. If you're waiting on something (a background command, a build),
+  check that it's still making progress, and stop anything stuck or
+  looping. Then report with cortland-ctl report, or ask with cortland-ctl
+  ask." One such nudge a run (per worker, as the reviewer's reminder). Idle
+  for `idle_timeout` again after it, with no report, the item goes to
+  `blocked` with "idle without reporting in pane N" (blocked kind `idle`,
+  "Blocked · idle without reporting"), and you're notified as for a prompt.
+  The drawer shows the pane's text, Go to pane and a box to message the
+  worker; once it works again (or you message it) it's `running` again.
+  The clock lives in cortlandd's memory: a restart starts it over at the
+  worker's next turn, so nothing is nudged at once after one.
 - **Stale:** a dependency retried or dropped makes started dependents stale,
   and their workers are told to stop.
 - **Picking the next item:** the first ready item, in panel order, whose

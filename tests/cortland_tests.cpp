@@ -7716,6 +7716,40 @@ private slots:
         }
     }
 
+    // An item blocked idle without reporting: the drawer says so, shows the
+    // reason, Go to pane and a box to message the worker (no Ask an agent).
+    // A running item waiting on background shells says so on its line.
+    void queueDrawerIdleAndShells() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        FakeQueueModel::s_loose = {
+            QVariantMap{{"id", "q6"}, {"title", "Poll the build"}, {"state", "blocked"}, {"role", "blocked"},
+                        {"dot", "halo"}, {"status", "Blocked · idle without reporting"},
+                        {"reason", "idle without reporting in pane 4"}, {"blocked_kind", "idle"}, {"pane", "p6"}},
+            QVariantMap{{"id", "q7"}, {"title", "Watch the logs"}, {"state", "running"}, {"role", "running"},
+                        {"dot", "filled"}, {"status", "Running · 41m · waiting on 2 background shells"}, {"pane", "p7"}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QTRY_VERIFY(h.findText("Running · 41m · waiting on 2 background shells"));
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-panel.png"));
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q6"));
+        h.view->setProperty("detail", QVariantMap{{"id", "q6"}, {"state", "blocked"}, {"blocked_kind", "idle"},
+                                                 {"screen", "> \n  2 shells still running"}, {"spec", "Poll it."}});
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QQuickItem* heading = nullptr;
+        QTRY_VERIFY((heading = h.find("queueBlockedHeading")) && heading->isVisible());
+        QCOMPARE(heading->property("text").toString(), QString("The worker went idle without reporting"));
+        QTRY_VERIFY(h.find("queueGoToPane") && h.find("queueGoToPane")->isVisible());
+        QVERIFY(h.find("queueAnswer")->isVisible());
+        QCOMPARE(h.find("queueAnswerLabel")->property("text").toString(), QString("Or tell the worker"));
+        QVERIFY(!h.find("queueAskAgent")->isVisible());
+        QVERIFY(h.find("queuePromptText")->isVisible());
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-idle-drawer.png"));
+    }
+
     // Text that acts on a tap: "Set up checks →" sets up checks, and a
     // Needs you card's title opens its item (a blocked one the drawer, a
     // review one the review box), each on its own, not through a handler
