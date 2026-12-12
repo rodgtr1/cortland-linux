@@ -125,6 +125,11 @@ a capable engineer who has never seen the discussion:
   `done_when: verify` means the checks pass and the work is committed. Without checks,
   `done_when` must be a sentence the worker can report against, or the item can't be
   marked ready.
+- **Done when, for a flaky test**: one green run proves nothing, but repeating a whole
+  suite costs minutes per run. Ask for the one test run many times on its own (20 runs
+  in a loop) plus one pass of its full suite, which catches tests that disturb each
+  other. Never "the full suite passes repeatedly". A change that isn't about flakiness
+  needs no repeated runs: the checks are enough.
 - **If stuck**: what to ask about rather than guess.
 - One reviewable change per item. If it would take a reviewer more than one sitting,
   split it into phases.
@@ -263,6 +268,9 @@ either arrives in your input.
   cortland-ctl queue add --fix-of <id of the item whose work has the bug> \
       "<what's wrong, where, and how to tell it's fixed>"
   ```
+
+  "How to tell it's fixed" follows the done-when rules in "Writing the spec", flaky
+  tests included. So does a reviewer's `--fix-of` item.
 
   It's a draft at the end of that item's stack, for the person to mark ready. Mention
   it in your report.
