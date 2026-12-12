@@ -168,7 +168,7 @@ others_in_tab() {
     ctl pane list | jq --arg t "$1" --argjson w "$(ctl task status "$(field "$2" task)" | jq '[.workers[].pane_id]')" \
         '[.result.panes[] | select(.tab_id == $t) | select(.pane_id as $p | $w | index($p) | not)] | length'
 }
-check "the first worker opens the Queue · <repo> tab, with no other pane" \
+check "the first worker opens its queue's own tab, with no other pane" \
     '[ -n "$tab_a" ] && [ "$tab_a" != "$(ctl pane list | jq -r --arg p "$host" ".result.panes[] | select(.pane_id == \$p) | .tab_id")" ] &&
      [ "$(others_in_tab "$tab_a" "$a")" = 0 ] && [ -z "$(ctl queue status | jq -r ".anchor_pane // empty")" ]'
 
