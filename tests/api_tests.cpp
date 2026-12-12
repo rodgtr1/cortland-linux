@@ -683,6 +683,42 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(server.activeStreams(), 0, 2000);
     }
 
+    // GET /v1/events?type=queue: the type goes upstream as the events
+    // filter, and a queue event (protocol §4.3) comes out byte for byte.
+    void queueEventsForwardedUnchanged() {
+        TestEnv env;
+        env.writeConfig("[remote]\nallowed_logins = [\"alice@example.com\"]\n");
+        FakeCortlandServer fake(env.upstreamSock);
+        QVERIFY(fake.start());
+        api::ApiServer server(env.options());
+        QVERIFY(server.start());
+
+        QLocalSocket s;
+        s.connectToServer(env.apiSock);
+        QTRY_COMPARE_WITH_TIMEOUT(s.state(), QLocalSocket::ConnectedState, 2000);
+        s.write(buildRequest("GET", "/v1/events?type=queue", {{"Tailscale-User-Login", "alice@example.com"}}));
+        s.flush();
+        QTRY_COMPARE_WITH_TIMEOUT(fake.m_subscribers.size(), 1, 2000);
+        QCOMPARE(fake.receivedCommands.last().value("type").toString(), QStringLiteral("queue"));
+
+        QByteArray b;
+        QTRY_VERIFY_WITH_TIMEOUT((b.append(s.readAll()), b.contains("text/event-stream")), 2000);
+        const QJsonObject queueEv{
+            {"type", "queue"},
+            {"root", "/home/u/src/app"},
+            {"repo", "app"},
+            {"needs", QJsonObject{{"id", "q1a2b"}, {"title", "Parser"}, {"state", "blocked"},
+                                  {"kind", "question"}, {"reason", "Which file?"}, {"repo", "app"}}},
+            {"at", "2026-12-11T20:00:00Z"}};
+        fake.broadcastEvent(QJsonObject{{"type", "agent_state"}, {"pane_id", "p1"}, {"state", "done"}});
+        fake.broadcastEvent(queueEv);
+        const QByteArray want = "data: " + QJsonDocument(queueEv).toJson(QJsonDocument::Compact) + "\n\n";
+        QTRY_VERIFY_WITH_TIMEOUT((b.append(s.readAll()), b.contains(want)), 2000);
+        QVERIFY(!b.contains("agent_state"));
+        s.disconnectFromServer();
+        QTRY_COMPARE_WITH_TIMEOUT(server.activeStreams(), 0, 2000);
+    }
+
     void streamKeepalivesArrive() {
         TestEnv env;
         env.writeConfig("[remote]\nallowed_logins = [\"alice@example.com\"]\n");

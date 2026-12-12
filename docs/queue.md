@@ -344,6 +344,12 @@ The card comes with one desktop notification, "Queue: stack <title> is
 ready for a PR" (with `[notifications] needs_input` on). Loose items (no
 stack) have no such card: their own review is the whole review.
 
+Every queue change, and each of these needs-you notices, also goes out on
+the public events stream (`cortland-ctl events --type queue`, and
+cortland-api's `GET /v1/events?type=queue`) as `{type: "queue", root, repo,
+needs?, at}`, so a phone or a script can refresh or notify without a
+window (protocol.md §4.3).
+
 ## When a phase surfaces a bug
 
 The rule: **fix in place while nothing is built on top yet. Once something
@@ -394,7 +400,7 @@ running ──worker reports──▶ checking ──pass──▶ review (agent
 review ──send back (your feedback)──▶ running
 review | blocked | stale ──retry──▶ ready (fresh worktree, spec possibly edited)
 running ──worker asks / stuck at a prompt──▶ blocked ──you answer──▶ running
-running ──worker exits / times out──▶ review (with reason)
+running ──worker exits / times out / its pane or session is gone──▶ review (with reason)
 running | checking | blocked | review ──dependency retried or dropped──▶ stale
 any ──drop──▶ dropped
 ```
@@ -439,9 +445,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   Stopping starts nothing new; workers already at work carry on.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
   checking and blocked items. Capped by the 16-pane tab limit.
-- **Where workers live:** one tab per repo named `Queue · <repo>`, one pane
-  per item, and nothing else. The first worker's pane opens the tab, in the
-  background; later workers split beside a worker there. You can click in and
+- **Where workers live:** one tab per queue, one pane per item, and nothing
+  else: each stack has its own tab, `Queue · <stack title>`, and each item in
+  no stack its own, `Queue · <item title>` (its fixes join it there). Two
+  queues never share a tab, so a tab's badge is about one queue. The first
+  worker's pane opens the tab, in the background; later workers of the same
+  queue split beside a worker there. You can click in and
   watch any time. A worker's pane stays open through review so Send back
   reaches the same session. It closes on accept, drop or retry, and the tab
   closes with its last worker. If you close the tab, the next worker opens a
@@ -485,6 +494,19 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     inbox moves to Needs input ("Asks you (queue)"), and a desktop
     notification goes out (with `[notifications] needs_input` on).
   - `exit` → `review` with the exit code as the reason.
+  - **No exit at all:** a pane closed in the window (or its tab), `task
+    close`, or a cortlandd that stopped ends the worker's session without an
+    exit event (the pty goes with its exit signal). A running item whose
+    worker's session is gone goes to `review` the same way (a blocked one
+    already takes Retry and Drop):
+    at once when its session ends ("the worker's pane closed before it
+    reported"), and on the queue clock's sweep otherwise: after a restart,
+    at the first queue action ("the worker's session is gone: Cortland
+    restarted before it reported"), or a worker whose pane never opened
+    within a minute of its start. The worktree is left as it is; when it
+    holds uncommitted changes the reason says so. Retry and Drop then work
+    as for any item in review. A worker that is alive is left alone, and a
+    pane closed by accept, retry or drop (its task finished) doesn't count.
   - `agent_state ready` (stuck at an approval prompt) → `blocked`, with
     "waiting on a prompt in pane N", until the agent works again. The drawer
     shows the pane's text and Go to pane instead of an answer box, which
@@ -684,6 +706,30 @@ questions; the reviewer checks the work.
   you add (no agent in the pane, or a file dropped in the folder) have no
   lead. A fix item has its owner's lead, whoever adds it (its worker, its
   reviewer). From a sandboxed pane, `lead:` may only name that pane or none.
+- **Its conversation:** beside `lead`, Cortland records the lead's agent
+  conversation, `lead_conversation: claude:<session id>` (`codex:<id>`,
+  `agy:<id>`), on the stack file and each item (a fix item copies its
+  owner's), and for a sandboxed lead its workspace (`lead_workspace`, its
+  sandbox root). It comes from what Cortland launched the lead's pane with
+  (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`,
+  as Session Recall's Resume starts them), else from the transcript the
+  lead's own telemetry reports (Claude's `~/.claude/projects/…/<id>.jsonl`,
+  Codex's rollout file), so a lead started as a bare `claude` has one too.
+  A plan's own `lead_conversation:` is ignored. Unknown (no telemetry yet,
+  agy started bare): none is recorded, and nothing follows.
+- **It follows its conversation:** when a question comes and the lead's
+  pane is closed, Cortland looks for another live pane running an agent it
+  launched into that conversation, by the pane's launch argv only (a flag
+  before `--resume`, as the approval shim adds, is fine). What a pane
+  reports about itself (its telemetry, its hooks) never counts; a worker's
+  or reviewer's pane of any task never matches; and a sandboxed lead's
+  conversation matches only a pane sandboxed in the same workspace. With
+  exactly one such pane, `lead:` moves to it on the stack and its unfinished
+  items, "lead moved from pane <old> to pane <new>: same conversation" goes
+  in the task file and the answers (`kind: lead_moved`, with `from` and
+  `to`), and the question goes to it as usual. So a lead whose agent comes
+  back in a new pane (Cortland restarted, its session resumed) keeps
+  leading.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
@@ -702,8 +748,10 @@ questions; the reviewer checks the work.
     Needs you card and notification, as before), with "The lead escalated:
     <why>" above it.
 - **Falls back to you** with the reason above the question when the lead's
-  pane is closed or runs no agent ("Not asked the lead: its pane is
-  closed"), when its pane closes before it answers, or when it doesn't answer
+  pane is closed and no other pane has its conversation, or runs no agent
+  ("Not asked the lead: its pane is closed"), when more than one pane has
+  its conversation ("Not asked the lead: its pane is closed, and 2 panes
+  have its conversation": Cortland can't tell which leads), when its pane closes before it answers, or when it doesn't answer
   within `[queue] lead_timeout` (default `10m`: "The lead didn't answer within
   10m"). Once it's yours the lead can't answer it any more.
 - **Logged and shown:** every answer, escalation and fallback goes in the
@@ -715,7 +763,7 @@ questions; the reviewer checks the work.
   (`queue_overrule`, or `cortland-ctl queue overrule <id> "<correction>"`),
   logged in both too. Only while the item is running or blocked (the worker
   is on the answer): in review its report is in, so Send back carries a
-  correction, and the drawer hides Overrule. The item keeps `lead`, and while it's blocked
+  correction, and the drawer hides Overrule. The item keeps `lead` and `lead_conversation`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
 
 ## cortland-ctl

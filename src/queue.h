@@ -132,6 +132,13 @@ struct Item {
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
     QString lead;
+    // Set by Cortland beside `lead`: the lead's agent conversation
+    // ("claude:<session id>"), so its questions can follow it into a new pane
+    // (docs/queue.md, "The lead"). Empty when Cortland doesn't know it.
+    QString leadConversation;  // lead_conversation
+    // A sandboxed lead's workspace (its sandbox root): its conversation
+    // follows only into a pane sandboxed in the same one.
+    QString leadWorkspace;  // lead_workspace
     // Added by Cortland: when the worker's open question went to the lead
     // (cleared once it's answered, escalated or falls back to you), and the
     // note shown above it once it's yours (the lead's escalation, or why the
@@ -151,6 +158,8 @@ struct Stack {
     // until the stack's branch for a PR changes (a fix accepted later).
     QString dismissed;
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
+    QString leadConversation;  // lead_conversation: its agent conversation, as on each item
+    QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
     QString body;       // text above the first phase in the stack file
     QList<Field> fields;
 };
@@ -545,15 +554,37 @@ QString leadOf(const Item& item);
 // Where a blocked item's worker question goes. Only a question (blockedKind
 // "question") goes to a lead; prompts, sandbox denials and usage limits are
 // always yours. `live`: the lead's pane is open; `agent`: an agent runs in it.
+// `sameConversation`: when its pane isn't live, the other live panes running
+// an agent in the lead's recorded conversation (lead_conversation), as
+// Cortland itself knows it (see launchConversation); never a queue worker's
+// or reviewer's pane, and for a sandboxed lead only its own workspace's.
 struct LeadPane {
     bool live = false;
     bool agent = false;
+    QStringList sameConversation;
 };
 struct LeadRoute {
     bool toLead = false;
     QString why;  // for you: why the lead wasn't asked (empty with no lead, or not a question)
+    // The lead's conversation is open in this other pane, the only one: the
+    // question goes there, and it's the lead from now on.
+    QString movedTo;
 };
 LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
+// The agent conversation a pane was launched into, from the argv Cortland
+// started it with: "claude:<id>" for `claude --resume <id>` (also -r,
+// --resume=<id>, --session-id <id>), "codex:<id>" for `codex resume <id>`,
+// "agy:<id>" for `agy --conversation <id>`. Empty for anything else (a bare
+// `claude` starts a conversation whose id Cortland doesn't choose).
+QString launchConversation(const QStringList& argv);
+// The conversation an agent's transcript file belongs to: "claude:<uuid>"
+// for ~/.claude/projects/<dir>/<uuid>.jsonl, "codex:<uuid>" for a Codex
+// rollout-…-<uuid>.jsonl; empty otherwise. The pane's own telemetry reports
+// the path, so it records a lead's conversation (the lead is who it says),
+// but never makes another pane the lead.
+QString transcriptConversation(const QString& path);
+// The note logged when the lead follows its conversation into a new pane.
+QString leadMovedText(const QString& from, const QString& to);
 // Why the lead's turn is over: blocked on a question it was asked more than
 // `timeout` ("10m"; a bad value means 10m) ago. Empty while it may still answer.
 QString leadTimeoutReason(const Item& item, const QDateTime& now, const QString& timeout);

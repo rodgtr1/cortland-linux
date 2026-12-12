@@ -973,6 +973,7 @@ omitted.
 | `type` | string | all |
 | `at` | string | all. ISO 8601 in UTC with milliseconds, e.g. `2026-11-24T15:04:05.123Z` (`ISO8601DateFormatter` with `.withInternetDateTime, .withFractionalSeconds`). |
 | `pane_id` | string | `agent_state`, `command`, `telemetry` |
+| `root`, `repo`, `needs` | string, string, object | `queue` (Linux addition, §4.3) |
 | `tab_id` | string | `agent_state`, `command`, and `telemetry` (omitted if the pane isn't in a tab) |
 | `state` | string | `agent_state` |
 | `command` | string | `command` (omitted if no record exists) |
@@ -997,6 +998,7 @@ omitted.
 | `command` | A shell command finishes (OSC 133 `D`). | `pane_id`, `tab_id`, `command`, `exit_code`, `duration`, `at` | Emitted only when there are subscribers. `command` comes from the pane's newest command record (§11, item 6). |
 | `diff` | A `show_diff` approval moves to a new stage. | `path`, `decision` (`pending`, `accepted`, `rejected`, or `withdrawn`), `at` (Linux also adds `id` when parked and `approval_pane_id` when scoped; §13.4) | No `pane_id`. Emitted only when there are subscribers. Files opened with `old`/`new` both empty emit nothing. |
 | `telemetry` | `report_telemetry` or `reset_telemetry` arrives. | `pane_id`, `tab_id`, `model`, `input_tokens` (= `inputTokens + cacheCreation5mTokens + cacheCreation1hTokens + cacheReadTokens`), `output_tokens`, `cost_usd`, `turns` (= `userPrompts`), `at` | Emitted only when there are subscribers. |
+| `queue` | Linux addition (`cortlandd`, §13.9): a repository's queue changed, at the same moments attached windows get the `queue` state event. | `root` (the repository root, absolute), `repo` (its folder name), `needs` (only when an item or stack just came to need you: the same object as the state event's `needs`, §13.9), `at` (seconds, `Z`) | No `pane_id`, so a pane-filtered subscriber never gets it. Emitted only when there are subscribers; never in the backlog. The state event's `renamed` isn't included. cortland-api forwards it on `GET /v1/events` unchanged (`?type=queue` filters to it). |
 
 Examples:
 
@@ -1006,6 +1008,8 @@ Examples:
 {"type":"command","pane_id":"0b6f3c1e-…","tab_id":"7d2e4f60-…","command":"swift build","exit_code":0,"duration":4.9,"at":"…"}
 {"type":"diff","path":"/home/u/proj/a.txt","decision":"pending","at":"…"}
 {"type":"telemetry","pane_id":"…","tab_id":"…","model":"claude-opus-4-8","input_tokens":54200,"output_tokens":800,"cost_usd":0.0485,"turns":2,"at":"…"}
+{"type":"queue","root":"/home/u/src/app","repo":"app","at":"2026-12-11T20:41:07Z"}
+{"type":"queue","root":"/home/u/src/app","repo":"app","needs":{"id":"q1a2b","title":"Parser","state":"blocked","kind":"question","reason":"Which file holds the grammar?","repo":"app","pane":"0b6f3c1e-…"},"at":"…"}
 ```
 
 ---
@@ -1755,7 +1759,7 @@ telemetry, and the edit gate working without changes:
 - [ ] `pane_read`: `visible` is the bottom 12 rows; `recent` uses the `generation:total` cursor and `truncated`; `format:"json"` returns command records (§10).
 - [ ] `wait_agent_status` (targets are `idle`/`working`/`ready`/`done`; resolve right away if already there) and `wait_output` (resolve right away if already present). A timeout gives `ok:true, matched:false`; a closed pane gives `ok:false "Pane closed while waiting"`. `timeout_ms` defaults to 30000 within `1…3600000`.
 - [ ] `new_tab` (drop an invalid `cwd` silently; tab cap of 20).
-- [ ] `events` (§4): send `hello` first, then the sorted `agent_state` backlog unless `backlog:false`, then live `agent_state`/`command`/`diff`/`telemetry` events. Apply the `pane_id` (lowercased) and `type` filters. Treat EOF as unsubscribe and drop slow consumers. This is required by `cortland-ctl events`, `cortland-ctl wait event`, and MCP `cortland_wait_event`.
+- [ ] `events` (§4): send `hello` first, then the sorted `agent_state` backlog unless `backlog:false`, then live `agent_state`/`command`/`diff`/`telemetry` events (and `queue` events, §4.3, from a server with the queue). Apply the `pane_id` (lowercased) and `type` filters. Treat EOF as unsubscribe and drop slow consumers. This is required by `cortland-ctl events`, `cortland-ctl wait event`, and MCP `cortland_wait_event`.
 - [ ] `agent_list` (rows for panes that aren't idle).
 - [ ] `worktree_list`, `worktree_remove`, and `worktree_prune`. MCP exposes these, and `pane split --worktree` relies on the same git logic.
 
@@ -2263,7 +2267,17 @@ worker's or reviewer's) records that pane as the `lead` of what it adds,
 unless the text's front matter has `lead:` (a pane id or anything pane
 commands resolve: name, short id, worker id; `none` for no lead; from the
 sandbox socket only the caller's pane or `none`). A fix item (`fix_of`) has
-its owner's lead. The reply adds `lead` when there is one.
+its owner's lead. The reply adds `lead` when there is one. Beside it the
+stack file and each item get `lead_conversation` (`claude:<id>`,
+`codex:<id>`, `agy:<id>`: from the lead pane's launch argv, else its own
+telemetry's transcript path; never from the text) and, for a sandboxed lead,
+`lead_workspace` (its sandbox root). When a question comes and the lead's
+pane is closed, exactly one other live agent pane that cortlandd launched
+into that conversation (its `meta.argv`; not a task worker's or reviewer's,
+and in the same sandbox workspace for a sandboxed lead) becomes the lead:
+`lead` is rewritten on the stack and its unfinished items, the answers get
+`{by: "Cortland", kind: "lead_moved", text: "lead moved from pane <old> to
+pane <new>: same conversation", from, to, question}`, and it's asked.
 
 **Items** come back as `{id, title, state, file, worker?, after?, after_mode?
 ("checks"), stack?, done_when? (when not "verify"), order?, sandbox? (false),
@@ -2284,10 +2298,11 @@ follow-ups", "send back", "needs you"), verdict_text? (the sign-off or
 feedback, on one line, at most 2000 characters), followups? (fix item ids
 the reviewer added), agent_review? ("reviewing", while the agent review
 runs), accepted_by? ("you" | "agent": who accepted it; cleared by retry),
-lead? (its lead's pane id), lead_asked? (while blocked: when its question went
+lead? (its lead's pane id), lead_conversation? (its lead's agent
+conversation, `claude:<id>`), lead_asked? (while blocked: when its question went
 to the lead), lead_note? (while blocked: why the question is yours and not the
 lead's: "The lead escalated: …", "Not asked the lead: its pane is closed",
-"The lead didn't answer within 10m", …)}`. A stack file has `lead` too. States: `draft`, `ready`, `running`, `checking`, `review`,
+"The lead didn't answer within 10m", …)}`. A stack file has `lead` and `lead_conversation` too. States: `draft`, `ready`, `running`, `checking`, `review`,
 `blocked`, `stale`, `done`, `dropped`.
 
 | Action | Fields | Does |
@@ -2338,7 +2353,10 @@ needs_input`). When a `queue_accept` (yours or the reviewer's) or `queue_drop` l
 have ready before (its last phase accepted, or a fix item accepted after), and you haven't dismissed that branch, `needs` is
 `{kind: "stack_ready", id (the stack), stack, title (the stack's), state: "done", branch, base, open_fixes, reason, repo}`,
 once; the window notifies "Queue: stack <title> is ready for a PR"; the panel refreshes on it, and an editor showing a renamed file
-follows it to its new name.
+follows it to its new name. Each of these also goes to `events` subscribers
+(§4.3) as `{type: "queue", root, repo, needs?, at}`, without `renamed`, so a
+follower such as cortland-api's `GET /v1/events` hears queue changes and
+needs-you notices without a window.
 
 **The runner** (in `cortlandd`) starts the first ready item, in panel
 order, whose dependencies are met and whose base can be decided, while
@@ -2352,11 +2370,14 @@ passed on to `pane_split` only for a queue-led task, `sandbox_trust`, `env`
 with the person's git identity as `GIT_AUTHOR_*` / `GIT_COMMITTER_*` from the
 repository's git config, `sandbox_ro` with the main checkout's task folder,
 and `sandbox_rw` with the item's `sandbox_allow`),
-in the window's `Queue · <repo>` tab: split beside the newest of the queue's
-worker panes still open (`task_spawn`'s `split_from`, only it sends), else,
-with none open (the first worker, or you closed the tab), as the only pane of
-a new background tab of that name (`pane_split`'s `new_tab_title`, §3.12). A worker that
-starts while another is opening the tab waits for it and splits beside it.
+in the window's tab for its queue: one per stack (`Queue · <stack title>`),
+and one per item in no stack (`Queue · <item title>`, which its fixes join).
+It splits beside the newest worker pane of the same stack (or loose item)
+still open (`task_spawn`'s `split_from`, only it sends), else, with none open
+(the first worker, or you closed the tab), as the only pane of a new
+background tab of that name (`pane_split`'s `new_tab_title`, §3.12). A worker
+that starts while another is opening the same tab waits for it and splits
+beside it; another queue's worker opens its own tab meanwhile.
 There is no other pane in the tab, so it closes with its last worker
 (`pane_close` with `close_tab`). With no window attached nothing starts, and
 `why` says so.
@@ -2422,7 +2443,9 @@ restarted") for every review started before it whose reviewer's pane isn't
 live.
 
 A worker's `question` (not "sandbox denied: …") on an item with a `lead`
-goes to the lead first when its pane is live and runs an agent: typed into it
+goes to the lead first when its pane is live and runs an agent (or, with its
+pane closed, to the one pane launched into its `lead_conversation`, which
+becomes the lead as above): typed into it
 as `<cortland from="<task>.<n> <id>" task=… queue="<id>" kind="question">`
 (the item, the spec's title, the whole question, how to answer or escalate),
 with `lead_asked` set, a task-log note, and a `queue` event with no `needs`
@@ -2430,7 +2453,7 @@ with `lead_asked` set, a task-log note, and a `queue` event with no `needs`
 lead"; no card). Otherwise, and for prompts, limits and denials, it's the
 person's as before (`needs`), with `lead_note` saying why when there was a
 lead ("Not asked the lead: its pane is closed" / "…: no agent runs in its
-pane"). While the lead has it, the runner's clock (every 5 s) hands it to the
+pane" / "…: its pane is closed, and 2 panes have its conversation"). While the lead has it, the runner's clock (every 5 s) hands it to the
 person when the lead's pane is gone ("The lead's pane closed before it
 answered") or after `[queue] lead_timeout` (a duration, default `10m`; "The
 lead didn't answer within 10m"), logged as `fallback` in the answers. An
