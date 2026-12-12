@@ -18,6 +18,7 @@
         <file alias="QueueChecks.qml">QueueChecks.qml</file>
         <file alias="QueueReviewBox.qml">QueueReviewBox.qml</file>
         <file alias="QueueButton.qml">QueueButton.qml</file>
+        <file alias="QueueVerdict.qml">QueueVerdict.qml</file>
         <file alias="QueueMarkdown.qml">QueueMarkdown.qml</file>
         <file alias="QueuePane.qml">QueuePane.qml</file>
         <file alias="QueueProposal.qml">QueueProposal.qml</file>

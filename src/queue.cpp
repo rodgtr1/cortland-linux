@@ -1303,9 +1303,9 @@ struct VerdictName {
     const char* name;
     const char* label;
 };
-const VerdictName kVerdicts[] = {{Verdict::Accept, "accept", "accepted"},
-                                 {Verdict::FollowUps, "follow_ups", "accepted with follow-ups"},
-                                 {Verdict::SendBack, "send_back", "send back"},
+const VerdictName kVerdicts[] = {{Verdict::Accept, "accept", "approved"},
+                                 {Verdict::FollowUps, "follow_ups", "approved with follow-ups"},
+                                 {Verdict::SendBack, "send_back", "send it back"},
                                  {Verdict::NeedsYou, "needs_you", "needs you"}};
 QString underscored(const QString& s) { return s.trimmed().toLower().replace(QLatin1Char('-'), QLatin1Char('_')); }
 }  // namespace
@@ -1927,7 +1927,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                       : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
                       : checks == QLatin1String("none") ? QStringLiteral("No checks")
                                                          : str(o, "reason"));
-            // "Checks passed · reviewed by agent (opus): accepted"; the
+            // "Checks passed · reviewed by agent (opus): approved"; the
             // sign-off or feedback is the card's `signoff`.
             const QString verdict = verdictLabel(str(o, "verdict"));
             if (!verdict.isEmpty()) {
@@ -1936,6 +1936,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                 parts << (model.isEmpty() ? QStringLiteral("reviewed by agent: %1").arg(verdict)
                                           : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));
                 card[QStringLiteral("signoff")] = str(o, "verdict_text");
+                card[QStringLiteral("verdict")] = str(o, "verdict");
             }
             if (!str(o, "diff").isEmpty()) parts << str(o, "diff");
             parts << workerOf(o);

@@ -709,12 +709,20 @@ reviewer can't start, the item is yours as soon as its checks pass.
   `.cortland/queue/reports/<id>.reviews.json` (`queue show`'s `reviews`) and
   in the task file: the review's start, the verdict with its text, the
   feedback it sent, and "For you: …".
-- **Shown:** the review card says "Checks passed · reviewed by agent
-  (gemini-4-neon-medium): accepted", naming the reviewer's model, with the
-  sign-off under it; the review box shows the same; the drawer's Agent
-  review lists every verdict ("Review 1 (opus) · accepted · left for you";
-  and says "agent (opus) reviewing…" while it runs); the Stack ready card's
-  phases say "review (opus): accepted".
+- **Shown:** the verdict is the reviewer's call, kept apart from what
+  happens next, so it reads the same whether the item comes to you or not:
+  "approved", "approved with follow-ups", "send it back" or "needs you"
+  ("accepted" is only ever an accept). The review card, the review box and
+  the drawer's Agent review show it as a strip in its colour with a mark:
+  green ✓ "Agent approved it", red ✕ "Agent says send it back", "Agent left
+  the call to you"; under it the reviewer's model, the round and the checks,
+  then its sign-off or feedback. The button it recommends is the filled one
+  (Send back for a send back, Accept for an approval, neither for needs you).
+  The card's line says "Checks passed · reviewed by agent
+  (gemini-4-neon-medium): approved"; the drawer lists every verdict
+  ("Review 1 (opus) · approved · left for you"; and says "agent (opus)
+  reviewing…" while it runs); the Stack ready card's phases say "review
+  (opus): approved".
 
 ## The lead
 

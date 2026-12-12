@@ -229,33 +229,25 @@ Item {
                     }
                 }
 
-                // The agent review: running, or its verdict and sign-off.
-                Column {
-                    objectName: "queueReviewAgent"
-                    visible: box.v.reviewLine(box.it).length > 0
+                // The agent review: running, then its verdict and sign-off,
+                // in the verdict's colour (QueueVerdict.qml).
+                Text {
+                    objectName: "queueReviewVerdict"
+                    visible: box.it.agent_review === "reviewing" && text.length > 0
                     width: parent.width
-                    spacing: box.v.px(6)
-                    Text {
-                        objectName: "queueReviewVerdict"
-                        width: parent.width
-                        text: box.v.reviewLine(box.it)
-                        color: box.it.verdict === "send_back" || box.it.verdict === "needs_you" ? box.v.cNeeds : box.v.cText
-                        wrapMode: Text.Wrap
-                        font.pixelSize: box.v.px(13)
-                        font.weight: Font.Medium
-                    }
-                    Text {
-                        objectName: "queueReviewSignoff"
-                        visible: text.length > 0
-                        width: parent.width
-                        text: box.v.verdictText(box.it, box.d)
-                        color: box.v.cText
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 6
-                        elide: Text.ElideRight
-                        lineHeight: 1.15
-                        font.pixelSize: box.v.px(13)
-                    }
+                    text: box.v.reviewLine(box.it)
+                    color: box.v.cText
+                    wrapMode: Text.Wrap
+                    font.pixelSize: box.v.px(13)
+                    font.weight: Font.Medium
+                }
+                QueueVerdict {
+                    objectName: "queueReviewVerdictBanner"
+                    width: parent.width
+                    qv: box.v
+                    verdict: box.it.agent_review === "reviewing" ? "" : (box.it.verdict || "")
+                    detail: box.v.verdictDetail(box.it)
+                    signoff: box.v.verdictText(box.it, box.d)
                 }
 
                 // What was asked, to judge the result against.
@@ -341,7 +333,9 @@ Item {
                         id: actions
                         width: parent.width - details.width - box.v.px(12)
                         spacing: box.v.px(8)
-                        QueueButton { objectName: "queueReviewAccept"; qv: box.v; text: qsTr("Accept"); primary: true
+                        // The filled button is the one the reviewer recommends.
+                        QueueButton { objectName: "queueReviewAccept"; qv: box.v; text: qsTr("Accept")
+                            primary: box.v.acceptRecommended(box.it); fill: box.v.verdict(box.it) ? box.v.cDone : box.v.cNeeds
                             onClicked: { const id = box.it.id; box.v.accept(id, () => { if (box.v.selected === id) box.v.closeDrawer() }) } }
                         // On a stack whose next phase is a draft: Accept alone
                         // leaves it a draft, so nothing starts.
@@ -353,6 +347,7 @@ Item {
                             ToolTip.delay: 600
                             ToolTip.text: next ? qsTr("Accept, then mark %1 ready").arg(next.label || next.title) : "" }
                         QueueButton { objectName: "queueReviewSendBack"; qv: box.v; text: qsTr("Send back")
+                            primary: box.v.verdict(box.it) === "send_back"; fill: box.v.cDanger
                             onClicked: { const id = box.it.id; box.v.sendBack(id, feedback, () => { if (box.v.selected === id) box.v.closeDrawer() }) } }
                         QueueButton { objectName: "queueReviewDiff"; qv: box.v; text: qsTr("View diff")
                             shown: !!box.it.worktree

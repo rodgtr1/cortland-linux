@@ -854,9 +854,16 @@ Rectangle {
                 width: parent.width
                 spacing: drawer.v.px(8)
                 Heading { text: qsTr("Agent review") }
+                QueueVerdict {
+                    objectName: "queueDrawerVerdictBanner"
+                    width: parent.width
+                    qv: drawer.v
+                    verdict: drawer.state_ === "review" ? drawer.v.verdict(drawer.it) : ""
+                    detail: drawer.v.verdictDetail(drawer.it)
+                }
                 Text {
                     objectName: "queueDrawerVerdict"
-                    visible: text.length > 0
+                    visible: text.length > 0 && !(drawer.state_ === "review" && drawer.v.verdict(drawer.it))
                     width: parent.width
                     text: drawer.v.reviewLine(drawer.it)
                     color: drawer.v.cText
@@ -930,7 +937,8 @@ Rectangle {
                     width: parent.width
                     spacing: drawer.v.px(8)
                     // review
-                    QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Accept"); primary: true
+                    QueueButton { objectName: "queueDrawerAccept"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Accept")
+                        primary: drawer.v.acceptRecommended(drawer.it); fill: drawer.v.verdict(drawer.it) ? drawer.v.cDone : drawer.v.cNeeds
                         onClicked: drawer.v.accept(drawer.it.id) }
                     QueueButton { objectName: "queueDrawerAcceptNext"; qv: drawer.v; text: qsTr("Accept & start next")
                         readonly property var next: drawer.deciding ? drawer.v.nextDraftAfter(drawer.it.id) : null
@@ -940,6 +948,7 @@ Rectangle {
                         ToolTip.delay: 600
                         ToolTip.text: next ? qsTr("Accept, then mark %1 ready").arg(next.label || next.title) : "" }
                     QueueButton { objectName: "queueDrawerSendBack"; qv: drawer.v; shown: drawer.deciding; text: qsTr("Send back")
+                        primary: drawer.v.verdict(drawer.it) === "send_back"; fill: drawer.v.cDanger
                         onClicked: drawer.v.sendBack(drawer.it.id, feedback) }
                     // While the agent reviews: the escape, behind a menu, as
                     // deciding early races its verdict unless it's stopped first.

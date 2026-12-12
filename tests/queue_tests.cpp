@@ -1190,9 +1190,9 @@ private slots:
         }
         QCOMPARE(verdictFromName(QStringLiteral("Follow-Ups")), std::optional<Verdict>(Verdict::FollowUps));
         QVERIFY(!verdictFromName(QStringLiteral("maybe")));
-        QCOMPARE(verdictLabel(QStringLiteral("accept")), QStringLiteral("accepted"));
-        QCOMPARE(verdictLabel(QStringLiteral("follow_ups")), QStringLiteral("accepted with follow-ups"));
-        QCOMPARE(verdictLabel(QStringLiteral("send_back")), QStringLiteral("send back"));
+        QCOMPARE(verdictLabel(QStringLiteral("accept")), QStringLiteral("approved"));
+        QCOMPARE(verdictLabel(QStringLiteral("follow_ups")), QStringLiteral("approved with follow-ups"));
+        QCOMPARE(verdictLabel(QStringLiteral("send_back")), QStringLiteral("send it back"));
         QCOMPARE(verdictLabel(QStringLiteral("needs_you")), QStringLiteral("needs you"));
         QVERIFY(verdictLabel(QString()).isEmpty());
 
@@ -1352,7 +1352,7 @@ private slots:
         QCOMPARE(it->reviewTree, QStringLiteral("clean"));
         QCOMPARE(renderItem(*it), text);  // unchanged, as it was
         const QJsonObject o = toJson(*it);
-        QCOMPARE(o.value(QStringLiteral("verdict_label")).toString(), QStringLiteral("accepted with follow-ups"));
+        QCOMPARE(o.value(QStringLiteral("verdict_label")).toString(), QStringLiteral("approved with follow-ups"));
         QCOMPARE(o.value(QStringLiteral("review_model")).toString(), QStringLiteral("gemini-4-neon-medium"));
         QVERIFY(!o.contains(QStringLiteral("agent_review")));  // it has its verdict
         QString why;
@@ -1476,13 +1476,13 @@ private slots:
         QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 0);
         QCOMPARE(station(item)["dot"].toString(), QStringLiteral("halo"));
         QCOMPARE(card(item)["meta"].toString(),
-                 QStringLiteral("Checks passed · reviewed by agent (gemini-4-neon-medium): accepted · claude"));
+                 QStringLiteral("Checks passed · reviewed by agent (gemini-4-neon-medium): approved · claude"));
         item.remove("review_model");  // from before the model was kept
-        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · reviewed by agent: accepted · claude"));
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · reviewed by agent: approved · claude"));
         QCOMPARE(card(item)["signoff"].toString(), QStringLiteral("Accepted. Tests cover pass and fail."));
-        QCOMPARE(status(item), QStringLiteral("Review · agent: accepted"));
+        QCOMPARE(status(item), QStringLiteral("Review · agent: approved"));
         item["verdict"] = "send_back";
-        QCOMPARE(status(item), QStringLiteral("Review · agent: send back"));
+        QCOMPARE(status(item), QStringLiteral("Review · agent: send it back"));
         // No agent review (checks failing): as before.
         QJsonObject failing{{"id", "qrev2"}, {"title", "F"}, {"state", "review"}, {"checks", "fail"}};
         QCOMPARE(card(failing)["meta"].toString(), QStringLiteral("Checks failing · claude"));
@@ -2063,7 +2063,7 @@ private slots:
         const QJsonArray phases = j["phases"].toArray();
         QCOMPARE(phases.size(), 3);
         QCOMPARE(phases[0].toObject()["label"].toString(), QStringLiteral("1 · tokens"));
-        QCOMPARE(phases[0].toObject()["verdict_label"].toString(), QStringLiteral("accepted"));
+        QCOMPARE(phases[0].toObject()["verdict_label"].toString(), QStringLiteral("approved"));
         QCOMPARE(phases[0].toObject()["verdict_text"].toString(), QStringLiteral("Tokens covered."));
         // The sign-off names its reviewer's model; a phase you accepted has none.
         QCOMPARE(phases[0].toObject()["review_model"].toString(), QStringLiteral("gemini-4-neon-medium"));

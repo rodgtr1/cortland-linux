@@ -221,7 +221,7 @@ Rectangle {
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
-    // "1 · Parser · review (opus): accepted · accepted by agent · 2 evidence files"
+    // "1 · Parser · review (opus): approved · accepted by agent · 2 evidence files"
     function phaseLine(p) {
         const parts = [p.label]
         if (p.verdict_label)
@@ -389,7 +389,7 @@ Rectangle {
         return item.checks_detail || qsTr("Checks failed.")
     }
     // The agent review in a line (docs/queue.md, "The reviewer"):
-    // "Checks passed · reviewed by agent (opus): accepted", or while it runs,
+    // "Checks passed · reviewed by agent (opus): approved", or while it runs,
     // "Checks passed · agent reviewing…". Empty without one.
     function reviewLine(item) {
         if (!item) return ""
@@ -403,6 +403,41 @@ Rectangle {
                                      : qsTr("reviewed by agent: %1").arg(item.verdict_label)
         if (!tail) return ""
         return head ? head + " \u00b7 " + tail : tail.charAt(0).toUpperCase() + tail.slice(1)
+    }
+    // The verdict at a glance (QueueVerdict.qml): what the reviewer signed
+    // off on, whoever decides next. Green for approved, red for send back.
+    function verdictTone(v) {
+        if (v === "accept" || v === "follow_ups") return cDone
+        if (v === "send_back") return cDanger
+        if (v === "needs_you") return cNeeds
+        return cSub
+    }
+    function verdictGlyph(v) {
+        if (v === "accept" || v === "follow_ups") return "✓"
+        if (v === "send_back") return "✕"
+        if (v === "needs_you") return "?"
+        return ""
+    }
+    function verdictHeadline(v) {
+        if (v === "accept") return qsTr("Agent approved it")
+        if (v === "follow_ups") return qsTr("Agent approved it, with follow-ups")
+        if (v === "send_back") return qsTr("Agent says send it back")
+        if (v === "needs_you") return qsTr("Agent left the call to you")
+        return ""
+    }
+    // Its verdict, once the agent's review is done ("" while it runs).
+    function verdict(item) { return item && item.agent_review !== "reviewing" ? (item.verdict || "") : "" }
+    // Accept is the filled button unless the reviewer said otherwise.
+    function acceptRecommended(item) { const v = verdict(item); return v !== "send_back" && v !== "needs_you" }
+    // Under the headline: "opus · round 2 · checks passed".
+    function verdictDetail(item) {
+        if (!item) return ""
+        const parts = []
+        if (item.review_model) parts.push(qsTr("Reviewed by %1").arg(item.review_model))
+        if ((item.review_round || 1) > 1) parts.push(qsTr("round %1").arg(item.review_round))
+        if (item.checks === "pass") parts.push(qsTr("checks passed"))
+        else if (item.checks === "none") parts.push(qsTr("no checks"))
+        return parts.join(" · ")
     }
     // The verdict's whole text: its entry in the item's reviews (queue_show),
     // else the line the item keeps.
@@ -1120,11 +1155,21 @@ Rectangle {
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
                                 }
-                                // The reviewer's sign-off or feedback.
+                                // The reviewer's verdict, in its colour, with
+                                // its sign-off or feedback.
+                                QueueVerdict {
+                                    objectName: "queueNeedsVerdict:" + card.n.id
+                                    width: parent.width
+                                    qv: view
+                                    compact: true
+                                    verdict: card.n.verdict || ""
+                                    signoff: card.n.signoff || ""
+                                }
+                                // A sign-off without a verdict this view knows.
                                 Text {
                                     objectName: "queueNeedsSignoff:" + card.n.id
                                     width: parent.width
-                                    visible: text.length > 0
+                                    visible: text.length > 0 && !view.verdictHeadline(card.n.verdict || "")
                                     text: card.n.signoff || ""
                                     color: view.cText
                                     wrapMode: Text.WordWrap
@@ -1264,13 +1309,19 @@ Rectangle {
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review"
-                                        text: qsTr("Accept"); primary: true; size: 32
+                                        objectName: "queueNeedsAccept:" + card.n.id
+                                        // Filled unless the reviewer said otherwise.
+                                        readonly property string v: card.n.verdict || ""
+                                        text: qsTr("Accept"); size: 32
+                                        primary: v !== "send_back" && v !== "needs_you"; fill: v ? view.cDone : view.cNeeds
                                         onClicked: view.accept(card.n.id)
                                     }
                                     QueueButton {
                                         qv: view
                                         visible: card.n.role === "review"
+                                        objectName: "queueNeedsSendBack:" + card.n.id
                                         text: qsTr("Send back"); size: 32
+                                        primary: card.n.verdict === "send_back"; fill: view.cDanger
                                         onClicked: view.openReview(card.n.id, true)
                                     }
                                     QueueButton {
