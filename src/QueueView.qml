@@ -862,8 +862,23 @@ Rectangle {
                     visible: view.narrow
                     width: parent.width
                     height: narrowRunner.height
-                    RunnerPill { id: narrowRunner; anchors.left: parent.left }
+                    // Too narrow for "Pause runner" beside + Add: "Pause"
+                    // (the glyph and tooltip say the rest).
+                    readonly property bool tight: fullRunner.width + view.px(60) + view.px(10) + narrowAdd.width > width
+                    TextMetrics {
+                        id: fullRunner
+                        font.pixelSize: view.px(13)
+                        text: view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner")
+                    }
+                    RunnerPill {
+                        id: narrowRunner
+                        objectName: "queueNarrowRunner"
+                        anchors.left: parent.left
+                        text: narrowHead.tight ? (view.runnerOn ? qsTr("Pause") : qsTr("Start"))
+                                               : (view.runnerOn ? qsTr("Pause runner") : qsTr("Start runner"))
+                    }
                     QueueButton {
+                        id: narrowAdd
                         objectName: "queueNarrowAdd"
                         qv: view
                         size: 34
@@ -1590,6 +1605,8 @@ Rectangle {
                             readonly property bool tight: isStack
                                 && width - view.px(18) - besideWidth - view.px(8) < view.px(110)
                             readonly property real lowMid: tight ? mid + view.px(28) : mid
+                            // What Mark ready (or the edge) takes on the right.
+                            readonly property real rightReserve: trackReady.visible ? trackReady.width + view.px(12) : view.px(4)
                             width: narrowTracks.width
                             height: head.height + (phases.visible ? phases.height : 0)
                             z: lineDrag.active ? 10 : 0
@@ -1649,10 +1666,13 @@ Rectangle {
                                         font.pixelSize: view.px(13)
                                         font.weight: Font.DemiBold
                                     }
+                                    // Beside the title: dots, count and Mark ready on the
+                                    // right. Tight (the title on its own line): dots and
+                                    // count start under the title, Mark ready stays right.
                                     Row {
                                         id: dots
-                                        anchors.right: count.left
-                                        anchors.rightMargin: view.px(8)
+                                        x: line.tight ? chevron.width
+                                                      : parent.width - line.rightReserve - count.implicitWidth - view.px(8) - width
                                         y: line.lowMid - view.px(22 * 0.7) / 2
                                         spacing: 0
                                         Repeater {
@@ -1748,8 +1768,8 @@ Rectangle {
                                     Text {
                                         id: count
                                         objectName: line.isStack ? "queueTrackCount:" + line.r.t.stack : ""
-                                        anchors.right: trackReady.visible ? trackReady.left : parent.right
-                                        anchors.rightMargin: view.px(trackReady.visible ? 8 : 4)
+                                        x: line.tight ? chevron.width + dots.width + view.px(8)
+                                                      : parent.width - line.rightReserve - implicitWidth
                                         y: line.lowMid - height / 2
                                         text: line.isStack ? view.trackCountText(line.r.t) : ""
                                         color: view.cSub
