@@ -18,6 +18,10 @@ turns it into a task with one worker in its own worktree. When the worker
 reports, Cortland runs the repo's checks, and the item waits for you to
 accept it. A queue never merges, pushes or accepts anything by itself.
 
+Use it for tracked, isolated, asynchronous work: own worktree and branch,
+stacked phases. For a quick one-off in the current checkout that the agent in
+front of you supervises, use the `delegate` skill instead.
+
 It sits on top of what exists: tasks (`taskboard`), workers (`task_spawn`),
 worktrees (`pane_split --worktree`) and checks (`verify`). The new piece is
 the **runner**: Cortland acts as the task's lead, so no agent has to sit in a
@@ -87,7 +91,23 @@ All four ways end up as the same file. Every new item is a **draft**, except
    isn't blind to them.
 4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
-   and becomes a draft if it has no `state`.
+   and is always a draft, even if it says `state: ready`: mark it ready
+   yourself.
+
+   **Trust.** `.cortland/queue/` isn't gitignored, so an item file can arrive
+   with a clone, a pull or a checked-out branch, or be written straight to
+   disk. Front matter that widens what runs (`sandbox: false`,
+   `sandbox_allow`, `worker`, `review_by`, or `review: accept` / `off`) runs
+   only as you approved it. Marking it ready, adding it ready yourself
+   (`queue add --ready`, or Add on a proposal), Allow and Retry record your
+   approval of those fields as they are then, per repository and item (a hash
+   in `$XDG_STATE_HOME/cortland/queue-trust.json`). An item whose fields
+   don't match what you approved (one that came ready from a pull, or one
+   edited since) goes back to a draft instead of starting, its reason naming
+   the fields; check them in its details and Mark ready. Its review likewise:
+   with `review_by` or `review` edited after it started, no reviewer runs and
+   it's yours. A `sandbox_allow` path that is, or links to, `/` or your home
+   is refused.
 
 ## Which queue
 

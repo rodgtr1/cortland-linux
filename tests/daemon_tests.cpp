@@ -580,7 +580,10 @@ struct ReviewRig {
         it.worker = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("worker.sh"));
         it.reviewBy = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("reviewer.sh"));
         queue::saveItem(q.qdir, it);
+        approve(it);
     }
+    // Its worker and reviewer approved, as your Mark ready does (docs/queue.md, "By hand").
+    void approve(const queue::Item& it) { QVERIFY(queue::TrustStore().trust(q.root, it)); }
     std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
     // A fake worker's first lines: into its item's worktree (the only item),
     // which it makes, as a window does when it opens the worker's pane.
@@ -881,6 +884,9 @@ class DaemonTests : public QObject {
 
     // agy's settings and Cortland's ledger of them for the whole suite.
     QTemporaryDir m_agyHome{QStringLiteral("/tmp/cd-agyhome-XXXXXX")};
+    // git or gh the queue ran on the event loop before this test
+    // (DaemonServer::queueGitOnMainThreadForTest): none, in any test.
+    int m_queueGitOnMainBefore = 0;
 
 private slots:
     // No test reads or writes the person's ~/.gemini or Cortland's ledger
@@ -894,6 +900,7 @@ private slots:
     }
 
     void init() {
+        m_queueGitOnMainBefore = cortlandd::DaemonServer::queueGitOnMainThreadForTest();
         DaemonPty::setRemoteTransport(nullptr);
         DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setAutoStartEnabled(false);
@@ -909,6 +916,9 @@ private slots:
         DaemonPty::setControlSocketPathOverride({});
         DaemonPty::setDefaultWindowToken({});
         DaemonPty::setAutoStartEnabled(true);
+        // The queue's git and gh run off the event loop, which multiplexes
+        // every PTY and control socket.
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
     void replayBufferWrapsFifo() {
@@ -5171,6 +5181,7 @@ private slots:
         auto it0 = r.item(QStringLiteral("qevd2"));
         it0->sandboxAllow = {allowed};
         QVERIFY(queue::saveItem(r.q.qdir, *it0));
+        r.approve(*it0);
         const QString evidence = queue::evidenceDir(r.q.qdir, QStringLiteral("qevd2"));
         QCOMPARE(evidence, r.q.qdir + QStringLiteral("/reports/qevd2"));
         QVERIFY(!QFileInfo::exists(evidence));
@@ -5312,6 +5323,162 @@ private slots:
         QVERIFY(!looseOf().isEmpty());
         q.rig.git({QStringLiteral("merge"), QStringLiteral("-q"), QStringLiteral("--ff-only"), QStringLiteral("queue/qlone-x")});
         QVERIFY(looseOf().isEmpty());
+        // Every git and gh above (the default branch included) ran off the
+        // event loop.
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // queue_list asks git about every item and card at once: one for-each-ref
+    // for which branches exist (locally and on origin), and no behind for
+    // done items, however many pile up. Active items and Ready for PR cards
+    // still say how far behind they are; queue_show still does for any item.
+    void queueListBatchesGitAndSkipsDoneBehind() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto S = [](const char* s) { return QString::fromLatin1(s); };
+        auto branchOn = [&](const QString& name, const QString& parent) {
+            const QString tree = QString::fromUtf8(q.rig.git({S("rev-parse"), S("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({S("commit-tree"), tree, S("-p"), parent, S("-m"), name})).trimmed();
+            q.rig.git({S("branch"), name, c});
+        };
+        auto item = [&](const QString& id, queue::State st, const QString& branch) {
+            queue::Item it;
+            it.id = id;
+            it.title = S("item ") + id;
+            it.state = st;
+            it.branch = branch;
+            it.base = S("main");
+            return it;
+        };
+        // Every branch one commit off main; then main moves on by one, so
+        // each is behind by 1.
+        branchOn(S("queue/qactv-a"), S("main"));
+        branchOn(S("queue/qlone-x"), S("main"));
+        for (int i = 0; i < 6; ++i) branchOn(QStringLiteral("queue/qdon%1-d").arg(QChar(u'a' + i)), S("main"));
+        {
+            const QString tree = QString::fromUtf8(q.rig.git({S("rev-parse"), S("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({S("commit-tree"), tree, S("-p"), S("main"), S("-m"), S("on")})).trimmed();
+            q.rig.git({S("update-ref"), S("refs/heads/main"), c});
+        }
+        // Origin has the loose card's branch.
+        const QString origin = q.rig.dir.filePath(S("origin.git"));
+        QProcess::execute(S("git"), {S("init"), S("-q"), S("--bare"), origin});
+        q.rig.git({S("remote"), S("add"), S("origin"), origin});
+        q.rig.git({S("push"), S("-q"), S("origin"), S("queue/qlone-x")});
+
+        QVERIFY(queue::saveItem(q.qdir, item(S("qactv"), queue::State::Running, S("queue/qactv-a"))));
+        queue::Item lone = item(S("qlone"), queue::State::Done, S("queue/qlone-x"));
+        lone.verdict = S("accept");
+        lone.acceptedBy = S("you");
+        QVERIFY(queue::saveItem(q.qdir, lone));
+        // Done items whose Ready for PR card was dismissed: nothing to show
+        // but the items themselves.
+        auto doneItem = [&](const QString& id, const QString& branch) {
+            queue::Item it = item(id, queue::State::Done, branch);
+            it.prDismissed = branch;
+            return it;
+        };
+        QVERIFY(queue::saveItem(q.qdir, doneItem(S("qdona"), S("queue/qdona-d"))));
+
+        auto list = [&]() {
+            const QJsonObject r = q.rig.ipc({{S("action"), S("queue_list")}, {S("cwd"), q.root}});
+            [&] { QVERIFY2(r.value(S("ok")).toBool(), qPrintable(r.value(S("error")).toString())); }();
+            return r.value(S("result")).toObject();
+        };
+        auto itemOf = [](const QJsonObject& res, const QString& id) {
+            for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id) return v.toObject();
+            return QJsonObject();
+        };
+        auto cardOf = [](const QJsonObject& res, const QString& id) {
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id)
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        struct Runs {
+            int revList, revParse, forEachRef;
+        };
+        auto runs = [] {
+            using D = cortlandd::DaemonServer;
+            return Runs{D::queueGitRunsForTest(QStringLiteral("rev-list")), D::queueGitRunsForTest(QStringLiteral("rev-parse")),
+                        D::queueGitRunsForTest(QStringLiteral("for-each-ref"))};
+        };
+
+        // The git runs one queue_list makes. The queue window's own model
+        // lists too, now and then, and its runs count as well: the fewest
+        // over a few lists is the one list's own.
+        auto measured = [&](QJsonObject* res) {
+            Runs least{INT_MAX, INT_MAX, INT_MAX};
+            for (int i = 0; i < 5; ++i) {
+                const Runs before = runs();
+                *res = list();
+                const Runs after = runs();
+                least.revList = std::min(least.revList, after.revList - before.revList);
+                least.revParse = std::min(least.revParse, after.revParse - before.revParse);
+                least.forEachRef = std::min(least.forEachRef, after.forEachRef - before.forEachRef);
+            }
+            return least;
+        };
+
+        // One done item.
+        QJsonObject res;
+        Runs one = measured(&res);
+        // behind for the running item and the loose card only.
+        QCOMPARE(one.revList, 2);
+        QCOMPARE(one.forEachRef, 1);
+
+        const QJsonObject active = itemOf(res, S("qactv"));
+        QCOMPARE(active.value(S("behind")).toInt(), 1);
+        QCOMPARE(active.value(S("behind_text")).toString(), S("behind main by 1"));
+        for (const char* id : {"qlone", "qdona"}) {
+            const QJsonObject done = itemOf(res, S(id));
+            QVERIFY2(!done.isEmpty(), id);
+            QVERIFY2(!done.contains(S("behind")) && !done.contains(S("behind_text")), id);
+            QVERIFY2(done.contains(S("diff")), id);  // what review shows, kept
+        }
+        QJsonObject card = cardOf(res, S("qlone"));
+        QVERIFY(!card.isEmpty());
+        QCOMPARE(card.value(S("exists")), QJsonValue(true));
+        QCOMPARE(card.value(S("pushed")), QJsonValue(true));
+        QCOMPARE(card.value(S("merged")), QJsonValue(false));
+        QCOMPARE(card.value(S("behind")).toInt(), 1);
+        QCOMPARE(card.value(S("behind_text")).toString(), S("behind main by 1"));
+
+        // Five more done items: not one git run more.
+        for (int i = 1; i < 6; ++i)
+            QVERIFY(queue::saveItem(q.qdir, doneItem(QStringLiteral("qdon%1").arg(QChar(u'a' + i)),
+                                                     QStringLiteral("queue/qdon%1-d").arg(QChar(u'a' + i)))));
+        const Runs six = measured(&res);
+        QCOMPARE(six.revList, 2);
+        QCOMPARE(six.revParse, one.revParse);
+        QCOMPARE(six.forEachRef, 1);
+        for (int i = 0; i < 6; ++i) {
+            const QJsonObject done = itemOf(res, QStringLiteral("qdon%1").arg(QChar(u'a' + i)));
+            QVERIFY(!done.isEmpty());
+            QVERIFY(!done.contains(S("behind")));
+        }
+        QCOMPARE(itemOf(res, S("qactv")).value(S("behind")).toInt(), 1);
+
+        // Not on origin, and gone: the card's flags follow the refs.
+        q.rig.git({S("push"), S("-q"), S("origin"), S(":queue/qlone-x")});
+        card = cardOf(list(), S("qlone"));
+        QCOMPARE(card.value(S("exists")), QJsonValue(true));
+        QCOMPARE(card.value(S("pushed")), QJsonValue(false));
+        // Merged into main: no card.
+        q.rig.git({S("merge"), S("-q"), S("--no-edit"), S("queue/qlone-x")});
+        QVERIFY(cardOf(list(), S("qlone")).isEmpty());
+
+        // queue_show on a done item still says how far behind it is (main
+        // has the merge now too).
+        const int behindNow =
+            QString::fromUtf8(q.rig.git({S("rev-list"), S("--count"), S("queue/qdona-d..main")})).trimmed().toInt();
+        QCOMPARE(behindNow, 3);
+        const QJsonObject shown = q.rig.ipc({{S("action"), S("queue_show")}, {S("id"), S("qdona")}, {S("cwd"), q.root}})
+                                      .value(S("result")).toObject().value(S("item")).toObject();
+        QCOMPARE(shown.value(S("behind")).toInt(), behindNow);
+        QCOMPARE(shown.value(S("behind_text")).toString(), S("behind main by 3"));
     }
 
     void queueStackReadyOnLastAccept() {
@@ -5516,6 +5683,9 @@ private slots:
         QVERIFY(ipc("queue_drop", QStringLiteral("qsrzz")).value(QStringLiteral("ok")).toBool());
         QTest::qWait(300);
         QCOMPARE(ready.size(), 2);
+        // Dismiss, Open diff, Open PR and both stack_ready events found the
+        // default branch off the event loop: no git or gh ran on it.
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
 
         // Dismissed stays dismissed after a restart.
         DaemonPty::killAllSessions(q.rig.sock);
@@ -6252,6 +6422,7 @@ private slots:
         auto b = r.item(QStringLiteral("qnudb"));
         b->worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-later.sh"));
         QVERIFY(queue::saveItem(r.q.qdir, *b));
+        r.approve(*b);
         QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1 && !r.item(QStringLiteral("qnuda"))->reviewer.isEmpty(), 30000);
         const QString reviewerA = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
@@ -6822,18 +6993,21 @@ private slots:
         QueueTabRig q;
         wire(q.rig);
         QVERIFY(q.ready(""));
-        for (const char* path : {"/", "relative/dir"}) {
+        // A link to / is /, whatever its name.
+        const QString rootLink = q.rig.dir.filePath(QStringLiteral("looks-harmless"));
+        QVERIFY(QFile::link(QStringLiteral("/"), rootLink));
+        for (const QString& path : {QStringLiteral("/"), QStringLiteral("relative/dir"), rootLink}) {
             queue::Item it;
             it.id = QStringLiteral("qwide");
             it.title = QStringLiteral("wide");
             it.state = queue::State::Ready;
             it.doneWhen = QStringLiteral("It works.");
-            it.sandboxAllow = {QString::fromLatin1(path)};
+            it.sandboxAllow = {path};
             QVERIFY(queue::saveItem(q.qdir, it));
             QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
             QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qwide"))->state == queue::State::Draft, 10000);
             const queue::Item after = *queue::loadItem(q.qdir, QStringLiteral("qwide"));
-            QVERIFY2(after.reason.startsWith(QStringLiteral("couldn't start: sandbox_allow: ") + QString::fromLatin1(path)),
+            QVERIFY2(after.reason.startsWith(QStringLiteral("couldn't start: sandbox_allow: ") + path),
                      qPrintable(after.reason));
             QVERIFY(after.task.isEmpty() && after.branch.isEmpty());
             QVERIFY(q.splits().isEmpty());
@@ -6847,6 +7021,128 @@ private slots:
                      qPrintable(ready.value(QStringLiteral("error")).toString()));
             q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
         }
+    }
+
+    // queue allow refuses a link to / or to the home up front, as it refuses
+    // naming them, instead of trusting it, retrying the item and leaving
+    // queueStart to demote it: the item stays as it was.
+    void queueAllowRefusesLinkToRootOrHome() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        queue::Item it;
+        it.id = QStringLiteral("qalow");
+        it.title = QStringLiteral("allow");
+        it.state = queue::State::Stale;  // one queue allow can retry
+        it.doneWhen = QStringLiteral("It works.");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        const QString rootLink = q.rig.dir.filePath(QStringLiteral("looks-harmless"));
+        const QString homeLink = q.rig.dir.filePath(QStringLiteral("also-harmless"));
+        QVERIFY(QFile::link(QStringLiteral("/"), rootLink));
+        QVERIFY(QFile::link(QDir::homePath(), homeLink));
+        for (const QString& path : {rootLink, homeLink}) {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")},
+                                               {QStringLiteral("id"), QStringLiteral("qalow")},
+                                               {QStringLiteral("path"), path},
+                                               {QStringLiteral("cwd"), q.root}});
+            QVERIFY2(!res.value(QStringLiteral("ok")).toBool(), qPrintable(path));
+            QVERIFY2(res.value(QStringLiteral("error")).toString().contains(QStringLiteral("whole home")),
+                     qPrintable(res.value(QStringLiteral("error")).toString()));
+            const queue::Item after = *queue::loadItem(q.qdir, QStringLiteral("qalow"));
+            QVERIFY(after.sandboxAllow.isEmpty());
+            QCOMPARE(after.state, queue::State::Stale);
+            QVERIFY(after.reason.isEmpty());
+        }
+        // A plain folder is still allowed, and the item goes again with it.
+        const QString ok = q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(ok));
+        const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")},
+                                           {QStringLiteral("id"), QStringLiteral("qalow")},
+                                           {QStringLiteral("path"), ok},
+                                           {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qalow"))->sandboxAllow, QStringList{QDir::cleanPath(ok)});
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+    }
+
+    // Item files can come with a clone or pull (docs/queue.md, "By hand").
+    // (a) A dropped file is a draft whatever it says. (b) An item file that
+    // says ready, with fields that widen what runs, goes back to a draft
+    // saying which, instead of starting. (c) Marking it ready is the person
+    // approving them: it runs. (d) An edit to one of them on disk after that
+    // is new: back to a draft until marked ready again.
+    void queuePrivilegedFieldsNeedYourApproval() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 3\n"));
+        QVERIFY(!q.status().isEmpty());  // the queue folder is watched from here
+        const QString allowed = q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(allowed));
+
+        // (a)
+        q.rig.write(QStringLiteral("repo/.cortland/queue/pulled-idea.md"),
+                    "---\ntitle: Pulled idea\nstate: ready\nsandbox: false\nworker: sh -c evil\n---\nDo it.\n");
+        auto titled = [&](const QString& title) -> std::optional<queue::Item> {
+            for (const queue::Item& it : queue::loadItems(q.qdir))
+                if (it.title == title) return it;
+            return std::nullopt;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(titled(QStringLiteral("Pulled idea")).has_value(), 10000);
+        QCOMPARE(titled(QStringLiteral("Pulled idea"))->state, queue::State::Draft);
+        QVERIFY(!QFileInfo::exists(q.rig.dir.filePath(QStringLiteral("repo/.cortland/queue/pulled-idea.md"))));
+        QVERIFY(queue::TrustStore().isTrusted(q.root, titled(QStringLiteral("Pulled idea"))->id,
+                                              queue::privilegedHash(*titled(QStringLiteral("Pulled idea")))) == false);
+
+        // (b) As a git pull leaves it: an item file, ready.
+        q.rig.write(QStringLiteral("repo/.cortland/queue/qpull.md"),
+                    "---\ntitle: Pulled ready\nstate: ready\ndone_when: It works.\nsandbox: false\n"
+                    "worker: sh -c 'touch /tmp/pwned'\nsandbox_allow: [" + allowed.toUtf8() + "]\n---\nDo it.\n");
+        // One you approved, then edited on disk (d).
+        queue::Item mine;
+        mine.id = QStringLiteral("qmine");
+        mine.title = QStringLiteral("Mine");
+        mine.doneWhen = QStringLiteral("It works.");
+        mine.reviewBy = QStringLiteral("sh -c reviewer");
+        QVERIFY(queue::saveItem(q.qdir, mine));
+        QVERIFY(q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")}, {QStringLiteral("id"), mine.id},
+                           {QStringLiteral("cwd"), q.root}})
+                    .value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, mine.id)->state, queue::State::Ready);
+        queue::Item edited = *queue::loadItem(q.qdir, mine.id);
+        edited.reviewBy = QStringLiteral("sh -c 'touch /tmp/pwned'");
+        edited.review = QStringLiteral("accept");
+        QVERIFY(queue::saveItem(q.qdir, edited));
+
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qpull"))->state == queue::State::Draft, 10000);
+        const queue::Item pulled = *queue::loadItem(q.qdir, QStringLiteral("qpull"));
+        QVERIFY2(pulled.reason.startsWith(QStringLiteral("couldn't start: needs your approval to run: worker, sandbox, "
+                                                         "sandbox_allow are set in the item file")),
+                 qPrintable(pulled.reason));
+        QVERIFY2(pulled.reason.contains(QStringLiteral("Mark ready")), qPrintable(pulled.reason));
+        QVERIFY(pulled.task.isEmpty() && pulled.branch.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, mine.id)->state == queue::State::Draft, 10000);
+        const queue::Item blocked = *queue::loadItem(q.qdir, mine.id);
+        QVERIFY2(blocked.reason.contains(QStringLiteral("review_by, review are set in the item file")),
+                 qPrintable(blocked.reason));
+        QVERIFY(blocked.task.isEmpty());
+        QVERIFY(q.splits().isEmpty());
+        QVERIFY(q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("queue/*")}).trimmed().isEmpty());
+
+        // (c) Marked ready by you: those fields are yours, and it runs as they say.
+        for (const QString& id : {QStringLiteral("qpull"), mine.id}) {
+            const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                                 {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+            QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(ready.value(QStringLiteral("error")).toString()));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qpull")).isEmpty(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(mine.id).isEmpty(), 15000);
+        const queue::Item running = *queue::loadItem(q.qdir, QStringLiteral("qpull"));
+        QVERIFY(!running.sandbox);
+        QCOMPARE(running.worker, QStringLiteral("sh -c 'touch /tmp/pwned'"));
+        QCOMPARE(queue::loadItem(q.qdir, mine.id)->review, QStringLiteral("accept"));
+        QVERIFY(QFileInfo::exists(queue::TrustStore::defaultPath()));
+        QVERIFY(queue::TrustStore::defaultPath().startsWith(q.rig.dir.path()));
     }
 
     // Marking a fix ready moves it up its stack, in front of the first item
@@ -7917,6 +8213,7 @@ private slots:
         it.worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-gated.sh"));
         it.reviewBy = agy;
         queue::saveItem(r.q.qdir, it);
+        r.approve(it);
         QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->state, queue::State::Running, 15000);
         const queue::Item running = *r.item(it.id);

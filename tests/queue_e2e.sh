@@ -462,8 +462,8 @@ check "a dropped .md becomes a draft with an id, renamed to <id>.md" \
      [ ! -e "$qdir/sort-by-date.md" ] && [ -f "$qdir/$e.md" ] && [ "$(field "$e" state)" = draft ]'
 e=$(id_titled "Sort search results by date")
 printf -- '---\ntitle: Dropped ready\nstate: ready\n---\nSays it is ready.\n' >"$qdir/ready-one.md"
-check "a dropped file that says ready stays ready (the repo has checks)" \
-    'wait_titled "Dropped ready" && [ "$(field "$(id_titled "Dropped ready")" state)" = ready ]'
+check "a dropped file that says ready is a draft all the same (marking it ready is yours)" \
+    'wait_titled "Dropped ready" && [ "$(field "$(id_titled "Dropped ready")" state)" = draft ]'
 printf -- '---\ntitle: Dropped stack\nstack: true\n---\n## First\nOne.\n## Second\nTwo.\n' >"$qdir/plan-dropped.md"
 check "a dropped stack plan becomes its stack" \
     'wait_titled First && [ -n "$(field "$(id_titled First)" stack)" ] &&

@@ -1,11 +1,16 @@
 ---
 name: delegate
-description: Delegate an implementation task to a worker agent in a visible Cortland pane, supervise it, then independently review the result and iterate with feedback until it passes. Runs as a one-worker Cortland task, so the worker gets the user's request verbatim and reports back on its own. The worker defaults to the supervisor's own model; say "cheap" for the smaller model in the same family, or name any Claude, Codex or Gemini model ("delegate sonnet", "delegate hydrogen", "delegate codex astra"), which is looked up from the CLIs' own model lists. Use when the user says "delegate this", "have opus do this", "send this to a worker", "spin up a worker for this", or wants the calling agent to hand off build work and act as the reviewer. The worker is a separate interactive CLI process driven via cortland-ctl; the caller stays as supervisor.
+description: Delegate an implementation task to a worker agent in a visible Cortland pane, supervise it, then independently review the result and iterate with feedback until it passes. Runs as a one-worker Cortland task, so the worker gets the user's request verbatim and reports back on its own. The worker defaults to the supervisor's own model; say "cheap" for the smaller model in the same family, or name any Claude, Codex or Gemini model ("delegate sonnet", "delegate hydrogen", "delegate codex astra"), which is looked up from the CLIs' own model lists. Quick, in-place one-offs in the current checkout; for isolated branch/worktree or stacked work, use the cortland-queue skill instead. Use when the user says "delegate this", "have opus do this", "send this to a worker", "spin up a worker for this", or wants the calling agent to hand off build work and act as the reviewer. The worker is a separate interactive CLI process driven via cortland-ctl; the caller stays as supervisor.
 cortland-palette: true
 cortland-palette-label: Delegate to Worker
 ---
 
 # Delegate
+
+**Delegate vs Queue.** Delegate is for quick, synchronous, in-place one-offs: the worker edits the
+current checkout and branch and you review it right here, with no worktree, branch or PR.
+For tracked, isolated, asynchronous work (own worktree and branch, independent reviewer,
+stacked phases), use the `cortland-queue` skill instead.
 
 Hand a well-specified task to one worker agent in a split pane, then review its
 work yourself (the diff, the tests, its report) and send it feedback until the

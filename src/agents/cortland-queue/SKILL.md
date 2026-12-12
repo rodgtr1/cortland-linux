@@ -5,6 +5,11 @@ description: Plan work with the person for Cortland's work queue and propose it 
 
 # Cortland Queue
 
+**Queue vs Delegate.** The queue is for tracked, isolated, asynchronous work: each item gets its
+own worktree and branch, checks, an independent reviewer and, for phases, a stack. If the
+person wants a quick one-off done in the current checkout with you reviewing it, that is the
+`delegate` skill, not the queue.
+
 The queue is a per-repository backlog of work in `<repo>/.cortland/queue/`. Cortland
 runs each ready item as a task with one worker in its own worktree and branch, runs the
 repository's checks when the worker reports, has a reviewer agent (another model) read

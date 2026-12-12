@@ -257,6 +257,13 @@ public:
         const DaemonSession* s = m_sessions.value(sessionId, nullptr);
         return s ? s->sizeOwnerWindowToken : QString();
     }
+    // How many git or gh processes the queue (daemonqueue.cpp) has run on the
+    // event loop's thread since the daemon process started: always 0, since
+    // its PTYs and sockets would stall meanwhile.
+    static int queueGitOnMainThreadForTest();
+    // How many git processes the queue has run with this subcommand
+    // (rev-list, for-each-ref, …) since the daemon process started.
+    static int queueGitRunsForTest(const QString& subcommand);
 
 signals:
     void idleTimeout();
@@ -494,12 +501,18 @@ private:
     // verdict).
     void queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId, const QString& kind = {},
                        const QString& reason = {});
-    // Stack ready (docs/queue.md): the branch for one PR of `stack` once every
-    // phase is accepted, else empty; and, after an accept or drop, the needs
-    // event {kind: "stack_ready", …} when that branch is new (it wasn't ready
-    // before, or a fix moved it) and you haven't dismissed it.
-    QString queueStackReadyBranch(const QString& root, const QString& stack);
-    void queueStackReadyCheck(const QString& root, const QString& stack, const QString& branchBefore);
+    // Stack ready (docs/queue.md): a stack's files as they stand (no git),
+    // taken before an accept or drop; then, after it, the needs event {kind:
+    // "stack_ready", …} when the stack is ready on a branch that's new (it
+    // wasn't ready before, or a fix moved it) and you haven't dismissed it.
+    // Both states are read when called; only the default branch (git) is
+    // found off the event loop, so the event comes a moment later.
+    struct QueueStackSnap {
+        std::optional<queue::Stack> stack;
+        QList<queue::Item> items;
+    };
+    QueueStackSnap queueStackSnap(const QString& root, const QString& stack);
+    void queueStackReadyCheck(const QString& root, const QString& stack, const QueueStackSnap& before);
     // A worker's turn ended without a report: a usage limit pauses the
     // runner, a sandbox denial blocks the item (never silent); else its idle
     // clock starts, and the footer's background shells go on the item.
@@ -587,6 +600,9 @@ private:
     bool queueCanReview(const queue::Item& item) const;
     // Its review won't start after all: review_pending cleared, so it's yours.
     void queueReviewNotStarting(const QString& root, queue::Item& item);
+    // Whether its review_by and review are what you approved; else no agent
+    // review, its reason saying why.
+    bool queueReviewTrusted(const QString& root, queue::Item& item);
     void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
     // Reviews started before this cortlandd whose reviewer is gone become
     // the person's ("the reviewer stopped: Cortland restarted"). Once per

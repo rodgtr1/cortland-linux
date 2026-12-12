@@ -26,6 +26,7 @@
 #include "verify.h"
 #include "worktrees.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -33,6 +34,8 @@
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QHash>
+#include <QMutex>
 #include <QPointer>
 #include <QCryptographicHash>
 #include <QProcess>
@@ -47,6 +50,8 @@
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <atomic>
+#include <optional>
 
 namespace cortlandd {
 namespace {
@@ -78,6 +83,19 @@ void inBackground(QObject* owner, Work work, Done done) {
     watcher->setFuture(QtConcurrent::run(std::move(work)));
 }
 
+// git and gh, off the event loop only: each run on the event loop's thread is
+// counted (DaemonServer::queueGitOnMainThreadForTest) and warned about.
+std::atomic<int> gitOnMainThread{0};
+// Every git run, by subcommand (DaemonServer::queueGitRunsForTest).
+QMutex gitRunsMutex;
+QHash<QString, int> gitRuns;
+void offTheEventLoop(const char* what, const QStringList& args) {
+    const QCoreApplication* app = QCoreApplication::instance();
+    if (!app || QThread::currentThread() != app->thread()) return;
+    ++gitOnMainThread;
+    qWarning("cortlandd: %s %s ran on the event loop", what, qPrintable(args.join(QLatin1Char(' '))));
+}
+
 // git, off the event loop only.
 struct Git {
     bool ok = false;
@@ -85,6 +103,11 @@ struct Git {
     QString err;
 };
 Git git(const QString& dir, const QStringList& args) {
+    offTheEventLoop("git", args);
+    {
+        const QMutexLocker lock(&gitRunsMutex);
+        ++gitRuns[args.value(0)];
+    }
     QProcess p;
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -135,28 +158,44 @@ bool merged(const QString& root, const QString& branch, const QString& into) {
            git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), branch, into}).ok;
 }
 
-// Commits on `into` the branch doesn't have; -1 when git can't say.
-int behind(const QString& root, const QString& branch, const QString& into) {
-    if (branch.isEmpty() || !branchExists(root, branch)) return -1;
+// Commits on `into` the branch doesn't have, for a branch known to exist; -1
+// when git can't say.
+int behindExisting(const QString& root, const QString& branch, const QString& into) {
     const Git g = git(root, {QStringLiteral("rev-list"), QStringLiteral("--count"), branch + QStringLiteral("..") + into});
     bool ok = false;
     const int n = g.out.trimmed().toInt(&ok);
     return g.ok && ok ? n : -1;
 }
 
-// Whether git's own record of origin's copy of the branch exists: a local ref
-// check, no network call (so it's as fresh as the last push or fetch). False
-// with no origin remote, since then there's no such ref.
-bool pushed(const QString& root, const QString& branch) {
-    return !branch.isEmpty() &&
-           git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
-                      QStringLiteral("refs/remotes/origin/") + branch}).ok;
+// The local branches and origin's copies of them, from one git run: for
+// queue_list, which asks about every item and card. Empty when git fails,
+// so every branch then reads as missing (and unpushed), as a rev-parse each
+// would. On origin means git's own record of it, no network call: as fresh
+// as the last push or fetch.
+struct Refs {
+    QSet<QString> names;  // full ref names: refs/heads/…, refs/remotes/origin/…
+    bool local(const QString& branch) const {
+        return !branch.isEmpty() && names.contains(QStringLiteral("refs/heads/") + branch);
+    }
+    bool onOrigin(const QString& branch) const {
+        return !branch.isEmpty() && names.contains(QStringLiteral("refs/remotes/origin/") + branch);
+    }
+};
+
+Refs loadRefs(const QString& root) {
+    Refs r;
+    const Git g = git(root, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname)"),
+                             QStringLiteral("refs/heads"), QStringLiteral("refs/remotes/origin")});
+    if (!g.ok) return r;
+    for (const QString& line : g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) r.names.insert(line.trimmed());
+    return r;
 }
 
 // The GitHub CLI, with no prompts, colour or update notices; not ok when
 // there's no gh.
 Git gh(const QString& dir, const QStringList& args) {
     const QString program = QStandardPaths::findExecutable(QStringLiteral("gh"));
+    offTheEventLoop("gh", args);
     if (program.isEmpty()) return {false, {}, QStringLiteral("no gh")};
     QProcess p;
     p.setWorkingDirectory(dir);
@@ -197,12 +236,17 @@ bool writeText(const QString& path, const QString& text) {
 }
 
 // An item's JSON with what git knows: how far its branch is behind the
-// default branch.
-QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body) {
+// default branch. With `refs` (queue_list: every item at once), branches are
+// looked up in it instead of one git run each, and a done item's behind is
+// left out: it's finished, and done items pile up. queue_show passes none.
+QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body,
+                        const Refs* refs = nullptr) {
     QJsonObject o = queue::toJson(it, body);
     o[QStringLiteral("file")] = queue::itemPath(queue::queueDir(root), it.id);
-    if (!it.branch.isEmpty() && it.state != queue::State::Dropped) {
-        const int n = behind(root, it.branch, def);
+    auto exists = [&](const QString& b) { return refs ? refs->local(b) : branchExists(root, b); };
+    const bool skipBehind = it.state == queue::State::Dropped || (refs && it.state == queue::State::Done);
+    if (!it.branch.isEmpty() && !skipBehind && exists(it.branch)) {
+        const int n = behindExisting(root, it.branch, def);
         if (n >= 0) {
             o[QStringLiteral("behind")] = n;
             o[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
@@ -210,7 +254,7 @@ QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QStrin
     }
     // What review would show: the branch's own changes on its base.
     if ((it.state == queue::State::Review || it.state == queue::State::Done) && !it.branch.isEmpty() &&
-        !it.base.isEmpty() && branchExists(root, it.branch)) {
+        !it.base.isEmpty() && exists(it.branch)) {
         const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--shortstat"),
                                  it.base + QStringLiteral("...") + it.branch});
         if (g.ok) {
@@ -432,6 +476,13 @@ taskboard::Worker* latestReviewer(taskboard::Task& t) {
 
 bool DaemonServer::isQueueLead(const QString& leadPane) { return leadPane.startsWith(kLeadPrefix); }
 
+int DaemonServer::queueGitOnMainThreadForTest() { return gitOnMainThread.load(); }
+
+int DaemonServer::queueGitRunsForTest(const QString& subcommand) {
+    const QMutexLocker lock(&gitRunsMutex);
+    return gitRuns.value(subcommand);
+}
+
 QString DaemonServer::queueRootOf(const QString& leadPane) {
     return isQueueLead(leadPane) ? leadPane.mid(kLeadPrefix.size()) : QString();
 }
@@ -444,12 +495,23 @@ static QString sandboxAllowError(const queue::Item& item) {
     for (const QString& p : item.sandboxAllow) {
         if (!p.startsWith(QLatin1Char('/')))
             return QStringLiteral("sandbox_allow: %1 isn't an absolute path").arg(p);
-        if (!Sandbox::mountsWorkspace(QDir::cleanPath(p)))
+        // As written, and where it leads now (a link to / or the home is the same as naming it).
+        const QString canonical = QFileInfo(p).canonicalFilePath();
+        if (!Sandbox::mountsWorkspace(QDir::cleanPath(p)) || (!canonical.isEmpty() && !Sandbox::mountsWorkspace(canonical)))
             return QStringLiteral("sandbox_allow: %1 would hand the sandbox your whole home: allow a folder inside "
                                   "it, or run it unsandboxed")
                 .arg(p);
     }
     return {};
+}
+
+// The person approved the item's privileged fields as they are now
+// (docs/queue.md, "By hand"): Mark ready, Add ready, Allow, Retry.
+static void queueTrust(const QString& root, const queue::Item& item) {
+    if (queue::privilegedFields(item).isEmpty()) return;
+    QString error;
+    if (!queue::TrustStore().trust(root, item, &error))
+        qWarning("cortlandd: queue: couldn't record trust for %s: %s", qPrintable(item.id), qPrintable(error));
 }
 
 // --- Requests -----------------------------------------------------------------
@@ -636,9 +698,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
+                // queue_list asks about every item's and card's branch: one
+                // git run for them all. queue_show asks git as it goes.
+                const std::optional<Refs> refs = show ? std::nullopt : std::optional<Refs>(loadRefs(root));
+                auto exists = [&](const QString& b) { return refs ? refs->local(b) : branchExists(root, b); };
                 QHash<QString, bool> mergedCache;
                 auto isMerged = [&](const QString& b) {
-                    if (!mergedCache.contains(b)) mergedCache.insert(b, merged(root, b, def));
+                    if (!mergedCache.contains(b))
+                        mergedCache.insert(b, exists(b) && git(root, {QStringLiteral("merge-base"),
+                                                                     QStringLiteral("--is-ancestor"), b, def}).ok);
                     return mergedCache.value(b);
                 };
                 const queue::Pick pick = queue::pickNext(items, max, isMerged, def);
@@ -679,7 +747,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 for (const queue::Item* it : queue::panelOrder(items)) {
                     if (!wantState.isEmpty() && queue::stateName(it->state) != wantState) continue;
                     if (!wantStack.isEmpty() && it->stack != wantStack) continue;
-                    QJsonObject o = itemWithGit(root, *it, def, false);
+                    QJsonObject o = itemWithGit(root, *it, def, false, &*refs);
                     annotate(o, *it);
                     out << o;
                 }
@@ -689,11 +757,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 // says, with what git and the evidence folders know.
                 auto readyJson = [&](const queue::StackReady& rd) {
                     QJsonObject ro = queue::stackReadyJson(rd, items);
-                    const bool exists = branchExists(root, rd.branch);
+                    const bool exists = refs->local(rd.branch);
                     ro[QStringLiteral("exists")] = exists;
                     ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
-                    ro[QStringLiteral("pushed")] = exists && pushed(root, rd.branch);
-                    if (const int n = behind(root, rd.branch, def); n >= 0) {
+                    ro[QStringLiteral("pushed")] = exists && refs->onOrigin(rd.branch);
+                    if (const int n = exists ? behindExisting(root, rd.branch, def) : -1; n >= 0) {
                         ro[QStringLiteral("behind")] = n;
                         ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
                     }
@@ -735,7 +803,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (wantState.isEmpty() && wantStack.isEmpty())
                     for (const queue::Item& it : items) {
                         const queue::StackReady rd = queue::looseReady(it, items, def);
-                        if (!rd.ready || rd.dismissed || !branchExists(root, rd.branch) || isMerged(rd.branch)) continue;
+                        if (!rd.ready || rd.dismissed || !refs->local(rd.branch) || isMerged(rd.branch)) continue;
                         QJsonObject ro = readyJson(rd);
                         // One item: its title, not "1 · title".
                         QJsonArray phases = ro.value(QStringLiteral("phases")).toArray();
@@ -885,118 +953,127 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     // creates its PR unless one is open, and answers its URL; never merges).
     if (action == QLatin1String("queue_stack_dismiss") || action == QLatin1String("queue_stack_diff") ||
         action == QLatin1String("queue_stack_pr")) {
-        // A stack (s…), or a loose item (q…) as a stack of one.
+        // A stack (s…), or a loose item (q…) as a stack of one. The default
+        // branch is git's, so it's found off the event loop; the queue's
+        // files are read once it's known.
         const QString sid = r.value(QStringLiteral("id")).toString().trimmed().toLower();
-        const QList<queue::Item> all = queue::loadItems(qdir);
-        std::optional<queue::Stack> st;
-        std::optional<queue::Item> loose;
-        queue::StackReady rd;
-        QString why;
-        if (queue::isStackId(sid)) {
-            st = queue::loadStack(qdir, sid, &why);
-            if (!st) return fail(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(sid) : why);
-            rd = queue::stackReady(*st, all, defaultBranch(root));
-            if (!rd.ready) return fail(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
-        } else if (queue::isItemId(sid)) {
-            loose = queue::loadItem(qdir, sid, &why);
-            if (!loose) return fail(why.isEmpty() ? QStringLiteral("No queue item %1").arg(sid) : why);
-            rd = queue::looseReady(*loose, all, defaultBranch(root));
-            if (!rd.ready) return fail(QStringLiteral("%1 isn't ready for a PR: it isn't an accepted loose item").arg(sid));
-            st = queue::Stack{};
-            st->id = loose->id;
-            st->title = loose->title;
-        } else {
-            return fail(QStringLiteral("%1 needs a stack id (s…) or an item id (q…)").arg(action));
-        }
-        if (action == QLatin1String("queue_stack_dismiss")) {
-            QString error;
-            if (loose) {
-                loose->prDismissed = rd.branch;
-                if (!queue::saveItem(qdir, *loose, &error)) return fail(error);
+        inBackground(this, [root] { return defaultBranch(root); }, [this, c, root, qdir, action, sid](const QString& def) {
+            // A dismiss still lands if the caller hung up; only its reply is lost.
+            auto replyC = [c](const QJsonObject& o) {
+                if (c && !c->closed()) c->reply(o);
+            };
+            auto failC = [replyC](const QString& e) { replyC(qFail(e)); };
+            const QList<queue::Item> all = queue::loadItems(qdir);
+            std::optional<queue::Stack> st;
+            std::optional<queue::Item> loose;
+            queue::StackReady rd;
+            QString why;
+            if (queue::isStackId(sid)) {
+                st = queue::loadStack(qdir, sid, &why);
+                if (!st) return failC(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(sid) : why);
+                rd = queue::stackReady(*st, all, def);
+                if (!rd.ready) return failC(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
+            } else if (queue::isItemId(sid)) {
+                loose = queue::loadItem(qdir, sid, &why);
+                if (!loose) return failC(why.isEmpty() ? QStringLiteral("No queue item %1").arg(sid) : why);
+                rd = queue::looseReady(*loose, all, def);
+                if (!rd.ready) return failC(QStringLiteral("%1 isn't ready for a PR: it isn't an accepted loose item").arg(sid));
+                st = queue::Stack{};
+                st->id = loose->id;
+                st->title = loose->title;
             } else {
-                st->dismissed = rd.branch;
-                if (!queue::saveStack(qdir, *st, &error)) return fail(error);
+                return failC(QStringLiteral("%1 needs a stack id (s…) or an item id (q…)").arg(action));
             }
-            queueChanged(root);
-            return reply(qOk({{QStringLiteral("id"), sid}, {QStringLiteral("dismissed"), rd.branch}}));
-        }
-        const bool pr = action == QLatin1String("queue_stack_pr");
-        const QString branch = rd.branch, base = rd.base;
-        const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, all);
-        inBackground(
-            this,
-            [root, branch, base, pr, title, body]() -> QJsonObject {
-                if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
-                if (!pr) {
-                    // Its worktree if it's still there, else one made for it.
-                    const auto wt = worktree::ensure(branch, root);
-                    if (!wt.value) return {{QStringLiteral("error"), wt.error}};
-                    return {{QStringLiteral("worktree"), *wt.value}, {QStringLiteral("base"), base},
-                            {QStringLiteral("branch"), branch}};
+            if (action == QLatin1String("queue_stack_dismiss")) {
+                QString error;
+                if (loose) {
+                    loose->prDismissed = rd.branch;
+                    if (!queue::saveItem(qdir, *loose, &error)) return failC(error);
+                } else {
+                    st->dismissed = rd.branch;
+                    if (!queue::saveStack(qdir, *st, &error)) return failC(error);
                 }
-                if (QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty())
-                    return {{QStringLiteral("error"), QStringLiteral("Open PR needs the GitHub CLI (gh)")}};
-                QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), base}};
-                // Pushed first, every time: the PR shows what the branch
-                // holds now (a fix accepted since the last push included).
-                // Both ends named, so push.default can't send it elsewhere.
-                const Git push = git(root, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"),
-                                            QStringLiteral("refs/heads/%1:refs/heads/%1").arg(branch)});
-                if (!push.ok) {
-                    const QString why = push.err.trimmed().split(QLatin1Char('\n')).last();
-                    return {{QStringLiteral("error"), QStringLiteral("Couldn't push %1: %2")
-                                                          .arg(branch, why.isEmpty() ? QStringLiteral("git push failed") : why)}};
-                }
-                out[QStringLiteral("pushed")] = true;
-                // A PR already open for the branch: that one.
-                const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch, QStringLiteral("--json"),
-                                           QStringLiteral("url,state")});
-                const QJsonObject existing = QJsonDocument::fromJson(view.out.toUtf8()).object();
-                if (view.ok && existing.value(QStringLiteral("state")).toString() == QLatin1String("OPEN")) {
-                    out[QStringLiteral("url")] = existing.value(QStringLiteral("url")).toString();
-                    out[QStringLiteral("existing")] = true;
-                    return out;
-                }
-                // Else it's created, from the stack's title and sign-offs.
-                const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), base,
-                                             QStringLiteral("--head"), branch, QStringLiteral("--title"), title,
-                                             QStringLiteral("--body"), body});
-                QString url;
-                for (const QString& line : create.out.split(QLatin1Char('\n')))
-                    if (line.trimmed().startsWith(QLatin1String("https://"))) url = line.trimmed();
-                if (!create.ok || url.isEmpty()) {
-                    const QString why = (create.err.trimmed().isEmpty() ? create.out : create.err).trimmed();
-                    return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
-                                                          .arg(why.isEmpty() ? QStringLiteral("no URL") : why)}};
-                }
-                out[QStringLiteral("url")] = url;
-                out[QStringLiteral("existing")] = false;
-                return out;
-            },
-            [this, c, root, qdir, sid, isLoose = loose.has_value(), branch](const QJsonObject& res) {
-                // The PR it opened is kept on the stack (or loose item), with
-                // the branch it pushed: the card says "PR opened" from then
-                // on, until a fix accepted later moves the branch.
-                const QString url = res.value(QStringLiteral("url")).toString();
-                if (!res.contains(QStringLiteral("error")) && !url.isEmpty()) {
-                    QString error;
-                    if (isLoose) {
-                        if (auto it = queue::loadItem(qdir, sid)) {
-                            it->prUrl = url;
-                            it->prBranch = branch;
-                            queue::saveItem(qdir, *it, &error);
-                        }
-                    } else if (auto st = queue::loadStack(qdir, sid)) {
-                        st->prUrl = url;
-                        st->prBranch = branch;
-                        queue::saveStack(qdir, *st, &error);
+                queueChanged(root);
+                return replyC(qOk({{QStringLiteral("id"), sid}, {QStringLiteral("dismissed"), rd.branch}}));
+            }
+            const bool pr = action == QLatin1String("queue_stack_pr");
+            const QString branch = rd.branch, base = rd.base;
+            const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, all);
+            inBackground(
+                this,
+                [root, branch, base, pr, title, body]() -> QJsonObject {
+                    if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
+                    if (!pr) {
+                        // Its worktree if it's still there, else one made for it.
+                        const auto wt = worktree::ensure(branch, root);
+                        if (!wt.value) return {{QStringLiteral("error"), wt.error}};
+                        return {{QStringLiteral("worktree"), *wt.value}, {QStringLiteral("base"), base},
+                                {QStringLiteral("branch"), branch}};
                     }
-                    queueChanged(root);
-                }
-                if (!c || c->closed()) return;
-                if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
-                c->reply(qOk(res));
-            });
+                    if (QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty())
+                        return {{QStringLiteral("error"), QStringLiteral("Open PR needs the GitHub CLI (gh)")}};
+                    QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), base}};
+                    // Pushed first, every time: the PR shows what the branch
+                    // holds now (a fix accepted since the last push included).
+                    // Both ends named, so push.default can't send it elsewhere.
+                    const Git push = git(root, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"),
+                                                QStringLiteral("refs/heads/%1:refs/heads/%1").arg(branch)});
+                    if (!push.ok) {
+                        const QString why = push.err.trimmed().split(QLatin1Char('\n')).last();
+                        return {{QStringLiteral("error"), QStringLiteral("Couldn't push %1: %2")
+                                                              .arg(branch, why.isEmpty() ? QStringLiteral("git push failed") : why)}};
+                    }
+                    out[QStringLiteral("pushed")] = true;
+                    // A PR already open for the branch: that one.
+                    const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch, QStringLiteral("--json"),
+                                               QStringLiteral("url,state")});
+                    const QJsonObject existing = QJsonDocument::fromJson(view.out.toUtf8()).object();
+                    if (view.ok && existing.value(QStringLiteral("state")).toString() == QLatin1String("OPEN")) {
+                        out[QStringLiteral("url")] = existing.value(QStringLiteral("url")).toString();
+                        out[QStringLiteral("existing")] = true;
+                        return out;
+                    }
+                    // Else it's created, from the stack's title and sign-offs.
+                    const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), base,
+                                                 QStringLiteral("--head"), branch, QStringLiteral("--title"), title,
+                                                 QStringLiteral("--body"), body});
+                    QString url;
+                    for (const QString& line : create.out.split(QLatin1Char('\n')))
+                        if (line.trimmed().startsWith(QLatin1String("https://"))) url = line.trimmed();
+                    if (!create.ok || url.isEmpty()) {
+                        const QString why = (create.err.trimmed().isEmpty() ? create.out : create.err).trimmed();
+                        return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
+                                                              .arg(why.isEmpty() ? QStringLiteral("no URL") : why)}};
+                    }
+                    out[QStringLiteral("url")] = url;
+                    out[QStringLiteral("existing")] = false;
+                    return out;
+                },
+                [this, c, root, qdir, sid, isLoose = loose.has_value(), branch](const QJsonObject& res) {
+                    // The PR it opened is kept on the stack (or loose item), with
+                    // the branch it pushed: the card says "PR opened" from then
+                    // on, until a fix accepted later moves the branch.
+                    const QString url = res.value(QStringLiteral("url")).toString();
+                    if (!res.contains(QStringLiteral("error")) && !url.isEmpty()) {
+                        QString error;
+                        if (isLoose) {
+                            if (auto it = queue::loadItem(qdir, sid)) {
+                                it->prUrl = url;
+                                it->prBranch = branch;
+                                queue::saveItem(qdir, *it, &error);
+                            }
+                        } else if (auto st = queue::loadStack(qdir, sid)) {
+                            st->prUrl = url;
+                            st->prBranch = branch;
+                            queue::saveStack(qdir, *st, &error);
+                        }
+                        queueChanged(root);
+                    }
+                    if (!c || c->closed()) return;
+                    if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
+                    c->reply(qOk(res));
+                });
+        });
         return;
     }
 
@@ -1080,6 +1157,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (x.id == sid && !queue::saveItem(qdir, x, &error)) return fail(error);
         for (const queue::Stack& st : stacks)
             if (!queue::saveStack(qdir, st, &error)) return fail(error);
+        // Yours: what it runs with, as you see it now.
+        for (const queue::Item& m : marked) queueTrust(root, m);
         queueTick(root);
         QJsonObject res{{QStringLiteral("ready"), done}};
         if (!moved.isEmpty()) res[QStringLiteral("moved")] = moved;
@@ -1151,7 +1230,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const QString path = QDir::cleanPath(r.value(QStringLiteral("path")).toString().trimmed());
             if (!path.startsWith(QLatin1Char('/')) || !QFileInfo::exists(path))
                 return fail(QStringLiteral("queue allow needs an existing absolute path"));
-            if (!Sandbox::mountsWorkspace(path))
+            // As written, and where it leads (a link to / or the home is the same
+            // as naming it), as sandboxAllowError checks it at start.
+            const QString canonical = QFileInfo(path).canonicalFilePath();
+            if (!Sandbox::mountsWorkspace(path) || (!canonical.isEmpty() && !Sandbox::mountsWorkspace(canonical)))
                 return fail(QStringLiteral("%1 would hand the sandbox your whole home: allow a folder inside it, or "
                                            "re-run the item unsandboxed")
                                 .arg(path));
@@ -1160,6 +1242,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         if (r.value(QStringLiteral("unsandboxed")).toBool()) it.sandbox = false;
         if (!queue::apply(it, queue::Event::Retry, &error)) return fail(error);
         if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        queueTrust(root, it);
         // The new run gets reviews of its own (the old ones stay in its task file).
         QFile::remove(reviewsPath(qdir, it.id));
         QFile::remove(reviewStatePath(qdir, it.id));
@@ -1217,10 +1300,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         QJsonArray dropped;
         const bool single = targets.size() == 1 && !queue::isStackId(id);
         // Dropping a stack's last open phase can leave it ready.
-        QHash<QString, QString> readyBefore;
+        QHash<QString, QueueStackSnap> readyBefore;
         for (const queue::Item& x : targets)
             if (!x.stack.isEmpty() && !readyBefore.contains(x.stack))
-                readyBefore.insert(x.stack, queueStackReadyBranch(root, x.stack));
+                readyBefore.insert(x.stack, queueStackSnap(root, x.stack));
         for (queue::Item& x : targets) {
             if (!single && (x.state == queue::State::Done || x.state == queue::State::Dropped)) continue;
             const queue::Item was = x;
@@ -1281,14 +1364,14 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
             for (const QString& a : after)
                 if (!it.after.contains(a)) it.after << a;
         // Only drafts and ready come in from a file; the rest is Cortland's.
-        if (agent || (it.state != queue::State::Draft && it.state != queue::State::Ready)) it.state = queue::State::Draft;
-        // A dropped file that says ready is, if the ready rule lets it be.
-        if (dropped && it.state == queue::State::Ready) {
-            queue::Item asDraft = it;
-            asDraft.state = queue::State::Draft;
-            if (!queue::canMarkReady(asDraft, hasChecks)) it.state = queue::State::Draft;
-        }
+        // A dropped file is always a draft, whatever it says: it may have
+        // come with a clone or pull, so marking it ready is yours.
+        if (agent || dropped || (it.state != queue::State::Draft && it.state != queue::State::Ready))
+            it.state = queue::State::Draft;
     };
+    // Added ready by you (your queue add, or your Add on a proposal's
+    // preview): what it runs with is yours.
+    const bool yours = !dropped && (!agent || as.person);
     auto makeReady = [&](queue::Item& it) -> QString {
         if (!wantReady || it.state == queue::State::Ready) return {};
         QString why;
@@ -1357,6 +1440,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         QJsonArray ids;
         for (const queue::Item& it : plan->items) {
             if (!queue::createItem(qdir, it, &error)) return qFail(error);
+            if (yours && it.state == queue::State::Ready) queueTrust(root, it);
             ids << it.id;
         }
         QJsonObject out{{QStringLiteral("stack"), plan->stack.id}, {QStringLiteral("items"), ids},
@@ -1416,6 +1500,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     if (as.dryRun) return qOk({{QStringLiteral("title"), it.title}, {QStringLiteral("phases"), 1}});
     QString error;
     if (!queue::createItem(qdir, it, &error)) return qFail(error);
+    if (yours && it.state == queue::State::Ready) queueTrust(root, it);
     if (owner && !queue::saveItem(qdir, *owner, &error)) return qFail(error);
     if (stack && !queue::saveStack(qdir, *stack, &error)) return qFail(error);
     QJsonObject out{{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)},
@@ -1990,16 +2075,20 @@ QString DaemonServer::queueTabPane(const QString& root, const QString& tab) cons
 void DaemonServer::queueStart(const QString& root, const queue::Item& item, const queue::Base& base,
                               const QString& branch, const QStringList& packedDeps) {
     // Each allowed path as queue allow checks it, again now (before its
-    // branch is made): the item file may name any (never the whole home, nor /).
-    if (const QString why = sandboxAllowError(item); !why.isEmpty()) {
+    // branch is made): the item file may name any (never the whole home, nor
+    // /). And what widens how it runs must be what you approved
+    // (queue::privilegedTrusted): the file may have come with a pull.
+    QString refused = sandboxAllowError(item);
+    if (refused.isEmpty()) queue::privilegedTrusted(queue::TrustStore(), root, item, &refused);
+    if (!refused.isEmpty()) {
         QueueRunner& run = m_queues[root];
         run.starting.remove(item.id);
-        run.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, why);
+        run.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, refused);
         const QString qdir = queue::queueDir(root);
         // Back to a draft, so the next tick doesn't pick it again: yours to fix.
         if (auto fresh = queue::loadItem(qdir, item.id); fresh && fresh->state == queue::State::Ready) {
             fresh->state = queue::State::Draft;
-            fresh->reason = QStringLiteral("couldn't start: %1").arg(why);
+            fresh->reason = QStringLiteral("couldn't start: %1").arg(refused);
             queue::saveItem(qdir, *fresh);
         }
         queueChanged(root);
@@ -2762,7 +2851,7 @@ void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
 QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, const QString& by, const QString& text) {
     const QString qdir = queue::queueDir(root);
     QString error;
-    const QString readyBefore = it.stack.isEmpty() ? QString() : queueStackReadyBranch(root, it.stack);
+    const QueueStackSnap readyBefore = it.stack.isEmpty() ? QueueStackSnap{} : queueStackSnap(root, it.stack);
     if (!queue::apply(it, queue::Event::Accept, &error)) return error;
     it.finished = now();
     it.acceptedBy = by == QLatin1String("you") ? QStringLiteral("you") : QStringLiteral("agent");
@@ -2781,34 +2870,41 @@ QString DaemonServer::queueAcceptItem(const QString& root, queue::Item& it, cons
     return {};
 }
 
-QString DaemonServer::queueStackReadyBranch(const QString& root, const QString& stack) {
+DaemonServer::QueueStackSnap DaemonServer::queueStackSnap(const QString& root, const QString& stack) {
     const QString qdir = queue::queueDir(root);
-    const auto st = queue::loadStack(qdir, stack);
-    if (!st) return {};
-    const queue::StackReady rd = queue::stackReady(*st, queue::loadItems(qdir), defaultBranch(root));
-    return rd.ready ? rd.branch : QString();
+    QueueStackSnap s;
+    s.stack = queue::loadStack(qdir, stack);
+    if (s.stack) s.items = queue::loadItems(qdir);
+    return s;
 }
 
-void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stack, const QString& branchBefore) {
-    const QString qdir = queue::queueDir(root);
-    const auto st = queue::loadStack(qdir, stack);
-    if (!st) return;
-    const queue::StackReady rd = queue::stackReady(*st, queue::loadItems(qdir), defaultBranch(root));
-    if (!rd.ready || rd.dismissed || rd.branch == branchBefore) return;
-    QString reason = QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
-    if (!rd.openFixes.isEmpty())
-        reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
-    queueChanged(root, {},
-                 {{QStringLiteral("kind"), QStringLiteral("stack_ready")},
-                  {QStringLiteral("id"), stack},
-                  {QStringLiteral("stack"), stack},
-                  {QStringLiteral("title"), st->title.isEmpty() ? stack : st->title},
-                  {QStringLiteral("state"), QStringLiteral("done")},
-                  {QStringLiteral("branch"), rd.branch},
-                  {QStringLiteral("base"), rd.base},
-                  {QStringLiteral("open_fixes"), int(rd.openFixes.size())},
-                  {QStringLiteral("reason"), reason},
-                  {QStringLiteral("repo"), QFileInfo(root).fileName()}});
+void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stack, const QueueStackSnap& before) {
+    // After, read now: what this accept or drop left, whatever comes next.
+    const QueueStackSnap after = queueStackSnap(root, stack);
+    if (!after.stack) return;
+    inBackground(this, [root] { return defaultBranch(root); }, [this, root, stack, before, after](const QString& def) {
+        QString branchBefore;
+        if (before.stack)
+            if (const queue::StackReady was = queue::stackReady(*before.stack, before.items, def); was.ready)
+                branchBefore = was.branch;
+        const queue::Stack& st = *after.stack;
+        const queue::StackReady rd = queue::stackReady(st, after.items, def);
+        if (!rd.ready || rd.dismissed || rd.branch == branchBefore) return;
+        QString reason = QStringLiteral("Every phase is accepted: %1 onto %2 for one PR.").arg(rd.branch, rd.base);
+        if (!rd.openFixes.isEmpty())
+            reason += QStringLiteral(" Open fix items, not on it yet: %1.").arg(rd.openFixes.join(QStringLiteral(", ")));
+        queueChanged(root, {},
+                     {{QStringLiteral("kind"), QStringLiteral("stack_ready")},
+                      {QStringLiteral("id"), stack},
+                      {QStringLiteral("stack"), stack},
+                      {QStringLiteral("title"), st.title.isEmpty() ? stack : st.title},
+                      {QStringLiteral("state"), QStringLiteral("done")},
+                      {QStringLiteral("branch"), rd.branch},
+                      {QStringLiteral("base"), rd.base},
+                      {QStringLiteral("open_fixes"), int(rd.openFixes.size())},
+                      {QStringLiteral("reason"), reason},
+                      {QStringLiteral("repo"), QFileInfo(root).fileName()}});
+    });
 }
 
 QString DaemonServer::queueSendBackError(const queue::Item& it) const {
@@ -2841,7 +2937,7 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);
     auto it = queue::loadItem(qdir, id);
     if (!it || it->state != queue::State::Review || queue::reviewerStarted(*it)) return;
-    if (!queueCanReview(*it)) return queueReviewNotStarting(root, *it);
+    if (!queueCanReview(*it) || !queueReviewTrusted(root, *it)) return queueReviewNotStarting(root, *it);
     QueueRunner& run = m_queues[root];
     if (run.reviewStarting.contains(id)) return;
     if (it->reviewPending.isEmpty()) {
@@ -2895,7 +2991,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     // Only the review that's starting: not one you stopped meanwhile
     // (queue_decide clears review_pending), nor one already spawned.
     if (!it || it->state != queue::State::Review || queue::reviewerStarted(*it) || it->reviewPending.isEmpty()) return;
-    if (!queueCanReview(*it)) return queueReviewNotStarting(root, *it);
+    if (!queueCanReview(*it) || !queueReviewTrusted(root, *it)) return queueReviewNotStarting(root, *it);
     taskboard::Task& t = m_tasks[it->task];
     const taskboard::Worker* worker = t.worker(it->workerId);
     const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker(), cliInstalled);
@@ -3272,6 +3368,20 @@ bool DaemonServer::queueCanReview(const queue::Item& item) const {
     if (t == m_tasks.cend() || t->done) return false;
     return std::any_of(t->workers.cbegin(), t->workers.cend(),
                        [&](const taskboard::Worker& w) { return w.id == item.workerId; });
+}
+
+// A reviewer runs only with what you approved (queue::privilegedTrusted):
+// review_by or review edited in the file since it started means no agent
+// review, and the item is yours, saying why.
+bool DaemonServer::queueReviewTrusted(const QString& root, queue::Item& item) {
+    QString why;
+    if (queue::privilegedTrusted(queue::TrustStore(), root, item, &why)) return true;
+    item.reason = QStringLiteral("no agent review: %1").arg(why);
+    if (item.reviewPending.isEmpty()) {
+        queue::saveItem(queue::queueDir(root), item);
+        queueChanged(root);
+    }
+    return false;
 }
 
 void DaemonServer::queueReviewNotStarting(const QString& root, queue::Item& item) {
