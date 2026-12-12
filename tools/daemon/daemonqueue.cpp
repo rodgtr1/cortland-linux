@@ -685,6 +685,33 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 }
                 QJsonObject res{{QStringLiteral("root"), root}, {QStringLiteral("default_branch"), def},
                                 {QStringLiteral("items"), out}};
+                // A ready stack's (or loose item's) card: what stackReadyJson
+                // says, with what git and the evidence folders know.
+                auto readyJson = [&](const queue::StackReady& rd) {
+                    QJsonObject ro = queue::stackReadyJson(rd, items);
+                    const bool exists = branchExists(root, rd.branch);
+                    ro[QStringLiteral("exists")] = exists;
+                    ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
+                    ro[QStringLiteral("pushed")] = exists && pushed(root, rd.branch);
+                    if (const int n = behind(root, rd.branch, def); n >= 0) {
+                        ro[QStringLiteral("behind")] = n;
+                        ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
+                    }
+                    if (exists && !rd.base.isEmpty())
+                        if (const QString d = shortDiff(root, rd.base, rd.branch); !d.isEmpty()) ro[QStringLiteral("diff")] = d;
+                    QJsonArray phases;
+                    int evidence = 0;
+                    for (const QJsonValue& p : ro.value(QStringLiteral("phases")).toArray()) {
+                        QJsonObject po = p.toObject();
+                        const int n = int(queue::evidence(qdir, po.value(QStringLiteral("id")).toString()).size());
+                        po[QStringLiteral("evidence")] = n;
+                        evidence += n;
+                        phases << po;
+                    }
+                    ro[QStringLiteral("phases")] = phases;
+                    ro[QStringLiteral("evidence")] = evidence;
+                    return ro;
+                };
                 // The stacks those items belong to, for their titles and order.
                 QJsonArray stacks;
                 QSet<QString> seen;
@@ -698,33 +725,30 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                    {QStringLiteral("items"), QJsonArray::fromStringList(st->items)}};
                     // Every phase accepted: the stack's review, with what git
                     // and the evidence folders know.
-                    if (const queue::StackReady rd = queue::stackReady(*st, items, def); rd.ready) {
-                        QJsonObject ro = queue::stackReadyJson(rd, items);
-                        const bool exists = branchExists(root, rd.branch);
-                        ro[QStringLiteral("exists")] = exists;
-                        ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
-                        ro[QStringLiteral("pushed")] = exists && pushed(root, rd.branch);
-                        if (const int n = behind(root, rd.branch, def); n >= 0) {
-                            ro[QStringLiteral("behind")] = n;
-                            ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
-                        }
-                        if (exists && !rd.base.isEmpty())
-                            if (const QString d = shortDiff(root, rd.base, rd.branch); !d.isEmpty()) ro[QStringLiteral("diff")] = d;
-                        QJsonArray phases;
-                        int evidence = 0;
-                        for (const QJsonValue& p : ro.value(QStringLiteral("phases")).toArray()) {
-                            QJsonObject po = p.toObject();
-                            const int n = int(queue::evidence(qdir, po.value(QStringLiteral("id")).toString()).size());
-                            po[QStringLiteral("evidence")] = n;
-                            evidence += n;
-                            phases << po;
-                        }
-                        ro[QStringLiteral("phases")] = phases;
-                        ro[QStringLiteral("evidence")] = evidence;
-                        so[QStringLiteral("ready")] = ro;
-                    }
+                    if (const queue::StackReady rd = queue::stackReady(*st, items, def); rd.ready)
+                        so[QStringLiteral("ready")] = readyJson(rd);
                     stacks << so;
                 }
+                // Each loose item accepted and not merged: a stack of one for
+                // its own Ready for PR card (loose: true; its id the item's).
+                // Branches checked only for those not dismissed.
+                if (wantState.isEmpty() && wantStack.isEmpty())
+                    for (const queue::Item& it : items) {
+                        const queue::StackReady rd = queue::looseReady(it, items, def);
+                        if (!rd.ready || rd.dismissed || !branchExists(root, rd.branch) || isMerged(rd.branch)) continue;
+                        QJsonObject ro = readyJson(rd);
+                        // One item: its title, not "1 · title".
+                        QJsonArray phases = ro.value(QStringLiteral("phases")).toArray();
+                        if (!phases.isEmpty()) {
+                            QJsonObject p0 = phases[0].toObject();
+                            p0[QStringLiteral("label")] = it.title;
+                            phases[0] = p0;
+                            ro[QStringLiteral("phases")] = phases;
+                        }
+                        stacks << QJsonObject{{QStringLiteral("id"), it.id}, {QStringLiteral("title"), it.title},
+                                              {QStringLiteral("items"), QJsonArray{it.id}}, {QStringLiteral("loose"), true},
+                                              {QStringLiteral("ready"), ro}};
+                    }
                 res[QStringLiteral("stacks")] = stacks;
                 // Plans agents proposed, waiting for the person's Add.
                 QJsonArray proposals;
@@ -861,24 +885,44 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     // creates its PR unless one is open, and answers its URL; never merges).
     if (action == QLatin1String("queue_stack_dismiss") || action == QLatin1String("queue_stack_diff") ||
         action == QLatin1String("queue_stack_pr")) {
+        // A stack (s…), or a loose item (q…) as a stack of one.
         const QString sid = r.value(QStringLiteral("id")).toString().trimmed().toLower();
-        if (!queue::isStackId(sid)) return fail(QStringLiteral("%1 needs a stack id (s…)").arg(action));
+        const QList<queue::Item> all = queue::loadItems(qdir);
+        std::optional<queue::Stack> st;
+        std::optional<queue::Item> loose;
+        queue::StackReady rd;
         QString why;
-        auto st = queue::loadStack(qdir, sid, &why);
-        if (!st) return fail(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(sid) : why);
-        const queue::StackReady rd = queue::stackReady(*st, queue::loadItems(qdir), defaultBranch(root));
-        if (!rd.ready) return fail(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
+        if (queue::isStackId(sid)) {
+            st = queue::loadStack(qdir, sid, &why);
+            if (!st) return fail(why.isEmpty() ? QStringLiteral("No queue stack %1").arg(sid) : why);
+            rd = queue::stackReady(*st, all, defaultBranch(root));
+            if (!rd.ready) return fail(QStringLiteral("Stack %1 isn't ready: not every phase is accepted").arg(sid));
+        } else if (queue::isItemId(sid)) {
+            loose = queue::loadItem(qdir, sid, &why);
+            if (!loose) return fail(why.isEmpty() ? QStringLiteral("No queue item %1").arg(sid) : why);
+            rd = queue::looseReady(*loose, all, defaultBranch(root));
+            if (!rd.ready) return fail(QStringLiteral("%1 isn't ready for a PR: it isn't an accepted loose item").arg(sid));
+            st = queue::Stack{};
+            st->id = loose->id;
+            st->title = loose->title;
+        } else {
+            return fail(QStringLiteral("%1 needs a stack id (s…) or an item id (q…)").arg(action));
+        }
         if (action == QLatin1String("queue_stack_dismiss")) {
-            st->dismissed = rd.branch;
             QString error;
-            if (!queue::saveStack(qdir, *st, &error)) return fail(error);
+            if (loose) {
+                loose->prDismissed = rd.branch;
+                if (!queue::saveItem(qdir, *loose, &error)) return fail(error);
+            } else {
+                st->dismissed = rd.branch;
+                if (!queue::saveStack(qdir, *st, &error)) return fail(error);
+            }
             queueChanged(root);
             return reply(qOk({{QStringLiteral("id"), sid}, {QStringLiteral("dismissed"), rd.branch}}));
         }
         const bool pr = action == QLatin1String("queue_stack_pr");
         const QString branch = rd.branch, base = rd.base;
-        const QList<queue::Item> items = queue::loadItems(qdir);
-        const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, items);
+        const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, all);
         inBackground(
             this,
             [root, branch, base, pr, title, body]() -> QJsonObject {

@@ -339,6 +339,14 @@ branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
 the card goes by itself.
 
+**A loose item gets one too.** An item in no stack, once accepted with a
+branch, gets the same card as a stack of one, **Ready for PR**: its title,
+branch and base, its verdict and sign-off, its fix items (a fix of it in
+line holds the card back; a done fix moves the branch), and the same Copy
+branch, Open diff, Open PR and Dismiss. Dismiss records `pr_dismissed:
+<branch>` on the item. The card goes once the branch is merged into the
+default branch.
+
 The card comes with one desktop notification, "Queue: stack <title> is
 ready for a PR" (with `[notifications] needs_input` on). Loose items (no
 stack) have no such card: their own review is the whole review.

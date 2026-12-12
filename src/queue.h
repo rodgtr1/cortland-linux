@@ -128,6 +128,7 @@ struct Item {
     QString reviewTree;  // review_tree
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
+    QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
     // The lead (docs/queue.md, "The lead"): the planning agent's pane that
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
@@ -453,6 +454,11 @@ struct StackReady {
 // The stack's items are those it lists, then any other item naming it; a fix
 // item is one whose fix_of is in the stack. Items in no stack never count.
 StackReady stackReady(const Stack& stack, const QList<Item>& items, const QString& defaultBranch);
+// A loose item's own Ready for PR card (no stack): ready once it's accepted
+// with a branch and every fix of it marked ready is accepted too, as a stack
+// of one. Its branch is the newest done one of it and its fixes; dismissed
+// by its pr_dismissed. Not ready for an item in a stack or a fix.
+StackReady looseReady(const Item& item, const QList<Item>& items, const QString& defaultBranch);
 // queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
 // phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
 // verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
