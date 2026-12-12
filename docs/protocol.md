@@ -2267,7 +2267,17 @@ worker's or reviewer's) records that pane as the `lead` of what it adds,
 unless the text's front matter has `lead:` (a pane id or anything pane
 commands resolve: name, short id, worker id; `none` for no lead; from the
 sandbox socket only the caller's pane or `none`). A fix item (`fix_of`) has
-its owner's lead. The reply adds `lead` when there is one.
+its owner's lead. The reply adds `lead` when there is one. Beside it the
+stack file and each item get `lead_conversation` (`claude:<id>`,
+`codex:<id>`, `agy:<id>`: from the lead pane's launch argv, else its own
+telemetry's transcript path; never from the text) and, for a sandboxed lead,
+`lead_workspace` (its sandbox root). When a question comes and the lead's
+pane is closed, exactly one other live agent pane that cortlandd launched
+into that conversation (its `meta.argv`; not a task worker's or reviewer's,
+and in the same sandbox workspace for a sandboxed lead) becomes the lead:
+`lead` is rewritten on the stack and its unfinished items, the answers get
+`{by: "Cortland", kind: "lead_moved", text: "lead moved from pane <old> to
+pane <new>: same conversation", from, to, question}`, and it's asked.
 
 **Items** come back as `{id, title, state, file, worker?, after?, after_mode?
 ("checks"), stack?, done_when? (when not "verify"), order?, sandbox? (false),
@@ -2285,10 +2295,11 @@ follow-ups", "send back", "needs you"), verdict_text? (the sign-off or
 feedback, on one line, at most 2000 characters), followups? (fix item ids
 the reviewer added), agent_review? ("reviewing", while the agent review
 runs), accepted_by? ("you" | "agent": who accepted it; cleared by retry),
-lead? (its lead's pane id), lead_asked? (while blocked: when its question went
+lead? (its lead's pane id), lead_conversation? (its lead's agent
+conversation, `claude:<id>`), lead_asked? (while blocked: when its question went
 to the lead), lead_note? (while blocked: why the question is yours and not the
 lead's: "The lead escalated: …", "Not asked the lead: its pane is closed",
-"The lead didn't answer within 10m", …)}`. A stack file has `lead` too. States: `draft`, `ready`, `running`, `checking`, `review`,
+"The lead didn't answer within 10m", …)}`. A stack file has `lead` and `lead_conversation` too. States: `draft`, `ready`, `running`, `checking`, `review`,
 `blocked`, `stale`, `done`, `dropped`.
 
 | Action | Fields | Does |
@@ -2426,7 +2437,9 @@ restarted") for every review started before it whose reviewer's pane isn't
 live.
 
 A worker's `question` (not "sandbox denied: …") on an item with a `lead`
-goes to the lead first when its pane is live and runs an agent: typed into it
+goes to the lead first when its pane is live and runs an agent (or, with its
+pane closed, to the one pane launched into its `lead_conversation`, which
+becomes the lead as above): typed into it
 as `<cortland from="<task>.<n> <id>" task=… queue="<id>" kind="question">`
 (the item, the spec's title, the whole question, how to answer or escalate),
 with `lead_asked` set, a task-log note, and a `queue` event with no `needs`
@@ -2434,7 +2447,7 @@ with `lead_asked` set, a task-log note, and a `queue` event with no `needs`
 lead"; no card). Otherwise, and for prompts, limits and denials, it's the
 person's as before (`needs`), with `lead_note` saying why when there was a
 lead ("Not asked the lead: its pane is closed" / "…: no agent runs in its
-pane"). While the lead has it, the runner's clock (every 5 s) hands it to the
+pane" / "…: its pane is closed, and 2 panes have its conversation"). While the lead has it, the runner's clock (every 5 s) hands it to the
 person when the lead's pane is gone ("The lead's pane closed before it
 answered") or after `[queue] lead_timeout` (a duration, default `10m`; "The
 lead didn't answer within 10m"), logged as `fallback` in the answers. An
