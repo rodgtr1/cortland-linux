@@ -2258,11 +2258,11 @@ LeadRoute routeQuestion(const Item& it, const LeadPane& lead) {
             return {true, {}, lead.sameConversation.first()};
         if (!it.leadConversation.isEmpty() && lead.sameConversation.size() > 1)
             return {false, QStringLiteral("Not asked the lead: its pane is closed, and %1 panes have its conversation")
-                               .arg(lead.sameConversation.size())};
-        return {false, QStringLiteral("Not asked the lead: its pane is closed")};
+                               .arg(lead.sameConversation.size()), {}};
+        return {false, QStringLiteral("Not asked the lead: its pane is closed"), {}};
     }
-    if (!lead.agent) return {false, QStringLiteral("Not asked the lead: no agent runs in its pane")};
-    return {true, {}};
+    if (!lead.agent) return {false, QStringLiteral("Not asked the lead: no agent runs in its pane"), {}};
+    return {true, {}, {}};
 }
 
 QString launchConversation(const QStringList& argv) {
