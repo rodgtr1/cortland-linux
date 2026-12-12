@@ -2141,6 +2141,45 @@ private slots:
         QVERIFY(!routeQuestion(running, live).toLead);
     }
 
+    // Ask an agent: the new pane's brief holds the stack's intro, the
+    // earlier phases' specs and reports, the spec, the answers so far, the
+    // question, and how to reply; the lead's ask, the question and the reply.
+    void draft_briefHoldsTheContext() {
+        queue::Item it;
+        it.id = QStringLiteral("qab2c");
+        it.title = QStringLiteral("Phase 2: the UI");
+        it.body = QStringLiteral("Add the sort control.");
+        queue::DraftContext c;
+        c.stackTitle = QStringLiteral("Sort");
+        c.stackIntro = QStringLiteral("Why we sort.");
+        c.earlier << queue::DraftPhase{QStringLiteral("qab2b"), QStringLiteral("Phase 1: the query"),
+                                       QStringLiteral("Sort in SQL."), QStringLiteral("Done, on branch x.")};
+        c.answers = QJsonArray{QJsonObject{{QStringLiteral("by"), QStringLiteral("lead")},
+                                           {QStringLiteral("kind"), QStringLiteral("answer")},
+                                           {QStringLiteral("text"), QStringLiteral("Use the index.")},
+                                           {QStringLiteral("question"), QStringLiteral("Which index?")}},
+                               QJsonObject{{QStringLiteral("by"), QStringLiteral("you")},
+                                           {QStringLiteral("kind"), QStringLiteral("answer")},
+                                           {QStringLiteral("drafted_by"), QStringLiteral("opus")},
+                                           {QStringLiteral("text"), QStringLiteral("Ascending.")}}};
+        c.question = QStringLiteral("Default order? I'd propose newest first.");
+        c.why = QStringLiteral("The lead escalated: a product choice");
+        const QString brief = queue::draftBrief(it, c);
+        for (const char* want : {"Why we sort.", "Sort in SQL.", "Done, on branch x.", "Add the sort control.",
+                                 "The lead answered: Use the index.", "(asked: Which index?)",
+                                 "The person answered (drafted by opus): Ascending.",
+                                 "I'd propose newest first.", "The lead escalated: a product choice",
+                                 "Change nothing", "cortland-ctl queue draft qab2c \"<the answer>\" --why",
+                                 "cortland-ctl queue draft qab2c --yours", "Your pane closes"})
+            QVERIFY2(brief.contains(QLatin1String(want)), want);
+        const QString lead = queue::draftAskLead(it, c);
+        QVERIFY(lead.contains(QStringLiteral("I'd propose newest first.")));
+        QVERIFY(lead.contains(QStringLiteral("cortland-ctl queue draft qab2c --yours")));
+        QVERIFY(lead.contains(QStringLiteral("This isn't queue answer")));
+        QVERIFY(!lead.contains(QStringLiteral("Your pane closes")));
+        QVERIFY(queue::draftPrompt(it.id, QStringLiteral("/r/brief.md")).startsWith(QStringLiteral("Read /r/brief.md whole")));
+    }
+
     void lead_followsItsConversation() {
         // Recorded beside lead, on items and stacks.
         Item it = make(QStringLiteral("qcv01"), State::Blocked);

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <future>
 #include <QtTest>
 
 #include <ghostty/vt.h>
@@ -623,6 +624,17 @@ struct LeadRig {
         });
         q.rig.write(QStringLiteral("worker.sh"),
                     "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                    // Started to draft an answer (Ask an agent): keeps its
+                    // brief, and drafts what drafter-go says once it's there.
+                    "case \"$brief\" in *\"it's your brief\"*)\n"
+                    "  printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                    "  id=$(grep -o 'queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $3}')\n"
+                    "  cp \"$(grep -o '/[^ ]*/brief.md' <<<\"$brief\" | head -1)\" \"$d/drafter-brief.md\"\n"
+                    "  while [ ! -e \"$d/drafter-go\" ]; do sleep 0.1; done\n"
+                    "  \"$CTL\" queue draft \"$id\" \"$(head -1 \"$d/drafter-go\")\" --why \"$(tail -n +2 \"$d/drafter-go\")\" "
+                    ">\"$d/drafter.out\" 2>&1\n"
+                    "  sleep 60; exit 0 ;;\n"
+                    "esac\n"
                     "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
                     "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
                     "\"$CTL\" queue answer \"$id\" 'From the worker.' >\"$d/worker-answer.out\" 2>&1\n"
@@ -646,6 +658,14 @@ struct LeadRig {
                     "      verb=$(head -1 \"$d/lead-reply\"); text=$(tail -n +2 \"$d/lead-reply\")\n"
                     "      sock=$CORTLAND_SOCKET_PATH; [ \"$verb\" = escalate ] && sock=$SANDBOX_SOCK\n"
                     "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue \"$verb\" \"$id\" \"$text\" >\"$d/lead.out\" 2>&1 ) & ;;\n"
+                    // Asked to draft: each lead-draft<n> (answer, then why) is
+                    // a queue draft, through the sandbox socket for n = 2.
+                    "  *'kind=\"draft\"'*)\n"
+                    "    id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2)\n"
+                    "    ( for n in 1 2; do while [ ! -e \"$d/lead-draft$n\" ]; do sleep 0.1; done\n"
+                    "      sock=$CORTLAND_SOCKET_PATH; [ $n = 2 ] && sock=$SANDBOX_SOCK\n"
+                    "      CORTLAND_SOCKET_PATH=$sock \"$CTL\" queue draft \"$id\" \"$(head -1 \"$d/lead-draft$n\")\" "
+                    "--why \"$(tail -n +2 \"$d/lead-draft$n\")\" >\"$d/draft$n.out\" 2>&1; done ) & ;;\n"
                     "  esac\n"
                     "done\n");
         q.rig.write(QStringLiteral("plan.md"),
@@ -6820,6 +6840,203 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("the queue never merges"),
                                   r.q.rig.read(QStringLiteral("moved.out")).constData(), 10000);
         QTRY_COMPARE_WITH_TIMEOUT(r.item(ids[0])->state, queue::State::Running, 5000);
+    }
+
+    // Ask an agent (docs/queue.md, "Ask an agent"), the lead's way: the lead
+    // escalated, so the question is yours; asked for a draft, the lead's
+    // live pane gets it (kind="draft"). queue draft is refused from any other
+    // pane, even once asked; from the lead it goes into the drawer's answer
+    // box (queue_show's draft), and neither unblocks the item nor reaches
+    // the worker. Your Send with it records drafted_by; once the item runs
+    // again, the lead's next draft is refused.
+    void queueAskAgentDraftsFromTheLead() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\nA product choice.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+
+        // Before anything was asked, nobody drafts.
+        r.pane(QStringLiteral("d=%1; \"$CTL\" queue draft %2 'Early.' --why 'Guess.' >$d/early.out 2>&1; sleep 60")
+                   .arg(r.q.rig.dir.path(), id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("early.out")).contains("Only the pane Cortland asked"), 5000);
+
+        const QJsonObject asked = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                               {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(asked.value(QStringLiteral("ok")).toBool(), qPrintable(asked.value(QStringLiteral("error")).toString()));
+        QCOMPARE(asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("asked")).toString(), QStringLiteral("lead"));
+        QCOMPARE(asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toString(), r.leadPane);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead-got")).contains("kind=\"draft\""), 5000);
+        QVERIFY(r.q.rig.read(QStringLiteral("lead-got")).contains("cortland-ctl queue draft " + id.toUtf8()));
+        QVERIFY(r.q.rig.read(QStringLiteral("lead-got")).contains("merge phase 1 from the card?"));
+        QJsonObject draft = r.show(id).value(QStringLiteral("draft")).toObject();
+        QCOMPARE(draft.value(QStringLiteral("state")).toString(), QStringLiteral("asking"));
+        QCOMPARE(draft.value(QStringLiteral("by")).toString(), QStringLiteral("lead"));
+        // Asked again while it drafts: refused. From an agent's pane: refused.
+        const QJsonObject again = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                               {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY(!again.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(again.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("Already asked the lead")),
+                 qPrintable(again.value(QStringLiteral("error")).toString()));
+
+        // Any other pane, on either socket, and no pane at all: refused.
+        r.pane(QStringLiteral("d=%1; \"$CTL\" queue draft %2 'Stranger.' --why 'Me.' >$d/stranger.out 2>&1; "
+                              "CORTLAND_SOCKET_PATH=$SANDBOX_SOCK \"$CTL\" queue draft %2 --yours 'Me.' "
+                              ">$d/stranger-sandbox.out 2>&1; sleep 60")
+                   .arg(r.q.rig.dir.path(), id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("stranger.out")).contains("Only the pane Cortland asked"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("stranger-sandbox.out")).contains("Only the pane Cortland asked"), 5000);
+        const QJsonObject outside = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_draft")},
+                                                 {QStringLiteral("id"), id},
+                                                 {QStringLiteral("text"), QStringLiteral("Outside.")},
+                                                 {QStringLiteral("why"), QStringLiteral("Me.")}});
+        QVERIFY(!outside.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(r.show(id).value(QStringLiteral("draft")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("asking"));
+
+        // The lead's draft: in the answer box, the item still blocked, the worker none the wiser.
+        r.q.rig.write(QStringLiteral("lead-draft1"), "No: the queue never merges.\nThe plan stacks phase 2 on phase 1's branch.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("draft1.out")).contains("answer box"),
+                                  r.q.rig.read(QStringLiteral("draft1.out")).constData(), 5000);
+        draft = r.show(id).value(QStringLiteral("draft")).toObject();
+        QCOMPARE(draft.value(QStringLiteral("state")).toString(), QStringLiteral("in"));
+        QCOMPARE(draft.value(QStringLiteral("text")).toString(), QStringLiteral("No: the queue never merges."));
+        QCOMPARE(draft.value(QStringLiteral("why")).toString(), QStringLiteral("The plan stacks phase 2 on phase 1's branch."));
+        QTest::qWait(1500);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QVERIFY(r.item(id)->leadAsked.isEmpty());
+        QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("never merges"));
+        QVERIFY(r.show(id).value(QStringLiteral("answers")).toArray().size() == 1);  // the escalation only
+
+        // You send it, edited: it reaches the worker, and the answers say who drafted it.
+        const QString worker = r.show(id).value(QStringLiteral("pane")).toString();
+        QVERIFY(!worker.isEmpty());
+        const QJsonObject sent = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                              {QStringLiteral("pane_id"), worker},
+                                              {QStringLiteral("text"), QStringLiteral("No: the queue never merges, ever.")},
+                                              {QStringLiteral("queue_draft"), id}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(sent.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("never merges, ever."), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+        const QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 2);
+        const QJsonObject mine = answers.last().toObject();
+        QCOMPARE(mine.value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QCOMPARE(mine.value(QStringLiteral("kind")).toString(), QStringLiteral("answer"));
+        QCOMPARE(mine.value(QStringLiteral("drafted_by")).toString(), QStringLiteral("lead"));
+        QCOMPARE(mine.value(QStringLiteral("text")).toString(), QStringLiteral("No: the queue never merges, ever."));
+        QVERIFY(mine.value(QStringLiteral("question")).toString().contains(QStringLiteral("merge phase 1")));
+        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+        // Your answer isn't the lead's: nothing to overrule.
+        const QJsonObject overrule = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_overrule")},
+                                                  {QStringLiteral("id"), id},
+                                                  {QStringLiteral("text"), QStringLiteral("Hm.")},
+                                                  {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY(!overrule.value(QStringLiteral("ok")).toBool());
+
+        // Unblocked: the lead's next draft (through the sandbox socket) is refused.
+        r.q.rig.write(QStringLiteral("lead-draft2"), "Late.\nToo late.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("draft2.out")).contains("Only the pane Cortland asked") ||
+                                      r.q.rig.read(QStringLiteral("draft2.out")).contains("doesn't wait on the question"),
+                                  r.q.rig.read(QStringLiteral("draft2.out")).constData(), 5000);
+        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+    }
+
+    // Ask an agent with no lead (you added the item): Cortland opens a pane
+    // of [queue]'s worker, sandboxed in the item's worktree, as a drafter of
+    // its task, with a brief holding the spec and the question, read-only.
+    // Its draft goes into the answer box, the item stays blocked, the worker
+    // gets nothing, and the pane closes; a draft sent records drafted_by.
+    // Once the item runs again, asking is refused.
+    void queueAskAgentOpensAPaneWithNoLead() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QJsonObject added = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                               {QStringLiteral("cwd"), r.q.root},
+                                               {QStringLiteral("text"), QString::fromUtf8(r.q.rig.read(QStringLiteral("plan.md")))}});
+        QVERIFY2(added.value(QStringLiteral("ok")).toBool(), qPrintable(added.value(QStringLiteral("error")).toString()));
+        const QString id = added.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString();
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        const int splitsBefore = int(r.q.window->requests(QStringLiteral("pane_split")).size());
+
+        // It replies once the pane is open: the window (this thread) opens it meanwhile.
+        auto asking = std::async(std::launch::async, [&] {
+            return sendIpcSync(r.q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                              {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}}, 15000);
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(asking.wait_for(std::chrono::seconds(0)) == std::future_status::ready, 15000);
+        const QJsonObject asked = asking.get();
+        QVERIFY2(asked.value(QStringLiteral("ok")).toBool(), qPrintable(QJsonDocument(asked).toJson()));
+        QCOMPARE(asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("asked")).toString(), QStringLiteral("bash"));
+        const QString drafter = asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toString();
+        QVERIFY(!drafter.isEmpty());
+        const QList<QJsonObject> splits = r.q.window->requests(QStringLiteral("pane_split"));
+        QCOMPARE(int(splits.size()), splitsBefore + 1);
+        const QJsonObject split = splits.last();
+        QVERIFY(split.value(QStringLiteral("sandbox")).toBool());
+        QCOMPARE(split.value(QStringLiteral("worktree")).toString(), r.item(id)->branch);
+        QVERIFY2(split.value(QStringLiteral("sandbox_ro")).toArray().first().toString().endsWith(id + QStringLiteral(".draft")),
+                 qPrintable(QJsonDocument(split).toJson()));
+        QCOMPARE(split.value(QStringLiteral("command")).toArray().at(1).toString(),
+                 r.q.rig.dir.filePath(QStringLiteral("worker.sh")));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("drafter-brief.md"))), 10000);
+        const QByteArray brief = r.q.rig.read(QStringLiteral("drafter-brief.md"));
+        QVERIFY2(brief.contains("Do phase 2.") && brief.contains("merge phase 1 from the card?") &&
+                     brief.contains("cortland-ctl queue draft " + id.toUtf8()) && brief.contains("Change nothing"),
+                 brief.constData());
+        QCOMPARE(r.show(id).value(QStringLiteral("draft")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("asking"));
+        // Its task knows it as a drafter, not the item's worker.
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("drafter")), 5000);
+
+        r.q.rig.write(QStringLiteral("drafter-go"), "Yes, from the card.\nThe spec says so.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("drafter.out")).contains("answer box"),
+                                  r.q.rig.read(QStringLiteral("drafter.out")).constData(), 10000);
+        const QJsonObject draft = r.show(id).value(QStringLiteral("draft")).toObject();
+        QCOMPARE(draft.value(QStringLiteral("state")).toString(), QStringLiteral("in"));
+        QCOMPARE(draft.value(QStringLiteral("by")).toString(), QStringLiteral("bash"));
+        QCOMPARE(draft.value(QStringLiteral("text")).toString(), QStringLiteral("Yes, from the card."));
+        QCOMPARE(draft.value(QStringLiteral("why")).toString(), QStringLiteral("The spec says so."));
+        // Its pane closes; the item still waits on you, and the worker has nothing.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                for (const QJsonObject& c : r.q.window->requests(QStringLiteral("pane_close")))
+                    if (c.value(QStringLiteral("pane_id")).toString() == drafter) return true;
+                return false;
+            }(),
+            5000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("from the card"));
+
+        // Sent unedited: drafted by bash ([queue]'s worker command).
+        const QString worker = r.show(id).value(QStringLiteral("pane")).toString();
+        const QJsonObject sent = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                              {QStringLiteral("pane_id"), worker},
+                                              {QStringLiteral("text"), QStringLiteral("Yes, from the card.")},
+                                              {QStringLiteral("queue_draft"), id}});
+        QVERIFY(sent.value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Running, 5000);
+        const QJsonArray answers = r.show(id).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QCOMPARE(answers.first().toObject().value(QStringLiteral("drafted_by")).toString(), QStringLiteral("bash"));
+
+        // Unblocked: asking now is refused, and so is a draft from the pane once asked.
+        const QJsonObject late = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                              {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY(!late.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(late.value(QStringLiteral("error")).toString().contains(QStringLiteral("isn't waiting on a question")),
+                 qPrintable(late.value(QStringLiteral("error")).toString()));
+        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
     }
 
     // A new pane in another conversation doesn't get the question: it's

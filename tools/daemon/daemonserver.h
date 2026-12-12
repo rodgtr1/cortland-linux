@@ -591,6 +591,28 @@ private:
     void queueRecordLeadConversation(const QString& leadPane, QString& conversation, QString& workspace) const;
     QStringList queueSameConversation(const queue::Item& item, const QString& workerPane) const;
     void queueMoveLead(const QString& root, queue::Item& item, const QString& to, const QString& question);
+    // Ask an agent (docs/queue.md, "Ask an agent"): a draft of your answer to
+    // a question that's yours, from the lead's pane (or the one its
+    // conversation moved to) or a pane opened for it. queue_ask_agent is
+    // yours (the drawer's button); queue_draft only from the pane asked, while
+    // the item still waits on that question. Neither reaches the worker.
+    void queueAskAgent(IpcConnection* conn, const QString& root, queue::Item item);
+    void queueDraft(IpcConnection* conn, const QJsonObject& r, const QString& callerPane, bool restricted);
+    void queueDraftIn(IpcConnection* conn, const QJsonObject& r, const QString& root, queue::Item item,
+                      QJsonObject record);
+    // The worker's latest question (its task log's) and when it was asked:
+    // what a draft is for. Empty when the task's log has none.
+    QPair<QString, QString> queueOpenQuestion(const queue::Item& item) const;
+    // The item's draft request, while it's for the question it waits on now
+    // (else empty), and as queue_show shows it (state asking | in | gone).
+    QJsonObject queueCurrentDraft(const QString& qdir, const queue::Item& item) const;
+    QJsonObject queueDraftJson(const QString& qdir, const queue::Item& item) const;
+    // Its question answered (or the item left the run): the request goes, and
+    // a pane Cortland opened for it closes.
+    void queueEndDraft(const QString& qdir, const queue::Item& item);
+    // Your Send with a draft in the box (pane_message's queue_draft): logged
+    // in the answers as yours, drafted by the agent.
+    void queueDraftSent(const QString& workerPane, const QString& id, const QString& text);
     QHash<QString, QueueRunner> m_queues;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 

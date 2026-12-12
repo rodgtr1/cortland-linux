@@ -719,6 +719,47 @@ questions; the reviewer checks the work.
   correction, and the drawer hides Overrule. The item keeps `lead` and `lead_conversation`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
 
+### Ask an agent
+
+A question that's yours (no lead, the lead escalated, or it fell back to you)
+can still be one an agent could settle. **Ask an agent**, beside the answer
+box in the drawer, gets a draft of your answer; you edit it and send it with
+Send answer as usual. Nothing reaches the worker until you do.
+
+- **Who drafts:** the stack's lead, when its pane is live and runs an agent,
+  or the one pane its conversation moved to (as for a question, above: `lead:`
+  moves there). It gets `<cortland from="the person" task=… queue="<id>"
+  kind="draft">` with the answers so far and the question. Otherwise
+  Cortland opens a new agent pane below the worker's: `[queue] worker` (not
+  the item's `worker:`), sandboxed, in the item's worktree, as a worker of the
+  item's task (role `drafter`). Its brief, `.cortland/queue/reports/<id>.draft/brief.md`
+  (read-only in its sandbox), holds the stack's intro, the item's spec, the
+  earlier phases' specs and reports, the answers so far, and the whole
+  question, with the worker's own proposal when it makes one.
+- **What it's told:** read the code if needed, change nothing (no edits,
+  commits, checkouts), and reply exactly once, with
+  `cortland-ctl queue draft <id> "<answer>" --why "<one or two lines>"`, or
+  `cortland-ctl queue draft <id> --yours "<why only you can decide, and the
+  trade-off>"`.
+- **Only from the pane asked, only while it waits:** `queue draft` is accepted
+  only from that pane (the lead's, or the one Cortland opened), only while the
+  item is still blocked on that same question and it's yours, and only once.
+  It doesn't unblock the item and doesn't reach the worker.
+- **In the drawer:** while it drafts, "Asked <agent> to draft an answer"; a
+  pane that closes without drafting says so, and Ask an agent is back. The
+  draft goes into the answer box (an empty one; what you typed stays, and
+  **Use the draft** swaps it in), labeled "Drafted by <agent>: edit it, then
+  send", with its reasoning below ("Why: …"). A `--yours` reply puts nothing
+  in the box: "<Agent> says it's yours to decide: …". A pane Cortland opened
+  closes once its draft is in. **Ask again** asks for another.
+- **Logged:** the draft goes in the task file. Sent with the draft in the box
+  (edited or not), your answer goes in the answers as `{by: "you", kind:
+  "answer", drafted_by: "<agent>", text, question}` ("lead", or the worker
+  command's short name: "claude", "opus"), and the drawer lists it,
+  "Answered by you, drafted by …". It isn't the lead's answer, so it can't be
+  overruled. Once the item runs again (answered, or the worker reports), the
+  request ends and a pane Cortland opened for it closes.
+
 ## cortland-ctl
 
 ```
@@ -743,6 +784,8 @@ cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
 cortland-ctl queue escalate <id> "<why>"   # the item's lead only: the question is yours
 cortland-ctl queue overrule <id> "<correction>"   # yours: correct the lead's answer
+cortland-ctl queue draft <id> "<answer>" --why "<why>"   # the pane asked to draft only (Ask an agent)
+cortland-ctl queue draft <id> --yours "<why it's yours>"  # …: it's the person's to decide
 cortland-ctl queue … --repo <path>         # that repository's queue, not this folder's
                                            # (a sandboxed pane: only its own)
 ```
