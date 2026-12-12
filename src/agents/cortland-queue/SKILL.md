@@ -280,6 +280,15 @@ either arrives in your input.
   review. Cite each file in your report by that path. The reviewer and the person look
   there; a change to the interface needs a screenshot of it.
 
+**Waiting on commands.** A turn that ends without a report starts a clock: after
+`[queue] idle_timeout` (15 minutes by default) you're reminded once, and idle that long
+again, the item goes to the person.
+
+- Run long or background commands under `timeout` (`timeout 10m make test`).
+- Give any polling or wait loop a deadline, and make it print why it stopped.
+- Before reporting, stop every background process you started.
+- Don't end your turn to wait on something you can't see making progress.
+
 **Ask or add a fix item?**
 
 - Something unclear in your spec, or a bug outside your item that **blocks** you:

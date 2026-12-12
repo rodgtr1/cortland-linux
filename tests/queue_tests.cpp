@@ -929,6 +929,11 @@ private slots:
         // Never an invented identity; fix items for bugs that don't block.
         QVERIFY(part.contains(QStringLiteral("never set an identity yourself")));
         QVERIFY(part.contains(QStringLiteral("cortland-ctl queue add --fix-of")));
+        // Rules for waiting on commands.
+        QVERIFY(part.contains(QStringLiteral("run them under timeout")));
+        QVERIFY(part.contains(QStringLiteral("make it print why it stopped")));
+        QVERIFY(part.contains(QStringLiteral("stop every background process you started")));
+        QVERIFY(part.contains(QStringLiteral("Don't end your turn to wait on something you can't see making progress")));
         QVERIFY(workerDoneWhen(it).contains(QStringLiteral("checks pass")));
         it.doneWhen = QStringLiteral("The README says how to run it.");
         QCOMPARE(workerDoneWhen(it), it.doneWhen);
@@ -1783,6 +1788,9 @@ private slots:
         QCOMPARE(blockedKind(it), QStringLiteral("sandbox"));
         it.reason = QStringLiteral("usage limit: You've hit your limit");
         QCOMPARE(blockedKind(it), QStringLiteral("limit"));
+        it.reason = idleBlockedReason(QStringLiteral("7"));
+        QCOMPARE(it.reason, QStringLiteral("idle without reporting in pane 7"));
+        QCOMPARE(blockedKind(it), QStringLiteral("idle"));
         it.reason = QStringLiteral("Should I touch the README?");
         QCOMPARE(blockedKind(it), QStringLiteral("question"));
         QCOMPARE(toJson(it)["blocked_kind"].toString(), QStringLiteral("question"));
@@ -1843,6 +1851,96 @@ private slots:
         QCOMPARE(overBudgetReason(b, 50), QString());
     }
 
+    // [queue] timeout applies only to an item whose file sets none; its own wins.
+    void defaultTimeout_onlyWhenTheItemSetsNone() {
+        Item it = make(QStringLiteral("q7k2m"), State::Running);
+        it.started = QStringLiteral("2026-12-09T12:00:00Z");
+        const QDateTime at = QDateTime::fromString(QStringLiteral("2026-12-09T15:00:00Z"), Qt::ISODate);
+        QCOMPARE(timeoutReason(it, at.addSecs(-1), QStringLiteral("3h")), QString());
+        QCOMPARE(timeoutReason(it, at, QStringLiteral("3h")), QStringLiteral("timed out after 3h: the worker was stopped"));
+        for (const char* none : {"", "0", "off"}) QCOMPARE(timeoutReason(it, at, QString::fromLatin1(none)), QString());
+        it.timeout = QStringLiteral("4h");  // its own wins, longer…
+        QCOMPARE(timeoutReason(it, at, QStringLiteral("3h")), QString());
+        QVERIFY(timeoutReason(it, at.addSecs(3600), QStringLiteral("3h")).startsWith(QStringLiteral("timed out after 4h")));
+        it.timeout = QStringLiteral("1h");  // …or shorter
+        QVERIFY(timeoutReason(it, at.addSecs(-7200), QStringLiteral("3h")).startsWith(QStringLiteral("timed out after 1h")));
+        it.timeout.clear();
+        it.state = State::Blocked;  // still never while blocked
+        QCOMPARE(timeoutReason(it, at.addSecs(86400), QStringLiteral("3h")), QString());
+    }
+
+    // Claude Code's footer: its background shells, or 0.
+    void backgroundShells_fromTheFooter() {
+        QCOMPARE(backgroundShells(QStringLiteral("  ⎿  Done.\n\n> \n  1 shell still running · ? for shortcuts\n")), 1);
+        QCOMPARE(backgroundShells(QStringLiteral("All done.\n> \n  2 shells still running\n")), 2);
+        QCOMPARE(backgroundShells(QStringLiteral("> \n  ⏵⏵ auto mode on · 3 shells\n")), 3);
+        QCOMPARE(backgroundShells(QStringLiteral("> \n  1 shell\n")), 1);
+        QCOMPARE(backgroundShells(QStringLiteral("> \n  1 background shell · ↓ to view\n")), 1);
+        // The last one on screen counts.
+        QCOMPARE(backgroundShells(QStringLiteral("2 shells still running\n● Stopped one.\n> \n  1 shell still running\n")), 1);
+        QCOMPARE(backgroundShells(QStringLiteral("All done.\n> \n  ? for shortcuts\n")), 0);
+        QCOMPARE(backgroundShells(QString()), 0);
+        QCOMPARE(backgroundShells(QStringLiteral("Ran the build in a subshell.\nshells: none\n")), 0);
+        QCOMPARE(backgroundShells(QStringLiteral("eggshells 2shells\n")), 0);
+    }
+
+    // idle_timeout: parsed like lead_timeout, 0 or off turns it off.
+    void idleTimeout_parsed() {
+        QCOMPARE(idleTimeoutSeconds(QStringLiteral("15m")), qint64(900));
+        QCOMPARE(idleTimeoutSeconds(QStringLiteral("2s")), qint64(2));
+        QCOMPARE(idleTimeoutSeconds(QStringLiteral("1h 30m")), qint64(5400));
+        for (const char* off : {"0", "off", "OFF", " 0 "}) QCOMPARE(idleTimeoutSeconds(QString::fromLatin1(off)), qint64(0));
+        for (const char* bad : {"", "soon", "0m"}) QCOMPARE(idleTimeoutSeconds(QString::fromLatin1(bad)), qint64(900));
+    }
+
+    // The idle clock with an injected time: one nudge after idle_timeout,
+    // then blocked after another; working again, a report or an exit
+    // (clear) stops it; off never fires.
+    void idleClock_nudgesOnceThenBlocks() {
+        const qint64 limit = 900, t0 = 1'000'000;
+        auto ms = [](qint64 secs) { return secs * 1000; };
+        using Due = IdleClock::Due;
+        IdleClock c;
+        QCOMPARE(c.due(t0 + ms(10 * limit), limit), Due::Nothing);  // never idle
+        c.turnEnded(t0);
+        QCOMPARE(c.due(t0 + ms(limit) - 1, limit), Due::Nothing);
+        QCOMPARE(c.due(t0 + ms(limit), limit), Due::Nudge);
+        c.nudgedAt(t0 + ms(limit));
+        QVERIFY(c.nudged);
+        // Exactly one nudge: right after it, nothing is due.
+        QCOMPARE(c.due(t0 + ms(limit) + 1, limit), Due::Nothing);
+        QCOMPARE(c.due(t0 + ms(2 * limit) - 1, limit), Due::Nothing);
+        QCOMPARE(c.due(t0 + ms(2 * limit), limit), Due::Block);
+
+        // Working again (or a report, a question, an exit) clears the clock;
+        // the nudge stays spent, so idle again goes straight to blocked.
+        c.clear();
+        QCOMPARE(c.due(t0 + ms(100 * limit), limit), Due::Nothing);
+        c.turnEnded(t0 + ms(3 * limit));
+        QCOMPARE(c.due(t0 + ms(4 * limit) - 1, limit), Due::Nothing);
+        QCOMPARE(c.due(t0 + ms(4 * limit), limit), Due::Block);
+
+        // A worker that works again before the limit is never nudged.
+        IdleClock busy;
+        busy.turnEnded(t0);
+        busy.clear();
+        QCOMPARE(busy.due(t0 + ms(limit), limit), Due::Nothing);
+        QVERIFY(!busy.nudged);
+
+        // idle_timeout = 0: off.
+        IdleClock off;
+        off.turnEnded(t0);
+        QCOMPARE(off.due(t0 + ms(100 * limit), idleTimeoutSeconds(QStringLiteral("0"))), Due::Nothing);
+        QCOMPARE(off.due(t0 + ms(100 * limit), idleTimeoutSeconds(QStringLiteral("off"))), Due::Nothing);
+
+        QCOMPARE(idleNudgeText(900),
+                 QStringLiteral("Your turn ended 15m ago without a report. If you're waiting on something (a background "
+                                "command, a build), check that it's still making progress, and stop anything stuck or "
+                                "looping. Then report with cortland-ctl report, or ask with cortland-ctl ask."));
+        QCOMPARE(spanText(3900), QStringLiteral("1h 5m"));
+        QCOMPARE(spanText(40), QStringLiteral("40s"));
+    }
+
     void limitAndDenialLines_fromTheScreen() {
         const QString limit = QStringLiteral("  ⎿  Working…\n\n  You've hit your limit · resets 3pm (Europe/London)\n\n> ");
         QCOMPARE(rateLimitLine(limit), QStringLiteral("You've hit your limit · resets 3pm (Europe/London)"));
@@ -1890,6 +1988,29 @@ private slots:
         QCOMPARE(statusOf(off, "qaaaa"), QStringLiteral("Waiting for the runner"));
         QCOMPARE(statusOf(off, "qbbbb"), QStringLiteral("Waits for Free to be accepted"));
         QCOMPARE(statusOf(off, "qcccc"), QStringLiteral("Blocked · at a prompt"));
+    }
+
+    // Background shells on a running item's line; an idle block's status.
+    void panelView_backgroundShellsAndIdle() {
+        const qint64 now = QDateTime::fromString(QStringLiteral("2026-12-09T12:10:00Z"), Qt::ISODate).toMSecsSinceEpoch();
+        const QJsonArray items{
+            QJsonObject{{"id", "qaaaa"}, {"title", "Two"}, {"state", "running"}, {"started", "2026-12-09T12:00:00Z"}, {"shells", 2}},
+            QJsonObject{{"id", "qbbbb"}, {"title", "One"}, {"state", "running"}, {"started", "2026-12-09T12:00:00Z"}, {"shells", 1}},
+            QJsonObject{{"id", "qcccc"}, {"title", "None"}, {"state", "running"}, {"started", "2026-12-09T12:00:00Z"}},
+            QJsonObject{{"id", "qdddd"}, {"title", "Idle"}, {"state", "blocked"}, {"blocked_kind", "idle"},
+                        {"reason", "idle without reporting in pane 4"}},
+        };
+        const QJsonObject v = panelView(items, {}, now, {}, true);
+        auto statusOf = [&](const QString& id) {
+            for (const QJsonValue& l : v["loose"].toArray())
+                if (l.toObject()["id"].toString() == id) return l.toObject()["status"].toString();
+            return QString();
+        };
+        QVERIFY2(statusOf("qaaaa").endsWith(QStringLiteral(" · waiting on 2 background shells")), qPrintable(statusOf("qaaaa")));
+        QVERIFY2(statusOf("qbbbb").endsWith(QStringLiteral(" · waiting on 1 background shell")), qPrintable(statusOf("qbbbb")));
+        QVERIFY(statusOf("qaaaa").startsWith(QStringLiteral("Running")));
+        QVERIFY(!statusOf("qcccc").contains(QStringLiteral("waiting")));
+        QCOMPARE(statusOf("qdddd"), QStringLiteral("Blocked · idle without reporting"));
     }
 
     // ---- Stack ready ----

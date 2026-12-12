@@ -146,6 +146,17 @@ public:
     // [queue] lead_timeout: how long a worker's question waits for the
     // stack's lead (the planning agent's pane) before it comes to you.
     QString queueLeadTimeout() const { return str("queue", "lead_timeout", QStringLiteral("10m")); }
+    // [queue] idle_timeout: how long a running item's worker may sit with its
+    // turn ended and no report before Cortland nudges it, once a run; idle
+    // that long again after the nudge, the item is blocked ("idle without
+    // reporting in pane N") and comes to you. Parsed like lead_timeout; "0"
+    // or "off" turns it off.
+    // A bare number is seconds (idle_timeout = 0 is off).
+    QString queueIdleTimeout() const { return span("queue", "idle_timeout", QStringLiteral("15m")); }
+    // [queue] timeout: the timeout of an item whose file sets no `timeout:`
+    // (its own wins): past it since it started, the worker is stopped and the
+    // item goes to review. Blocked items don't time out. "0" or "off": none.
+    QString queueTimeout() const { return span("queue", "timeout", QStringLiteral("3h")); }
     int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
     bool queueFollowupsReady() const {
         return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");
@@ -205,6 +216,9 @@ private:
     void watch();
     QString str(const char* section, const char* key, const QString& fallback) const;
     qreal num(const char* section, const char* key, qreal fallback) const;
+    // A duration as text ("15m"): a number is seconds ("0" when zero or
+    // less), false is "off", anything else unset gets `fallback`.
+    QString span(const char* section, const char* key, const QString& fallback) const;
     bool flag(const char* section, const char* key, bool fallback) const;
     QStringList stringList(const char* section, const char* key) const;
 

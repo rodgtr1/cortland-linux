@@ -6171,6 +6171,78 @@ private slots:
         QCOMPARE(r.taskFile(QStringLiteral("qnuda")).count(QStringLiteral("Your turn ended without a verdict.")), reminded);
     }
 
+    // A worker whose turn ends without a report, its footer saying two
+    // background shells still run (idle_timeout = 1s, on the 5s queue
+    // clock): the item's running line says so, the worker is nudged once,
+    // and idle as long again it's blocked and yours; working again unblocks
+    // it. With idle_timeout = 0 (a TOML number) nothing happens.
+    void queueIdleWorkerNudgedThenBlocked() {
+        for (const bool off : {false, true}) {
+            ReviewRig r;
+            if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+            wire(r.q.rig);
+            QVERIFY(r.ready(off ? "review = \"off\"\nidle_timeout = 0\n" : "review = \"off\"\nidle_timeout = \"1s\"\n"));
+            r.q.rig.write(QStringLiteral("worker.sh"),
+                          "d=$(dirname \"$0\")\n"
+                          "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                          "sleep 0.5\n"
+                          "echo '> '\necho '  2 shells still running'\n"
+                          "printf '\\033]666;vte.ext.cortland.agent=done\\033\\\\'\n"
+                          "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/worker-got\"; done\n");
+            const QString id = QStringLiteral("qidle");
+            r.add(id);
+            QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running && !r.item(id)->task.isEmpty(), 30000);
+            auto shells = [&] {
+                const QJsonArray items = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                                      {QStringLiteral("cwd"), r.q.root}})
+                                             .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+                for (const QJsonValue& v : items)
+                    if (v.toObject().value(QStringLiteral("id")).toString() == id)
+                        return v.toObject().value(QStringLiteral("shells")).toInt();
+                return -1;
+            };
+            QTRY_COMPARE_WITH_TIMEOUT(shells(), 2, 20000);
+            const QString nudge = QStringLiteral("without a report. If you're waiting on something");
+            if (off) {
+                QTest::qWait(12000);  // two turns of the queue clock
+                QCOMPARE(r.item(id)->state, queue::State::Running);
+                QVERIFY(!r.taskFile(id).contains(nudge));
+                continue;
+            }
+            // One nudge, logged to the task (and sent as mail, which this
+            // fake pane, not an agent once its turn is done, doesn't take).
+            QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(nudge), 15000);
+            QVERIFY(r.taskFile(id).contains(QStringLiteral("Your turn ended ")));
+            const qsizetype nudged = r.taskFile(id).count(nudge);
+            QCOMPARE(r.item(id)->state, queue::State::Running);
+            // Idle as long again: blocked, yours, as a prompt is.
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Blocked, 15000);
+            const QString pane = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                              {QStringLiteral("task"), r.item(id)->task}})
+                                     .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers"))
+                                     .toArray().first().toObject().value(QStringLiteral("pane_id")).toString();
+            QVERIFY(!pane.isEmpty());
+            QVERIFY2(r.item(id)->reason.startsWith(QStringLiteral("idle without reporting in pane ")),
+                     qPrintable(r.item(id)->reason));
+            QCOMPARE(queue::blockedKind(*r.item(id)), QStringLiteral("idle"));
+            QTRY_VERIFY_WITH_TIMEOUT(std::any_of(r.events.cbegin(), r.events.cend(), [&](const QJsonObject& e) {
+                const QJsonObject n = e.value(QStringLiteral("needs")).toObject();
+                return n.value(QStringLiteral("id")).toString() == id && n.value(QStringLiteral("kind")).toString() == QLatin1String("idle") &&
+                       n.value(QStringLiteral("pane")).toString() == pane;
+            }), 5000);
+            QCOMPARE(r.taskFile(id).count(nudge), nudged);  // only one nudge a run
+            QCOMPARE(shells(), 0);  // not running: no line
+            // Working again: running, with no clock.
+            r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")}, {QStringLiteral("pane_id"), pane},
+                         {QStringLiteral("status"), QStringLiteral("busy")}, {QStringLiteral("protocol_version"), 2}});
+            QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 5000);
+            QTest::qWait(6000);  // a turn of the queue clock: nothing new while it works
+            QCOMPARE(r.item(id)->state, queue::State::Running);
+            QCOMPARE(r.taskFile(id).count(nudge), nudged);
+        }
+    }
+
     // The worker reports again while a review's snapshot is still being
     // taken (sent back, then done before it finished): that snapshot is of
     // the round before, so another is taken before the reviewer starts.
@@ -7493,7 +7565,8 @@ private slots:
             it.state = queue::State::Running;
             it.task = task;
             it.workerId = workerId;
-            it.started = QStringLiteral("2026-01-02T03:04:05Z");
+            // Started before this cortlandd, well within [queue] timeout's 3h.
+            it.started = QDateTime::currentDateTimeUtc().addSecs(-60).toString(Qt::ISODate);
             queue::saveItem(q.qdir, it);
         };
         running(QStringLiteral("qlive"), t.id, w.id);

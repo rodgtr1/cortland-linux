@@ -18,7 +18,7 @@ Rectangle {
     readonly property string state_: it.state || ""
     // In review, and yours: not while the agent reviews it (until its verdict).
     readonly property bool deciding: state_ === "review" && !v.agentReviewing(it)
-    // What a blocked item waits on: question, prompt, limit or sandbox.
+    // What a blocked item waits on: question, prompt, limit, sandbox or idle.
     readonly property string blockedKind: state_ === "blocked" ? (d.blocked_kind || it.blocked_kind || "question") : ""
     // A path in a "sandbox denied: …" line, to offer to allow.
     function deniedPath() {
@@ -377,6 +377,7 @@ Rectangle {
                         text: drawer.blockedKind === "prompt" ? qsTr("The worker waits at a prompt in its pane")
                               : drawer.blockedKind === "limit" ? qsTr("The worker hit a usage limit")
                               : drawer.blockedKind === "sandbox" ? qsTr("The sandbox denied something")
+                              : drawer.blockedKind === "idle" ? qsTr("The worker went idle without reporting")
                               : drawer.it.lead_asked ? qsTr("The worker asks · asked the lead")
                                                      : qsTr("The worker asks")
                         color: drawer.v.cBlocked
@@ -415,7 +416,7 @@ Rectangle {
                         pixelSize: drawer.v.px(14)
                     }
                     Text {
-                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "limit"
+                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "limit" || drawer.blockedKind === "idle"
                         width: parent.width
                         text: drawer.it.reason || ""
                         color: drawer.v.cText
@@ -452,8 +453,19 @@ Rectangle {
                         color: drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
                     }
+                    // Idle: its turn ended twice without a report, once after
+                    // Cortland's reminder. Look in its pane, or message it.
+                    Text {
+                        visible: drawer.blockedKind === "idle"
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: qsTr("Its turn ended without a report, and again after a reminder. Look in its pane (a background command may be stuck), or tell it what to do; once it works again the item runs on.")
+                        color: drawer.v.cSub
+                        font.pixelSize: drawer.v.px(12)
+                    }
                     QueueButton {
-                        visible: drawer.blockedKind === "prompt"
+                        objectName: "queueGoToPane"
+                        visible: drawer.blockedKind === "prompt" || drawer.blockedKind === "idle"
                         qv: drawer.v
                         text: qsTr("Go to pane")
                         primary: true
@@ -506,6 +518,7 @@ Rectangle {
                         objectName: "queueAnswerLabel"
                         visible: drawer.blockedKind !== "prompt"
                         text: drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
+                              : drawer.blockedKind === "idle" ? qsTr("Or tell the worker")
                               : drawer.draftInBox
                                 ? qsTr("Drafted by %1: edit it, then send").arg(drawer.draftByName(drawer.draft.by))
                                 : qsTr("Your answer")
@@ -521,6 +534,7 @@ Rectangle {
                         implicitHeight: drawer.v.px(64)
                         radius: 8
                         placeholderText: drawer.blockedKind === "limit" ? qsTr("Go on where you left off.")
+                                         : drawer.blockedKind === "idle" ? qsTr("Stop what's stuck, then report.")
                                                                         : qsTr("Type the answer the worker gets…")
                     }
                     // Emptied: what you write next is yours, not the draft.
@@ -576,11 +590,12 @@ Rectangle {
                             objectName: "queueSendAnswer"
                             qv: drawer.v
                             text: qsTr("Send answer")
-                            primary: drawer.blockedKind !== "sandbox"
+                            primary: drawer.blockedKind !== "sandbox" && drawer.blockedKind !== "idle"
                             fill: drawer.v.cBlocked
                             onClicked: {
                                 const text = answer.text.trim()
-                                             || (drawer.blockedKind === "limit" ? answer.placeholderText : "")
+                                             || (drawer.blockedKind === "limit" || drawer.blockedKind === "idle"
+                                                 ? answer.placeholderText : "")
                                 if (!text) { answer.forceActiveFocus(); return }
                                 if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
                                 const id = drawer.it.id

@@ -448,6 +448,13 @@ private:
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
         QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
+        // Workers whose turn ended without a report, by worker id: their idle
+        // clock and whether they've been nudged ([queue] idle_timeout). In
+        // memory only: a restart starts each clock over at the next turn.
+        QHash<QString, queue::IdleClock> idle;
+        // Running items whose worker's turn ended with background shells
+        // still running (Claude Code's footer), by item: queue_list's "shells".
+        QHash<QString, int> shells;
     };
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -494,13 +501,21 @@ private:
     QString queueStackReadyBranch(const QString& root, const QString& stack);
     void queueStackReadyCheck(const QString& root, const QString& stack, const QString& branchBefore);
     // A worker's turn ended without a report: a usage limit pauses the
-    // runner, a sandbox denial blocks the item (never silent).
+    // runner, a sandbox denial blocks the item (never silent); else its idle
+    // clock starts, and the footer's background shells go on the item.
     void queueTurnEnded(const QString& root, queue::Item& item, const QString& paneId);
+    // The worker works again, reported, asked or exited: no idle clock and no
+    // background shells on its item (`workerId` and `itemId`).
+    void queueWorkerActive(const QString& root, const QString& workerId, const QString& itemId);
+    // idle_timeout passed for a running item's idle worker: the one nudge,
+    // or blocked on it. From queueCheckLimits.
+    void queueCheckIdle(const QString& root, queue::Item& item, qint64 nowMs);
     // Stops a running item's worker (its process; the pane stays to read)
     // and sends the item to review with `reason`: timeout and budget_usd.
     void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
-    // Every few seconds while items run: their timeouts, and workers whose
-    // session is gone without an exit (queueSweepGoneWorkers).
+    // Every few seconds while items run: their timeouts, idle workers
+    // (queueCheckIdle), and workers whose session is gone without an exit
+    // (queueSweepGoneWorkers).
     void queueCheckLimits();
     // A running item whose worker's pane or session is gone
     // without the worker reporting (a closed pane or tab, task close, a

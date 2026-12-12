@@ -519,14 +519,17 @@ QString elapsedText(const QString& isoStart, qint64 nowMs);
 // What a blocked item waits on, from the start of its reason: the runner's
 // "waiting on a prompt in pane N" (an approval or menu in the pane), a
 // "sandbox denied: …" (from the worker's question or its screen), a "usage
-// limit: …", or else a question from the worker. Empty unless blocked.
+// limit: …", "idle without reporting in pane N" (its turn ended twice
+// without a report, see IdleClock), or else a question from the worker.
+// Empty unless blocked.
 inline constexpr char kPromptReason[] = "waiting on a prompt";
 inline constexpr char kSandboxReason[] = "sandbox denied";
 inline constexpr char kLimitReason[] = "usage limit";
+inline constexpr char kIdleReason[] = "idle without reporting";
 // worktree_note when Accept left the worktree in place because it has
 // uncommitted or untracked changes (Stack ready warns about it).
 inline constexpr char kUncommittedNote[] = "left in place: it has uncommitted changes";
-QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "question" | ""
+QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "idle" | "question" | ""
 // A worker's question cut to the short reason the item file and the cards
 // keep: at most max characters, at a word, with an ellipsis when cut. The
 // whole question is in the task log; queue_show returns it as "question".
@@ -537,14 +540,52 @@ std::optional<qint64> durationSeconds(const QString& text);
 // budget_usd as a number ("10", "$7.50"); nullopt when unset or not positive.
 std::optional<double> budgetUsd(const Item& item);
 // Why a running item must stop now: past its timeout since `started`, or its
-// worker's cost at or over budget_usd. Empty when it may go on.
-QString timeoutReason(const Item& item, const QDateTime& now);
+// worker's cost at or over budget_usd. Empty when it may go on. An item
+// whose file sets no `timeout:` gets `defaultTimeout` ([queue] timeout;
+// empty, "0" or "off": none).
+QString timeoutReason(const Item& item, const QDateTime& now, const QString& defaultTimeout = {});
 QString overBudgetReason(const Item& item, double costUsd);
 // The line on a worker's screen saying it hit a usage or rate limit, or that
 // the sandbox denied something; empty when there's none. Read when its turn
 // ends without a report.
 QString rateLimitLine(const QString& screen);
 QString sandboxDenialLine(const QString& screen);
+// Claude Code's background shells on a worker's screen: the footer's "2
+// shells still running" (or "1 shell"), or "· 2 shells" in its status line.
+// 0 when none is shown. Read when its turn ends without a report.
+int backgroundShells(const QString& screen);
+
+// ---- A worker idle without reporting (docs/queue.md, "Limits") ----
+
+// [queue] idle_timeout in seconds ("15m", as lead_timeout); 0 when it's off
+// ("0", "off"). Anything else that isn't a duration means 15m.
+qint64 idleTimeoutSeconds(const QString& text);
+// One worker's idle clock. Its turn ended without a report (and nothing
+// else, a limit or a denial, took the item): the clock starts. Working
+// again, a report, a question or its exit clears it. Once it has been idle
+// idle_timeout it's nudged, once a run, and the clock starts over; idle that
+// long again after the nudge, the item is blocked. Kept by cortlandd in
+// memory: a restart starts every clock over at the worker's next turn.
+struct IdleClock {
+    qint64 sinceMs = 0;   // when it went idle; 0 while it works (or nothing's started it)
+    bool nudged = false;  // told once this run
+    enum class Due { Nothing, Nudge, Block };
+    void turnEnded(qint64 nowMs) { sinceMs = nowMs; }
+    void clear() { sinceMs = 0; }
+    // What's due at `nowMs` with idle_timeout `limitSecs` (0: off).
+    Due due(qint64 nowMs, qint64 limitSecs) const;
+    // The nudge went: one a run, and the clock starts over from it.
+    void nudgedAt(qint64 nowMs) {
+        nudged = true;
+        sinceMs = nowMs;
+    }
+};
+// "15m", "1h 5m", "40s": a short span for the nudge.
+QString spanText(qint64 secs);
+// What the worker is told once it's been idle `idleSecs`.
+QString idleNudgeText(qint64 idleSecs);
+// The blocked reason: "idle without reporting in pane <shortPane>".
+QString idleBlockedReason(const QString& shortPane);
 
 // ---- The lead (docs/queue.md, "The lead") ----
 

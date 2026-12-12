@@ -1185,7 +1185,12 @@ QString workerPart(const Item& it, const QString& evidence) {
                            "A bug outside your item that blocks you: ask. One that doesn't: add a fix item for the "
                            "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one "
                            "in the handoff> \"<what's wrong, where, how to tell it's fixed>\" (it waits as a "
-                           "draft), say so in your report, and carry on with your own item.");
+                           "draft), say so in your report, and carry on with your own item.\n"
+                           "Long or background commands: run them under timeout (timeout 10m <command>). Give any "
+                           "polling or wait loop a deadline, and make it print why it stopped. Before you report, "
+                           "stop every background process you started. Don't end your turn to wait on something you "
+                           "can't see making progress: a turn that ends without a report is noticed, you're "
+                           "reminded once, and then the item goes to the person.");
     if (!evidence.isEmpty())
         part += QStringLiteral("\nEvidence: save screenshots, recordings and other evidence of your work in %1 (not a "
                                "scratch folder, which is gone by review) and cite each in your report by that path. "
@@ -1768,7 +1773,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         const QString fixOf = str(o, "fix_of");
         if (st == QLatin1String("running")) {
             const QString e = elapsedText(str(o, "started"), nowMs);
-            return e.isEmpty() ? QStringLiteral("Running") : QStringLiteral("Running · %1").arg(e);
+            QString out = e.isEmpty() ? QStringLiteral("Running") : QStringLiteral("Running · %1").arg(e);
+            // Its turn ended with background shells still running (cortlandd's "shells").
+            if (const int n = o.value(QStringLiteral("shells")).toInt(); n > 0)
+                out += n == 1 ? QStringLiteral(" · waiting on 1 background shell")
+                              : QStringLiteral(" · waiting on %1 background shells").arg(n);
+            return out;
         }
         if (st == QLatin1String("checking")) return QStringLiteral("Checking");
         if (st == QLatin1String("review")) {
@@ -1789,6 +1799,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (kind == QLatin1String("prompt")) return QStringLiteral("Blocked · at a prompt");
             if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
             if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
+            if (kind == QLatin1String("idle")) return QStringLiteral("Blocked · idle without reporting");
             if (!str(o, "lead_asked").isEmpty()) return QStringLiteral("Blocked · asked the lead");
             return QStringLiteral("Blocked · asks you");
         }
@@ -2019,6 +2030,7 @@ QString blockedKind(const Item& it) {
     if (it.reason.startsWith(QLatin1String(kPromptReason))) return QStringLiteral("prompt");
     if (it.reason.startsWith(QLatin1String(kSandboxReason), Qt::CaseInsensitive)) return QStringLiteral("sandbox");
     if (it.reason.startsWith(QLatin1String(kLimitReason))) return QStringLiteral("limit");
+    if (it.reason.startsWith(QLatin1String(kIdleReason))) return QStringLiteral("idle");
     return QStringLiteral("question");
 }
 
@@ -2051,13 +2063,15 @@ std::optional<double> budgetUsd(const Item& it) {
     return v;
 }
 
-QString timeoutReason(const Item& it, const QDateTime& now) {
+QString timeoutReason(const Item& it, const QDateTime& now, const QString& defaultTimeout) {
     if (it.state != State::Running) return {};
-    const auto limit = durationSeconds(it.timeout);
+    // The item's own timeout: wins; none, [queue] timeout.
+    const QString timeout = (it.timeout.trimmed().isEmpty() ? defaultTimeout : it.timeout).trimmed();
+    const auto limit = durationSeconds(timeout);
     if (!limit) return {};
     const QDateTime started = QDateTime::fromString(it.started, Qt::ISODate);
     if (!started.isValid() || started.secsTo(now) < *limit) return {};
-    return QStringLiteral("timed out after %1: the worker was stopped").arg(it.timeout.trimmed());
+    return QStringLiteral("timed out after %1: the worker was stopped").arg(timeout);
 }
 
 QString overBudgetReason(const Item& it, double costUsd) {
@@ -2108,6 +2122,57 @@ QString sandboxDenialLine(const QString& screen) {
                        "^bwrap: )"),
         QRegularExpression::CaseInsensitiveOption);
     return lastMatchingLine(screen, re);
+}
+
+int backgroundShells(const QString& screen) {
+    // "2 shells still running", "1 shell still running", "· 2 shells", "1 background shell".
+    static const QRegularExpression re(QStringLiteral("(?:^|[^\\w])(\\d{1,3}) (?:background )?shells?\\b"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    const QStringList lines = screen.split(QLatin1Char('\n'));
+    for (auto it = lines.crbegin(); it != lines.crend(); ++it) {
+        const QString line = it->simplified();
+        if (line.isEmpty()) continue;
+        QRegularExpressionMatch last;
+        for (auto m = re.globalMatch(line); m.hasNext();) last = m.next();
+        if (last.hasMatch()) return last.captured(1).toInt();
+    }
+    return 0;
+}
+
+// ---- A worker idle without reporting ----
+
+qint64 idleTimeoutSeconds(const QString& text) {
+    const QString t = text.trimmed().toLower();
+    if (t == QLatin1String("0") || t == QLatin1String("off") || t == QLatin1String("none") ||
+        t == QLatin1String("false"))
+        return 0;
+    const auto parsed = durationSeconds(t);
+    return parsed && *parsed > 0 ? *parsed : 15 * 60;
+}
+
+IdleClock::Due IdleClock::due(qint64 nowMs, qint64 limitSecs) const {
+    if (limitSecs <= 0 || sinceMs <= 0 || nowMs - sinceMs < limitSecs * 1000) return Due::Nothing;
+    return nudged ? Due::Block : Due::Nudge;
+}
+
+QString spanText(qint64 secs) {
+    secs = qMax<qint64>(0, secs);
+    const qint64 h = secs / 3600, m = secs % 3600 / 60, s = secs % 60;
+    if (h > 0) return m > 0 ? QStringLiteral("%1h %2m").arg(h).arg(m) : QStringLiteral("%1h").arg(h);
+    if (m > 0) return QStringLiteral("%1m").arg(m);
+    return QStringLiteral("%1s").arg(s);
+}
+
+QString idleNudgeText(qint64 idleSecs) {
+    return QStringLiteral(
+               "Your turn ended %1 ago without a report. If you're waiting on something (a background command, a "
+               "build), check that it's still making progress, and stop anything stuck or looping. Then report with "
+               "cortland-ctl report, or ask with cortland-ctl ask.")
+        .arg(spanText(idleSecs));
+}
+
+QString idleBlockedReason(const QString& shortPane) {
+    return QStringLiteral("%1 in pane %2").arg(QLatin1String(kIdleReason), shortPane);
 }
 
 // ---- The lead ----
