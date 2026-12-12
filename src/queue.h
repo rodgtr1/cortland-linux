@@ -46,6 +46,9 @@ QString eventName(Event e);
 // How many automatic rounds a failed check gets before the item goes to
 // review marked failing.
 constexpr int kMaxAutoRounds = 1;
+// How many times a report with uncommitted changes goes back to the worker
+// before its checks run anyway (the leftover recorded on the item).
+constexpr int kMaxCommitRounds = 2;
 
 struct Transition {
     std::optional<State> state;  // unset: the event isn't allowed here
@@ -91,9 +94,16 @@ struct Item {
     QString checked;       // when the last checks finished
     QString checksDetail;  // one line per failed check, "name: exit 1"
     QString finished;      // when it was accepted or dropped
-    QString worktreeNote;  // why the worktree was left in place on accept
+    QString worktreeNote;  // why the worktree was left in place on accept (kUncommittedNote: dirty)
     QString reason;  // why it's blocked, stale, or in review without passing
     int autoRounds = 0;
+    // Reports sent back for uncommitted changes this run (commit_rounds), and
+    // the files still uncommitted when the checks ran anyway (uncommitted).
+    int commitRounds = 0;
+    QStringList uncommitted;
+    // Why that couldn't be looked at (commit_note): "couldn't check for
+    // uncommitted changes: <git's error>", the checks having run as before.
+    QString commitNote;
     QStringList fixes;
     QString fixOf;
     // Paths you allowed this item's sandbox to write (Allow for this item,
@@ -339,6 +349,10 @@ QString workerDoneWhen(const Item& item);
 
 // The failure sent back to the worker on its automatic round.
 QString failureMessage(const QString& checksDetail, const QString& outputTail);
+// What a report with uncommitted changes gets back instead of its checks.
+QString uncommittedMessage(const QStringList& files);
+// The uncommitted files in a line (the first few, then how many more).
+QString uncommittedList(const QStringList& files);
 
 // An item as queue_list / queue_show return it. `body` adds the spec.
 QJsonObject toJson(const Item& item, bool body = false);
@@ -441,7 +455,10 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
 // queue_list's stacks[].ready: {branch, base, dismissed, open_fixes,
 // phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
 // verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
-// from_review, open}]}. cortlandd adds what git and the folder know.
+// from_review, open}], uncommitted: [{id, label ("Phase 2 · title" or
+// "Fix · title")}]}: uncommitted lists each phase and fix whose worktree was
+// left on accept with changes never committed, so not on `branch`.
+// cortlandd adds what git and the folder know.
 QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items);
 // GitHub's page for opening a PR of `branch` onto `base`:
 // <repoUrl>/compare/<base>...<branch>?expand=1, each part URL-encoded but
@@ -506,6 +523,9 @@ QString elapsedText(const QString& isoStart, qint64 nowMs);
 inline constexpr char kPromptReason[] = "waiting on a prompt";
 inline constexpr char kSandboxReason[] = "sandbox denied";
 inline constexpr char kLimitReason[] = "usage limit";
+// worktree_note when Accept left the worktree in place because it has
+// uncommitted or untracked changes (Stack ready warns about it).
+inline constexpr char kUncommittedNote[] = "left in place: it has uncommitted changes";
 QString blockedKind(const Item& item);  // "prompt" | "sandbox" | "limit" | "question" | ""
 // A worker's question cut to the short reason the item file and the cards
 // keep: at most max characters, at a word, with an ellipsis when cut. The

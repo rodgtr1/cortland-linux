@@ -652,7 +652,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         if (isQueueLead(t->leadPane)) {
             result[QStringLiteral("delivered")] = true;
             result[QStringLiteral("note")] = ask ? QStringLiteral("Cortland's queue has your question; the answer arrives in your input")
-                                                 : QStringLiteral("Cortland's queue has your report and runs the checks");
+                                                 : QStringLiteral("Cortland's queue has your report: it runs the checks once your work is committed");
         }
         if (queued) {
             result[QStringLiteral("queued")] = true;

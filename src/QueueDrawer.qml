@@ -317,6 +317,15 @@ Rectangle {
                     label: qsTr("Fixes"); value: (drawer.it.fixes || []).join(", ")
                 }
                 Field {
+                    objectName: "queueDrawerUncommitted"
+                    visible: (drawer.it.uncommitted || []).length > 0 || !!drawer.it.commit_note
+                    label: qsTr("Leftover")
+                    value: (drawer.it.uncommitted || []).length > 0
+                           ? qsTr("uncommitted, so not on the branch: %1").arg(drawer.it.uncommitted.join(", "))
+                           : qsTr("Cortland %1").arg(drawer.it.commit_note)
+                    mono: false
+                }
+                Field {
                     visible: !!drawer.it.worktree_note
                     label: qsTr("Worktree"); value: drawer.it.worktree_note || ""; mono: false
                 }

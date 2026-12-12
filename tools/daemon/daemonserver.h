@@ -230,10 +230,11 @@ public:
     // take this long more; and how many a review's start has taken.
     void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
-    // As if a pane were opening root's queue tab (on), or had opened it (off).
-    void setQueueOpeningTabForTest(const QString& root, bool on) {
-        if (on) m_queues[root].openingTab = true;
-        else queueTabOpened(root, QString());
+    // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
+    // queue (on), or had opened it (off).
+    void setQueueOpeningTabForTest(const QString& root, const QString& tab, bool on) {
+        if (on) m_queues[root].openingTabs.insert(tab);
+        else queueTabOpened(root, tab, QString());
     }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     bool paneLiveForTest(const QString& paneId) const {
@@ -426,16 +427,18 @@ private:
     struct QueueRunner {
         QString root;
         bool on = false;
-        // A worker's pane is opening the "Queue · <repo>" tab; the next
-        // workers wait for it so they split beside it (tabWaiters).
-        bool openingTab = false;
-        QList<std::function<void()>> tabWaiters;
+        // Each stack (and each item in none) has a tab of its own, by
+        // queueTabKey. A worker's pane is opening that tab; the next panes
+        // for it wait so they split beside it (tabWaiters).
+        QSet<QString> openingTabs;
+        QHash<QString, QList<std::function<void()>>> tabWaiters;
         QString why;  // why nothing is starting, for queue_status
         QString paused;  // why the runner paused itself (a usage limit); you resume it
         bool ticking = false;
         bool tickAgain = false;
         QSet<QString> starting;  // items being started (worktree, task, pane)
         QSet<QString> checking;  // items whose checks are running
+        QSet<QString> committing;  // items whose report is being checked for uncommitted changes
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
@@ -443,6 +446,8 @@ private:
         QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+        QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
+        QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
     };
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -494,8 +499,21 @@ private:
     // Stops a running item's worker (its process; the pane stays to read)
     // and sends the item to review with `reason`: timeout and budget_usd.
     void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
-    // Every few seconds while items run: their timeouts.
+    // Every few seconds while items run: their timeouts, and workers whose
+    // session is gone without an exit (queueSweepGoneWorkers).
     void queueCheckLimits();
+    // A running item whose worker's pane or session is gone
+    // without the worker reporting (a closed pane or tab, task close, a
+    // cortlandd restart) goes to review with `why`, as an exit does. Its
+    // worktree is left as it is; uncommitted changes there are named in the
+    // reason.
+    void queueWorkerGone(const QString& root, const QString& id, const QString& why);
+    // The sweep: items in `root` whose worker this cortlandd saw live and is
+    // gone now, started before this cortlandd (a restart), or never seen
+    // within a minute of starting.
+    void queueSweepGoneWorkers(const QString& root);
+    // destroySession's hook: `paneId`'s session went without an exit event.
+    void queueWorkerSessionGone(const QString& paneId);
     // A worker's cost from its telemetry: budget_usd.
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;
@@ -508,13 +526,21 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
-    // The queue's tab was opened (its first pane `opened`, or none: it failed):
-    // once that pane is in a window, the panes waiting on it (tabWaiters) go on.
-    void queueTabOpened(const QString& root, const QString& opened);
-    static QString queueTabTitle(const QString& root);
-    // A live worker pane in root's "Queue · <repo>" tab to split the next
-    // worker from; empty when there's none (the next worker opens the tab).
-    QString queueTabPane(const QString& root) const;
+    // A worker's report: its uncommitted changes go back to it, else its checks run.
+    void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report);
+    // The queue tab `tab` was opened (its first pane `opened`, or none: it
+    // failed): once that pane is in a window, the panes waiting on it
+    // (tabWaiters) go on.
+    void queueTabOpened(const QString& root, const QString& tab, const QString& opened);
+    // Which queue tab an item's panes live in: its stack's ("s…"), else, for
+    // an item in no stack, that of the item its fix chain starts from ("q…").
+    // Two stacks, or a stack and a loose item, never share a tab.
+    static QString queueTabKey(const QString& root, const queue::Item& item);
+    // "Queue · <stack title>", or "Queue · <item title>" for a loose item.
+    static QString queueTabTitle(const QString& root, const QString& tab);
+    // A live worker pane in the queue tab `tab` to split the next pane from;
+    // empty when there's none (the next pane opens the tab).
+    QString queueTabPane(const QString& root, const QString& tab) const;
     // Ends an item's run: closes its pane, finishes its task, and removes the
     // worktree (`force`: even with changes; else only a clean one, noting why
     // not in the item). Saves the item.
@@ -728,6 +754,7 @@ private:
     int m_listenFd = -1;
     std::function<void()> m_afterCommitHook;
     bool m_handoffInProgress = false;
+    bool m_shuttingDown = false;  // close(): its sessions go, but their queue items wait for the next start
     bool m_takeoverNoOp = false;
     bool m_rejectWindowAttach = false;
     bool m_disableFsCapabilities = false;

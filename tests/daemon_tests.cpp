@@ -497,12 +497,22 @@ struct QueueTabRig {
         DaemonPty::killAllSessions(rig.sock);
         win.detach();
     }
-    void add(const QString& id) {
+    void add(const QString& id, const QString& stack = {}) {
         queue::Item it;
         it.id = id;
         it.title = QStringLiteral("item ") + id;
         it.state = queue::State::Ready;
+        it.stack = stack;
         queue::saveItem(qdir, it);
+    }
+    // A stack listing `items`, which add() puts in it.
+    void addStack(const QString& id, const QString& title, const QStringList& items) {
+        queue::Stack st;
+        st.id = id;
+        st.title = title;
+        st.items = items;
+        queue::createStack(qdir, st);
+        for (const QString& item : items) add(item, id);
     }
     QJsonObject start() {
         return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_start")}, {QStringLiteral("cwd"), root}});
@@ -516,7 +526,8 @@ struct QueueTabRig {
         return item ? item->task : QString();
     }
     QList<QJsonObject> splits() const { return window->requests(QStringLiteral("pane_split")); }
-    QString title() const { return QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName()); }
+    // The tab of an item in no stack (add()'s title is "item <id>").
+    static QString title(const QString& id) { return QStringLiteral("Queue · item %1").arg(id); }
 };
 
 
@@ -571,6 +582,13 @@ struct ReviewRig {
         queue::saveItem(q.qdir, it);
     }
     std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
+    // A fake worker's first lines: into its item's worktree (the only item),
+    // which it makes, as a window does when it opens the worker's pane.
+    static QByteArray inWorktree() {
+        return "d=$(dirname \"$0\")\nf=$(ls \"$d\"/repo/.cortland/queue/q*.md | head -1)\nwt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\ngit -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\ncd \"$wt\" || exit 1\n";
+    }
+    // The checks the queue ran (verify_run, which the window answers: pass).
+    int checksRun() const { return int(q.window->requests(QStringLiteral("verify_run")).size()); }
     QJsonObject show(const QString& id) {
         return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), id},
                           {QStringLiteral("cwd"), q.root}})
@@ -5297,6 +5315,7 @@ private slots:
         QVERIFY(r.value(QStringLiteral("exists")).toBool());
         QVERIFY(!r.value(QStringLiteral("merged")).toBool());
         QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        QCOMPARE(r.value(QStringLiteral("pushed")), QJsonValue(false));  // no origin at all yet
         QCOMPARE(r.value(QStringLiteral("behind")).toInt(), 0);
         QJsonArray phases = r.value(QStringLiteral("phases")).toArray();
         QCOMPARE(phases.size(), 2);
@@ -5338,9 +5357,13 @@ private slots:
         q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
         QJsonObject pr = ipc("queue_stack_pr", st.id);
         QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
-        QVERIFY2(pr.value(QStringLiteral("error")).toString().contains(QStringLiteral("push it first")),
-                 qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Push queue/qsrab-b first: git push -u origin queue/qsrab-b"));
+        // ready.pushed: git's own record of origin's branch (no network), so
+        // the card says "push it first" before anyone clicks Open PR.
+        QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(false));
         q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("queue/qsrab-b")});
+        QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(true));
         pr = ipc("queue_stack_pr", st.id);
         QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
         QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
@@ -5812,6 +5835,120 @@ private slots:
         QVERIFY(r.item(QStringLiteral("qrev6"))->reviewStarted.isEmpty());
     }
 
+    // A report with uncommitted changes goes back to the worker, still
+    // running, and its checks don't run; files git ignores don't count. Once
+    // it commits and reports again, the checks run.
+    void queueReportWithUncommittedGoesBack() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n*.log\n");
+        // In its worktree: an ignored file and a new one, not added; report;
+        // then commit it and report again.
+        r.q.rig.write(QStringLiteral("worker.sh"), r.inWorktree() +
+                      "echo scratch > build.log\nmkdir -p src\necho new > src/new.txt\n"
+                      "\"$CTL\" report 'round 1' >/dev/null 2>&1\n"
+                      "while [ ! -e \"$d/again\" ]; do sleep 0.1; done\n"
+                      "git add src/new.txt && git -c user.name=t -c user.email=t@t commit -qm new\n"
+                      "\"$CTL\" report 'round 2' >/dev/null 2>&1\nsleep 60\n");
+        r.add(QStringLiteral("qunca"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qunca"))->commitRounds == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qunca")).contains(QStringLiteral("\"kind\":\"uncommitted\"")), 5000);
+        const QString log = r.taskFile(QStringLiteral("qunca"));
+        QVERIFY2(log.contains(QStringLiteral("You left uncommitted changes: src/new.txt. Commit them, or delete them if "
+                                             "they're scratch, then report again with cortland-ctl report.")),
+                 qPrintable(log));
+        QVERIFY(!log.contains(QStringLiteral("build.log")));
+        QTest::qWait(1000);
+        queue::Item it = *r.item(QStringLiteral("qunca"));
+        QCOMPARE(it.state, queue::State::Running);
+        QVERIFY(it.checks.isEmpty());
+        QVERIFY(it.reported.isEmpty());
+        QCOMPARE(r.checksRun(), 0);
+        QCOMPARE(r.show(QStringLiteral("qunca")).value(QStringLiteral("commit_rounds")).toInt(), 1);
+
+        r.q.rig.write(QStringLiteral("again"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qunca"))->state == queue::State::Review, 30000);
+        it = *r.item(QStringLiteral("qunca"));
+        QCOMPARE(it.checks, QStringLiteral("pass"));
+        QCOMPARE(r.checksRun(), 1);
+        QVERIFY(it.uncommitted.isEmpty());
+        QCOMPARE(it.commitRounds, 1);
+        QVERIFY(!r.show(QStringLiteral("qunca")).contains(QStringLiteral("uncommitted")));
+        QVERIFY(it.commitNote.isEmpty());
+    }
+
+    // After two rounds sent back for uncommitted changes, the checks run
+    // anyway: the leftover is recorded on the item, for the drawer, and named
+    // in the reviewer's brief. Retry clears both.
+    void queueUncommittedAfterTheCapGoesToTheChecks() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        r.q.rig.write(QStringLiteral("worker.sh"), r.inWorktree() +
+                      "echo new > notes.txt\necho changed >> code.txt\n"
+                      "for n in 1 2 3; do\n  \"$CTL\" report \"round $n\" >/dev/null 2>&1\n"
+                      "  while [ ! -e \"$d/again-$n\" ]; do sleep 0.1; done\ndone\n");
+        r.add(QStringLiteral("quncb"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncb"))->commitRounds == 1, 30000);
+        r.q.rig.write(QStringLiteral("again-1"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncb"))->commitRounds == 2, 30000);
+        QTest::qWait(500);
+        QCOMPARE(r.item(QStringLiteral("quncb"))->state, queue::State::Running);
+        QCOMPARE(r.checksRun(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(r.taskFile(QStringLiteral("quncb")).count(QStringLiteral("\"kind\":\"uncommitted\"")), 2, 5000);
+
+        // The third report: the cap is reached, so the checks run.
+        r.q.rig.write(QStringLiteral("again-2"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.checksRun() == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncb"))->checks == QLatin1String("pass"), 30000);
+        queue::Item it = *r.item(QStringLiteral("quncb"));
+        QCOMPARE(it.commitRounds, 2);
+        QCOMPARE(it.uncommitted, (QStringList{QStringLiteral("code.txt"), QStringLiteral("notes.txt")}));
+        QTRY_COMPARE_WITH_TIMEOUT(r.taskFile(QStringLiteral("quncb")).count(QStringLiteral("\"kind\":\"uncommitted\"")), 2, 5000);
+        QCOMPARE(r.show(QStringLiteral("quncb")).value(QStringLiteral("uncommitted")).toArray(),
+                 (QJsonArray{QStringLiteral("code.txt"), QStringLiteral("notes.txt")}));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("brief-quncb.txt"))
+                                     .contains("The worker left uncommitted changes, which the checks saw but the "
+                                               "branch doesn't have: code.txt, notes.txt"),
+                                 30000);
+
+        // Retry: a fresh run, with its own rounds.
+        it = *r.item(QStringLiteral("quncb"));
+        it.state = queue::State::Review;
+        QVERIFY(queue::apply(it, queue::Event::Retry));
+        QCOMPARE(it.commitRounds, 0);
+        QVERIFY(it.uncommitted.isEmpty());
+    }
+
+    // A report whose worktree is gone (here: never made, as this test's
+    // window doesn't make one): the checks run as before, and why it
+    // couldn't be checked for uncommitted changes is on the item and in the
+    // reviewer's brief.
+    void queueReportWithNoWorktreeStillChecks() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        r.add(QStringLiteral("quncc"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.checksRun() == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncc"))->checks == QLatin1String("pass"), 30000);
+        const queue::Item it = *r.item(QStringLiteral("quncc"));
+        QCOMPARE(it.commitRounds, 0);
+        QVERIFY(it.uncommitted.isEmpty());
+        const QString note = QStringLiteral("couldn't check for uncommitted changes: its worktree %1 is gone").arg(it.worktree);
+        QCOMPARE(it.commitNote, note);
+        QCOMPARE(r.show(QStringLiteral("quncc")).value(QStringLiteral("commit_note")).toString(), note);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("brief-quncc.txt")).contains(("Cortland " + note).toUtf8()), 30000);
+    }
+
     // A reviewer that changes what it reviews (here: commits on the branch
     // and leaves a new file) doesn't get its verdict acted on, even with
     // review: accept: the item is yours, and says why.
@@ -6140,14 +6277,14 @@ private slots:
         QTest::qWait(500);  // the worker's own tab is open
         auto server = r.q.rig.daemon->server;
         const QString root = r.q.root;
-        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, true); }, Qt::BlockingQueuedConnection);
+        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, QStringLiteral("qtabw"), true); }, Qt::BlockingQueuedConnection);
         r.q.rig.write(QStringLiteral("go"), "");
         QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qtabw"))->state == queue::State::Review, 10000);
         QTest::qWait(1500);
         QCOMPARE(r.reviewerSplits().size(), 0);  // waiting on the tab
-        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, false); }, Qt::BlockingQueuedConnection);
+        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, QStringLiteral("qtabw"), false); }, Qt::BlockingQueuedConnection);
         QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 10000);
-        QCOMPARE(r.reviewerSplits().first().value(QStringLiteral("new_tab_title")).toString(), r.q.title());
+        QCOMPARE(r.reviewerSplits().first().value(QStringLiteral("new_tab_title")).toString(), r.q.title(QStringLiteral("qtabw")));
     }
 
     // An item a planning agent's pane adds (docs/queue.md, "Adding items"):
@@ -7270,6 +7407,108 @@ private slots:
         QVERIFY(queue::reviewing(*queue::loadItem(q.qdir, QStringLiteral("qreve"))));
     }
 
+    // A running item whose worker's pane closes without the worker
+    // reporting (you close its pane or tab, or `task close`): its session
+    // ends with no exit event, and the item goes to review, as an exit
+    // does, so Retry and Drop work. Uncommitted work stays in its worktree
+    // and the reason says so. While the worker is alive it's left alone.
+    void queueWorkerPaneClosedGoesToReview() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QString id = QStringLiteral("qgone");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Running, 15000);
+        QCOMPARE(q.window->byPane.size(), 1);
+        const QString pane = q.window->byPane.keys().first();
+        // Its worktree, with work not yet committed.
+        const queue::Item running = *queue::loadItem(q.qdir, id);
+        q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), running.worktree, running.branch});
+        QVERIFY(QFileInfo(running.worktree).isDir());
+        {
+            QFile f(QDir(running.worktree).filePath(QStringLiteral("half-done.txt")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("work\n");
+        }
+
+        // Alive: left alone across the queue clock's sweeps.
+        QTest::qWait(5500);
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Running);
+
+        // You close its pane: the window ends its session.
+        q.window->byPane.value(pane)->closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Review, 5000);
+        const queue::Item it = *queue::loadItem(q.qdir, id);
+        QVERIFY2(it.reason.startsWith(QStringLiteral("the worker's pane closed before it reported")), qPrintable(it.reason));
+        QVERIFY2(it.reason.contains(QStringLiteral("uncommitted changes are left in the worktree")), qPrintable(it.reason));
+        QVERIFY(QFileInfo::exists(QDir(running.worktree).filePath(QStringLiteral("half-done.txt"))));
+        // The task says so too.
+        const QJsonObject task = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                            {QStringLiteral("task"), it.task}})
+                                     .value(QStringLiteral("result")).toObject();
+        QCOMPARE(task.value(QStringLiteral("workers")).toArray().first().toObject().value(QStringLiteral("status")).toString(),
+                 QStringLiteral("closed"));
+        // Retry is open to it now.
+        const QJsonObject retried = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_retry")},
+                                               {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(retried.value(QStringLiteral("ok")).toBool(), qPrintable(retried.value(QStringLiteral("error")).toString()));
+    }
+
+    // After a restart (a fresh cortlandd, the item files on disk): a running
+    // item whose worker's session didn't survive goes to review at the
+    // first queue action; one whose worker's session is still here (a
+    // takeover's) stays running.
+    void queueWorkerGoneAtARestartGoesToReview() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        // A live worker, its task as a takeover hands it over.
+        const QString livePane = QStringLiteral("5c0ffee5-b73d-4274-a640-e9004d48c047");
+        DaemonPty worker;
+        worker.setWindowToken(q.win.windowToken());
+        worker.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), livePane}, {QStringLiteral("cwd"), q.rig.repo}});
+        QVERIFY2(worker.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                              q.rig.repo, {}, 80, 24, 0, 0),
+                 qPrintable(worker.lastError()));
+        taskboard::Task t;
+        t.id = QStringLiteral("tlive");
+        t.title = QStringLiteral("Queue qlive");
+        t.leadPane = QStringLiteral("queue:") + q.root;
+        t.queueItem = QStringLiteral("qlive");
+        t.file = q.rig.dir.filePath(QStringLiteral("tlive.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tlive.1");
+        w.role = QStringLiteral("qlive");
+        w.paneId = livePane;
+        w.status = QStringLiteral("working");
+        t.workers << w;
+        QMetaObject::invokeMethod(q.rig.daemon->server, [&] { q.rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        auto running = [&](const QString& id, const QString& task, const QString& workerId) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = queue::State::Running;
+            it.task = task;
+            it.workerId = workerId;
+            it.started = QStringLiteral("2026-01-02T03:04:05Z");
+            queue::saveItem(q.qdir, it);
+        };
+        running(QStringLiteral("qlive"), t.id, w.id);
+        running(QStringLiteral("qdead"), QStringLiteral("tdead"), QStringLiteral("tdead.1"));  // its task and pane are gone
+
+        QVERIFY(q.status().contains(QStringLiteral("running")));  // the first queue action
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qdead"))->state == queue::State::Review, 5000);
+        const queue::Item dead = *queue::loadItem(q.qdir, QStringLiteral("qdead"));
+        QCOMPARE(dead.reason, QStringLiteral("the worker's session is gone: Cortland restarted before it reported"));
+        // The live one, across a sweep of the queue clock.
+        QTest::qWait(5500);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlive"))->state, queue::State::Running);
+        DaemonPty::killAllSessions(q.rig.sock);
+    }
+
     // agy's folder trust (agytrust.h): the pure edit on the parsed settings.
     void agyTrustAddsOnlyBesideATrustedMainCheckout() {
         const QJsonObject base{{QStringLiteral("model"), QStringLiteral("Neon")},
@@ -7868,8 +8107,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(ledgerEntries().isEmpty(), 5000);
     }
 
-    // (a) The first worker opens the "Queue · <repo>" tab itself, as its only
-    // pane: no shell is opened for workers to split from.
+    // (a) The first worker opens its queue's tab ("Queue · <item title>" for
+    // an item in no stack) itself, as its only pane: no shell is opened for
+    // workers to split from.
     void queueFirstWorkerOpensTheTab() {
         QueueTabRig q;
         wire(q.rig);
@@ -7881,7 +8121,7 @@ private slots:
         QCOMPARE(q.splits().size(), 1);
         const QJsonObject split = q.splits().first();
         QVERIFY(!split.contains(QStringLiteral("pane_id")));
-        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), q.title());
+        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), q.title(QStringLiteral("qtabb")));
         QCOMPARE(QFileInfo(split.value(QStringLiteral("cwd")).toString()).canonicalFilePath(), q.root);
         QVERIFY(split.value(QStringLiteral("worktree")).toString().startsWith(QStringLiteral("queue/qtabb")));
         // Its pane is the task's worker, and queue_status names no other pane.
@@ -7889,23 +8129,49 @@ private slots:
         QVERIFY(!q.status().contains(QStringLiteral("anchor_pane")));
     }
 
-    // (b) A second worker splits beside the first, in its tab.
+    // (b) A second worker of the same stack splits beside the first, in the
+    // stack's tab.
     void queueNextWorkerSplitsBesideTheFirst() {
         QueueTabRig q;
         wire(q.rig);
         QVERIFY(q.ready("max_running = 2\n"));
-        q.add(QStringLiteral("qtabb"));
-        q.add(QStringLiteral("qtabc"));
+        q.addStack(QStringLiteral("stabs"), QStringLiteral("# Tab stack"), {QStringLiteral("qtabb"), QStringLiteral("qtabc")});
         QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty(),
                                  15000);
         const QList<QJsonObject> splits = q.splits();
         QCOMPARE(splits.size(), 2);
-        QVERIFY(splits.at(0).value(QStringLiteral("new_tab_title")).isString());
+        QCOMPARE(splits.at(0).value(QStringLiteral("new_tab_title")).toString(), QStringLiteral("Queue · Tab stack"));
         QVERIFY(!splits.at(1).contains(QStringLiteral("new_tab_title")));
         // Its sandbox is its own, not the first worker's.
         QCOMPARE(splits.at(1).value(QStringLiteral("inherit_sandbox")), QJsonValue(false));
         QVERIFY(q.window->byPane.contains(splits.at(1).value(QStringLiteral("pane_id")).toString()));
+    }
+
+    // (b2) Two queues never share a tab: a worker of another stack, and one
+    // of an item in no stack, each open a tab of their own while the first
+    // stack's worker is still running.
+    void queueEachQueueOpensItsOwnTab() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 3\n"));
+        q.addStack(QStringLiteral("stabs"), QStringLiteral("First stack"), {QStringLiteral("qtabb")});
+        q.addStack(QStringLiteral("stabt"), QStringLiteral("Second stack"), {QStringLiteral("qtabc")});
+        q.add(QStringLiteral("qtabd"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty() &&
+                                     !q.taskOf(QStringLiteral("qtabd")).isEmpty(),
+                                 15000);
+        const QList<QJsonObject> splits = q.splits();
+        QCOMPARE(splits.size(), 3);
+        QStringList titles;
+        for (const QJsonObject& split : splits) {
+            QVERIFY(!split.contains(QStringLiteral("split_from")) && !split.contains(QStringLiteral("pane_id")));
+            titles << split.value(QStringLiteral("new_tab_title")).toString();
+        }
+        titles.sort();
+        QCOMPARE(titles, (QStringList{QStringLiteral("Queue · First stack"), QStringLiteral("Queue · Second stack"),
+                                      q.title(QStringLiteral("qtabd"))}));
     }
 
     // (c) You close the queue's tab: the next worker opens a fresh one, and
@@ -7936,7 +8202,7 @@ private slots:
         const QList<QJsonObject> splits = q.splits();
         QCOMPARE(splits.size(), 2);
         QVERIFY(!splits.at(1).contains(QStringLiteral("pane_id")));
-        QCOMPARE(splits.at(1).value(QStringLiteral("new_tab_title")).toString(), q.title());
+        QCOMPARE(splits.at(1).value(QStringLiteral("new_tab_title")).toString(), q.title(QStringLiteral("qtabc")));
         const QJsonObject status = q.status();
         QVERIFY(!status.contains(QStringLiteral("anchor_pane")));
         QVERIFY(!QJsonDocument(status).toJson().contains(first.toUtf8()));

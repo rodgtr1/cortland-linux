@@ -7572,6 +7572,39 @@ private slots:
         QVERIFY(!shown("queueDrawerReviewBy"));
     }
 
+    // Files the worker left uncommitted when its checks ran anyway (after
+    // two rounds sent back), or why they couldn't be looked for, show in the
+    // drawer as Leftover; none, no line.
+    void queueDrawerShowsLeftoverFiles() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        FakeQueueModel::s_loose = {
+            QVariantMap{{"id", "qu1"}, {"title", "committed"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}},
+            QVariantMap{{"id", "qu2"}, {"title", "left some"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}, {"commit_rounds", 2},
+                        {"uncommitted", QVariantList{"notes.txt", "src/new.cpp"}}},
+            QVariantMap{{"id", "qu3"}, {"title", "no worktree"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"},
+                        {"commit_note", "couldn't check for uncommitted changes: its worktree /tmp/x is gone"}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        auto shown = [&](const char* name) { return h.find(name) && h.find(name)->isVisible(); };
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu1"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(!shown("queueDrawerUncommitted"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu2"));
+        QTRY_VERIFY(shown("queueDrawerUncommitted"));
+        QVERIFY(h.findText("uncommitted, so not on the branch: notes.txt, src/new.cpp"));
+        QVERIFY(h.findText("Leftover"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu3"));
+        QTRY_VERIFY(h.findText("Cortland couldn't check for uncommitted changes: its worktree /tmp/x is gone"));
+        QVERIFY(shown("queueDrawerUncommitted"));
+    }
+
     // An action's reply that comes once you've moved to another item acts
     // on the item it went for only: it doesn't close the other's drawer or
     // empty the other's text box.
@@ -8071,6 +8104,89 @@ private slots:
                          (QVariantMap{{"action", "queue_stack_dismiss"}, {"id", "sstak"}}));
             FakeQueueModel::s_requestOk = false;
         }
+    }
+
+    // Stack ready before the branch is on GitHub (ready.pushed false): a muted
+    // "Push the branch first" with Copy (the push command, then "Copied") in
+    // place of Open PR, not an error. Pushed: Open PR as before.
+    void queueStackReadyPushFirst() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+        FakeQueueModel::s_gh = true;
+        for (const bool pushed : {false, true}) {
+            const QVariantMap ready{{"branch", "queue/qb-grammar"}, {"base", "main"}, {"exists", true},
+                                    {"pushed", pushed}, {"phases", QVariantList{}}, {"fixes", QVariantList{}}};
+            FakeQueueModel::s_needs = {QVariantMap{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"},
+                                                   {"role", "stack_ready"}, {"kind", "Stack ready"},
+                                                   {"where", "one PR onto main"}, {"ready", ready}}};
+            QueueHarness h(1000);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            QCOMPARE(h.find("queueStackPush:sstak")->isVisible(), !pushed);
+            QCOMPARE(h.find("queueStackPr:sstak")->isVisible(), pushed);
+            QVERIFY(h.find("queueStackCopy:sstak")->isVisible());  // Copy branch either way
+            if (pushed) continue;
+            QQuickItem* line = h.find("queueStackPushText:sstak");
+            QCOMPARE(line->property("text").toString(), QString("Push the branch first"));
+            QCOMPARE(line->property("color").value<QColor>().rgba(), h.view->property("cSub").value<QColor>().rgba());
+            QQuickItem* copy = h.find("queueStackPushCopy:sstak");
+            QCOMPARE(copy->property("text").toString(), QString("Copy"));
+            h.tap(copy);
+            QTRY_COMPARE(h.desktop.copied, QStringList{"git push -u origin queue/qb-grammar"});
+            QCOMPARE(copy->property("text").toString(), QString("Copied"));
+            QVERIFY(!h.view->property("noticeIsError").toBool());
+            QVERIFY(FakeQueueModel::s_requests.isEmpty());  // nothing asked of cortlandd, no push
+        }
+    }
+
+    // Stack ready with items accepted while their worktrees had uncommitted
+    // changes (ready.uncommitted): a warning-coloured line for each, and a
+    // tap opens that item's drawer, found through the card's items (a
+    // finished stack has no track), with its Worktree line.
+    void queueStackReadyWarnsUncommitted() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); });
+        const QString note = "left in place: it has uncommitted changes";  // queue::kUncommittedNote
+        auto done = [&](const char* id, const char* title, const char* label) {
+            return QVariantMap{{"id", id}, {"title", title}, {"label", label}, {"state", "done"}, {"role", "done"},
+                               {"dot", "filled"}, {"status", "Done"}, {"where", "Parser"}, {"stack", "sstak"},
+                               {"worktree_note", note}};
+        };
+        const QVariantList phases{QVariantMap{{"id", "qu"}, {"label", "1 · tokens"}, {"accepted_by", "you"}},
+                                  QVariantMap{{"id", "qv"}, {"label", "2 · grammar"}, {"accepted_by", "agent"}}};
+        const QVariantList fixes{QVariantMap{{"id", "qw"}, {"title", "Cover the empty case"}, {"state", "done"},
+                                             {"fix_of", "qv"}, {"from_review", true}, {"open", false}}};
+        const QVariantList uncommitted{QVariantMap{{"id", "qv"}, {"label", "Phase 2 · grammar"}},
+                                       QVariantMap{{"id", "qw"}, {"label", "Fix · Cover the empty case"}}};
+        const QVariantMap ready{{"branch", "queue/qw-empty"}, {"base", "main"}, {"pushed", true}, {"phases", phases},
+                                {"fixes", fixes}, {"uncommitted", uncommitted}};
+        FakeQueueModel::s_needs = {QVariantMap{
+            {"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"}, {"role", "stack_ready"},
+            {"kind", "Stack ready"}, {"where", "one PR onto main"},
+            {"meta", "2 phases accepted · 1 fix · 2 with uncommitted changes"}, {"ready", ready},
+            {"items", QVariantList{done("qv", "Phase 2: grammar", "2 · grammar"),
+                                   done("qw", "Cover the empty case", "Cover the empty case")}}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* phase = h.find("queueStackUncommitted:qv");
+        QVERIFY(phase && phase->isVisible());
+        QCOMPARE(phase->property("text").toString(),
+                 QString("Phase 2 · grammar: uncommitted changes left in its worktree, not on this branch"));
+        QCOMPARE(phase->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
+        QCOMPARE(h.find("queueStackUncommitted:qw")->property("text").toString(),
+                 QString("Fix · Cover the empty case: uncommitted changes left in its worktree, not on this branch"));
+        QVERIFY(!h.find("queueStackUncommitted:qu"));
+        QVERIFY(h.findText("2 phases accepted · 1 fix · 2 with uncommitted changes"));
+        // Evidence for review: the card as drawn.
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(shot);
+
+        h.tap(phase);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("qv"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_VERIFY(h.findText(note));  // the drawer's Worktree line, once it's slid in
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-drawer.png"));
     }
 
     // The worker's evidence (queue_show's evidence): the drawer shows its

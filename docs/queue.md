@@ -303,7 +303,15 @@ Needs you:
   text, who accepted it (agent or you; recorded as `accepted_by` on the
   item), and how many evidence files it has;
 - **the fix items** added to the stack (by the reviewer's follow-ups, a
-  worker, or you) with their state.
+  worker, or you) with their state;
+- **anything left uncommitted:** a phase or fix accepted while its
+  worktree still had uncommitted or untracked changes keeps its worktree
+  (its drawer's Worktree line says why), and that work isn't on the branch.
+  The card lists each in the warning colour, "Phase 2 · parser: uncommitted
+  changes left in its worktree, not on this branch" (a fix: "Fix ·
+  <title>: …"); click it to open that item's drawer. The card's summary in
+  Needs you adds "1 with uncommitted changes". A worktree left for another
+  reason (git couldn't remove it) doesn't warn: its work is committed.
 
 **Fixes in line hold the card back; draft fixes don't.** The card appears
 once every phase is accepted and every fix you've marked ready (ready,
@@ -320,8 +328,13 @@ a changes pane (on the last item's worktree if it's still there, else a
 worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
 installed, opens the browser on the branch's open PR, or else on GitHub's
 compare page to open one (`…/compare/<base>...<branch>?expand=1`), where you
-write and create it. Cortland never pushes, creates a PR or merges: a branch
-that isn't on GitHub yet gets "push it first (git push -u origin <branch>)".
+write and create it. Cortland never pushes, creates a PR or merges. Until
+the branch is pushed (git has `origin/<branch>`: a local check, so it's as
+fresh as your last push or fetch), the card shows "Push the branch first"
+with **Copy** in place of Open PR, which copies `git push -u origin
+<branch>` for you to run; once you've pushed, Open PR is back. If GitHub
+doesn't have the branch after all (deleted there since), Open PR says "Push
+<branch> first: git push -u origin <branch>".
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
@@ -380,13 +393,14 @@ runs before, and the panel says where it went when it moves.
 
 ```
 draft ──ready──▶ ready ──(slot free, deps met)──▶ running
+running ──worker reports, uncommitted changes left──▶ running (file list sent back, max 2 rounds)
 running ──worker reports──▶ checking ──pass──▶ review (agent review, then you) ──accept──▶ done
                                     └─fail──▶ running (failure sent back, max 1 automatic round)
                                               └─fails again──▶ review (marked failing)
 review ──send back (your feedback)──▶ running
 review | blocked | stale ──retry──▶ ready (fresh worktree, spec possibly edited)
 running ──worker asks / stuck at a prompt──▶ blocked ──you answer──▶ running
-running ──worker exits / times out──▶ review (with reason)
+running ──worker exits / times out / its pane or session is gone──▶ review (with reason)
 running | checking | blocked | review ──dependency retried or dropped──▶ stale
 any ──drop──▶ dropped
 ```
@@ -399,6 +413,21 @@ any ──drop──▶ dropped
 - **No checks configured:** an item can't be marked ready unless its
   `done_when` is a sentence. In that case review shows the worker's report
   and no check result, and the panel notes that this repo has no checks.
+- **Uncommitted changes:** the checks run in the worker's worktree,
+  uncommitted files included, so a file the worker forgot to `git add`
+  would pass them and the review, and be missing from the branch. So a
+  report first runs `git status --porcelain=v1 -z --untracked-files=all` in
+  the worktree (files git ignores don't count). Anything left: the checks
+  don't run, the item stays `running`, and the worker gets "You left
+  uncommitted changes: <files>. Commit them, or delete them if they're
+  scratch, then report again with cortland-ctl report." (logged to the task
+  as `uncommitted`). At most 2 such rounds a run (`commit_rounds`, reset by
+  retry); after that the checks run anyway, and the leftover files are kept
+  on the item (`uncommitted`): the drawer shows them as Leftover and the
+  reviewer's brief names them. A report whose worktree is gone or isn't a
+  git checkout goes on to the checks as before, with "couldn't check for
+  uncommitted changes: <git's error>" on the item (`commit_note`), which the
+  drawer and the reviewer's brief show too.
 - **Send back count:** there's no limit when you're the one sending. The
   reviewer's own send backs stop at `max_review_rounds`, and the automatic
   round on failed checks is limited to one.
@@ -416,9 +445,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   Stopping starts nothing new; workers already at work carry on.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
   checking and blocked items. Capped by the 16-pane tab limit.
-- **Where workers live:** one tab per repo named `Queue · <repo>`, one pane
-  per item, and nothing else. The first worker's pane opens the tab, in the
-  background; later workers split beside a worker there. You can click in and
+- **Where workers live:** one tab per queue, one pane per item, and nothing
+  else: each stack has its own tab, `Queue · <stack title>`, and each item in
+  no stack its own, `Queue · <item title>` (its fixes join it there). Two
+  queues never share a tab, so a tab's badge is about one queue. The first
+  worker's pane opens the tab, in the background; later workers of the same
+  queue split beside a worker there. You can click in and
   watch any time. A worker's pane stays open through review so Send back
   reaches the same session. It closes on accept, drop or retry, and the tab
   closes with its last worker. If you close the tab, the next worker opens a
@@ -450,7 +482,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
 - **Cortland as lead:** the task's `leadPane` is the sentinel
   `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
   runner instead of into a pane:
-  - `report` → `checking`, then `verify_run` on the worker's pane (the same
+  - `report` → uncommitted changes in the worktree go back to the worker
+    (see States); else `checking`, then `verify_run` on the worker's pane (the same
     checks a window runs for task workers, forwarded to the window as
     today). Pass → `review`; fail → the failure goes back to the worker once
     and the item returns to `running`; failing again → `review` marked
@@ -461,6 +494,19 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     inbox moves to Needs input ("Asks you (queue)"), and a desktop
     notification goes out (with `[notifications] needs_input` on).
   - `exit` → `review` with the exit code as the reason.
+  - **No exit at all:** a pane closed in the window (or its tab), `task
+    close`, or a cortlandd that stopped ends the worker's session without an
+    exit event (the pty goes with its exit signal). A running item whose
+    worker's session is gone goes to `review` the same way (a blocked one
+    already takes Retry and Drop):
+    at once when its session ends ("the worker's pane closed before it
+    reported"), and on the queue clock's sweep otherwise: after a restart,
+    at the first queue action ("the worker's session is gone: Cortland
+    restarted before it reported"), or a worker whose pane never opened
+    within a minute of its start. The worktree is left as it is; when it
+    holds uncommitted changes the reason says so. Retry and Drop then work
+    as for any item in review. A worker that is alive is left alone, and a
+    pane closed by accept, retry or drop (its task finished) doesn't count.
   - `agent_state ready` (stuck at an approval prompt) → `blocked`, with
     "waiting on a prompt in pane N", until the agent works again. The drawer
     shows the pane's text and Go to pane instead of an answer box, which
@@ -481,7 +527,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   home where a sandbox can't follow) goes in as `GIT_AUTHOR_*` /
   `GIT_COMMITTER_*`, and the main checkout's task folder is mounted
   read-only so the brief's task file can be read. The brief says never to
-  invent an identity, and how to add a fix item (`queue add --fix-of`).
+  invent an identity, how to add a fix item (`queue add --fix-of`), and that
+  a report with uncommitted changes comes back to the worker.
   agy trusts folders by exact path (`trustedWorkspaces` in
   `~/.gemini/antigravity-cli/settings.json`; a trusted parent doesn't
   count), so each new worktree would stop an agy worker or reviewer at "is

@@ -144,6 +144,15 @@ int behind(const QString& root, const QString& branch, const QString& into) {
     return g.ok && ok ? n : -1;
 }
 
+// Whether git's own record of origin's copy of the branch exists: a local ref
+// check, no network call (so it's as fresh as the last push or fetch). False
+// with no origin remote, since then there's no such ref.
+bool pushed(const QString& root, const QString& branch) {
+    return !branch.isEmpty() &&
+           git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                      QStringLiteral("refs/remotes/origin/") + branch}).ok;
+}
+
 // The GitHub CLI, with no prompts, colour or update notices; not ok when
 // there's no gh.
 Git gh(const QString& dir, const QStringList& args) {
@@ -286,6 +295,41 @@ void appendAnswer(const QString& qdir, const QString& id, const QJsonObject& ent
     writeText(answersPath(qdir, id), QString::fromUtf8(QJsonDocument(all).toJson(QJsonDocument::Indented)));
 }
 
+// The worktree's changed and untracked files, as git status lists them
+// (files git ignores aren't). `ok` false: git status failed (no worktree, or
+// not a git checkout). git, so off the event loop only.
+struct WorktreeStatus {
+    bool ok = false;
+    QString error;
+    QList<std::pair<QString, QString>> entries;  // "XY" status → path
+    QStringList paths() const {
+        QStringList out;
+        for (const auto& e : entries) out << e.second;
+        return out;
+    }
+};
+WorktreeStatus worktreeStatus(const QString& worktree) {
+    WorktreeStatus s;
+    if (worktree.isEmpty() || !QFileInfo(worktree).isDir()) {
+        s.error = worktree.isEmpty() ? QStringLiteral("the item has no worktree")
+                                     : QStringLiteral("its worktree %1 is gone").arg(worktree);
+        return s;
+    }
+    const Git st = git(worktree, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
+                                  QStringLiteral("--untracked-files=all")});
+    s.ok = st.ok;
+    if (!st.ok) s.error = st.err.trimmed().isEmpty() ? QStringLiteral("git status failed") : st.err.trimmed();
+    const QStringList entries = st.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);
+    for (int i = 0; i < entries.size(); ++i) {
+        const QString& e = entries[i];
+        if (e.size() < 4) continue;
+        const QString xy = e.left(2);
+        if (xy.contains(QLatin1Char('R')) || xy.contains(QLatin1Char('C'))) ++i;  // its old path follows
+        s.entries.append({xy, e.mid(3)});
+    }
+    return s;
+}
+
 // Ask an agent (docs/queue.md, "Ask an agent"): the item's draft request,
 // reports/<id>.draft.json: {task, question_at (when the question it's for was
 // asked), pane (the one asked; empty while it opens), by ("lead", or the
@@ -332,15 +376,7 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
                                 .out.trimmed();
         if (sym != QLatin1String("refs/heads/") + branch || wtHead != s.head)
             s.files.insert(QStringLiteral("(HEAD)"), (sym.isEmpty() ? QStringLiteral("detached") : sym) + QLatin1Char(' ') + wtHead);
-        const Git st = git(worktree, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
-                                      QStringLiteral("--untracked-files=all")});
-        const QStringList entries = st.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);
-        for (int i = 0; i < entries.size(); ++i) {
-            const QString& e = entries[i];
-            if (e.size() < 4) continue;
-            const QString xy = e.left(2);
-            const QString path = e.mid(3);
-            if (xy.contains(QLatin1Char('R')) || xy.contains(QLatin1Char('C'))) ++i;  // its old path follows
+        for (const auto& [xy, path] : worktreeStatus(worktree).entries) {
             QFile f(QDir(worktree).filePath(path));
             QString hash = QStringLiteral("gone");
             if (f.open(QIODevice::ReadOnly)) {
@@ -360,8 +396,20 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
     return s;
 }
 
-// The checks' result in a line, for the reviewer's brief: which passed.
+// The checks' result in a line, for the reviewer's brief: which passed, and
+// what the worker left uncommitted (in the worktree the checks ran in, but
+// not on the branch).
+QString checksResult(const QString& qdir, const queue::Item& it);
 QString checksSummary(const QString& qdir, const queue::Item& it) {
+    QString out = checksResult(qdir, it);
+    if (!it.uncommitted.isEmpty())
+        out += QStringLiteral(". The worker left uncommitted changes, which the checks saw but the branch doesn't "
+                              "have: %1")
+                   .arg(queue::uncommittedList(it.uncommitted));
+    if (!it.commitNote.isEmpty()) out += QStringLiteral(". Cortland %1").arg(it.commitNote);
+    return out;
+}
+QString checksResult(const QString& qdir, const queue::Item& it) {
     if (it.checks == QLatin1String("none")) return QStringLiteral("this repository has no checks");
     QStringList names;
     const QJsonArray checks =
@@ -655,6 +703,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         const bool exists = branchExists(root, rd.branch);
                         ro[QStringLiteral("exists")] = exists;
                         ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
+                        ro[QStringLiteral("pushed")] = exists && pushed(root, rd.branch);
                         if (const int n = behind(root, rd.branch, def); n >= 0) {
                             ro[QStringLiteral("behind")] = n;
                             ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
@@ -851,9 +900,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                               QStringLiteral("refs/heads/") + branch});
                 if (!remote.ok || remote.out.trimmed().isEmpty())
                     return {{QStringLiteral("error"),
-                             QStringLiteral("%1 isn't on GitHub yet: push it first (git push -u origin %1), then Open PR "
-                                            "again. Cortland doesn't push it for you.")
-                                 .arg(branch)}};
+                             QStringLiteral("Push %1 first: git push -u origin %1").arg(branch)}};
                 const Git repo = gh(root, {QStringLiteral("repo"), QStringLiteral("view"), QStringLiteral("--json"),
                                            QStringLiteral("url")});
                 const QString url = queue::compareUrl(
@@ -1548,6 +1595,8 @@ void DaemonServer::queueWatch(const QString& root) {
 
 void DaemonServer::queueRecoverReviews(const QString& root) {
     const QString qdir = queue::queueDir(root);
+    // Workers whose session didn't outlive the last cortlandd: review.
+    queueSweepGoneWorkers(root);
     for (queue::Item& it : queue::loadItems(qdir)) {
         if (!queue::reviewing(it)) continue;
         // Its reviewer was still starting when Cortland stopped: start it now
@@ -1760,12 +1809,12 @@ void DaemonServer::queueTick(const QString& root) {
                     // id \x1f title \x1f branch \x1f report
                     packed << QStringList{d.id, d.title, d.branch, n.reports.value(i)}.join(QChar(0x1f));
                 }
-                // Workers open in a window's "Queue · <repo>" tab.
+                // Workers open in a window's tab for their queue.
                 if (!localWindowClient() && !activeWindowClient(true)) {
                     run.starting.remove(item.id);
                     run.why = QStringLiteral("No Cortland window is open: queue workers run in a window's \"%1\" "
                                              "tab, so nothing starts until one is")
-                                  .arg(queueTabTitle(root));
+                                  .arg(queueTabTitle(root, queueTabKey(root, item)));
                 } else {
                     queueStart(root, item, base, branch, packed);
                 }
@@ -1776,11 +1825,11 @@ void DaemonServer::queueTick(const QString& root) {
         });
 }
 
-void DaemonServer::queueTabOpened(const QString& root, const QString& opened) {
-    auto release = [this, root] {
+void DaemonServer::queueTabOpened(const QString& root, const QString& tab, const QString& opened) {
+    auto release = [this, root, tab] {
         QueueRunner& r = m_queues[root];
-        r.openingTab = false;
-        const auto waiters = std::exchange(r.tabWaiters, {});
+        r.openingTabs.remove(tab);
+        const auto waiters = r.tabWaiters.take(tab);
         for (const auto& w : waiters) w();
     };
     auto here = [this, opened] {
@@ -1802,25 +1851,59 @@ void DaemonServer::queueTabOpened(const QString& root, const QString& opened) {
     timer->start(150);
 }
 
-QString DaemonServer::queueTabTitle(const QString& root) {
-    return QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName());
+QString DaemonServer::queueTabKey(const QString& root, const queue::Item& item) {
+    if (!item.stack.isEmpty()) return item.stack;
+    // A loose item's fixes go in its tab: follow fix_of to where it starts
+    // (a fix of a stacked item is in that stack, above).
+    const QString qdir = queue::queueDir(root);
+    queue::Item at = item;
+    QSet<QString> seen{at.id};
+    while (!at.fixOf.isEmpty() && !seen.contains(at.fixOf)) {
+        const auto owner = queue::loadItem(qdir, at.fixOf);
+        if (!owner) break;
+        if (!owner->stack.isEmpty()) return owner->stack;
+        seen.insert(owner->id);
+        at = *owner;
+    }
+    return at.id;
 }
 
-QString DaemonServer::queueTabPane(const QString& root) const {
-    // The newest of the queue's worker panes still open in a window: they're
-    // all in its tab (the first opened it, the rest split from one there).
+QString DaemonServer::queueTabTitle(const QString& root, const QString& tab) {
+    const QString qdir = queue::queueDir(root);
+    QString name;
+    if (queue::isStackId(tab)) {
+        if (const auto stack = queue::loadStack(qdir, tab)) name = stack->title;
+    } else if (const auto item = queue::loadItem(qdir, tab)) {
+        name = item->title;
+    }
+    // A title may be a Markdown heading ("# Queue: …").
+    while (name.startsWith(QLatin1Char('#'))) name.remove(0, 1);
+    name = name.simplified();
+    if (name.isEmpty()) name = tab.isEmpty() ? QFileInfo(root).fileName() : tab;
+    return QStringLiteral("Queue · %1").arg(name).left(80);
+}
+
+QString DaemonServer::queueTabPane(const QString& root, const QString& tab) const {
+    // The newest of the tab's worker panes still open in a window: they're
+    // all in it (the first opened it, the rest split from one there). Only
+    // panes of this stack (or loose item): another queue's are in its own tab.
+    const QString qdir = queue::queueDir(root);
     QString best;
     QDateTime newest;
     for (const taskboard::Task& t : m_tasks) {
-        if (t.leadPane != kLeadPrefix + root) continue;
+        if (t.leadPane != kLeadPrefix + root || t.queueItem.isEmpty()) continue;
+        if (!best.isEmpty() && t.created <= newest) continue;
+        QString live;
         for (const taskboard::Worker& w : t.workers) {
             const DaemonSession* s = w.paneId.isEmpty() ? nullptr : findSessionByPaneId(w.paneId);
-            if (!s || s->exited || s->paneless || !windowForSession(s)) continue;
-            if (best.isEmpty() || t.created > newest) {
-                best = w.paneId;
-                newest = t.created;
-            }
+            if (s && !s->exited && !s->paneless && windowForSession(s)) live = w.paneId;
         }
+        if (live.isEmpty()) continue;
+        // Read its item only now: most of the queue's tasks are long done.
+        const auto item = queue::loadItem(qdir, t.queueItem);
+        if (!item || queueTabKey(root, *item) != tab) continue;
+        best = live;
+        newest = t.created;
     }
     return best;
 }
@@ -1853,9 +1936,10 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
     // opening a second tab.
     auto launch = std::make_shared<std::function<void(const Prepared&)>>();
     std::weak_ptr<std::function<void(const Prepared&)>> self = launch;
-    *launch = [this, root, item, base, branch, packedDeps, self](const Prepared& prepared) {
-            if (QueueRunner& r = m_queues[root]; r.openingTab) {
-                if (auto again = self.lock()) r.tabWaiters << [again, prepared] { (*again)(prepared); };
+    const QString tab = queueTabKey(root, item);
+    *launch = [this, root, item, base, branch, packedDeps, tab, self](const Prepared& prepared) {
+            if (QueueRunner& r = m_queues[root]; r.openingTabs.contains(tab)) {
+                if (auto again = self.lock()) r.tabWaiters[tab] << [again, prepared] { (*again)(prepared); };
                 return;
             }
             if (!prepared.trustLog.isEmpty()) qInfo("cortlandd: %s", qPrintable(prepared.trustLog));
@@ -1871,9 +1955,10 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                 }
             };
             if (!gitError.isEmpty()) return giveUp(gitError);
-            // Beside a worker in the queue's tab, else in a new one (none is
-            // open yet, or you closed it): that worker's pane is its first.
-            const QString splitFrom = queueTabPane(root);
+            // Beside a worker in its queue's tab (its stack's, or its own if
+            // it's in none), else in a new one (none is open yet, or you
+            // closed it): that worker's pane is its first.
+            const QString splitFrom = queueTabPane(root, tab);
             const bool opensTab = splitFrom.isEmpty();
             const QStringList argv = queue::workerArgv(item, m_config->queueWorker());
             if (argv.isEmpty()) return giveUp(QStringLiteral("no worker command (set worker: or [queue] worker)"));
@@ -1935,9 +2020,9 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                                QJsonArray::fromStringList(QStringList(item.sandboxAllow) << evidence)}};
             if (!prepared.identity.isEmpty()) spawn[QStringLiteral("env")] = QJsonArray::fromStringList(prepared.identity);
             if (opensTab) {
-                spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root);
+                spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root, tab);
                 spawn[QStringLiteral("cwd")] = root;
-                run.openingTab = true;
+                run.openingTabs.insert(tab);
             } else {
                 spawn[QStringLiteral("split_from")] = splitFrom;
             }
@@ -1945,7 +2030,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             // the (sandboxed) worker it's split beside.
             spawn[QStringLiteral("worktree_repo")] = root;
             auto* conn = new IpcConnection(
-                [this, root, item, base, branch, taskId, opensTab](const QJsonObject& resp) {
+                [this, root, item, base, branch, taskId, opensTab, tab](const QJsonObject& resp) {
                     QueueRunner& q = m_queues[root];
                     // The tab is open (or failed to): the workers waiting for
                     // it go on, beside this one once its session is here (the
@@ -1954,7 +2039,7 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
                         const QString opened = resp.value(QStringLiteral("result")).toObject()
                                                    .value(QStringLiteral("pane")).toObject()
                                                    .value(QStringLiteral("pane_id")).toString();
-                        queueTabOpened(root, opened);
+                        queueTabOpened(root, tab, opened);
                     }
                     const QString qdir = queue::queueDir(root);
                     q.starting.remove(item.id);
@@ -2079,7 +2164,7 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
                 });
                 if (!QFileInfo(path).isDir()) return QStringLiteral("already gone");
                 if (!force && worktree::isDirty(path))
-                    return QStringLiteral("left in place: it has uncommitted changes");
+                    return QString::fromLatin1(queue::kUncommittedNote);
                 const auto res = worktree::remove(branch, root, force);
                 return res.value ? QStringLiteral("removed (branch %1 kept)").arg(branch)
                                  : QStringLiteral("left in place: %1").arg(res.error);
@@ -2152,14 +2237,11 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     };
 
     if (type == QLatin1String("report")) {
-        if (item->state == queue::State::Blocked) queue::apply(*item, queue::Event::Answer);
+        if (item->state == queue::State::Blocked && queue::apply(*item, queue::Event::Answer))
+            queue::saveItem(qdir, *item);
         queueEndDraft(qdir, *item);  // no question waits now
-        if (!queue::apply(*item, queue::Event::Report)) return true;
-        item->reported = now();
-        ++m_queues[root].reports[item->id];  // a review's snapshot from before this is stale
-        writeText(queue::reportPath(qdir, item->id), lastLog(QStringLiteral("report")) + QLatin1Char('\n'));
-        queue::saveItem(qdir, *item);
-        queueRunChecks(root, item->id);
+        if (item->state != queue::State::Running) return true;
+        queueReportCommitted(root, item->id, item->task, lastLog(QStringLiteral("report")));
         return true;
     }
     if (type == QLatin1String("question")) {
@@ -2268,11 +2350,95 @@ void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const
     queueTick(root);
 }
 
+// --- A worker gone without a word ---------------------------------------------------
+//
+// A worker's exit comes from its pty. A pane closed in the window (or its
+// tab), `task close`, or a cortlandd that stopped ends the session without
+// one: destroySession drops the pty and its exit signal together. Without
+// this, the item stayed `running` for good, and Retry (review, blocked or
+// stale only) couldn't free it.
+
+void DaemonServer::queueWorkerSessionGone(const QString& paneId) {
+    const QString root = queueRootOf(m_parentOf.value(paneId));
+    if (root.isEmpty()) return;
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(paneId, &w);
+    // A finished task's panes close on purpose (accept, retry, drop).
+    if (!t || !w || t->done || w->role == QLatin1String("reviewer")) return;
+    const auto item = queue::loadItem(queue::queueDir(root), w->role);
+    if (!item || item->task != t->id || item->workerId != w->id) return;
+    queueWorkerGone(root, item->id, QStringLiteral("the worker's pane closed before it reported"));
+}
+
+void DaemonServer::queueSweepGoneWorkers(const QString& root) {
+    QueueRunner& run = m_queues[root];
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    for (const queue::Item& it : queue::loadItems(queue::queueDir(root))) {
+        // Only running: a blocked item waits on you, and Retry and Drop already work there.
+        if (it.state != queue::State::Running) {
+            run.workerSeen.remove(it.id);
+            continue;
+        }
+        if (run.starting.contains(it.id) || run.workerGoing.contains(it.id)) continue;
+        if (!queueWorkerPane(it).isEmpty()) {
+            run.workerSeen.insert(it.id);
+            continue;
+        }
+        const QDateTime started = QDateTime::fromString(it.started, Qt::ISODate);
+        const qint64 startedMs = started.isValid() ? started.toMSecsSinceEpoch() : 0;
+        // `started` is to the second: one in this cortlandd's first second isn't from before it.
+        if (startedMs + 1000 <= m_queueSinceMs)
+            queueWorkerGone(root, it.id, QStringLiteral("the worker's session is gone: Cortland restarted before it reported"));
+        else if (run.workerSeen.contains(it.id))
+            queueWorkerGone(root, it.id, QStringLiteral("the worker's pane closed before it reported"));
+        else if (nowMs - startedMs > 60000)  // the window opens its pane a moment after the spawn
+            queueWorkerGone(root, it.id, QStringLiteral("the worker's pane never opened"));
+    }
+}
+
+void DaemonServer::queueWorkerGone(const QString& root, const QString& id, const QString& why) {
+    QueueRunner& run = m_queues[root];
+    if (run.workerGoing.contains(id)) return;
+    const QString qdir = queue::queueDir(root);
+    const auto item = queue::loadItem(qdir, id);
+    if (!item || item->state != queue::State::Running) return;
+    run.workerGoing.insert(id);
+    // Its worktree stays as it is; whether it holds uncommitted work goes in the reason.
+    const QString path = item->worktree;
+    inBackground(
+        this, [path] { return !path.isEmpty() && QFileInfo(path).isDir() && worktree::isDirty(path); },
+        [this, root, id, why](bool dirty) {
+            QueueRunner& q = m_queues[root];
+            q.workerGoing.remove(id);
+            q.workerSeen.remove(id);
+            const QString qdir = queue::queueDir(root);
+            auto it = queue::loadItem(qdir, id);
+            if (!it || it->state != queue::State::Running) return;
+            if (!queueWorkerPane(*it).isEmpty()) return;  // back meanwhile (a takeover's session)
+            const QString reason =
+                dirty ? why + QStringLiteral("; its uncommitted changes are left in the worktree") : why;
+            if (!queue::apply(*it, queue::Event::Exit, nullptr, reason)) return;
+            queue::saveItem(qdir, *it);
+            if (m_tasks.contains(it->task)) {
+                taskboard::Task& t = m_tasks[it->task];
+                if (taskboard::Worker* w = t.worker(it->workerId)) {
+                    if (!w->status.startsWith(QLatin1String("accepted")) && !w->status.startsWith(QLatin1String("exited")) &&
+                        w->status != QLatin1String("ended"))
+                        w->status = QStringLiteral("closed");
+                    logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("exit"),
+                              QStringLiteral("Gone: %1. %2 is in review.").arg(reason, id));
+                }
+            }
+            queueTick(root);
+        });
+}
+
 void DaemonServer::queueCheckLimits() {
     const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
     bool anyRunning = false;
     for (auto r = m_queues.begin(); r != m_queues.end(); ++r) {
         const QString root = r.key();
+        queueSweepGoneWorkers(root);
         for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
@@ -2304,6 +2470,57 @@ void DaemonServer::queueWorkerCost(const QString& paneId, double costUsd) {
 }
 
 // --- Checks -------------------------------------------------------------------------
+
+// A worker reported: first, is its work committed? The checks run in its
+// worktree, uncommitted files included, so a file it forgot to add would pass
+// them and be missing from the branch. Anything left (files git ignores
+// don't count) goes back to the worker, still running, up to
+// kMaxCommitRounds times a run; after that the checks run anyway and the
+// leftover is recorded on the item (uncommitted) for the review and you.
+void DaemonServer::queueReportCommitted(const QString& root, const QString& id, const QString& task,
+                                        const QString& report) {
+    QueueRunner& run = m_queues[root];
+    if (run.committing.contains(id)) return;  // a report's being looked at already
+    const auto item = queue::loadItem(queue::queueDir(root), id);
+    if (!item) return;
+    run.committing.insert(id);
+    inBackground(
+        this, [worktree = item->worktree] { return worktreeStatus(worktree); },
+        [this, root, id, task, report](const WorktreeStatus& st) {
+            QueueRunner& q = m_queues[root];
+            q.committing.remove(id);
+            const QString qdir = queue::queueDir(root);
+            auto it = queue::loadItem(qdir, id);
+            // Retried, stopped or timed out meanwhile: this report is over.
+            if (!it || it->task != task || it->state != queue::State::Running) return;
+            const QStringList files = st.paths();
+            if (st.ok && !files.isEmpty() && it->commitRounds < queue::kMaxCommitRounds && m_tasks.contains(task)) {
+                taskboard::Task& t = m_tasks[task];
+                if (taskboard::Worker* w = t.worker(it->workerId)) {
+                    ++it->commitRounds;
+                    queue::saveItem(qdir, *it);
+                    const QString text = queue::uncommittedMessage(files);
+                    w->status = QStringLiteral("working");
+                    deliverMail(w->paneId, agentmail::wrap(QStringLiteral("Cortland"), text,
+                                                           {{QStringLiteral("task"), t.id},
+                                                            {QStringLiteral("kind"), QStringLiteral("uncommitted")}}));
+                    logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("uncommitted"), text);
+                    queueChanged(root);
+                    return;
+                }
+            }
+            // Couldn't look (its worktree gone, or not a git checkout): the
+            // checks run as before, and the review and you see why.
+            it->uncommitted = st.ok ? files : QStringList();
+            it->commitNote = st.ok ? QString() : QStringLiteral("couldn't check for uncommitted changes: %1").arg(st.error);
+            if (!queue::apply(*it, queue::Event::Report)) return;
+            it->reported = now();
+            ++q.reports[id];  // a review's snapshot from before this is stale
+            writeText(queue::reportPath(qdir, id), report + QLatin1Char('\n'));
+            queue::saveItem(qdir, *it);
+            queueRunChecks(root, id);
+        });
+}
 
 void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);
@@ -2551,12 +2768,13 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     QString splitFrom;
     if (const DaemonSession* s = findSessionByPaneId(worker->paneId); s && !s->exited && !s->paneless && windowForSession(s))
         splitFrom = worker->paneId;
-    if (splitFrom.isEmpty()) splitFrom = queueTabPane(root);
+    const QString tab = queueTabKey(root, *it);
+    if (splitFrom.isEmpty()) splitFrom = queueTabPane(root, tab);
     QueueRunner& run = m_queues[root];
-    if (splitFrom.isEmpty() && run.openingTab) {
+    if (splitFrom.isEmpty() && run.openingTabs.contains(tab)) {
         // Only for this review's start: not once it's stopped and another
         // round's is pending (that one queues its own head and tree).
-        run.tabWaiters << [this, root, id, head, tree, pending = it->reviewPending] {
+        run.tabWaiters[tab] << [this, root, id, head, tree, pending = it->reviewPending] {
             const auto cur = queue::loadItem(queue::queueDir(root), id);
             if (!cur || cur->reviewPending != pending) return;
             queueSpawnReviewer(root, id, head, tree);
@@ -2564,7 +2782,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
         return;
     }
     const bool opensTab = splitFrom.isEmpty();
-    if (opensTab) run.openingTab = true;
+    if (opensTab) run.openingTabs.insert(tab);
     QString evidence = queue::evidenceDir(qdir, id);
     if (!QDir().mkpath(evidence) || QFileInfo(evidence).isSymLink()) evidence.clear();
 
@@ -2602,7 +2820,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                        evidence.isEmpty() ? QJsonArray{taskboard::tasksDir(root, root)}
                                           : QJsonArray{taskboard::tasksDir(root, root), evidence}}};
     if (splitFrom.isEmpty()) {
-        spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root);
+        spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root, tab);
         spawn[QStringLiteral("cwd")] = root;
     } else {
         spawn[QStringLiteral("split_from")] = splitFrom;
@@ -2612,10 +2830,10 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     spawn[QStringLiteral("worktree_repo")] = root;
     const QString taskId = t.id, started = it->reviewStarted;
     auto* conn = new IpcConnection(
-        [this, root, id, taskId, opensTab, started](const QJsonObject& resp) {
+        [this, root, id, taskId, opensTab, started, tab](const QJsonObject& resp) {
             const QJsonObject pane =
                 resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
-            if (opensTab) queueTabOpened(root, pane.value(QStringLiteral("pane_id")).toString());
+            if (opensTab) queueTabOpened(root, tab, pane.value(QStringLiteral("pane_id")).toString());
             const QString qdir = queue::queueDir(root);
             auto fresh = queue::loadItem(qdir, id);
             if (!fresh || fresh->task != taskId || !queue::reviewerStarted(*fresh) || fresh->reviewStarted != started) {

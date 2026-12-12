@@ -123,7 +123,11 @@ Rectangle {
                 for (const f of (st.fixes || [])) if (f.id === id) return f
             }
         for (const l of loose) if (l.id === id) return l
-        for (const n of needs) if (n.id === id) return n
+        for (const n of needs) {
+            if (n.id === id) return n
+            // A Stack ready card's items left with uncommitted changes.
+            for (const u of (n.items || [])) if (u.id === id) return u
+        }
         return null
     }
     function select(id) {
@@ -198,6 +202,13 @@ Rectangle {
     function copyBranch(branch) {
         desktop.copyText(branch)
         say(qsTr("Copied %1").arg(branch), false)
+    }
+    // Not on GitHub yet (cortlandd's ready.pushed): the command to push it,
+    // for the person to run; Cortland never pushes.
+    function pushCommand(branch) { return "git push -u origin " + branch }
+    function copyPush(branch) {
+        desktop.copyText(pushCommand(branch))
+        say(qsTr("Copied %1").arg(pushCommand(branch)), false)
     }
     function openStackDiff(stack) {
         act("queue_stack_diff", stack, {}, (res) => openDiff(res.worktree, res.base || qm.defaultBranch))
@@ -1189,6 +1200,30 @@ Rectangle {
                                             font.pixelSize: view.px(12)
                                         }
                                     }
+                                    // Accepted with uncommitted changes, left in its
+                                    // worktree: that work isn't on the branch. A tap
+                                    // opens the item's drawer (its Worktree line).
+                                    Repeater {
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.uncommitted || []) : []
+                                        delegate: Item {
+                                            id: leftLine
+                                            required property var modelData
+                                            width: parent.width
+                                            height: leftText.implicitHeight
+                                            Text {
+                                                id: leftText
+                                                objectName: "queueStackUncommitted:" + leftLine.modelData.id
+                                                width: parent.width
+                                                text: qsTr("%1: uncommitted changes left in its worktree, not on this branch")
+                                                      .arg(leftLine.modelData.label)
+                                                color: view.cBlocked
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: view.px(12)
+                                            }
+                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                            Tap { onTapped: view.select(leftLine.modelData.id) }
+                                        }
+                                    }
                                 }
                                 Flow {
                                     width: parent.width
@@ -1208,10 +1243,34 @@ Rectangle {
                                         text: qsTr("Open diff"); size: 32
                                         onClicked: view.openStackDiff(card.n.id)
                                     }
+                                    // Not pushed yet: say so calmly, with the command to
+                                    // copy, in place of an Open PR that would fail.
+                                    Row {
+                                        objectName: "queueStackPush:" + card.n.id
+                                        visible: card.n.role === "stack_ready" && !!card.n.ready && card.n.ready.pushed === false
+                                        spacing: view.px(8)
+                                        Text {
+                                            objectName: "queueStackPushText:" + card.n.id
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: qsTr("Push the branch first")
+                                            color: view.cSub
+                                            font.pixelSize: view.px(12)
+                                        }
+                                        QueueButton {
+                                            id: pushCopy
+                                            objectName: "queueStackPushCopy:" + card.n.id
+                                            qv: view
+                                            property bool copied: false
+                                            text: copied ? qsTr("Copied") : qsTr("Copy"); size: 32
+                                            onClicked: { view.copyPush(card.n.ready.branch); copied = true; copiedTimer.restart() }
+                                            Timer { id: copiedTimer; interval: 2000; onTriggered: pushCopy.copied = false }
+                                        }
+                                    }
                                     QueueButton {
                                         objectName: "queueStackPr:" + card.n.id
                                         qv: view
                                         visible: card.n.role === "stack_ready" && !!view.status.gh
+                                             && !(card.n.ready && card.n.ready.pushed === false)
                                         text: qsTr("Open PR"); primary: true; size: 32
                                         onClicked: view.openStackPr(card.n.id)
                                     }
