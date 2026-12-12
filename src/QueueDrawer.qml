@@ -16,8 +16,12 @@ Rectangle {
     readonly property var it: v.sel || ({})
     readonly property var d: v.detail || ({})
     readonly property string state_: it.state || ""
+    // Opened from Past runs: read only, its record and nothing that changes it.
+    readonly property bool readOnly: v.pastSelected
+    // The PR: its stack's (or its own, a loose item's).
+    readonly property string prUrl: readOnly ? v.pastPrOf(it.id) : (it.pr_url || it.pr || "")
     // In review, and yours: not while the agent reviews it (until its verdict).
-    readonly property bool deciding: state_ === "review" && !v.agentReviewing(it)
+    readonly property bool deciding: !readOnly && state_ === "review" && !v.agentReviewing(it)
     // What a blocked item waits on: question, prompt, limit, sandbox or idle.
     readonly property string blockedKind: state_ === "blocked" ? (d.blocked_kind || it.blocked_kind || "question") : ""
     // A path in a "sandbox denied: …" line, to offer to allow.
@@ -314,7 +318,7 @@ Rectangle {
                 }
                 Field {
                     visible: (drawer.it.fixes || []).length > 0
-                    label: qsTr("Fixes"); value: (drawer.it.fixes || []).join(", ")
+                    label: qsTr("Fixes"); value: (drawer.it.fixes || []).map(f => f.id || f).join(", ")
                 }
                 Field {
                     objectName: "queueDrawerUncommitted"
@@ -329,13 +333,38 @@ Rectangle {
                     visible: !!drawer.it.worktree_note
                     label: qsTr("Worktree"); value: drawer.it.worktree_note || ""; mono: false
                 }
+                Field {
+                    objectName: "queueDrawerFinished"
+                    visible: drawer.readOnly && !!drawer.it.finished
+                    label: drawer.state_ === "dropped" ? qsTr("Dropped") : qsTr("Accepted")
+                    value: drawer.v.dayText(drawer.it.finished)
+                           + (drawer.it.accepted_by === "agent" ? " · " + qsTr("by agent")
+                              : drawer.it.accepted_by === "you" ? " · " + qsTr("by you") : "")
+                    mono: false
+                }
+                Field {
+                    objectName: "queueDrawerPr"
+                    visible: drawer.prUrl.length > 0
+                    label: qsTr("PR"); value: drawer.prUrl
+                }
+            }
+
+            // A past run's record: nothing here changes it.
+            Text {
+                objectName: "queueDrawerReadOnly"
+                visible: drawer.readOnly
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: qsTr("Past run: read only. Its branch and worktree are left as they were.")
+                color: drawer.v.cSub
+                font.pixelSize: drawer.v.px(12)
             }
 
             // Ready while the runner is paused: it won't start until it runs.
             // (Here too, since in the sidebar the drawer covers the header.)
             Row {
                 objectName: "queueDrawerStart"
-                visible: drawer.state_ === "ready" && !drawer.v.runnerOn
+                visible: !drawer.readOnly && drawer.state_ === "ready" && !drawer.v.runnerOn
                 width: parent.width
                 spacing: drawer.v.px(10)
                 Text {
@@ -942,7 +971,7 @@ Rectangle {
                         onClicked: drawer.v.accept(drawer.it.id) }
                     QueueButton { objectName: "queueDrawerAcceptNext"; qv: drawer.v; text: qsTr("Accept & start next")
                         readonly property var next: drawer.deciding ? drawer.v.nextDraftAfter(drawer.it.id) : null
-                        shown: next !== null
+                        shown: next !== null && !drawer.readOnly
                         onClicked: drawer.v.acceptAndStartNext(drawer.it.id)
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
@@ -953,20 +982,20 @@ Rectangle {
                     // While the agent reviews: the escape, behind a menu, as
                     // deciding early races its verdict unless it's stopped first.
                     QueueButton { id: reviewMore; objectName: "queueDrawerReviewMore"; qv: drawer.v; text: "\u22ef"
-                        shown: drawer.state_ === "review" && !drawer.deciding
+                        shown: !drawer.readOnly && drawer.state_ === "review" && !drawer.deciding
                         onClicked: reviewMenu.popup(reviewMore, 0, reviewMore.height)
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
                         ToolTip.text: qsTr("The agent is reviewing it: its verdict comes first") }
-                    QueueButton { qv: drawer.v; shown: drawer.state_ === "review" || drawer.state_ === "done"; text: qsTr("Add fix")
+                    QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "done"); text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }
                     // draft and ready
-                    QueueButton { qv: drawer.v; shown: drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
+                    QueueButton { qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "draft"; text: qsTr("Mark ready"); primary: true
                         onClicked: drawer.v.markReady(drawer.it.id) }
-                    QueueButton { qv: drawer.v; shown: drawer.state_ === "draft" || drawer.state_ === "ready"; text: qsTr("Edit spec")
+                    QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "draft" || drawer.state_ === "ready"); text: qsTr("Edit spec")
                         onClicked: drawer.v.openFile(drawer.it.file) }
                     // stale
-                    QueueButton { qv: drawer.v; shown: drawer.state_ === "stale"; text: qsTr("Retry"); primary: true
+                    QueueButton { qv: drawer.v; shown: !drawer.readOnly && drawer.state_ === "stale"; text: qsTr("Retry"); primary: true
                         fill: drawer.v.cBlocked
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }
                     // the worker and its work
@@ -980,10 +1009,10 @@ Rectangle {
                         shown: !!drawer.it.pane
                         onClicked: drawer.v.goToPane(drawer.it.pane) }
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
-                        shown: drawer.state_ === "review" || drawer.state_ === "blocked"
+                        shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }
                     QueueButton { qv: drawer.v; text: drawer.confirmDrop ? qsTr("Drop it") : qsTr("Drop"); danger: true
-                        shown: drawer.state_ !== "done" && drawer.state_ !== "dropped" && drawer.state_ !== ""
+                        shown: !drawer.readOnly && drawer.state_ !== "done" && drawer.state_ !== "dropped" && drawer.state_ !== ""
                         onClicked: {
                             if (!drawer.confirmDrop) { drawer.confirmDrop = true; dropTimer.restart(); return }
                             drawer.confirmDrop = false

@@ -6,12 +6,14 @@ import QtQuick.Shapes
 // per sidebar panel, the selected one in the text color and the rest muted.
 // Clicking a new icon shows its panel; clicking the selected one toggles the
 // sidebar. The Agents icon carries a red badge counting agents that need you
-// (asking for input, or failed) plus edits waiting for review.
+// (asking for input, or failed) plus edits waiting for review; the Queue
+// icon one counting queue items that need you plus agents' proposed plans.
 Rectangle {
     id: rail
     property string panel: "agents"
     property bool sidebarVisible: false
     property int badge: 0
+    property int queueBadge: 0
     signal panelClicked(string id)
 
     // `[window] ui_scale` makes these, and everything else, bigger.
@@ -49,7 +51,7 @@ Rectangle {
 
     // The queue's icon (experimental): a checklist, the first item done.
     readonly property var queuePanel: ({
-        id: "queue", tip: qsTr("Queue"), box: 24,
+        id: "queue", tip: qsTr("Queue (Ctrl+Shift+Q)"), box: 24,
         d: "M3.5 6l1.5 1.5 3-3M11 6h9.5"
            + "M7 12a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0zM11 12h9.5"
            + "M7 18a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0zM11 18h9.5"
@@ -103,9 +105,14 @@ Rectangle {
                     transform: Translate { x: glyph.inset; y: glyph.inset }
                 }
 
-                // Tabs waiting for input plus edits waiting for review.
+                // Agents: tabs waiting for input plus edits waiting for
+                // review. Queue: items in review, blocked or stale, plus
+                // proposed plans.
                 Rectangle {
-                    visible: button.modelData.id === "agents" && rail.badge > 0
+                    readonly property int count: button.modelData.id === "agents" ? rail.badge
+                                               : button.modelData.id === "queue" ? rail.queueBadge : 0
+                    objectName: "railBadge_" + button.modelData.id
+                    visible: count > 0
                     x: parent.width - 12
                     y: -2
                     width: 14
@@ -114,7 +121,7 @@ Rectangle {
                     color: appTheme.error
                     Text {
                         anchors.centerIn: parent
-                        text: rail.badge > 9 ? "9+" : String(rail.badge)
+                        text: parent.count > 9 ? "9+" : String(parent.count)
                         color: "white"
                         font.pixelSize: 9
                         font.bold: true

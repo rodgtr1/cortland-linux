@@ -44,8 +44,10 @@ Popup {
             ["Ctrl+Shift+E", qsTr("Files panel")],
             ["Ctrl+Shift+G", qsTr("Changes panel")],
             ["Ctrl+Shift+Alt+F", qsTr("Search in files")],
-            ["Ctrl+Shift+A", qsTr("Agents panel")],
-            ["Ctrl+Shift+.", qsTr("Show or hide hidden files in the Files panel")]]],
+            ["Ctrl+Shift+A", qsTr("Agents panel")]]
+            // The queue's only while it's on ([queue] enabled).
+            .concat(config.queueEnabled ? [["Ctrl+Shift+Q", qsTr("Queue panel")]] : [])
+            .concat([["Ctrl+Shift+.", qsTr("Show or hide hidden files in the Files panel")]])],
         [qsTr("Agents"), [
             ["Ctrl+Shift+J", qsTr("Jump to the next agent needing you")],
             ["Enter  ·  Ctrl+Enter", qsTr("In the inbox: show the agent, or keep a headless one in a tab")],

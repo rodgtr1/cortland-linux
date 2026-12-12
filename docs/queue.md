@@ -935,6 +935,20 @@ sketched below where they differ.
 - **Detail drawer** slides in from the right (no modal): id, stack, status,
   worker, branch, base, after, spec, report, evidence, checks, and actions by state
   (feedback box for Send back, answer box for Blocked).
+- **Past runs** under the tracks, folded until you open it (its header
+  counts them): finished stacks (every phase and fix done or dropped) and
+  loose items done or dropped, newest first by when they finished. Each run
+  shows its title, phases done (and dropped), fixes and date; full width
+  (the pane) also lists each phase with its agent review, who accepted it
+  and the reviewer's sign-off, its fixes under it, the branch left for the
+  PR (a tap copies it) and the PR once Open PR made or found one (kept on
+  the stack, or the loose item, as `pr:`). In the sidebar a run opens to
+  that list on a tap. A phase or item opens the drawer read only: its
+  record (when it was accepted or dropped, and by whom, the PR, spec,
+  report, evidence, reviews and checks) with no Start, Accept, Send back,
+  Add fix or Drop. Showing them asks git nothing: `queue_list` skips the
+  per-item git it does for open items (how far behind, the diff's size)
+  for items of a finished run. See "Past runs and retention".
 - No boxes or gridlines on the tracks. The accent colour appears only on
   what needs you. Small motion: running pulses, the drawer slides.
 - The same component in the sidebar at narrow width (tracks shrink to one
@@ -973,6 +987,36 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
   a spec from a template). While paused with ready items: "Runner paused · N
   ready items won't start · Start"; ready items say "Waiting for the runner",
   and the drawer has its own Start (the sidebar's drawer covers the header).
+
+## Past runs and retention
+
+A finished run stays in `.cortland/queue/` (item files with state `done` or
+`dropped`, reports, evidence) and shows under Past runs. `[queue]
+retain_days` (default `90`; `0` keeps them forever) says for how long:
+
+```toml
+[queue]
+retain_days = 90
+```
+
+`cortlandd` prunes when it watches a repository's queue (as it starts or
+adopts it, and on folder changes) and as its runner ticks, at most once an
+hour per repository. It removes a finished run once every item of it
+finished (`finished:`, when it was accepted or dropped) more than
+`retain_days` days ago:
+
+- a loose item done or dropped: its file, and everything under `reports/`
+  named for it (`<id>.md`, `<id>.checks.json`, `<id>.reviews.json`,
+  `<id>.answers.json`, a draft's files, and its evidence folder `<id>/`);
+- a stack only whole: once every one of its items (phases and fixes) is
+  done or dropped and past `retain_days`, each item as above and the stack's
+  file. A stack with one open item, or one item too recent, stays whole;
+- a run that an item which stays still names (`after`, `fix_of`, `fixes`,
+  `followups`) stays too, so nothing kept points at a gone item.
+
+An item without `finished:` is never removed. Pruning never touches git:
+branches (merged or not), worktrees and task files stay. Each pruning is
+logged by `cortlandd` with the ids it removed.
 
 ## Phases
 

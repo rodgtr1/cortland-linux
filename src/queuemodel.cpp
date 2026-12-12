@@ -41,7 +41,10 @@ QueueModel::QueueModel(QObject* parent) : QObject(parent) {
         emit changed();
     });
     connect(QueueEvents::instance(), &QueueEvents::changed, this, [this](const QString& root, const QVariantList&) {
-        if (root.isEmpty() || m_root.isEmpty() || root == m_root) scheduleRefresh();
+        // The count's root too: while hidden, the focused pane can be in
+        // another repository than the one last shown.
+        if (root.isEmpty() || (m_root.isEmpty() && m_countRoot.isEmpty()) || root == m_root || root == m_countRoot)
+            scheduleRefresh();
     });
 }
 
@@ -77,16 +80,40 @@ void QueueModel::setActive(bool on) {
     if (m_active && (m_dirty || !m_loaded)) scheduleRefresh();
 }
 
+void QueueModel::setCounting(bool on) {
+    if (on == m_counting) return;
+    m_counting = on;
+    emit countingChanged();
+    if (m_counting) scheduleRefresh();
+    else if (!m_active) {
+        ++m_countGeneration;
+        setAttention(0);
+    }
+}
+
+int QueueModel::attentionOf(const QJsonObject& counts, qsizetype proposals) {
+    int n = int(proposals);
+    for (const char* k : {"review", "blocked", "stale"}) n += counts.value(QLatin1String(k)).toInt();
+    return n;
+}
+
+void QueueModel::setAttention(int n) {
+    if (n == m_attention) return;
+    m_attention = n;
+    emit attentionChanged();
+}
+
 QString QueueModel::repoName() const { return QFileInfo(m_root).fileName(); }
 
 void QueueModel::scheduleRefresh() {
     m_dirty = true;
-    if (m_active) m_debounce.start();
+    if (m_active || m_counting) m_debounce.start();
 }
 
 void QueueModel::refresh() {
     if (!m_active) {
         m_dirty = true;
+        if (m_counting) refreshCount();
         return;
     }
     m_dirty = false;
@@ -125,6 +152,31 @@ void QueueModel::refresh() {
     send(status, this, [results, oneDone](const QJsonObject& r) {
         results->second = r;
         oneDone();
+    });
+}
+
+void QueueModel::refreshCount() {
+    const int generation = ++m_countGeneration;
+    if (m_directory.isEmpty() || !m_directory.startsWith(QLatin1Char('/'))) {
+        setAttention(0);
+        return;
+    }
+    QJsonObject list{{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), askDirectory()}};
+    if (!m_paneId.isEmpty()) list[QStringLiteral("pane_id")] = m_paneId;
+    QPointer<QueueModel> self(this);
+    send(list, this, [self, generation](const QJsonObject& r) {
+        // A newer count, or the panel showing (its full refresh counts too).
+        if (!self || generation != self->m_countGeneration || self->m_active) return;
+        if (!r.value(QStringLiteral("ok")).toBool()) return self->setAttention(0);
+        const QJsonObject res = r.value(QStringLiteral("result")).toObject();
+        self->m_countRoot = res.value(QStringLiteral("root")).toString();
+        // panelView decides what's in Needs you; the runner's state and the
+        // default worker only change wording, so no queue_status here.
+        const QJsonObject v = queue::panelView(res.value(QStringLiteral("items")).toArray(),
+                                               res.value(QStringLiteral("stacks")).toArray(),
+                                               QDateTime::currentMSecsSinceEpoch());
+        self->setAttention(attentionOf(v.value(QStringLiteral("counts")).toObject(),
+                                       res.value(QStringLiteral("proposals")).toArray().size()));
     });
 }
 
@@ -170,6 +222,7 @@ void QueueModel::reshape() {
     const QJsonObject v = queue::panelView(m_items, m_stacks, QDateTime::currentMSecsSinceEpoch(), worker,
                                            m_status.value(QStringLiteral("running"), true).toBool());
     m_view = v.toVariantMap();
+    setAttention(m_error.isEmpty() ? attentionOf(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
     const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;
     if (running && !m_clock.isActive()) m_clock.start();
     else if (!running) m_clock.stop();

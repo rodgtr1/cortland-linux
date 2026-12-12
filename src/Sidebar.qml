@@ -31,6 +31,9 @@ Rectangle {
     readonly property var order: ["agents", "changes", "files", "search", "queue"]
 
     readonly property alias queueView: queuePanel
+    // The rail's Queue badge: what needs you in the focused pane's
+    // repository, kept live while another panel (or none) shows.
+    readonly property int queueAttention: queuePanel.model.attention
     // Palette "Queue: Add item": a new spec for the focused pane's repository.
     function addQueueItem() { queuePanel.addItem() }
 
@@ -184,6 +187,7 @@ Rectangle {
             directory: !remoteHelper.isRemote ? sidebar.directory : ""
             paneId: !remoteHelper.isRemote ? sidebar.paneId : ""
             shown: config.queueEnabled && sidebar.shown && sidebar.panel === "queue"
+            counting: config.queueEnabled && !remoteHelper.isRemote
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onGoToPane: (paneId) => sidebar.activated(paneId)
             onOpenDiff: (worktree, base) => sidebar.queueOpenDiff(worktree, base)

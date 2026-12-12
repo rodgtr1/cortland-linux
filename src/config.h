@@ -58,6 +58,7 @@ class Config : public QObject {
     Q_PROPERTY(bool skillsDelegate READ skillsDelegate NOTIFY changed)
     Q_PROPERTY(bool queueEnabled READ queueEnabled NOTIFY changed)
     Q_PROPERTY(int queueMaxRunning READ queueMaxRunning NOTIFY changed)
+    Q_PROPERTY(int queueRetainDays READ queueRetainDays NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(QString path READ path CONSTANT)
 
@@ -157,6 +158,11 @@ public:
     // (its own wins): past it since it started, the worker is stopped and the
     // item goes to review. Blocked items don't time out. "0" or "off": none.
     QString queueTimeout() const { return span("queue", "timeout", QStringLiteral("3h")); }
+    // [queue] retain_days: cortlandd removes a finished run (a stack whose
+    // items are all done or dropped, or a loose item done or dropped) once
+    // every item of it finished more than this many days ago, with its
+    // reports and evidence; never a branch. 0 keeps them forever.
+    int queueRetainDays() const { return qBound(0, int(num("queue", "retain_days", 90)), 36500); }
     int queueMaxReviewRounds() const { return qBound(0, int(num("queue", "max_review_rounds", 2)), 20); }
     bool queueFollowupsReady() const {
         return str("queue", "followups", QStringLiteral("draft")).trimmed().toLower() == QLatin1String("ready");

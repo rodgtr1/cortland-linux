@@ -5436,7 +5436,7 @@ private slots:
             const QJsonObject done = itemOf(res, S(id));
             QVERIFY2(!done.isEmpty(), id);
             QVERIFY2(!done.contains(S("behind")) && !done.contains(S("behind_text")), id);
-            QVERIFY2(done.contains(S("diff")), id);  // what review shows, kept
+            QVERIFY2(!done.contains(S("diff")), id);  // finished runs skip per-item git in queue_list
         }
         QJsonObject card = cardOf(res, S("qlone"));
         QVERIFY(!card.isEmpty());
@@ -5479,6 +5479,106 @@ private slots:
                                       .value(S("result")).toObject().value(S("item")).toObject();
         QCOMPARE(shown.value(S("behind")).toInt(), behindNow);
         QCOMPARE(shown.value(S("behind_text")).toString(), S("behind main by 3"));
+    }
+
+    // [queue] retain_days: watching a repository's queue prunes finished
+    // runs older than that (item files, reports, evidence; a stack only
+    // whole), never a git branch; 0 keeps everything. queue_list asks git
+    // nothing about a finished run's items.
+    void queueRetentionPrunesFinishedRuns() {
+        for (const bool off : {false, true}) {
+            QueueTabRig q;
+            wire(q.rig);
+            QVERIFY(q.ready(off ? "retain_days = 0\n" : ""));
+            const QString old = QDateTime::currentDateTimeUtc().addDays(-120).toString(Qt::ISODate);
+            const QString recent = QDateTime::currentDateTimeUtc().addDays(-3).toString(Qt::ISODate);
+            const QString tree = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main^{tree}")})).trimmed();
+            auto branch = [&](const QString& name) {
+                const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"),
+                                                               QStringLiteral("main"), QStringLiteral("-m"), name})).trimmed();
+                q.rig.git({QStringLiteral("branch"), name, c});
+            };
+            auto hasBranch = [&](const QString& name) {
+                return !q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"),
+                                   QStringLiteral("refs/heads/") + name}).trimmed().isEmpty();
+            };
+            auto item = [&](const QString& id, queue::State st, const QString& finished, const QString& stack = {}) {
+                queue::Item it;
+                it.id = id;
+                it.title = QStringLiteral("item ") + id;
+                it.state = st;
+                it.stack = stack;
+                it.finished = finished;
+                it.base = QStringLiteral("main");
+                if (st == queue::State::Done) {
+                    it.branch = QStringLiteral("queue/") + id + QStringLiteral("-x");
+                    branch(it.branch);
+                }
+                QVERIFY(queue::saveItem(q.qdir, it));
+            };
+            auto stack = [&](const QString& id, const QStringList& items) {
+                queue::Stack st;
+                st.id = id;
+                st.title = QStringLiteral("stack ") + id;
+                st.items = items;
+                QVERIFY(queue::createStack(q.qdir, st));
+            };
+            q.rig.write(QStringLiteral("repo/.cortland/queue/reports/qad22.md"), "report\n");
+            q.rig.write(QStringLiteral("repo/.cortland/queue/reports/qad22/shot.png"), "png");
+            item(QStringLiteral("qad22"), queue::State::Done, old);
+            item(QStringLiteral("qnew2"), queue::State::Done, recent);
+            stack(QStringLiteral("sad22"), {QStringLiteral("qsa22"), QStringLiteral("qsa23")});
+            item(QStringLiteral("qsa22"), queue::State::Done, old, QStringLiteral("sad22"));
+            item(QStringLiteral("qsa23"), queue::State::Dropped, old, QStringLiteral("sad22"));
+            stack(QStringLiteral("smx22"), {QStringLiteral("qsb22"), QStringLiteral("qsb23")});
+            item(QStringLiteral("qsb22"), queue::State::Done, old, QStringLiteral("smx22"));
+            item(QStringLiteral("qsb23"), queue::State::Done, recent, QStringLiteral("smx22"));
+            q.add(QStringLiteral("qpen2"));
+
+            // Any queue request watches the queue, which prunes.
+            const QJsonObject list = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                                {QStringLiteral("cwd"), q.root}});
+            QVERIFY(list.value(QStringLiteral("ok")).toBool());
+            const QString old1 = queue::itemPath(q.qdir, QStringLiteral("qad22"));
+            if (off) {
+                QTest::qWait(1000);
+                QVERIFY(QFileInfo::exists(old1));
+                QVERIFY(QFileInfo::exists(queue::stackPath(q.qdir, QStringLiteral("sad22"))));
+                QVERIFY(QFileInfo::exists(queue::evidenceDir(q.qdir, QStringLiteral("qad22"))));
+            } else {
+                QVERIFY(QTest::qWaitFor([&] { return !QFileInfo::exists(old1); }, 10000));
+                QVERIFY(QTest::qWaitFor([&] { return !QFileInfo::exists(queue::stackPath(q.qdir, QStringLiteral("sad22"))); }, 10000));
+                QVERIFY(!QFileInfo::exists(queue::reportPath(q.qdir, QStringLiteral("qad22"))));
+                QVERIFY(!QFileInfo::exists(queue::evidenceDir(q.qdir, QStringLiteral("qad22"))));
+                QVERIFY(!QFileInfo::exists(queue::itemPath(q.qdir, QStringLiteral("qsa22"))));
+                QVERIFY(!QFileInfo::exists(queue::itemPath(q.qdir, QStringLiteral("qsa23"))));
+            }
+            // What stays either way: too recent, a stack with a recent phase (whole), open work.
+            for (const char* id : {"qnew2", "qsb22", "qsb23", "qpen2"})
+                QVERIFY2(QFileInfo::exists(queue::itemPath(q.qdir, QString::fromLatin1(id))), id);
+            QVERIFY(QFileInfo::exists(queue::stackPath(q.qdir, QStringLiteral("smx22"))));
+            // Branches are never touched.
+            for (const char* b : {"queue/qad22-x", "queue/qsa22-x", "queue/qnew2-x", "queue/qsb22-x", "queue/qsb23-x"})
+                QVERIFY2(hasBranch(QString::fromLatin1(b)), b);
+
+            // A finished run's items come without git's fields; queue_show still has them.
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")},
+                                               {QStringLiteral("cwd"), q.root}}).value(QStringLiteral("result")).toObject();
+            bool seen = false;
+            for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray()) {
+                const QJsonObject o = v.toObject();
+                if (o.value(QStringLiteral("id")).toString() != QLatin1String("qnew2")) continue;
+                seen = true;
+                QVERIFY(!o.contains(QStringLiteral("diff")));
+                QVERIFY(!o.contains(QStringLiteral("behind")));
+            }
+            QVERIFY(seen);
+            const QJsonObject shown = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")},
+                                                 {QStringLiteral("id"), QStringLiteral("qnew2")},
+                                                 {QStringLiteral("cwd"), q.root}})
+                                          .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+            QVERIFY(shown.contains(QStringLiteral("behind")));
+        }
     }
 
     void queueStackReadyOnLastAccept() {

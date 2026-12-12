@@ -671,6 +671,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+Shift+A"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("agents"); if (win.sidebarVisible) sidebar.focusPanel() } }
     Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.togglePanel("changes") }
     Shortcut { sequence: "Ctrl+Shift+E"; context: Qt.ApplicationShortcut; onActivated: { win.togglePanel("files"); if (win.sidebarVisible) sidebar.focusPanel() } }
+    QueueShortcut { target: win }
     // Search always shows and focuses its field: the shortcut is how you search again.
     Shortcut {
         sequence: "Ctrl+Shift+Alt+F"
@@ -918,6 +919,9 @@ ApplicationWindow {
                 // approval already counts through that approval.
                 // Every agent in the inbox counts, panes and headless alike.
                 badge: approvals.count + automation.inboxNeedsYou
+                // Queue items needing you plus proposed plans, for the focused
+                // pane's repository.
+                queueBadge: config.queueEnabled && !remoteHelper.isRemote ? sidebar.queueAttention : 0
                 onPanelClicked: (id) => win.railClicked(id)
             }
 
@@ -1199,7 +1203,7 @@ ApplicationWindow {
         // The queue (experimental), for the focused pane's repository.
         if (config.queueEnabled && !remoteHelper.isRemote) {
             list.push({ title: qsTr("Queue: Add item"), shortcut: "", icon: icon.plus, run: () => sidebar.addQueueItem() })
-            list.push({ title: qsTr("Queue: Show Panel"), shortcut: "", icon: icon.queue, run: () => win.showPanel("queue") })
+            list.push({ title: qsTr("Queue: Show Panel"), shortcut: "Ctrl+Shift+Q", icon: icon.queue, run: () => win.showPanel("queue") })
             list.push({ title: qsTr("Queue: Open Full Width"), shortcut: "", icon: icon.queue,
                         run: () => win.openQueue(sidebar.directory) })
         }
