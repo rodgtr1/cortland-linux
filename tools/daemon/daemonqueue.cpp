@@ -1506,6 +1506,8 @@ void DaemonServer::queueWatch(const QString& root) {
 
 void DaemonServer::queueRecoverReviews(const QString& root) {
     const QString qdir = queue::queueDir(root);
+    // Workers whose session didn't outlive the last cortlandd: review.
+    queueSweepGoneWorkers(root);
     for (queue::Item& it : queue::loadItems(qdir)) {
         if (!queue::reviewing(it)) continue;
         // Its reviewer was still starting when Cortland stopped: start it now
@@ -2223,11 +2225,95 @@ void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const
     queueTick(root);
 }
 
+// --- A worker gone without a word ---------------------------------------------------
+//
+// A worker's exit comes from its pty. A pane closed in the window (or its
+// tab), `task close`, or a cortlandd that stopped ends the session without
+// one: destroySession drops the pty and its exit signal together. Without
+// this, the item stayed `running` for good, and Retry (review, blocked or
+// stale only) couldn't free it.
+
+void DaemonServer::queueWorkerSessionGone(const QString& paneId) {
+    const QString root = queueRootOf(m_parentOf.value(paneId));
+    if (root.isEmpty()) return;
+    taskboard::Worker* w = nullptr;
+    taskboard::Task* t = taskOfWorker(paneId, &w);
+    // A finished task's panes close on purpose (accept, retry, drop).
+    if (!t || !w || t->done || w->role == QLatin1String("reviewer")) return;
+    const auto item = queue::loadItem(queue::queueDir(root), w->role);
+    if (!item || item->task != t->id || item->workerId != w->id) return;
+    queueWorkerGone(root, item->id, QStringLiteral("the worker's pane closed before it reported"));
+}
+
+void DaemonServer::queueSweepGoneWorkers(const QString& root) {
+    QueueRunner& run = m_queues[root];
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    for (const queue::Item& it : queue::loadItems(queue::queueDir(root))) {
+        // Only running: a blocked item waits on you, and Retry and Drop already work there.
+        if (it.state != queue::State::Running) {
+            run.workerSeen.remove(it.id);
+            continue;
+        }
+        if (run.starting.contains(it.id) || run.workerGoing.contains(it.id)) continue;
+        if (!queueWorkerPane(it).isEmpty()) {
+            run.workerSeen.insert(it.id);
+            continue;
+        }
+        const QDateTime started = QDateTime::fromString(it.started, Qt::ISODate);
+        const qint64 startedMs = started.isValid() ? started.toMSecsSinceEpoch() : 0;
+        // `started` is to the second: one in this cortlandd's first second isn't from before it.
+        if (startedMs + 1000 <= m_queueSinceMs)
+            queueWorkerGone(root, it.id, QStringLiteral("the worker's session is gone: Cortland restarted before it reported"));
+        else if (run.workerSeen.contains(it.id))
+            queueWorkerGone(root, it.id, QStringLiteral("the worker's pane closed before it reported"));
+        else if (nowMs - startedMs > 60000)  // the window opens its pane a moment after the spawn
+            queueWorkerGone(root, it.id, QStringLiteral("the worker's pane never opened"));
+    }
+}
+
+void DaemonServer::queueWorkerGone(const QString& root, const QString& id, const QString& why) {
+    QueueRunner& run = m_queues[root];
+    if (run.workerGoing.contains(id)) return;
+    const QString qdir = queue::queueDir(root);
+    const auto item = queue::loadItem(qdir, id);
+    if (!item || item->state != queue::State::Running) return;
+    run.workerGoing.insert(id);
+    // Its worktree stays as it is; whether it holds uncommitted work goes in the reason.
+    const QString path = item->worktree;
+    inBackground(
+        this, [path] { return !path.isEmpty() && QFileInfo(path).isDir() && worktree::isDirty(path); },
+        [this, root, id, why](bool dirty) {
+            QueueRunner& q = m_queues[root];
+            q.workerGoing.remove(id);
+            q.workerSeen.remove(id);
+            const QString qdir = queue::queueDir(root);
+            auto it = queue::loadItem(qdir, id);
+            if (!it || it->state != queue::State::Running) return;
+            if (!queueWorkerPane(*it).isEmpty()) return;  // back meanwhile (a takeover's session)
+            const QString reason =
+                dirty ? why + QStringLiteral("; its uncommitted changes are left in the worktree") : why;
+            if (!queue::apply(*it, queue::Event::Exit, nullptr, reason)) return;
+            queue::saveItem(qdir, *it);
+            if (m_tasks.contains(it->task)) {
+                taskboard::Task& t = m_tasks[it->task];
+                if (taskboard::Worker* w = t.worker(it->workerId)) {
+                    if (!w->status.startsWith(QLatin1String("accepted")) && !w->status.startsWith(QLatin1String("exited")) &&
+                        w->status != QLatin1String("ended"))
+                        w->status = QStringLiteral("closed");
+                    logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("exit"),
+                              QStringLiteral("Gone: %1. %2 is in review.").arg(reason, id));
+                }
+            }
+            queueTick(root);
+        });
+}
+
 void DaemonServer::queueCheckLimits() {
     const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
     bool anyRunning = false;
     for (auto r = m_queues.begin(); r != m_queues.end(); ++r) {
         const QString root = r.key();
+        queueSweepGoneWorkers(root);
         for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;

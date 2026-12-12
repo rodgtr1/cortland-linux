@@ -386,7 +386,7 @@ running ──worker reports──▶ checking ──pass──▶ review (agent
 review ──send back (your feedback)──▶ running
 review | blocked | stale ──retry──▶ ready (fresh worktree, spec possibly edited)
 running ──worker asks / stuck at a prompt──▶ blocked ──you answer──▶ running
-running ──worker exits / times out──▶ review (with reason)
+running ──worker exits / times out / its pane or session is gone──▶ review (with reason)
 running | checking | blocked | review ──dependency retried or dropped──▶ stale
 any ──drop──▶ dropped
 ```
@@ -461,6 +461,19 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
     inbox moves to Needs input ("Asks you (queue)"), and a desktop
     notification goes out (with `[notifications] needs_input` on).
   - `exit` → `review` with the exit code as the reason.
+  - **No exit at all:** a pane closed in the window (or its tab), `task
+    close`, or a cortlandd that stopped ends the worker's session without an
+    exit event (the pty goes with its exit signal). A running item whose
+    worker's session is gone goes to `review` the same way (a blocked one
+    already takes Retry and Drop):
+    at once when its session ends ("the worker's pane closed before it
+    reported"), and on the queue clock's sweep otherwise: after a restart,
+    at the first queue action ("the worker's session is gone: Cortland
+    restarted before it reported"), or a worker whose pane never opened
+    within a minute of its start. The worktree is left as it is; when it
+    holds uncommitted changes the reason says so. Retry and Drop then work
+    as for any item in review. A worker that is alive is left alone, and a
+    pane closed by accept, retry or drop (its task finished) doesn't count.
   - `agent_state ready` (stuck at an approval prompt) → `blocked`, with
     "waiting on a prompt in pane N", until the agent works again. The drawer
     shows the pane's text and Go to pane instead of an answer box, which

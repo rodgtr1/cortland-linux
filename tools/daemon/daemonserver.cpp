@@ -880,6 +880,7 @@ bool DaemonServer::takeoverAndListen() {
 }
 
 void DaemonServer::close() {
+    m_shuttingDown = true;
     flushDirtyTasks();
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
@@ -1821,7 +1822,12 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     }
     s->attachments.clear();
     if (terminateProcess && s->pty) s->pty->terminate();
+    // Its pty's exit signal goes with it: a worker that hadn't exited sends
+    // no exit event, so a queue item it worked on is told here (before its
+    // task's pane mapping is forgotten).
+    const bool silent = !s->exited && !m_shuttingDown;
     delete s;
+    if (silent) queueWorkerSessionGone(pid);
     forgetPaneTaskState(pid);
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},
                     {QStringLiteral("sessionId"), sid},
