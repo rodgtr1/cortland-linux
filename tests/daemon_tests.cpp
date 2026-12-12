@@ -6851,6 +6851,108 @@ private slots:
         QVERIFY(queue::reviewing(*queue::loadItem(q.qdir, QStringLiteral("qreve"))));
     }
 
+    // A running item whose worker's pane closes without the worker
+    // reporting (you close its pane or tab, or `task close`): its session
+    // ends with no exit event, and the item goes to review, as an exit
+    // does, so Retry and Drop work. Uncommitted work stays in its worktree
+    // and the reason says so. While the worker is alive it's left alone.
+    void queueWorkerPaneClosedGoesToReview() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QString id = QStringLiteral("qgone");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Running, 15000);
+        QCOMPARE(q.window->byPane.size(), 1);
+        const QString pane = q.window->byPane.keys().first();
+        // Its worktree, with work not yet committed.
+        const queue::Item running = *queue::loadItem(q.qdir, id);
+        q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), running.worktree, running.branch});
+        QVERIFY(QFileInfo(running.worktree).isDir());
+        {
+            QFile f(QDir(running.worktree).filePath(QStringLiteral("half-done.txt")));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("work\n");
+        }
+
+        // Alive: left alone across the queue clock's sweeps.
+        QTest::qWait(5500);
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Running);
+
+        // You close its pane: the window ends its session.
+        q.window->byPane.value(pane)->closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state == queue::State::Review, 5000);
+        const queue::Item it = *queue::loadItem(q.qdir, id);
+        QVERIFY2(it.reason.startsWith(QStringLiteral("the worker's pane closed before it reported")), qPrintable(it.reason));
+        QVERIFY2(it.reason.contains(QStringLiteral("uncommitted changes are left in the worktree")), qPrintable(it.reason));
+        QVERIFY(QFileInfo::exists(QDir(running.worktree).filePath(QStringLiteral("half-done.txt"))));
+        // The task says so too.
+        const QJsonObject task = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                            {QStringLiteral("task"), it.task}})
+                                     .value(QStringLiteral("result")).toObject();
+        QCOMPARE(task.value(QStringLiteral("workers")).toArray().first().toObject().value(QStringLiteral("status")).toString(),
+                 QStringLiteral("closed"));
+        // Retry is open to it now.
+        const QJsonObject retried = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_retry")},
+                                               {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(retried.value(QStringLiteral("ok")).toBool(), qPrintable(retried.value(QStringLiteral("error")).toString()));
+    }
+
+    // After a restart (a fresh cortlandd, the item files on disk): a running
+    // item whose worker's session didn't survive goes to review at the
+    // first queue action; one whose worker's session is still here (a
+    // takeover's) stays running.
+    void queueWorkerGoneAtARestartGoesToReview() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        // A live worker, its task as a takeover hands it over.
+        const QString livePane = QStringLiteral("5c0ffee5-b73d-4274-a640-e9004d48c047");
+        DaemonPty worker;
+        worker.setWindowToken(q.win.windowToken());
+        worker.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), livePane}, {QStringLiteral("cwd"), q.rig.repo}});
+        QVERIFY2(worker.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                              q.rig.repo, {}, 80, 24, 0, 0),
+                 qPrintable(worker.lastError()));
+        taskboard::Task t;
+        t.id = QStringLiteral("tlive");
+        t.title = QStringLiteral("Queue qlive");
+        t.leadPane = QStringLiteral("queue:") + q.root;
+        t.queueItem = QStringLiteral("qlive");
+        t.file = q.rig.dir.filePath(QStringLiteral("tlive.md"));
+        t.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tlive.1");
+        w.role = QStringLiteral("qlive");
+        w.paneId = livePane;
+        w.status = QStringLiteral("working");
+        t.workers << w;
+        QMetaObject::invokeMethod(q.rig.daemon->server, [&] { q.rig.daemon->server->insertTaskForTest(t); },
+                                  Qt::BlockingQueuedConnection);
+        auto running = [&](const QString& id, const QString& task, const QString& workerId) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item ") + id;
+            it.state = queue::State::Running;
+            it.task = task;
+            it.workerId = workerId;
+            it.started = QStringLiteral("2026-01-02T03:04:05Z");
+            queue::saveItem(q.qdir, it);
+        };
+        running(QStringLiteral("qlive"), t.id, w.id);
+        running(QStringLiteral("qdead"), QStringLiteral("tdead"), QStringLiteral("tdead.1"));  // its task and pane are gone
+
+        QVERIFY(q.status().contains(QStringLiteral("running")));  // the first queue action
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qdead"))->state == queue::State::Review, 5000);
+        const queue::Item dead = *queue::loadItem(q.qdir, QStringLiteral("qdead"));
+        QCOMPARE(dead.reason, QStringLiteral("the worker's session is gone: Cortland restarted before it reported"));
+        // The live one, across a sweep of the queue clock.
+        QTest::qWait(5500);
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlive"))->state, queue::State::Running);
+        DaemonPty::killAllSessions(q.rig.sock);
+    }
+
     // agy's folder trust (agytrust.h): the pure edit on the parsed settings.
     void agyTrustAddsOnlyBesideATrustedMainCheckout() {
         const QJsonObject base{{QStringLiteral("model"), QStringLiteral("Neon")},

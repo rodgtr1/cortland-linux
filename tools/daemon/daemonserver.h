@@ -443,6 +443,8 @@ private:
         QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+        QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
+        QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
     };
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -494,8 +496,21 @@ private:
     // Stops a running item's worker (its process; the pane stays to read)
     // and sends the item to review with `reason`: timeout and budget_usd.
     void queueStopWorker(const QString& root, queue::Item& item, const QString& reason);
-    // Every few seconds while items run: their timeouts.
+    // Every few seconds while items run: their timeouts, and workers whose
+    // session is gone without an exit (queueSweepGoneWorkers).
     void queueCheckLimits();
+    // A running or blocked item whose worker's pane or session is gone
+    // without the worker reporting (a closed pane or tab, task close, a
+    // cortlandd restart) goes to review with `why`, as an exit does. Its
+    // worktree is left as it is; uncommitted changes there are named in the
+    // reason.
+    void queueWorkerGone(const QString& root, const QString& id, const QString& why);
+    // The sweep: items in `root` whose worker this cortlandd saw live and is
+    // gone now, started before this cortlandd (a restart), or never seen
+    // within a minute of starting.
+    void queueSweepGoneWorkers(const QString& root);
+    // destroySession's hook: `paneId`'s session went without an exit event.
+    void queueWorkerSessionGone(const QString& paneId);
     // A worker's cost from its telemetry: budget_usd.
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;
@@ -700,6 +715,7 @@ private:
     int m_listenFd = -1;
     std::function<void()> m_afterCommitHook;
     bool m_handoffInProgress = false;
+    bool m_shuttingDown = false;  // close(): its sessions go, but their queue items wait for the next start
     bool m_takeoverNoOp = false;
     bool m_rejectWindowAttach = false;
     bool m_disableFsCapabilities = false;
