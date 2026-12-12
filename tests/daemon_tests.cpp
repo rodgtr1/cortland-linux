@@ -5302,6 +5302,14 @@ private slots:
             QVERIFY2(log.contains("pr create --base main --head queue/qlone-x --title Idle workers --body "), log.constData());
         }
         QVERIFY(looseOf().value(QStringLiteral("ready")).toObject().value(QStringLiteral("pushed")).toBool());
+        // The PR is kept on the item: the card says it's opened.
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlone"))->prUrl, QStringLiteral("https://github.com/o/r/pull/9"));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlone"))->prBranch, QStringLiteral("queue/qlone-x"));
+        {
+            const QJsonObject card = looseOf();
+            QVERIFY(card.value(QStringLiteral("ready")).toObject().value(QStringLiteral("pr_current")).toBool());
+            QCOMPARE(card.value(QStringLiteral("ready")).toObject().value(QStringLiteral("pr_number")).toInt(), 9);
+        }
 
         // Dismiss: on the item, and the card is gone.
         QVERIFY(ipc("queue_stack_dismiss", QStringLiteral("qlone")).value(QStringLiteral("ok")).toBool());
@@ -5621,6 +5629,11 @@ private slots:
                  QStringLiteral("https://github.com/o/r/pull/8"));
         QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("existing")).toBool());
         QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(true));  // on origin now
+        // Kept on the stack, with the branch it pushed.
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->prUrl, QStringLiteral("https://github.com/o/r/pull/8"));
+        QCOMPARE(queue::loadStack(q.qdir, st.id)->prBranch, QStringLiteral("queue/qsrab-b"));
+        QVERIFY(readyOf().value(QStringLiteral("pr_current")).toBool());
+        QCOMPARE(readyOf().value(QStringLiteral("pr_number")).toInt(), 8);
         {
             const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
             QVERIFY2(log.contains("pr create --base main --head queue/qsrab-b --title Parser --body "), log.constData());
@@ -5657,6 +5670,9 @@ private slots:
         QCOMPARE(ready[1].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrfx-f"));
         r = readyOf();
         QVERIFY(!r.value(QStringLiteral("dismissed")).toBool());
+        // Its PR (pull/7, found open last) no longer has the branch.
+        QCOMPARE(r.value(QStringLiteral("pr_url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
+        QVERIFY(!r.value(QStringLiteral("pr_current")).toBool());
         QCOMPARE(r.value(QStringLiteral("open_fixes")).toInt(), 0);
         QCOMPARE(r.value(QStringLiteral("fixes")).toArray().first().toObject().value(QStringLiteral("state")).toString(),
                  QStringLiteral("done"));
