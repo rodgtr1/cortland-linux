@@ -420,7 +420,7 @@ Rectangle {
     }
     function verdictHeadline(v) {
         if (v === "accept") return qsTr("Agent approved it")
-        if (v === "follow_ups") return qsTr("Agent approved it, with follow-ups")
+        if (v === "follow_ups") return qsTr("Agent approved it, with follow-ups added to the queue")
         if (v === "send_back") return qsTr("Agent says send it back")
         if (v === "needs_you") return qsTr("Agent left the call to you")
         return ""
