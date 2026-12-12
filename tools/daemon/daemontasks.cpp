@@ -868,6 +868,12 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
         workerEvent(sender, {{QStringLiteral("type"), QStringLiteral("message")}});
     }
+    // Your answer from the queue drawer, with an agent's draft in its box:
+    // logged as yours, drafted by it (only from you, not an agent's pane).
+    if (const QString drafted = r.value(QStringLiteral("queue_draft")).toString().trimmed().toLower();
+        !drafted.isEmpty() && !conn->restricted() && !(callerSession && (callerSession->runsAgent() || callerSession->isSandboxed())) &&
+        !fromTask)
+        queueDraftSent(paneId, drafted, text);
     queueMessaged(paneId);  // a blocked queue item's answer
     QJsonObject result{{QStringLiteral("from"), label}};
     if (queued) {

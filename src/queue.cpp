@@ -2224,6 +2224,116 @@ QString overruleText(const QString& correction) {
     return QStringLiteral("Correction from the person, overruling the lead: %1").arg(correction.trimmed());
 }
 
+// ---- Ask an agent ----
+
+namespace {
+QString draftCut(const QString& text, int max) {
+    const QString t = text.trimmed();
+    return t.size() > max ? t.left(max) + QStringLiteral("\n[… cut]") : t;
+}
+
+// The answers so far, one entry each: who, what, and what it answered.
+QString answersText(const QJsonArray& answers) {
+    QString out;
+    for (const QJsonValue& v : answers) {
+        const QJsonObject a = v.toObject();
+        const QString kind = a.value(QStringLiteral("kind")).toString();
+        const QString by = a.value(QStringLiteral("by")).toString();
+        const QString text = a.value(QStringLiteral("text")).toString().simplified();
+        if (text.isEmpty() || kind == QLatin1String("lead_moved")) continue;
+        QString who;
+        if (kind == QLatin1String("answer") && by == QLatin1String("you")) {
+            const QString drafted = a.value(QStringLiteral("drafted_by")).toString();
+            who = drafted.isEmpty() ? QStringLiteral("The person answered")
+                                    : QStringLiteral("The person answered (drafted by %1)").arg(drafted);
+        } else if (kind == QLatin1String("answer")) {
+            who = QStringLiteral("The lead answered");
+        } else if (kind == QLatin1String("escalate")) {
+            who = QStringLiteral("The lead handed it to the person");
+        } else if (kind == QLatin1String("overrule")) {
+            who = QStringLiteral("The person overruled the lead");
+        } else {
+            who = QStringLiteral("Cortland");
+        }
+        out += QStringLiteral("- %1: %2\n").arg(who, draftCut(text, 2000));
+        const QString q = a.value(QStringLiteral("question")).toString().simplified();
+        if (!q.isEmpty()) out += QStringLiteral("  (asked: %1)\n").arg(shortReason(q, 300));
+    }
+    return out;
+}
+}  // namespace
+
+QString draftHowToReply(const QString& id) {
+    return QStringLiteral(
+               "Read the code if you need to. Change nothing: no edits, commits, checkouts, merges or pushes, and "
+               "leave no new files. Don't message the worker, and don't cortland-ctl ask or report.\n"
+               "Then reply exactly once, with one of:\n"
+               "  cortland-ctl queue draft %1 \"<the answer>\" --why \"<one or two lines: what settles it>\"\n"
+               "  cortland-ctl queue draft %1 --yours \"<why only the person can decide, and the trade-off>\"\n"
+               "Your draft goes into the person's answer box, not to the worker: they read it, edit it and send "
+               "it. Draft an answer when the spec, the earlier phases, the answers so far or the code settle it. "
+               "Say it's theirs (--yours) for a change of scope, a product choice, or anything you'd be guessing "
+               "at, and name the trade-off so they can decide quickly.")
+        .arg(id);
+}
+
+QString draftBrief(const Item& it, const DraftContext& c) {
+    QString out = QStringLiteral(
+                      "Draft the answer to a question from the worker on queue item %1 (\"%2\"), for the person to "
+                      "send. The question is theirs to answer")
+                      .arg(it.id, it.title.isEmpty() ? it.id : it.title);
+    out += c.why.trimmed().isEmpty() ? QStringLiteral(".") : QStringLiteral(" (%1).").arg(c.why.trimmed());
+    out += QStringLiteral(
+        " They asked you from the queue panel (Ask an agent). You are neither the item's worker nor its lead; "
+        "this worktree is the item's branch, as its worker has it now.\n");
+    if (!c.stackTitle.trimmed().isEmpty() || !c.stackIntro.trimmed().isEmpty()) {
+        out += QStringLiteral("\n## The stack: %1\n\n").arg(c.stackTitle.trimmed());
+        out += c.stackIntro.trimmed().isEmpty() ? QStringLiteral("(no intro)\n") : draftCut(c.stackIntro, 8000) + QLatin1Char('\n');
+    }
+    if (!c.earlier.isEmpty()) {
+        out += QStringLiteral("\n## The earlier phases\n");
+        for (const DraftPhase& p : c.earlier) {
+            out += QStringLiteral("\n### %1: %2\n\nSpec:\n%3\n").arg(p.id, p.title.isEmpty() ? p.id : p.title,
+                                                                 draftCut(p.spec, 6000));
+            out += p.report.trimmed().isEmpty() ? QStringLiteral("\nReport: none\n")
+                                                : QStringLiteral("\nReport:\n%1\n").arg(draftCut(p.report, 4000));
+        }
+    }
+    out += QStringLiteral("\n## This item: %1\n\n%2\n").arg(it.title.isEmpty() ? it.id : it.title, draftCut(it.body, 12000));
+    const QString answers = answersText(c.answers);
+    out += QStringLiteral("\n## Answers so far\n\n%1").arg(answers.isEmpty() ? QStringLiteral("None.\n") : answers);
+    out += QStringLiteral("\n## The worker's question\n\n%1\n").arg(draftCut(c.question, 12000));
+    out += QStringLiteral(
+        "\nWhere the worker proposes an answer of its own in the question, weigh it: it's often right, and "
+        "saying so is a draft.\n");
+    out += QStringLiteral("\n## What to do\n\n") + draftHowToReply(it.id) +
+           QStringLiteral(" Your pane closes once your draft is in.\n");
+    return out;
+}
+
+QString draftAskLead(const Item& it, const DraftContext& c) {
+    QString out = QStringLiteral(
+                      "The person asks you, the stack's lead, to draft their answer to the worker's question on "
+                      "queue item %1 (\"%2\"). It's theirs now")
+                      .arg(it.id, it.title.isEmpty() ? it.id : it.title);
+    out += c.why.trimmed().isEmpty() ? QStringLiteral(".") : QStringLiteral(" (%1).").arg(c.why.trimmed());
+    out += QStringLiteral(" This isn't queue answer: your draft goes to them, not to the worker.\n");
+    const QString answers = answersText(c.answers);
+    if (!answers.isEmpty()) out += QStringLiteral("\nAnswers so far:\n%1").arg(answers);
+    out += QStringLiteral("\nThe worker's question:\n\n%1\n\n").arg(draftCut(c.question, 12000));
+    out += draftHowToReply(it.id);
+    return out;
+}
+
+QString draftPrompt(const QString& id, const QString& briefPath) {
+    return QStringLiteral(
+               "Read %1 whole: it's your brief. You draft the answer to the question queue item %2's worker asked, "
+               "for the person to send. Change nothing (no edits, commits, checkouts), and reply exactly once, with "
+               "cortland-ctl queue draft %2 \"<the answer>\" --why \"<one or two lines>\", or cortland-ctl queue "
+               "draft %2 --yours \"<why only the person can decide, and the trade-off>\".")
+        .arg(briefPath, id);
+}
+
 // ---- Proposed plans ----
 
 QString newProposalId(const std::function<bool(const QString&)>& taken, const std::function<int(int)>& random) {
