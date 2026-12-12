@@ -18,6 +18,10 @@ turns it into a task with one worker in its own worktree. When the worker
 reports, Cortland runs the repo's checks, and the item waits for you to
 accept it. A queue never merges, pushes or accepts anything by itself.
 
+Use it for tracked, isolated, asynchronous work: own worktree and branch,
+stacked phases. For a quick one-off in the current checkout that the agent in
+front of you supervises, use the `delegate` skill instead.
+
 It sits on top of what exists: tasks (`taskboard`), workers (`task_spawn`),
 worktrees (`pane_split --worktree`) and checks (`verify`). The new piece is
 the **runner**: Cortland acts as the task's lead, so no agent has to sit in a

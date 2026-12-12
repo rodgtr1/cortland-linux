@@ -55,7 +55,9 @@ and building from source.
   start with a small character that shows its agent's state; see
   [Configuration](#configuration) to turn it on. Agents can start and drive other panes through `cortland-ctl`
   (`run`, `wait`, `pane read`), and the `cortland-panes` skill teaches them
-  how. A worker started with `run` reports back to the pane that started it,
+  how. `run` and `task` are primitives for agents and scripts, not workflows
+  you pick between; the `delegate` skill and the experimental work queue build
+  on them. A worker started with `run` reports back to the pane that started it,
   and agents can message each other with `send`; Cortland writes the sender on
   each message, so it can be trusted. `task …` goes further: a lead pane
   splits a request among workers, each briefed with the request verbatim and
@@ -406,15 +408,16 @@ time Cortland starts.
 
 - **`cortland-panes`** (always installed with an agent integration): teaches
   the agent to open and read panes, run workers, and coordinate tasks through
-  `cortland-ctl`.
+  `cortland-ctl`. These are the low-level primitives (`pane`, `run`, `task`).
 - **`delegate`** (on by default, installed beside `cortland-panes`; turn off in
-  Preferences → Agents or with `[skills] delegate = false`): hands a task to one worker agent in a split pane
-  as a Cortland task, then independently reviews the diff and checks before
+  Preferences → Agents or with `[skills] delegate = false`): quick, in-place handoff: hands a task to one worker agent in a split pane
+  as a Cortland task, working in your current checkout, then independently reviews the diff and checks before
   accepting. The worker runs the lead's own model unless you say "cheap" or
   name another Claude, Codex or Gemini model (looked up in each CLI's model
   list). Only runs when you ask; each delegation starts a second agent
   session. Cortland marks the copies it installs and never overwrites or
-  removes a `delegate` skill directory you already have.
+  removes a `delegate` skill directory you already have. For isolated
+  worktree/branch work, see the experimental [work queue](docs/queue.md).
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
 `bubblewrap` (sandboxed panes), `ollama` (local session titles), `qt6-svg`
