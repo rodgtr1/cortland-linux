@@ -5128,7 +5128,7 @@ private slots:
         QCOMPARE(e.value(QStringLiteral("mode")).toString(), QStringLiteral("suggest"));
         QCOMPARE(e.value(QStringLiteral("text")).toString(), it.verdictText);
         // In the task file: the review's start and its verdict with its reasons.
-        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("Verdict, review 1 (review: suggest): send back.")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("Verdict, review 1 (review: suggest): send it back.")), 5000);
         QVERIFY(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("The empty case isn't handled")));
         QVERIFY(r.taskFile(QStringLiteral("qrevb")).contains(QStringLiteral("| reviewer |")));
         // Yours to act on: a needs-you event of kind review.
@@ -5980,7 +5980,7 @@ private slots:
         QCOMPARE(it.verdict, QStringLiteral("needs_you"));
         QVERIFY2(it.verdictText.startsWith(
                      QStringLiteral("The reviewer changed the worktree (1 new commit; modified: notes.txt), so its "
-                                    "verdict (accepted) isn't acted on.")),
+                                    "verdict (approved) isn't acted on.")),
                  qPrintable(it.verdictText));
         QVERIFY(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"));
         const QJsonObject last = r.show(QStringLiteral("qrevc")).value(QStringLiteral("reviews")).toArray().last().toObject();
