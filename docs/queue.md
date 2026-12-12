@@ -326,15 +326,14 @@ it. Drop a fix you don't want.
 Actions: **Copy branch**; **Open diff**, the whole stack against its base in
 a changes pane (on the last item's worktree if it's still there, else a
 worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
-installed, opens the browser on the branch's open PR, or else on GitHub's
-compare page to open one (`…/compare/<base>...<branch>?expand=1`), where you
-write and create it. Cortland never pushes, creates a PR or merges. Until
-the branch is pushed (git has `origin/<branch>`: a local check, so it's as
-fresh as your last push or fetch), the card shows "Push the branch first"
-with **Copy** in place of Open PR, which copies `git push -u origin
-<branch>` for you to run; once you've pushed, Open PR is back. If GitHub
-doesn't have the branch after all (deleted there since), Open PR says "Push
-<branch> first: git push -u origin <branch>".
+installed, pushes the branch (`git push -u origin <branch>`, every time, so
+the PR has what the branch holds now), then opens the browser on the
+branch's open PR, or creates one onto the stack's base first (`gh pr
+create`: the stack's title, and a body listing each phase with its review
+verdict, who accepted it and its sign-off, then the fix items). The button
+says "Opening PR…" meanwhile. A push that fails (no `origin`, rejected)
+says why, and nothing is created. Cortland pushes and creates a PR only
+when you click Open PR, and never merges.
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main

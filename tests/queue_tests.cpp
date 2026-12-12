@@ -2354,6 +2354,41 @@ private slots:
         QCOMPARE(view["loose"].toArray().first().toObject()["status"].toString(), QStringLiteral("Blocked · asks you"));
     }
 
+    // The Stack ready card's PR: the stack's title, each phase with its
+    // verdict, who accepted it and the sign-off, then the fixes.
+    void stackPrTitleAndBody() {
+        Stack st;
+        st.id = QStringLiteral("sabcd");
+        st.title = QStringLiteral("Parser");
+        Item a = make(QStringLiteral("qa"), State::Done, {}, QStringLiteral("queue/qa"));
+        a.title = QStringLiteral("Phase 1: tokens");
+        a.verdict = QStringLiteral("accept");
+        a.reviewModel = QStringLiteral("opus");
+        a.verdictText = QStringLiteral("Tokens covered.\nTests pass.");
+        a.acceptedBy = QStringLiteral("agent");
+        Item b = make(QStringLiteral("qb"), State::Done, {}, QStringLiteral("queue/qb"));
+        b.title = QStringLiteral("Phase 2: grammar");
+        b.acceptedBy = QStringLiteral("you");
+        Item f = make(QStringLiteral("qf"), State::Draft);
+        f.title = QStringLiteral("Cover the empty case");
+        StackReady r;
+        r.phases = {QStringLiteral("qa"), QStringLiteral("qb")};
+        r.fixes = {QStringLiteral("qf")};
+        r.openFixes = {QStringLiteral("qf")};
+        QCOMPARE(stackPrTitle(st), QStringLiteral("Parser"));
+        QCOMPARE(stackPrBody(st, r, {a, b, f}),
+                 QStringLiteral("## Phases\n\n"
+                                "1. tokens · review (opus): %1 · accepted by agent\n"
+                                "   > Tokens covered.\n"
+                                "   > Tests pass.\n"
+                                "2. grammar · accepted by you\n"
+                                "\n## Fixes\n\n"
+                                "- Cover the empty case · draft, not on this branch\n")
+                     .arg(verdictLabel(QStringLiteral("accept"))));
+        st.title.clear();
+        QCOMPARE(stackPrTitle(st), QStringLiteral("sabcd"));
+    }
+
     void compareUrlForAPullRequest() {
         QCOMPARE(compareUrl("https://github.com/o/r", "main", "queue/qaaaa-a b"),
                  QStringLiteral("https://github.com/o/r/compare/main...queue/qaaaa-a%20b?expand=1"));

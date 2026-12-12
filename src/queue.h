@@ -464,6 +464,11 @@ QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items);
 // <repoUrl>/compare/<base>...<branch>?expand=1, each part URL-encoded but
 // its slashes. Empty unless repoUrl is an https URL.
 QString compareUrl(const QString& repoUrl, const QString& base, const QString& branch);
+// The Stack ready card's PR (queue_stack_pr creates it): its title is the
+// stack's; its body lists each phase with the agent review's verdict, who
+// accepted it and the sign-off, then the fix items with their state.
+QString stackPrTitle(const Stack& stack);
+QString stackPrBody(const Stack& stack, const StackReady& ready, const QList<Item>& items);
 
 // ---- The panel and the folder (phase 3) ----
 

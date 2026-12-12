@@ -197,27 +197,27 @@ Rectangle {
     // --- Stack ready: the stack's one PR -------------------------------------------------------
     // Its branch (the newest accepted item's) holds every phase. Open diff
     // opens it against its base in a checkout of it (cortlandd reuses the
-    // item's worktree or makes one); Open PR opens GitHub's page (the PR, or
-    // the compare page to open one), never pushing, creating or merging.
+    // item's worktree or makes one); Open PR pushes the branch, creates its
+    // PR unless one is open, and opens it in the browser; never merges.
     function copyBranch(branch) {
         desktop.copyText(branch)
         say(qsTr("Copied %1").arg(branch), false)
     }
-    // Not on GitHub yet (cortlandd's ready.pushed): the command to push it,
-    // for the person to run; Cortland never pushes.
-    function pushCommand(branch) { return "git push -u origin " + branch }
-    function copyPush(branch) {
-        desktop.copyText(pushCommand(branch))
-        say(qsTr("Copied %1").arg(pushCommand(branch)), false)
-    }
     function openStackDiff(stack) {
         act("queue_stack_diff", stack, {}, (res) => openDiff(res.worktree, res.base || qm.defaultBranch))
     }
+    // The stack whose Open PR is at work (a push and gh take a while).
+    property string openingPr: ""
     function openStackPr(stack) {
-        act("queue_stack_pr", stack, {}, (res) => {
+        if (openingPr) return
+        openingPr = stack
+        say(qsTr("Pushing the branch and opening its pull request\u2026"), false)
+        qm.request({ action: "queue_stack_pr", id: stack }, (ok, res) => {
+            openingPr = ""
+            if (!ok) { say(String(res), true); return }
             Qt.openUrlExternally(res.url)
-            say(res.existing ? qsTr("Opened its pull request on GitHub.")
-                             : qsTr("Opened GitHub's page for a pull request of %1 onto %2.").arg(res.branch).arg(res.base), false)
+            say(res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
+                             : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
@@ -1243,35 +1243,15 @@ Rectangle {
                                         text: qsTr("Open diff"); size: 32
                                         onClicked: view.openStackDiff(card.n.id)
                                     }
-                                    // Not pushed yet: say so calmly, with the command to
-                                    // copy, in place of an Open PR that would fail.
-                                    Row {
-                                        objectName: "queueStackPush:" + card.n.id
-                                        visible: card.n.role === "stack_ready" && !!card.n.ready && card.n.ready.pushed === false
-                                        spacing: view.px(8)
-                                        Text {
-                                            objectName: "queueStackPushText:" + card.n.id
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: qsTr("Push the branch first")
-                                            color: view.cSub
-                                            font.pixelSize: view.px(12)
-                                        }
-                                        QueueButton {
-                                            id: pushCopy
-                                            objectName: "queueStackPushCopy:" + card.n.id
-                                            qv: view
-                                            property bool copied: false
-                                            text: copied ? qsTr("Copied") : qsTr("Copy"); size: 32
-                                            onClicked: { view.copyPush(card.n.ready.branch); copied = true; copiedTimer.restart() }
-                                            Timer { id: copiedTimer; interval: 2000; onTriggered: pushCopy.copied = false }
-                                        }
-                                    }
                                     QueueButton {
                                         objectName: "queueStackPr:" + card.n.id
                                         qv: view
+                                        // Pushes the branch, creates its PR (or finds the
+                                        // open one), and opens it.
                                         visible: card.n.role === "stack_ready" && !!view.status.gh
-                                             && !(card.n.ready && card.n.ready.pushed === false)
-                                        text: qsTr("Open PR"); primary: true; size: 32
+                                        readonly property bool busy: view.openingPr === card.n.id
+                                        enabled: !busy
+                                        text: busy ? qsTr("Opening PR\u2026") : qsTr("Open PR"); primary: true; size: 32
                                         onClicked: view.openStackPr(card.n.id)
                                     }
                                     QueueButton {

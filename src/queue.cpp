@@ -1692,6 +1692,46 @@ QString compareUrl(const QString& repoUrl, const QString& base, const QString& b
     return QStringLiteral("%1/compare/%2...%3?expand=1").arg(url, enc(base), enc(branch));
 }
 
+QString stackPrTitle(const Stack& stack) {
+    const QString t = stack.title.trimmed();
+    return t.isEmpty() ? stack.id : t;
+}
+
+QString stackPrBody(const Stack& stack, const StackReady& r, const QList<Item>& items) {
+    QHash<QString, const Item*> byId;
+    for (const Item& it : items) byId.insert(it.id, &it);
+    QStringList out;
+    const QString intro = stack.body.trimmed();
+    if (!intro.isEmpty()) out << intro << QString();
+    out << QStringLiteral("## Phases") << QString();
+    int n = 0;
+    for (const QString& id : r.phases) {
+        const Item* it = byId.value(id);
+        if (!it) continue;
+        QStringList parts{QStringLiteral("%1. %2").arg(++n).arg(withoutPhase(it->title))};
+        if (const QString v = verdictLabel(it->verdict); !v.isEmpty())
+            parts << (it->reviewModel.isEmpty() ? QStringLiteral("review: %1").arg(v)
+                                                : QStringLiteral("review (%1): %2").arg(it->reviewModel, v));
+        if (it->acceptedBy == QLatin1String("agent")) parts << QStringLiteral("accepted by agent");
+        else if (it->acceptedBy == QLatin1String("you")) parts << QStringLiteral("accepted by you");
+        out << parts.join(QStringLiteral(" · "));
+        const QString signoff = it->verdictText.trimmed();
+        if (!signoff.isEmpty())
+            for (const QString& line : signoff.split(QLatin1Char('\n')))
+                out << (line.trimmed().isEmpty() ? QStringLiteral("   >") : QStringLiteral("   > ") + line);
+    }
+    QStringList fixes;
+    for (const QString& id : r.fixes) {
+        const Item* it = byId.value(id);
+        if (!it) continue;
+        fixes << QStringLiteral("- %1 · %2%3")
+                     .arg(it->title, stateName(it->state),
+                          r.openFixes.contains(id) ? QStringLiteral(", not on this branch") : QString());
+    }
+    if (!fixes.isEmpty()) out << QString() << QStringLiteral("## Fixes") << QString() << fixes;
+    return out.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
                       bool runnerOn) {
     QHash<QString, QJsonObject> byId;

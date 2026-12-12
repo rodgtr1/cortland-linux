@@ -5338,42 +5338,49 @@ private slots:
             QCOMPARE(QString::fromUtf8(g.readAllStandardOutput()).trimmed(), QStringLiteral("queue/qsrab-b"));
         }
 
-        // Open PR: a fake gh; never a push.
+        // Open PR: pushes the branch, then creates its PR with a fake gh (or
+        // finds the open one); never merges.
         const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
         q.rig.write(QStringLiteral("bin/gh"),
                     "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
                     "case \"$1 $2\" in\n"
                     "  'pr view') if [ -e \"$d/pr-open\" ]; then echo '{\"url\":\"https://github.com/o/r/pull/7\",\"state\":\"OPEN\"}'; "
                     "exit 0; fi; echo 'no pull requests found' >&2; exit 1;;\n"
-                    "  'repo view') echo '{\"url\":\"https://github.com/o/r\"}';;\n"
+                    "  'pr create') echo 'https://github.com/o/r/pull/8';;\n"
                     "  *) exit 1;;\nesac\n");
         QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
         const QByteArray oldPath = qgetenv("PATH");
         qputenv("PATH", bin.toUtf8() + ":" + oldPath);
         auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
         QVERIFY(q.status().value(QStringLiteral("gh")).toBool());
+        // No origin to push to: git's reason, and no PR.
+        QJsonObject pr = ipc("queue_stack_pr", st.id);
+        QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(pr.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("Couldn't push queue/qsrab-b: ")),
+                 qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QVERIFY(!q.rig.read(QStringLiteral("bin/gh.log")).contains("create"));
         const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
         QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
         q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
-        QJsonObject pr = ipc("queue_stack_pr", st.id);
-        QVERIFY(!pr.value(QStringLiteral("ok")).toBool());
-        QCOMPARE(pr.value(QStringLiteral("error")).toString(),
-                 QStringLiteral("Push queue/qsrab-b first: git push -u origin queue/qsrab-b"));
-        // ready.pushed: git's own record of origin's branch (no network), so
-        // the card says "push it first" before anyone clicks Open PR.
         QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(false));
-        q.rig.git({QStringLiteral("push"), QStringLiteral("-q"), QStringLiteral("origin"), QStringLiteral("queue/qsrab-b")});
-        QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(true));
         pr = ipc("queue_stack_pr", st.id);
         QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
         QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
-                 QStringLiteral("https://github.com/o/r/compare/main...queue/qsrab-b?expand=1"));
+                 QStringLiteral("https://github.com/o/r/pull/8"));
+        QVERIFY(!pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("existing")).toBool());
+        QCOMPARE(readyOf().value(QStringLiteral("pushed")), QJsonValue(true));  // on origin now
+        {
+            const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
+            QVERIFY2(log.contains("pr create --base main --head queue/qsrab-b --title Parser --body "), log.constData());
+            QVERIFY2(log.contains("## Phases"), log.constData());
+        }
         q.rig.write(QStringLiteral("bin/pr-open"), "");
         pr = ipc("queue_stack_pr", st.id).value(QStringLiteral("result")).toObject();
         QCOMPARE(pr.value(QStringLiteral("url")).toString(), QStringLiteral("https://github.com/o/r/pull/7"));
         QVERIFY(pr.value(QStringLiteral("existing")).toBool());
         const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
-        QVERIFY2(!log.contains("create") && !log.contains("merge"), log.constData());
+        QCOMPARE(log.count("pr create"), 1);
+        QVERIFY2(!log.contains("merge"), log.constData());
 
         // Dismiss: in the stack file, and no event.
         QVERIFY(ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());

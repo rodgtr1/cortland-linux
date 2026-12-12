@@ -852,8 +852,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     }
 
     // A Stack ready card's actions: Dismiss, Open diff (the whole stack in a
-    // checkout of its branch), Open PR (GitHub's page for it; never pushes,
-    // creates or merges anything).
+    // checkout of its branch), Open PR (you clicked it: pushes the branch,
+    // creates its PR unless one is open, and answers its URL; never merges).
     if (action == QLatin1String("queue_stack_dismiss") || action == QLatin1String("queue_stack_diff") ||
         action == QLatin1String("queue_stack_pr")) {
         const QString sid = r.value(QStringLiteral("id")).toString().trimmed().toLower();
@@ -872,9 +872,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         }
         const bool pr = action == QLatin1String("queue_stack_pr");
         const QString branch = rd.branch, base = rd.base;
+        const QList<queue::Item> items = queue::loadItems(qdir);
+        const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, items);
         inBackground(
             this,
-            [root, branch, base, pr]() -> QJsonObject {
+            [root, branch, base, pr, title, body]() -> QJsonObject {
                 if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                 if (!pr) {
                     // Its worktree if it's still there, else one made for it.
@@ -886,6 +888,17 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty())
                     return {{QStringLiteral("error"), QStringLiteral("Open PR needs the GitHub CLI (gh)")}};
                 QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), base}};
+                // Pushed first, every time: the PR shows what the branch
+                // holds now (a fix accepted since the last push included).
+                // Both ends named, so push.default can't send it elsewhere.
+                const Git push = git(root, {QStringLiteral("push"), QStringLiteral("-u"), QStringLiteral("origin"),
+                                            QStringLiteral("refs/heads/%1:refs/heads/%1").arg(branch)});
+                if (!push.ok) {
+                    const QString why = push.err.trimmed().split(QLatin1Char('\n')).last();
+                    return {{QStringLiteral("error"), QStringLiteral("Couldn't push %1: %2")
+                                                          .arg(branch, why.isEmpty() ? QStringLiteral("git push failed") : why)}};
+                }
+                out[QStringLiteral("pushed")] = true;
                 // A PR already open for the branch: that one.
                 const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), branch, QStringLiteral("--json"),
                                            QStringLiteral("url,state")});
@@ -895,20 +908,18 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     out[QStringLiteral("existing")] = true;
                     return out;
                 }
-                // Else GitHub's page for opening one, which needs the branch there.
-                const Git remote = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
-                                              QStringLiteral("refs/heads/") + branch});
-                if (!remote.ok || remote.out.trimmed().isEmpty())
-                    return {{QStringLiteral("error"),
-                             QStringLiteral("Push %1 first: git push -u origin %1").arg(branch)}};
-                const Git repo = gh(root, {QStringLiteral("repo"), QStringLiteral("view"), QStringLiteral("--json"),
-                                           QStringLiteral("url")});
-                const QString url = queue::compareUrl(
-                    QJsonDocument::fromJson(repo.out.toUtf8()).object().value(QStringLiteral("url")).toString(), base, branch);
-                if (url.isEmpty())
-                    return {{QStringLiteral("error"),
-                             QStringLiteral("gh couldn't name this repository on GitHub: %1")
-                                 .arg(repo.err.trimmed().isEmpty() ? QStringLiteral("no URL") : repo.err.trimmed())}};
+                // Else it's created, from the stack's title and sign-offs.
+                const Git create = gh(root, {QStringLiteral("pr"), QStringLiteral("create"), QStringLiteral("--base"), base,
+                                             QStringLiteral("--head"), branch, QStringLiteral("--title"), title,
+                                             QStringLiteral("--body"), body});
+                QString url;
+                for (const QString& line : create.out.split(QLatin1Char('\n')))
+                    if (line.trimmed().startsWith(QLatin1String("https://"))) url = line.trimmed();
+                if (!create.ok || url.isEmpty()) {
+                    const QString why = (create.err.trimmed().isEmpty() ? create.out : create.err).trimmed();
+                    return {{QStringLiteral("error"), QStringLiteral("gh couldn't create the pull request: %1")
+                                                          .arg(why.isEmpty() ? QStringLiteral("no URL") : why)}};
+                }
                 out[QStringLiteral("url")] = url;
                 out[QStringLiteral("existing")] = false;
                 return out;
