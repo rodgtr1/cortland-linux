@@ -47,6 +47,13 @@ class QueueModel : public QObject {
     Q_PROPERTY(QString paneId READ paneId WRITE setPaneId NOTIFY paneIdChanged)
     // Shown: refreshes only while true.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
+    // Keeps `attention` live while not shown (the rail's Queue badge): on
+    // each event only queue_list is asked, and the view isn't reshaped.
+    Q_PROPERTY(bool counting READ counting WRITE setCounting NOTIFY countingChanged)
+    // What needs you, as the rail's badge counts it: items in review,
+    // blocked or stale (the Needs you strip's own, so not one the agent is
+    // reviewing or whose question its lead has) plus plans agents proposed.
+    Q_PROPERTY(int attention READ attention NOTIFY attentionChanged)
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
     Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
@@ -76,6 +83,11 @@ public:
     void setPaneId(const QString& id);
     bool active() const { return m_active; }
     void setActive(bool on);
+    bool counting() const { return m_counting; }
+    void setCounting(bool on);
+    int attention() const { return m_attention; }
+    // The badge's count from queue::panelView's counts and the proposals.
+    static int attentionOf(const QJsonObject& counts, qsizetype proposals);
     QString root() const { return m_root; }
     QString repoName() const;
     QString defaultBranch() const { return m_defaultBranch; }
@@ -119,11 +131,16 @@ signals:
     void directoryChanged();
     void paneIdChanged();
     void activeChanged();
+    void countingChanged();
+    void attentionChanged();
     void changed();
     void loadingChanged();
 
 private:
     void reshape();
+    // Not shown but counting: queue_list alone, for `attention`.
+    void refreshCount();
+    void setAttention(int n);
     void scheduleRefresh();
     void finish(const QJsonObject& list, const QJsonObject& status, int generation);
     void call(const QJsonObject& request, const QJSValue& callback);
@@ -134,6 +151,10 @@ private:
     QString m_directory;
     QString m_paneId;
     bool m_active = false;
+    bool m_counting = false;
+    int m_attention = 0;
+    int m_countGeneration = 0;
+    QString m_countRoot;  // the repository the last count was for
     bool m_dirty = true;
     bool m_loaded = false;
     QString m_root;

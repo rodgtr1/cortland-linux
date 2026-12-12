@@ -33,6 +33,9 @@ Rectangle {
     property string paneId: ""
     // On screen: the model only asks cortlandd while it is.
     property bool shown: true
+    // Keeps model.attention (the rail's Queue badge) live while not shown:
+    // a light queue_list on each change, no view.
+    property bool counting: false
     readonly property bool narrow: width < 620
     property alias model: qm
     readonly property alias drawerItem: drawer  // scripts and screenshots
@@ -54,6 +57,7 @@ Rectangle {
         directory: view.directory
         paneId: view.paneId
         active: view.shown && config.queueEnabled && view.visible
+        counting: view.counting && config.queueEnabled
     }
 
     // --- the look ----------------------------------------------------------------------------

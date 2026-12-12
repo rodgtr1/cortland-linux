@@ -96,6 +96,8 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QString directory MEMBER m_directory NOTIFY changed)
     Q_PROPERTY(QString paneId MEMBER m_paneId NOTIFY changed)
     Q_PROPERTY(bool active MEMBER m_active NOTIFY changed)
+    Q_PROPERTY(bool counting MEMBER m_counting NOTIFY changed)
+    Q_PROPERTY(int attention READ attention NOTIFY changed)
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
     Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
@@ -121,6 +123,7 @@ public:
     static inline bool s_running = false;    // queue_status's running (the runner on)
     static inline QStringList s_videoOpens;  // openEvidenceVideo's "id path", each call
     static inline bool s_videoOk = false;    // openEvidenceVideo opens it
+    static inline int s_attention = 0;       // the rail's Queue badge count
     // Requests answered later (flush()), as cortlandd's replies come.
     static inline bool s_defer = false;
     static inline QList<std::function<void()>> s_pending;
@@ -134,6 +137,7 @@ public:
     QString repoName() const { return QStringLiteral("fake"); }
     QString defaultBranch() const { return QStringLiteral("main"); }
     QVariantMap view() const { return s_view; }
+    int attention() const { return s_attention; }
     QVariantMap status() const { return {{"running", s_running}, {"has_checks", s_hasChecks}, {"gh", s_gh}}; }
     QStringList errors() const { return {}; }
     QString error() const { return {}; }
@@ -168,6 +172,7 @@ private:
     QString m_directory;
     QString m_paneId;
     bool m_active = false;
+    bool m_counting = false;
 };
 
 // Preferences' Ollama model list, empty: the dialog loads without a server.
@@ -6865,6 +6870,204 @@ private slots:
         QFile::remove(b + "/.complete");
         QCOMPARE(portableruntime::stage(bundle, root, "0.1.3-bbb"), b);
         QVERIFY(QFileInfo::exists(b + "/.complete"));
+    }
+
+    // The rail's Queue badge stays live while the panel is hidden: a model
+    // that's counting but not active asks queue_list alone on each change
+    // (no queue_status, no view), and counts what Needs you shows (review,
+    // blocked, stale; not one the agent reviews or its lead has) plus the
+    // proposals.
+    void queueModelCountsAttentionWhileHidden() {
+        QTemporaryDir dir;
+        const QString root = dir.path() + "/repo";
+        QVERIFY(QDir().mkpath(root));
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        QJsonArray items{QJsonObject{{"id", "q1"}, {"title", "a"}, {"state", "review"}},
+                         QJsonObject{{"id", "q2"}, {"title", "b"}, {"state", "running"}},
+                         QJsonObject{{"id", "q3"}, {"title", "c"}, {"state", "review"}, {"agent_review", "reviewing"}},
+                         QJsonObject{{"id", "q4"}, {"title", "d"}, {"state", "blocked"}, {"lead_asked", "x"}}};
+        QJsonArray proposals{QJsonObject{{"id", "p1"}, {"title", "plan"}}};
+        QStringList asked;
+        connect(&server, &IpcServer::request, this, [&](IpcConnection* c, const QByteArray& line) {
+            const QString action = QJsonDocument::fromJson(line).object().value("action").toString();
+            asked << action;
+            if (action == "queue_list")
+                return c->reply({{"ok", true},
+                                 {"result", QJsonObject{{"root", root}, {"default_branch", "main"}, {"items", items},
+                                                        {"stacks", QJsonArray{}}, {"proposals", proposals}}}});
+            c->reply({{"ok", true}, {"result", QJsonObject{{"running", true}}}});
+        });
+        const QString savedSocket = QueueModel::socketPath();
+        QueueModel::setSocketPath(server.path());
+        auto restore = qScopeGuard([&] { QueueModel::setSocketPath(savedSocket); });
+
+        QueueModel model;
+        QSignalSpy changed(&model, &QueueModel::changed);
+        model.setDirectory(root);
+        QTest::qWait(300);
+        QVERIFY2(asked.isEmpty(), qPrintable(asked.join(",")));  // neither shown nor counting: nothing
+
+        // Counting: review q1 plus the proposal.
+        model.setCounting(true);
+        QTRY_COMPARE(model.attention(), 2);
+        QCOMPARE(asked, QStringList{"queue_list"});
+        QCOMPARE(changed.count(), 0);  // the view untouched
+        QVERIFY(model.view().isEmpty());
+
+        // An item comes to need you while another panel shows: the event recounts.
+        items << QJsonObject{{"id", "q5"}, {"title", "e"}, {"state", "stale"}};
+        items << QJsonObject{{"id", "q6"}, {"title", "f"}, {"state", "blocked"}};
+        asked.clear();
+        QueueEvents::instance()->notify(root);
+        QTRY_COMPARE(model.attention(), 4);
+        QCOMPARE(asked, QStringList{"queue_list"});
+        // Another repository's change isn't this one's.
+        asked.clear();
+        QueueEvents::instance()->notify(dir.path() + "/other");
+        QTest::qWait(300);
+        QVERIFY(asked.isEmpty());
+
+        // Shown: the full refresh, with the same count.
+        asked.clear();
+        model.setActive(true);
+        QTRY_VERIFY(asked.size() == 2 && !model.loading() && model.loaded());
+        QCOMPARE(model.attention(), 4);
+        QVERIFY(!model.view().isEmpty());
+
+        // Hidden again, a plan dropped: counted without the view.
+        model.setActive(false);
+        proposals = {};
+        asked.clear();
+        QueueEvents::instance()->notify(root);
+        QTRY_COMPARE(model.attention(), 3);
+        QCOMPARE(asked, QStringList{"queue_list"});
+
+        // Counting off (the queue turned off): no badge.
+        model.setCounting(false);
+        QCOMPARE(model.attention(), 0);
+    }
+
+    // The window's wiring, as Main.qml has it: the rail's Queue badge shows
+    // what the sidebar's queue model counts while Files is the panel open
+    // (the model counting, not active), and Ctrl+Shift+Q toggles the Queue
+    // panel only while the queue is on and the window local.
+    void queueRailBadgeAndShortcut() {
+        { QueueHarness registerFake(300); }  // registers FakeQueueModel as QueueModel
+        static QtMessageHandler previous = nullptr;
+        previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+            // The stubs leave the other panels' bindings undefined.
+            if (t == QtDebugMsg || t == QtInfoMsg || !msg.contains(QLatin1String(".qml:"))) previous(t, ctx, msg);
+        });
+        const auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(previous); });
+        FakeQueueModel::s_attention = 0;
+        auto resetAttention = qScopeGuard([] { FakeQueueModel::s_attention = 0; });
+        QTemporaryDir themeDir;
+        Theme theme(themeDir.path());
+        QQmlPropertyMap config, remote, stub;
+        config.insert("fontFamily", QString());
+        config.insert("sidebarTextScale", 1.0);
+        config.insert("queueEnabled", true);
+        config.insert("queueMaxRunning", 2);
+        config.insert("padding", 8);
+        remote.insert("isRemote", false);
+        remote.insert("fsSupported", true);
+        FakeDesktop desktop;
+        QQuickView window;
+        for (const char* name : {"automation", "approvals", "gitModel", "fileTree", "searchModel", "worktreeModel",
+                                 "changesSelection", "prModel", "verifyModel", "paletteHelper", "queueEvents"})
+            window.rootContext()->setContextProperty(name, &stub);
+        window.rootContext()->setContextProperty("appTheme", &theme);
+        window.rootContext()->setContextProperty("config", &config);
+        window.rootContext()->setContextProperty("remoteHelper", &remote);
+        window.rootContext()->setContextProperty("desktop", &desktop);
+        const QUrl url("qrc:/QueueRailHarness.qml");
+        auto* c = new QQmlComponent(window.engine(), &window);
+        c->setData("import QtQuick\n"
+                   "Item { id: win; width: 500; height: 600\n"
+                   "  property string sidebarPanel: \"files\"\n"
+                   "  property bool sidebarVisible: true\n"
+                   "  function togglePanel(id) {\n"
+                   "    if (sidebarVisible && sidebarPanel === id) sidebarVisible = false\n"
+                   "    else { sidebarPanel = id; sidebarVisible = true } }\n"
+                   "  ActivityRail { id: rail; objectName: \"rail\"; height: parent.height\n"
+                   "    panel: win.sidebarPanel; sidebarVisible: win.sidebarVisible\n"
+                   "    queueBadge: config.queueEnabled && !remoteHelper.isRemote ? sidebar.queueAttention : 0 }\n"
+                   "  Sidebar { id: sidebar; objectName: \"sidebar\"; x: rail.width; width: 300; height: parent.height\n"
+                   "    visible: win.sidebarVisible; panel: win.sidebarPanel; directory: \"/tmp/fake-queue-repo\" }\n"
+                   "  QueueShortcut { target: win }\n"
+                   "}",
+                   url);
+        QObject* root = c->create();
+        QVERIFY2(root, qPrintable(c->errorString()));
+        window.setContent(url, c, root);
+        window.resize(500, 600);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QObject* sidebar = root->findChild<QObject*>("sidebar");
+        auto* rail = root->findChild<QQuickItem*>("rail");
+        QVERIFY(sidebar && rail);
+        QObject* model = sidebar->property("queueView").value<QObject*>()->property("model").value<QObject*>();
+        QVERIFY(model);
+        std::function<QQuickItem*(QQuickItem*)> badgeIn = [&](QQuickItem* in) -> QQuickItem* {
+            if (in->objectName() == "railBadge_queue") return in;
+            for (QQuickItem* ch : in->childItems())
+                if (QQuickItem* hit = badgeIn(ch)) return hit;
+            return nullptr;
+        };
+        QQuickItem* badge = nullptr;
+        QTRY_VERIFY((badge = badgeIn(rail)) != nullptr);
+
+        // Files open: the queue's model counts but isn't active.
+        QCOMPARE(root->property("sidebarPanel").toString(), QString("files"));
+        QVERIFY(model->property("counting").toBool());
+        QVERIFY(!model->property("active").toBool());
+        QVERIFY(!badge->isVisible());
+
+        // Something comes to need you: the badge, without opening the panel.
+        FakeQueueModel::s_attention = 3;
+        QMetaObject::invokeMethod(model, "changed");
+        QTRY_VERIFY(badge->isVisible());
+        QCOMPARE(rail->property("queueBadge").toInt(), 3);
+        QCOMPARE(badge->property("count").toInt(), 3);
+        QCOMPARE(root->property("sidebarPanel").toString(), QString("files"));
+        FakeQueueModel::s_attention = 12;
+        QMetaObject::invokeMethod(model, "changed");
+        QTRY_COMPARE(badge->property("count").toInt(), 12);
+        bool shows9 = false;
+        for (QQuickItem* ch : badge->childItems())
+            if (ch->property("text").toString() == "9+") shows9 = true;
+        QVERIFY(shows9);
+
+        // Ctrl+Shift+Q: the Queue panel; again, the sidebar hides.
+        QTest::keyClick(&window, Qt::Key_Q, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(root->property("sidebarPanel").toString(), QString("queue"));
+        QVERIFY(root->property("sidebarVisible").toBool());
+        QTRY_VERIFY(model->property("active").toBool());
+        QTest::keyClick(&window, Qt::Key_Q, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(!root->property("sidebarVisible").toBool());
+        // Hidden sidebar: still counting, so the badge stays.
+        QVERIFY(model->property("counting").toBool());
+        QVERIFY(badge->isVisible());
+
+        // The queue off: no badge, and the shortcut does nothing.
+        root->setProperty("sidebarPanel", "files");
+        root->setProperty("sidebarVisible", true);
+        config.insert("queueEnabled", false);
+        QTRY_VERIFY(!badgeIn(rail) || !badgeIn(rail)->isVisible());
+        QVERIFY(!model->property("counting").toBool());
+        QTest::keyClick(&window, Qt::Key_Q, Qt::ControlModifier | Qt::ShiftModifier);
+        QTest::qWait(100);
+        QCOMPARE(root->property("sidebarPanel").toString(), QString("files"));
+        QVERIFY(root->property("sidebarVisible").toBool());
+
+        // On, but a remote window: nothing either.
+        remote.insert("isRemote", true);
+        config.insert("queueEnabled", true);
+        QTest::keyClick(&window, Qt::Key_Q, Qt::ControlModifier | Qt::ShiftModifier);
+        QTest::qWait(100);
+        QCOMPARE(root->property("sidebarPanel").toString(), QString("files"));
+        QCOMPARE(rail->property("queueBadge").toInt(), 0);
     }
 
     // After Accept the panel keeps showing the queue: the focused worker's
