@@ -3584,7 +3584,8 @@ void DaemonServer::queueAskAgent(IpcConnection* conn, const QString& root, queue
     QString splitFrom;
     if (const DaemonSession* s = findSessionByPaneId(workerPane); s && !s->exited && !s->paneless && windowForSession(s))
         splitFrom = workerPane;
-    if (splitFrom.isEmpty()) splitFrom = queueTabPane(root);
+    const QString tab = queueTabKey(root, item);
+    if (splitFrom.isEmpty()) splitFrom = queueTabPane(root, tab);
     QJsonObject spawn{{QStringLiteral("action"), QStringLiteral("task_spawn")},
                       {QStringLiteral("task"), t.id},
                       {QStringLiteral("role"), QStringLiteral("drafter")},
@@ -3599,21 +3600,26 @@ void DaemonServer::queueAskAgent(IpcConnection* conn, const QString& root, queue
                       {QStringLiteral("sandbox"), true},
                       {QStringLiteral("sandbox_trust"), true},
                       {QStringLiteral("sandbox_ro"), QJsonArray{dir}}};
-    const bool opensTab = splitFrom.isEmpty();
-    if (opensTab) {
-        spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root);
+    // Opens the item's queue tab when none is there. If another pane is
+    // opening it right now, this one opens its own rather than waiting (the
+    // person is waiting on the reply); only the first opener marks the tab.
+    bool opensTab = false;
+    if (splitFrom.isEmpty()) {
+        spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root, tab);
         spawn[QStringLiteral("cwd")] = root;
-        m_queues[root].openingTab = true;
+        QueueRunner& run = m_queues[root];
+        opensTab = !run.openingTabs.contains(tab);
+        if (opensTab) run.openingTabs.insert(tab);
     } else {
         spawn[QStringLiteral("split_from")] = splitFrom;
     }
     const QString askedAt = record.value(QStringLiteral("asked_at")).toString(), taskId = t.id;
     QPointer<IpcConnection> c(conn);
     auto* spawned = new IpcConnection(
-        [this, c, root, id, askedAt, taskId, opensTab, by](const QJsonObject& resp) {
+        [this, c, root, id, askedAt, taskId, opensTab, tab, by](const QJsonObject& resp) {
             const QJsonObject pane = resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject();
             const QString paneId = pane.value(QStringLiteral("pane_id")).toString();
-            if (opensTab) queueTabOpened(root, paneId);
+            if (opensTab) queueTabOpened(root, tab, paneId);
             const QString qdir = queue::queueDir(root);
             QJsonObject d = readDraft(qdir, id);
             const bool ours = d.value(QStringLiteral("asked_at")).toString() == askedAt;
