@@ -16,12 +16,18 @@ Rectangle {
     property string glyph: ""
     // The mock's 36 px; 32 on the Needs you cards; 28 in the sidebar.
     property int size: qv.narrow ? 28 : 36
+    // Another label it switches to (Drop's "Drop it"): wide enough for either
+    // from the start, so the switch doesn't wrap it onto the next line of its
+    // Flow, away from where the second tap lands.
+    property string reserveText: ""
     readonly property alias hovered: hover.hovered
     signal clicked()
 
     visible: shown
-    implicitWidth: content.implicitWidth + 2 * qv.px(primary ? (size > 32 ? 18 : 14) : (size > 32 ? 16 : 12))
+    implicitWidth: content.implicitWidth + Math.max(0, Math.ceil(reserve.advanceWidth) - label.implicitWidth)
+                   + 2 * qv.px(primary ? (size > 32 ? 18 : 14) : (size > 32 ? 16 : 12))
                    - (glyph ? qv.px(2) : 0)
+    TextMetrics { id: reserve; font: label.font; text: pill.reserveText }
     implicitHeight: qv.px(size)
     radius: height / 2
     color: primary ? fill : (hover.hovered ? qv.cLine : "transparent")
