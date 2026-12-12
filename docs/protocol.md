@@ -2356,11 +2356,14 @@ passed on to `pane_split` only for a queue-led task, `sandbox_trust`, `env`
 with the person's git identity as `GIT_AUTHOR_*` / `GIT_COMMITTER_*` from the
 repository's git config, `sandbox_ro` with the main checkout's task folder,
 and `sandbox_rw` with the item's `sandbox_allow`),
-in the window's `Queue · <repo>` tab: split beside the newest of the queue's
-worker panes still open (`task_spawn`'s `split_from`, only it sends), else,
-with none open (the first worker, or you closed the tab), as the only pane of
-a new background tab of that name (`pane_split`'s `new_tab_title`, §3.12). A worker that
-starts while another is opening the tab waits for it and splits beside it.
+in the window's tab for its queue: one per stack (`Queue · <stack title>`),
+and one per item in no stack (`Queue · <item title>`, which its fixes join).
+It splits beside the newest worker pane of the same stack (or loose item)
+still open (`task_spawn`'s `split_from`, only it sends), else, with none open
+(the first worker, or you closed the tab), as the only pane of a new
+background tab of that name (`pane_split`'s `new_tab_title`, §3.12). A worker
+that starts while another is opening the same tab waits for it and splits
+beside it; another queue's worker opens its own tab meanwhile.
 There is no other pane in the tab, so it closes with its last worker
 (`pane_close` with `close_tab`). With no window attached nothing starts, and
 `why` says so.

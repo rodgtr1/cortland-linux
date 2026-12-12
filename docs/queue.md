@@ -416,9 +416,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   Stopping starts nothing new; workers already at work carry on.
 - **Concurrency:** `[queue] max_running = 2` (per repo), counting running,
   checking and blocked items. Capped by the 16-pane tab limit.
-- **Where workers live:** one tab per repo named `Queue · <repo>`, one pane
-  per item, and nothing else. The first worker's pane opens the tab, in the
-  background; later workers split beside a worker there. You can click in and
+- **Where workers live:** one tab per queue, one pane per item, and nothing
+  else: each stack has its own tab, `Queue · <stack title>`, and each item in
+  no stack its own, `Queue · <item title>` (its fixes join it there). Two
+  queues never share a tab, so a tab's badge is about one queue. The first
+  worker's pane opens the tab, in the background; later workers of the same
+  queue split beside a worker there. You can click in and
   watch any time. A worker's pane stays open through review so Send back
   reaches the same session. It closes on accept, drop or retry, and the tab
   closes with its last worker. If you close the tab, the next worker opens a

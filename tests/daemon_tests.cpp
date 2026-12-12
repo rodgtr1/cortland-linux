@@ -496,12 +496,22 @@ struct QueueTabRig {
         DaemonPty::killAllSessions(rig.sock);
         win.detach();
     }
-    void add(const QString& id) {
+    void add(const QString& id, const QString& stack = {}) {
         queue::Item it;
         it.id = id;
         it.title = QStringLiteral("item ") + id;
         it.state = queue::State::Ready;
+        it.stack = stack;
         queue::saveItem(qdir, it);
+    }
+    // A stack listing `items`, which add() puts in it.
+    void addStack(const QString& id, const QString& title, const QStringList& items) {
+        queue::Stack st;
+        st.id = id;
+        st.title = title;
+        st.items = items;
+        queue::createStack(qdir, st);
+        for (const QString& item : items) add(item, id);
     }
     QJsonObject start() {
         return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_start")}, {QStringLiteral("cwd"), root}});
@@ -515,7 +525,8 @@ struct QueueTabRig {
         return item ? item->task : QString();
     }
     QList<QJsonObject> splits() const { return window->requests(QStringLiteral("pane_split")); }
-    QString title() const { return QStringLiteral("Queue · %1").arg(QFileInfo(root).fileName()); }
+    // The tab of an item in no stack (add()'s title is "item <id>").
+    static QString title(const QString& id) { return QStringLiteral("Queue · item %1").arg(id); }
 };
 
 
@@ -6076,14 +6087,14 @@ private slots:
         QTest::qWait(500);  // the worker's own tab is open
         auto server = r.q.rig.daemon->server;
         const QString root = r.q.root;
-        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, true); }, Qt::BlockingQueuedConnection);
+        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, QStringLiteral("qtabw"), true); }, Qt::BlockingQueuedConnection);
         r.q.rig.write(QStringLiteral("go"), "");
         QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qtabw"))->state == queue::State::Review, 10000);
         QTest::qWait(1500);
         QCOMPARE(r.reviewerSplits().size(), 0);  // waiting on the tab
-        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, false); }, Qt::BlockingQueuedConnection);
+        QMetaObject::invokeMethod(server, [&] { server->setQueueOpeningTabForTest(root, QStringLiteral("qtabw"), false); }, Qt::BlockingQueuedConnection);
         QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 10000);
-        QCOMPARE(r.reviewerSplits().first().value(QStringLiteral("new_tab_title")).toString(), r.q.title());
+        QCOMPARE(r.reviewerSplits().first().value(QStringLiteral("new_tab_title")).toString(), r.q.title(QStringLiteral("qtabw")));
     }
 
     // An item a planning agent's pane adds (docs/queue.md, "Adding items"):
@@ -7551,8 +7562,9 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(ledgerEntries().isEmpty(), 5000);
     }
 
-    // (a) The first worker opens the "Queue · <repo>" tab itself, as its only
-    // pane: no shell is opened for workers to split from.
+    // (a) The first worker opens its queue's tab ("Queue · <item title>" for
+    // an item in no stack) itself, as its only pane: no shell is opened for
+    // workers to split from.
     void queueFirstWorkerOpensTheTab() {
         QueueTabRig q;
         wire(q.rig);
@@ -7564,7 +7576,7 @@ private slots:
         QCOMPARE(q.splits().size(), 1);
         const QJsonObject split = q.splits().first();
         QVERIFY(!split.contains(QStringLiteral("pane_id")));
-        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), q.title());
+        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), q.title(QStringLiteral("qtabb")));
         QCOMPARE(QFileInfo(split.value(QStringLiteral("cwd")).toString()).canonicalFilePath(), q.root);
         QVERIFY(split.value(QStringLiteral("worktree")).toString().startsWith(QStringLiteral("queue/qtabb")));
         // Its pane is the task's worker, and queue_status names no other pane.
@@ -7572,23 +7584,49 @@ private slots:
         QVERIFY(!q.status().contains(QStringLiteral("anchor_pane")));
     }
 
-    // (b) A second worker splits beside the first, in its tab.
+    // (b) A second worker of the same stack splits beside the first, in the
+    // stack's tab.
     void queueNextWorkerSplitsBesideTheFirst() {
         QueueTabRig q;
         wire(q.rig);
         QVERIFY(q.ready("max_running = 2\n"));
-        q.add(QStringLiteral("qtabb"));
-        q.add(QStringLiteral("qtabc"));
+        q.addStack(QStringLiteral("stabs"), QStringLiteral("# Tab stack"), {QStringLiteral("qtabb"), QStringLiteral("qtabc")});
         QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty(),
                                  15000);
         const QList<QJsonObject> splits = q.splits();
         QCOMPARE(splits.size(), 2);
-        QVERIFY(splits.at(0).value(QStringLiteral("new_tab_title")).isString());
+        QCOMPARE(splits.at(0).value(QStringLiteral("new_tab_title")).toString(), QStringLiteral("Queue · Tab stack"));
         QVERIFY(!splits.at(1).contains(QStringLiteral("new_tab_title")));
         // Its sandbox is its own, not the first worker's.
         QCOMPARE(splits.at(1).value(QStringLiteral("inherit_sandbox")), QJsonValue(false));
         QVERIFY(q.window->byPane.contains(splits.at(1).value(QStringLiteral("pane_id")).toString()));
+    }
+
+    // (b2) Two queues never share a tab: a worker of another stack, and one
+    // of an item in no stack, each open a tab of their own while the first
+    // stack's worker is still running.
+    void queueEachQueueOpensItsOwnTab() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 3\n"));
+        q.addStack(QStringLiteral("stabs"), QStringLiteral("First stack"), {QStringLiteral("qtabb")});
+        q.addStack(QStringLiteral("stabt"), QStringLiteral("Second stack"), {QStringLiteral("qtabc")});
+        q.add(QStringLiteral("qtabd"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty() &&
+                                     !q.taskOf(QStringLiteral("qtabd")).isEmpty(),
+                                 15000);
+        const QList<QJsonObject> splits = q.splits();
+        QCOMPARE(splits.size(), 3);
+        QStringList titles;
+        for (const QJsonObject& split : splits) {
+            QVERIFY(!split.contains(QStringLiteral("split_from")) && !split.contains(QStringLiteral("pane_id")));
+            titles << split.value(QStringLiteral("new_tab_title")).toString();
+        }
+        titles.sort();
+        QCOMPARE(titles, (QStringList{QStringLiteral("Queue · First stack"), QStringLiteral("Queue · Second stack"),
+                                      q.title(QStringLiteral("qtabd"))}));
     }
 
     // (c) You close the queue's tab: the next worker opens a fresh one, and
@@ -7619,7 +7657,7 @@ private slots:
         const QList<QJsonObject> splits = q.splits();
         QCOMPARE(splits.size(), 2);
         QVERIFY(!splits.at(1).contains(QStringLiteral("pane_id")));
-        QCOMPARE(splits.at(1).value(QStringLiteral("new_tab_title")).toString(), q.title());
+        QCOMPARE(splits.at(1).value(QStringLiteral("new_tab_title")).toString(), q.title(QStringLiteral("qtabc")));
         const QJsonObject status = q.status();
         QVERIFY(!status.contains(QStringLiteral("anchor_pane")));
         QVERIFY(!QJsonDocument(status).toJson().contains(first.toUtf8()));

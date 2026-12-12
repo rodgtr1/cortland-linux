@@ -230,10 +230,11 @@ public:
     // take this long more; and how many a review's start has taken.
     void setQueueSnapDelayForTest(int ms) { m_queueSnapDelayMs = ms; }
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
-    // As if a pane were opening root's queue tab (on), or had opened it (off).
-    void setQueueOpeningTabForTest(const QString& root, bool on) {
-        if (on) m_queues[root].openingTab = true;
-        else queueTabOpened(root, QString());
+    // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
+    // queue (on), or had opened it (off).
+    void setQueueOpeningTabForTest(const QString& root, const QString& tab, bool on) {
+        if (on) m_queues[root].openingTabs.insert(tab);
+        else queueTabOpened(root, tab, QString());
     }
     void insertTaskForTest(const taskboard::Task& task) { m_tasks.insert(task.id, task); }
     bool paneLiveForTest(const QString& paneId) const {
@@ -426,10 +427,11 @@ private:
     struct QueueRunner {
         QString root;
         bool on = false;
-        // A worker's pane is opening the "Queue · <repo>" tab; the next
-        // workers wait for it so they split beside it (tabWaiters).
-        bool openingTab = false;
-        QList<std::function<void()>> tabWaiters;
+        // Each stack (and each item in none) has a tab of its own, by
+        // queueTabKey. A worker's pane is opening that tab; the next panes
+        // for it wait so they split beside it (tabWaiters).
+        QSet<QString> openingTabs;
+        QHash<QString, QList<std::function<void()>>> tabWaiters;
         QString why;  // why nothing is starting, for queue_status
         QString paused;  // why the runner paused itself (a usage limit); you resume it
         bool ticking = false;
@@ -523,13 +525,19 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
-    // The queue's tab was opened (its first pane `opened`, or none: it failed):
-    // once that pane is in a window, the panes waiting on it (tabWaiters) go on.
-    void queueTabOpened(const QString& root, const QString& opened);
-    static QString queueTabTitle(const QString& root);
-    // A live worker pane in root's "Queue · <repo>" tab to split the next
-    // worker from; empty when there's none (the next worker opens the tab).
-    QString queueTabPane(const QString& root) const;
+    // The queue tab `tab` was opened (its first pane `opened`, or none: it
+    // failed): once that pane is in a window, the panes waiting on it
+    // (tabWaiters) go on.
+    void queueTabOpened(const QString& root, const QString& tab, const QString& opened);
+    // Which queue tab an item's panes live in: its stack's ("s…"), else, for
+    // an item in no stack, that of the item its fix chain starts from ("q…").
+    // Two stacks, or a stack and a loose item, never share a tab.
+    static QString queueTabKey(const QString& root, const queue::Item& item);
+    // "Queue · <stack title>", or "Queue · <item title>" for a loose item.
+    static QString queueTabTitle(const QString& root, const QString& tab);
+    // A live worker pane in the queue tab `tab` to split the next pane from;
+    // empty when there's none (the next pane opens the tab).
+    QString queueTabPane(const QString& root, const QString& tab) const;
     // Ends an item's run: closes its pane, finishes its task, and removes the
     // worktree (`force`: even with changes; else only a clean one, noting why
     // not in the item). Saves the item.
