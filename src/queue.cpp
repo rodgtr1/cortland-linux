@@ -7,11 +7,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QDateTime>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 #include <QUrl>
 
@@ -492,6 +494,89 @@ QStringList limitAgentItem(Item& it) {
     it.fixes.clear();
     it.fixOf.clear();
     return dropped;
+}
+
+QStringList privilegedFields(const Item& it) {
+    QStringList out;
+    if (!it.worker.trimmed().isEmpty()) out << QStringLiteral("worker");
+    if (!it.reviewBy.trimmed().isEmpty()) out << QStringLiteral("review_by");
+    const QString review = it.review.trimmed().toLower();
+    if (review == QLatin1String("accept") || review == QLatin1String("off")) out << QStringLiteral("review");
+    if (!it.sandbox) out << QStringLiteral("sandbox");
+    if (!it.sandboxAllow.isEmpty()) out << QStringLiteral("sandbox_allow");
+    return out;
+}
+
+QString privilegedHash(const Item& it) {
+    QStringList allow;
+    for (const QString& p : it.sandboxAllow) allow << QDir::cleanPath(p.trimmed());
+    allow.sort();
+    allow.removeDuplicates();
+    const QJsonObject o{{QStringLiteral("worker"), it.worker.trimmed()},
+                        {QStringLiteral("review_by"), it.reviewBy.trimmed()},
+                        {QStringLiteral("review"), it.review.trimmed().toLower()},
+                        {QStringLiteral("sandbox"), it.sandbox},
+                        {QStringLiteral("sandbox_allow"), QJsonArray::fromStringList(allow)}};
+    return QString::fromLatin1(
+        QCryptographicHash::hash(QJsonDocument(o).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+}
+
+TrustStore::TrustStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+
+QString TrustStore::defaultPath() {
+    const QString state = qEnvironmentVariable("XDG_STATE_HOME");
+    // A relative XDG_STATE_HOME is invalid by the spec: use the default.
+    const QString base = state.isEmpty() || QDir::isRelativePath(state) ? QDir::homePath() + QStringLiteral("/.local/state")
+                                                                        : state;
+    return base + QStringLiteral("/cortland/queue-trust.json");
+}
+
+// {root: {id: hash}}
+QJsonObject TrustStore::load() const {
+    QFile f(m_path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+
+bool TrustStore::isTrusted(const QString& root, const QString& id, const QString& hash) const {
+    if (root.isEmpty() || id.isEmpty() || hash.isEmpty()) return false;
+    return load().value(QDir::cleanPath(root)).toObject().value(id).toString() == hash;
+}
+
+bool TrustStore::trust(const QString& root, const Item& item, QString* error) {
+    auto fail = [&](const QString& why) {
+        if (error) *error = why;
+        return false;
+    };
+    if (root.isEmpty() || item.id.isEmpty()) return fail(QStringLiteral("nothing to record"));
+    QJsonObject all = load();
+    const QString key = QDir::cleanPath(root);
+    QJsonObject repo = all.value(key).toObject();
+    const QString hash = privilegedHash(item);
+    if (repo.value(item.id).toString() == hash) return true;
+    repo.insert(item.id, hash);
+    all.insert(key, repo);
+    const QString dir = QFileInfo(m_path).absolutePath();
+    if (!QDir().mkpath(dir)) return fail(QStringLiteral("couldn't create the folder %1").arg(dir));
+    QSaveFile f(m_path);
+    if (!f.open(QIODevice::WriteOnly)) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
+    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    f.write(QJsonDocument(all).toJson(QJsonDocument::Indented));
+    if (!f.commit()) return fail(QStringLiteral("couldn't write %1: %2").arg(m_path, f.errorString()));
+    if (error) error->clear();
+    return true;
+}
+
+bool privilegedTrusted(const TrustStore& store, const QString& root, const Item& item, QString* why) {
+    const QStringList fields = privilegedFields(item);
+    if (fields.isEmpty() || store.isTrusted(root, item.id, privilegedHash(item))) return true;
+    if (why)
+        *why = QStringLiteral("needs your approval to run: %1 %2 set in the item file, not approved by you (it "
+                              "may have come with a clone, pull or edit). Check %3 in its details, then Mark ready")
+                   .arg(fields.join(QStringLiteral(", ")),
+                        fields.size() == 1 ? QStringLiteral("is") : QStringLiteral("are"),
+                        fields.size() == 1 ? QStringLiteral("it") : QStringLiteral("them"));
+    return false;
 }
 
 bool apply(Item& it, Event e, QString* error, const QString& reason) {

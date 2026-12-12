@@ -587,6 +587,9 @@ private:
     bool queueCanReview(const queue::Item& item) const;
     // Its review won't start after all: review_pending cleared, so it's yours.
     void queueReviewNotStarting(const QString& root, queue::Item& item);
+    // Whether its review_by and review are what you approved; else no agent
+    // review, its reason saying why.
+    bool queueReviewTrusted(const QString& root, queue::Item& item);
     void queueSpawnReviewer(const QString& root, const QString& id, const QString& head, const QString& tree);
     // Reviews started before this cortlandd whose reviewer is gone become
     // the person's ("the reviewer stopped: Cortland restarted"). Once per

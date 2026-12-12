@@ -87,7 +87,23 @@ All four ways end up as the same file. Every new item is a **draft**, except
    isn't blind to them.
 4. **By hand:** drop any `.md` into `.cortland/queue/`. Cortland watches the
    folder. A file whose name isn't an id gets an id, is renamed to `<id>.md`,
-   and becomes a draft if it has no `state`.
+   and is always a draft, even if it says `state: ready`: mark it ready
+   yourself.
+
+   **Trust.** `.cortland/queue/` isn't gitignored, so an item file can arrive
+   with a clone, a pull or a checked-out branch, or be written straight to
+   disk. Front matter that widens what runs (`sandbox: false`,
+   `sandbox_allow`, `worker`, `review_by`, or `review: accept` / `off`) runs
+   only as you approved it. Marking it ready, adding it ready yourself
+   (`queue add --ready`, or Add on a proposal), Allow and Retry record your
+   approval of those fields as they are then, per repository and item (a hash
+   in `$XDG_STATE_HOME/cortland/queue-trust.json`). An item whose fields
+   don't match what you approved (one that came ready from a pull, or one
+   edited since) goes back to a draft instead of starting, its reason naming
+   the fields; check them in its details and Mark ready. Its review likewise:
+   with `review_by` or `review` edited after it started, no reviewer runs and
+   it's yours. A `sandbox_allow` path that is, or links to, `/` or your home
+   is refused.
 
 ## Which queue
 

@@ -214,6 +214,41 @@ bool apply(Item& item, Event event, QString* error = nullptr, const QString& rea
 // front matter keys it dropped or changed, for a note.
 QStringList limitAgentItem(Item& item);
 
+// Trust for privileged fields (docs/queue.md, "By hand"). An item file can
+// come from a clone, a pull, a checked-out branch or a direct write, none of
+// which is the person saying so. The fields that widen what runs beyond the
+// defaults (what limitAgentItem drops): an unsandboxed run, extra sandbox
+// mounts, a worker or reviewer command of the file's own, and review accept
+// (the agent accepts) or off (no agent review). Their names, in the front
+// matter's spelling, for the item's reason; empty: nothing to trust.
+QStringList privilegedFields(const Item& item);
+// A sha256 (hex) of those fields, normalized: what the person approved.
+QString privilegedHash(const Item& item);
+
+// What the person approved, per main checkout and item id: the hash of its
+// privileged fields when they marked it ready, added it ready, allowed a path
+// or retried it. One per item (a new approval replaces the old one), in
+// $XDG_STATE_HOME/cortland/queue-trust.json (written atomically, 0600).
+class TrustStore {
+public:
+    // Empty: defaultPath().
+    explicit TrustStore(const QString& path = {});
+    static QString defaultPath();
+    QString path() const { return m_path; }
+    bool isTrusted(const QString& root, const QString& id, const QString& hash) const;
+    // The item's current privileged fields, approved. False, with `error`
+    // saying why, when it couldn't be written.
+    bool trust(const QString& root, const Item& item, QString* error = nullptr);
+
+private:
+    QJsonObject load() const;
+    QString m_path;
+};
+// Whether the item may run as it is: true when it has no privileged fields,
+// or the person approved them as they are now. Otherwise false, with `why`
+// naming the fields that need approving.
+bool privilegedTrusted(const TrustStore& store, const QString& root, const Item& item, QString* why = nullptr);
+
 // Ready rule: an item can be marked ready only from draft, and in a repo with
 // no checks only if its done_when is a sentence (not "verify").
 bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
