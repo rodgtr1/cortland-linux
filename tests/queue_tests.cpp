@@ -2389,6 +2389,63 @@ private slots:
         QCOMPARE(stackPrTitle(st), QStringLiteral("sabcd"));
     }
 
+    // A loose item accepted is a stack of one for its PR; its fixes in line
+    // hold it back, a done fix moves its branch; not for stacked items.
+    void looseItemReadyForPr() {
+        Item a = make(QStringLiteral("qa"), State::Review, {}, QStringLiteral("queue/qa"));
+        QVERIFY(!looseReady(a, {a}, "main").ready);
+        a.state = State::Done;
+        StackReady r = looseReady(a, {a}, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.branch, QStringLiteral("queue/qa"));
+        QCOMPARE(r.base, QStringLiteral("main"));
+        QCOMPARE(r.phases, QStringList{QStringLiteral("qa")});
+        Item f = make(QStringLiteral("qf"), State::Running, {}, QStringLiteral("queue/qf"));
+        f.fixOf = QStringLiteral("qa");
+        QVERIFY(!looseReady(a, {a, f}, "main").ready);  // a fix in line
+        f.state = State::Draft;
+        r = looseReady(a, {a, f}, "main");
+        QVERIFY(r.ready);
+        QCOMPARE(r.openFixes, QStringList{QStringLiteral("qf")});
+        QCOMPARE(r.branch, QStringLiteral("queue/qa"));
+        f.state = State::Done;
+        QCOMPARE(looseReady(a, {a, f}, "main").branch, QStringLiteral("queue/qf"));
+        QVERIFY(!looseReady(f, {a, f}, "main").ready);  // a fix has none of its own
+        a.prDismissed = QStringLiteral("queue/qf");
+        QVERIFY(looseReady(a, {a, f}, "main").dismissed);
+        Item s = a;
+        s.stack = QStringLiteral("sabcd");
+        QVERIFY(!looseReady(s, {s}, "main").ready);
+        Item nb = make(QStringLiteral("qn"), State::Done);
+        QVERIFY(!looseReady(nb, {nb}, "main").ready);  // no branch
+    }
+
+    void looseReadyCardInThePanel() {
+        const QJsonObject ready{{QStringLiteral("branch"), QStringLiteral("queue/qa")}, {QStringLiteral("base"), QStringLiteral("main")},
+                                {QStringLiteral("phases"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("qa")}}}}};
+        const QJsonObject st{{QStringLiteral("id"), QStringLiteral("qa")}, {QStringLiteral("title"), QStringLiteral("Idle workers")},
+                             {QStringLiteral("loose"), true}, {QStringLiteral("ready"), ready}};
+        const QJsonObject view = panelView({}, {st}, 0, QStringLiteral("claude"));
+        const QJsonObject card = view["needs"].toArray().first().toObject();
+        QCOMPARE(card["kind"].toString(), QStringLiteral("Ready for PR"));
+        QCOMPARE(card["role"].toString(), QStringLiteral("stack_ready"));
+        QCOMPARE(card["title"].toString(), QStringLiteral("Idle workers"));
+        QCOMPARE(card["meta"].toString(), QStringLiteral("Accepted"));
+        QVERIFY(card["loose"].toBool());
+    }
+
+    // pr_dismissed round-trips through the item file.
+    void prDismissedIsKept() {
+        Item a = make(QStringLiteral("qaaaa"), State::Done, {}, QStringLiteral("queue/qaaaa"));
+        a.title = QStringLiteral("A");
+        a.prDismissed = QStringLiteral("queue/qaaaa");
+        const QString text = renderItem(a);
+        QVERIFY(text.contains(QStringLiteral("pr_dismissed: queue/qaaaa")));
+        const auto parsed = parseItem(text, a.id);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->prDismissed, QStringLiteral("queue/qaaaa"));
+    }
+
     void compareUrlForAPullRequest() {
         QCOMPARE(compareUrl("https://github.com/o/r", "main", "queue/qaaaa-a b"),
                  QStringLiteral("https://github.com/o/r/compare/main...queue/qaaaa-a%20b?expand=1"));

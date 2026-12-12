@@ -44,7 +44,7 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("lead"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("lead"),
     QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
 };
@@ -279,6 +279,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_head")) it.reviewHead = v;
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
     else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
+    else if (key == QLatin1String("pr_dismissed")) it.prDismissed = v;
     else if (key == QLatin1String("lead")) it.lead = v;
     else if (key == QLatin1String("lead_conversation")) it.leadConversation = v;
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
@@ -334,6 +335,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_head")) return formatString(it.reviewHead);
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
     if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
+    if (key == QLatin1String("pr_dismissed")) return formatString(it.prDismissed);
     if (key == QLatin1String("lead")) return formatString(it.lead);
     if (key == QLatin1String("lead_conversation")) return formatString(it.leadConversation);
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
@@ -1633,6 +1635,27 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     return r;
 }
 
+StackReady looseReady(const Item& item, const QList<Item>& items, const QString& defaultBranch) {
+    StackReady r;
+    if (!item.stack.isEmpty() || !item.fixOf.isEmpty() || item.state != State::Done || item.branch.isEmpty()) return r;
+    r.phases << item.id;
+    const Item* newest = &item;
+    bool fixInLine = false;
+    for (const Item* it : panelOrder(items)) {
+        if (it->fixOf != item.id || !it->stack.isEmpty() || it->state == State::Dropped) continue;
+        r.fixes << it->id;
+        if (it->state != State::Done) r.openFixes << it->id;
+        if (it->state != State::Done && it->state != State::Draft) fixInLine = true;
+        if (it->state == State::Done && !it->branch.isEmpty()) newest = it;
+    }
+    if (fixInLine) return r;
+    r.ready = true;
+    r.branch = newest->branch;
+    r.base = item.base.isEmpty() ? defaultBranch : item.base;
+    r.dismissed = !item.prDismissed.isEmpty() && item.prDismissed == r.branch;
+    return r;
+}
+
 QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
     QHash<QString, const Item*> byId;
     for (const Item& it : items) byId.insert(it.id, &it);
@@ -1949,11 +1972,14 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             ready.value(QStringLiteral("merged")).toBool())
             continue;
         const QString sid = str(st, "id");
+        // A loose item's own card (a stack of one): "Ready for PR".
+        const bool loose = st.value(QStringLiteral("loose")).toBool();
         const int phases = int(ready.value(QStringLiteral("phases")).toArray().size());
         const int fixes = int(ready.value(QStringLiteral("fixes")).toArray().size());
         const int open = ready.value(QStringLiteral("open_fixes")).toInt();
-        QStringList parts{phases == 1 ? QStringLiteral("1 phase accepted")
-                                      : QStringLiteral("%1 phases accepted").arg(phases)};
+        QStringList parts{loose          ? QStringLiteral("Accepted")
+                          : phases == 1  ? QStringLiteral("1 phase accepted")
+                                         : QStringLiteral("%1 phases accepted").arg(phases)};
         if (fixes) {
             QString f = fixes == 1 ? QStringLiteral("1 fix") : QStringLiteral("%1 fixes").arg(fixes);
             if (open) f += QStringLiteral(" (%1 open)").arg(open);
@@ -1976,7 +2002,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
                                    {QStringLiteral("role"), QStringLiteral("stack_ready")},
-                                   {QStringLiteral("kind"), QStringLiteral("Stack ready")},
+                                   {QStringLiteral("kind"), loose ? QStringLiteral("Ready for PR") : QStringLiteral("Stack ready")},
+                                   {QStringLiteral("loose"), loose},
                                    {QStringLiteral("where"),
                                     QStringLiteral("one PR onto %1").arg(str(ready, "base"))},
                                    {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},

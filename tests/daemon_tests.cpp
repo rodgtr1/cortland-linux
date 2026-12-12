@@ -5221,6 +5221,91 @@ private slots:
     // nothing else raises it again. Dismiss persists in the stack file, past a
     // restart, until a fix accepted later moves the branch. Open diff checks
     // the branch out; Open PR names GitHub's page (never pushing), or the open PR.
+    // A loose item accepted: its own Ready for PR card (a stack of one in
+    // queue_list's stacks, loose: true), Open PR pushes and creates its PR,
+    // Dismiss records pr_dismissed; merged into main, the card goes.
+    void queueLooseItemReadyForPr() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto ipc = [&](const char* action, const QString& id) {
+            return q.rig.ipc({{QStringLiteral("action"), QString::fromLatin1(action)}, {QStringLiteral("id"), id},
+                              {QStringLiteral("cwd"), q.root}});
+        };
+        auto looseOf = [&]() {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                        .value(QStringLiteral("result")).toObject();
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == QLatin1String("qlone"))
+                    return v.toObject();
+            return QJsonObject();
+        };
+        const QString tree = QString::fromUtf8(q.rig.git({QStringLiteral("rev-parse"), QStringLiteral("main^{tree}")})).trimmed();
+        const QString c = QString::fromUtf8(q.rig.git({QStringLiteral("commit-tree"), tree, QStringLiteral("-p"), QStringLiteral("main"),
+                                                       QStringLiteral("-m"), QStringLiteral("lone")})).trimmed();
+        q.rig.git({QStringLiteral("branch"), QStringLiteral("queue/qlone-x"), c});
+        queue::Item it;
+        it.id = QStringLiteral("qlone");
+        it.title = QStringLiteral("Idle workers");
+        it.state = queue::State::Review;
+        it.branch = QStringLiteral("queue/qlone-x");
+        it.base = QStringLiteral("main");
+        it.verdict = QStringLiteral("accept");
+        it.verdictText = QStringLiteral("All covered.");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        QVERIFY(looseOf().isEmpty());  // in review: no card yet
+        QVERIFY(!ipc("queue_stack_pr", QStringLiteral("qlone")).value(QStringLiteral("ok")).toBool());
+        it.state = queue::State::Done;
+        it.acceptedBy = QStringLiteral("you");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        QJsonObject card = looseOf();
+        QVERIFY(card.value(QStringLiteral("loose")).toBool());
+        QCOMPARE(card.value(QStringLiteral("title")).toString(), QStringLiteral("Idle workers"));
+        const QJsonObject ready = card.value(QStringLiteral("ready")).toObject();
+        QCOMPARE(ready.value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qlone-x"));
+        QCOMPARE(ready.value(QStringLiteral("base")).toString(), QStringLiteral("main"));
+        QCOMPARE(ready.value(QStringLiteral("phases")).toArray()[0].toObject().value(QStringLiteral("label")).toString(),
+                 QStringLiteral("Idle workers"));
+
+        // Open PR: pushed, then created with a fake gh.
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        q.rig.write(QStringLiteral("bin/gh"),
+                    "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
+                    "case \"$1 $2\" in\n"
+                    "  'pr view') echo 'no pull requests found' >&2; exit 1;;\n"
+                    "  'pr create') echo 'https://github.com/o/r/pull/9';;\n"
+                    "  *) exit 1;;\nesac\n");
+        QFile(bin + QStringLiteral("/gh")).setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        const QByteArray oldPath = qgetenv("PATH");
+        qputenv("PATH", bin.toUtf8() + ":" + oldPath);
+        auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        const QString origin = q.rig.dir.filePath(QStringLiteral("origin.git"));
+        QProcess::execute(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q"), QStringLiteral("--bare"), origin});
+        q.rig.git({QStringLiteral("remote"), QStringLiteral("add"), QStringLiteral("origin"), origin});
+        const QJsonObject pr = ipc("queue_stack_pr", QStringLiteral("qlone"));
+        QVERIFY2(pr.value(QStringLiteral("ok")).toBool(), qPrintable(pr.value(QStringLiteral("error")).toString()));
+        QCOMPARE(pr.value(QStringLiteral("result")).toObject().value(QStringLiteral("url")).toString(),
+                 QStringLiteral("https://github.com/o/r/pull/9"));
+        {
+            const QByteArray log = q.rig.read(QStringLiteral("bin/gh.log"));
+            QVERIFY2(log.contains("pr create --base main --head queue/qlone-x --title Idle workers --body "), log.constData());
+        }
+        QVERIFY(looseOf().value(QStringLiteral("ready")).toObject().value(QStringLiteral("pushed")).toBool());
+
+        // Dismiss: on the item, and the card is gone.
+        QVERIFY(ipc("queue_stack_dismiss", QStringLiteral("qlone")).value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qlone"))->prDismissed, QStringLiteral("queue/qlone-x"));
+        QVERIFY(looseOf().isEmpty());
+
+        // Not dismissed but merged into main: gone too.
+        it = *queue::loadItem(q.qdir, QStringLiteral("qlone"));
+        it.prDismissed.clear();
+        QVERIFY(queue::saveItem(q.qdir, it));
+        QVERIFY(!looseOf().isEmpty());
+        q.rig.git({QStringLiteral("merge"), QStringLiteral("-q"), QStringLiteral("--ff-only"), QStringLiteral("queue/qlone-x")});
+        QVERIFY(looseOf().isEmpty());
+    }
+
     void queueStackReadyOnLastAccept() {
         QueueTabRig q;
         wire(q.rig);
