@@ -34,6 +34,8 @@
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QHash>
+#include <QMutex>
 #include <QPointer>
 #include <QCryptographicHash>
 #include <QProcess>
@@ -49,6 +51,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 
 namespace cortlandd {
 namespace {
@@ -83,6 +86,9 @@ void inBackground(QObject* owner, Work work, Done done) {
 // git and gh, off the event loop only: each run on the event loop's thread is
 // counted (DaemonServer::queueGitOnMainThreadForTest) and warned about.
 std::atomic<int> gitOnMainThread{0};
+// Every git run, by subcommand (DaemonServer::queueGitRunsForTest).
+QMutex gitRunsMutex;
+QHash<QString, int> gitRuns;
 void offTheEventLoop(const char* what, const QStringList& args) {
     const QCoreApplication* app = QCoreApplication::instance();
     if (!app || QThread::currentThread() != app->thread()) return;
@@ -98,6 +104,10 @@ struct Git {
 };
 Git git(const QString& dir, const QStringList& args) {
     offTheEventLoop("git", args);
+    {
+        const QMutexLocker lock(&gitRunsMutex);
+        ++gitRuns[args.value(0)];
+    }
     QProcess p;
     p.setWorkingDirectory(dir);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -148,22 +158,37 @@ bool merged(const QString& root, const QString& branch, const QString& into) {
            git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), branch, into}).ok;
 }
 
-// Commits on `into` the branch doesn't have; -1 when git can't say.
-int behind(const QString& root, const QString& branch, const QString& into) {
-    if (branch.isEmpty() || !branchExists(root, branch)) return -1;
+// Commits on `into` the branch doesn't have, for a branch known to exist; -1
+// when git can't say.
+int behindExisting(const QString& root, const QString& branch, const QString& into) {
     const Git g = git(root, {QStringLiteral("rev-list"), QStringLiteral("--count"), branch + QStringLiteral("..") + into});
     bool ok = false;
     const int n = g.out.trimmed().toInt(&ok);
     return g.ok && ok ? n : -1;
 }
 
-// Whether git's own record of origin's copy of the branch exists: a local ref
-// check, no network call (so it's as fresh as the last push or fetch). False
-// with no origin remote, since then there's no such ref.
-bool pushed(const QString& root, const QString& branch) {
-    return !branch.isEmpty() &&
-           git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
-                      QStringLiteral("refs/remotes/origin/") + branch}).ok;
+// The local branches and origin's copies of them, from one git run: for
+// queue_list, which asks about every item and card. Empty when git fails,
+// so every branch then reads as missing (and unpushed), as a rev-parse each
+// would. On origin means git's own record of it, no network call: as fresh
+// as the last push or fetch.
+struct Refs {
+    QSet<QString> names;  // full ref names: refs/heads/…, refs/remotes/origin/…
+    bool local(const QString& branch) const {
+        return !branch.isEmpty() && names.contains(QStringLiteral("refs/heads/") + branch);
+    }
+    bool onOrigin(const QString& branch) const {
+        return !branch.isEmpty() && names.contains(QStringLiteral("refs/remotes/origin/") + branch);
+    }
+};
+
+Refs loadRefs(const QString& root) {
+    Refs r;
+    const Git g = git(root, {QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname)"),
+                             QStringLiteral("refs/heads"), QStringLiteral("refs/remotes/origin")});
+    if (!g.ok) return r;
+    for (const QString& line : g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) r.names.insert(line.trimmed());
+    return r;
 }
 
 // The GitHub CLI, with no prompts, colour or update notices; not ok when
@@ -211,12 +236,17 @@ bool writeText(const QString& path, const QString& text) {
 }
 
 // An item's JSON with what git knows: how far its branch is behind the
-// default branch.
-QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body) {
+// default branch. With `refs` (queue_list: every item at once), branches are
+// looked up in it instead of one git run each, and a done item's behind is
+// left out: it's finished, and done items pile up. queue_show passes none.
+QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body,
+                        const Refs* refs = nullptr) {
     QJsonObject o = queue::toJson(it, body);
     o[QStringLiteral("file")] = queue::itemPath(queue::queueDir(root), it.id);
-    if (!it.branch.isEmpty() && it.state != queue::State::Dropped) {
-        const int n = behind(root, it.branch, def);
+    auto exists = [&](const QString& b) { return refs ? refs->local(b) : branchExists(root, b); };
+    const bool skipBehind = it.state == queue::State::Dropped || (refs && it.state == queue::State::Done);
+    if (!it.branch.isEmpty() && !skipBehind && exists(it.branch)) {
+        const int n = behindExisting(root, it.branch, def);
         if (n >= 0) {
             o[QStringLiteral("behind")] = n;
             o[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
@@ -224,7 +254,7 @@ QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QStrin
     }
     // What review would show: the branch's own changes on its base.
     if ((it.state == queue::State::Review || it.state == queue::State::Done) && !it.branch.isEmpty() &&
-        !it.base.isEmpty() && branchExists(root, it.branch)) {
+        !it.base.isEmpty() && exists(it.branch)) {
         const Git g = git(root, {QStringLiteral("diff"), QStringLiteral("--shortstat"),
                                  it.base + QStringLiteral("...") + it.branch});
         if (g.ok) {
@@ -448,6 +478,11 @@ bool DaemonServer::isQueueLead(const QString& leadPane) { return leadPane.starts
 
 int DaemonServer::queueGitOnMainThreadForTest() { return gitOnMainThread.load(); }
 
+int DaemonServer::queueGitRunsForTest(const QString& subcommand) {
+    const QMutexLocker lock(&gitRunsMutex);
+    return gitRuns.value(subcommand);
+}
+
 QString DaemonServer::queueRootOf(const QString& leadPane) {
     return isQueueLead(leadPane) ? leadPane.mid(kLeadPrefix.size()) : QString();
 }
@@ -652,9 +687,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
+                // queue_list asks about every item's and card's branch: one
+                // git run for them all. queue_show asks git as it goes.
+                const std::optional<Refs> refs = show ? std::nullopt : std::optional<Refs>(loadRefs(root));
+                auto exists = [&](const QString& b) { return refs ? refs->local(b) : branchExists(root, b); };
                 QHash<QString, bool> mergedCache;
                 auto isMerged = [&](const QString& b) {
-                    if (!mergedCache.contains(b)) mergedCache.insert(b, merged(root, b, def));
+                    if (!mergedCache.contains(b))
+                        mergedCache.insert(b, exists(b) && git(root, {QStringLiteral("merge-base"),
+                                                                     QStringLiteral("--is-ancestor"), b, def}).ok);
                     return mergedCache.value(b);
                 };
                 const queue::Pick pick = queue::pickNext(items, max, isMerged, def);
@@ -695,7 +736,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 for (const queue::Item* it : queue::panelOrder(items)) {
                     if (!wantState.isEmpty() && queue::stateName(it->state) != wantState) continue;
                     if (!wantStack.isEmpty() && it->stack != wantStack) continue;
-                    QJsonObject o = itemWithGit(root, *it, def, false);
+                    QJsonObject o = itemWithGit(root, *it, def, false, &*refs);
                     annotate(o, *it);
                     out << o;
                 }
@@ -705,11 +746,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 // says, with what git and the evidence folders know.
                 auto readyJson = [&](const queue::StackReady& rd) {
                     QJsonObject ro = queue::stackReadyJson(rd, items);
-                    const bool exists = branchExists(root, rd.branch);
+                    const bool exists = refs->local(rd.branch);
                     ro[QStringLiteral("exists")] = exists;
                     ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
-                    ro[QStringLiteral("pushed")] = exists && pushed(root, rd.branch);
-                    if (const int n = behind(root, rd.branch, def); n >= 0) {
+                    ro[QStringLiteral("pushed")] = exists && refs->onOrigin(rd.branch);
+                    if (const int n = exists ? behindExisting(root, rd.branch, def) : -1; n >= 0) {
                         ro[QStringLiteral("behind")] = n;
                         ro[QStringLiteral("behind_text")] = QStringLiteral("behind %1 by %2").arg(def).arg(n);
                     }
@@ -751,7 +792,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (wantState.isEmpty() && wantStack.isEmpty())
                     for (const queue::Item& it : items) {
                         const queue::StackReady rd = queue::looseReady(it, items, def);
-                        if (!rd.ready || rd.dismissed || !branchExists(root, rd.branch) || isMerged(rd.branch)) continue;
+                        if (!rd.ready || rd.dismissed || !refs->local(rd.branch) || isMerged(rd.branch)) continue;
                         QJsonObject ro = readyJson(rd);
                         // One item: its title, not "1 · title".
                         QJsonArray phases = ro.value(QStringLiteral("phases")).toArray();

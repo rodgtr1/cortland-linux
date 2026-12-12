@@ -5316,6 +5316,159 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
+    // queue_list asks git about every item and card at once: one for-each-ref
+    // for which branches exist (locally and on origin), and no behind for
+    // done items, however many pile up. Active items and Ready for PR cards
+    // still say how far behind they are; queue_show still does for any item.
+    void queueListBatchesGitAndSkipsDoneBehind() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto S = [](const char* s) { return QString::fromLatin1(s); };
+        auto branchOn = [&](const QString& name, const QString& parent) {
+            const QString tree = QString::fromUtf8(q.rig.git({S("rev-parse"), S("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({S("commit-tree"), tree, S("-p"), parent, S("-m"), name})).trimmed();
+            q.rig.git({S("branch"), name, c});
+        };
+        auto item = [&](const QString& id, queue::State st, const QString& branch) {
+            queue::Item it;
+            it.id = id;
+            it.title = S("item ") + id;
+            it.state = st;
+            it.branch = branch;
+            it.base = S("main");
+            return it;
+        };
+        // Every branch one commit off main; then main moves on by one, so
+        // each is behind by 1.
+        branchOn(S("queue/qactv-a"), S("main"));
+        branchOn(S("queue/qlone-x"), S("main"));
+        for (int i = 0; i < 6; ++i) branchOn(QStringLiteral("queue/qdon%1-d").arg(QChar(u'a' + i)), S("main"));
+        {
+            const QString tree = QString::fromUtf8(q.rig.git({S("rev-parse"), S("main^{tree}")})).trimmed();
+            const QString c = QString::fromUtf8(q.rig.git({S("commit-tree"), tree, S("-p"), S("main"), S("-m"), S("on")})).trimmed();
+            q.rig.git({S("update-ref"), S("refs/heads/main"), c});
+        }
+        // Origin has the loose card's branch.
+        const QString origin = q.rig.dir.filePath(S("origin.git"));
+        QProcess::execute(S("git"), {S("init"), S("-q"), S("--bare"), origin});
+        q.rig.git({S("remote"), S("add"), S("origin"), origin});
+        q.rig.git({S("push"), S("-q"), S("origin"), S("queue/qlone-x")});
+
+        QVERIFY(queue::saveItem(q.qdir, item(S("qactv"), queue::State::Running, S("queue/qactv-a"))));
+        queue::Item lone = item(S("qlone"), queue::State::Done, S("queue/qlone-x"));
+        lone.verdict = S("accept");
+        lone.acceptedBy = S("you");
+        QVERIFY(queue::saveItem(q.qdir, lone));
+        // Done items whose Ready for PR card was dismissed: nothing to show
+        // but the items themselves.
+        auto doneItem = [&](const QString& id, const QString& branch) {
+            queue::Item it = item(id, queue::State::Done, branch);
+            it.prDismissed = branch;
+            return it;
+        };
+        QVERIFY(queue::saveItem(q.qdir, doneItem(S("qdona"), S("queue/qdona-d"))));
+
+        auto list = [&]() {
+            const QJsonObject r = q.rig.ipc({{S("action"), S("queue_list")}, {S("cwd"), q.root}});
+            [&] { QVERIFY2(r.value(S("ok")).toBool(), qPrintable(r.value(S("error")).toString())); }();
+            return r.value(S("result")).toObject();
+        };
+        auto itemOf = [](const QJsonObject& res, const QString& id) {
+            for (const QJsonValue& v : res.value(QStringLiteral("items")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id) return v.toObject();
+            return QJsonObject();
+        };
+        auto cardOf = [](const QJsonObject& res, const QString& id) {
+            for (const QJsonValue& v : res.value(QStringLiteral("stacks")).toArray())
+                if (v.toObject().value(QStringLiteral("id")).toString() == id)
+                    return v.toObject().value(QStringLiteral("ready")).toObject();
+            return QJsonObject();
+        };
+        struct Runs {
+            int revList, revParse, forEachRef;
+        };
+        auto runs = [] {
+            using D = cortlandd::DaemonServer;
+            return Runs{D::queueGitRunsForTest(QStringLiteral("rev-list")), D::queueGitRunsForTest(QStringLiteral("rev-parse")),
+                        D::queueGitRunsForTest(QStringLiteral("for-each-ref"))};
+        };
+
+        // The git runs one queue_list makes. The queue window's own model
+        // lists too, now and then, and its runs count as well: the fewest
+        // over a few lists is the one list's own.
+        auto measured = [&](QJsonObject* res) {
+            Runs least{INT_MAX, INT_MAX, INT_MAX};
+            for (int i = 0; i < 5; ++i) {
+                const Runs before = runs();
+                *res = list();
+                const Runs after = runs();
+                least.revList = std::min(least.revList, after.revList - before.revList);
+                least.revParse = std::min(least.revParse, after.revParse - before.revParse);
+                least.forEachRef = std::min(least.forEachRef, after.forEachRef - before.forEachRef);
+            }
+            return least;
+        };
+
+        // One done item.
+        QJsonObject res;
+        Runs one = measured(&res);
+        // behind for the running item and the loose card only.
+        QCOMPARE(one.revList, 2);
+        QCOMPARE(one.forEachRef, 1);
+
+        const QJsonObject active = itemOf(res, S("qactv"));
+        QCOMPARE(active.value(S("behind")).toInt(), 1);
+        QCOMPARE(active.value(S("behind_text")).toString(), S("behind main by 1"));
+        for (const char* id : {"qlone", "qdona"}) {
+            const QJsonObject done = itemOf(res, S(id));
+            QVERIFY2(!done.isEmpty(), id);
+            QVERIFY2(!done.contains(S("behind")) && !done.contains(S("behind_text")), id);
+            QVERIFY2(done.contains(S("diff")), id);  // what review shows, kept
+        }
+        QJsonObject card = cardOf(res, S("qlone"));
+        QVERIFY(!card.isEmpty());
+        QCOMPARE(card.value(S("exists")), QJsonValue(true));
+        QCOMPARE(card.value(S("pushed")), QJsonValue(true));
+        QCOMPARE(card.value(S("merged")), QJsonValue(false));
+        QCOMPARE(card.value(S("behind")).toInt(), 1);
+        QCOMPARE(card.value(S("behind_text")).toString(), S("behind main by 1"));
+
+        // Five more done items: not one git run more.
+        for (int i = 1; i < 6; ++i)
+            QVERIFY(queue::saveItem(q.qdir, doneItem(QStringLiteral("qdon%1").arg(QChar(u'a' + i)),
+                                                     QStringLiteral("queue/qdon%1-d").arg(QChar(u'a' + i)))));
+        const Runs six = measured(&res);
+        QCOMPARE(six.revList, 2);
+        QCOMPARE(six.revParse, one.revParse);
+        QCOMPARE(six.forEachRef, 1);
+        for (int i = 0; i < 6; ++i) {
+            const QJsonObject done = itemOf(res, QStringLiteral("qdon%1").arg(QChar(u'a' + i)));
+            QVERIFY(!done.isEmpty());
+            QVERIFY(!done.contains(S("behind")));
+        }
+        QCOMPARE(itemOf(res, S("qactv")).value(S("behind")).toInt(), 1);
+
+        // Not on origin, and gone: the card's flags follow the refs.
+        q.rig.git({S("push"), S("-q"), S("origin"), S(":queue/qlone-x")});
+        card = cardOf(list(), S("qlone"));
+        QCOMPARE(card.value(S("exists")), QJsonValue(true));
+        QCOMPARE(card.value(S("pushed")), QJsonValue(false));
+        // Merged into main: no card.
+        q.rig.git({S("merge"), S("-q"), S("--no-edit"), S("queue/qlone-x")});
+        QVERIFY(cardOf(list(), S("qlone")).isEmpty());
+
+        // queue_show on a done item still says how far behind it is (main
+        // has the merge now too).
+        const int behindNow =
+            QString::fromUtf8(q.rig.git({S("rev-list"), S("--count"), S("queue/qdona-d..main")})).trimmed().toInt();
+        QCOMPARE(behindNow, 3);
+        const QJsonObject shown = q.rig.ipc({{S("action"), S("queue_show")}, {S("id"), S("qdona")}, {S("cwd"), q.root}})
+                                      .value(S("result")).toObject().value(S("item")).toObject();
+        QCOMPARE(shown.value(S("behind")).toInt(), behindNow);
+        QCOMPARE(shown.value(S("behind_text")).toString(), S("behind main by 3"));
+    }
+
     void queueStackReadyOnLastAccept() {
         QueueTabRig q;
         wire(q.rig);

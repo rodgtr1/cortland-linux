@@ -261,6 +261,9 @@ public:
     // event loop's thread since the daemon process started: always 0, since
     // its PTYs and sockets would stall meanwhile.
     static int queueGitOnMainThreadForTest();
+    // How many git processes the queue has run with this subcommand
+    // (rev-list, for-each-ref, …) since the daemon process started.
+    static int queueGitRunsForTest(const QString& subcommand);
 
 signals:
     void idleTimeout();
