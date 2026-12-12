@@ -103,7 +103,7 @@ BUILD="$(readlink "$RT/current")"
 pass "appimage: runtime staged at $RT/$BUILD"
 check_daemon appimage "$RT/$BUILD"
 
-for h in cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp; do
+for h in cortland-ctl cortland-agent-status cortland-telemetry; do
     f="$HOME/.local/bin/$h"
     [ -x "$f" ] || fail "$f missing"
     if ldd "$f" 2>&1 | grep -qi 'qt\|icu\|not found'; then ldd "$f" >&2; fail "$h links Qt/ICU or misses a library"; fi
@@ -182,7 +182,7 @@ pass "install.sh refuses a checksum mismatch"
 
 sh /install.sh --uninstall | sed 's/^/  | /'
 for f in "$HOME/.local/bin/cortland" "$HOME/.local/bin/cortland-ctl" "$HOME/.local/bin/cortland-agent-status" \
-    "$HOME/.local/bin/cortland-telemetry" "$HOME/.local/bin/cortland-mcp" "$APPS" "$RT" \
+    "$HOME/.local/bin/cortland-telemetry" "$APPS" "$RT" \
     "$HOME/.local/share/applications/cortland.desktop" "$HOME/.local/share/icons/hicolor/512x512/apps/cortland.png"; do
     [ ! -e "$f" ] && [ ! -L "$f" ] || fail "uninstall left $f"
 done

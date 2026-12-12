@@ -64,7 +64,6 @@
 #include "theme.h"
 #include "translator.h"
 #include "worktrees.h"
-#include "mcpcatalog.h"
 #include "integrations.h"
 #include "singleinstance.h"
 #include "sessioncosts.h"
@@ -2162,7 +2161,7 @@ private slots:
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(home + "/.codex");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(home + "/.claude/skills/sidekick-panes/SKILL.md", "old");
         const QString elsewhere = dir.path() + "/mine";
@@ -2204,7 +2203,7 @@ private slots:
         QDir().mkpath(home + "/.pi");
         QDir().mkpath(home + "/.gemini/antigravity-cli");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
 
         // Config defaults to on.
@@ -2339,7 +2338,7 @@ private slots:
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(home + "/.codex");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(home + "/.claude/settings.json", "{\n  \"theme\": \"auto\"\n}\n");
         write(home + "/.codex/config.toml", "[tui]\nx = true\n");
@@ -2387,7 +2386,7 @@ private slots:
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         AgentInstaller installer(home, helpers);
         // ~/.gemini alone is the retired Gemini CLI, which agy doesn't read.
@@ -2447,7 +2446,7 @@ private slots:
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(home + "/.claude/settings.json", "[1, 2");
         AgentInstaller installer(home, helpers);
@@ -2464,7 +2463,7 @@ private slots:
         QDir().mkpath(home + "/.claude");
         QDir().mkpath(dir.path() + "/dotfiles");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         write(dir.path() + "/dotfiles/settings.json", "{}");
         QVERIFY(QFile::link(dir.path() + "/dotfiles/settings.json", home + "/.claude/settings.json"));
@@ -2488,7 +2487,7 @@ private slots:
         const QString home = dir.path() + QStringLiteral("/home");
         const QString helpers = dir.path() + QStringLiteral("/helpers");
         QDir().mkpath(helpers);
-        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"}) {
+        for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"}) {
             QFile f(helpers + QLatin1Char('/') + QLatin1String(h));
             QVERIFY(f.open(QIODevice::WriteOnly));
             f.write("#!/bin/sh\n");
@@ -3858,46 +3857,6 @@ private slots:
         QVERIFY(worktree::remove("feat/x", repo, true).value);
         QVERIFY(!worktree::remove("feat/x", repo, false).error.isEmpty());
         QCOMPARE(worktree::list(dir.path()).error, worktree::kNotARepository);
-    }
-
-
-    // --- MCP catalog ----------------------------------------------------------------------------
-
-    void mcpCatalogMatchesTheMacServer() {
-        const QList<mcp::Tool> tools = mcp::tools();
-        QStringList names;
-        for (const auto& t : tools) names << t.name;
-        QCOMPARE(names, QStringList({"cortland_ping", "cortland_pane_list", "cortland_agent_list", "cortland_pane_current",
-                                     "cortland_new_tab", "cortland_pane_split", "cortland_pane_focus", "cortland_pane_close",
-                                     "cortland_pane_send_text", "cortland_pane_run", "cortland_pane_send_key",
-                                     "cortland_pane_read", "cortland_wait_agent_status", "cortland_wait_output",
-                                     "cortland_wait_event", "cortland_worktree_list", "cortland_worktree_remove",
-                                     "cortland_worktree_prune"}));
-        auto find = [&](const QString& n) {
-            for (const auto& t : tools)
-                if (t.name == n) return t;
-            return mcp::Tool{};
-        };
-        // pane_run's `command` argument is the socket's `text`.
-        QCOMPARE(find("cortland_pane_run").buildRequest({{"pane_id", "p"}, {"command", "ls"}}),
-                 (QJsonObject{{"action", "pane_run"}, {"pane_id", "p"}, {"text", "ls"}}));
-        // pane_read: json=true asks for command records; defaults fill in.
-        QCOMPARE(find("cortland_pane_read").buildRequest({{"pane_id", "p"}, {"json", true}, {"lines", 5}}),
-                 (QJsonObject{{"action", "pane_read"}, {"pane_id", "p"}, {"source", "visible"}, {"format", "json"}, {"lines", 5}}));
-        // pane_split passes a name for the new pane through.
-        QCOMPARE(find("cortland_pane_split").buildRequest({{"pane_id", "p"}, {"name", "reviewer"}}),
-                 (QJsonObject{{"action", "pane_split"}, {"pane_id", "p"}, {"direction", "right"}, {"focus", true},
-                              {"name", "reviewer"}}));
-        QCOMPARE(find("cortland_worktree_remove").buildRequest({{"branch", "x"}}),
-                 (QJsonObject{{"action", "worktree_remove"}, {"worktree", "x"}}));
-        QCOMPARE(find("cortland_pane_read").render({{"text", "out"}, {"cursor", "1:2"}}), QString("out\n\n[cursor: 1:2]"));
-        bool threw = false;
-        try {
-            find("cortland_pane_close").buildRequest({});
-        } catch (const mcp::ToolError& e) {
-            threw = e.message == "Missing required string argument: pane_id";
-        }
-        QVERIFY(threw);
     }
 
 
@@ -6865,7 +6824,7 @@ private slots:
         QVERIFY(tmp.isValid());
         const QString bundle = tmp.path() + "/bundle", root = tmp.path() + "/runtime";
         QVERIFY(QDir().mkpath(bundle));
-        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"})
+        for (const char* f : {"cortlandd", "cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             QVERIFY(QFile::copy("/bin/sleep", bundle + "/" + f));
 
         QString error;

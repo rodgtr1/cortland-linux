@@ -46,12 +46,12 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr"), QStringLiteral("lead"),
-    QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
+    QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
 };
-const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"), QStringLiteral("pr"),
-                                QStringLiteral("lead"), QStringLiteral("lead_conversation"),
+const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
+                                QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"),
                                 QStringLiteral("lead_workspace")};
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
@@ -282,7 +282,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
     else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
     else if (key == QLatin1String("pr_dismissed")) it.prDismissed = v;
-    else if (key == QLatin1String("pr")) it.pr = v;
+    else if (key == QLatin1String("pr_url")) it.prUrl = v;
+    else if (key == QLatin1String("pr_branch")) it.prBranch = v;
     else if (key == QLatin1String("lead")) it.lead = v;
     else if (key == QLatin1String("lead_conversation")) it.leadConversation = v;
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
@@ -339,7 +340,8 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
     if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
     if (key == QLatin1String("pr_dismissed")) return formatString(it.prDismissed);
-    if (key == QLatin1String("pr")) return formatString(it.pr);
+    if (key == QLatin1String("pr_url")) return formatString(it.prUrl);
+    if (key == QLatin1String("pr_branch")) return formatString(it.prBranch);
     if (key == QLatin1String("lead")) return formatString(it.lead);
     if (key == QLatin1String("lead_conversation")) return formatString(it.leadConversation);
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
@@ -496,8 +498,10 @@ QStringList limitAgentItem(Item& it) {
     it.fixes.clear();
     it.fixOf.clear();
     // Cortland's, once Open PR made one: not an agent's link to put on a card.
-    drop("pr", !it.pr.isEmpty());
-    it.pr.clear();
+    drop("pr_url", !it.prUrl.isEmpty());
+    it.prUrl.clear();
+    drop("pr_branch", !it.prBranch.isEmpty());
+    it.prBranch.clear();
     return dropped;
 }
 
@@ -723,7 +727,8 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
         if (f.key == QLatin1String("title")) st.title = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("items")) st.items = listOf(valueOf(f.raw));
         else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
-        else if (f.key == QLatin1String("pr")) st.pr = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("pr_url")) st.prUrl = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("pr_branch")) st.prBranch = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead")) st.lead = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_conversation")) st.leadConversation = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_workspace")) st.leadWorkspace = unquote(valueOf(f.raw));
@@ -736,7 +741,8 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("title")) return formatString(s.title);
         if (k == QLatin1String("items")) return formatList(s.items);
         if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
-        if (k == QLatin1String("pr")) return formatString(s.pr);
+        if (k == QLatin1String("pr_url")) return formatString(s.prUrl);
+        if (k == QLatin1String("pr_branch")) return formatString(s.prBranch);
         if (k == QLatin1String("lead")) return formatString(s.lead);
         if (k == QLatin1String("lead_conversation")) return formatString(s.leadConversation);
         if (k == QLatin1String("lead_workspace")) return formatString(s.leadWorkspace);
@@ -746,7 +752,8 @@ QString renderStack(const Stack& st) {
         Stack tmp;
         if (k == QLatin1String("title")) tmp.title = unquote(valueOf(raw));
         else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
-        else if (k == QLatin1String("pr")) tmp.pr = unquote(valueOf(raw));
+        else if (k == QLatin1String("pr_url")) tmp.prUrl = unquote(valueOf(raw));
+        else if (k == QLatin1String("pr_branch")) tmp.prBranch = unquote(valueOf(raw));
         else if (k == QLatin1String("lead")) tmp.lead = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_conversation")) tmp.leadConversation = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_workspace")) tmp.leadWorkspace = unquote(valueOf(raw));
@@ -1371,7 +1378,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("verdict_text", it.verdictText);
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
     put("accepted_by", it.acceptedBy);
-    put("pr", it.pr);
+    put("pr_url", it.prUrl);
     put("lead", leadOf(it));
     if (!leadOf(it).isEmpty()) put("lead_conversation", it.leadConversation);
     if (it.state == State::Blocked) {
@@ -1731,6 +1738,8 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     const Item* first = byId.value(r.phases.first());
     r.base = first->base.isEmpty() ? defaultBranch : first->base;
     r.dismissed = !stack.dismissed.isEmpty() && stack.dismissed == r.branch;
+    r.prUrl = stack.prUrl;
+    r.prCurrent = !stack.prUrl.isEmpty() && stack.prBranch == r.branch;
     return r;
 }
 
@@ -1752,7 +1761,15 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
     r.branch = newest->branch;
     r.base = item.base.isEmpty() ? defaultBranch : item.base;
     r.dismissed = !item.prDismissed.isEmpty() && item.prDismissed == r.branch;
+    r.prUrl = item.prUrl;
+    r.prCurrent = !item.prUrl.isEmpty() && item.prBranch == r.branch;
     return r;
+}
+
+int prNumber(const QString& url) {
+    static const QRegularExpression re(QStringLiteral("/pull/(\\d+)/?$"));
+    const QRegularExpressionMatch m = re.match(url.trimmed());
+    return m.hasMatch() ? m.captured(1).toInt() : 0;
 }
 
 QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
@@ -1796,13 +1813,21 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                              {QStringLiteral("from_review"), fromReview.contains(id)},
                              {QStringLiteral("open"), r.openFixes.contains(id)}};
     }
-    return {{QStringLiteral("branch"), r.branch},
-            {QStringLiteral("base"), r.base},
-            {QStringLiteral("dismissed"), r.dismissed},
-            {QStringLiteral("open_fixes"), int(r.openFixes.size())},
-            {QStringLiteral("phases"), phases},
-            {QStringLiteral("fixes"), fixes},
-            {QStringLiteral("uncommitted"), uncommitted}};
+    QJsonObject out{{QStringLiteral("branch"), r.branch},
+                    {QStringLiteral("base"), r.base},
+                    {QStringLiteral("dismissed"), r.dismissed},
+                    {QStringLiteral("open_fixes"), int(r.openFixes.size())},
+                    {QStringLiteral("phases"), phases},
+                    {QStringLiteral("fixes"), fixes},
+                    {QStringLiteral("uncommitted"), uncommitted}};
+    // The PR Open PR opened: its URL and number, and whether it has the
+    // branch as it is now (false once a fix is accepted after it).
+    if (!r.prUrl.isEmpty()) {
+        out[QStringLiteral("pr_url")] = r.prUrl;
+        out[QStringLiteral("pr_current")] = r.prCurrent;
+        if (const int n = prNumber(r.prUrl)) out[QStringLiteral("pr_number")] = n;
+    }
+    return out;
 }
 
 QString compareUrl(const QString& repoUrl, const QString& base, const QString& branch) {
@@ -2113,6 +2138,15 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (!uncommitted.isEmpty())
             parts << QStringLiteral("%1 with uncommitted changes").arg(uncommitted.size());
+        // Open PR already used: say so, so the card isn't mistaken for one
+        // still waiting on its PR.
+        if (!str(ready, "pr_url").isEmpty()) {
+            const int n = ready.value(QStringLiteral("pr_number")).toInt();
+            const QString pr = n ? QStringLiteral("PR #%1").arg(n) : QStringLiteral("PR");
+            parts << (ready.value(QStringLiteral("pr_current")).toBool()
+                          ? QStringLiteral("%1 opened").arg(pr)
+                          : QStringLiteral("%1 opened, branch changed since").arg(pr));
+        }
         sortedNeeds << QJsonObject{{QStringLiteral("id"), sid},
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
@@ -2221,7 +2255,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                 {QStringLiteral("title"), str(o, "title")},
                                 {QStringLiteral("finished"), str(o, "finished")},
                                 {QStringLiteral("branch"), str(o, "branch")},
-                                {QStringLiteral("pr"), str(o, "pr")},
+                                {QStringLiteral("pr"), !str(o, "pr_url").isEmpty() ? str(o, "pr_url") : str(o, "pr")},
                                 {QStringLiteral("stations"), QJsonArray{pastStation(id)}}};
             continue;
         }
@@ -2263,7 +2297,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                             {QStringLiteral("dropped"), dropped},
                             {QStringLiteral("total"), int(stations.size())},
                             {QStringLiteral("branch"), readyBranch.isEmpty() ? branch : readyBranch},
-                            {QStringLiteral("pr"), str(st, "pr")},
+                            {QStringLiteral("pr"), !str(st, "pr_url").isEmpty() ? str(st, "pr_url") : str(st, "pr")},
                             {QStringLiteral("stations"), stations}};
     }
     std::stable_sort(past.begin(), past.end(), [](const QJsonObject& a, const QJsonObject& b) {

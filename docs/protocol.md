@@ -7,12 +7,11 @@ clients keep working without changes:
 
 - `cortland-ctl` (`Sources/cortland-ctl/main.swift`)
 - `cortland-agent-status`, including its `edit-gate` subcommand (`Sources/cortland-agent-status/`)
-- `cortland-mcp` (`Sources/CortlandMCPCore/ToolCatalog.swift`)
 - `cortland-telemetry` (`Sources/cortland-telemetry/main.swift`)
 - the Pi extensions (`scripts/pi-cortland-status.ts`, the copy embedded in
   `AgentIntegrationInstaller.swift`, and `scripts/permission-gate.ts`)
 
-All four helpers share one client implementation,
+All three helpers share one client implementation,
 `Sources/CortlandIPCCore/CortlandIPCClient.swift`.
 
 Conventions used here:
@@ -58,8 +57,7 @@ Conventions used here:
 | Exported into panes | `CORTLAND_SOCKET_PATH=$HOME/.config/cortland/cortland.sock` (see §8). |
 
 **Linux:** listen on `$HOME/.config/cortland/cortland.sock`. Do not move it to
-`$XDG_RUNTIME_DIR`. `cortland-mcp` is often started outside any pane (by Claude
-Desktop or Cursor, for example), so it never sees `CORTLAND_SOCKET_PATH` and
+`$XDG_RUNTIME_DIR`. Clients are often started outside any pane, so they never sees `CORTLAND_SOCKET_PATH` and
 falls back to the default path. If you want a runtime-dir socket as well, make
 the `~/.config` path a working alias of it.
 
@@ -151,7 +149,7 @@ For each accepted fd:
 
 | Client call | Behavior | Used by |
 |---|---|---|
-| `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-mcp`, `cortland-agent-status edit-gate` |
+| `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-agent-status edit-gate` |
 | `sendFireAndForget(cmd)` | Write the line, `SHUT_WR`, `close`. **Never reads the reply.** | `cortland-agent-status <status>`, `cortland-telemetry` |
 | `stream(cmd, onLine)` | Write the line and **keep the write side open**. Hand every `\n`-terminated line to the callback until EOF. | `cortland-ctl events` |
 | `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. | `cortland-ctl wait event`, MCP `cortland_wait_event` |
@@ -1737,7 +1735,7 @@ even though they can't tell *what* changed.
 
 ## 12. Minimum compatible server checklist
 
-To get `cortland-ctl`'s pane commands, `cortland-mcp`, the agent-status hooks,
+To get `cortland-ctl`'s pane commands, the agent-status hooks,
 telemetry, and the edit gate working without changes:
 
 **Transport**
@@ -2335,7 +2333,7 @@ lead's: "The lead escalated: …", "Not asked the lead: its pane is closed",
 | `queue_start` / `queue_stop` | | Turns this repository's runner on or off (off at first, and after a restart). Stopping starts nothing new; workers at work carry on. Replies as `queue_status`. |
 | `queue_stack_dismiss` | `id` (stack, or a loose item: its Ready for PR card) | A ready stack's card goes: the stack file records `dismissed: <branch>`. It's back (and a new `needs` event is sent) only when the stack's branch changes, a fix item accepted later. A loose item records `pr_dismissed: <branch>` instead. Fails unless the stack is ready. Replies `{id, dismissed (the branch)}`. Not from an agent's pane. |
 | `queue_stack_diff` | `id` (stack, or a loose item: its Ready for PR card) | For Open diff on the whole stack: a checkout of its branch, the worktree already on it or a new one (`worktree::ensure`, as `pane_split --worktree`). Replies `{worktree, base, branch}`; the window opens a changes pane on `worktree` against `base`. Fails unless the stack is ready and its branch exists. Not from an agent's pane. |
-| `queue_stack_pr` | `id` (stack, or a loose item: its Ready for PR card) | For Open PR, which you clicked: pushes the branch (`git push -u origin <branch>`, every time), then an open PR for it (`gh pr view <branch>`): its URL, `existing: true`; else creates one onto the stack's base with `gh pr create` (title: the stack's; body: `queue::stackPrBody`, each phase with its verdict, who accepted it and its sign-off, then the fixes), `existing: false`. Never merges. Needs `gh` on `cortlandd`'s PATH. A failed push fails with "Couldn't push <branch>: <git's reason>" and creates nothing. Replies `{url, existing, pushed, branch, base}`. Not from an agent's pane. The URL is kept as the stack file's `pr:` (a loose item's, on the item) for Past runs. |
+| `queue_stack_pr` | `id` (stack, or a loose item: its Ready for PR card) | For Open PR, which you clicked: pushes the branch (`git push -u origin <branch>`, every time), then an open PR for it (`gh pr view <branch>`): its URL, `existing: true`; else creates one onto the stack's base with `gh pr create` (title: the stack's; body: `queue::stackPrBody`, each phase with its verdict, who accepted it and its sign-off, then the fixes), `existing: false`. Never merges. On success the PR's URL and the branch it pushed are kept on the stack (`pr_url`, `pr_branch`; on the item for a loose one) for Past runs, and `ready` then has `pr_url`, `pr_number` (from the URL, when it has one) and `pr_current` (`pr_branch` is still the card's branch). Needs `gh` on `cortlandd`'s PATH. A failed push fails with "Couldn't push <branch>: <git's reason>" and creates nothing. Replies `{url, existing, pushed, branch, base}`. Not from an agent's pane. |
 | `queue_status` | | `{root, running, busy, max_running, counts: {state: n}, has_checks, default_worker, review, reviewer, gh, why?, paused_why?}`. `gh`: the GitHub CLI is on `cortlandd`'s PATH (the panel shows Open PR only then). `review` is `[queue] review`, `reviewer` the default reviewer's command. `why` says why nothing is starting; `paused_why` why the runner paused itself (a worker hit a usage limit), until `queue_start`. |
 
 **Items** also carry `pane` (the worker's pane, while it exists) in

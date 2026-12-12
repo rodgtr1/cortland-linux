@@ -1522,26 +1522,26 @@ private slots:
     // "Agent reviewing…"; with no review coming it's yours, as before.
     // ---- Past runs and retention ----
 
-    // A stack's PR and a loose item's are kept as `pr:` and read back.
+    // A stack's PR and a loose item's are kept as `pr_url:` and read back.
     void pastRuns_prRoundTrips() {
         Stack st;
         st.id = "s9qd2";
         st.title = "Queue feature";
         st.items = {"qaaaa"};
-        st.pr = "https://github.com/o/r/pull/7";
+        st.prUrl = "https://github.com/o/r/pull/7";
         const QString text = renderStack(st);
-        QVERIFY(text.contains("pr: https://github.com/o/r/pull/7\n"));
-        QCOMPARE(parseStackFile(text, "s9qd2")->pr, st.pr);
+        QVERIFY(text.contains("pr_url: https://github.com/o/r/pull/7\n"));
+        QCOMPARE(parseStackFile(text, "s9qd2")->prUrl, st.prUrl);
         Item it = make("qaaaa", State::Done);
-        it.pr = "https://github.com/o/r/pull/8";
+        it.prUrl = "https://github.com/o/r/pull/8";
         const auto back = parseItem(renderItem(it), "qaaaa");
         QVERIFY(back);
-        QCOMPARE(back->pr, it.pr);
-        QCOMPARE(toJson(*back)["pr"].toString(), it.pr);
+        QCOMPARE(back->prUrl, it.prUrl);
+        QCOMPARE(toJson(*back)["pr_url"].toString(), it.prUrl);
         // An agent's item can't bring one.
         Item agent = *back;
-        QVERIFY(limitAgentItem(agent).contains("pr"));
-        QVERIFY(agent.pr.isEmpty());
+        QVERIFY(limitAgentItem(agent).contains("pr_url"));
+        QVERIFY(agent.prUrl.isEmpty());
     }
 
     // A run is finished when every item of it (a stack's, by `stack`) is done
@@ -2889,6 +2889,41 @@ private slots:
         const auto parsed = parseItem(text, a.id);
         QVERIFY(parsed);
         QCOMPARE(parsed->prDismissed, QStringLiteral("queue/qaaaa"));
+    }
+
+    // pr_url and pr_branch round-trip through item and stack files, and the
+    // card's PR is current only while the branch is the one it pushed.
+    void openedPrIsKept() {
+        Item a = make(QStringLiteral("qaaaa"), State::Done, {}, QStringLiteral("queue/qaaaa"));
+        a.title = QStringLiteral("A");
+        a.prUrl = QStringLiteral("https://github.com/o/r/pull/12");
+        a.prBranch = QStringLiteral("queue/qaaaa");
+        const auto parsed = parseItem(renderItem(a), a.id);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->prUrl, a.prUrl);
+        QCOMPARE(parsed->prBranch, a.prBranch);
+        StackReady r = looseReady(a, {a}, "main");
+        QVERIFY(r.prCurrent);
+        QJsonObject j = stackReadyJson(r, {a});
+        QCOMPARE(j.value("pr_number").toInt(), 12);
+        QVERIFY(j.value("pr_current").toBool());
+        a.prBranch = QStringLiteral("queue/older");
+        r = looseReady(a, {a}, "main");
+        QVERIFY(!r.prCurrent);
+        QCOMPARE(r.prUrl, a.prUrl);
+
+        Stack st;
+        st.id = QStringLiteral("sabcd");
+        st.title = QStringLiteral("S");
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/3");
+        st.prBranch = QStringLiteral("queue/x");
+        const auto ps = parseStackFile(renderStack(st), st.id);
+        QVERIFY(ps);
+        QCOMPARE(ps->prUrl, st.prUrl);
+        QCOMPARE(ps->prBranch, st.prBranch);
+        QCOMPARE(prNumber(QStringLiteral("https://github.com/o/r/pull/41")), 41);
+        QCOMPARE(prNumber(QStringLiteral("https://example.com/x")), 0);
+        QVERIFY(!stackReadyJson(StackReady{}, {}).contains("pr_url"));
     }
 
     void compareUrlForAPullRequest() {

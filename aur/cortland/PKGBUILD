@@ -87,7 +87,7 @@ package() {
   cd "$srcdir/cortland"
   local _b
   for _b in cortland; do install -Dm755 "build/$_b" "$pkgdir/usr/bin/$_b"; done
-  for _b in cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp cortland-api cortlandd; do
+  for _b in cortland-ctl cortland-agent-status cortland-telemetry cortland-api cortlandd; do
     install -Dm755 "build/tools/$_b" "$pkgdir/usr/bin/$_b"
   done
   install -Dm644 pkgbuild/cortland-api.service "$pkgdir/usr/lib/systemd/user/cortland-api.service"

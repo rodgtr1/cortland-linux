@@ -19,7 +19,7 @@ Rectangle {
     // Opened from Past runs: read only, its record and nothing that changes it.
     readonly property bool readOnly: v.pastSelected
     // The PR: its stack's (or its own, a loose item's).
-    readonly property string prUrl: readOnly ? v.pastPrOf(it.id) : (it.pr || "")
+    readonly property string prUrl: readOnly ? v.pastPrOf(it.id) : (it.pr_url || it.pr || "")
     // In review, and yours: not while the agent reviews it (until its verdict).
     readonly property bool deciding: !readOnly && state_ === "review" && !v.agentReviewing(it)
     // What a blocked item waits on: question, prompt, limit, sandbox or idle.

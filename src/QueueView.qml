@@ -316,6 +316,13 @@ Rectangle {
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }
+    // The card's PR once Open PR made it: "PR #12 opened", or "PR opened".
+    function prOpenedText(r) {
+        if (!r || !r.pr_url) return ""
+        const pr = r.pr_number ? qsTr("PR #%1").arg(r.pr_number) : qsTr("PR")
+        return r.pr_current ? qsTr("%1 opened").arg(pr)
+                            : qsTr("%1 opened · the branch changed since: Push to PR updates it").arg(pr)
+    }
     // "1 · Parser · review (opus): approved · accepted by agent · 2 evidence files"
     function phaseLine(p) {
         const parts = [p.label]
@@ -1314,6 +1321,19 @@ Rectangle {
                                         color: view.cSub
                                         font.pixelSize: view.px(12)
                                     }
+                                    // Open PR used already: its PR, a tap opens it.
+                                    Text {
+                                        objectName: "queueStackPrOpened:" + card.n.id
+                                        width: parent.width
+                                        visible: text.length > 0
+                                        text: view.prOpenedText(parent.r)
+                                        color: parent.r.pr_current ? view.cDone : view.cBlocked
+                                        wrapMode: Text.WordWrap
+                                        font.pixelSize: view.px(12)
+                                        font.weight: Font.Medium
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                        Tap { onTapped: Qt.openUrlExternally(parent.parent.r.pr_url) }
+                                    }
                                     Repeater {
                                         model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
                                         delegate: Column {
@@ -1403,17 +1423,26 @@ Rectangle {
                                         qv: view
                                         // Pushes the branch, creates its PR (or finds the
                                         // open one), and opens it.
-                                        visible: card.n.role === "stack_ready" && !!view.status.gh
+                                        // Once it has, View PR just opens it; after a
+                                        // fix moved the branch, Push to PR updates it.
+                                        visible: card.n.role === "stack_ready" && (!!view.status.gh || opened)
+                                        readonly property var r: card.n.ready || ({})
+                                        readonly property bool opened: !!r.pr_url && !!r.pr_current
                                         readonly property bool busy: view.openingPr === card.n.id
                                         enabled: !busy
-                                        text: busy ? qsTr("Opening PR\u2026") : qsTr("Open PR"); primary: true; size: 32
-                                        onClicked: view.openStackPr(card.n.id)
+                                        text: busy ? qsTr("Opening PR\u2026")
+                                              : opened ? qsTr("View PR")
+                                              : r.pr_url ? qsTr("Push to PR") : qsTr("Open PR")
+                                        primary: !opened; size: 32
+                                        onClicked: opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id)
                                     }
                                     QueueButton {
                                         objectName: "queueStackDismiss:" + card.n.id
                                         qv: view
                                         visible: card.n.role === "stack_ready"
-                                        text: qsTr("Dismiss"); size: 32
+                                        // With its PR open, the card is done: Close.
+                                        readonly property bool opened: !!(card.n.ready || {}).pr_url && !!(card.n.ready || {}).pr_current
+                                        text: opened ? qsTr("Close") : qsTr("Dismiss"); primary: opened; size: 32
                                         onClicked: view.dismissStack(card.n.id)
                                     }
                                     QueueButton {
