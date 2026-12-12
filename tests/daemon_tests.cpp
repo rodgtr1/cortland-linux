@@ -881,6 +881,9 @@ class DaemonTests : public QObject {
 
     // agy's settings and Cortland's ledger of them for the whole suite.
     QTemporaryDir m_agyHome{QStringLiteral("/tmp/cd-agyhome-XXXXXX")};
+    // git or gh the queue ran on the event loop before this test
+    // (DaemonServer::queueGitOnMainThreadForTest): none, in any test.
+    int m_queueGitOnMainBefore = 0;
 
 private slots:
     // No test reads or writes the person's ~/.gemini or Cortland's ledger
@@ -894,6 +897,7 @@ private slots:
     }
 
     void init() {
+        m_queueGitOnMainBefore = cortlandd::DaemonServer::queueGitOnMainThreadForTest();
         DaemonPty::setRemoteTransport(nullptr);
         DaemonPty::resetTakeoverStateForTest();
         DaemonPty::setAutoStartEnabled(false);
@@ -909,6 +913,9 @@ private slots:
         DaemonPty::setControlSocketPathOverride({});
         DaemonPty::setDefaultWindowToken({});
         DaemonPty::setAutoStartEnabled(true);
+        // The queue's git and gh run off the event loop, which multiplexes
+        // every PTY and control socket.
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
     void replayBufferWrapsFifo() {
@@ -5304,6 +5311,9 @@ private slots:
         QVERIFY(!looseOf().isEmpty());
         q.rig.git({QStringLiteral("merge"), QStringLiteral("-q"), QStringLiteral("--ff-only"), QStringLiteral("queue/qlone-x")});
         QVERIFY(looseOf().isEmpty());
+        // Every git and gh above (the default branch included) ran off the
+        // event loop.
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
     void queueStackReadyOnLastAccept() {
@@ -5500,6 +5510,9 @@ private slots:
         QVERIFY(ipc("queue_drop", QStringLiteral("qsrzz")).value(QStringLiteral("ok")).toBool());
         QTest::qWait(300);
         QCOMPARE(ready.size(), 2);
+        // Dismiss, Open diff, Open PR and both stack_ready events found the
+        // default branch off the event loop: no git or gh ran on it.
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
 
         // Dismissed stays dismissed after a restart.
         DaemonPty::killAllSessions(q.rig.sock);
