@@ -45,10 +45,11 @@ const QStringList kItemKeys = {
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("lead"),
-    QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
-                                QStringLiteral("lead")};
+                                QStringLiteral("lead"), QStringLiteral("lead_conversation"),
+                                QStringLiteral("lead_workspace")};
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
@@ -275,6 +276,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
     else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
     else if (key == QLatin1String("lead")) it.lead = v;
+    else if (key == QLatin1String("lead_conversation")) it.leadConversation = v;
+    else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
     else if (key == QLatin1String("lead_asked")) it.leadAsked = v;
     else if (key == QLatin1String("lead_note")) it.leadNote = v;
     return true;
@@ -325,6 +328,8 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
     if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
     if (key == QLatin1String("lead")) return formatString(it.lead);
+    if (key == QLatin1String("lead_conversation")) return formatString(it.leadConversation);
+    if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
     if (key == QLatin1String("lead_asked")) return formatString(it.leadAsked);
     if (key == QLatin1String("lead_note")) return formatString(it.leadNote);
     return {};
@@ -616,6 +621,8 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
         else if (f.key == QLatin1String("items")) st.items = listOf(valueOf(f.raw));
         else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead")) st.lead = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("lead_conversation")) st.leadConversation = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("lead_workspace")) st.leadWorkspace = unquote(valueOf(f.raw));
     }
     return st;
 }
@@ -626,6 +633,8 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("items")) return formatList(s.items);
         if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
         if (k == QLatin1String("lead")) return formatString(s.lead);
+        if (k == QLatin1String("lead_conversation")) return formatString(s.leadConversation);
+        if (k == QLatin1String("lead_workspace")) return formatString(s.leadWorkspace);
         return QString();
     };
     auto normalize = [&](const QString& k, const QString& raw) {
@@ -633,6 +642,8 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("title")) tmp.title = unquote(valueOf(raw));
         else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
         else if (k == QLatin1String("lead")) tmp.lead = unquote(valueOf(raw));
+        else if (k == QLatin1String("lead_conversation")) tmp.leadConversation = unquote(valueOf(raw));
+        else if (k == QLatin1String("lead_workspace")) tmp.leadWorkspace = unquote(valueOf(raw));
         else tmp.items = listOf(valueOf(raw));
         return current(tmp, k);
     };
@@ -685,6 +696,8 @@ std::optional<ParsedStack> parseStackPlan(const QString& text, const std::functi
     made << out.stack.id;
     out.stack.title = plan->title;
     out.stack.lead = plan->lead;  // and every phase's, from the plan's fields
+    out.stack.leadConversation = plan->leadConversation;
+    out.stack.leadWorkspace = plan->leadWorkspace;
     out.stack.body = trimBlankLines(preamble);
 
     // Every phase starts from the plan's fields, less what's the plan's own.
@@ -1231,6 +1244,7 @@ QJsonObject toJson(const Item& it, bool body) {
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
     put("accepted_by", it.acceptedBy);
     put("lead", leadOf(it));
+    if (!leadOf(it).isEmpty()) put("lead_conversation", it.leadConversation);
     if (it.state == State::Blocked) {
         put("lead_asked", it.leadAsked);
         put("lead_note", it.leadNote);
@@ -2057,9 +2071,84 @@ QString leadOf(const Item& it) {
 
 LeadRoute routeQuestion(const Item& it, const LeadPane& lead) {
     if (blockedKind(it) != QLatin1String("question") || leadOf(it).isEmpty()) return {};
-    if (!lead.live) return {false, QStringLiteral("Not asked the lead: its pane is closed")};
+    if (!lead.live) {
+        // Its conversation in one other pane: the lead moved there.
+        if (!it.leadConversation.isEmpty() && lead.sameConversation.size() == 1)
+            return {true, {}, lead.sameConversation.first()};
+        if (!it.leadConversation.isEmpty() && lead.sameConversation.size() > 1)
+            return {false, QStringLiteral("Not asked the lead: its pane is closed, and %1 panes have its conversation")
+                               .arg(lead.sameConversation.size())};
+        return {false, QStringLiteral("Not asked the lead: its pane is closed")};
+    }
     if (!lead.agent) return {false, QStringLiteral("Not asked the lead: no agent runs in its pane")};
     return {true, {}};
+}
+
+QString launchConversation(const QStringList& argv) {
+    if (argv.isEmpty()) return {};
+    const QString prog = QFileInfo(argv.first()).fileName();
+    // An id that looks like an option, or carries a space or a colon, is
+    // never one an agent chose.
+    auto ok = [](const QString& id) {
+        static const QRegularExpression re(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"));
+        return re.match(id).hasMatch();
+    };
+    auto flagValue = [&](const QStringList& flags) -> QString {
+        QString found;
+        for (int i = 1; i < argv.size(); ++i) {
+            const QString& a = argv[i];
+            if (a == QLatin1String("--")) break;
+            QString v;
+            for (const QString& f : flags) {
+                if (a == f && i + 1 < argv.size()) v = argv[i + 1];
+                else if (f.startsWith(QLatin1String("--")) && a.startsWith(f + QLatin1Char('='))) v = a.mid(f.size() + 1);
+            }
+            if (v.isEmpty()) continue;
+            if (!ok(v) || (!found.isEmpty() && found != v)) return {};  // two different ids: neither
+            found = v;
+        }
+        return found;
+    };
+    if (prog == QLatin1String("claude")) {
+        const QString id = flagValue({QStringLiteral("--resume"), QStringLiteral("-r"), QStringLiteral("--session-id")});
+        // --fork-session starts a new conversation from the old one.
+        if (argv.contains(QStringLiteral("--fork-session"))) return {};
+        return id.isEmpty() ? QString() : QStringLiteral("claude:") + id;
+    }
+    if (prog == QLatin1String("agy")) {
+        const QString id = flagValue({QStringLiteral("--conversation")});
+        return id.isEmpty() ? QString() : QStringLiteral("agy:") + id;
+    }
+    if (prog == QLatin1String("codex")) {
+        // `codex [options] resume <id>`: the subcommand, then its id.
+        for (int i = 1; i + 1 < argv.size(); ++i) {
+            if (argv[i] == QLatin1String("--")) break;
+            if (argv[i] != QLatin1String("resume")) continue;
+            for (int j = i + 1; j < argv.size(); ++j) {
+                if (argv[j].startsWith(QLatin1Char('-'))) continue;
+                return ok(argv[j]) ? QStringLiteral("codex:") + argv[j] : QString();
+            }
+            return {};
+        }
+    }
+    return {};
+}
+
+QString transcriptConversation(const QString& path) {
+    const QString name = QFileInfo(path).fileName();
+    static const QRegularExpression uuid(
+        QStringLiteral("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\.jsonl$"));
+    const QRegularExpressionMatch m = uuid.match(name);
+    if (!m.hasMatch()) return {};
+    const QString id = m.captured(1).toLower();
+    if (path.contains(QLatin1String("/.claude/projects/")) && name.size() == id.size() + 6) return QStringLiteral("claude:") + id;
+    if (path.contains(QLatin1String("/.codex/sessions/")) && name.startsWith(QLatin1String("rollout-")))
+        return QStringLiteral("codex:") + id;
+    return {};
+}
+
+QString leadMovedText(const QString& from, const QString& to) {
+    return QStringLiteral("lead moved from pane %1 to pane %2: same conversation").arg(from, to);
 }
 
 QString leadTimeoutReason(const Item& it, const QDateTime& now, const QString& timeout) {
