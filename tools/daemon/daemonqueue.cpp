@@ -2249,7 +2249,8 @@ void DaemonServer::queueSweepGoneWorkers(const QString& root) {
     QueueRunner& run = m_queues[root];
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     for (const queue::Item& it : queue::loadItems(queue::queueDir(root))) {
-        if (it.state != queue::State::Running && it.state != queue::State::Blocked) {
+        // Only running: a blocked item waits on you, and Retry and Drop already work there.
+        if (it.state != queue::State::Running) {
             run.workerSeen.remove(it.id);
             continue;
         }
@@ -2275,7 +2276,7 @@ void DaemonServer::queueWorkerGone(const QString& root, const QString& id, const
     if (run.workerGoing.contains(id)) return;
     const QString qdir = queue::queueDir(root);
     const auto item = queue::loadItem(qdir, id);
-    if (!item || (item->state != queue::State::Running && item->state != queue::State::Blocked)) return;
+    if (!item || item->state != queue::State::Running) return;
     run.workerGoing.insert(id);
     // Its worktree stays as it is; whether it holds uncommitted work goes in the reason.
     const QString path = item->worktree;
@@ -2287,11 +2288,10 @@ void DaemonServer::queueWorkerGone(const QString& root, const QString& id, const
             q.workerSeen.remove(id);
             const QString qdir = queue::queueDir(root);
             auto it = queue::loadItem(qdir, id);
-            if (!it || (it->state != queue::State::Running && it->state != queue::State::Blocked)) return;
+            if (!it || it->state != queue::State::Running) return;
             if (!queueWorkerPane(*it).isEmpty()) return;  // back meanwhile (a takeover's session)
             const QString reason =
                 dirty ? why + QStringLiteral("; its uncommitted changes are left in the worktree") : why;
-            if (it->state == queue::State::Blocked) queue::apply(*it, queue::Event::Answer);
             if (!queue::apply(*it, queue::Event::Exit, nullptr, reason)) return;
             queue::saveItem(qdir, *it);
             if (m_tasks.contains(it->task)) {
