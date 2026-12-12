@@ -118,7 +118,7 @@ taking your work with it:
   while the window was closed reopens with its final output (kept 24 hours).
 - **Nothing needs the window.** Agent status, hooks, edit approvals, tasks,
   and the control socket live in `cortlandd`, so `cortland-ctl`,
-  `cortland-api`, and `cortland-mcp` keep working with no window open, and a
+  and `cortland-api` keep working with no window open, and a
   pending approval waits for your answer.
 - **Updates don't stop anything.** A new build's `cortlandd --takeover` takes
   over every running terminal, its output, and agent state.
@@ -477,8 +477,7 @@ about a second, reacts, and shrinks back. It moves only while the window is
 active.
 
 The control socket is `~/.config/cortland/cortland.sock`. Run `cortland-ctl`
-with no arguments for its commands. `docs/protocol.md` describes the protocol,
-and `cortland-mcp` exposes the same tools as an MCP server.
+with no arguments for its commands. `docs/protocol.md` describes the protocol.
 
 ## Remote control
 

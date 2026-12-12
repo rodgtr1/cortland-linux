@@ -46,7 +46,7 @@ APPS="$ROOT/app"
 BIN="$HOME/.local/bin"
 DESKTOP="$DATA/applications/cortland.desktop"
 ICON="$DATA/icons/hicolor/512x512/apps/cortland.png"
-HELPERS="cortland-ctl cortland-agent-status cortland-telemetry cortland-mcp"
+HELPERS="cortland-ctl cortland-agent-status cortland-telemetry"
 
 say() { printf '%s\n' "$*"; }
 step() { printf '==> %s\n' "$*"; }

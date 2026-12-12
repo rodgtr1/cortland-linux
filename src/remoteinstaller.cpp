@@ -697,7 +697,7 @@ RemoteInstaller::ActionResult RemoteInstaller::installOrUpdate(const RemoteHostS
                                       "  echo 'Tarball did not contain cortlandd binary' >&2\n"
                                       "  exit 14\n"
                                       "fi\n"
-                                      "for bin in cortlandd cortland-agent-status cortland-ctl cortland-telemetry cortland-mcp; do\n"
+                                      "for bin in cortlandd cortland-agent-status cortland-ctl cortland-telemetry; do\n"
                                       "  [ -f \"$TMP_DIR/$bin\" ] && chmod 0755 \"$TMP_DIR/$bin\"\n"
                                       "done\n"
                                       "DEST=\"$BASE/\"%1\n"

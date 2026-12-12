@@ -108,7 +108,7 @@ $DOCKER run --rm \
         cp /tmp/build/tools/cortlandd /tmp/stage/cortlandd
         chmod 0755 /tmp/stage/cortlandd
 
-        HELPERS="cortland-agent-status cortland-ctl cortland-telemetry cortland-mcp"
+        HELPERS="cortland-agent-status cortland-ctl cortland-telemetry"
         for helper in $HELPERS; do
             mkdir -p "/tmp/build/tools/$helper"
             cd "/tmp/build/tools/$helper"

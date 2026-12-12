@@ -13821,7 +13821,7 @@ private slots:
         QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
         const QString toolsDir = QFileInfo(daemonBin).absolutePath();
         const QStringList helperNames = {QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
-                                         QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-mcp")};
+                                         QStringLiteral("cortland-telemetry")};
         for (const QString& h : helperNames) {
             QVERIFY2(QFileInfo::exists(toolsDir + QLatin1Char('/') + h),
                      qPrintable(QStringLiteral("missing built helper: %1").arg(h)));
@@ -13860,7 +13860,7 @@ private slots:
         tar.start(QStringLiteral("tar"),
                   {QStringLiteral("-czf"), tarPath, QStringLiteral("-C"), stageDir, QStringLiteral("cortlandd"),
                    QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
-                   QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-mcp")});
+                   QStringLiteral("cortland-telemetry")});
         QVERIFY(tar.waitForFinished(10000) && tar.exitCode() == 0);
 
         QFile tf(tarPath);
@@ -13976,8 +13976,6 @@ private slots:
         runHelper(QStringLiteral("cortland-agent-status"), {QStringLiteral("busy")}, "{}");
         runHelper(QStringLiteral("cortland-telemetry"), {QStringLiteral("claude")}, "{}");
         runHelper(QStringLiteral("cortland-ctl"), {QStringLiteral("ping")});
-        runHelper(QStringLiteral("cortland-mcp"), {},
-                  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n");
 
         // Strict boundary check: NOTHING in fakeHome outside ~/.local/share/cortland/,
         // ~/.local/state/cortland/, and our seeded ~/.bashrc + ~/.local/share/otherapp/.

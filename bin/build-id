@@ -11,7 +11,7 @@ GIT_DESC="$(git -C "$ROOT" describe --always --dirty --abbrev=12 --exclude "*" 2
 # Hash every file the remote package compiles: cortlandd and the helpers it
 # ships, read from their .pro files, so no source can change without the id
 # changing (a missed file makes a remote update a silent no-op).
-PROS="tools/daemon/cortlandd.pro tools/cortland-agent-status.pro tools/cortland-ctl.pro tools/cortland-mcp.pro tools/cortland-telemetry.pro"
+PROS="tools/daemon/cortlandd.pro tools/cortland-agent-status.pro tools/cortland-ctl.pro tools/cortland-telemetry.pro"
 SRC_HASH="$(cd "$ROOT" && for pro in $PROS; do
         dir=$(dirname "$pro")
         echo "$pro"
