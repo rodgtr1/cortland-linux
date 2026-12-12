@@ -6816,7 +6816,9 @@ private slots:
         QVERIFY(r.run(ids[0]));
         QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("moved-got")).contains("kind=\"question\""),
                                   r.q.rig.read(QStringLiteral("moved-got")).constData(), 20000);
-        QVERIFY(r.q.rig.read(QStringLiteral("moved-got")).contains("merge phase 1 from the card?"));
+        // The mail is typed line by line: wait for the question's own line too.
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("moved-got")).contains("merge phase 1 from the card?"),
+                                  r.q.rig.read(QStringLiteral("moved-got")).constData(), 5000);
         QVERIFY(!r.needsYou(ids[0]));
         QVERIFY(!r.item(ids[0])->leadAsked.isEmpty());
         // lead: is the new pane's, on the item, its stack and the phase after it.
