@@ -594,6 +594,36 @@ QString leadQuestion(const Item& item, const QString& question);
 // What the worker gets when you overrule the lead's answer.
 QString overruleText(const QString& correction);
 
+// ---- Ask an agent: a draft of your answer (docs/queue.md, "Ask an agent") ----
+
+// What an agent asked to draft the answer to a question that's yours reads.
+struct DraftPhase {
+    QString id;
+    QString title;
+    QString spec;    // its body
+    QString report;  // its worker's report, or empty
+};
+struct DraftContext {
+    QString stackTitle;
+    QString stackIntro;          // the text above the stack's first phase
+    QList<DraftPhase> earlier;   // the phases before this one, in order
+    QJsonArray answers;          // reports/<id>.answers.json
+    QString question;            // the worker's whole question
+    QString why;                 // why it's the person's (lead_note), if it says
+};
+// The brief for a new agent pane: the stack's intro, the item's spec, the
+// earlier phases' specs and reports, the answers so far, the question (with
+// the worker's own proposal, which is part of it), and how to reply: change
+// nothing, and send exactly one queue draft.
+QString draftBrief(const Item& item, const DraftContext& context);
+// What the lead reads when asked to draft (it knows the plan): the item, the
+// answers so far, the question, and how to reply.
+QString draftAskLead(const Item& item, const DraftContext& context);
+// How to reply, the same for both (the last lines of each).
+QString draftHowToReply(const QString& id);
+// The prompt a new drafting pane starts with: read `briefPath`, then reply.
+QString draftPrompt(const QString& id, const QString& briefPath);
+
 // ---- Proposed plans (docs/queue.md, "Proposed plans") ----
 
 // A plan an agent proposes (queue_propose) instead of adding: kept apart from

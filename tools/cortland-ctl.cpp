@@ -469,6 +469,28 @@ QJsonObject queueRequest(QStringList args) {
         r["text"] = textArg(args.mid(2));
         return r;
     }
+    if (sub == "draft") {
+        // From the pane Cortland asked (Ask an agent): a draft of the person's
+        // answer, into their answer box; never to the worker.
+        r["action"] = "queue_draft";
+        needId("an item id and the answer");
+        QStringList answer;
+        for (int i = 2; i < args.size(); ++i) {
+            if ((args[i] == "--why" || args[i] == "--yours") && i + 1 < args.size()) {
+                const QString key = args[i].mid(2);
+                r[key] = args[++i];
+            } else if (args[i].startsWith("--")) {
+                throw CliError{"queue draft supports only --why <text> and --yours <text>"};
+            } else {
+                answer << args[i];
+            }
+        }
+        if (!answer.isEmpty()) r["text"] = textArg(answer);
+        if (!r.contains("text") && !r.contains("yours"))
+            throw CliError{"queue draft requires the answer with --why \"<what settles it>\", or --yours \"<why it's the "
+                           "person's, and the trade-off>\""};
+        return r;
+    }
     if (sub == "overrule") {
         r["action"] = "queue_overrule";
         needId("an item id and your correction");
@@ -505,7 +527,7 @@ QJsonObject queueRequest(QStringList args) {
         return r;
     }
     throw CliError{"queue requires a subcommand: add | propose | proposal | list | show | ready | accept | send-back | decide | retry | "
-                   "drop | order | new | start | stop | status | verdict | answer | escalate | overrule"};
+                   "drop | order | new | start | stop | status | verdict | answer | escalate | overrule | draft"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -738,6 +760,9 @@ QJsonObject makeRequest(const QStringList& args) {
   queue answer <id> <answer | ->   queue escalate <id> <why | ->
                           from the item's lead only (the pane that added it): answer its worker's
                           question, or hand it to the person (scope changes, product choices)
+  queue draft <id> <answer | -> --why <text>   queue draft <id> --yours <why>
+                          from the pane Cortland asked to draft (Ask an agent): your draft goes to the
+                          person's answer box, not the worker; --yours: it's theirs to decide, and why
   queue overrule <id> <correction | ->
                           yours: correct the lead's answer; the worker gets it as a correction
   queue drop <id|stack> [--remove-worktree] | queue start | stop | status

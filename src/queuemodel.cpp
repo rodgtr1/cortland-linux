@@ -220,11 +220,12 @@ QString QueueModel::checksFile() {
     return path;
 }
 
-void QueueModel::message(const QString& paneId, const QString& text, const QJSValue& callback) {
-    call({{QStringLiteral("action"), QStringLiteral("pane_message")},
-          {QStringLiteral("pane_id"), paneId},
-          {QStringLiteral("text"), text}},
-         callback);
+void QueueModel::message(const QString& paneId, const QString& text, const QJSValue& callback, const QString& draftOf) {
+    QJsonObject r{{QStringLiteral("action"), QStringLiteral("pane_message")},
+                  {QStringLiteral("pane_id"), paneId},
+                  {QStringLiteral("text"), text}};
+    if (!draftOf.isEmpty()) r[QStringLiteral("queue_draft")] = draftOf;
+    call(r, callback);
 }
 
 void QueueModel::reorder(const QStringList& ids, const QJSValue& callback) {
