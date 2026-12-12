@@ -1,6 +1,6 @@
 ---
 name: cortland-queue
-description: Plan work with the person for Cortland's work queue and propose it for their preview, answer queue workers' questions as the stack's lead, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
+description: Plan work with the person for Cortland's work queue and propose it for their preview, answer queue workers' questions as the stack's lead, or, as a queue worker, decide when to ask and when to add a fix item. Use when running inside Cortland and asked to queue work, plan work for the queue ("Plan work with an agent" from the queue panel), "add it to my queue", turn a plan or a discussion into queue items, split a feature into phases, when a queue worker's question arrives in your input (kind="question" with queue="q…"), when the person asks you to draft their answer to one (kind="draft", or a brief that says to draft the answer with queue draft), or when your brief says you are working on a queue item (the text "Do queue item q…") or reviewing one ("Review queue item q…"). Experimental: needs [queue] enabled = true.
 ---
 
 # Cortland Queue
@@ -229,6 +229,33 @@ cortland-ctl queue escalate q7k2m "<why it's the person's>"
   (the worker gets their correction).
 - Questions about prompts, sandbox denials and usage limits never come to you: they're
   the person's.
+
+## Asked to draft an answer
+
+The person can ask an agent to draft their answer to a worker's question that's theirs
+(Ask an agent, in the queue drawer). You're asked either as the stack's lead
+(`<cortland from="the person" … queue="q7k2m" kind="draft">` with the answers so far and
+the question) or in a pane Cortland opened for it, whose brief ("Read … whole: it's your
+brief") holds the stack's intro, the spec, the earlier phases' specs and reports, the
+answers so far and the question.
+
+- Read the code if you need to. Change nothing: no edits, commits, checkouts, merges
+  or pushes, and leave no new files. Don't message the worker; don't `ask` or `report`.
+- Reply exactly once, from that pane:
+
+  ```sh
+  cortland-ctl queue draft q7k2m "<the answer>" --why "<one or two lines: what settles it>"
+  cortland-ctl queue draft q7k2m --yours "<why only the person can decide, and the trade-off>"
+  ```
+
+- Draft an answer when the spec, the earlier phases, the answers so far or the code
+  settle it; when the worker proposes an answer in its question, weigh it. Say it's
+  theirs (`--yours`) for a change of scope, a product choice, or anything you'd be
+  guessing at, and name the trade-off so they can decide quickly.
+- Your draft goes into the person's answer box, not to the worker: they edit it and
+  send it. It's refused once the worker has its answer. A pane Cortland opened closes
+  once your draft is in. As the lead, this isn't `queue answer`: the question is the
+  person's now.
 
 ## Working on a queue item
 

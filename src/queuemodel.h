@@ -93,7 +93,9 @@ public:
     // on cortlandd's event, and once more here when the action succeeds.
     Q_INVOKABLE void request(const QVariantMap& request, const QJSValue& callback = QJSValue());
     // A pane_message to a worker: a blocked item's answer.
-    Q_INVOKABLE void message(const QString& paneId, const QString& text, const QJSValue& callback = QJSValue());
+    // `draftOf`: the item whose agent-drafted answer it is (Ask an agent).
+    Q_INVOKABLE void message(const QString& paneId, const QString& text, const QJSValue& callback = QJSValue(),
+                             const QString& draftOf = QString());
     // Items in a new panel order (drag to reorder): queue_order.
     Q_INVOKABLE void reorder(const QStringList& ids, const QJSValue& callback = QJSValue());
     // "Set up checks": the repository's .cortland/verify.toml, written from a
