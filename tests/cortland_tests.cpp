@@ -118,6 +118,7 @@ public:
     static inline bool s_requestOk = false;  // requests succeed (else fail with "fake")
     static inline QVariantMap s_result;      // what a request that succeeds answers
     static inline bool s_gh = false;         // queue_status's gh
+    static inline bool s_running = false;    // queue_status's running (the runner on)
     static inline QStringList s_videoOpens;  // openEvidenceVideo's "id path", each call
     static inline bool s_videoOk = false;    // openEvidenceVideo opens it
     // Requests answered later (flush()), as cortlandd's replies come.
@@ -133,7 +134,7 @@ public:
     QString repoName() const { return QStringLiteral("fake"); }
     QString defaultBranch() const { return QStringLiteral("main"); }
     QVariantMap view() const { return s_view; }
-    QVariantMap status() const { return {{"running", false}, {"has_checks", s_hasChecks}, {"gh", s_gh}}; }
+    QVariantMap status() const { return {{"running", s_running}, {"has_checks", s_hasChecks}, {"gh", s_gh}}; }
     QStringList errors() const { return {}; }
     QString error() const { return {}; }
     bool loading() const { return false; }
@@ -7235,7 +7236,39 @@ private slots:
             }
             // Everything stays inside the line.
             QVERIFY(ready->mapToScene(QPointF(ready->width(), 0)).x() <= width + 0.5);
+            // On its own line, the title leaves the dots and count under it,
+            // from the left, clear of Mark ready.
+            if (title->y() + title->height() <= dot->mapToItem(title->parentItem(), QPointF(0, 0)).y()) {
+                const QRectF d = dot->mapRectToScene(QRectF(0, 0, dot->width(), dot->height()));
+                const QRectF c = count->mapRectToScene(QRectF(0, 0, count->width(), count->height()));
+                const QRectF r = ready->mapRectToScene(QRectF(0, 0, ready->width(), ready->height()));
+                QVERIFY2(d.left() < t.left() + 30, qPrintable(QString("dots start at %1, title at %2").arg(d.left()).arg(t.left())));
+                QVERIFY(c.left() > d.right());
+                QVERIFY2(!c.intersects(r), qPrintable(QString("count overlaps Mark ready at width %1").arg(width)));
+            }
         }
+    }
+
+    // The narrow header: the runner button and + Add never overlap, the
+    // runner's label shortening to "Pause" / "Start" when they'd meet.
+    void queueNarrowHeaderButtonsDontOverlap() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_running = false; });
+        for (const bool running : {false, true})
+            for (const int width : {240, 280, 400}) {
+                FakeQueueModel::s_running = running;
+                QueueHarness h(width);
+                QVERIFY(h.view);
+                QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+                QVERIFY(h.view->property("narrow").toBool());
+                QQuickItem* runner = h.find("queueNarrowRunner");
+                QQuickItem* add = h.find("queueNarrowAdd");
+                QTRY_VERIFY(runner && add && runner->isVisible() && add->isVisible());
+                const QRectF a = runner->mapRectToScene(QRectF(0, 0, runner->width(), runner->height()));
+                const QRectF b = add->mapRectToScene(QRectF(0, 0, add->width(), add->height()));
+                QVERIFY2(a.right() + 4 <= b.left(),
+                         qPrintable(QString("runner %1 to %2, Add from %3 at width %4").arg(a.left()).arg(a.right()).arg(b.left()).arg(width)));
+                if (width >= 400) QVERIFY(runner->property("text").toString().endsWith("runner"));
+            }
     }
 
     // Mark ready from the tracks list: a track's button marks its stack
