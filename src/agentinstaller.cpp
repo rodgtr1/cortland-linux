@@ -16,7 +16,7 @@
 
 namespace {
 
-const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "cortland-ctl", "cortland-mcp"};
+const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"};
 
 // The block of ~/.gemini/config/hooks.json that Cortland owns. Antigravity's
 // file holds named hook sets side by side, so Cortland rewrites only its own.

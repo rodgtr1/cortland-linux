@@ -105,7 +105,6 @@ package() {
   install -Dm755 build/tools/cortland-ctl "$pkgdir/usr/bin/cortland-ctl"
   install -Dm755 build/tools/cortland-agent-status "$pkgdir/usr/bin/cortland-agent-status"
   install -Dm755 build/tools/cortland-telemetry "$pkgdir/usr/bin/cortland-telemetry"
-  install -Dm755 build/tools/cortland-mcp "$pkgdir/usr/bin/cortland-mcp"
   install -Dm755 build/tools/cortland-api "$pkgdir/usr/bin/cortland-api"
   install -Dm755 build/tools/cortlandd "$pkgdir/usr/bin/cortlandd"
   install -Dm644 "$srcdir/cortland-api.service" "$pkgdir/usr/lib/systemd/user/cortland-api.service"

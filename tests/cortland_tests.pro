@@ -124,7 +124,6 @@ SOURCES += \
     ../src/translator.cpp \
     ../src/worktrees.cpp \
     ../tools/ipcclient.cpp \
-    ../tools/mcpcatalog.cpp \
     ../src/integrations.cpp \
     ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \

@@ -521,11 +521,10 @@ void install() {
                   QString::fromUtf8(agenthooks::claudeSettingsJson(g_remoteHelperDir)));
         writeFile(agentsDirectory() + QStringLiteral("/codex-hooks.sh"),
                   agenthooks::codexHooksShellSnippet(g_remoteHelperDir));
-        for (const QString& cli : {QStringLiteral("cortland-ctl"), QStringLiteral("cortland-mcp")}) {
-            const QString target = g_remoteHelperDir + QLatin1Char('/') + cli;
-            if (QFileInfo::exists(target)) {
-                ensureSymlink(shimDirectory() + QLatin1Char('/') + cli, target);
-            }
+        const QString ctl = QStringLiteral("cortland-ctl");
+        const QString target = g_remoteHelperDir + QLatin1Char('/') + ctl;
+        if (QFileInfo::exists(target)) {
+            ensureSymlink(shimDirectory() + QLatin1Char('/') + ctl, target);
         }
     }
 }

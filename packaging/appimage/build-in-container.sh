@@ -91,7 +91,7 @@ chmod 755 "$APPDIR/AppRun"
 
 # cortlandd and the helpers: static (no Qt, no ICU), so the app can copy them
 # to a stable folder that outlives the AppImage mount (src/portableruntime.h).
-for f in cortlandd cortland-agent-status cortland-telemetry cortland-ctl cortland-mcp; do
+for f in cortlandd cortland-agent-status cortland-telemetry cortland-ctl; do
     install -m755 "/work/static/$f" "$APPDIR/usr/bin/$f"
 done
 mkdir -p "$APPDIR/usr/share/cortland"

@@ -216,7 +216,7 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
 In Milestone 1, `cortlandd` owned only PTYs while the GUI window owned the
 control socket (`cortland.sock`), `AgentStateDetector`, `ApprovalDesk`,
 telemetry, and `taskboard`. As a result, a reattached agent's status was blank
-until its next hook, and `cortland-ctl`, `cortland-api`, and `cortland-mcp`
+until its next hook, and `cortland-ctl` and `cortland-api`
 stopped working whenever no window was open.
 
 In Milestone 2, `cortlandd` becomes the source of truth for agent state, hooks,
@@ -237,7 +237,7 @@ from the daemon.
   `StateEvent`, `WindowUpdate`, `ForwardRequest`/`ForwardResponse`).
   - With no window open, `cortland-ctl agent-list`, `pane list`, `approval
     list`, `approval accept/reject`, `agent-status`, `pane send/run`,
-    `wait agent-status`, `events`, `cortland-api`, and `cortland-mcp` all work
+    `wait agent-status`, `events`, and `cortland-api` all work
     against `cortlandd`.
   - On window detach/reattach, every reattached pane immediately shows its
     hook-reported agent status, timestamp, telemetry, and any pending approvals.
@@ -257,7 +257,7 @@ from the daemon.
 | Control sockets (`cortland.sock`, `cortland-sandbox.sock`) | `cortlandd` | Always listening while `cortlandd` runs |
 | `AgentStateDetector` per session (`agent_status`, PTY input, exit, parked approval) | `cortlandd` | Updated live; survives detach/reattach |
 | Telemetry (`report_telemetry`, `reset_telemetry`) & rate card | `cortlandd` | Updated live; included in `agent_list` / `agent_summary` |
-| `ApprovalDesk` (`show_diff` approval path, `approval_list`, `approval_resolve`) | `cortlandd` | Parked approvals stay queued across window close; resolvable via `cortland-ctl` / `cortland-api` / `cortland-mcp` |
+| `ApprovalDesk` (`show_diff` approval path, `approval_list`, `approval_resolve`) | `cortlandd` | Parked approvals stay queued across window close; resolvable via `cortland-ctl` / `cortland-api` |
 | `ping`, `pane_list`, `agent_list`, `agent_summary`, `status_summary`, `pane_current` (by `pane_id`), `pane_rename`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_sandbox_info`, `wait_agent_status`, `events` | `cortlandd` | Answered directly by `cortlandd` |
 | `pane_close` | `cortlandd` (forwarded when window attached) | Kills daemon session directly when detached; forwards to window when attached so QML removes the split/tab |
 | `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
@@ -296,8 +296,8 @@ from the daemon.
     attaches to `cortlandd`, and reopens all running sessions.
 - **Control-socket protocol compatibility:** Every request/response format in
   `docs/protocol.md` stays wire-compatible with the macOS app, `cortland-ctl`,
-  `cortland-agent-status`, `cortland-telemetry`, `cortland-api`, and
-  `cortland-mcp`. `no_window` is an optional boolean field on error responses.
+  `cortland-agent-status`, `cortland-telemetry`, and
+  `cortland-api`. `no_window` is an optional boolean field on error responses.
 
 ## Daemon Wire Protocol Additions (Backward-Compatible, Protocol v2)
 
@@ -1002,7 +1002,7 @@ Remote panes are spawned on the remote host using `Spawn` with
   overwrite the remote daemon's `m_windowEnv` with the laptop's environment.
 - Inside remote panes, `CORTLAND_SOCKET_PATH` points directly to the remote
   `cortland.sock` (or `cortland-sandbox.sock` when sandboxed), so agent hooks,
-  `cortland-ctl`, `cortland-mcp`, and `cortland-api` work natively on the remote
+  `cortland-ctl` and `cortland-api` work natively on the remote
   host even while the laptop is closed.
 - In remote mode, `DaemonPty` never reads local `/proc/<pid>` (since `pid`
   belongs to the remote host); working directory and titles come from OSC 7 /
@@ -1536,18 +1536,17 @@ shell rc files on the remote host).
   - `cortland-agent-status`
   - `cortland-ctl`
   - `cortland-telemetry`
-  - `cortland-mcp`
-- All five stripped binaries are packaged together in
+- All four stripped binaries are packaged together in
   `cortlandd-<version>-linux-<arch>.tar.gz` and unpack into
   `~/.local/share/cortland/remote/<version>/` (symlinked at `current/`).
 - `bin/package-cortlandd` records the combined `unpackedBytes` and maximum
-  `GLIBC_*` symbol version across all five binaries in `manifest.json` (which
+  `GLIBC_*` symbol version across all four binaries in `manifest.json` (which
   already feeds the Step 3c consent dialog's size text).
 - `RemoteInstaller::installOrUpdate` sets mode `0755` on any of the four helper
   binaries present in the extracted directory (keeping only `cortlandd`
   mandatory for backward compatibility with minimal tarballs). Atomic directory
   swap and one-step uninstall (`rm -rf ~/.local/share/cortland/remote`) cover
-  all five binaries automatically.
+  all four binaries automatically.
 
 ### 2. Shared Hook Table & Per-Launch Hook Injection (No Host Config Edits)
 
@@ -1604,8 +1603,8 @@ shell rc files on the remote host).
   invocations resolve through the shims. Local shell integration and local
   panes are completely unchanged (no shim dir on `PATH`).
 - **Helper CLI convenience:** in remote-managed mode, `shellintegration::install()`
-  also places `cortland-ctl` and `cortland-mcp` symlinks in `shimDirectory()`
-  when those helpers exist in the resolved helper directory, so agents and
+  also places a `cortland-ctl` symlink in `shimDirectory()`
+  when that helper exists in the resolved helper directory, so agents and
   users inside remote panes can invoke `cortland-ctl` without modifying host
   `PATH` or exposing `cortlandd` on `PATH`.
 - **Approval-mode file boundary fix:** `panelaunch::prepare()` derives
@@ -1829,7 +1828,7 @@ entries (`windowToken`, `windowId`, `DaemonClient*`, `label`, `remote`,
   and `StateEvent {kind: "diff", id, paneId, path, decision, resolvedBy}` so
   other windows know the approval was already handled and by which window.
 - **No self-approval:** `approval_resolve` on the control socket
-  (`cortland-ctl approval accept|reject`, `cortland-api`, `cortland-mcp`) is
+  (`cortland-ctl approval accept|reject`, `cortland-api`) is
   refused when the caller runs inside the approval's own pane or inside any
   pane the agent detector says runs an agent (any state but `idle`): an agent
   can neither approve its own or another agent's edits nor turn on

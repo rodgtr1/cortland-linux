@@ -7,12 +7,11 @@ clients keep working without changes:
 
 - `cortland-ctl` (`Sources/cortland-ctl/main.swift`)
 - `cortland-agent-status`, including its `edit-gate` subcommand (`Sources/cortland-agent-status/`)
-- `cortland-mcp` (`Sources/CortlandMCPCore/ToolCatalog.swift`)
 - `cortland-telemetry` (`Sources/cortland-telemetry/main.swift`)
 - the Pi extensions (`scripts/pi-cortland-status.ts`, the copy embedded in
   `AgentIntegrationInstaller.swift`, and `scripts/permission-gate.ts`)
 
-All four helpers share one client implementation,
+All three helpers share one client implementation,
 `Sources/CortlandIPCCore/CortlandIPCClient.swift`.
 
 Conventions used here:
@@ -58,8 +57,7 @@ Conventions used here:
 | Exported into panes | `CORTLAND_SOCKET_PATH=$HOME/.config/cortland/cortland.sock` (see §8). |
 
 **Linux:** listen on `$HOME/.config/cortland/cortland.sock`. Do not move it to
-`$XDG_RUNTIME_DIR`. `cortland-mcp` is often started outside any pane (by Claude
-Desktop or Cursor, for example), so it never sees `CORTLAND_SOCKET_PATH` and
+`$XDG_RUNTIME_DIR`. Clients are often started outside any pane, so they never sees `CORTLAND_SOCKET_PATH` and
 falls back to the default path. If you want a runtime-dir socket as well, make
 the `~/.config` path a working alias of it.
 
@@ -151,7 +149,7 @@ For each accepted fd:
 
 | Client call | Behavior | Used by |
 |---|---|---|
-| `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-mcp`, `cortland-agent-status edit-gate` |
+| `send(cmd)` | Write the line, `SHUT_WR`, then read until the **first `\n`** or EOF, up to 16 MiB. Parse the bytes as one JSON object. A `nil` result means "Cortland is not responding". The client does not wait for EOF, because a forked pane shell may hold an inherited fd. | `cortland-ctl`, `cortland-agent-status edit-gate` |
 | `sendFireAndForget(cmd)` | Write the line, `SHUT_WR`, `close`. **Never reads the reply.** | `cortland-agent-status <status>`, `cortland-telemetry` |
 | `stream(cmd, onLine)` | Write the line and **keep the write side open**. Hand every `\n`-terminated line to the callback until EOF. | `cortland-ctl events` |
 | `waitForLine(cmd, timeoutMS, match)` | Like `stream`, but returns on the first line the predicate accepts. Uses `SO_RCVTIMEO` for the deadline. | `cortland-ctl wait event`, MCP `cortland_wait_event` |
@@ -1737,7 +1735,7 @@ even though they can't tell *what* changed.
 
 ## 12. Minimum compatible server checklist
 
-To get `cortland-ctl`'s pane commands, `cortland-mcp`, the agent-status hooks,
+To get `cortland-ctl`'s pane commands, the agent-status hooks,
 telemetry, and the edit gate working without changes:
 
 **Transport**
