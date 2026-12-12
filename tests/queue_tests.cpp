@@ -2065,6 +2065,60 @@ private slots:
         QVERIFY(loose["needs"].toArray().isEmpty());
     }
 
+    // Stack ready lists each phase and fix accepted with uncommitted changes
+    // left in its worktree (worktree_note kUncommittedNote), with its label;
+    // a worktree left for another reason, or removed, doesn't count. The
+    // card's summary counts them, and carries each one's station for the drawer.
+    void stackReadyListsUncommittedWorktrees() {
+        Stack st;
+        st.id = QStringLiteral("sstak");
+        st.title = QStringLiteral("Parser");
+        st.items = {"qaaaa", "qbbbb", "qcccc", "qfixa"};
+        QList<Item> items{make("qaaaa", State::Done, {}, "queue/qaaaa-a"), make("qbbbb", State::Done, {}, "queue/qbbbb-b"),
+                          make("qcccc", State::Done, {}, "queue/qcccc-c"), make("qfixa", State::Done, {}, "queue/qfixa-f")};
+        for (Item& it : items) it.stack = st.id;
+        items[0].title = QStringLiteral("Phase 1: tokens");
+        items[1].title = QStringLiteral("Phase 2: grammar");
+        items[2].title = QStringLiteral("Phase 3: errors");
+        items[3].title = QStringLiteral("Cover the empty case");
+        items[3].fixOf = QStringLiteral("qbbbb");
+        items[0].worktreeNote = QStringLiteral("removed (branch queue/qaaaa-a kept)");
+        items[1].worktreeNote = QString::fromLatin1(kUncommittedNote);
+        items[2].worktreeNote = QStringLiteral("left in place: fatal: could not remove");
+        items[3].worktreeNote = QString::fromLatin1(kUncommittedNote);
+
+        const StackReady r = stackReady(st, items, "main");
+        QVERIFY(r.ready);
+        const QJsonObject j = stackReadyJson(r, items);
+        const QJsonArray left = j["uncommitted"].toArray();
+        QCOMPARE(left.size(), 2);
+        QCOMPARE(left[0].toObject(), (QJsonObject{{"id", "qbbbb"}, {"label", "Phase 2 · grammar"}}));
+        QCOMPARE(left[1].toObject(), (QJsonObject{{"id", "qfixa"}, {"label", "Fix · Cover the empty case"}}));
+
+        QJsonArray rows;
+        for (const Item& it : items) rows << toJson(it);
+        const QJsonArray stacks{QJsonObject{{"id", st.id}, {"title", st.title},
+                                            {"items", QJsonArray::fromStringList(st.items)}, {"ready", j}}};
+        QJsonObject card = panelView(rows, stacks, 0)["needs"].toArray().first().toObject();
+        QCOMPARE(card["meta"].toString(), QStringLiteral("3 phases accepted · 1 fix · 2 with uncommitted changes"));
+        const QJsonArray stations = card["items"].toArray();
+        QCOMPARE(stations.size(), 2);
+        QCOMPARE(stations[0].toObject()["id"].toString(), QStringLiteral("qbbbb"));
+        QCOMPARE(stations[0].toObject()["worktree_note"].toString(), QString::fromLatin1(kUncommittedNote));
+        QCOMPARE(stations[1].toObject()["id"].toString(), QStringLiteral("qfixa"));
+
+        // One: "1 with …". None: nothing said, an empty list.
+        items[3].worktreeNote.clear();
+        rows = {};
+        for (const Item& it : items) rows << toJson(it);
+        QJsonObject one = stacks[0].toObject();
+        one["ready"] = stackReadyJson(r, items);
+        card = panelView(rows, {one}, 0)["needs"].toArray().first().toObject();
+        QCOMPARE(card["meta"].toString(), QStringLiteral("3 phases accepted · 1 fix · 1 with uncommitted changes"));
+        items[1].worktreeNote.clear();
+        QVERIFY(stackReadyJson(r, items)["uncommitted"].toArray().isEmpty());
+    }
+
     // ---- The lead (docs/queue.md, "The lead") ----
     void lead_fieldsRoundTripAndStackPlansCarryIt() {
         Item it = make(QStringLiteral("qlead"), State::Blocked);

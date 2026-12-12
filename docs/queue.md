@@ -303,7 +303,15 @@ Needs you:
   text, who accepted it (agent or you; recorded as `accepted_by` on the
   item), and how many evidence files it has;
 - **the fix items** added to the stack (by the reviewer's follow-ups, a
-  worker, or you) with their state.
+  worker, or you) with their state;
+- **anything left uncommitted:** a phase or fix accepted while its
+  worktree still had uncommitted or untracked changes keeps its worktree
+  (its drawer's Worktree line says why), and that work isn't on the branch.
+  The card lists each in the warning colour, "Phase 2 · parser: uncommitted
+  changes left in its worktree, not on this branch" (a fix: "Fix ·
+  <title>: …"); click it to open that item's drawer. The card's summary in
+  Needs you adds "1 with uncommitted changes". A worktree left for another
+  reason (git couldn't remove it) doesn't warn: its work is committed.
 
 **Fixes in line hold the card back; draft fixes don't.** The card appears
 once every phase is accepted and every fix you've marked ready (ready,
@@ -320,8 +328,13 @@ a changes pane (on the last item's worktree if it's still there, else a
 worktree Cortland makes for the branch); **Open PR**, shown only when `gh` is
 installed, opens the browser on the branch's open PR, or else on GitHub's
 compare page to open one (`…/compare/<base>...<branch>?expand=1`), where you
-write and create it. Cortland never pushes, creates a PR or merges: a branch
-that isn't on GitHub yet gets "push it first (git push -u origin <branch>)".
+write and create it. Cortland never pushes, creates a PR or merges. Until
+the branch is pushed (git has `origin/<branch>`: a local check, so it's as
+fresh as your last push or fetch), the card shows "Push the branch first"
+with **Copy** in place of Open PR, which copies `git push -u origin
+<branch>` for you to run; once you've pushed, Open PR is back. If GitHub
+doesn't have the branch after all (deleted there since), Open PR says "Push
+<branch> first: git push -u origin <branch>".
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main
@@ -380,6 +393,7 @@ runs before, and the panel says where it went when it moves.
 
 ```
 draft ──ready──▶ ready ──(slot free, deps met)──▶ running
+running ──worker reports, uncommitted changes left──▶ running (file list sent back, max 2 rounds)
 running ──worker reports──▶ checking ──pass──▶ review (agent review, then you) ──accept──▶ done
                                     └─fail──▶ running (failure sent back, max 1 automatic round)
                                               └─fails again──▶ review (marked failing)
@@ -399,6 +413,21 @@ any ──drop──▶ dropped
 - **No checks configured:** an item can't be marked ready unless its
   `done_when` is a sentence. In that case review shows the worker's report
   and no check result, and the panel notes that this repo has no checks.
+- **Uncommitted changes:** the checks run in the worker's worktree,
+  uncommitted files included, so a file the worker forgot to `git add`
+  would pass them and the review, and be missing from the branch. So a
+  report first runs `git status --porcelain=v1 -z --untracked-files=all` in
+  the worktree (files git ignores don't count). Anything left: the checks
+  don't run, the item stays `running`, and the worker gets "You left
+  uncommitted changes: <files>. Commit them, or delete them if they're
+  scratch, then report again with cortland-ctl report." (logged to the task
+  as `uncommitted`). At most 2 such rounds a run (`commit_rounds`, reset by
+  retry); after that the checks run anyway, and the leftover files are kept
+  on the item (`uncommitted`): the drawer shows them as Leftover and the
+  reviewer's brief names them. A report whose worktree is gone or isn't a
+  git checkout goes on to the checks as before, with "couldn't check for
+  uncommitted changes: <git's error>" on the item (`commit_note`), which the
+  drawer and the reviewer's brief show too.
 - **Send back count:** there's no limit when you're the one sending. The
   reviewer's own send backs stop at `max_review_rounds`, and the automatic
   round on failed checks is limited to one.
@@ -453,7 +482,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
 - **Cortland as lead:** the task's `leadPane` is the sentinel
   `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
   runner instead of into a pane:
-  - `report` → `checking`, then `verify_run` on the worker's pane (the same
+  - `report` → uncommitted changes in the worktree go back to the worker
+    (see States); else `checking`, then `verify_run` on the worker's pane (the same
     checks a window runs for task workers, forwarded to the window as
     today). Pass → `review`; fail → the failure goes back to the worker once
     and the item returns to `running`; failing again → `review` marked
@@ -497,7 +527,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   home where a sandbox can't follow) goes in as `GIT_AUTHOR_*` /
   `GIT_COMMITTER_*`, and the main checkout's task folder is mounted
   read-only so the brief's task file can be read. The brief says never to
-  invent an identity, and how to add a fix item (`queue add --fix-of`).
+  invent an identity, how to add a fix item (`queue add --fix-of`), and that
+  a report with uncommitted changes comes back to the worker.
   agy trusts folders by exact path (`trustedWorkspaces` in
   `~/.gemini/antigravity-cli/settings.json`; a trusted parent doesn't
   count), so each new worktree would stop an agy worker or reviewer at "is
