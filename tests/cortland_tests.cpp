@@ -8090,12 +8090,11 @@ private slots:
                      (QVariantMap{{"action", "queue_stack_diff"}, {"id", "sstak"}}));
 
             if (gh) {
-                FakeQueueModel::s_result = {{"url", "https://github.com/o/r/compare/main...queue/qb-grammar?expand=1"},
+                FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/8"},
                                             {"existing", false}, {"branch", "queue/qb-grammar"}, {"base", "main"}};
                 h.tap(h.find("queueStackPr:sstak"));
                 QTRY_COMPARE(catcher.urls.size(), 1);
-                QCOMPARE(catcher.urls.first().toString(),
-                         QString("https://github.com/o/r/compare/main...queue/qb-grammar?expand=1"));
+                QCOMPARE(catcher.urls.first().toString(), QString("https://github.com/o/r/pull/8"));
                 QCOMPARE(FakeQueueModel::s_requests.last().toMap().value("action").toString(), QString("queue_stack_pr"));
             }
 
@@ -8106,36 +8105,41 @@ private slots:
         }
     }
 
-    // Stack ready before the branch is on GitHub (ready.pushed false): a muted
-    // "Push the branch first" with Copy (the push command, then "Copied") in
-    // place of Open PR, not an error. Pushed: Open PR as before.
-    void queueStackReadyPushFirst() {
-        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false; });
+    // Stack ready before the branch is on GitHub (ready.pushed false): Open PR
+    // all the same, since it pushes; "Opening PR…" while cortlandd works,
+    // then the browser on the PR it names.
+    void queueStackReadyOpenPrPushes() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); FakeQueueModel::s_gh = false;
+                                      FakeQueueModel::s_requestOk = false; });
         FakeQueueModel::s_gh = true;
-        for (const bool pushed : {false, true}) {
-            const QVariantMap ready{{"branch", "queue/qb-grammar"}, {"base", "main"}, {"exists", true},
-                                    {"pushed", pushed}, {"phases", QVariantList{}}, {"fixes", QVariantList{}}};
-            FakeQueueModel::s_needs = {QVariantMap{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"},
-                                                   {"role", "stack_ready"}, {"kind", "Stack ready"},
-                                                   {"where", "one PR onto main"}, {"ready", ready}}};
-            QueueHarness h(1000);
-            QVERIFY(h.view);
-            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-            QCOMPARE(h.find("queueStackPush:sstak")->isVisible(), !pushed);
-            QCOMPARE(h.find("queueStackPr:sstak")->isVisible(), pushed);
-            QVERIFY(h.find("queueStackCopy:sstak")->isVisible());  // Copy branch either way
-            if (pushed) continue;
-            QQuickItem* line = h.find("queueStackPushText:sstak");
-            QCOMPARE(line->property("text").toString(), QString("Push the branch first"));
-            QCOMPARE(line->property("color").value<QColor>().rgba(), h.view->property("cSub").value<QColor>().rgba());
-            QQuickItem* copy = h.find("queueStackPushCopy:sstak");
-            QCOMPARE(copy->property("text").toString(), QString("Copy"));
-            h.tap(copy);
-            QTRY_COMPARE(h.desktop.copied, QStringList{"git push -u origin queue/qb-grammar"});
-            QCOMPARE(copy->property("text").toString(), QString("Copied"));
-            QVERIFY(!h.view->property("noticeIsError").toBool());
-            QVERIFY(FakeQueueModel::s_requests.isEmpty());  // nothing asked of cortlandd, no push
-        }
+        const QVariantMap ready{{"branch", "queue/qb-grammar"}, {"base", "main"}, {"exists", true},
+                                {"pushed", false}, {"phases", QVariantList{}}, {"fixes", QVariantList{}}};
+        FakeQueueModel::s_needs = {QVariantMap{{"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"},
+                                               {"role", "stack_ready"}, {"kind", "Stack ready"},
+                                               {"where", "one PR onto main"}, {"ready", ready}}};
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler("https", &catcher, "open");
+        auto unhandle = qScopeGuard([] { QDesktopServices::unsetUrlHandler("https"); });
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* open = h.find("queueStackPr:sstak");
+        QVERIFY(open->isVisible());
+        QVERIFY(!h.find("queueStackPush:sstak"));
+        QCOMPARE(open->property("text").toString(), QString("Open PR"));
+        FakeQueueModel::s_requestOk = true;
+        FakeQueueModel::s_result = {{"url", "https://github.com/o/r/pull/8"}, {"existing", false},
+                                    {"branch", "queue/qb-grammar"}, {"base", "main"}};
+        h.view->setProperty("openingPr", "sstak");  // while it works
+        QCOMPARE(open->property("text").toString(), QString("Opening PR\u2026"));
+        QVERIFY(!open->isEnabled());
+        h.view->setProperty("openingPr", "");
+        h.tap(open);
+        QTRY_COMPARE(catcher.urls.size(), 1);
+        QCOMPARE(catcher.urls.first().toString(), QString("https://github.com/o/r/pull/8"));
+        QCOMPARE(FakeQueueModel::s_requests.last().toMap(), (QVariantMap{{"action", "queue_stack_pr"}, {"id", "sstak"}}));
+        QCOMPARE(h.view->property("notice").toString(), QString("Created the pull request for queue/qb-grammar onto main."));
+        QCOMPARE(open->property("text").toString(), QString("Open PR"));
     }
 
     // Stack ready with items accepted while their worktrees had uncommitted
