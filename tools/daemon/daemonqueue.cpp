@@ -1145,7 +1145,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const QString path = QDir::cleanPath(r.value(QStringLiteral("path")).toString().trimmed());
             if (!path.startsWith(QLatin1Char('/')) || !QFileInfo::exists(path))
                 return fail(QStringLiteral("queue allow needs an existing absolute path"));
-            if (!Sandbox::mountsWorkspace(path))
+            // As written, and where it leads (a link to / or the home is the same
+            // as naming it), as sandboxAllowError checks it at start.
+            const QString canonical = QFileInfo(path).canonicalFilePath();
+            if (!Sandbox::mountsWorkspace(path) || (!canonical.isEmpty() && !Sandbox::mountsWorkspace(canonical)))
                 return fail(QStringLiteral("%1 would hand the sandbox your whole home: allow a folder inside it, or "
                                            "re-run the item unsandboxed")
                                 .arg(path));

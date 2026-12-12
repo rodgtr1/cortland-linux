@@ -6841,6 +6841,48 @@ private slots:
         }
     }
 
+    // queue allow refuses a link to / or to the home up front, as it refuses
+    // naming them, instead of trusting it, retrying the item and leaving
+    // queueStart to demote it: the item stays as it was.
+    void queueAllowRefusesLinkToRootOrHome() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        queue::Item it;
+        it.id = QStringLiteral("qalow");
+        it.title = QStringLiteral("allow");
+        it.state = queue::State::Stale;  // one queue allow can retry
+        it.doneWhen = QStringLiteral("It works.");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        const QString rootLink = q.rig.dir.filePath(QStringLiteral("looks-harmless"));
+        const QString homeLink = q.rig.dir.filePath(QStringLiteral("also-harmless"));
+        QVERIFY(QFile::link(QStringLiteral("/"), rootLink));
+        QVERIFY(QFile::link(QDir::homePath(), homeLink));
+        for (const QString& path : {rootLink, homeLink}) {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")},
+                                               {QStringLiteral("id"), QStringLiteral("qalow")},
+                                               {QStringLiteral("path"), path},
+                                               {QStringLiteral("cwd"), q.root}});
+            QVERIFY2(!res.value(QStringLiteral("ok")).toBool(), qPrintable(path));
+            QVERIFY2(res.value(QStringLiteral("error")).toString().contains(QStringLiteral("whole home")),
+                     qPrintable(res.value(QStringLiteral("error")).toString()));
+            const queue::Item after = *queue::loadItem(q.qdir, QStringLiteral("qalow"));
+            QVERIFY(after.sandboxAllow.isEmpty());
+            QCOMPARE(after.state, queue::State::Stale);
+            QVERIFY(after.reason.isEmpty());
+        }
+        // A plain folder is still allowed, and the item goes again with it.
+        const QString ok = q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(ok));
+        const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")},
+                                           {QStringLiteral("id"), QStringLiteral("qalow")},
+                                           {QStringLiteral("path"), ok},
+                                           {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qalow"))->sandboxAllow, QStringList{QDir::cleanPath(ok)});
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+    }
+
     // Item files can come with a clone or pull (docs/queue.md, "By hand").
     // (a) A dropped file is a draft whatever it says. (b) An item file that
     // says ready, with fields that widen what runs, goes back to a draft
