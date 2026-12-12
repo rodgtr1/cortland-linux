@@ -5,6 +5,11 @@ description: Control Cortland terminal panes and orchestrate visible worker agen
 
 # Cortland Panes
 
+`pane`/`run` (terminal control) and `task` (shared coordination for workers) are the low-level
+primitives. The workflows people ask for build on them: the `delegate` skill for quick in-place
+one-offs, and the `cortland-queue` skill (experimental) for isolated, tracked work. Reach for the
+primitives directly for scripts, servers and tests beside you, or custom coordination.
+
 Use `cortland-ctl` to control the running Cortland instance. Each terminal pane is a real PTY process; workers launched here are separate CLI processes, not internal subagents.
 
 ## Preconditions
