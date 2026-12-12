@@ -1622,7 +1622,7 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
 QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
     QHash<QString, const Item*> byId;
     for (const Item& it : items) byId.insert(it.id, &it);
-    QJsonArray phases, fixes;
+    QJsonArray phases, fixes, uncommitted;
     QSet<QString> fromReview;
     for (const Item& it : items)
         for (const QString& f : it.followups) fromReview.insert(f);
@@ -1643,9 +1643,16 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         put("accepted_by", it->acceptedBy);
         put("finished", it->finished);
         phases << o;
+        if (it->worktreeNote == QLatin1String(kUncommittedNote))
+            uncommitted << QJsonObject{{QStringLiteral("id"), id},
+                                       {QStringLiteral("label"),
+                                        QStringLiteral("Phase %1 · %2").arg(n).arg(withoutPhase(it->title))}};
     }
     for (const QString& id : r.fixes) {
         const Item* it = byId.value(id);
+        if (it->worktreeNote == QLatin1String(kUncommittedNote))
+            uncommitted << QJsonObject{{QStringLiteral("id"), id},
+                                       {QStringLiteral("label"), QStringLiteral("Fix · %1").arg(it->title)}};
         fixes << QJsonObject{{QStringLiteral("id"), id},
                              {QStringLiteral("title"), it->title},
                              {QStringLiteral("state"), stateName(it->state)},
@@ -1658,7 +1665,8 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
             {QStringLiteral("dismissed"), r.dismissed},
             {QStringLiteral("open_fixes"), int(r.openFixes.size())},
             {QStringLiteral("phases"), phases},
-            {QStringLiteral("fixes"), fixes}};
+            {QStringLiteral("fixes"), fixes},
+            {QStringLiteral("uncommitted"), uncommitted}};
 }
 
 QString compareUrl(const QString& repoUrl, const QString& base, const QString& branch) {
@@ -1899,6 +1907,17 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         }
         if (const int ev = ready.value(QStringLiteral("evidence")).toInt())
             parts << (ev == 1 ? QStringLiteral("1 evidence file") : QStringLiteral("%1 evidence files").arg(ev));
+        // Items whose uncommitted changes stayed in their worktree: not on
+        // the branch. Each with its station, so a tap opens its drawer
+        // (a finished stack has no track to find it in).
+        const QJsonArray uncommitted = ready.value(QStringLiteral("uncommitted")).toArray();
+        QJsonArray left;
+        for (const QJsonValue& u : uncommitted) {
+            const QString uid = u.toObject().value(QStringLiteral("id")).toString();
+            if (byId.contains(uid)) left << station(uid);
+        }
+        if (!uncommitted.isEmpty())
+            parts << QStringLiteral("%1 with uncommitted changes").arg(uncommitted.size());
         sortedNeeds << QJsonObject{{QStringLiteral("id"), sid},
                                    {QStringLiteral("stack"), sid},
                                    {QStringLiteral("title"), stackTitle(sid)},
@@ -1907,7 +1926,8 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                    {QStringLiteral("where"),
                                     QStringLiteral("one PR onto %1").arg(str(ready, "base"))},
                                    {QStringLiteral("meta"), parts.join(QStringLiteral(" · "))},
-                                   {QStringLiteral("ready"), ready}};
+                                   {QStringLiteral("ready"), ready},
+                                   {QStringLiteral("items"), left}};
         counts[QStringLiteral("stack_ready")] = counts.value(QStringLiteral("stack_ready")).toInt() + 1;
     }
     // Then review, blocked, stale; panel order within each.

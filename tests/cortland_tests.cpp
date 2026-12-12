@@ -8138,6 +8138,57 @@ private slots:
         }
     }
 
+    // Stack ready with items accepted while their worktrees had uncommitted
+    // changes (ready.uncommitted): a warning-coloured line for each, and a
+    // tap opens that item's drawer, found through the card's items (a
+    // finished stack has no track), with its Worktree line.
+    void queueStackReadyWarnsUncommitted() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); });
+        const QString note = "left in place: it has uncommitted changes";  // queue::kUncommittedNote
+        auto done = [&](const char* id, const char* title, const char* label) {
+            return QVariantMap{{"id", id}, {"title", title}, {"label", label}, {"state", "done"}, {"role", "done"},
+                               {"dot", "filled"}, {"status", "Done"}, {"where", "Parser"}, {"stack", "sstak"},
+                               {"worktree_note", note}};
+        };
+        const QVariantList phases{QVariantMap{{"id", "qu"}, {"label", "1 · tokens"}, {"accepted_by", "you"}},
+                                  QVariantMap{{"id", "qv"}, {"label", "2 · grammar"}, {"accepted_by", "agent"}}};
+        const QVariantList fixes{QVariantMap{{"id", "qw"}, {"title", "Cover the empty case"}, {"state", "done"},
+                                             {"fix_of", "qv"}, {"from_review", true}, {"open", false}}};
+        const QVariantList uncommitted{QVariantMap{{"id", "qv"}, {"label", "Phase 2 · grammar"}},
+                                       QVariantMap{{"id", "qw"}, {"label", "Fix · Cover the empty case"}}};
+        const QVariantMap ready{{"branch", "queue/qw-empty"}, {"base", "main"}, {"pushed", true}, {"phases", phases},
+                                {"fixes", fixes}, {"uncommitted", uncommitted}};
+        FakeQueueModel::s_needs = {QVariantMap{
+            {"id", "sstak"}, {"stack", "sstak"}, {"title", "Parser"}, {"role", "stack_ready"},
+            {"kind", "Stack ready"}, {"where", "one PR onto main"},
+            {"meta", "2 phases accepted · 1 fix · 2 with uncommitted changes"}, {"ready", ready},
+            {"items", QVariantList{done("qv", "Phase 2: grammar", "2 · grammar"),
+                                   done("qw", "Cover the empty case", "Cover the empty case")}}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        QQuickItem* phase = h.find("queueStackUncommitted:qv");
+        QVERIFY(phase && phase->isVisible());
+        QCOMPARE(phase->property("text").toString(),
+                 QString("Phase 2 · grammar: uncommitted changes left in its worktree, not on this branch"));
+        QCOMPARE(phase->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
+        QCOMPARE(h.find("queueStackUncommitted:qw")->property("text").toString(),
+                 QString("Fix · Cover the empty case: uncommitted changes left in its worktree, not on this branch"));
+        QVERIFY(!h.find("queueStackUncommitted:qu"));
+        QVERIFY(h.findText("2 phases accepted · 1 fix · 2 with uncommitted changes"));
+        // Evidence for review: the card as drawn.
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(shot);
+
+        h.tap(phase);
+        QTRY_COMPARE(h.view->property("selected").toString(), QString("qv"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_VERIFY(h.findText(note));  // the drawer's Worktree line, once it's slid in
+        QTest::qWait(300);
+        if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
+            h.window.grabWindow().save(QString(shot).replace(".png", "-drawer.png"));
+    }
+
     // The worker's evidence (queue_show's evidence): the drawer shows its
     // pictures as thumbnails and its other files as links, and a tap opens
     // one (pictures and text in the editor, the rest outside); the review

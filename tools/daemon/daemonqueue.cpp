@@ -2075,7 +2075,7 @@ void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool
                 });
                 if (!QFileInfo(path).isDir()) return QStringLiteral("already gone");
                 if (!force && worktree::isDirty(path))
-                    return QStringLiteral("left in place: it has uncommitted changes");
+                    return QString::fromLatin1(queue::kUncommittedNote);
                 const auto res = worktree::remove(branch, root, force);
                 return res.value ? QStringLiteral("removed (branch %1 kept)").arg(branch)
                                  : QStringLiteral("left in place: %1").arg(res.error);

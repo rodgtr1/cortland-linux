@@ -123,7 +123,11 @@ Rectangle {
                 for (const f of (st.fixes || [])) if (f.id === id) return f
             }
         for (const l of loose) if (l.id === id) return l
-        for (const n of needs) if (n.id === id) return n
+        for (const n of needs) {
+            if (n.id === id) return n
+            // A Stack ready card's items left with uncommitted changes.
+            for (const u of (n.items || [])) if (u.id === id) return u
+        }
         return null
     }
     function select(id) {
@@ -1192,6 +1196,30 @@ Rectangle {
                                             color: modelData.open ? view.cBlocked : view.cSub
                                             wrapMode: Text.WordWrap
                                             font.pixelSize: view.px(12)
+                                        }
+                                    }
+                                    // Accepted with uncommitted changes, left in its
+                                    // worktree: that work isn't on the branch. A tap
+                                    // opens the item's drawer (its Worktree line).
+                                    Repeater {
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.uncommitted || []) : []
+                                        delegate: Item {
+                                            id: leftLine
+                                            required property var modelData
+                                            width: parent.width
+                                            height: leftText.implicitHeight
+                                            Text {
+                                                id: leftText
+                                                objectName: "queueStackUncommitted:" + leftLine.modelData.id
+                                                width: parent.width
+                                                text: qsTr("%1: uncommitted changes left in its worktree, not on this branch")
+                                                      .arg(leftLine.modelData.label)
+                                                color: view.cBlocked
+                                                wrapMode: Text.WordWrap
+                                                font.pixelSize: view.px(12)
+                                            }
+                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                            Tap { onTapped: view.select(leftLine.modelData.id) }
                                         }
                                     }
                                 }

@@ -303,7 +303,15 @@ Needs you:
   text, who accepted it (agent or you; recorded as `accepted_by` on the
   item), and how many evidence files it has;
 - **the fix items** added to the stack (by the reviewer's follow-ups, a
-  worker, or you) with their state.
+  worker, or you) with their state;
+- **anything left uncommitted:** a phase or fix accepted while its
+  worktree still had uncommitted or untracked changes keeps its worktree
+  (its drawer's Worktree line says why), and that work isn't on the branch.
+  The card lists each in the warning colour, "Phase 2 · parser: uncommitted
+  changes left in its worktree, not on this branch" (a fix: "Fix ·
+  <title>: …"); click it to open that item's drawer. The card's summary in
+  Needs you adds "1 with uncommitted changes". A worktree left for another
+  reason (git couldn't remove it) doesn't warn: its work is committed.
 
 **Fixes in line hold the card back; draft fixes don't.** The card appears
 once every phase is accepted and every fix you've marked ready (ready,
