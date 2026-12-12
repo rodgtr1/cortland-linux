@@ -35,6 +35,7 @@
 #include "agentstate.h"
 #include "approvals.h"
 #include "automation.h"
+#include "queue.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
 #include "daemonprotocol.h"
@@ -244,6 +245,7 @@ struct QueueHarness {
         config.insert("sidebarTextScale", 1.0);
         config.insert("queueEnabled", true);
         config.insert("queueMaxRunning", 2);
+        config.insert("queueRetainDays", 90);
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
         window.rootContext()->setContextProperty("desktop", &desktop);
@@ -299,6 +301,32 @@ struct QueueHarness {
         return {};
     }
 };
+
+// Finished runs, as queue::panelView shapes them: a stack of two phases
+// (a fix on the first, a PR) and a loose item dropped; and one open item.
+static QVariantMap pastQueueView() {
+    auto obj = [](std::initializer_list<std::pair<QString, QJsonValue>> kv) {
+        QJsonObject o;
+        for (const auto& [k, v] : kv) o[k] = v;
+        return o;
+    };
+    const QJsonArray items{
+        obj({{"id", "qst01"}, {"title", "Phase 1: Parser"}, {"state", "done"}, {"stack", "sdone"},
+             {"finished", "2026-11-20T10:00:00Z"}, {"branch", "queue/qst01"}, {"verdict", "accept"},
+             {"verdict_label", "approved"}, {"review_model", "opus"}, {"verdict_text", "Looks right: tests cover it."},
+             {"accepted_by", "agent"}}),
+        obj({{"id", "qst02"}, {"title", "Phase 2: UI"}, {"state", "done"}, {"stack", "sdone"},
+             {"finished", "2026-11-25T10:00:00Z"}, {"branch", "queue/qst02"}, {"accepted_by", "you"}}),
+        obj({{"id", "qfx01"}, {"title", "Cover the empty case"}, {"state", "done"}, {"stack", "sdone"},
+             {"fix_of", "qst01"}, {"finished", "2026-11-22T10:00:00Z"}}),
+        obj({{"id", "qloo1"}, {"title", "Loose dropped"}, {"state", "dropped"}, {"finished", "2026-12-01T10:00:00Z"}}),
+        obj({{"id", "qact1"}, {"title", "Still open"}, {"state", "ready"}}),
+    };
+    const QJsonArray stacks{obj({{"id", "sdone"}, {"title", "Search sort"},
+                                 {"items", QJsonArray{"qst01", "qst02", "qfx01"}},
+                                 {"pr", "https://github.com/o/r/pull/9"}})};
+    return queue::panelView(items, stacks, 0, "claude").toVariantMap();
+}
 
 // A stack of four with a fix: phase 1 done (its fix a draft), phase 2 in
 // review, phases 3 and 4 drafts (phase 3 `next`); a second stack, ready;
@@ -7185,6 +7213,73 @@ private slots:
 
     // The queue panel's controls take their own tap: one under another
     // (a dot on a track's line, the drawer's X over + Add) never also acts.
+    // Past runs: the folded section under the tracks lists finished stacks
+    // and loose items done or dropped (queue::panelView's past), newest
+    // first; full width each stack's phases with their review, sign-off and
+    // fixes, its branch and PR; narrow a run opens to them. A phase opens the
+    // drawer read only: no Accept, Add fix or Drop, its date and PR shown.
+    void queuePastRunsReadOnly() {
+        for (const int width : {1100, 400}) {
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            h.setView(pastQueueView());
+            QQuickItem* toggle = nullptr;
+            QTRY_VERIFY((toggle = h.find("queuePastToggle")) && toggle->isVisible() && toggle->height() > 0);
+            QCOMPARE(h.find("queuePastCount")->property("text").toString(), QString("2"));
+            // Folded: no runs until it's opened.
+            QVERIFY(!h.find("queuePastRun:sdone"));
+            h.tap(toggle);
+            QQuickItem* stackRun = nullptr;
+            QTRY_VERIFY((stackRun = h.find("queuePastRun:sdone")) && stackRun->isVisible());
+            QQuickItem* looseRun = h.find("queuePastRun:qloo1");
+            QVERIFY(looseRun);
+            // Newest first: the dropped item (Dec 1) above the stack (Nov 25).
+            QTRY_VERIFY(looseRun->mapToScene(QPointF(0, 0)).y() < stackRun->mapToScene(QPointF(0, 0)).y());
+            QVERIFY(h.findText("Search sort"));
+            if (width == 400) {
+                // Narrow: a tap on the run shows its phases.
+                QVERIFY(!h.find("queuePastRow:qst01") || !h.find("queuePastRow:qst01")->isVisible());
+                h.tap(h.findText("Search sort"));
+            }
+            QQuickItem* phase = nullptr;
+            QTRY_VERIFY((phase = h.find("queuePastRow:qst01")) && phase->isVisible());
+            QVERIFY(h.find("queuePastRow:qfx01") && h.find("queuePastRow:qfx01")->isVisible());
+            QVERIFY(h.findText("review (opus): approved · accepted by agent"));
+            QVERIFY(h.find("queuePastBranch:sdone")->isVisible());
+            QCOMPARE(h.find("queuePastBranch:sdone")->property("text").toString(), QString("queue/qst02"));
+            QVERIFY(h.find("queuePastPr:sdone")->isVisible());
+            QCOMPARE(h.tooltipOf(h.find("queuePastPr:sdone")), QString("https://github.com/o/r/pull/9"));
+            h.tap(h.find("queuePastBranch:sdone"));  // copies it
+            QTRY_COMPARE(h.desktop.copied.value(h.desktop.copied.size() - 1), QString("queue/qst02"));
+            if (width == 1100) QVERIFY(h.findText("Looks right: tests cover it."));  // the sign-off, full width
+
+            // A phase opens the drawer, read only.
+            FakeQueueModel::s_actions.clear();
+            h.tap(phase);
+            QTRY_COMPARE(h.view->property("selected").toString(), QString("qst01"));
+            QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            QVERIFY(h.view->property("pastSelected").toBool());
+            QQuickItem* drawer = h.find("queueDrawer");
+            QVERIFY(drawer->property("readOnly").toBool());
+            QTRY_VERIFY(h.find("queueDrawerReadOnly") && h.find("queueDrawerReadOnly")->isVisible());
+            QVERIFY(h.find("queueDrawerPr")->isVisible());
+            QVERIFY(h.find("queueDrawerFinished")->isVisible());
+            // No action that changes it: Accept, Add fix, Drop, Retry are all hidden.
+            for (const QString& label : {QString("Accept"), QString("Add fix"), QString("Drop"), QString("Retry"),
+                                         QString("Send back"), QString("Mark ready")})
+                QVERIFY2(!h.findText(label, drawer), qPrintable(label));
+            QCOMPARE(FakeQueueModel::s_actions, QStringList{"queue_show"});
+            QMetaObject::invokeMethod(h.view, "closeDrawer");
+            QTRY_VERIFY(!h.view->property("drawerOpen").toBool());
+            QVERIFY(!h.view->property("pastSelected").toBool());
+            QTRY_VERIFY(!h.find("queueDrawer")->isVisible());  // faded out: it no longer takes the tap
+            // Folding hides the runs again.
+            h.tap(toggle);
+            QTRY_VERIFY(!h.find("queuePastRun:sdone"));
+        }
+    }
+
     void queueDrawerCloseDoesNotAddItem() {
         QueueHarness h(400);
         QVERIFY2(h.view, qPrintable(h.window.errors().isEmpty() ? QString() : h.window.errors().first().toString()));

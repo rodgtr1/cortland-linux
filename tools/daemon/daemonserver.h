@@ -446,6 +446,7 @@ private:
         QHash<QString, int> reports;   // the worker's reports, by item: one since a snapshot makes it stale
         QSet<QString> verdicts;  // items whose verdict is being checked against that snapshot
         bool reviewsRecovered = false;  // reviews from before this cortlandd checked (queueRecoverReviews)
+        qint64 prunedMs = 0;  // when [queue] retain_days last pruned its finished runs (queuePrune)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
         QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
         // Workers whose turn ended without a report, by worker id: their idle
@@ -486,6 +487,11 @@ private:
     // files; a change adopts dropped files (an id, a rename, draft) and tells
     // the windows ({kind: "queue", root, renamed?}) so their panels refresh.
     void queueWatch(const QString& root);
+    // [queue] retain_days: removes finished runs older than that from the
+    // folder (queue::pruneQueue; never a branch), at most once per
+    // kQueuePruneEveryMs per repository. From queueWatch.
+    void queuePrune(const QString& root);
+    static constexpr qint64 kQueuePruneEveryMs = 60 * 60 * 1000;
     void queueFolderChanged(const QString& root);
     // `needs`: an item that just came to need you ({id, title, kind, reason,
     // pane}), for the window's desktop notification.

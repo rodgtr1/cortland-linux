@@ -119,8 +119,98 @@ Rectangle {
                                        && !agentReviewing(sel)
     readonly property bool drawerOpen: selected.length > 0 && sel !== null && !reviewOpen
 
+    // --- Past runs (docs/queue.md, "Past runs") ------------------------------------------------------
+    // Finished stacks and loose items done or dropped, newest first
+    // (queue::panelView's past). Shown under the tracks, folded until opened;
+    // a tap opens an item's drawer read only.
+    readonly property var past: vd.past || []
+    property bool pastOpen: false
+    // The drawer was opened from Past runs: nothing in it changes the item.
+    property bool pastSelected: false
+    // Past runs whose phases show (narrow), by id; wide shows them all.
+    property var pastExpanded: ({})
+    function togglePast(id) {
+        const e = Object.assign({}, pastExpanded)
+        e[id] = !e[id]
+        pastExpanded = e
+    }
+    function pastRunOf(id) {
+        if (!id) return null
+        for (const r of past) {
+            if (r.id === id) return r
+            for (const st of (r.stations || [])) {
+                if (st.id === id) return r
+                for (const f of (st.fixes || [])) if (f.id === id) return r
+            }
+        }
+        return null
+    }
+    // The PR of the past run `id` is in ("" without one).
+    function pastPrOf(id) {
+        const r = pastRunOf(id)
+        return r ? String(r.pr || "") : ""
+    }
+    function selectPast(id) {
+        reviewing = false
+        pastSelected = true
+        show(id)
+    }
+    // "Dec 2, 2026" from an ISO time; "" without one.
+    function dayText(iso) {
+        if (!iso) return ""
+        const d = new Date(iso)
+        if (isNaN(d.getTime())) return ""
+        // English month names, like the rest of the panel's text.
+        const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        return months[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear()
+    }
+    // "3 phases · 1 dropped · 2 fixes · Dec 2, 2026"
+    function pastMeta(r) {
+        const parts = []
+        if (r.kind === "stack") {
+            parts.push(r.done === 1 ? qsTr("1 phase done") : qsTr("%1 phases done").arg(r.done || 0))
+            if (r.dropped) parts.push(qsTr("%1 dropped").arg(r.dropped))
+            let fixes = 0
+            for (const st of (r.stations || [])) fixes += (st.fixes || []).length
+            if (fixes) parts.push(fixes === 1 ? qsTr("1 fix") : qsTr("%1 fixes").arg(fixes))
+        } else {
+            const st = (r.stations || [])[0] || {}
+            parts.push(st.state === "dropped" ? qsTr("Dropped") : qsTr("Done"))
+        }
+        const day = dayText(r.finished)
+        if (day) parts.push(day)
+        return parts.join(" · ")
+    }
+    // A finished phase's review in a line: "review (opus): approved · accepted by agent".
+    function pastReviewLine(p) {
+        if (p.state === "dropped") return qsTr("dropped")
+        const parts = []
+        if (p.verdict_label)
+            parts.push(p.review_model ? qsTr("review (%1): %2").arg(p.review_model).arg(p.verdict_label)
+                                      : qsTr("review: %1").arg(p.verdict_label))
+        if (p.accepted_by === "agent") parts.push(qsTr("accepted by agent"))
+        else if (p.accepted_by === "you") parts.push(qsTr("accepted by you"))
+        return parts.join(" · ")
+    }
+    // A run's dot: done when anything in it was accepted, else dropped.
+    function pastRole(r) {
+        for (const st of (r.stations || [])) if (st.state === "done") return "done"
+        return "dropped"
+    }
+    readonly property string retentionText: config.queueRetainDays > 0
+        ? qsTr("Kept %1 days after they finish, then removed with their reports (branches stay)").arg(config.queueRetainDays)
+        : qsTr("Kept until you remove them ([queue] retain_days = 0)")
+
     function itemById(id) {
         if (!id) return null
+        // A past run's item: a copy, as the drawer keeps it while Past runs'
+        // rows (which hold the same data) come and go.
+        if (pastSelected)
+            for (const r of past)
+                for (const st of (r.stations || [])) {
+                    if (st.id === id) return JSON.parse(JSON.stringify(st))
+                    for (const f of (st.fixes || [])) if (f.id === id) return JSON.parse(JSON.stringify(f))
+                }
         for (const t of tracks)
             for (const st of t.stations) {
                 if (st.id === id) return st
@@ -136,6 +226,7 @@ Rectangle {
     }
     function select(id) {
         reviewing = false
+        pastSelected = false
         show(id)
     }
     function show(id) {
@@ -145,7 +236,7 @@ Rectangle {
         notice = ""
         loadDetail()
     }
-    function closeDrawer() { selected = ""; detail = ({}); notice = ""; reviewing = false }
+    function closeDrawer() { selected = ""; detail = ({}); notice = ""; reviewing = false; pastSelected = false }
     // A review card: the compact review box, its feedback box focused with
     // `feedback`. Full details (fullDetails) opens the drawer on it.
     function openReview(id, feedback) {
@@ -1994,6 +2085,16 @@ Rectangle {
                     }
                 }
             }
+
+            // --- Past runs ---------------------------------------------------------------------------
+            // Nothing open: under the empty message, which scrolls with it.
+            Item {
+                visible: view.empty && view.past.length > 0
+                width: parent.width
+                height: Math.max(0, emptyCol.anchors.topMargin + emptyCol.height + view.px(24)
+                                    - (view.narrow ? mainCol.y : mainCol.spacing))
+            }
+            PastRuns {}
         }
     }
 
@@ -2009,8 +2110,9 @@ Rectangle {
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        anchors.topMargin: view.narrow ? 0 : mainCol.y + header.height
+        anchors.topMargin: (view.narrow ? 0 : mainCol.y + header.height) - mainFlick.contentY
         Column {
+            id: emptyCol
             anchors.top: parent.top
             anchors.topMargin: view.px(view.narrow ? 40 : 48)
             anchors.horizontalCenter: parent.horizontalCenter
@@ -2157,6 +2259,263 @@ Rectangle {
                 width: parent.width
             }
         }
+    }
+
+    // Past runs: a folded section under the tracks (under the empty message
+    // when nothing is open), a run per row, newest first: its title, phases
+    // done, date, branch and PR. Wide shows each run's phases with their
+    // review, sign-off and fixes; narrow shows them when a run is opened.
+    // A phase or item opens its drawer read only.
+    component PastRuns: Column {
+        id: pastSec
+        objectName: "queuePastSection"
+        visible: view.hasRoot && view.past.length > 0
+        width: parent ? parent.width : 0
+        spacing: view.px(view.narrow ? 4 : 8)
+        Item {
+            objectName: "queuePastToggle"
+            width: parent.width
+            height: view.px(26)
+            Text {
+                id: pastChevron
+                anchors.verticalCenter: parent.verticalCenter
+                width: view.px(14)
+                text: "›"
+                rotation: view.pastOpen ? 90 : 0
+                Behavior on rotation { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
+                color: pastToggleHover.hovered ? view.cText : view.cSub
+                font.pixelSize: view.px(16)
+                font.weight: Font.DemiBold
+                horizontalAlignment: Text.AlignHCenter
+            }
+            SectionTitle {
+                id: pastTitle
+                x: pastChevron.width + view.px(6)
+                anchors.verticalCenter: parent.verticalCenter
+                text: qsTr("Past runs")
+            }
+            Text {
+                objectName: "queuePastCount"
+                anchors.left: pastTitle.right
+                anchors.leftMargin: view.px(10)
+                anchors.verticalCenter: parent.verticalCenter
+                text: String(view.past.length)
+                color: view.cMuted
+                font.pixelSize: view.px(12)
+            }
+            HoverHandler { id: pastToggleHover; cursorShape: Qt.PointingHandCursor }
+            Tap { onTapped: view.pastOpen = !view.pastOpen }
+            ToolTip.visible: pastToggleHover.hovered
+            ToolTip.delay: 600
+            ToolTip.text: (view.pastOpen ? qsTr("Hide finished stacks and items") : qsTr("Show finished stacks and items"))
+                          + "\n" + view.retentionText
+        }
+        Repeater {
+            model: view.pastOpen ? view.past : []
+            delegate: Column {
+                id: run
+                required property var modelData
+                readonly property var r: modelData
+                readonly property bool isStack: r.kind === "stack"
+                readonly property bool open: !view.narrow || !!view.pastExpanded[r.id]
+                objectName: "queuePastRun:" + r.id
+                width: pastSec.width
+                spacing: view.px(2)
+                // The run: a dot, its title, and what it came to.
+                Item {
+                    width: parent.width
+                    height: Math.max(runTitleCol.implicitHeight, view.px(24)) + view.px(8)
+                    Rectangle {
+                        anchors.fill: parent
+                        visible: runHover.hovered
+                        color: Qt.rgba(1, 1, 1, 0.04)
+                        radius: view.px(4)
+                    }
+                    Dot {
+                        id: runDot
+                        x: view.px(2)
+                        y: view.px(4) + (view.px(18) - height) / 2
+                        role: view.pastRole(run.r)
+                        kind: role === "done" ? "filled" : "ring"
+                        scaleBy: 0.7
+                    }
+                    Column {
+                        id: runTitleCol
+                        x: runDot.x + runDot.width + view.px(8)
+                        y: view.px(4)
+                        width: parent.width - x - view.px(4)
+                        spacing: view.px(2)
+                        Text {
+                            width: parent.width
+                            text: run.r.title || ""
+                            elide: Text.ElideRight
+                            color: view.cText
+                            font.pixelSize: view.px(13)
+                            font.weight: Font.DemiBold
+                        }
+                        Text {
+                            width: parent.width
+                            text: view.pastMeta(run.r)
+                            elide: Text.ElideRight
+                            color: view.cSub
+                            font.pixelSize: view.px(12)
+                        }
+                    }
+                    HoverHandler { id: runHover; cursorShape: Qt.PointingHandCursor }
+                    Tap {
+                        onTapped: {
+                            if (!run.isStack) view.selectPast(run.r.id)
+                            else if (view.narrow) view.togglePast(run.r.id)
+                        }
+                    }
+                }
+                // Its phases, each with its review and sign-off, and fixes under them.
+                Column {
+                    visible: run.isStack && run.open
+                    width: parent.width
+                    Repeater {
+                        model: run.isStack && run.open ? run.r.stations : []
+                        delegate: Column {
+                            id: pastPhase
+                            required property var modelData
+                            required property int index
+                            width: parent.width
+                            PastRow { item: pastPhase.modelData; indent: view.px(26) }
+                            Repeater {
+                                model: pastPhase.modelData.fixes || []
+                                delegate: PastRow {
+                                    required property var modelData
+                                    item: modelData
+                                    fix: true
+                                    indent: view.px(44)
+                                }
+                            }
+                        }
+                    }
+                }
+                // The branch it left (for the PR) and the PR.
+                Flow {
+                    visible: run.open && (!!run.r.branch || !!run.r.pr)
+                    x: view.px(26)
+                    width: parent.width - x
+                    spacing: view.px(14)
+                    topPadding: view.px(2)
+                    bottomPadding: view.px(8)
+                    Item {
+                        objectName: "queuePastBranch:" + run.r.id
+                        readonly property alias text: branchText.text
+                        visible: !!run.r.branch
+                        width: branchText.width
+                        height: branchText.implicitHeight
+                        Text {
+                            id: branchText
+                            width: Math.min(implicitWidth, run.width - view.px(26))
+                            elide: Text.ElideMiddle
+                            text: run.r.branch || ""
+                            color: branchHover.hovered ? view.cText : view.cSub
+                            font.family: view.mono
+                            font.pixelSize: view.px(12)
+                        }
+                        HoverHandler { id: branchHover; cursorShape: Qt.PointingHandCursor }
+                        Tap { onTapped: view.copyBranch(run.r.branch) }
+                        ToolTip.visible: branchHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Copy the branch name")
+                    }
+                    Item {
+                        objectName: "queuePastPr:" + run.r.id
+                        visible: !!run.r.pr
+                        width: prText.implicitWidth
+                        height: prText.implicitHeight
+                        Text {
+                            id: prText
+                            text: qsTr("Pull request ↗")
+                            color: prHover.hovered ? view.cText : view.cRunning
+                            font.pixelSize: view.px(12)
+                        }
+                        HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
+                        Tap { onTapped: Qt.openUrlExternally(run.r.pr) }
+                        ToolTip.visible: prHover.hovered
+                        ToolTip.delay: 300
+                        ToolTip.text: run.r.pr || ""
+                    }
+                }
+            }
+        }
+    }
+    // A past run's phase or fix: its dot, label and what became of it; wide,
+    // its review and the reviewer's sign-off under it. A tap opens its drawer
+    // read only.
+    component PastRow: Item {
+        id: pastRow
+        property var item: ({})
+        property bool fix: false
+        property real indent: 0
+        objectName: "queuePastRow:" + (item.id || "")
+        width: parent ? parent.width : 0
+        height: pastRowCol.implicitHeight + view.px(8)
+        Rectangle {
+            anchors.fill: parent
+            visible: pastRowHover.hovered || (view.pastSelected && view.selected === pastRow.item.id)
+            color: Qt.rgba(1, 1, 1, 0.04)
+            radius: view.px(4)
+        }
+        Spur {
+            visible: pastRow.fix
+            x: pastRow.indent - width - view.px(2)
+            y: view.px(4) + view.px(9) - 13.25
+        }
+        Dot {
+            id: pastRowDot
+            x: pastRow.indent
+            y: view.px(4) + (view.px(18) - height) / 2
+            role: pastRow.item.role || "done"
+            kind: pastRow.item.dot || "filled"
+            scaleBy: pastRow.fix ? 0.55 : 0.7
+        }
+        Column {
+            id: pastRowCol
+            x: pastRowDot.x + pastRowDot.width + view.px(6)
+            y: view.px(4)
+            width: parent.width - x - view.px(4)
+            spacing: view.px(1)
+            // Its label, then its review beside it, or under it when there's no room.
+            Flow {
+                width: parent.width
+                spacing: view.px(8)
+                Text {
+                    width: Math.min(implicitWidth, parent.width)
+                    text: pastRow.fix ? qsTr("Fix: %1").arg(pastRow.item.title || "") : (pastRow.item.label || pastRow.item.title || "")
+                    elide: Text.ElideRight
+                    color: pastRow.item.state === "dropped" ? view.cSub : view.cText
+                    font.pixelSize: view.px(12)
+                    font.weight: pastRow.fix ? Font.Normal : Font.Medium
+                    font.strikeout: pastRow.item.state === "dropped"
+                }
+                Text {
+                    visible: text.length > 0
+                    width: Math.min(implicitWidth, parent.width)
+                    topPadding: view.px(1)
+                    text: view.pastReviewLine(pastRow.item)
+                    elide: Text.ElideRight
+                    color: view.cSub
+                    font.pixelSize: view.px(11)
+                }
+            }
+            Text {  // the reviewer's sign-off
+                visible: !view.narrow && !!pastRow.item.verdict_text
+                width: parent.width
+                text: pastRow.item.verdict_text || ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                color: view.cMuted
+                font.pixelSize: view.px(11)
+            }
+        }
+        HoverHandler { id: pastRowHover; cursorShape: Qt.PointingHandCursor }
+        Tap { onTapped: view.selectPast(pastRow.item.id) }
     }
 
     // A station: its dot and the line on to the next, its title and status,

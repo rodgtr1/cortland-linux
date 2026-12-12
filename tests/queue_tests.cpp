@@ -1520,6 +1520,239 @@ private slots:
     // The review-start window: checks passed and saved in review, its
     // reviewer still starting (review_pending). Already not yours: no card,
     // "Agent reviewing…"; with no review coming it's yours, as before.
+    // ---- Past runs and retention ----
+
+    // A stack's PR and a loose item's are kept as `pr:` and read back.
+    void pastRuns_prRoundTrips() {
+        Stack st;
+        st.id = "s9qd2";
+        st.title = "Queue feature";
+        st.items = {"qaaaa"};
+        st.pr = "https://github.com/o/r/pull/7";
+        const QString text = renderStack(st);
+        QVERIFY(text.contains("pr: https://github.com/o/r/pull/7\n"));
+        QCOMPARE(parseStackFile(text, "s9qd2")->pr, st.pr);
+        Item it = make("qaaaa", State::Done);
+        it.pr = "https://github.com/o/r/pull/8";
+        const auto back = parseItem(renderItem(it), "qaaaa");
+        QVERIFY(back);
+        QCOMPARE(back->pr, it.pr);
+        QCOMPARE(toJson(*back)["pr"].toString(), it.pr);
+        // An agent's item can't bring one.
+        Item agent = *back;
+        QVERIFY(limitAgentItem(agent).contains("pr"));
+        QVERIFY(agent.pr.isEmpty());
+    }
+
+    // A run is finished when every item of it (a stack's, by `stack`) is done
+    // or dropped; a loose item on its own.
+    void pastRuns_finishedIds() {
+        QList<Item> items;
+        auto add = [&](const QString& id, State st, const QString& stack = {}) {
+            Item it = make(id, st);
+            it.stack = stack;
+            items << it;
+        };
+        add("qdone", State::Done);
+        add("qdrop", State::Dropped);
+        add("qopen", State::Review);
+        add("qsa01", State::Done, "safin");
+        add("qsa02", State::Dropped, "safin");
+        add("qsb01", State::Done, "sbopn");
+        add("qsb02", State::Draft, "sbopn");  // a draft fix keeps it open
+        const QSet<QString> fin = finishedIds(items);
+        QCOMPARE(fin, (QSet<QString>{"qdone", "qdrop", "qsa01", "qsa02"}));
+    }
+
+    void pastRuns_prunable() {
+        const QDateTime now = QDateTime::fromString("2026-12-12T12:00:00Z", Qt::ISODate);
+        auto ago = [&](int days) { return now.addDays(-days).toString(Qt::ISODate); };
+        QList<Item> items;
+        auto add = [&](const QString& id, State st, int daysAgo, const QString& stack = {}) -> Item& {
+            Item it = make(id, st);
+            it.stack = stack;
+            if (daysAgo >= 0) it.finished = ago(daysAgo);
+            items << it;
+            return items.last();
+        };
+        add("qold1", State::Done, 100);     // loose, old: goes
+        add("qold2", State::Dropped, 91);   // loose, dropped, old: goes
+        add("qnew1", State::Done, 10);      // too recent
+        add("qnofn", State::Done, -1);      // no `finished`: never
+        add("qopen", State::Review, -1);
+        // A stack all old: goes whole.
+        add("qsa01", State::Done, 120, "saold");
+        add("qsa02", State::Done, 95, "saold");
+        // A stack with one phase too recent: stays whole.
+        add("qsb01", State::Done, 200, "sbmix");
+        add("qsb02", State::Done, 5, "sbmix");
+        // A stack with an open phase: stays whole.
+        add("qsc01", State::Done, 200, "scopn");
+        add("qsc02", State::Running, -1, "scopn");
+        // An old item an open one is after: stays.
+        add("qdep1", State::Done, 300);
+        add("qafte", State::Ready, -1).after = {"qdep1"};
+        // An old fix whose owner stays: stays, and the old owner of a kept fix too.
+        add("qown1", State::Done, 300);
+        add("qfix1", State::Draft, -1).fixOf = "qown1";
+
+        auto sorted = [](QStringList l) { l.sort(); return l; };
+        const Prunable p = prunable(items, now, 90);
+        QCOMPARE(sorted(p.items), (QStringList{"qold1", "qold2", "qsa01", "qsa02"}));
+        QCOMPARE(p.stacks, QStringList{"saold"});
+        // 0 (and below): keep forever.
+        QVERIFY(prunable(items, now, 0).items.isEmpty());
+        QVERIFY(prunable(items, now, -5).items.isEmpty());
+        // A longer retention keeps more: at 94 days the 91-day-old one stays; at 110, the stack (one phase 95 days).
+        QCOMPARE(sorted(prunable(items, now, 94).items), (QStringList{"qold1", "qsa01", "qsa02"}));
+        QCOMPARE(sorted(prunable(items, now, 110).items), (QStringList{}));
+        // A kept run names an old one: the old one stays (and what it names, in turn).
+        QList<Item> chain;
+        Item a = make("qcha1", State::Done); a.finished = ago(400); chain << a;
+        Item b = make("qcha2", State::Done); b.finished = ago(400); b.after = {"qcha1"}; chain << b;
+        Item c = make("qcha3", State::Done); c.finished = ago(1); c.after = {"qcha2"}; chain << c;
+        QVERIFY(prunable(chain, now, 90).items.isEmpty());
+        chain[2].finished = ago(400);
+        QCOMPARE(prunable(chain, now, 90).items.size(), 3);
+    }
+
+    // pruneQueue removes the files of what prunable names (item files,
+    // reports, evidence, the stack's file) and nothing else.
+    void pastRuns_pruneQueueRemovesFiles() {
+        QTemporaryDir tmp;
+        const QString dir = tmp.path();
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        const QString old = now.addDays(-100).toString(Qt::ISODate), recent = now.addDays(-1).toString(Qt::ISODate);
+        auto item = [&](const QString& id, State st, const QString& finished, const QString& stack = {}) {
+            Item it = make(id, st);
+            it.stack = stack;
+            it.finished = finished;
+            it.branch = "queue/" + id;
+            QVERIFY(saveItem(dir, it));
+        };
+        auto touch = [&](const QString& rel) {
+            QDir().mkpath(QFileInfo(QDir(dir).filePath(rel)).absolutePath());
+            QFile f(QDir(dir).filePath(rel));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("x");
+        };
+        item("qgane", State::Done, old);
+        touch("reports/qgane.md");
+        touch("reports/qgane.checks.json");
+        touch("reports/qgane.reviews.json");
+        touch("reports/qgane/shot.png");
+        touch("reports/qgane.draft/brief.md");
+        item("qkeep", State::Done, recent);
+        touch("reports/qkeep.md");
+        touch("reports/qkeep/shot.png");
+        Stack st;
+        st.id = "sgane";
+        st.title = "Old";
+        st.items = {"qsg22", "qsg23"};
+        QVERIFY(createStack(dir, st));
+        item("qsg22", State::Done, old, "sgane");
+        item("qsg23", State::Dropped, old, "sgane");
+        touch("reports/qsg22.md");
+        Stack st2 = st;
+        st2.id = "skeep";
+        st2.items = {"qsk22", "qsk23"};
+        QVERIFY(createStack(dir, st2));
+        item("qsk22", State::Done, old, "skeep");
+        item("qsk23", State::Done, recent, "skeep");
+
+        // Off: nothing goes.
+        QVERIFY(pruneQueue(dir, now, 0).items.isEmpty());
+        QVERIFY(QFileInfo::exists(itemPath(dir, "qgane")));
+
+        QStringList errors;
+        const Prunable gone = pruneQueue(dir, now, 90, &errors);
+        QVERIFY2(errors.isEmpty(), qPrintable(errors.join("; ")));
+        QStringList ids = gone.items;
+        ids.sort();
+        QCOMPARE(ids, (QStringList{"qgane", "qsg22", "qsg23"}));
+        QCOMPARE(gone.stacks, QStringList{"sgane"});
+        for (const char* path : {"qgane.md", "qsg22.md", "qsg23.md", "stacks/sgane.md", "reports/qgane.md",
+                                 "reports/qgane.checks.json", "reports/qgane.reviews.json", "reports/qgane",
+                                 "reports/qgane.draft", "reports/qsg22.md"})
+            QVERIFY2(!QFileInfo::exists(QDir(dir).filePath(path)), path);
+        for (const char* path : {"qkeep.md", "reports/qkeep.md", "reports/qkeep/shot.png", "qsk22.md", "qsk23.md",
+                                 "stacks/skeep.md"})
+            QVERIFY2(QFileInfo::exists(QDir(dir).filePath(path)), path);
+        QCOMPARE(stackPath(dir, "sgane"), QDir(dir).filePath("stacks/sgane.md"));
+    }
+
+    // Past runs: finished stacks (with every phase, dropped ones too, and
+    // their fixes) and loose items done or dropped, newest first; open runs
+    // stay on the tracks.
+    void panelView_pastRuns() {
+        auto obj = [](std::initializer_list<std::pair<QString, QJsonValue>> kv) {
+            QJsonObject o;
+            for (const auto& [k, v] : kv) o[k] = v;
+            return o;
+        };
+        const QJsonArray items{
+            obj({{"id", "qloo1"}, {"title", "Loose old"}, {"state", "done"}, {"finished", "2026-11-01T10:00:00Z"},
+                 {"branch", "queue/qloo1"}, {"pr", "https://example.com/pr/1"}}),
+            obj({{"id", "qloo2"}, {"title", "Loose dropped"}, {"state", "dropped"}, {"finished", "2026-12-01T10:00:00Z"}}),
+            obj({{"id", "qloo3"}, {"title", "Loose open"}, {"state", "ready"}}),
+            obj({{"id", "qst01"}, {"title", "Phase 1: Parser"}, {"state", "done"}, {"stack", "sdone"},
+                 {"finished", "2026-11-20T10:00:00Z"}, {"branch", "queue/qst01"}, {"verdict", "accept"},
+                 {"verdict_label", "approved"}, {"verdict_text", "Looks right."}, {"accepted_by", "agent"}}),
+            obj({{"id", "qst02"}, {"title", "Phase 2: UI"}, {"state", "dropped"}, {"stack", "sdone"},
+                 {"finished", "2026-11-21T10:00:00Z"}}),
+            obj({{"id", "qst03"}, {"title", "Phase 3: Docs"}, {"state", "done"}, {"stack", "sdone"},
+                 {"finished", "2026-11-25T10:00:00Z"}, {"branch", "queue/qst03"}}),
+            obj({{"id", "qfx01"}, {"title", "Cover the empty case"}, {"state", "done"}, {"stack", "sdone"},
+                 {"fix_of", "qst01"}, {"finished", "2026-11-22T10:00:00Z"}, {"branch", "queue/qfx01"}}),
+            obj({{"id", "qop01"}, {"title", "Phase 1"}, {"state", "done"}, {"stack", "sopen"},
+                 {"finished", "2026-12-05T10:00:00Z"}}),
+            obj({{"id", "qop02"}, {"title", "Phase 2"}, {"state", "running"}, {"stack", "sopen"}}),
+        };
+        const QJsonArray stacks{
+            obj({{"id", "sdone"}, {"title", "Search sort"}, {"items", QJsonArray{"qst01", "qst02", "qst03", "qfx01"}},
+                 {"pr", "https://example.com/pr/9"}}),
+            obj({{"id", "sopen"}, {"title", "Still going"}, {"items", QJsonArray{"qop01", "qop02"}}}),
+        };
+        const QJsonObject v = panelView(items, stacks, 0, "claude");
+        const QJsonArray past = v["past"].toArray();
+        QCOMPARE(v["counts"].toObject()["past"].toInt(), 3);
+        QCOMPARE(past.size(), 3);
+        // Newest first: the dropped loose item (Dec 1), the stack (Nov 25), the old loose (Nov 1).
+        QCOMPARE(past[0].toObject()["id"].toString(), QStringLiteral("qloo2"));
+        QCOMPARE(past[1].toObject()["id"].toString(), QStringLiteral("sdone"));
+        QCOMPARE(past[2].toObject()["id"].toString(), QStringLiteral("qloo1"));
+        const QJsonObject loose = past[2].toObject();
+        QCOMPARE(loose["kind"].toString(), QStringLiteral("item"));
+        QCOMPARE(loose["pr"].toString(), QStringLiteral("https://example.com/pr/1"));
+        QCOMPARE(loose["branch"].toString(), QStringLiteral("queue/qloo1"));
+        QCOMPARE(past[0].toObject()["stations"].toArray()[0].toObject()["role"].toString(), QStringLiteral("dropped"));
+        const QJsonObject st = past[1].toObject();
+        QCOMPARE(st["kind"].toString(), QStringLiteral("stack"));
+        QCOMPARE(st["title"].toString(), QStringLiteral("Search sort"));
+        QCOMPARE(st["finished"].toString(), QStringLiteral("2026-11-25T10:00:00Z"));
+        QCOMPARE(st["done"].toInt(), 2);
+        QCOMPARE(st["dropped"].toInt(), 1);
+        QCOMPARE(st["total"].toInt(), 3);
+        QCOMPARE(st["branch"].toString(), QStringLiteral("queue/qfx01"));  // the last done in the stack's order
+        QCOMPARE(st["pr"].toString(), QStringLiteral("https://example.com/pr/9"));
+        const QJsonArray stations = st["stations"].toArray();
+        QCOMPARE(stations.size(), 3);
+        const QJsonObject p1 = stations[0].toObject();
+        QCOMPARE(p1["label"].toString(), QStringLiteral("1 · Parser"));
+        QCOMPARE(p1["verdict_text"].toString(), QStringLiteral("Looks right."));
+        QCOMPARE(p1["accepted_by"].toString(), QStringLiteral("agent"));
+        QCOMPARE(p1["fixes"].toArray().size(), 1);
+        QCOMPARE(p1["fixes"].toArray()[0].toObject()["id"].toString(), QStringLiteral("qfx01"));
+        QCOMPARE(stations[1].toObject()["role"].toString(), QStringLiteral("dropped"));
+        QCOMPARE(stations[1].toObject()["status"].toString(), QStringLiteral("Dropped"));
+        // Open runs stay on the tracks, not in Past runs.
+        QCOMPARE(v["tracks"].toArray().size(), 1);
+        QCOMPARE(v["tracks"].toArray()[0].toObject()["stack"].toString(), QStringLiteral("sopen"));
+        QCOMPARE(v["loose"].toArray().size(), 1);
+        // Nothing finished: an empty list.
+        QVERIFY(panelView(QJsonArray{items[2]}, {}, 0)["past"].toArray().isEmpty());
+    }
+
     void panelView_startingReviewIsNotYours() {
         Item it = make(QStringLiteral("qstrt"), State::Review);
         it.checks = QStringLiteral("pass");

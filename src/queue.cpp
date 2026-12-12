@@ -46,11 +46,11 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("reviewer"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
-    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("lead"),
+    QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr"), QStringLiteral("lead"),
     QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
 };
-const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
+const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"), QStringLiteral("pr"),
                                 QStringLiteral("lead"), QStringLiteral("lead_conversation"),
                                 QStringLiteral("lead_workspace")};
 // What a phase of a stack plan may set under its heading.
@@ -282,6 +282,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
     else if (key == QLatin1String("accepted_by")) it.acceptedBy = v;
     else if (key == QLatin1String("pr_dismissed")) it.prDismissed = v;
+    else if (key == QLatin1String("pr")) it.pr = v;
     else if (key == QLatin1String("lead")) it.lead = v;
     else if (key == QLatin1String("lead_conversation")) it.leadConversation = v;
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
@@ -338,6 +339,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
     if (key == QLatin1String("accepted_by")) return formatString(it.acceptedBy);
     if (key == QLatin1String("pr_dismissed")) return formatString(it.prDismissed);
+    if (key == QLatin1String("pr")) return formatString(it.pr);
     if (key == QLatin1String("lead")) return formatString(it.lead);
     if (key == QLatin1String("lead_conversation")) return formatString(it.leadConversation);
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
@@ -493,6 +495,9 @@ QStringList limitAgentItem(Item& it) {
     it.state = state;
     it.fixes.clear();
     it.fixOf.clear();
+    // Cortland's, once Open PR made one: not an agent's link to put on a card.
+    drop("pr", !it.pr.isEmpty());
+    it.pr.clear();
     return dropped;
 }
 
@@ -718,6 +723,7 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
         if (f.key == QLatin1String("title")) st.title = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("items")) st.items = listOf(valueOf(f.raw));
         else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("pr")) st.pr = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead")) st.lead = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_conversation")) st.leadConversation = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_workspace")) st.leadWorkspace = unquote(valueOf(f.raw));
@@ -730,6 +736,7 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("title")) return formatString(s.title);
         if (k == QLatin1String("items")) return formatList(s.items);
         if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
+        if (k == QLatin1String("pr")) return formatString(s.pr);
         if (k == QLatin1String("lead")) return formatString(s.lead);
         if (k == QLatin1String("lead_conversation")) return formatString(s.leadConversation);
         if (k == QLatin1String("lead_workspace")) return formatString(s.leadWorkspace);
@@ -739,6 +746,7 @@ QString renderStack(const Stack& st) {
         Stack tmp;
         if (k == QLatin1String("title")) tmp.title = unquote(valueOf(raw));
         else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
+        else if (k == QLatin1String("pr")) tmp.pr = unquote(valueOf(raw));
         else if (k == QLatin1String("lead")) tmp.lead = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_conversation")) tmp.leadConversation = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_workspace")) tmp.leadWorkspace = unquote(valueOf(raw));
@@ -1363,6 +1371,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("verdict_text", it.verdictText);
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
     put("accepted_by", it.acceptedBy);
+    put("pr", it.pr);
     put("lead", leadOf(it));
     if (!leadOf(it).isEmpty()) put("lead_conversation", it.leadConversation);
     if (it.state == State::Blocked) {
@@ -1845,6 +1854,15 @@ QString stackPrBody(const Stack& stack, const StackReady& r, const QList<Item>& 
     return out.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
 
+namespace {
+// An item's ISO time, with or without milliseconds.
+QDateTime isoTime(const QString& text) {
+    QDateTime t = QDateTime::fromString(text, Qt::ISODateWithMs);
+    if (!t.isValid()) t = QDateTime::fromString(text, Qt::ISODate);
+    return t;
+}
+}  // namespace
+
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
                       bool runnerOn) {
     QHash<QString, QJsonObject> byId;
@@ -2172,8 +2190,221 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                               {QStringLiteral("stations"), stations}};
         units << QJsonObject{{QStringLiteral("stack"), sid}, {QStringLiteral("items"), QJsonArray::fromStringList(all)}};
     }
+    // Past runs: stacks whose every item is done or dropped, and loose items
+    // done or dropped, newest first. Read only: what each phase was, how its
+    // review went, its fixes, the branch for the PR and the PR.
+    auto over = [&](const QJsonObject& o) {
+        const QString st = str(o, "state");
+        return st == QLatin1String("done") || st == QLatin1String("dropped");
+    };
+    auto pastStation = [&](const QString& id) {
+        QJsonObject s = station(id);
+        if (str(s, "state") == QLatin1String("dropped")) {
+            s[QStringLiteral("role")] = QStringLiteral("dropped");
+            s[QStringLiteral("dot")] = QStringLiteral("ring");
+        }
+        return s;
+    };
+    auto newest = [](QString& at, const QString& t) {
+        const QDateTime a = isoTime(at), b = isoTime(t);
+        if (b.isValid() && (!a.isValid() || b > a)) at = t;
+    };
+    QList<QJsonObject> past;
+    QSet<QString> pastStacks;
+    for (const QString& id : order) {
+        const QJsonObject o = byId.value(id);
+        const QString sid = str(o, "stack");
+        if (sid.isEmpty()) {
+            if (!over(o)) continue;
+            past << QJsonObject{{QStringLiteral("kind"), QStringLiteral("item")},
+                                {QStringLiteral("id"), id},
+                                {QStringLiteral("title"), str(o, "title")},
+                                {QStringLiteral("finished"), str(o, "finished")},
+                                {QStringLiteral("branch"), str(o, "branch")},
+                                {QStringLiteral("pr"), str(o, "pr")},
+                                {QStringLiteral("stations"), QJsonArray{pastStation(id)}}};
+            continue;
+        }
+        if (pastStacks.contains(sid)) continue;
+        pastStacks.insert(sid);
+        // Its items: those the stack lists, then any other naming it.
+        QStringList members;
+        for (const QJsonValue& v : stackById.value(sid).value(QStringLiteral("items")).toArray())
+            if (byId.contains(v.toString()) && str(byId.value(v.toString()), "stack") == sid) members << v.toString();
+        for (const QString& mid : order)
+            if (str(byId.value(mid), "stack") == sid && !members.contains(mid)) members << mid;
+        if (!std::all_of(members.cbegin(), members.cend(), [&](const QString& m) { return over(byId.value(m)); })) continue;
+        QJsonArray stations;
+        int done = 0, dropped = 0;
+        QString finished, branch;
+        for (const QString& mid : members) {
+            const QJsonObject m = byId.value(mid);
+            newest(finished, str(m, "finished"));
+            if (str(m, "state") == QLatin1String("done") && !str(m, "branch").isEmpty()) branch = str(m, "branch");
+            // A fix hangs off the phase it fixes.
+            if (const QString f = str(m, "fix_of"); !f.isEmpty() && members.contains(f)) continue;
+            QJsonObject s = pastStation(mid);
+            if (str(m, "state") == QLatin1String("done")) ++done;
+            else ++dropped;
+            QJsonArray fixes;
+            for (const QString& fid : members)
+                if (str(byId.value(fid), "fix_of") == mid) fixes << pastStation(fid);
+            s[QStringLiteral("fixes")] = fixes;
+            stations << s;
+        }
+        const QJsonObject st = stackById.value(sid);
+        const QString readyBranch = str(st.value(QStringLiteral("ready")).toObject(), "branch");
+        past << QJsonObject{{QStringLiteral("kind"), QStringLiteral("stack")},
+                            {QStringLiteral("stack"), sid},
+                            {QStringLiteral("id"), sid},
+                            {QStringLiteral("title"), stackTitle(sid)},
+                            {QStringLiteral("finished"), finished},
+                            {QStringLiteral("done"), done},
+                            {QStringLiteral("dropped"), dropped},
+                            {QStringLiteral("total"), int(stations.size())},
+                            {QStringLiteral("branch"), readyBranch.isEmpty() ? branch : readyBranch},
+                            {QStringLiteral("pr"), str(st, "pr")},
+                            {QStringLiteral("stations"), stations}};
+    }
+    std::stable_sort(past.begin(), past.end(), [](const QJsonObject& a, const QJsonObject& b) {
+        const QDateTime x = isoTime(a.value(QStringLiteral("finished")).toString());
+        const QDateTime y = isoTime(b.value(QStringLiteral("finished")).toString());
+        if (x.isValid() != y.isValid()) return x.isValid();
+        return x.isValid() && x > y;
+    });
+    QJsonArray pastOut;
+    for (const QJsonObject& p : past) pastOut << p;
+    counts[QStringLiteral("past")] = int(past.size());
     return {{QStringLiteral("needs"), sortedNeeds}, {QStringLiteral("tracks"), tracks}, {QStringLiteral("loose"), loose},
-            {QStringLiteral("units"), units},       {QStringLiteral("counts"), counts}};
+            {QStringLiteral("units"), units},       {QStringLiteral("counts"), counts},
+            {QStringLiteral("past"), pastOut}};
+}
+
+// ---- Past runs and retention ----
+
+namespace {
+bool isOver(const Item& it) { return it.state == State::Done || it.state == State::Dropped; }
+// Runs: one per stack (its items by `stack`), one per loose item.
+QList<QList<const Item*>> runsOf(const QList<Item>& items) {
+    QList<QList<const Item*>> runs;
+    QHash<QString, qsizetype> stackRun;
+    for (const Item& it : items) {
+        if (it.stack.isEmpty()) {
+            runs.append(QList<const Item*>{&it});
+            continue;
+        }
+        const auto at = stackRun.constFind(it.stack);
+        if (at != stackRun.cend()) {
+            runs[*at].append(&it);
+        } else {
+            stackRun.insert(it.stack, runs.size());
+            runs.append(QList<const Item*>{&it});
+        }
+    }
+    return runs;
+}
+}  // namespace
+
+QSet<QString> finishedIds(const QList<Item>& items) {
+    QSet<QString> out;
+    for (const auto& run : runsOf(items)) {
+        if (!std::all_of(run.cbegin(), run.cend(), [](const Item* it) { return isOver(*it); })) continue;
+        for (const Item* it : run) out.insert(it->id);
+    }
+    return out;
+}
+
+QString finishedAt(const QList<Item>& run) {
+    QDateTime newest;
+    QString text;
+    for (const Item& it : run) {
+        const QDateTime t = isoTime(it.finished);
+        if (t.isValid() && (!newest.isValid() || t > newest)) {
+            newest = t;
+            text = it.finished;
+        }
+    }
+    return text;
+}
+
+Prunable prunable(const QList<Item>& items, const QDateTime& now, int retainDays) {
+    Prunable out;
+    if (retainDays <= 0) return out;
+    const QDateTime cutoff = now.addDays(-qint64(retainDays));
+    auto old = [&](const Item& it) {
+        if (!isOver(it)) return false;
+        const QDateTime t = isoTime(it.finished);
+        return t.isValid() && t < cutoff;
+    };
+    QList<QList<const Item*>> candidates;
+    for (const auto& run : runsOf(items))
+        if (std::all_of(run.cbegin(), run.cend(), [&](const Item* it) { return old(*it); })) candidates << run;
+    // Kept items mustn't point at a gone one: drop runs they name, until
+    // nothing changes (keeping a run can keep the runs it names).
+    QSet<QString> going;
+    for (const auto& run : candidates)
+        for (const Item* it : run) going.insert(it->id);
+    for (bool changed = true; changed;) {
+        changed = false;
+        QSet<QString> named;
+        for (const Item& it : items) {
+            if (going.contains(it.id)) continue;
+            for (const QString& id : it.after) named.insert(id);
+            for (const QString& id : it.fixes) named.insert(id);
+            for (const QString& id : it.followups) named.insert(id);
+            if (!it.fixOf.isEmpty()) named.insert(it.fixOf);
+        }
+        for (qsizetype i = 0; i < candidates.size();) {
+            const auto& run = candidates.at(i);
+            if (std::any_of(run.cbegin(), run.cend(), [&](const Item* it) { return named.contains(it->id); })) {
+                for (const Item* it : run) going.remove(it->id);
+                candidates.removeAt(i);
+                changed = true;
+            } else {
+                ++i;
+            }
+        }
+    }
+    for (const auto& run : candidates) {
+        for (const Item* it : run) out.items << it->id;
+        const QString sid = run.first()->stack;
+        if (!sid.isEmpty() && !out.stacks.contains(sid)) out.stacks << sid;
+    }
+    return out;
+}
+
+Prunable pruneQueue(const QString& dir, const QDateTime& now, int retainDays, QStringList* errors) {
+    Prunable done;
+    if (retainDays <= 0) return done;
+    const Prunable todo = prunable(loadItems(dir), now, retainDays);
+    if (todo.items.isEmpty()) return done;
+    const QDir reports(QDir(dir).filePath(QStringLiteral("reports")));
+    const QFileInfoList entries = reports.exists()
+                                      ? reports.entryInfoList(QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)
+                                      : QFileInfoList();
+    auto fail = [&](const QString& what) {
+        if (errors) *errors << QStringLiteral("couldn't remove %1").arg(what);
+    };
+    for (const QString& id : todo.items) {
+        // Its reports first: an item file gone with its reports left behind
+        // would leave them for good.
+        for (const QFileInfo& fi : entries) {
+            const QString name = fi.fileName();
+            if (name != id && !name.startsWith(id + QLatin1Char('.'))) continue;
+            // A link is removed as a link, never followed.
+            const bool ok = fi.isDir() && !fi.isSymLink() ? QDir(fi.filePath()).removeRecursively()
+                                                          : QFile::remove(fi.filePath());
+            if (!ok) fail(fi.filePath());
+        }
+        if (QFile::remove(itemPath(dir, id))) done.items << id;
+        else fail(itemPath(dir, id));
+    }
+    for (const QString& sid : todo.stacks) {
+        const QString path = stackPath(dir, sid);
+        if (!QFileInfo::exists(path) || QFile::remove(path)) done.stacks << sid;
+        else fail(path);
+    }
+    return done;
 }
 
 // ---- Blocked flow and limits (phase 4) ----

@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <functional>
@@ -129,6 +130,7 @@ struct Item {
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
     QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
+    QString pr;          // pr: the pull request Open PR opened or found for a loose item (its URL)
     // The lead (docs/queue.md, "The lead"): the planning agent's pane that
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
@@ -158,6 +160,7 @@ struct Stack {
     // The branch whose Stack ready card you dismissed: the card stays away
     // until the stack's branch for a PR changes (a fix accepted later).
     QString dismissed;
+    QString pr;         // pr: the pull request Open PR opened or found for the stack (its URL)
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString leadConversation;  // lead_conversation: its agent conversation, as on each item
     QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
@@ -546,7 +549,11 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 //   units:  the draggable rows in display order, [{stack, items: [ids]} | {item}]
 //           An item the agent is reviewing (agent_review: reviewing) isn't one: it
 //           isn't yours until its verdict lands, so it counts as `reviewing` instead.
-//   counts: {review, reviewing, blocked, stale, running, open, stack_ready}
+//   past:   finished runs (finishedIds), newest first:
+//           {kind: "stack", stack, title, finished, done, dropped, total, branch, pr, stations}
+//           (each phase a station, dropped ones too, with its fixes) or
+//           {kind: "item", id, title, finished, branch, pr, stations: [its station]}
+//   counts: {review, reviewing, blocked, stale, running, open, stack_ready, past}
 // A station is its item plus label, status, role (done | review | blocked |
 // stale | running | waiting | draft) and dot (filled | halo | ring | dashed);
 // a stack's stations carry their fix items as `fixes`. `nowMs` is for a
@@ -560,6 +567,31 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
 QString shortWorker(const QString& command);
 // "14m", "1h 05m" from an ISO time to `nowMs`.
 QString elapsedText(const QString& isoStart, qint64 nowMs);
+
+// ---- Past runs and retention (docs/queue.md, "Past runs") ----
+
+// A finished run: a stack whose every item (phases and fixes, by `stack`)
+// is done or dropped, or a loose item (no stack) that's done or dropped.
+// Their ids: what the panel lists under Past runs, and what queue_list asks
+// git nothing about.
+QSet<QString> finishedIds(const QList<Item>& items);
+// The newest `finished` among a run's items, as an ISO time ("" if none has one).
+QString finishedAt(const QList<Item>& run);
+// What retention removes: finished runs whose every item finished more than
+// `retainDays` days before `now` (an item without `finished` is kept). A
+// stack goes whole or not at all. A run that an item kept names (in after,
+// fix_of, fixes or followups) is kept too, so nothing left points at a gone
+// item. retainDays <= 0: nothing.
+struct Prunable {
+    QStringList items;   // item ids, every one of a pruned stack included
+    QStringList stacks;  // stack ids
+};
+Prunable prunable(const QList<Item>& items, const QDateTime& now, int retainDays);
+// Removes what prunable() names from the queue folder: each item's file, its
+// reports/<id>.* files and reports/<id>/ evidence folder (and any reports/<id>.*
+// folder, like a draft's), and each stack's file. Touches nothing else: no
+// git branch, worktree or task file. Returns what it removed.
+Prunable pruneQueue(const QString& queueDir, const QDateTime& now, int retainDays, QStringList* errors = nullptr);
 
 // ---- Blocked flow and limits (phase 4) ----
 

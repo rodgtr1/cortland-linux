@@ -198,9 +198,12 @@ bool writeText(const QString& path, const QString& text) {
 
 // An item's JSON with what git knows: how far its branch is behind the
 // default branch.
-QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body) {
+// `withGit` false (a finished run's item in queue_list): the item as its
+// file says, with no git asked: Past runs shows none of it.
+QJsonObject itemWithGit(const QString& root, const queue::Item& it, const QString& def, bool body, bool withGit = true) {
     QJsonObject o = queue::toJson(it, body);
     o[QStringLiteral("file")] = queue::itemPath(queue::queueDir(root), it.id);
+    if (!withGit) return o;
     if (!it.branch.isEmpty() && it.state != queue::State::Dropped) {
         const int n = behind(root, it.branch, def);
         if (n >= 0) {
@@ -687,10 +690,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     return {{QStringLiteral("error"), QStringLiteral("No queue item %1 in %2").arg(id, root)}};
                 }
                 QJsonArray out;
+                // Past runs: no per-item git (behind, diff) on each refresh.
+                const QSet<QString> finished = queue::finishedIds(items);
                 for (const queue::Item* it : queue::panelOrder(items)) {
                     if (!wantState.isEmpty() && queue::stateName(it->state) != wantState) continue;
                     if (!wantStack.isEmpty() && it->stack != wantStack) continue;
-                    QJsonObject o = itemWithGit(root, *it, def, false);
+                    QJsonObject o = itemWithGit(root, *it, def, false, !finished.contains(it->id));
                     annotate(o, *it);
                     out << o;
                 }
@@ -734,6 +739,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!st) continue;
                     QJsonObject so{{QStringLiteral("id"), st->id}, {QStringLiteral("title"), st->title},
                                    {QStringLiteral("items"), QJsonArray::fromStringList(st->items)}};
+                    if (!st->pr.isEmpty()) so[QStringLiteral("pr")] = st->pr;
                     // Every phase accepted: the stack's review, with what git
                     // and the evidence folders know.
                     if (const queue::StackReady rd = queue::stackReady(*st, items, def); rd.ready)
@@ -984,7 +990,22 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 out[QStringLiteral("existing")] = false;
                 return out;
             },
-            [c](const QJsonObject& res) {
+            [this, c, root, qdir, sid, isLoose = loose.has_value()](const QJsonObject& res) {
+                // The PR, kept on the stack (or loose item) for Past runs.
+                if (const QString url = res.value(QStringLiteral("url")).toString(); !url.isEmpty()) {
+                    QString error;
+                    bool saved = false;
+                    if (isLoose) {
+                        if (auto it = queue::loadItem(qdir, sid); it && it->pr != url) {
+                            it->pr = url;
+                            saved = queue::saveItem(qdir, *it, &error);
+                        }
+                    } else if (auto st = queue::loadStack(qdir, sid); st && st->pr != url) {
+                        st->pr = url;
+                        saved = queue::saveStack(qdir, *st, &error);
+                    }
+                    if (saved) queueChanged(root);
+                }
                 if (!c || c->closed()) return;
                 if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
                 c->reply(qOk(res));
@@ -1670,6 +1691,35 @@ void DaemonServer::queueWatch(const QString& root) {
         run.reviewsRecovered = true;
         QTimer::singleShot(0, this, [this, root] { queueRecoverReviews(root); });
     }
+    queuePrune(root);
+}
+
+void DaemonServer::queuePrune(const QString& root) {
+    if (!m_config || !m_config->queueEnabled()) return;
+    const int days = m_config->queueRetainDays();
+    if (days <= 0) return;
+    QueueRunner& run = m_queues[root];
+    // At most once an hour per repository: the folder watcher calls here on every change.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (run.prunedMs && nowMs - run.prunedMs < kQueuePruneEveryMs) return;
+    run.prunedMs = nowMs;
+    const QString qdir = queue::queueDir(root);
+    inBackground(
+        this,
+        [qdir, days]() {
+            QStringList errors;
+            const queue::Prunable gone = queue::pruneQueue(qdir, QDateTime::currentDateTimeUtc(), days, &errors);
+            return std::make_pair(gone, errors);
+        },
+        [this, root, days](const std::pair<queue::Prunable, QStringList>& res) {
+            const queue::Prunable& gone = res.first;
+            for (const QString& e : res.second) qWarning("queue %s: retention: %s", qPrintable(root), qPrintable(e));
+            if (gone.items.isEmpty()) return;
+            qInfo("queue %s: removed %lld finished item(s) older than %d days (%s)%s", qPrintable(root),
+                  qint64(gone.items.size()), days, qPrintable(gone.items.join(QLatin1Char(' '))),
+                  gone.stacks.isEmpty() ? "" : qPrintable(QStringLiteral(", stacks ") + gone.stacks.join(QLatin1Char(' '))));
+            queueChanged(root);
+        });
 }
 
 void DaemonServer::queueRecoverReviews(const QString& root) {
@@ -1807,6 +1857,7 @@ void DaemonServer::queueNeedsYou(const QString& root, const queue::Item& item, c
 void DaemonServer::queueTick(const QString& root) {
     QueueRunner& run = m_queues[root];
     run.root = root;
+    queuePrune(root);  // hourly at most
     if (!run.on) return;
     if (run.ticking) {
         run.tickAgain = true;
