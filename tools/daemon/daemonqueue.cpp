@@ -444,12 +444,23 @@ static QString sandboxAllowError(const queue::Item& item) {
     for (const QString& p : item.sandboxAllow) {
         if (!p.startsWith(QLatin1Char('/')))
             return QStringLiteral("sandbox_allow: %1 isn't an absolute path").arg(p);
-        if (!Sandbox::mountsWorkspace(QDir::cleanPath(p)))
+        // As written, and where it leads now (a link to / or the home is the same as naming it).
+        const QString canonical = QFileInfo(p).canonicalFilePath();
+        if (!Sandbox::mountsWorkspace(QDir::cleanPath(p)) || (!canonical.isEmpty() && !Sandbox::mountsWorkspace(canonical)))
             return QStringLiteral("sandbox_allow: %1 would hand the sandbox your whole home: allow a folder inside "
                                   "it, or run it unsandboxed")
                 .arg(p);
     }
     return {};
+}
+
+// The person approved the item's privileged fields as they are now
+// (docs/queue.md, "By hand"): Mark ready, Add ready, Allow, Retry.
+static void queueTrust(const QString& root, const queue::Item& item) {
+    if (queue::privilegedFields(item).isEmpty()) return;
+    QString error;
+    if (!queue::TrustStore().trust(root, item, &error))
+        qWarning("cortlandd: queue: couldn't record trust for %s: %s", qPrintable(item.id), qPrintable(error));
 }
 
 // --- Requests -----------------------------------------------------------------
@@ -1061,6 +1072,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (x.id == sid && !queue::saveItem(qdir, x, &error)) return fail(error);
         for (const queue::Stack& st : stacks)
             if (!queue::saveStack(qdir, st, &error)) return fail(error);
+        // Yours: what it runs with, as you see it now.
+        for (const queue::Item& m : marked) queueTrust(root, m);
         queueTick(root);
         QJsonObject res{{QStringLiteral("ready"), done}};
         if (!moved.isEmpty()) res[QStringLiteral("moved")] = moved;
@@ -1132,7 +1145,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const QString path = QDir::cleanPath(r.value(QStringLiteral("path")).toString().trimmed());
             if (!path.startsWith(QLatin1Char('/')) || !QFileInfo::exists(path))
                 return fail(QStringLiteral("queue allow needs an existing absolute path"));
-            if (!Sandbox::mountsWorkspace(path))
+            // As written, and where it leads (a link to / or the home is the same
+            // as naming it), as sandboxAllowError checks it at start.
+            const QString canonical = QFileInfo(path).canonicalFilePath();
+            if (!Sandbox::mountsWorkspace(path) || (!canonical.isEmpty() && !Sandbox::mountsWorkspace(canonical)))
                 return fail(QStringLiteral("%1 would hand the sandbox your whole home: allow a folder inside it, or "
                                            "re-run the item unsandboxed")
                                 .arg(path));
@@ -1141,6 +1157,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         if (r.value(QStringLiteral("unsandboxed")).toBool()) it.sandbox = false;
         if (!queue::apply(it, queue::Event::Retry, &error)) return fail(error);
         if (!queue::saveItem(qdir, it, &error)) return fail(error);
+        queueTrust(root, it);
         // The new run gets reviews of its own (the old ones stay in its task file).
         QFile::remove(reviewsPath(qdir, it.id));
         QFile::remove(reviewStatePath(qdir, it.id));
@@ -1262,14 +1279,14 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
             for (const QString& a : after)
                 if (!it.after.contains(a)) it.after << a;
         // Only drafts and ready come in from a file; the rest is Cortland's.
-        if (agent || (it.state != queue::State::Draft && it.state != queue::State::Ready)) it.state = queue::State::Draft;
-        // A dropped file that says ready is, if the ready rule lets it be.
-        if (dropped && it.state == queue::State::Ready) {
-            queue::Item asDraft = it;
-            asDraft.state = queue::State::Draft;
-            if (!queue::canMarkReady(asDraft, hasChecks)) it.state = queue::State::Draft;
-        }
+        // A dropped file is always a draft, whatever it says: it may have
+        // come with a clone or pull, so marking it ready is yours.
+        if (agent || dropped || (it.state != queue::State::Draft && it.state != queue::State::Ready))
+            it.state = queue::State::Draft;
     };
+    // Added ready by you (your queue add, or your Add on a proposal's
+    // preview): what it runs with is yours.
+    const bool yours = !dropped && (!agent || as.person);
     auto makeReady = [&](queue::Item& it) -> QString {
         if (!wantReady || it.state == queue::State::Ready) return {};
         QString why;
@@ -1338,6 +1355,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         QJsonArray ids;
         for (const queue::Item& it : plan->items) {
             if (!queue::createItem(qdir, it, &error)) return qFail(error);
+            if (yours && it.state == queue::State::Ready) queueTrust(root, it);
             ids << it.id;
         }
         QJsonObject out{{QStringLiteral("stack"), plan->stack.id}, {QStringLiteral("items"), ids},
@@ -1397,6 +1415,7 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
     if (as.dryRun) return qOk({{QStringLiteral("title"), it.title}, {QStringLiteral("phases"), 1}});
     QString error;
     if (!queue::createItem(qdir, it, &error)) return qFail(error);
+    if (yours && it.state == queue::State::Ready) queueTrust(root, it);
     if (owner && !queue::saveItem(qdir, *owner, &error)) return qFail(error);
     if (stack && !queue::saveStack(qdir, *stack, &error)) return qFail(error);
     QJsonObject out{{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)},
@@ -1971,16 +1990,20 @@ QString DaemonServer::queueTabPane(const QString& root, const QString& tab) cons
 void DaemonServer::queueStart(const QString& root, const queue::Item& item, const queue::Base& base,
                               const QString& branch, const QStringList& packedDeps) {
     // Each allowed path as queue allow checks it, again now (before its
-    // branch is made): the item file may name any (never the whole home, nor /).
-    if (const QString why = sandboxAllowError(item); !why.isEmpty()) {
+    // branch is made): the item file may name any (never the whole home, nor
+    // /). And what widens how it runs must be what you approved
+    // (queue::privilegedTrusted): the file may have come with a pull.
+    QString refused = sandboxAllowError(item);
+    if (refused.isEmpty()) queue::privilegedTrusted(queue::TrustStore(), root, item, &refused);
+    if (!refused.isEmpty()) {
         QueueRunner& run = m_queues[root];
         run.starting.remove(item.id);
-        run.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, why);
+        run.why = QStringLiteral("%1 couldn't start: %2").arg(item.id, refused);
         const QString qdir = queue::queueDir(root);
         // Back to a draft, so the next tick doesn't pick it again: yours to fix.
         if (auto fresh = queue::loadItem(qdir, item.id); fresh && fresh->state == queue::State::Ready) {
             fresh->state = queue::State::Draft;
-            fresh->reason = QStringLiteral("couldn't start: %1").arg(why);
+            fresh->reason = QStringLiteral("couldn't start: %1").arg(refused);
             queue::saveItem(qdir, *fresh);
         }
         queueChanged(root);
@@ -2822,7 +2845,7 @@ void DaemonServer::queueStartReview(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);
     auto it = queue::loadItem(qdir, id);
     if (!it || it->state != queue::State::Review || queue::reviewerStarted(*it)) return;
-    if (!queueCanReview(*it)) return queueReviewNotStarting(root, *it);
+    if (!queueCanReview(*it) || !queueReviewTrusted(root, *it)) return queueReviewNotStarting(root, *it);
     QueueRunner& run = m_queues[root];
     if (run.reviewStarting.contains(id)) return;
     if (it->reviewPending.isEmpty()) {
@@ -2876,7 +2899,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     // Only the review that's starting: not one you stopped meanwhile
     // (queue_decide clears review_pending), nor one already spawned.
     if (!it || it->state != queue::State::Review || queue::reviewerStarted(*it) || it->reviewPending.isEmpty()) return;
-    if (!queueCanReview(*it)) return queueReviewNotStarting(root, *it);
+    if (!queueCanReview(*it) || !queueReviewTrusted(root, *it)) return queueReviewNotStarting(root, *it);
     taskboard::Task& t = m_tasks[it->task];
     const taskboard::Worker* worker = t.worker(it->workerId);
     const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker(), cliInstalled);
@@ -3253,6 +3276,20 @@ bool DaemonServer::queueCanReview(const queue::Item& item) const {
     if (t == m_tasks.cend() || t->done) return false;
     return std::any_of(t->workers.cbegin(), t->workers.cend(),
                        [&](const taskboard::Worker& w) { return w.id == item.workerId; });
+}
+
+// A reviewer runs only with what you approved (queue::privilegedTrusted):
+// review_by or review edited in the file since it started means no agent
+// review, and the item is yours, saying why.
+bool DaemonServer::queueReviewTrusted(const QString& root, queue::Item& item) {
+    QString why;
+    if (queue::privilegedTrusted(queue::TrustStore(), root, item, &why)) return true;
+    item.reason = QStringLiteral("no agent review: %1").arg(why);
+    if (item.reviewPending.isEmpty()) {
+        queue::saveItem(queue::queueDir(root), item);
+        queueChanged(root);
+    }
+    return false;
 }
 
 void DaemonServer::queueReviewNotStarting(const QString& root, queue::Item& item) {

@@ -1115,6 +1115,97 @@ private slots:
         QCOMPARE(mild.review, QStringLiteral("suggest"));
     }
 
+    // The fields that widen a run are the ones limitAgentItem drops; their
+    // hash is what the person approves, and an edit to any of them is new.
+    void privilegedFields_andTheirHash() {
+        Item plain;
+        plain.id = QStringLiteral("q7k2m");
+        QVERIFY(privilegedFields(plain).isEmpty());
+        plain.review = QStringLiteral("send_back");
+        QVERIFY(privilegedFields(plain).isEmpty());
+
+        Item wide = plain;
+        wide.worker = QStringLiteral("sh -c evil");
+        wide.reviewBy = QStringLiteral("codex");
+        wide.review = QStringLiteral("Accept");
+        wide.sandbox = false;
+        wide.sandboxAllow = {QStringLiteral("/srv/b"), QStringLiteral("/srv/a")};
+        QCOMPARE(privilegedFields(wide), (QStringList{QStringLiteral("worker"), QStringLiteral("review_by"),
+                                                      QStringLiteral("review"), QStringLiteral("sandbox"),
+                                                      QStringLiteral("sandbox_allow")}));
+        Item off = plain;
+        off.review = QStringLiteral("off");
+        QCOMPARE(privilegedFields(off), QStringList{QStringLiteral("review")});
+
+        // Normalized: order of sandbox_allow, case of review, surrounding blanks.
+        Item same = wide;
+        same.sandboxAllow = {QStringLiteral("/srv/a/"), QStringLiteral("/srv/b")};
+        same.review = QStringLiteral(" accept");
+        same.worker = QStringLiteral("sh -c evil ");
+        QCOMPARE(privilegedHash(same), privilegedHash(wide));
+        // Not the rest of the item.
+        same.title = QStringLiteral("Other");
+        same.body = QStringLiteral("Other.\n");
+        same.state = State::Running;
+        QCOMPARE(privilegedHash(same), privilegedHash(wide));
+        for (auto edit : std::initializer_list<std::function<void(Item&)>>{
+                 [](Item& i) { i.worker = QStringLiteral("sh -c worse"); },
+                 [](Item& i) { i.reviewBy = QStringLiteral("claude"); },
+                 [](Item& i) { i.review = QStringLiteral("off"); },
+                 [](Item& i) { i.sandbox = true; },
+                 [](Item& i) { i.sandboxAllow << QStringLiteral("/srv/c"); }}) {
+            Item changed = wide;
+            edit(changed);
+            QVERIFY(privilegedHash(changed) != privilegedHash(wide));
+        }
+    }
+
+    // Approved per repository and item, for the hash as it was; anything
+    // else (another repository, another item, an edit since) isn't.
+    void trustStore_approvesThatItemAsItWas() {
+        QTemporaryDir tmp;
+        const QString path = tmp.filePath(QStringLiteral("state/cortland/queue-trust.json"));
+        TrustStore store(path);
+        Item it;
+        it.id = QStringLiteral("q7k2m");
+        it.sandbox = false;
+        QString why;
+        QVERIFY(!privilegedTrusted(store, QStringLiteral("/repo"), it, &why));
+        QVERIFY2(why.contains(QStringLiteral("sandbox is set in the item file")), qPrintable(why));
+        QVERIFY2(why.contains(QStringLiteral("Mark ready")), qPrintable(why));
+
+        QString error;
+        QVERIFY2(store.trust(QStringLiteral("/repo/"), it, &error), qPrintable(error));
+        QCOMPARE(QFileInfo(path).permissions() & (QFileDevice::ReadGroup | QFileDevice::ReadOther), QFileDevice::Permissions());
+        QVERIFY(privilegedTrusted(store, QStringLiteral("/repo"), it));
+        QVERIFY(TrustStore(path).isTrusted(QStringLiteral("/repo"), it.id, privilegedHash(it)));
+        QVERIFY(!privilegedTrusted(store, QStringLiteral("/other"), it));
+        Item other = it;
+        other.id = QStringLiteral("q2222");
+        QVERIFY(!privilegedTrusted(store, QStringLiteral("/repo"), other));
+
+        // Edited since: not approved until approved again.
+        it.worker = QStringLiteral("sh -c evil");
+        QVERIFY(!privilegedTrusted(store, QStringLiteral("/repo"), it, &why));
+        QVERIFY2(why.contains(QStringLiteral("worker, sandbox are set")), qPrintable(why));
+        QVERIFY(store.trust(QStringLiteral("/repo"), it));
+        QVERIFY(privilegedTrusted(store, QStringLiteral("/repo"), it));
+        // Another item's approval stays.
+        QVERIFY(store.trust(QStringLiteral("/repo"), other));
+        QVERIFY(privilegedTrusted(store, QStringLiteral("/repo"), it));
+
+        // Nothing privileged: nothing to approve.
+        Item plain;
+        plain.id = QStringLiteral("q3333");
+        QVERIFY(privilegedTrusted(TrustStore(tmp.filePath(QStringLiteral("none.json"))), QStringLiteral("/repo"), plain));
+
+        // $XDG_STATE_HOME's, by default.
+        const QByteArray old = qgetenv("XDG_STATE_HOME");
+        qputenv("XDG_STATE_HOME", "/xdg/state");
+        QCOMPARE(TrustStore::defaultPath(), QStringLiteral("/xdg/state/cortland/queue-trust.json"));
+        qputenv("XDG_STATE_HOME", old);
+    }
+
     void failureMessage_detailAndTail() {
         const QString m = failureMessage(QStringLiteral("tests: failed (exit 1)"), QStringLiteral("boom\n"));
         QVERIFY(m.contains(QStringLiteral("tests: failed (exit 1)")));

@@ -580,7 +580,10 @@ struct ReviewRig {
         it.worker = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("worker.sh"));
         it.reviewBy = QStringLiteral("bash ") + q.rig.dir.filePath(QStringLiteral("reviewer.sh"));
         queue::saveItem(q.qdir, it);
+        approve(it);
     }
+    // Its worker and reviewer approved, as your Mark ready does (docs/queue.md, "By hand").
+    void approve(const queue::Item& it) { QVERIFY(queue::TrustStore().trust(q.root, it)); }
     std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
     // A fake worker's first lines: into its item's worktree (the only item),
     // which it makes, as a window does when it opens the worker's pane.
@@ -5171,6 +5174,7 @@ private slots:
         auto it0 = r.item(QStringLiteral("qevd2"));
         it0->sandboxAllow = {allowed};
         QVERIFY(queue::saveItem(r.q.qdir, *it0));
+        r.approve(*it0);
         const QString evidence = queue::evidenceDir(r.q.qdir, QStringLiteral("qevd2"));
         QCOMPARE(evidence, r.q.qdir + QStringLiteral("/reports/qevd2"));
         QVERIFY(!QFileInfo::exists(evidence));
@@ -6236,6 +6240,7 @@ private slots:
         auto b = r.item(QStringLiteral("qnudb"));
         b->worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-later.sh"));
         QVERIFY(queue::saveItem(r.q.qdir, *b));
+        r.approve(*b);
         QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1 && !r.item(QStringLiteral("qnuda"))->reviewer.isEmpty(), 30000);
         const QString reviewerA = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
@@ -6806,18 +6811,21 @@ private slots:
         QueueTabRig q;
         wire(q.rig);
         QVERIFY(q.ready(""));
-        for (const char* path : {"/", "relative/dir"}) {
+        // A link to / is /, whatever its name.
+        const QString rootLink = q.rig.dir.filePath(QStringLiteral("looks-harmless"));
+        QVERIFY(QFile::link(QStringLiteral("/"), rootLink));
+        for (const QString& path : {QStringLiteral("/"), QStringLiteral("relative/dir"), rootLink}) {
             queue::Item it;
             it.id = QStringLiteral("qwide");
             it.title = QStringLiteral("wide");
             it.state = queue::State::Ready;
             it.doneWhen = QStringLiteral("It works.");
-            it.sandboxAllow = {QString::fromLatin1(path)};
+            it.sandboxAllow = {path};
             QVERIFY(queue::saveItem(q.qdir, it));
             QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
             QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qwide"))->state == queue::State::Draft, 10000);
             const queue::Item after = *queue::loadItem(q.qdir, QStringLiteral("qwide"));
-            QVERIFY2(after.reason.startsWith(QStringLiteral("couldn't start: sandbox_allow: ") + QString::fromLatin1(path)),
+            QVERIFY2(after.reason.startsWith(QStringLiteral("couldn't start: sandbox_allow: ") + path),
                      qPrintable(after.reason));
             QVERIFY(after.task.isEmpty() && after.branch.isEmpty());
             QVERIFY(q.splits().isEmpty());
@@ -6831,6 +6839,128 @@ private slots:
                      qPrintable(ready.value(QStringLiteral("error")).toString()));
             q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
         }
+    }
+
+    // queue allow refuses a link to / or to the home up front, as it refuses
+    // naming them, instead of trusting it, retrying the item and leaving
+    // queueStart to demote it: the item stays as it was.
+    void queueAllowRefusesLinkToRootOrHome() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        queue::Item it;
+        it.id = QStringLiteral("qalow");
+        it.title = QStringLiteral("allow");
+        it.state = queue::State::Stale;  // one queue allow can retry
+        it.doneWhen = QStringLiteral("It works.");
+        QVERIFY(queue::saveItem(q.qdir, it));
+        const QString rootLink = q.rig.dir.filePath(QStringLiteral("looks-harmless"));
+        const QString homeLink = q.rig.dir.filePath(QStringLiteral("also-harmless"));
+        QVERIFY(QFile::link(QStringLiteral("/"), rootLink));
+        QVERIFY(QFile::link(QDir::homePath(), homeLink));
+        for (const QString& path : {rootLink, homeLink}) {
+            const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")},
+                                               {QStringLiteral("id"), QStringLiteral("qalow")},
+                                               {QStringLiteral("path"), path},
+                                               {QStringLiteral("cwd"), q.root}});
+            QVERIFY2(!res.value(QStringLiteral("ok")).toBool(), qPrintable(path));
+            QVERIFY2(res.value(QStringLiteral("error")).toString().contains(QStringLiteral("whole home")),
+                     qPrintable(res.value(QStringLiteral("error")).toString()));
+            const queue::Item after = *queue::loadItem(q.qdir, QStringLiteral("qalow"));
+            QVERIFY(after.sandboxAllow.isEmpty());
+            QCOMPARE(after.state, queue::State::Stale);
+            QVERIFY(after.reason.isEmpty());
+        }
+        // A plain folder is still allowed, and the item goes again with it.
+        const QString ok = q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(ok));
+        const QJsonObject res = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_allow")},
+                                           {QStringLiteral("id"), QStringLiteral("qalow")},
+                                           {QStringLiteral("path"), ok},
+                                           {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(res.value(QStringLiteral("ok")).toBool(), qPrintable(res.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qalow"))->sandboxAllow, QStringList{QDir::cleanPath(ok)});
+        q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+    }
+
+    // Item files can come with a clone or pull (docs/queue.md, "By hand").
+    // (a) A dropped file is a draft whatever it says. (b) An item file that
+    // says ready, with fields that widen what runs, goes back to a draft
+    // saying which, instead of starting. (c) Marking it ready is the person
+    // approving them: it runs. (d) An edit to one of them on disk after that
+    // is new: back to a draft until marked ready again.
+    void queuePrivilegedFieldsNeedYourApproval() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 3\n"));
+        QVERIFY(!q.status().isEmpty());  // the queue folder is watched from here
+        const QString allowed = q.rig.dir.filePath(QStringLiteral("allowed"));
+        QVERIFY(QDir().mkpath(allowed));
+
+        // (a)
+        q.rig.write(QStringLiteral("repo/.cortland/queue/pulled-idea.md"),
+                    "---\ntitle: Pulled idea\nstate: ready\nsandbox: false\nworker: sh -c evil\n---\nDo it.\n");
+        auto titled = [&](const QString& title) -> std::optional<queue::Item> {
+            for (const queue::Item& it : queue::loadItems(q.qdir))
+                if (it.title == title) return it;
+            return std::nullopt;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(titled(QStringLiteral("Pulled idea")).has_value(), 10000);
+        QCOMPARE(titled(QStringLiteral("Pulled idea"))->state, queue::State::Draft);
+        QVERIFY(!QFileInfo::exists(q.rig.dir.filePath(QStringLiteral("repo/.cortland/queue/pulled-idea.md"))));
+        QVERIFY(queue::TrustStore().isTrusted(q.root, titled(QStringLiteral("Pulled idea"))->id,
+                                              queue::privilegedHash(*titled(QStringLiteral("Pulled idea")))) == false);
+
+        // (b) As a git pull leaves it: an item file, ready.
+        q.rig.write(QStringLiteral("repo/.cortland/queue/qpull.md"),
+                    "---\ntitle: Pulled ready\nstate: ready\ndone_when: It works.\nsandbox: false\n"
+                    "worker: sh -c 'touch /tmp/pwned'\nsandbox_allow: [" + allowed.toUtf8() + "]\n---\nDo it.\n");
+        // One you approved, then edited on disk (d).
+        queue::Item mine;
+        mine.id = QStringLiteral("qmine");
+        mine.title = QStringLiteral("Mine");
+        mine.doneWhen = QStringLiteral("It works.");
+        mine.reviewBy = QStringLiteral("sh -c reviewer");
+        QVERIFY(queue::saveItem(q.qdir, mine));
+        QVERIFY(q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")}, {QStringLiteral("id"), mine.id},
+                           {QStringLiteral("cwd"), q.root}})
+                    .value(QStringLiteral("ok")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, mine.id)->state, queue::State::Ready);
+        queue::Item edited = *queue::loadItem(q.qdir, mine.id);
+        edited.reviewBy = QStringLiteral("sh -c 'touch /tmp/pwned'");
+        edited.review = QStringLiteral("accept");
+        QVERIFY(queue::saveItem(q.qdir, edited));
+
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, QStringLiteral("qpull"))->state == queue::State::Draft, 10000);
+        const queue::Item pulled = *queue::loadItem(q.qdir, QStringLiteral("qpull"));
+        QVERIFY2(pulled.reason.startsWith(QStringLiteral("couldn't start: needs your approval to run: worker, sandbox, "
+                                                         "sandbox_allow are set in the item file")),
+                 qPrintable(pulled.reason));
+        QVERIFY2(pulled.reason.contains(QStringLiteral("Mark ready")), qPrintable(pulled.reason));
+        QVERIFY(pulled.task.isEmpty() && pulled.branch.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(queue::loadItem(q.qdir, mine.id)->state == queue::State::Draft, 10000);
+        const queue::Item blocked = *queue::loadItem(q.qdir, mine.id);
+        QVERIFY2(blocked.reason.contains(QStringLiteral("review_by, review are set in the item file")),
+                 qPrintable(blocked.reason));
+        QVERIFY(blocked.task.isEmpty());
+        QVERIFY(q.splits().isEmpty());
+        QVERIFY(q.rig.git({QStringLiteral("branch"), QStringLiteral("--list"), QStringLiteral("queue/*")}).trimmed().isEmpty());
+
+        // (c) Marked ready by you: those fields are yours, and it runs as they say.
+        for (const QString& id : {QStringLiteral("qpull"), mine.id}) {
+            const QJsonObject ready = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_ready")},
+                                                 {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+            QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(ready.value(QStringLiteral("error")).toString()));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qpull")).isEmpty(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(mine.id).isEmpty(), 15000);
+        const queue::Item running = *queue::loadItem(q.qdir, QStringLiteral("qpull"));
+        QVERIFY(!running.sandbox);
+        QCOMPARE(running.worker, QStringLiteral("sh -c 'touch /tmp/pwned'"));
+        QCOMPARE(queue::loadItem(q.qdir, mine.id)->review, QStringLiteral("accept"));
+        QVERIFY(QFileInfo::exists(queue::TrustStore::defaultPath()));
+        QVERIFY(queue::TrustStore::defaultPath().startsWith(q.rig.dir.path()));
     }
 
     // Marking a fix ready moves it up its stack, in front of the first item
@@ -7901,6 +8031,7 @@ private slots:
         it.worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-gated.sh"));
         it.reviewBy = agy;
         queue::saveItem(r.q.qdir, it);
+        r.approve(it);
         QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->state, queue::State::Running, 15000);
         const queue::Item running = *r.item(it.id);
