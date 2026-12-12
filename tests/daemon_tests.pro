@@ -61,6 +61,7 @@ HEADERS += \
     ../src/worktrees.h \
     ../tools/telemetrycore.h \
     ../tools/daemon/daemonserver.h \
+    ../tools/daemon/daemonqueue_p.h \
     ../tools/daemon/headlessvt.h
 
 SOURCES += \
@@ -116,6 +117,9 @@ SOURCES += \
     ../tools/daemon/daemoncontrol.cpp \
     ../tools/daemon/daemontasks.cpp \
     ../tools/daemon/daemonqueue.cpp \
+    ../tools/daemon/daemonqueue_rpc.cpp \
+    ../tools/daemon/daemonqueue_runner.cpp \
+    ../tools/daemon/daemonqueue_review.cpp \
     ../tools/daemon/daemonchecks.cpp \
     ../tools/daemon/daemonrisk.cpp \
     ../tools/daemon/daemonfs.cpp \
