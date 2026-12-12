@@ -2141,6 +2141,82 @@ private slots:
         QVERIFY(!routeQuestion(running, live).toLead);
     }
 
+    void lead_followsItsConversation() {
+        // Recorded beside lead, on items and stacks.
+        Item it = make(QStringLiteral("qcv01"), State::Blocked);
+        it.lead = QStringLiteral("4bcb760d-26ba-4552-a98f-3d630534f990");
+        it.leadConversation = QStringLiteral("claude:0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90");
+        it.leadWorkspace = QStringLiteral("/home/me/repo.worktrees/x");
+        it.reason = QStringLiteral("Which way?");
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->leadConversation, it.leadConversation);
+        QCOMPARE(back->leadWorkspace, it.leadWorkspace);
+        QCOMPARE(toJson(it)["lead_conversation"].toString(), it.leadConversation);
+        Stack st;
+        st.id = QStringLiteral("scv01");
+        st.title = QStringLiteral("S");
+        st.lead = it.lead;
+        st.leadConversation = it.leadConversation;
+        st.leadWorkspace = it.leadWorkspace;
+        const auto sb = parseStackFile(renderStack(st), st.id);
+        QCOMPARE(sb->leadConversation, st.leadConversation);
+        QCOMPARE(sb->leadWorkspace, st.leadWorkspace);
+
+        // Its pane gone: one pane in its conversation gets it, more or none don't.
+        LeadPane gone;
+        gone.sameConversation = {QStringLiteral("p2")};
+        LeadRoute r = routeQuestion(it, gone);
+        QVERIFY(r.toLead);
+        QCOMPARE(r.movedTo, QStringLiteral("p2"));
+        gone.sameConversation << QStringLiteral("p3");
+        r = routeQuestion(it, gone);
+        QVERIFY(!r.toLead);
+        QCOMPARE(r.why, QStringLiteral("Not asked the lead: its pane is closed, and 2 panes have its conversation"));
+        gone.sameConversation.clear();
+        QCOMPARE(routeQuestion(it, gone).why, QStringLiteral("Not asked the lead: its pane is closed"));
+        // No conversation recorded: nothing follows.
+        it.leadConversation.clear();
+        gone.sameConversation = {QStringLiteral("p2")};
+        QVERIFY(!routeQuestion(it, gone).toLead);
+        // A live lead stays the lead.
+        it.leadConversation = QStringLiteral("claude:x");
+        const LeadPane live{true, true, {QStringLiteral("p2")}};
+        r = routeQuestion(it, live);
+        QVERIFY(r.toLead);
+        QVERIFY(r.movedTo.isEmpty());
+
+        // What Cortland launched a pane with.
+        const QString id = QStringLiteral("0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90");
+        QCOMPARE(launchConversation({"claude", "--resume", id}), QStringLiteral("claude:") + id);
+        QCOMPARE(launchConversation({"/usr/bin/claude", "--permission-mode", "auto", "--resume", id}),
+                 QStringLiteral("claude:") + id);
+        QCOMPARE(launchConversation({"claude", "-r", id}), QStringLiteral("claude:") + id);
+        QCOMPARE(launchConversation({"claude", "--resume=" + id}), QStringLiteral("claude:") + id);
+        QCOMPARE(launchConversation({"claude", "--session-id", id}), QStringLiteral("claude:") + id);
+        QCOMPARE(launchConversation({"codex", "resume", id}), QStringLiteral("codex:") + id);
+        QCOMPARE(launchConversation({"codex", "--model", "o4", "resume", id}), QStringLiteral("codex:") + id);
+        QCOMPARE(launchConversation({"agy", "--conversation", id}), QStringLiteral("agy:") + id);
+        QVERIFY(launchConversation({"claude"}).isEmpty());
+        QVERIFY(launchConversation({"claude", "--resume", id, "--fork-session"}).isEmpty());
+        QVERIFY(launchConversation({"claude", "--resume", "--model"}).isEmpty());
+        QVERIFY(launchConversation({"claude", "--resume", id, "-r", "other"}).isEmpty());
+        QVERIFY(launchConversation({"claude", "attach", id}).isEmpty());
+        QVERIFY(launchConversation({"sh", "-c", "claude --resume " + id}).isEmpty());
+        QVERIFY(launchConversation({"codex", "resume", "--last"}).isEmpty());
+        QVERIFY(launchConversation({}).isEmpty());
+
+        // What the pane's own telemetry says (recording the lead only).
+        QCOMPARE(transcriptConversation("/home/me/.claude/projects/-home-me-repo/" + id + ".jsonl"),
+                 QStringLiteral("claude:") + id);
+        QCOMPARE(transcriptConversation("/home/me/.codex/sessions/2026/12/11/rollout-2026-12-11T10-00-00-" + id + ".jsonl"),
+                 QStringLiteral("codex:") + id);
+        QVERIFY(transcriptConversation("/tmp/" + id + ".jsonl").isEmpty());
+        QVERIFY(transcriptConversation("/home/me/.claude/projects/x/agent-" + id + ".jsonl").isEmpty());
+        QVERIFY(transcriptConversation({}).isEmpty());
+        QCOMPARE(leadMovedText("b38", "536"), QStringLiteral("lead moved from pane b38 to pane 536: same conversation"));
+    }
+
     void lead_timeoutAndBrief() {
         Item it = make(QStringLiteral("qto01"), State::Blocked);
         it.reason = QStringLiteral("Which?");

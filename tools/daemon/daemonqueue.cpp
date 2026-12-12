@@ -1183,9 +1183,12 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         auto plan = queue::parseStackPlan(text, taken, {}, &why);
         if (!plan) return qFail(why);
         if (const QString e = resolveLead(plan->stack.lead); !e.isEmpty()) return qFail(e);
+        queueRecordLeadConversation(plan->stack.lead, plan->stack.leadConversation, plan->stack.leadWorkspace);
         for (int i = 0; i < plan->items.size(); ++i) {
             queue::Item& it = plan->items[i];
             it.lead = plan->stack.lead;
+            it.leadConversation = plan->stack.leadConversation;
+            it.leadWorkspace = plan->stack.leadWorkspace;
             override(it, i);
             it.created = created(i);
             if (const QString e = makeReady(it); !e.isEmpty()) return qFail(QStringLiteral("%1: %2").arg(it.title, e));
@@ -1242,8 +1245,15 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         if (!r.contains(QStringLiteral("title"))) it.title = QStringLiteral("Fix: %1").arg(owner->title);
     }
     // A fix item is its owner's lead's, whoever adds it (its worker, its reviewer).
-    if (owner && it.lead.trimmed().isEmpty()) it.lead = owner->lead;
-    else if (const QString e = resolveLead(it.lead); !e.isEmpty()) return qFail(e);
+    if (owner && it.lead.trimmed().isEmpty()) {
+        it.lead = owner->lead;
+        it.leadConversation = owner->leadConversation;
+        it.leadWorkspace = owner->leadWorkspace;
+    } else if (const QString e = resolveLead(it.lead); !e.isEmpty()) {
+        return qFail(e);
+    } else {
+        queueRecordLeadConversation(it.lead, it.leadConversation, it.leadWorkspace);
+    }
     if (const QString e = makeReady(it); !e.isEmpty()) return qFail(e);
     if (as.dryRun) return qOk({{QStringLiteral("title"), it.title}, {QStringLiteral("phases"), 1}});
     QString error;
@@ -3093,6 +3103,7 @@ void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, co
     queue::LeadPane lp;
     lp.live = s && !s->exited && leadPane != workerPane;
     lp.agent = lp.live && s->runsAgent();
+    if (!lp.live) lp.sameConversation = queueSameConversation(item, workerPane);
     const queue::LeadRoute route = queue::routeQuestion(item, lp);
     if (!route.toLead) {
         if (!route.why.isEmpty()) {
@@ -3108,17 +3119,90 @@ void DaemonServer::queueRouteQuestion(const QString& root, queue::Item& item, co
         queueNeedsYou(root, item, workerPane);
         return;
     }
+    if (!route.movedTo.isEmpty()) queueMoveLead(root, item, route.movedTo, question);
+    const QString askPane = queue::leadOf(item);
     // The lead's turn: no card, no notification; the item says so.
     item.leadAsked = now();
     queue::saveItem(qdir, item);
     QList<QPair<QString, QString>> attrs{{QStringLiteral("queue"), item.id}, {QStringLiteral("kind"), QStringLiteral("question")}};
     if (!item.task.isEmpty()) attrs.prepend({QStringLiteral("task"), item.task});
-    deliverMail(leadPane, agentmail::wrap(senderLabel(workerPane), queue::leadQuestion(item, question), attrs));
+    deliverMail(askPane, agentmail::wrap(senderLabel(workerPane), queue::leadQuestion(item, question), attrs));
     if (m_tasks.contains(item.task))
         logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QStringLiteral("lead"), QStringLiteral("note"),
-                  QStringLiteral("The question went to the stack's lead (pane %1) first.").arg(shortIdOf(leadPane)));
+                  QStringLiteral("The question went to the stack's lead (pane %1) first.").arg(shortIdOf(askPane)));
     if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
     queueChanged(root);
+}
+
+void DaemonServer::queueRecordLeadConversation(const QString& leadPane, QString& conversation,
+                                               QString& workspace) const {
+    // Cortland's own: what it launched the pane with; else what the lead's
+    // own telemetry says its transcript is. The lead is who it says it is
+    // here; another pane takes over only by its launch (queueSameConversation).
+    conversation.clear();
+    workspace.clear();
+    const QString pane = leadPane.trimmed();
+    if (pane.isEmpty() || pane.compare(QLatin1String(queue::kNoLead), Qt::CaseInsensitive) == 0) return;
+    const DaemonSession* s = findSessionByPaneId(pane);
+    if (!s || s->exited) return;
+    QStringList argv;
+    for (const QJsonValue& v : s->meta.value(QStringLiteral("argv")).toArray()) argv << v.toString();
+    conversation = queue::launchConversation(argv);
+    if (conversation.isEmpty()) conversation = queue::transcriptConversation(s->logPath);
+    if (!conversation.isEmpty() && s->isSandboxed()) workspace = s->sandboxRoot();
+}
+
+QStringList DaemonServer::queueSameConversation(const queue::Item& item, const QString& workerPane) const {
+    QStringList out;
+    if (item.leadConversation.isEmpty()) return out;
+    const QString old = queue::leadOf(item);
+    for (const DaemonSession* s : m_sessions) {
+        if (!s || s->exited || !s->runsAgent()) continue;
+        const QString pane = s->paneId();
+        if (pane.isEmpty() || pane == old || pane == workerPane || out.contains(pane)) continue;
+        // A worker's or reviewer's pane (of any task) never leads.
+        if (taskOfWorkerConst(pane)) continue;
+        // A sandboxed lead's conversation stays in its workspace.
+        if (!item.leadWorkspace.isEmpty() && (!s->isSandboxed() || s->sandboxRoot() != item.leadWorkspace)) continue;
+        // Only what Cortland launched the pane with counts, never what the
+        // pane reports about itself.
+        QStringList argv;
+        for (const QJsonValue& v : s->meta.value(QStringLiteral("argv")).toArray()) argv << v.toString();
+        if (queue::launchConversation(argv) == item.leadConversation) out << pane;
+    }
+    return out;
+}
+
+void DaemonServer::queueMoveLead(const QString& root, queue::Item& item, const QString& to, const QString& question) {
+    const QString qdir = queue::queueDir(root);
+    const QString from = queue::leadOf(item);
+    auto rebind = [&](queue::Item& x) {
+        if (queue::leadOf(x) != from) return false;
+        x.lead = to;
+        return true;
+    };
+    rebind(item);
+    queue::saveItem(qdir, item);
+    // The stack and its unfinished items that had the same lead.
+    if (!item.stack.isEmpty()) {
+        if (auto st = queue::loadStack(qdir, item.stack); st && st->lead.trimmed() == from) {
+            st->lead = to;
+            queue::saveStack(qdir, *st);
+        }
+        for (queue::Item& x : queue::loadItems(qdir)) {
+            if (x.id == item.id || x.stack != item.stack) continue;
+            if (x.state == queue::State::Done || x.state == queue::State::Dropped) continue;
+            if (rebind(x)) queue::saveItem(qdir, x);
+        }
+    }
+    const QString text = queue::leadMovedText(shortIdOf(from), shortIdOf(to));
+    appendAnswer(qdir, item.id,
+                 {{QStringLiteral("by"), QStringLiteral("Cortland")}, {QStringLiteral("kind"), QStringLiteral("lead_moved")},
+                  {QStringLiteral("text"), text}, {QStringLiteral("question"), question},
+                  {QStringLiteral("from"), from}, {QStringLiteral("to"), to}});
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QStringLiteral("lead"), QStringLiteral("note"),
+                  text);
 }
 
 void DaemonServer::queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,

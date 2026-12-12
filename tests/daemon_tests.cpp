@@ -614,6 +614,7 @@ struct LeadRig {
     QString leadPane = QUuid::createUuid().toString(QUuid::WithoutBraces);
     QList<QJsonObject> events;  // the window's queue events
     std::vector<std::unique_ptr<DaemonPty>> panes;
+    QByteArray workerCommand;  // [queue]'s worker, when not worker.sh
     QStringList env() const {
         return {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("CTL=") + ctl,
                 QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(q.rig.ctrl),
@@ -622,7 +623,8 @@ struct LeadRig {
     bool ready(const QByteArray& config) {
         if (!QFileInfo(ctl).isExecutable()) return false;
         // [queue]'s worker: an item an agent's pane adds can't name its own.
-        q.worker = "bash " + q.rig.dir.filePath(QStringLiteral("worker.sh")).toUtf8();
+        q.worker = workerCommand.isEmpty() ? "bash " + q.rig.dir.filePath(QStringLiteral("worker.sh")).toUtf8()
+                                           : workerCommand;
         if (!q.ready("review = \"off\"\n" + config)) return false;
         q.window->runCommands = true;
         q.window->commandPanes = true;
@@ -661,18 +663,60 @@ struct LeadRig {
                     "---\ntitle: Phase 2\ndone_when: The worker asks and gets its answer.\n---\nDo phase 2.\n");
         return true;
     }
-    // A pane of the window running `script` (bash), as cortlandd sees it.
-    QString pane(const QString& script, const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces)) {
+    // A pane of the window running `script` (bash), as cortlandd sees it;
+    // `argv`: what Cortland launched it with, as its spawn metadata says
+    // (`claude --resume <id>`), when not the script.
+    QString pane(const QString& script, const QString& id = QUuid::createUuid().toString(QUuid::WithoutBraces),
+                 const QStringList& argv = {}) {
         auto pty = std::make_unique<DaemonPty>();
         pty->setWindowToken(q.win.windowToken());
         // A command pane (argv), as a pane an agent was started in.
-        pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), id}, {QStringLiteral("cwd"), q.root},
-                                          {QStringLiteral("argv"), QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}}});
+        pty->setSpawnMetadata(QJsonObject{
+            {QStringLiteral("paneId"), id}, {QStringLiteral("cwd"), q.root},
+            {QStringLiteral("argv"), argv.isEmpty() ? QJsonArray{QStringLiteral("bash"), QStringLiteral("-c"), script}
+                                                    : QJsonArray::fromStringList(argv)}});
         if (!pty->start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, q.root,
                         env() + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + id}, 80, 24, 0, 0))
             return {};
         panes.push_back(std::move(pty));
         return id;
+    }
+    // An agent's pane launched with `argv`: its input goes to <name>-got,
+    // and it answers a question with the text of <name>-reply once there.
+    QString agentPane(const QStringList& argv, const QString& name) {
+        const QString d = q.rig.dir.path();
+        return pane(QStringLiteral("d=%1; printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; "
+                                   "while IFS= read -r line; do printf '%s\\n' \"$line\" >>$d/%2-got; "
+                                   "case \"$line\" in *'kind=\"question\"'*) "
+                                   "id=$(grep -o 'queue=\"q[a-z0-9]*\"' <<<\"$line\" | head -1 | cut -d'\"' -f2); "
+                                   "( while [ ! -e $d/%2-reply ]; do sleep 0.1; done; "
+                                   "\"$CTL\" queue answer \"$id\" \"$(cat $d/%2-reply)\" >$d/%2.out 2>&1 ) & ;; esac; done")
+                        .arg(d, name),
+                    QUuid::createUuid().toString(QUuid::WithoutBraces), argv);
+    }
+    // A stack of two phases from plan.md, added by a lead pane launched with
+    // `argv` that ends right after adding; {phase 1, phase 2}.
+    QStringList startStackLead(const QStringList& argv) {
+        q.rig.write(QStringLiteral("plan.md"),
+                    "---\ntitle: Follow\nstack: true\ndone_when: The worker asks and gets its answer.\n---\n"
+                    "Why.\n## Phase 1\nDo phase 1.\n## Phase 2\nDo phase 2.\n");
+        q.rig.write(QStringLiteral("lead-die"), "");
+        if (pane(QStringLiteral("exec bash ") + q.rig.dir.filePath(QStringLiteral("lead.sh")), leadPane, argv).isEmpty())
+            return {};
+        QStringList ids{QString(), QString()};
+        QTest::qWaitFor([&] {
+            for (const queue::Item& it : queue::loadItems(q.qdir))
+                ids[it.title == QLatin1String("Phase 2") ? 1 : 0] = it.id;
+            return !ids[0].isEmpty() && !ids[1].isEmpty();
+        }, 10000);
+        // Its pane gone before any question.
+        QTest::qWaitFor([&] { return QFileInfo::exists(q.rig.dir.filePath(QStringLiteral("add.out"))); }, 5000);
+        QTest::qWait(800);
+        return ids;
+    }
+    std::optional<queue::Stack> stack(const QString& id) {
+        const auto it = item(id);
+        return it ? queue::loadStack(q.qdir, it->stack) : std::nullopt;
     }
     // The lead's pane adds plan.md; its item, once it's there.
     QString startLead() {
@@ -6732,6 +6776,160 @@ private slots:
         QVERIFY(!bad.value(QStringLiteral("ok")).toBool());
         QVERIFY2(bad.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("lead: no-such-pane")),
                  qPrintable(bad.value(QStringLiteral("error")).toString()));
+    }
+
+    // The lead follows its conversation into a new pane (docs/queue.md, "The
+    // lead"): the lead's pane, launched with `claude --resume <id>`, adds a
+    // stack and closes; a new pane (another pane id) launched into the same
+    // conversation, with a flag before --resume as the shim adds one, gets
+    // the worker's question. `lead:` moves to it on the stack and its
+    // unfinished phases, logged in the task file and the answers, and it
+    // answers as the lead.
+    void queueLeadFollowsItsConversation() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QStringList ids = r.startStackLead({QStringLiteral("claude"), QStringLiteral("--resume"), conv});
+        QVERIFY2(ids.size() == 2 && !ids[0].isEmpty() && !ids[1].isEmpty(), r.q.rig.read(QStringLiteral("add.out")).constData());
+        QCOMPARE(r.item(ids[0])->lead, r.leadPane);
+        QCOMPARE(r.item(ids[0])->leadConversation, QStringLiteral("claude:") + conv);
+        QCOMPARE(r.item(ids[1])->leadConversation, QStringLiteral("claude:") + conv);
+        QCOMPARE(r.stack(ids[0])->leadConversation, QStringLiteral("claude:") + conv);
+        QVERIFY(r.item(ids[0])->leadWorkspace.isEmpty());
+
+        const QString moved = r.agentPane({QStringLiteral("claude"), QStringLiteral("--permission-mode"),
+                                           QStringLiteral("auto"), QStringLiteral("--resume"), conv},
+                                          QStringLiteral("moved"));
+        QVERIFY(!moved.isEmpty());
+        QTest::qWait(300);
+        QVERIFY(r.run(ids[0]));
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("moved-got")).contains("kind=\"question\""),
+                                  r.q.rig.read(QStringLiteral("moved-got")).constData(), 20000);
+        QVERIFY(r.q.rig.read(QStringLiteral("moved-got")).contains("merge phase 1 from the card?"));
+        QVERIFY(!r.needsYou(ids[0]));
+        QVERIFY(!r.item(ids[0])->leadAsked.isEmpty());
+        // lead: is the new pane's, on the item, its stack and the phase after it.
+        QCOMPARE(r.item(ids[0])->lead, moved);
+        QCOMPARE(r.item(ids[1])->lead, moved);
+        QCOMPARE(r.stack(ids[0])->lead, moved);
+        QCOMPARE(r.item(ids[1])->leadConversation, QStringLiteral("claude:") + conv);
+        const QJsonArray answers = r.show(ids[0]).value(QStringLiteral("answers")).toArray();
+        QCOMPARE(answers.size(), 1);
+        const QJsonObject note = answers.first().toObject();
+        QCOMPARE(note.value(QStringLiteral("kind")).toString(), QStringLiteral("lead_moved"));
+        QCOMPARE(note.value(QStringLiteral("from")).toString(), r.leadPane);
+        QCOMPARE(note.value(QStringLiteral("to")).toString(), moved);
+        QVERIFY2(note.value(QStringLiteral("text")).toString().startsWith(QStringLiteral("lead moved from pane ")) &&
+                     note.value(QStringLiteral("text")).toString().endsWith(QStringLiteral(": same conversation")),
+                 qPrintable(note.value(QStringLiteral("text")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(ids[0]).contains(note.value(QStringLiteral("text")).toString()), 5000);
+
+        // It answers as the lead, from its own pane.
+        r.q.rig.write(QStringLiteral("moved-reply"), "No: the queue never merges.");
+        QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("the queue never merges"),
+                                  r.q.rig.read(QStringLiteral("moved.out")).constData(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(ids[0])->state, queue::State::Running, 5000);
+    }
+
+    // A new pane in another conversation doesn't get the question: it's
+    // yours, as when the lead's pane closes.
+    void queueLeadOtherConversationMeansYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QStringList ids = r.startStackLead({QStringLiteral("claude"), QStringLiteral("--resume"), conv});
+        QVERIFY(ids.size() == 2 && !ids[0].isEmpty());
+        const QString other = r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"),
+                                           QUuid::createUuid().toString(QUuid::WithoutBraces)},
+                                          QStringLiteral("other"));
+        QVERIFY(!other.isEmpty());
+        QTest::qWait(300);
+        QVERIFY(r.run(ids[0]));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(ids[0], QStringLiteral("question")), 20000);
+        QCOMPARE(r.item(ids[0])->leadNote, QStringLiteral("Not asked the lead: its pane is closed"));
+        QCOMPARE(r.item(ids[0])->lead, r.leadPane);
+        QCOMPARE(r.item(ids[1])->lead, r.leadPane);
+        QCOMPARE(r.stack(ids[0])->lead, r.leadPane);
+        QVERIFY(!r.q.rig.read(QStringLiteral("other-got")).contains("kind=\"question\""));
+    }
+
+    // Only what Cortland launched a pane with counts. The worker's own pane,
+    // launched into the lead's conversation, never takes over; nor does a
+    // pane whose own telemetry says its transcript is the conversation's.
+    // (The lead itself, started as a bare `claude`, is recorded from its own
+    // telemetry: it is the lead already.)
+    void queueLeadNeedsCortlandsEvidence() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        // A `claude` that is worker.sh: the worker's pane runs `claude --resume <conv>`.
+        const QString fake = r.q.rig.dir.filePath(QStringLiteral("claude"));
+        r.workerCommand = fake.toUtf8() + " --resume " + conv.toUtf8();
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("claude"), "#!/bin/bash\nexec bash \"$(dirname \"$0\")/worker.sh\" \"$@\"\n");
+        QFile::setPermissions(fake, QFile::permissions(fake) | QFileDevice::ExeUser);
+        // The lead: a bare `claude`, its transcript reported before it adds.
+        r.q.rig.write(QStringLiteral("lead.sh"),
+                      "d=$(dirname \"$0\")\nprintf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                      "while [ ! -e \"$d/go-add\" ]; do sleep 0.1; done\n"
+                      "\"$CTL\" queue add --file \"$d/plan.md\" >\"$d/add.out\" 2>&1\n");
+        r.q.rig.write(QStringLiteral("plan.md"),
+                      "---\ntitle: Phase 2\ndone_when: The worker asks and gets its answer.\n---\nDo phase 2.\n");
+        QVERIFY(!r.pane(QStringLiteral("exec bash ") + r.q.rig.dir.filePath(QStringLiteral("lead.sh")), r.leadPane,
+                        {QStringLiteral("claude")})
+                     .isEmpty());
+        const QString transcript = QDir::homePath() + QStringLiteral("/.claude/projects/-repo/") + conv + QStringLiteral(".jsonl");
+        auto report = [&](const QString& pane) {
+            return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("reset_telemetry")},
+                                {QStringLiteral("pane_id"), pane}, {QStringLiteral("log_path"), transcript}});
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(report(r.leadPane).value(QStringLiteral("ok")).toBool(), 5000);
+        r.q.rig.write(QStringLiteral("go-add"), "");
+        QString id;
+        QTRY_VERIFY_WITH_TIMEOUT(!(id = queue::loadItems(r.q.qdir).value(0).id).isEmpty(), 10000);
+        QCOMPARE(r.item(id)->leadConversation, QStringLiteral("claude:") + conv);
+        QTest::qWait(800);  // its pane is gone
+
+        // A pane that only says it has the conversation.
+        const QString says = r.agentPane({QStringLiteral("claude")}, QStringLiteral("says"));
+        QVERIFY(!says.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(report(says).value(QStringLiteral("ok")).toBool(), 5000);
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        QCOMPARE(r.item(id)->leadNote, QStringLiteral("Not asked the lead: its pane is closed"));
+        QCOMPARE(r.item(id)->lead, r.leadPane);
+        QVERIFY(!r.q.rig.read(QStringLiteral("says-got")).contains("kind=\"question\""));
+        // The worker did run in the conversation (so it was a candidate but for being the worker).
+        QVERIFY(QFile::exists(r.q.rig.dir.filePath(QStringLiteral("worker-answer.out"))));
+    }
+
+    // Two panes in the lead's conversation: Cortland can't tell which one
+    // leads, so the question is yours.
+    void queueLeadTwoPanesSameConversationMeansYou() {
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QStringList ids = r.startStackLead({QStringLiteral("claude"), QStringLiteral("--resume"), conv});
+        QVERIFY(ids.size() == 2 && !ids[0].isEmpty());
+        const QString one = r.agentPane({QStringLiteral("claude"), QStringLiteral("--resume"), conv}, QStringLiteral("one"));
+        const QString two = r.agentPane({QStringLiteral("claude"), QStringLiteral("-r"), conv}, QStringLiteral("two"));
+        QVERIFY(!one.isEmpty() && !two.isEmpty());
+        QTest::qWait(300);
+        QVERIFY(r.run(ids[0]));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(ids[0], QStringLiteral("question")), 20000);
+        QCOMPARE(r.item(ids[0])->leadNote,
+                 QStringLiteral("Not asked the lead: its pane is closed, and 2 panes have its conversation"));
+        QCOMPARE(r.item(ids[0])->lead, r.leadPane);
+        QCOMPARE(r.stack(ids[0])->lead, r.leadPane);
+        QVERIFY(!r.q.rig.read(QStringLiteral("one-got")).contains("kind=\"question\""));
+        QVERIFY(!r.q.rig.read(QStringLiteral("two-got")).contains("kind=\"question\""));
     }
 
     // Prompts and sandbox denials never go to the lead, live as it is.

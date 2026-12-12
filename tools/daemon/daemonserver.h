@@ -608,6 +608,12 @@ private:
                           const QString& root, queue::Item item);
     // The item's worker's pane, if it's open.
     QString queueWorkerPane(const queue::Item& item) const;
+    // The lead's agent conversation (docs/queue.md, "The lead"): recorded from
+    // the lead's pane when it's recorded, and the live panes Cortland itself
+    // launched into it, which the question follows when the lead's pane is gone.
+    void queueRecordLeadConversation(const QString& leadPane, QString& conversation, QString& workspace) const;
+    QStringList queueSameConversation(const queue::Item& item, const QString& workerPane) const;
+    void queueMoveLead(const QString& root, queue::Item& item, const QString& to, const QString& question);
     QHash<QString, QueueRunner> m_queues;
     const qint64 m_queueSinceMs = QDateTime::currentMSecsSinceEpoch();  // when this cortlandd started
 

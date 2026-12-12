@@ -675,6 +675,30 @@ questions; the reviewer checks the work.
   you add (no agent in the pane, or a file dropped in the folder) have no
   lead. A fix item has its owner's lead, whoever adds it (its worker, its
   reviewer). From a sandboxed pane, `lead:` may only name that pane or none.
+- **Its conversation:** beside `lead`, Cortland records the lead's agent
+  conversation, `lead_conversation: claude:<session id>` (`codex:<id>`,
+  `agy:<id>`), on the stack file and each item (a fix item copies its
+  owner's), and for a sandboxed lead its workspace (`lead_workspace`, its
+  sandbox root). It comes from what Cortland launched the lead's pane with
+  (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`,
+  as Session Recall's Resume starts them), else from the transcript the
+  lead's own telemetry reports (Claude's `~/.claude/projects/…/<id>.jsonl`,
+  Codex's rollout file), so a lead started as a bare `claude` has one too.
+  A plan's own `lead_conversation:` is ignored. Unknown (no telemetry yet,
+  agy started bare): none is recorded, and nothing follows.
+- **It follows its conversation:** when a question comes and the lead's
+  pane is closed, Cortland looks for another live pane running an agent it
+  launched into that conversation, by the pane's launch argv only (a flag
+  before `--resume`, as the approval shim adds, is fine). What a pane
+  reports about itself (its telemetry, its hooks) never counts; a worker's
+  or reviewer's pane of any task never matches; and a sandboxed lead's
+  conversation matches only a pane sandboxed in the same workspace. With
+  exactly one such pane, `lead:` moves to it on the stack and its unfinished
+  items, "lead moved from pane <old> to pane <new>: same conversation" goes
+  in the task file and the answers (`kind: lead_moved`, with `from` and
+  `to`), and the question goes to it as usual. So a lead whose agent comes
+  back in a new pane (Cortland restarted, its session resumed) keeps
+  leading.
 - **What goes to it:** a worker's question (`cortland-ctl ask`), when the
   item has a lead whose pane is open and runs an agent. It's typed into the
   lead's pane as `<cortland from="<worker>" task=… queue="<id>" kind="question">`
@@ -693,8 +717,10 @@ questions; the reviewer checks the work.
     Needs you card and notification, as before), with "The lead escalated:
     <why>" above it.
 - **Falls back to you** with the reason above the question when the lead's
-  pane is closed or runs no agent ("Not asked the lead: its pane is
-  closed"), when its pane closes before it answers, or when it doesn't answer
+  pane is closed and no other pane has its conversation, or runs no agent
+  ("Not asked the lead: its pane is closed"), when more than one pane has
+  its conversation ("Not asked the lead: its pane is closed, and 2 panes
+  have its conversation": Cortland can't tell which leads), when its pane closes before it answers, or when it doesn't answer
   within `[queue] lead_timeout` (default `10m`: "The lead didn't answer within
   10m"). Once it's yours the lead can't answer it any more.
 - **Logged and shown:** every answer, escalation and fallback goes in the
@@ -706,7 +732,7 @@ questions; the reviewer checks the work.
   (`queue_overrule`, or `cortland-ctl queue overrule <id> "<correction>"`),
   logged in both too. Only while the item is running or blocked (the worker
   is on the answer): in review its report is in, so Send back carries a
-  correction, and the drawer hides Overrule. The item keeps `lead`, and while it's blocked
+  correction, and the drawer hides Overrule. The item keeps `lead` and `lead_conversation`, and while it's blocked
   `lead_asked` (when the lead was asked) and `lead_note` (why it's yours).
 
 ## cortland-ctl
