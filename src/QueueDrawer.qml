@@ -72,6 +72,9 @@ Rectangle {
     // The answer box holds the draft (put there, maybe edited since): Send
     // records it as drafted by the agent.
     property bool answerFromDraft: false
+    // …and the draft in now is that kind (an answer, not a --yours reply
+    // to Ask again): only then the label and Send say who drafted it.
+    readonly property bool draftInBox: answerFromDraft && draftIn && !!draft.text
     // The draft goes into the box once, and only into an empty box: what you
     // typed meanwhile stays (Use the draft swaps it in).
     property string draftFilledFor: ""
@@ -494,12 +497,12 @@ Rectangle {
                         objectName: "queueAnswerLabel"
                         visible: drawer.blockedKind !== "prompt"
                         text: drawer.blockedKind === "limit" ? qsTr("Once the limit resets, tell it to go on")
-                              : drawer.answerFromDraft && drawer.draftIn
+                              : drawer.draftInBox
                                 ? qsTr("Drafted by %1: edit it, then send").arg(drawer.draftByName(drawer.draft.by))
                                 : qsTr("Your answer")
-                        color: drawer.answerFromDraft && drawer.draftIn ? drawer.v.cBlocked : drawer.v.cSub
+                        color: drawer.draftInBox ? drawer.v.cBlocked : drawer.v.cSub
                         font.pixelSize: drawer.v.px(12)
-                        font.weight: drawer.answerFromDraft && drawer.draftIn ? Font.DemiBold : Font.Normal
+                        font.weight: drawer.draftInBox ? Font.DemiBold : Font.Normal
                     }
                     ThemedTextArea {
                         id: answer
@@ -573,7 +576,7 @@ Rectangle {
                                 if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
                                 const id = drawer.it.id
                                 // With the draft in the box: logged as drafted by its agent.
-                                const drafted = drawer.answerFromDraft && drawer.draftIn ? id : ""
+                                const drafted = drawer.draftInBox ? id : ""
                                 drawer.v.qmMessage(drawer.it.pane, text, () => {
                                     if (drawer.v.selected === id) { answer.text = ""; drawer.answerFromDraft = false }
                                 }, drafted)

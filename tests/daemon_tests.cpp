@@ -6872,8 +6872,9 @@ private slots:
         QCOMPARE(asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("asked")).toString(), QStringLiteral("lead"));
         QCOMPARE(asked.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toString(), r.leadPane);
         QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead-got")).contains("kind=\"draft\""), 5000);
-        QVERIFY(r.q.rig.read(QStringLiteral("lead-got")).contains("cortland-ctl queue draft " + id.toUtf8()));
-        QVERIFY(r.q.rig.read(QStringLiteral("lead-got")).contains("merge phase 1 from the card?"));
+        // The mail is typed line by line: its later lines land after the first.
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead-got")).contains("cortland-ctl queue draft " + id.toUtf8()), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead-got")).contains("merge phase 1 from the card?"), 5000);
         QJsonObject draft = r.show(id).value(QStringLiteral("draft")).toObject();
         QCOMPARE(draft.value(QStringLiteral("state")).toString(), QStringLiteral("asking"));
         QCOMPARE(draft.value(QStringLiteral("by")).toString(), QStringLiteral("lead"));
@@ -6988,7 +6989,8 @@ private slots:
                  qPrintable(QJsonDocument(split).toJson()));
         QCOMPARE(split.value(QStringLiteral("command")).toArray().at(1).toString(),
                  r.q.rig.dir.filePath(QStringLiteral("worker.sh")));
-        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(r.q.rig.dir.filePath(QStringLiteral("drafter-brief.md"))), 10000);
+        // Copied whole once it ends with how to reply.
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("drafter-brief.md")).contains("Your pane closes"), 10000);
         const QByteArray brief = r.q.rig.read(QStringLiteral("drafter-brief.md"));
         QVERIFY2(brief.contains("Do phase 2.") && brief.contains("merge phase 1 from the card?") &&
                      brief.contains("cortland-ctl queue draft " + id.toUtf8()) && brief.contains("Change nothing"),
