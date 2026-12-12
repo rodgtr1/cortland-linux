@@ -331,6 +331,12 @@ The card comes with one desktop notification, "Queue: stack <title> is
 ready for a PR" (with `[notifications] needs_input` on). Loose items (no
 stack) have no such card: their own review is the whole review.
 
+Every queue change, and each of these needs-you notices, also goes out on
+the public events stream (`cortland-ctl events --type queue`, and
+cortland-api's `GET /v1/events?type=queue`) as `{type: "queue", root, repo,
+needs?, at}`, so a phone or a script can refresh or notify without a
+window (protocol.md §4.3).
+
 ## When a phase surfaces a bug
 
 The rule: **fix in place while nothing is built on top yet. Once something

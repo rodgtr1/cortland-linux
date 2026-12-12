@@ -1609,6 +1609,14 @@ void DaemonServer::queueChanged(const QString& root, const QJsonArray& renamed, 
     if (!renamed.isEmpty()) ev[QStringLiteral("renamed")] = renamed;
     if (!needs.isEmpty()) ev[QStringLiteral("needs")] = needs;
     pushStateEvent(ev);
+    // The public events stream (§4.3): live only, never in a backlog.
+    if (m_subscribers.isEmpty()) return;
+    QJsonObject pub{{QStringLiteral("type"), QStringLiteral("queue")},
+                    {QStringLiteral("root"), root},
+                    {QStringLiteral("repo"), QFileInfo(root).fileName()}};
+    if (!needs.isEmpty()) pub[QStringLiteral("needs")] = needs;
+    pub[QStringLiteral("at")] = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+    broadcastIpcEvent(pub);
 }
 
 void DaemonServer::queueNeedsYou(const QString& root, const queue::Item& item, const QString& paneId,

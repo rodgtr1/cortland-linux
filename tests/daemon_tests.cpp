@@ -430,6 +430,51 @@ struct AgyHome {
     AgyHome& operator=(const AgyHome&) = delete;
 };
 
+// A follower of the public `events` stream (protocol §4) on a control
+// socket, like cortland-api: lines() reads what has arrived so far.
+struct EventsFollower {
+    int fd = -1;
+    QByteArray buf;
+    QList<QJsonObject> seen;
+    bool follow(const QString& sockPath, const QJsonObject& request) {
+        fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const QByteArray enc = QFile::encodeName(sockPath);
+        if (enc.size() >= qsizetype(sizeof(addr.sun_path))) return false;
+        std::memcpy(addr.sun_path, enc.constData(), size_t(enc.size()));
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) return false;
+        const QByteArray line = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
+        return cortlandd::writeAllFd(fd, line.constData(), line.size(), 1000);
+    }
+    const QList<QJsonObject>& lines() {
+        for (;;) {
+            pollfd p{fd, POLLIN, 0};
+            if (fd < 0 || ::poll(&p, 1, 0) <= 0) break;
+            char tmp[4096];
+            const ssize_t n = ::read(fd, tmp, sizeof(tmp));
+            if (n <= 0) break;
+            buf.append(tmp, n);
+        }
+        qsizetype nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+            seen << QJsonDocument::fromJson(buf.left(nl)).object();
+            buf.remove(0, nl + 1);
+        }
+        return seen;
+    }
+    QList<QJsonObject> ofType(const QString& type) {
+        QList<QJsonObject> out;
+        for (const QJsonObject& e : lines())
+            if (e.value(QStringLiteral("type")).toString() == type) out << e;
+        return out;
+    }
+    ~EventsFollower() {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
 // A queue rig: [queue] on, a window that opens panes, and items.
 // The test sets rig.ipc (wire) before ready().
 struct QueueTabRig {
@@ -4503,6 +4548,72 @@ private slots:
         rig.ipc = [&rig](const QJsonObject& r) { return sendIpcSync(rig.ctrl, r, 15000); };
     }
 
+    // pane_list from cortlandd (protocol §13.3): a lead of an open task
+    // carries `leads`, its worker `task`, `worker`, `role`, `task_status`;
+    // a done task's lead carries nothing.
+    void paneListShowsTaskLeadsAndWorkers() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        QVERIFY(rig.listen());
+        DaemonControlClient win;
+        QVERIFY2(win.attach(rig.sock, rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        auto detach = qScopeGuard([&] { win.detach(); });
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+
+        const QString leadPane = QStringLiteral("5eadbeef-0000-4000-8000-000000000001");
+        const QString workerPane = QStringLiteral("5eadbeef-0000-4000-8000-000000000002");
+        const QString donePane = QStringLiteral("5eadbeef-0000-4000-8000-000000000003");
+        std::vector<std::unique_ptr<DaemonPty>> ptys;
+        for (const QString& pane : {leadPane, workerPane, donePane}) {
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setWindowToken(win.windowToken());
+            pty->setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), pane}, {QStringLiteral("cwd"), rig.repo}});
+            QVERIFY2(pty->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("exec sleep 120")},
+                                rig.repo, {}, 80, 24, 0, 0),
+                     qPrintable(pty->lastError()));
+            ptys.push_back(std::move(pty));
+        }
+
+        taskboard::Task open;
+        open.id = QStringLiteral("tlead");
+        open.leadPane = leadPane;
+        open.file = rig.dir.filePath(QStringLiteral("tlead.md"));
+        open.created = QDateTime::currentDateTimeUtc();
+        taskboard::Worker w;
+        w.id = QStringLiteral("tlead.1");
+        w.role = QStringLiteral("builder");
+        w.paneId = workerPane;
+        w.status = QStringLiteral("working");
+        open.workers << w;
+        taskboard::Task done;
+        done.id = QStringLiteral("tdone");
+        done.leadPane = donePane;
+        done.file = rig.dir.filePath(QStringLiteral("tdone.md"));
+        done.created = open.created;
+        done.done = true;
+        QMetaObject::invokeMethod(rig.daemon->server, [&] {
+            rig.daemon->server->insertTaskForTest(open);
+            rig.daemon->server->insertTaskForTest(done);
+        }, Qt::BlockingQueuedConnection);
+
+        QHash<QString, QJsonObject> byPane;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            byPane.clear();
+            const QJsonObject r = rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}});
+            for (const QJsonValue& v : r.value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray())
+                byPane.insert(v.toObject().value(QStringLiteral("pane_id")).toString(), v.toObject());
+            return byPane.contains(leadPane) && byPane.contains(workerPane) && byPane.contains(donePane);
+        }()), 5000);
+        QCOMPARE(byPane[leadPane].value(QStringLiteral("leads")).toString(), QStringLiteral("tlead"));
+        QVERIFY(!byPane[leadPane].contains(QStringLiteral("worker")));
+        QCOMPARE(byPane[workerPane].value(QStringLiteral("task")).toString(), QStringLiteral("tlead"));
+        QCOMPARE(byPane[workerPane].value(QStringLiteral("worker")).toString(), QStringLiteral("tlead.1"));
+        QCOMPARE(byPane[workerPane].value(QStringLiteral("role")).toString(), QStringLiteral("builder"));
+        QCOMPARE(byPane[workerPane].value(QStringLiteral("task_status")).toString(), QStringLiteral("working"));
+        QVERIFY(!byPane[workerPane].contains(QStringLiteral("leads")));
+        QVERIFY(!byPane[donePane].contains(QStringLiteral("leads")));
+    }
+
     // Accepting a queue item closes its worker's pane, and its tab when it's
     // the tab's last (the queue's shell was closed): cortlandd asks the window
     // with close_tab, which a window otherwise refuses for a last pane. And
@@ -5084,8 +5195,33 @@ private slots:
         QVERIFY(readyOf().isEmpty());
         QVERIFY(!ipc("queue_stack_dismiss", st.id).value(QStringLiteral("ok")).toBool());
 
+        // The phone's view: the public events stream, filtered to the queue.
+        EventsFollower phone;
+        QVERIFY(phone.follow(q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("events")},
+                                          {QStringLiteral("type"), QStringLiteral("queue")}}));
+        QTRY_VERIFY_WITH_TIMEOUT((ipc("queue_stop", QString()), !phone.lines().isEmpty()), 5000);
         QVERIFY(ipc("queue_accept", QStringLiteral("qsrab")).value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
+        auto publicReady = [&] {
+            for (const QJsonObject& e : phone.lines())
+                if (e.value(QStringLiteral("needs")).toObject().value(QStringLiteral("kind")).toString() ==
+                    QLatin1String("stack_ready"))
+                    return e;
+            return QJsonObject();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(!publicReady().isEmpty(), 5000);
+        {
+            const QJsonObject e = publicReady();
+            QCOMPARE(e.value(QStringLiteral("type")).toString(), QStringLiteral("queue"));
+            QCOMPARE(e.value(QStringLiteral("root")).toString(), q.root);
+            QCOMPARE(e.value(QStringLiteral("repo")).toString(), QFileInfo(q.root).fileName());
+            QVERIFY(!e.value(QStringLiteral("at")).toString().isEmpty());
+            QVERIFY(!e.contains(QStringLiteral("renamed")));
+            // The same needs object the window hears.
+            QCOMPARE(e.value(QStringLiteral("needs")).toObject(), ready[0]);
+        }
+        for (const QJsonObject& e : phone.lines())
+            QCOMPARE(e.value(QStringLiteral("type")).toString(), QStringLiteral("queue"));
         QCOMPARE(ready[0].value(QStringLiteral("stack")).toString(), st.id);
         QCOMPARE(ready[0].value(QStringLiteral("title")).toString(), QStringLiteral("Parser"));
         QCOMPARE(ready[0].value(QStringLiteral("branch")).toString(), QStringLiteral("queue/qsrab-b"));
@@ -5192,6 +5328,49 @@ private slots:
         q.rig.daemon.reset();
         QVERIFY(q.rig.listen());
         QVERIFY(readyOf().value(QStringLiteral("dismissed")).toBool());
+    }
+
+    // Queue changes reach the public events stream (protocol §4.3) as
+    // {type:"queue", root, repo, at}, live only: never in a backlog, and a
+    // type filter keeps them from other followers.
+    void queueChangesReachTheEventsStream() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        auto stop = [&] {
+            return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_stop")}, {QStringLiteral("cwd"), q.root}});
+        };
+        QVERIFY(stop().value(QStringLiteral("ok")).toBool());  // the queue exists before anyone follows
+
+        EventsFollower all, queued, agents;
+        QVERIFY(all.follow(q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("events")},
+                                        {QStringLiteral("backlog"), true}}));
+        QVERIFY(queued.follow(q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("events")},
+                                           {QStringLiteral("type"), QStringLiteral("queue")},
+                                           {QStringLiteral("backlog"), true}}));
+        QVERIFY(agents.follow(q.rig.ctrl, {{QStringLiteral("action"), QStringLiteral("events")},
+                                           {QStringLiteral("type"), QStringLiteral("agent_state")}}));
+        // Nothing queued in a backlog.
+        QTest::qWait(300);
+        QVERIFY(queued.lines().isEmpty());
+        QVERIFY(all.ofType(QStringLiteral("queue")).isEmpty());
+
+        int stops = 0;
+        QTRY_VERIFY_WITH_TIMEOUT((++stops, stop(), !queued.lines().isEmpty() &&
+                                                       !all.ofType(QStringLiteral("queue")).isEmpty()),
+                                 5000);
+        QVERIFY(queued.lines().size() <= stops);
+        for (const QJsonObject& e : queued.lines()) {
+            QCOMPARE(e.value(QStringLiteral("type")).toString(), QStringLiteral("queue"));
+            QCOMPARE(e.value(QStringLiteral("root")).toString(), q.root);
+            QCOMPARE(e.value(QStringLiteral("repo")).toString(), QFileInfo(q.root).fileName());
+            QVERIFY(QDateTime::fromString(e.value(QStringLiteral("at")).toString(), Qt::ISODate).isValid());
+            QVERIFY(!e.contains(QStringLiteral("needs")));  // only when something needs you
+            QVERIFY(!e.contains(QStringLiteral("renamed")));
+            QVERIFY(!e.contains(QStringLiteral("kind")));
+        }
+        QTest::qWait(200);
+        QVERIFY(agents.ofType(QStringLiteral("queue")).isEmpty());
     }
 
     // review: send_back sends the feedback itself, the worker's next report

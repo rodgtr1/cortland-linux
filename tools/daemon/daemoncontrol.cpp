@@ -1142,7 +1142,14 @@ QJsonObject DaemonServer::sessionPaneInfo(const DaemonSession* s) const {
     if (const taskboard::Task* t = taskOfWorkerConst(pid, &w); t && w) {
         info[QStringLiteral("worker")] = w->id;
         info[QStringLiteral("task")] = t->id;
+        if (!w->role.isEmpty()) info[QStringLiteral("role")] = w->role;
+        info[QStringLiteral("task_status")] = w->status;
     }
+    // A lead of an open task (§13.3); the newest when it leads several.
+    const taskboard::Task* led = nullptr;
+    for (const taskboard::Task& t : m_tasks)
+        if (!t.done && t.leadPane == pid && (!led || t.created > led->created)) led = &t;
+    if (led) info[QStringLiteral("leads")] = led->id;
     return info;
 }
 

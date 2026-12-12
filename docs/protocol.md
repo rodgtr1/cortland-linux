@@ -973,6 +973,7 @@ omitted.
 | `type` | string | all |
 | `at` | string | all. ISO 8601 in UTC with milliseconds, e.g. `2026-11-24T15:04:05.123Z` (`ISO8601DateFormatter` with `.withInternetDateTime, .withFractionalSeconds`). |
 | `pane_id` | string | `agent_state`, `command`, `telemetry` |
+| `root`, `repo`, `needs` | string, string, object | `queue` (Linux addition, §4.3) |
 | `tab_id` | string | `agent_state`, `command`, and `telemetry` (omitted if the pane isn't in a tab) |
 | `state` | string | `agent_state` |
 | `command` | string | `command` (omitted if no record exists) |
@@ -997,6 +998,7 @@ omitted.
 | `command` | A shell command finishes (OSC 133 `D`). | `pane_id`, `tab_id`, `command`, `exit_code`, `duration`, `at` | Emitted only when there are subscribers. `command` comes from the pane's newest command record (§11, item 6). |
 | `diff` | A `show_diff` approval moves to a new stage. | `path`, `decision` (`pending`, `accepted`, `rejected`, or `withdrawn`), `at` (Linux also adds `id` when parked and `approval_pane_id` when scoped; §13.4) | No `pane_id`. Emitted only when there are subscribers. Files opened with `old`/`new` both empty emit nothing. |
 | `telemetry` | `report_telemetry` or `reset_telemetry` arrives. | `pane_id`, `tab_id`, `model`, `input_tokens` (= `inputTokens + cacheCreation5mTokens + cacheCreation1hTokens + cacheReadTokens`), `output_tokens`, `cost_usd`, `turns` (= `userPrompts`), `at` | Emitted only when there are subscribers. |
+| `queue` | Linux addition (`cortlandd`, §13.9): a repository's queue changed, at the same moments attached windows get the `queue` state event. | `root` (the repository root, absolute), `repo` (its folder name), `needs` (only when an item or stack just came to need you: the same object as the state event's `needs`, §13.9), `at` (seconds, `Z`) | No `pane_id`, so a pane-filtered subscriber never gets it. Emitted only when there are subscribers; never in the backlog. The state event's `renamed` isn't included. cortland-api forwards it on `GET /v1/events` unchanged (`?type=queue` filters to it). |
 
 Examples:
 
@@ -1006,6 +1008,8 @@ Examples:
 {"type":"command","pane_id":"0b6f3c1e-…","tab_id":"7d2e4f60-…","command":"swift build","exit_code":0,"duration":4.9,"at":"…"}
 {"type":"diff","path":"/home/u/proj/a.txt","decision":"pending","at":"…"}
 {"type":"telemetry","pane_id":"…","tab_id":"…","model":"claude-opus-4-8","input_tokens":54200,"output_tokens":800,"cost_usd":0.0485,"turns":2,"at":"…"}
+{"type":"queue","root":"/home/u/src/app","repo":"app","at":"2026-12-11T20:41:07Z"}
+{"type":"queue","root":"/home/u/src/app","repo":"app","needs":{"id":"q1a2b","title":"Parser","state":"blocked","kind":"question","reason":"Which file holds the grammar?","repo":"app","pane":"0b6f3c1e-…"},"at":"…"}
 ```
 
 ---
@@ -1755,7 +1759,7 @@ telemetry, and the edit gate working without changes:
 - [ ] `pane_read`: `visible` is the bottom 12 rows; `recent` uses the `generation:total` cursor and `truncated`; `format:"json"` returns command records (§10).
 - [ ] `wait_agent_status` (targets are `idle`/`working`/`ready`/`done`; resolve right away if already there) and `wait_output` (resolve right away if already present). A timeout gives `ok:true, matched:false`; a closed pane gives `ok:false "Pane closed while waiting"`. `timeout_ms` defaults to 30000 within `1…3600000`.
 - [ ] `new_tab` (drop an invalid `cwd` silently; tab cap of 20).
-- [ ] `events` (§4): send `hello` first, then the sorted `agent_state` backlog unless `backlog:false`, then live `agent_state`/`command`/`diff`/`telemetry` events. Apply the `pane_id` (lowercased) and `type` filters. Treat EOF as unsubscribe and drop slow consumers. This is required by `cortland-ctl events`, `cortland-ctl wait event`, and MCP `cortland_wait_event`.
+- [ ] `events` (§4): send `hello` first, then the sorted `agent_state` backlog unless `backlog:false`, then live `agent_state`/`command`/`diff`/`telemetry` events (and `queue` events, §4.3, from a server with the queue). Apply the `pane_id` (lowercased) and `type` filters. Treat EOF as unsubscribe and drop slow consumers. This is required by `cortland-ctl events`, `cortland-ctl wait event`, and MCP `cortland_wait_event`.
 - [ ] `agent_list` (rows for panes that aren't idle).
 - [ ] `worktree_list`, `worktree_remove`, and `worktree_prune`. MCP exposes these, and `pane split --worktree` relies on the same git logic.
 
@@ -2335,7 +2339,10 @@ needs_input`). When a `queue_accept` (yours or the reviewer's) or `queue_drop` l
 have ready before (its last phase accepted, or a fix item accepted after), and you haven't dismissed that branch, `needs` is
 `{kind: "stack_ready", id (the stack), stack, title (the stack's), state: "done", branch, base, open_fixes, reason, repo}`,
 once; the window notifies "Queue: stack <title> is ready for a PR"; the panel refreshes on it, and an editor showing a renamed file
-follows it to its new name.
+follows it to its new name. Each of these also goes to `events` subscribers
+(§4.3) as `{type: "queue", root, repo, needs?, at}`, without `renamed`, so a
+follower such as cortland-api's `GET /v1/events` hears queue changes and
+needs-you notices without a window.
 
 **The runner** (in `cortlandd`) starts the first ready item, in panel
 order, whose dependencies are met and whose base can be decided, while
