@@ -2567,6 +2567,41 @@ private slots:
         QCOMPARE(parsed->prDismissed, QStringLiteral("queue/qaaaa"));
     }
 
+    // pr_url and pr_branch round-trip through item and stack files, and the
+    // card's PR is current only while the branch is the one it pushed.
+    void openedPrIsKept() {
+        Item a = make(QStringLiteral("qaaaa"), State::Done, {}, QStringLiteral("queue/qaaaa"));
+        a.title = QStringLiteral("A");
+        a.prUrl = QStringLiteral("https://github.com/o/r/pull/12");
+        a.prBranch = QStringLiteral("queue/qaaaa");
+        const auto parsed = parseItem(renderItem(a), a.id);
+        QVERIFY(parsed);
+        QCOMPARE(parsed->prUrl, a.prUrl);
+        QCOMPARE(parsed->prBranch, a.prBranch);
+        StackReady r = looseReady(a, {a}, "main");
+        QVERIFY(r.prCurrent);
+        QJsonObject j = stackReadyJson(r, {a});
+        QCOMPARE(j.value("pr_number").toInt(), 12);
+        QVERIFY(j.value("pr_current").toBool());
+        a.prBranch = QStringLiteral("queue/older");
+        r = looseReady(a, {a}, "main");
+        QVERIFY(!r.prCurrent);
+        QCOMPARE(r.prUrl, a.prUrl);
+
+        Stack st;
+        st.id = QStringLiteral("sabcd");
+        st.title = QStringLiteral("S");
+        st.prUrl = QStringLiteral("https://github.com/o/r/pull/3");
+        st.prBranch = QStringLiteral("queue/x");
+        const auto ps = parseStackFile(renderStack(st), st.id);
+        QVERIFY(ps);
+        QCOMPARE(ps->prUrl, st.prUrl);
+        QCOMPARE(ps->prBranch, st.prBranch);
+        QCOMPARE(prNumber(QStringLiteral("https://github.com/o/r/pull/41")), 41);
+        QCOMPARE(prNumber(QStringLiteral("https://example.com/x")), 0);
+        QVERIFY(!stackReadyJson(StackReady{}, {}).contains("pr_url"));
+    }
+
     void compareUrlForAPullRequest() {
         QCOMPARE(compareUrl("https://github.com/o/r", "main", "queue/qaaaa-a b"),
                  QStringLiteral("https://github.com/o/r/compare/main...queue/qaaaa-a%20b?expand=1"));

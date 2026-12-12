@@ -334,6 +334,13 @@ verdict, who accepted it and its sign-off, then the fix items). The button
 says "Opening PR…" meanwhile. A push that fails (no `origin`, rejected)
 says why, and nothing is created. Cortland pushes and creates a PR only
 when you click Open PR, and never merges.
+Once it has, the card says so: the stack file records the PR and the branch
+it pushed (`pr_url:`, `pr_branch:`; on a loose item, the item does), and
+the card shows "PR #12 opened" (a tap opens it), its line says it too, Open
+PR becomes **View PR** (opens it, no push) and Dismiss becomes **Close**,
+the filled button: nothing's left to do here. If a fix accepted later moves
+the branch, it says "the branch changed since" and the button is **Push to
+PR**, which pushes and opens the same PR.
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a
 restart, until a fix moves the branch. Once the branch is merged into main

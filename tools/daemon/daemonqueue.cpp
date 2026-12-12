@@ -973,7 +973,26 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 out[QStringLiteral("existing")] = false;
                 return out;
             },
-            [c](const QJsonObject& res) {
+            [this, c, root, qdir, sid, isLoose = loose.has_value(), branch](const QJsonObject& res) {
+                // The PR it opened is kept on the stack (or loose item), with
+                // the branch it pushed: the card says "PR opened" from then
+                // on, until a fix accepted later moves the branch.
+                const QString url = res.value(QStringLiteral("url")).toString();
+                if (!res.contains(QStringLiteral("error")) && !url.isEmpty()) {
+                    QString error;
+                    if (isLoose) {
+                        if (auto it = queue::loadItem(qdir, sid)) {
+                            it->prUrl = url;
+                            it->prBranch = branch;
+                            queue::saveItem(qdir, *it, &error);
+                        }
+                    } else if (auto st = queue::loadStack(qdir, sid)) {
+                        st->prUrl = url;
+                        st->prBranch = branch;
+                        queue::saveStack(qdir, *st, &error);
+                    }
+                    queueChanged(root);
+                }
                 if (!c || c->closed()) return;
                 if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
                 c->reply(qOk(res));

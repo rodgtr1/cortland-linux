@@ -129,6 +129,10 @@ struct Item {
     // Who accepted it: "you", or "agent" (the reviewer, with review: accept).
     QString acceptedBy;  // accepted_by
     QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
+    // pr_url, pr_branch: the PR its Ready for PR card's Open PR opened, and
+    // the branch it pushed then (the card says "PR opened" while that's still it).
+    QString prUrl;
+    QString prBranch;
     // The lead (docs/queue.md, "The lead"): the planning agent's pane that
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
@@ -158,6 +162,10 @@ struct Stack {
     // The branch whose Stack ready card you dismissed: the card stays away
     // until the stack's branch for a PR changes (a fix accepted later).
     QString dismissed;
+    // pr_url, pr_branch: the PR its Stack ready card's Open PR opened, and
+    // the branch it pushed then (the card says "PR opened" while that's still it).
+    QString prUrl;
+    QString prBranch;
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString leadConversation;  // lead_conversation: its agent conversation, as on each item
     QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
@@ -450,6 +458,8 @@ struct StackReady {
     QStringList fixes;       // its fix items (not dropped), in order
     QStringList openFixes;   // those not done: not on `branch` yet
     bool dismissed = false;  // you dismissed the card for this branch
+    QString prUrl;           // the PR Open PR opened for it, if any
+    bool prCurrent = false;  // that PR was pushed with `branch` as it is now
 };
 // The stack's items are those it lists, then any other item naming it; a fix
 // item is one whose fix_of is in the stack. Items in no stack never count.
@@ -464,9 +474,12 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
 // verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
 // from_review, open}], uncommitted: [{id, label ("Phase 2 · title" or
 // "Fix · title")}]}: uncommitted lists each phase and fix whose worktree was
-// left on accept with changes never committed, so not on `branch`.
+// left on accept with changes never committed, so not on `branch`. With a
+// PR opened from the card: pr_url, pr_number, pr_current (it has `branch`).
 // cortlandd adds what git and the folder know.
 QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items);
+// A GitHub PR URL's number (…/pull/12 → 12), else 0.
+int prNumber(const QString& url);
 // GitHub's page for opening a PR of `branch` onto `base`:
 // <repoUrl>/compare/<base>...<branch>?expand=1, each part URL-encoded but
 // its slashes. Empty unless repoUrl is an https URL.
