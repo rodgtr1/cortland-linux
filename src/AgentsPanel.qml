@@ -221,6 +221,13 @@ Rectangle {
             readonly property bool active: row.viewing
                                            || (!row.headless && win.currentGrid !== null
                                                && win.currentGrid.tabId === row.tabId)
+            // The agent you're working with: in the focused pane of the
+            // current tab (or shown in the main area), so it stands out as
+            // you cycle tabs; others on the tab keep the faint tint.
+            readonly property bool current: row.viewing
+                                            || (!row.headless && win.currentGrid !== null
+                                                && win.currentGrid.tabId === row.tabId
+                                                && win.currentGrid.activePane === paneId)
             readonly property color tone: panel.bucketColor(row.bucketName)
             // A worker under its lead: indented, compact.
             readonly property bool nested: (row.depth || 0) > 0
@@ -235,16 +242,19 @@ Rectangle {
             Rectangle {
                 anchors.fill: parent
                 visible: rowItem.selected || rowItem.active || rowHover.hovered
-                color: rowItem.selected ? Qt.rgba(1, 1, 1, 0.07) : Qt.rgba(1, 1, 1, 0.035)
+                color: rowItem.selected || rowItem.current ? Qt.rgba(1, 1, 1, 0.07) : Qt.rgba(1, 1, 1, 0.035)
             }
             Rectangle {
-                visible: rowItem.selected
+                objectName: "agentRowMarker"
+                visible: rowItem.selected || rowItem.current
                 x: 2
                 y: 6
                 width: 2
                 height: parent.height - 12
                 radius: 1
-                color: Qt.rgba(rowItem.tone.r, rowItem.tone.g, rowItem.tone.b, 0.8)
+                // Selected: its state's colour; the current agent: the theme's.
+                color: rowItem.selected ? Qt.rgba(rowItem.tone.r, rowItem.tone.g, rowItem.tone.b, 0.8)
+                                        : Qt.rgba(appTheme.accent.r, appTheme.accent.g, appTheme.accent.b, 0.7)
             }
 
             // The tree: down from a lead's dot to its first worker, through
