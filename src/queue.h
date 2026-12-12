@@ -373,8 +373,9 @@ enum class Verdict { Accept, FollowUps, SendBack, NeedsYou };
 // "accept", "follow_ups", "send_back", "needs_you" (dashes for underscores too).
 std::optional<Verdict> verdictFromName(const QString& name);
 QString verdictName(Verdict v);
-// As the cards say it: "accepted", "accepted with follow-ups", "send back",
-// "needs you"; empty for an unknown name.
+// As the cards say it: "approved", "approved with follow-ups", "send it back",
+// "needs you" (the reviewer's call, kept apart from "accepted", which only
+// an accept is); empty for an unknown name.
 QString verdictLabel(const QString& verdictName);
 
 // What the runner does with a verdict: leave it for you (drafted, with the
