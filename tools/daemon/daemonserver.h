@@ -499,7 +499,7 @@ private:
     // Every few seconds while items run: their timeouts, and workers whose
     // session is gone without an exit (queueSweepGoneWorkers).
     void queueCheckLimits();
-    // A running or blocked item whose worker's pane or session is gone
+    // A running item whose worker's pane or session is gone
     // without the worker reporting (a closed pane or tab, task close, a
     // cortlandd restart) goes to review with `why`, as an exit does. Its
     // worktree is left as it is; uncommitted changes there are named in the

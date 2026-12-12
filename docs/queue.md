@@ -463,8 +463,9 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   - `exit` → `review` with the exit code as the reason.
   - **No exit at all:** a pane closed in the window (or its tab), `task
     close`, or a cortlandd that stopped ends the worker's session without an
-    exit event (the pty goes with its exit signal). A running or blocked
-    item whose worker's session is gone goes to `review` the same way:
+    exit event (the pty goes with its exit signal). A running item whose
+    worker's session is gone goes to `review` the same way (a blocked one
+    already takes Retry and Drop):
     at once when its session ends ("the worker's pane closed before it
     reported"), and on the queue clock's sweep otherwise: after a restart,
     at the first queue action ("the worker's session is gone: Cortland
