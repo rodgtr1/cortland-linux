@@ -436,6 +436,7 @@ private:
         bool tickAgain = false;
         QSet<QString> starting;  // items being started (worktree, task, pane)
         QSet<QString> checking;  // items whose checks are running
+        QSet<QString> committing;  // items whose report is being checked for uncommitted changes
         QTimer* folderDebounce = nullptr;  // the folder watcher's (queueWatch)
         QHash<QString, QString> dropErrors;  // dropped files that couldn't be adopted: file → why
         QSet<QString> reviewNudged;  // reviewers told once that their turn ended without a verdict
@@ -508,6 +509,8 @@ private:
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
+    // A worker's report: its uncommitted changes go back to it, else its checks run.
+    void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report);
     // The queue's tab was opened (its first pane `opened`, or none: it failed):
     // once that pane is in a window, the panes waiting on it (tabWaiters) go on.
     void queueTabOpened(const QString& root, const QString& opened);

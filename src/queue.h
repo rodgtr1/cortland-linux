@@ -46,6 +46,9 @@ QString eventName(Event e);
 // How many automatic rounds a failed check gets before the item goes to
 // review marked failing.
 constexpr int kMaxAutoRounds = 1;
+// How many times a report with uncommitted changes goes back to the worker
+// before its checks run anyway (the leftover recorded on the item).
+constexpr int kMaxCommitRounds = 2;
 
 struct Transition {
     std::optional<State> state;  // unset: the event isn't allowed here
@@ -94,6 +97,13 @@ struct Item {
     QString worktreeNote;  // why the worktree was left in place on accept
     QString reason;  // why it's blocked, stale, or in review without passing
     int autoRounds = 0;
+    // Reports sent back for uncommitted changes this run (commit_rounds), and
+    // the files still uncommitted when the checks ran anyway (uncommitted).
+    int commitRounds = 0;
+    QStringList uncommitted;
+    // Why that couldn't be looked at (commit_note): "couldn't check for
+    // uncommitted changes: <git's error>", the checks having run as before.
+    QString commitNote;
     QStringList fixes;
     QString fixOf;
     // Paths you allowed this item's sandbox to write (Allow for this item,
@@ -330,6 +340,10 @@ QString workerDoneWhen(const Item& item);
 
 // The failure sent back to the worker on its automatic round.
 QString failureMessage(const QString& checksDetail, const QString& outputTail);
+// What a report with uncommitted changes gets back instead of its checks.
+QString uncommittedMessage(const QStringList& files);
+// The uncommitted files in a line (the first few, then how many more).
+QString uncommittedList(const QStringList& files);
 
 // An item as queue_list / queue_show return it. `body` adds the spec.
 QJsonObject toJson(const Item& item, bool body = false);

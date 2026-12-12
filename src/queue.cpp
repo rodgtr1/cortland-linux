@@ -45,7 +45,8 @@ const QStringList kItemKeys = {
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("lead"),
-    QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("lead_asked"), QStringLiteral("lead_note"), QStringLiteral("commit_rounds"),
+    QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
                                 QStringLiteral("lead")};
@@ -249,6 +250,9 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("checks")) it.checks = v;
     else if (key == QLatin1String("reason")) it.reason = v;
     else if (key == QLatin1String("auto_rounds")) it.autoRounds = qMax(0, v.toInt());
+    else if (key == QLatin1String("commit_rounds")) it.commitRounds = qMax(0, v.toInt());
+    else if (key == QLatin1String("uncommitted")) it.uncommitted = listOf(value);
+    else if (key == QLatin1String("commit_note")) it.commitNote = v;
     else if (key == QLatin1String("fixes")) it.fixes = listOf(value);
     else if (key == QLatin1String("fix_of")) it.fixOf = v;
     else if (key == QLatin1String("checked")) it.checked = v;
@@ -304,6 +308,9 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("checks")) return formatString(it.checks);
     if (key == QLatin1String("reason")) return formatString(it.reason);
     if (key == QLatin1String("auto_rounds")) return it.autoRounds ? QString::number(it.autoRounds) : QString();
+    if (key == QLatin1String("commit_rounds")) return it.commitRounds ? QString::number(it.commitRounds) : QString();
+    if (key == QLatin1String("uncommitted")) return formatList(it.uncommitted);
+    if (key == QLatin1String("commit_note")) return formatString(it.commitNote);
     if (key == QLatin1String("fixes")) return formatList(it.fixes);
     if (key == QLatin1String("fix_of")) return formatString(it.fixOf);
     if (key == QLatin1String("checked")) return formatString(it.checked);
@@ -463,7 +470,8 @@ QStringList limitAgentItem(Item& it) {
                          !it.worktree.isEmpty() || !it.started.isEmpty() || !it.reported.isEmpty() ||
                          !it.checks.isEmpty() || !it.checksDetail.isEmpty() || !it.checked.isEmpty() ||
                          !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
-                         it.autoRounds != 0 || !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
+                         it.autoRounds != 0 || it.commitRounds != 0 || !it.uncommitted.isEmpty() || !it.commitNote.isEmpty() ||
+                         !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
                          !it.reviewPending.isEmpty() || !it.reviewStarted.isEmpty() ||
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
@@ -527,6 +535,9 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.worktreeNote.clear();
         it.reason.clear();
         it.autoRounds = 0;
+        it.commitRounds = 0;
+        it.uncommitted.clear();
+        it.commitNote.clear();
         it.reviewer.clear();
         it.reviewModel.clear();
         it.reviewPending.clear();
@@ -1153,7 +1164,8 @@ QString workerPart(const Item& it, const QString& evidence) {
     if (!it.base.isEmpty()) part += QStringLiteral(", started from %1").arg(it.base);
     if (!it.branch.isEmpty()) part += QLatin1Char(')');
     part += QStringLiteral(". Commit your work on this branch; never merge, rebase or push. Cortland runs the "
-                           "repository's checks when you report, and a person reviews the result.\n"
+                           "repository's checks when you report, and a person reviews the result. A report with "
+                           "uncommitted changes (new files included) comes back to you instead: commit first.\n"
                            "Commits are the person's: Cortland gives git their name and email. If a commit fails "
                            "because git doesn't know who you are, ask (cortland-ctl ask); never set an identity "
                            "yourself (no git config user.*, no --author, no -c user.*).\n"
@@ -1182,6 +1194,19 @@ QString failureMessage(const QString& detail, const QString& tail) {
     if (!tail.trimmed().isEmpty()) out += QStringLiteral("\n\nLast output:\n%1").arg(tail.trimmed().right(3000));
     out += QStringLiteral("\n\nFix it, commit, and report again with cortland-ctl report.");
     return out;
+}
+
+QString uncommittedList(const QStringList& files) {
+    constexpr int kShown = 20;
+    QString out = files.mid(0, kShown).join(QStringLiteral(", "));
+    if (files.size() > kShown) out += QStringLiteral(" and %1 more").arg(files.size() - kShown);
+    return out;
+}
+
+QString uncommittedMessage(const QStringList& files) {
+    return QStringLiteral("You left uncommitted changes: %1. Commit them, or delete them if they're scratch, then "
+                          "report again with cortland-ctl report.")
+        .arg(uncommittedList(files));
 }
 
 QJsonObject toJson(const Item& it, bool body) {
@@ -1215,6 +1240,9 @@ QJsonObject toJson(const Item& it, bool body) {
     put("finished", it.finished);
     put("worktree_note", it.worktreeNote);
     if (it.autoRounds) o[QStringLiteral("auto_rounds")] = it.autoRounds;
+    if (it.commitRounds) o[QStringLiteral("commit_rounds")] = it.commitRounds;
+    if (!it.uncommitted.isEmpty()) o[QStringLiteral("uncommitted")] = QJsonArray::fromStringList(it.uncommitted);
+    put("commit_note", it.commitNote);
     if (!it.fixes.isEmpty()) o[QStringLiteral("fixes")] = QJsonArray::fromStringList(it.fixes);
     put("fix_of", it.fixOf);
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;

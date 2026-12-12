@@ -295,6 +295,41 @@ void appendAnswer(const QString& qdir, const QString& id, const QJsonObject& ent
     writeText(answersPath(qdir, id), QString::fromUtf8(QJsonDocument(all).toJson(QJsonDocument::Indented)));
 }
 
+// The worktree's changed and untracked files, as git status lists them
+// (files git ignores aren't). `ok` false: git status failed (no worktree, or
+// not a git checkout). git, so off the event loop only.
+struct WorktreeStatus {
+    bool ok = false;
+    QString error;
+    QList<std::pair<QString, QString>> entries;  // "XY" status → path
+    QStringList paths() const {
+        QStringList out;
+        for (const auto& e : entries) out << e.second;
+        return out;
+    }
+};
+WorktreeStatus worktreeStatus(const QString& worktree) {
+    WorktreeStatus s;
+    if (worktree.isEmpty() || !QFileInfo(worktree).isDir()) {
+        s.error = worktree.isEmpty() ? QStringLiteral("the item has no worktree")
+                                     : QStringLiteral("its worktree %1 is gone").arg(worktree);
+        return s;
+    }
+    const Git st = git(worktree, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
+                                  QStringLiteral("--untracked-files=all")});
+    s.ok = st.ok;
+    if (!st.ok) s.error = st.err.trimmed().isEmpty() ? QStringLiteral("git status failed") : st.err.trimmed();
+    const QStringList entries = st.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);
+    for (int i = 0; i < entries.size(); ++i) {
+        const QString& e = entries[i];
+        if (e.size() < 4) continue;
+        const QString xy = e.left(2);
+        if (xy.contains(QLatin1Char('R')) || xy.contains(QLatin1Char('C'))) ++i;  // its old path follows
+        s.entries.append({xy, e.mid(3)});
+    }
+    return s;
+}
+
 // What a reviewer must leave as it was: the branch's commit, and the
 // worktree's state (each changed or untracked file's status and content, and
 // its HEAD when that isn't the branch's tip). `tree` is "clean" or a hash of
@@ -320,15 +355,7 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
                                 .out.trimmed();
         if (sym != QLatin1String("refs/heads/") + branch || wtHead != s.head)
             s.files.insert(QStringLiteral("(HEAD)"), (sym.isEmpty() ? QStringLiteral("detached") : sym) + QLatin1Char(' ') + wtHead);
-        const Git st = git(worktree, {QStringLiteral("status"), QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
-                                      QStringLiteral("--untracked-files=all")});
-        const QStringList entries = st.out.split(QLatin1Char('\0'), Qt::SkipEmptyParts);
-        for (int i = 0; i < entries.size(); ++i) {
-            const QString& e = entries[i];
-            if (e.size() < 4) continue;
-            const QString xy = e.left(2);
-            const QString path = e.mid(3);
-            if (xy.contains(QLatin1Char('R')) || xy.contains(QLatin1Char('C'))) ++i;  // its old path follows
+        for (const auto& [xy, path] : worktreeStatus(worktree).entries) {
             QFile f(QDir(worktree).filePath(path));
             QString hash = QStringLiteral("gone");
             if (f.open(QIODevice::ReadOnly)) {
@@ -348,8 +375,20 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
     return s;
 }
 
-// The checks' result in a line, for the reviewer's brief: which passed.
+// The checks' result in a line, for the reviewer's brief: which passed, and
+// what the worker left uncommitted (in the worktree the checks ran in, but
+// not on the branch).
+QString checksResult(const QString& qdir, const queue::Item& it);
 QString checksSummary(const QString& qdir, const queue::Item& it) {
+    QString out = checksResult(qdir, it);
+    if (!it.uncommitted.isEmpty())
+        out += QStringLiteral(". The worker left uncommitted changes, which the checks saw but the branch doesn't "
+                              "have: %1")
+                   .arg(queue::uncommittedList(it.uncommitted));
+    if (!it.commitNote.isEmpty()) out += QStringLiteral(". Cortland %1").arg(it.commitNote);
+    return out;
+}
+QString checksResult(const QString& qdir, const queue::Item& it) {
     if (it.checks == QLatin1String("none")) return QStringLiteral("this repository has no checks");
     QStringList names;
     const QJsonArray checks =
@@ -2109,13 +2148,10 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
     };
 
     if (type == QLatin1String("report")) {
-        if (item->state == queue::State::Blocked) queue::apply(*item, queue::Event::Answer);
-        if (!queue::apply(*item, queue::Event::Report)) return true;
-        item->reported = now();
-        ++m_queues[root].reports[item->id];  // a review's snapshot from before this is stale
-        writeText(queue::reportPath(qdir, item->id), lastLog(QStringLiteral("report")) + QLatin1Char('\n'));
-        queue::saveItem(qdir, *item);
-        queueRunChecks(root, item->id);
+        if (item->state == queue::State::Blocked && queue::apply(*item, queue::Event::Answer))
+            queue::saveItem(qdir, *item);
+        if (item->state != queue::State::Running) return true;
+        queueReportCommitted(root, item->id, item->task, lastLog(QStringLiteral("report")));
         return true;
     }
     if (type == QLatin1String("question")) {
@@ -2259,6 +2295,57 @@ void DaemonServer::queueWorkerCost(const QString& paneId, double costUsd) {
 }
 
 // --- Checks -------------------------------------------------------------------------
+
+// A worker reported: first, is its work committed? The checks run in its
+// worktree, uncommitted files included, so a file it forgot to add would pass
+// them and be missing from the branch. Anything left (files git ignores
+// don't count) goes back to the worker, still running, up to
+// kMaxCommitRounds times a run; after that the checks run anyway and the
+// leftover is recorded on the item (uncommitted) for the review and you.
+void DaemonServer::queueReportCommitted(const QString& root, const QString& id, const QString& task,
+                                        const QString& report) {
+    QueueRunner& run = m_queues[root];
+    if (run.committing.contains(id)) return;  // a report's being looked at already
+    const auto item = queue::loadItem(queue::queueDir(root), id);
+    if (!item) return;
+    run.committing.insert(id);
+    inBackground(
+        this, [worktree = item->worktree] { return worktreeStatus(worktree); },
+        [this, root, id, task, report](const WorktreeStatus& st) {
+            QueueRunner& q = m_queues[root];
+            q.committing.remove(id);
+            const QString qdir = queue::queueDir(root);
+            auto it = queue::loadItem(qdir, id);
+            // Retried, stopped or timed out meanwhile: this report is over.
+            if (!it || it->task != task || it->state != queue::State::Running) return;
+            const QStringList files = st.paths();
+            if (st.ok && !files.isEmpty() && it->commitRounds < queue::kMaxCommitRounds && m_tasks.contains(task)) {
+                taskboard::Task& t = m_tasks[task];
+                if (taskboard::Worker* w = t.worker(it->workerId)) {
+                    ++it->commitRounds;
+                    queue::saveItem(qdir, *it);
+                    const QString text = queue::uncommittedMessage(files);
+                    w->status = QStringLiteral("working");
+                    deliverMail(w->paneId, agentmail::wrap(QStringLiteral("Cortland"), text,
+                                                           {{QStringLiteral("task"), t.id},
+                                                            {QStringLiteral("kind"), QStringLiteral("uncommitted")}}));
+                    logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("uncommitted"), text);
+                    queueChanged(root);
+                    return;
+                }
+            }
+            // Couldn't look (its worktree gone, or not a git checkout): the
+            // checks run as before, and the review and you see why.
+            it->uncommitted = st.ok ? files : QStringList();
+            it->commitNote = st.ok ? QString() : QStringLiteral("couldn't check for uncommitted changes: %1").arg(st.error);
+            if (!queue::apply(*it, queue::Event::Report)) return;
+            it->reported = now();
+            ++q.reports[id];  // a review's snapshot from before this is stale
+            writeText(queue::reportPath(qdir, id), report + QLatin1Char('\n'));
+            queue::saveItem(qdir, *it);
+            queueRunChecks(root, id);
+        });
+}
 
 void DaemonServer::queueRunChecks(const QString& root, const QString& id) {
     const QString qdir = queue::queueDir(root);

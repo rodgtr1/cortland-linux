@@ -525,6 +525,13 @@ struct ReviewRig {
         queue::saveItem(q.qdir, it);
     }
     std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
+    // A fake worker's first lines: into its item's worktree (the only item),
+    // which it makes, as a window does when it opens the worker's pane.
+    static QByteArray inWorktree() {
+        return "d=$(dirname \"$0\")\nf=$(ls \"$d\"/repo/.cortland/queue/q*.md | head -1)\nwt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\ngit -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\ncd \"$wt\" || exit 1\n";
+    }
+    // The checks the queue ran (verify_run, which the window answers: pass).
+    int checksRun() const { return int(q.window->requests(QStringLiteral("verify_run")).size()); }
     QJsonObject show(const QString& id) {
         return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), id},
                           {QStringLiteral("cwd"), q.root}})
@@ -5572,6 +5579,120 @@ private slots:
         QTest::qWait(500);
         QVERIFY(r.reviewerSplits().isEmpty());
         QVERIFY(r.item(QStringLiteral("qrev6"))->reviewStarted.isEmpty());
+    }
+
+    // A report with uncommitted changes goes back to the worker, still
+    // running, and its checks don't run; files git ignores don't count. Once
+    // it commits and reports again, the checks run.
+    void queueReportWithUncommittedGoesBack() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"off\"\n"));
+        r.q.rig.write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n*.log\n");
+        // In its worktree: an ignored file and a new one, not added; report;
+        // then commit it and report again.
+        r.q.rig.write(QStringLiteral("worker.sh"), r.inWorktree() +
+                      "echo scratch > build.log\nmkdir -p src\necho new > src/new.txt\n"
+                      "\"$CTL\" report 'round 1' >/dev/null 2>&1\n"
+                      "while [ ! -e \"$d/again\" ]; do sleep 0.1; done\n"
+                      "git add src/new.txt && git -c user.name=t -c user.email=t@t commit -qm new\n"
+                      "\"$CTL\" report 'round 2' >/dev/null 2>&1\nsleep 60\n");
+        r.add(QStringLiteral("qunca"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qunca"))->commitRounds == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(QStringLiteral("qunca")).contains(QStringLiteral("\"kind\":\"uncommitted\"")), 5000);
+        const QString log = r.taskFile(QStringLiteral("qunca"));
+        QVERIFY2(log.contains(QStringLiteral("You left uncommitted changes: src/new.txt. Commit them, or delete them if "
+                                             "they're scratch, then report again with cortland-ctl report.")),
+                 qPrintable(log));
+        QVERIFY(!log.contains(QStringLiteral("build.log")));
+        QTest::qWait(1000);
+        queue::Item it = *r.item(QStringLiteral("qunca"));
+        QCOMPARE(it.state, queue::State::Running);
+        QVERIFY(it.checks.isEmpty());
+        QVERIFY(it.reported.isEmpty());
+        QCOMPARE(r.checksRun(), 0);
+        QCOMPARE(r.show(QStringLiteral("qunca")).value(QStringLiteral("commit_rounds")).toInt(), 1);
+
+        r.q.rig.write(QStringLiteral("again"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qunca"))->state == queue::State::Review, 30000);
+        it = *r.item(QStringLiteral("qunca"));
+        QCOMPARE(it.checks, QStringLiteral("pass"));
+        QCOMPARE(r.checksRun(), 1);
+        QVERIFY(it.uncommitted.isEmpty());
+        QCOMPARE(it.commitRounds, 1);
+        QVERIFY(!r.show(QStringLiteral("qunca")).contains(QStringLiteral("uncommitted")));
+        QVERIFY(it.commitNote.isEmpty());
+    }
+
+    // After two rounds sent back for uncommitted changes, the checks run
+    // anyway: the leftover is recorded on the item, for the drawer, and named
+    // in the reviewer's brief. Retry clears both.
+    void queueUncommittedAfterTheCapGoesToTheChecks() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        r.q.rig.write(QStringLiteral("worker.sh"), r.inWorktree() +
+                      "echo new > notes.txt\necho changed >> code.txt\n"
+                      "for n in 1 2 3; do\n  \"$CTL\" report \"round $n\" >/dev/null 2>&1\n"
+                      "  while [ ! -e \"$d/again-$n\" ]; do sleep 0.1; done\ndone\n");
+        r.add(QStringLiteral("quncb"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncb"))->commitRounds == 1, 30000);
+        r.q.rig.write(QStringLiteral("again-1"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncb"))->commitRounds == 2, 30000);
+        QTest::qWait(500);
+        QCOMPARE(r.item(QStringLiteral("quncb"))->state, queue::State::Running);
+        QCOMPARE(r.checksRun(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(r.taskFile(QStringLiteral("quncb")).count(QStringLiteral("\"kind\":\"uncommitted\"")), 2, 5000);
+
+        // The third report: the cap is reached, so the checks run.
+        r.q.rig.write(QStringLiteral("again-2"), "");
+        QTRY_VERIFY_WITH_TIMEOUT(r.checksRun() == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncb"))->checks == QLatin1String("pass"), 30000);
+        queue::Item it = *r.item(QStringLiteral("quncb"));
+        QCOMPARE(it.commitRounds, 2);
+        QCOMPARE(it.uncommitted, (QStringList{QStringLiteral("code.txt"), QStringLiteral("notes.txt")}));
+        QTRY_COMPARE_WITH_TIMEOUT(r.taskFile(QStringLiteral("quncb")).count(QStringLiteral("\"kind\":\"uncommitted\"")), 2, 5000);
+        QCOMPARE(r.show(QStringLiteral("quncb")).value(QStringLiteral("uncommitted")).toArray(),
+                 (QJsonArray{QStringLiteral("code.txt"), QStringLiteral("notes.txt")}));
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("brief-quncb.txt"))
+                                     .contains("The worker left uncommitted changes, which the checks saw but the "
+                                               "branch doesn't have: code.txt, notes.txt"),
+                                 30000);
+
+        // Retry: a fresh run, with its own rounds.
+        it = *r.item(QStringLiteral("quncb"));
+        it.state = queue::State::Review;
+        QVERIFY(queue::apply(it, queue::Event::Retry));
+        QCOMPARE(it.commitRounds, 0);
+        QVERIFY(it.uncommitted.isEmpty());
+    }
+
+    // A report whose worktree is gone (here: never made, as this test's
+    // window doesn't make one): the checks run as before, and why it
+    // couldn't be checked for uncommitted changes is on the item and in the
+    // reviewer's brief.
+    void queueReportWithNoWorktreeStillChecks() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.verdict("accept", "Fine.");
+        r.add(QStringLiteral("quncc"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.checksRun() == 1, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("quncc"))->checks == QLatin1String("pass"), 30000);
+        const queue::Item it = *r.item(QStringLiteral("quncc"));
+        QCOMPARE(it.commitRounds, 0);
+        QVERIFY(it.uncommitted.isEmpty());
+        const QString note = QStringLiteral("couldn't check for uncommitted changes: its worktree %1 is gone").arg(it.worktree);
+        QCOMPARE(it.commitNote, note);
+        QCOMPARE(r.show(QStringLiteral("quncc")).value(QStringLiteral("commit_note")).toString(), note);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("brief-quncc.txt")).contains(("Cortland " + note).toUtf8()), 30000);
     }
 
     // A reviewer that changes what it reviews (here: commits on the branch

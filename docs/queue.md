@@ -379,6 +379,7 @@ runs before, and the panel says where it went when it moves.
 
 ```
 draft ──ready──▶ ready ──(slot free, deps met)──▶ running
+running ──worker reports, uncommitted changes left──▶ running (file list sent back, max 2 rounds)
 running ──worker reports──▶ checking ──pass──▶ review (agent review, then you) ──accept──▶ done
                                     └─fail──▶ running (failure sent back, max 1 automatic round)
                                               └─fails again──▶ review (marked failing)
@@ -398,6 +399,21 @@ any ──drop──▶ dropped
 - **No checks configured:** an item can't be marked ready unless its
   `done_when` is a sentence. In that case review shows the worker's report
   and no check result, and the panel notes that this repo has no checks.
+- **Uncommitted changes:** the checks run in the worker's worktree,
+  uncommitted files included, so a file the worker forgot to `git add`
+  would pass them and the review, and be missing from the branch. So a
+  report first runs `git status --porcelain=v1 -z --untracked-files=all` in
+  the worktree (files git ignores don't count). Anything left: the checks
+  don't run, the item stays `running`, and the worker gets "You left
+  uncommitted changes: <files>. Commit them, or delete them if they're
+  scratch, then report again with cortland-ctl report." (logged to the task
+  as `uncommitted`). At most 2 such rounds a run (`commit_rounds`, reset by
+  retry); after that the checks run anyway, and the leftover files are kept
+  on the item (`uncommitted`): the drawer shows them as Leftover and the
+  reviewer's brief names them. A report whose worktree is gone or isn't a
+  git checkout goes on to the checks as before, with "couldn't check for
+  uncommitted changes: <git's error>" on the item (`commit_note`), which the
+  drawer and the reviewer's brief show too.
 - **Send back count:** there's no limit when you're the one sending. The
   reviewer's own send backs stop at `max_review_rounds`, and the automatic
   round on failed checks is limited to one.
@@ -449,7 +465,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
 - **Cortland as lead:** the task's `leadPane` is the sentinel
   `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
   runner instead of into a pane:
-  - `report` → `checking`, then `verify_run` on the worker's pane (the same
+  - `report` → uncommitted changes in the worktree go back to the worker
+    (see States); else `checking`, then `verify_run` on the worker's pane (the same
     checks a window runs for task workers, forwarded to the window as
     today). Pass → `review`; fail → the failure goes back to the worker once
     and the item returns to `running`; failing again → `review` marked
@@ -480,7 +497,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   home where a sandbox can't follow) goes in as `GIT_AUTHOR_*` /
   `GIT_COMMITTER_*`, and the main checkout's task folder is mounted
   read-only so the brief's task file can be read. The brief says never to
-  invent an identity, and how to add a fix item (`queue add --fix-of`).
+  invent an identity, how to add a fix item (`queue add --fix-of`), and that
+  a report with uncommitted changes comes back to the worker.
   agy trusts folders by exact path (`trustedWorkspaces` in
   `~/.gemini/antigravity-cli/settings.json`; a trusted parent doesn't
   count), so each new worktree would stop an agy worker or reviewer at "is

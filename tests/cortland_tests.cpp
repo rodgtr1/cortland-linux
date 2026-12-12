@@ -7572,6 +7572,39 @@ private slots:
         QVERIFY(!shown("queueDrawerReviewBy"));
     }
 
+    // Files the worker left uncommitted when its checks ran anyway (after
+    // two rounds sent back), or why they couldn't be looked for, show in the
+    // drawer as Leftover; none, no line.
+    void queueDrawerShowsLeftoverFiles() {
+        auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
+        FakeQueueModel::s_loose = {
+            QVariantMap{{"id", "qu1"}, {"title", "committed"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}},
+            QVariantMap{{"id", "qu2"}, {"title", "left some"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}, {"commit_rounds", 2},
+                        {"uncommitted", QVariantList{"notes.txt", "src/new.cpp"}}},
+            QVariantMap{{"id", "qu3"}, {"title", "no worktree"}, {"state", "review"}, {"status", "review"},
+                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"},
+                        {"commit_note", "couldn't check for uncommitted changes: its worktree /tmp/x is gone"}}};
+        QueueHarness h(1000);
+        QVERIFY(h.view);
+        QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+        auto shown = [&](const char* name) { return h.find(name) && h.find(name)->isVisible(); };
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu1"));
+        QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+        QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(!shown("queueDrawerUncommitted"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu2"));
+        QTRY_VERIFY(shown("queueDrawerUncommitted"));
+        QVERIFY(h.findText("uncommitted, so not on the branch: notes.txt, src/new.cpp"));
+        QVERIFY(h.findText("Leftover"));
+
+        QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu3"));
+        QTRY_VERIFY(h.findText("Cortland couldn't check for uncommitted changes: its worktree /tmp/x is gone"));
+        QVERIFY(shown("queueDrawerUncommitted"));
+    }
+
     // An action's reply that comes once you've moved to another item acts
     // on the item it went for only: it doesn't close the other's drawer or
     // empty the other's text box.

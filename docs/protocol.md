@@ -2269,7 +2269,10 @@ its owner's lead. The reply adds `lead` when there is one.
 ("checks"), stack?, done_when? (when not "verify"), order?, sandbox? (false),
 created, task?, worker_id?, branch?, base?, worktree?, started?, reported?,
 checks? ("pass" | "fail" | "none"), checked?, checks_detail?, reason?,
-finished?, worktree_note?, auto_rounds?, fixes?, fix_of?, timeout?,
+finished?, worktree_note?, auto_rounds?, commit_rounds? (reports sent
+back for uncommitted changes this run), uncommitted? (files still uncommitted
+when the checks ran anyway), commit_note? ("couldn't check for uncommitted
+changes: …"), fixes?, fix_of?, timeout?,
 budget_usd?, sandbox_allow? (paths), blocked_kind? ("question" | "prompt" |
 "limit" | "sandbox", while blocked), behind?, behind_text? ("behind main by
 3"), waiting? (why a ready item hasn't started), review_by?, review?
