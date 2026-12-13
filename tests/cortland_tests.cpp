@@ -68,6 +68,7 @@
 #include "singleinstance.h"
 #include "sessioncosts.h"
 #include "barstatus.h"
+#include "ipcclient.h"
 #include "multiwindow.h"
 #include "agentinbox.h"
 #include <QLocalServer>
@@ -993,6 +994,47 @@ private slots:
         QCOMPARE(panenames::holderOf("reviewer", panes), QString("a"));
         QCOMPARE(panenames::holderOf("reviewer", panes, "a"), QString());  // renaming to its own name
         QCOMPARE(panenames::holderOf("", panes), QString());
+    }
+
+    // A pane whose process has exited holds no name, nor does the pane a
+    // new one replaces (a resumed queue worker's previous one): the new pane
+    // takes the name over, and it's cleared on them. A live pane still holds
+    // it, and the refusal names it by its short id.
+    void paneNamesTakenOverFromExitedOrReplaced() {
+        const QString dead = "11111111-1111-4111-8111-111111111482", old = "11111111-1111-4111-8111-111111111517",
+                      live = "11111111-1111-4111-8111-111111111603";
+        QList<panenames::Pane> panes = {{dead, "qq67d", "t1", ""}, {live, "", "t2", ""}};
+        panes[0].exited = true;
+        QCOMPARE(panenames::holderOf("QQ67D", panes), QString());
+        QCOMPARE(panenames::staleHolders("qq67d", panes), QStringList{dead});
+        // The previous worker's pane, still running: taken over only when it's the one replaced.
+        panes = {{old, "qq67d", "t1", ""}, {live, "", "t2", ""}};
+        QCOMPARE(panenames::holderOf("qq67d", panes), old);
+        QCOMPARE(panenames::holderOf("qq67d", panes, {}, old), QString());
+        QCOMPARE(panenames::staleHolders("qq67d", panes, {}, old), QStringList{old});
+        QVERIFY(panenames::staleHolders("qq67d", panes).isEmpty());
+        // An unrelated live pane: refused, with its short id.
+        panes = {{old, "", "t1", ""}, {live, "qq67d", "t2", ""}};
+        QCOMPARE(panenames::holderOf("qq67d", panes, {}, old), live);
+        QCOMPARE(panenames::takenMessage("qq67d", live, panes), QString("Another pane is already named \"qq67d\" (#603)"));
+    }
+
+    // A request the running Cortland doesn't know, from a newer cortland-ctl:
+    // it says the running one is older and needs a restart, not "Unknown
+    // command". The same build (a typo'd action), or another error: as it was.
+    void ctlSaysWhenRunningCortlandIsOlder() {
+        const QString err = "Unknown command: queue_resume";
+        const QString stale = ipc::staleServerError(err, "0.1.5-aaa-111", "0.1.5-bbb-222");
+        QVERIFY2(stale.contains("older than this cortland-ctl (build 0.1.5-bbb-222)"), qPrintable(stale));
+        QVERIFY(stale.contains("build 0.1.5-aaa-111"));
+        QVERIFY(stale.contains("queue_resume"));
+        QVERIFY(stale.contains("Restart Cortland"));
+        QVERIFY(!stale.contains("Unknown command"));
+        // One from before ping said its build.
+        QVERIFY(ipc::staleServerError(err, "", "0.1.5-bbb-222").contains("an older build"));
+        QCOMPARE(ipc::staleServerError(err, "0.1.5-bbb-222", "0.1.5-bbb-222"), QString());
+        QCOMPARE(ipc::staleServerError("Pane not found", "0.1.5-aaa-111", "0.1.5-bbb-222"), QString());
+        QCOMPARE(ipc::staleServerError(err, "0.1.5-aaa-111", ""), QString());
     }
 
     // --- messages between panes -----------------------------------------------------------
@@ -3758,6 +3800,99 @@ private slots:
         QCOMPARE(split.size(), 1);
         QVERIFY(!QFileInfo::exists(worktree::pathForBranch("queue/q2-other", repo)));
         QVERIFY(!QFileInfo::exists(ran));
+    }
+
+    // The window's pane_split agrees with cortlandd on what holds a name: a
+    // pane whose process has exited (still on screen) doesn't, so a new pane
+    // takes its name over and it's cleared there; the pane a request
+    // replaces (a resumed queue worker's previous one) gives it up too. A
+    // live pane still holds it, and the refusal gives its short id.
+    void paneSplitTakesNameOverFromExitedPane() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        Automation automation;
+        TerminalView source;
+        source.setPaneId("55555555-5555-4555-8555-555555555401");
+        source.setWorkingDirectory(dir.path());
+        automation.registerPane(&source);
+        TestTerminalView dead;
+        dead.classBegin();
+        dead.setPaneId("55555555-5555-4555-8555-555555555482");
+        dead.setSize(QSizeF(800, 500));
+        dead.setProperty("shellProgram", QStringLiteral("/bin/bash"));
+        dead.setProperty("shellIntegration", false);
+        dead.setCommand(QStringLiteral("exit 0"));
+        dead.componentComplete();
+        automation.registerPane(&dead);
+        QCOMPARE(automation.renamePane(dead.paneId(), "qq67d"), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(dead.processExited(), 10000);
+        QCOMPARE(dead.paneName(), QString("qq67d"));  // its name stays on screen until taken
+        TerminalView live;
+        live.setPaneId("55555555-5555-4555-8555-555555555603");
+        automation.registerPane(&live);
+        QCOMPARE(automation.renamePane(live.paneId(), "busy"), QString());
+
+        QSignalSpy split(&automation, &Automation::splitRequested);
+        QList<QJsonObject> replies;
+        auto ask = [&](const QJsonObject& extra) {
+            auto* c = new IpcConnection([&](const QJsonObject& r) { replies << r; }, &automation);
+            QJsonObject r{{"action", "pane_split"}, {"pane_id", source.paneId()}, {"direction", "right"}};
+            for (auto it = extra.begin(); it != extra.end(); ++it) r[it.key()] = it.value();
+            automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+        };
+        // Opens the pane the window would, and answers the split with it.
+        auto open = [&](TerminalView& v) -> QJsonObject {
+            if (!QTest::qWaitFor([&] { return split.size() == 1; }, 5000)) return {{"error", "no split asked for"}};
+            const int id = split.takeFirst().at(0).toInt();
+            automation.registerPane(&v);
+            const int before = replies.size();
+            automation.splitDone(id, v.paneId(), {});
+            if (!QTest::qWaitFor([&] { return replies.size() == before + 1; }, 5000)) return {{"error", "no reply"}};
+            return replies.last();
+        };
+
+        // A live pane's name: refused, naming it by its short id.
+        ask({{"name", "busy"}});
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(!replies.last().value("ok").toBool());
+        QCOMPARE(replies.last().value("error").toString(), QString("Another pane is already named \"busy\" (#603)"));
+        QCOMPARE(split.size(), 0);
+
+        // The exited pane's: taken over, and cleared on it.
+        ask({{"name", "QQ67D"}});
+        TerminalView fresh;
+        fresh.setPaneId("55555555-5555-4555-8555-555555555714");
+        const QJsonObject made = open(fresh);
+        QVERIFY2(made.value("ok").toBool(), qPrintable(made.value("error").toString()));
+        QCOMPARE(fresh.paneName(), QString("QQ67D"));
+        QCOMPARE(dead.paneName(), QString());
+
+        // The pane it replaces, though live: taken over from it.
+        ask({{"name", "busy"}, {"replaces", live.paneId()}});
+        TerminalView after;
+        after.setPaneId("55555555-5555-4555-8555-555555555825");
+        QVERIFY(open(after).value("ok").toBool());
+        QCOMPARE(after.paneName(), QString("busy"));
+        QCOMPARE(live.paneName(), QString());
+
+        // Not from the sandbox socket: there replaces counts for nothing.
+        QCOMPARE(automation.renamePane(live.paneId(), "mine"), QString());
+        auto* restricted = new IpcConnection([&](const QJsonObject& r) { replies << r; }, &automation);
+        restricted->setRestricted(true);
+        const int before = replies.size();
+        automation.handle(restricted, QJsonDocument(QJsonObject{{"action", "pane_split"}, {"pane_id", source.paneId()},
+                                                                {"direction", "right"}, {"name", "mine"},
+                                                                {"replaces", live.paneId()}})
+                                          .toJson(QJsonDocument::Compact));
+        QTRY_COMPARE(replies.size(), before + 1);
+        QVERIFY(!replies.last().value("ok").toBool());
+        QVERIFY2(replies.last().value("error").toString().contains("already named \"mine\""),
+                 qPrintable(replies.last().value("error").toString()));
+        QCOMPARE(live.paneName(), QString("mine"));
+        QCOMPARE(split.size(), 0);
     }
 
     void worktreeLifecycle() {

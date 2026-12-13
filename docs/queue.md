@@ -950,8 +950,33 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   queue item <id>, "<title>". Report with cortland-ctl report when done." The
   item runs again (its timeout clock starts over), and the resume goes in the
   task file and the answers (`kind: resume`).
+- **Its name:** the resumed worker's pane is named for the item (`q7k2m`), as
+  the first one was. The previous worker's pane may still be on screen after
+  its process ended; it gives the name up to the new pane (cleared there),
+  rather than the resume failing with "Another pane is already named". The
+  window and cortlandd agree on what holds a name: a live pane does, a pane
+  whose process has exited doesn't, and neither does the pane a new one
+  replaces (the resume's `replaces`, the item's previous worker; never from a
+  sandboxed pane). A name an unrelated live pane holds still refuses, with
+  that pane's short id: "Another pane is already named "q7k2m" (#482)".
 - **Send back** to an item whose worker is gone resumes it as above, then types
   your feedback into it, rather than refusing; a reviewer's send back too.
+- **Feedback that can't be delivered** (no worker running, and none could be
+  resumed: refused up front, or the resume failed) is never dropped. Send back
+  fails with why, plus "Your feedback wasn't delivered: it's kept on <id>, and
+  Send back fills it in to try again."; the text is kept in
+  `reports/<id>.unsent.txt`, `queue show` gives it as `unsent_feedback` while
+  the item is in review, and the drawer's and review box's feedback field is
+  filled in with it. A Send back that reaches a worker clears it, and so does
+  a retry. A reviewer's send back that can't be delivered is kept the same way
+  and goes to you.
+- **An older Cortland still running:** after an install, `cortland-ctl` can be
+  newer than the running `cortlandd`, which then doesn't know `queue resume`.
+  When Cortland answers "Unknown command", `cortland-ctl` asks it its build
+  (`ping`'s `build_id`) and, if that isn't its own, says "The running Cortland
+  (build …) is older than this cortland-ctl (build …) and doesn't know
+  queue_resume. Restart Cortland (quit it and open it again) to run the version
+  you installed." instead.
 - **Not offered** when its conversation is unknown, its worktree or task is
   gone, or a sandboxed worker's recorded workspace isn't its worktree: the
   drawer hides Resume, `queue resume` and Send back say why, and Retry and Drop

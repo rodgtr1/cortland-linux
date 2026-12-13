@@ -83,6 +83,9 @@ bool cliInstalled(const QString& program);
 QString reviewsPath(const QString& qdir, const QString& id);
 QJsonArray readReviews(const QString& qdir, const QString& id);
 QString answersPath(const QString& qdir, const QString& id);
+// Send back's feedback that couldn't reach a worker, kept for the next try:
+// reports/<id>.unsent.txt (docs/queue.md, "Send back").
+QString unsentFeedbackPath(const QString& qdir, const QString& id);
 QJsonArray readAnswers(const QString& qdir, const QString& id);
 void appendAnswer(const QString& qdir, const QString& id, const QJsonObject& entry);
 

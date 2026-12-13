@@ -1362,7 +1362,9 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
     // --- Direct daemon-handled actions (work with or without a window) ---
 
     if (action == QLatin1String("ping")) {
-        conn->reply(ipcOk());
+        // Its build id: cortland-ctl tells an older Cortland that needs a
+        // restart from an unknown command by it.
+        conn->reply(ipcOk({{QStringLiteral("build_id"), m_buildId}}));
         return;
     }
 

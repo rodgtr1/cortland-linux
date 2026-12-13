@@ -1334,6 +1334,15 @@ void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stac
     });
 }
 
+QString DaemonServer::queueKeepFeedback(const QString& root, const QString& id, const QString& text, const QString& why) {
+    if (text.trimmed().isEmpty()) return why;
+    const QString qdir = queue::queueDir(root);
+    if (!writeText(unsentFeedbackPath(qdir, id), text)) return why;
+    queueChanged(root);
+    return QStringLiteral("%1 Your feedback wasn't delivered: it's kept on %2, and Send back fills it in to try again.")
+        .arg(why, id);
+}
+
 QString DaemonServer::queueSendBackError(const QString& root, const queue::Item& it) const {
     if (it.state != queue::State::Review)
         return queue::next(it.state, queue::Event::SendBack).error;
@@ -1347,12 +1356,21 @@ QString DaemonServer::queueSendBackError(const QString& root, const queue::Item&
 QString DaemonServer::queueSendBackItem(const QString& root, queue::Item& it, const QString& by, const QString& text,
                                         std::function<void(const QString&)> done) {
     const QString qdir = queue::queueDir(root);
-    if (const QString e = queueSendBackError(root, it); !e.isEmpty()) return e;
+    if (const QString e = queueSendBackError(root, it); !e.isEmpty())
+        return it.state == queue::State::Review ? queueKeepFeedback(root, it.id, text, e) : e;
     if (queueWorkerPane(it).isEmpty()) {
-        // Resumed first, then the feedback (queueResumeItem delivers it).
-        queueResumeItem(root, it.id, by, text, done ? std::move(done) : [](const QString&) {});
+        // Resumed first, then the feedback (queueResumeItem delivers it). Not
+        // delivered (no worker could be resumed): kept for Send back to try
+        // again with, and the error says so; never dropped.
+        const QString id = it.id;
+        queueResumeItem(root, id, by, text, [this, root, id, text, done](const QString& e) {
+            const QString why = e.isEmpty() ? QString() : queueKeepFeedback(root, id, text, e);
+            if (e.isEmpty()) QFile::remove(unsentFeedbackPath(queue::queueDir(root), id));
+            if (done) done(why);
+        });
         return {};
     }
+    QFile::remove(unsentFeedbackPath(qdir, it.id));
     taskboard::Task* t = &m_tasks[it.task];
     taskboard::Worker* w = t->worker(it.workerId);
     QString error;
@@ -1478,6 +1496,11 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
         const QString splitFrom = queueTabPane(root, tab);
         const bool opensTab = splitFrom.isEmpty();
         QJsonObject spawn = queueWorkerSpawn(root, *fresh, fresh->task, argv, false, prepared.identity);
+        // Its name (the item's id) taken over from its previous worker's
+        // pane, still on screen after its process ended.
+        if (taskboard::Task* t = m_tasks.contains(fresh->task) ? &m_tasks[fresh->task] : nullptr)
+            if (const taskboard::Worker* old = t->worker(fresh->workerId); old && !old->paneId.isEmpty())
+                spawn[QStringLiteral("replaces")] = old->paneId;
         if (opensTab) {
             spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root, tab);
             spawn[QStringLiteral("cwd")] = root;
@@ -1550,7 +1573,9 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                     logToTask(*t, QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
                               QStringLiteral("%1's resumed worker is sandboxed in %2, not %3 as before.")
                                   .arg(id, s->sandboxRoot(), oldWorkspace));
-                if (!feedback.isEmpty() && w) {
+                // The feedback goes to the new pane whatever its worker
+                // record says: once resumed, it's never dropped.
+                if (!feedback.isEmpty()) {
                     deliverMail(paneId, agentmail::wrap(by, feedback,
                                                         {{QStringLiteral("task"), taskId}, {QStringLiteral("kind"), QStringLiteral("feedback")}}));
                     if (t) logToTask(*t, by, who, QStringLiteral("feedback"), feedback);

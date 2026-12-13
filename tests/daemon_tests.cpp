@@ -324,6 +324,9 @@ struct QueueWindow {
     // How long to wait before answering a pane_split (0: at once), as a
     // window opening the pane slowly.
     std::function<int(const QJsonObject&)> splitDelay;
+    // Refuses a pane_split with the error it returns (empty: opens it), as a
+    // window that can't open the pane.
+    std::function<QString(const QJsonObject&)> refuseSplit;
     QObject context;  // gone with it, so is the connection
 
     QueueWindow(DaemonControlClient& w, const QString& dir) : win(w), cwd(dir) {
@@ -342,7 +345,12 @@ struct QueueWindow {
     }
     void answer(int reqId, const QJsonObject& req) {
         QJsonObject resp{{QStringLiteral("ok"), true}};
-        if (req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split")) {
+        const bool isSplit = req.value(QStringLiteral("action")).toString() == QLatin1String("pane_split");
+        if (const QString refused = isSplit && refuseSplit ? refuseSplit(req) : QString(); !refused.isEmpty()) {
+            win.sendForwardResponse(reqId, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), refused}});
+            return;
+        }
+        if (isSplit) {
             const QString paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
             auto pty = std::make_unique<DaemonPty>();
             pty->setWindowToken(win.windowToken());
@@ -8727,6 +8735,10 @@ private slots:
         QCOMPARE(split.value(QStringLiteral("worktree_repo")).toString(), q.root);
         QCOMPARE(split.value(QStringLiteral("sandbox")).toBool(), true);
         QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), QueueTabRig::title(id));
+        // Named for the item, taken over from its previous worker's pane
+        // (still on screen in a window, its process ended).
+        QCOMPARE(split.value(QStringLiteral("name")).toString(), id);
+        QCOMPARE(split.value(QStringLiteral("replaces")).toString(), pane);
         const queue::Item after = *queue::loadItem(q.qdir, id);
         QCOMPARE(after.state, queue::State::Running);
         QCOMPARE(after.task, before.task);
@@ -8773,6 +8785,74 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(q.rig.read(agent + QStringLiteral("-got")).contains("Add the empty case."),
                                   q.rig.read(agent + QStringLiteral("-got")).constData(), 10000);
         QVERIFY(q.rig.read(agent + QStringLiteral("-got")).contains("kind=\"feedback\""));
+    }
+
+    // A Send back that can't reach a worker (none running, and resuming it
+    // failed) fails with why, and the item keeps the feedback: queue show
+    // gives it (unsent_feedback) for Send back to fill in, until a Send back
+    // delivers it. Never dropped.
+    void queueSendBackKeepsUndeliveredFeedback() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("auto_resume = 0\n"));
+        const QString bin = fakeAgentCli(q, QStringLiteral("claude"));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString id = QStringLiteral("qkeep");
+        QVERIFY(startResumable(q, id, bin + QStringLiteral(" --model m1")));
+        const QString pane = q.window->byPane.keys().first();
+        reportTranscript(q, pane, QStringLiteral("/home/me/.claude/projects/-r/") + conv + QStringLiteral(".jsonl"));
+        QTRY_VERIFY_WITH_TIMEOUT(!queue::loadItem(q.qdir, id)->workerConversation.isEmpty(), 10000);
+        makeWorktree(q, id);
+        QVERIFY(workerGone(q, id, pane));
+
+        const QString text = QStringLiteral("Cover the empty list.\nAnd the null one.");
+        q.window->refuseSplit = [](const QJsonObject&) { return QStringLiteral("Tab limit (20) reached; close a tab first"); };
+        const QJsonObject failed = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                                           {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root},
+                                                           {QStringLiteral("text"), text}});
+        QVERIFY(!failed.value(QStringLiteral("ok")).toBool());
+        const QString why = failed.value(QStringLiteral("error")).toString();
+        QVERIFY2(why.contains(QStringLiteral("couldn't be resumed: Tab limit (20) reached")), qPrintable(why));
+        QVERIFY2(why.contains(QStringLiteral("wasn't delivered")) && why.contains(QStringLiteral("Send back fills it in")),
+                 qPrintable(why));
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
+        QCOMPARE(shown(q, id).value(QStringLiteral("unsent_feedback")).toString(), text);
+
+        // Its worker can't be resumed at all (its worktree gone): refused at
+        // once, and the newer feedback kept.
+        const queue::Item it = *queue::loadItem(q.qdir, id);
+        const QString moved = it.worktree + QStringLiteral(".away");
+        QVERIFY(QDir().rename(it.worktree, moved));
+        const QJsonObject refused = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                               {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root},
+                                               {QStringLiteral("text"), QStringLiteral("Second try.")}});
+        QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(QStringLiteral("wasn't delivered")),
+                 qPrintable(refused.value(QStringLiteral("error")).toString()));
+        QCOMPARE(shown(q, id).value(QStringLiteral("unsent_feedback")).toString(), QStringLiteral("Second try."));
+        QVERIFY(QDir().rename(moved, it.worktree));
+
+        // Sent again, and delivered: no longer kept.
+        q.window->refuseSplit = {};
+        const QJsonObject sent = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                                         {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root},
+                                                         {QStringLiteral("text"), text}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(sent.value(QStringLiteral("error")).toString()));
+        QTRY_VERIFY_WITH_TIMEOUT(q.rig.read(QStringLiteral("claude-got")).contains("Cover the empty list."), 10000);
+        QVERIFY(!shown(q, id).contains(QStringLiteral("unsent_feedback")));
+    }
+
+    // ping says the running cortlandd's build, which cortland-ctl compares
+    // with its own when an action is unknown (an older Cortland, still
+    // running after an install).
+    void pingSaysItsBuild() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QJsonObject pong = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("ping")}});
+        QVERIFY(pong.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(pong.value(QStringLiteral("result")).toObject().value(QStringLiteral("build_id")).toString(),
+                 cortlandd::buildId());
     }
 
     // Resume needs the worker's conversation and its worktree: without

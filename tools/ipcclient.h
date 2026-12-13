@@ -25,6 +25,13 @@ bool sendFireAndForget(const QJsonObject& request);
 // `onLine` until the server closes. False if the connection failed.
 bool stream(const QJsonObject& request, const std::function<void(const QByteArray&)>& onLine);
 
+// When Cortland refused a request for not knowing its action ("Unknown
+// command: queue_resume") and the Cortland running (`runningBuild`, from
+// ping; empty from one too old to say) isn't the build of this client
+// (`ownBuild`): what to tell the person instead, that the running Cortland is
+// older and needs a restart. Empty otherwise, and the error stands.
+QString staleServerError(const QString& error, const QString& runningBuild, const QString& ownBuild);
+
 enum class WaitOutcome { Matched, TimedOut, Disconnected };
 // Like stream(), but returns once `match` accepts a line or `timeoutMs` passes.
 WaitOutcome waitForLine(const QJsonObject& request, int timeoutMs,

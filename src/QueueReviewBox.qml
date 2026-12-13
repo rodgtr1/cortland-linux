@@ -69,8 +69,15 @@ Item {
     property string prefilledFor: ""
     function prefill() {
         const key = (it.id || "") + ":" + (it.review_round || 0)
+        // Feedback a Send back couldn't deliver (no worker, none resumed):
+        // kept on the item, and filled in to try again with.
+        if (it.state === "review" && d.id === it.id && d.unsent_feedback && prefilledFor !== key + ":unsent") {
+            prefilledFor = key + ":unsent"
+            if (!feedback.text.trim()) feedback.text = d.unsent_feedback
+            return
+        }
         // With the item's detail: its reviews hold the whole feedback.
-        if (it.state !== "review" || it.verdict !== "send_back" || prefilledFor === key || d.id !== it.id) return
+        if (it.state !== "review" || it.verdict !== "send_back" || prefilledFor === key || prefilledFor === key + ":unsent" || d.id !== it.id) return
         const text = v.verdictText(it, d)
         if (!text) return
         prefilledFor = key

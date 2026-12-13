@@ -371,6 +371,9 @@ private:
     // Step 2b: tasks, agent mail, worktrees, headless spawn, pane_read, wait_output (daemontasks.cpp).
     QList<panenames::Pane> paneDirectory(IpcConnection* conn, const DaemonSession* caller) const;
     QString shortIdOf(const QString& paneId) const;
+    // Clears `name` from the sessions that don't hold it (exited, or
+    // `replaces`), once a new pane has taken it over (panenames::staleHolders).
+    void releaseName(const QString& name, const QString& replaces, const QString& keepId);
     QString senderLabel(const QString& paneId) const;
     taskboard::Task* taskOfWorker(const QString& paneId, taskboard::Worker** worker = nullptr);
     const taskboard::Task* taskOfWorkerConst(const QString& paneId, const taskboard::Worker** worker = nullptr) const;
@@ -614,6 +617,9 @@ private:
     QString queueSendBackError(const QString& root, const queue::Item& item) const;
     // `done`, when given, hears how it went once it has: at once, or once a
     // gone worker is resumed to take the feedback (empty: sent).
+    // Keeps Send back's undelivered feedback for the next try
+    // (unsentFeedbackPath), and returns `why` saying so.
+    QString queueKeepFeedback(const QString& root, const QString& id, const QString& text, const QString& why);
     QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text,
                               std::function<void(const QString&)> done = {});
     // Resume (docs/queue.md, "Resume"): why `item`'s worker can't be resumed

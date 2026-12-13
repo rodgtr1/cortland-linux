@@ -116,6 +116,19 @@ QList<panenames::Pane> DaemonServer::paneDirectory(IpcConnection* conn, const Da
     return dir;
 }
 
+void DaemonServer::releaseName(const QString& name, const QString& replaces, const QString& keepId) {
+    if (name.isEmpty()) return;
+    for (DaemonSession* s : orderedSessions()) {
+        if (s->paneId() == keepId || s->name().compare(name, Qt::CaseInsensitive) != 0) continue;
+        if (!s->exited && !(!replaces.isEmpty() && s->paneId().compare(replaces, Qt::CaseInsensitive) == 0)) continue;
+        s->meta[QStringLiteral("name")] = QString();
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("pane_renamed")},
+                        {QStringLiteral("sessionId"), s->id},
+                        {QStringLiteral("paneId"), s->paneId()},
+                        {QStringLiteral("name"), QString()}});
+    }
+}
+
 QString DaemonServer::shortIdOf(const QString& paneId) const {
     QStringList all;
     for (const DaemonSession* s : orderedSessions()) {
@@ -580,10 +593,17 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             {QStringLiteral("report"), true},
             {QStringLiteral("command"), QJsonArray::fromStringList(argv)},
         };
+        // replaces: the pane this worker stands in for (a resumed queue
+        // worker's previous one), whose name it takes over. Only from
+        // outside any sandbox.
+        const QString replaces = conn->restricted() || (callerSession && callerSession->isSandboxed())
+                                     ? QString()
+                                     : r.value(QStringLiteral("replaces")).toString();
+        if (!replaces.isEmpty()) split[QStringLiteral("replaces")] = replaces;
         if (r.contains(QStringLiteral("name"))) {
             split[QStringLiteral("name")] = r.value(QStringLiteral("name"));
         } else if (QString e; !w.role.isEmpty() && !panenames::normalized(w.role, &e).isNull() &&
-                              panenames::holderOf(w.role, paneDirectory(nullptr, nullptr)).isEmpty()) {
+                              panenames::holderOf(w.role, paneDirectory(nullptr, nullptr), {}, replaces).isEmpty()) {
             split[QStringLiteral("name")] = w.role;
         }
         if (r.contains(QStringLiteral("cwd"))) split[QStringLiteral("cwd")] = r.value(QStringLiteral("cwd"));
@@ -1090,14 +1110,17 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         return failAndRollback(QStringLiteral("Pane not found"));
     }
 
+    // replaces: the pane the new one stands in for, which gives up its name
+    // to it (as an exited pane does; panenames::holderOf).
+    const QString replaces = sandboxedCaller ? QString() : r.value(QStringLiteral("replaces")).toString();
     QString name;
     if (r.contains(QStringLiteral("name"))) {
         QString err;
         name = panenames::normalized(r.value(QStringLiteral("name")).toString(), &err);
         if (name.isNull()) return failAndRollback(err);
-        if (!panenames::holderOf(name, paneDirectory(nullptr, nullptr)).isEmpty()) {
-            return failAndRollback(QStringLiteral("Another pane is already named \"%1\"").arg(name));
-        }
+        const QList<panenames::Pane> dir = paneDirectory(nullptr, nullptr);
+        if (const QString holder = panenames::holderOf(name, dir, {}, replaces); !holder.isEmpty())
+            return failAndRollback(panenames::takenMessage(name, holder, dir));
     }
 
     QString parent;
@@ -1127,11 +1150,12 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         if (!newTab) fwd[QStringLiteral("pane_id")] = paneId;
         if (pinnedRepo.isEmpty()) fwd.remove(QStringLiteral("worktree_repo"));
         else fwd[QStringLiteral("worktree_repo")] = pinnedRepo;
+        if (replaces.isEmpty()) fwd.remove(QStringLiteral("replaces"));
         // Strip report so Automation doesn't duplicate daemon-owned parentOf;
         // daemon records parentOf + worker binding upon ForwardResponse.
         fwd.remove(QStringLiteral("report"));
         QPointer<IpcConnection> cptr(conn);
-        forwardToWindow(conn, fwd, callerPane, [this, cptr, workerKey, parent, rollbackWorker](const QJsonObject& resp) {
+        forwardToWindow(conn, fwd, callerPane, [this, cptr, workerKey, parent, rollbackWorker, name, replaces](const QJsonObject& resp) {
             if (!resp.value(QStringLiteral("ok")).toBool()) {
                 rollbackWorker();
                 if (cptr && !cptr->closed()) cptr->reply(resp);
@@ -1141,6 +1165,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
             QJsonObject res = out.value(QStringLiteral("result")).toObject();
             QJsonObject paneObj = res.value(QStringLiteral("pane")).toObject();
             const QString newPaneId = paneObj.value(QStringLiteral("pane_id")).toString();
+            if (!newPaneId.isEmpty()) releaseName(name, replaces, newPaneId);
             if (!parent.isEmpty() && !newPaneId.isEmpty()) m_parentOf.insert(newPaneId, parent);
             if (!workerKey.isEmpty()) {
                 const QString tid = workerKey.section(QLatin1Char(' '), 0, 0);
@@ -1221,7 +1246,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         for (const QJsonValue& v : r.value(QStringLiteral("sandbox_rw")).toArray())
             if (v.toString().startsWith(QLatin1Char('/'))) extras.extraRw << QDir::cleanPath(v.toString());
     }
-    auto finishHeadless = [this, conn = QPointer<IpcConnection>(conn), argv, name, extraEnv, extras, parent, workerKey,
+    auto finishHeadless = [this, conn = QPointer<IpcConnection>(conn), argv, name, replaces, extraEnv, extras, parent, workerKey,
                            sandboxed, sandboxAllowNetwork, branch, rollbackWorker, headless](const QString& finalCwd,
                                                                                    const QVariantMap& confine) {
         if (!conn || conn->closed()) {
@@ -1240,6 +1265,7 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
             conn->reply(ipcFail(spawnErr.isEmpty() ? QStringLiteral("Failed to spawn headless session") : spawnErr));
             return;
         }
+        releaseName(name, replaces, newPaneId);
         if (!parent.isEmpty()) m_parentOf.insert(newPaneId, parent);
         created->paneless = true;
         if (headless) {

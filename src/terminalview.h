@@ -206,6 +206,10 @@ public:
     }
     bool daemonBacked() const;
     bool reattachedExited() const { return m_reattachedExited; }
+    // Its process has ended (or its session was gone when it reattached),
+    // though the pane may stay on screen. Such a pane holds no name: a new
+    // pane can take it over (panenames::holderOf).
+    bool processExited() const { return m_exited || m_reattachedExited || m_attachFailed; }
     bool attachFailed() const { return m_attachFailed; }
     Q_INVOKABLE void closeSession();
     void pauseForDisplacement();
@@ -447,6 +451,7 @@ private:
     };
     std::optional<PendingLaunch> m_pendingLaunch;
     bool m_running = false;
+    bool m_exited = false;  // its process finished
     bool m_connecting = false;
     bool m_started = false;
     bool m_hasSelection = false;
