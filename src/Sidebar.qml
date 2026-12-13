@@ -38,6 +38,8 @@ Rectangle {
     function addQueueItem() { queuePanel.addItem() }
 
     // Puts the cursor in the search field, or the tree, once its panel shows.
+    // The proof card's Merge it (ChangesPanel.askMerge).
+    function askMerge(path) { changesPanel.askMerge(path) }
     function focusPanel() {
         if (panel === "search") searchPanel.focusField()
         else if (panel === "files") filesPanel.focusTree()

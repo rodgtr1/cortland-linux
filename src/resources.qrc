@@ -3,6 +3,7 @@
         <file alias="Main.qml">Main.qml</file>
         <file alias="AgentsPanel.qml">AgentsPanel.qml</file>
         <file alias="ApprovalCard.qml">ApprovalCard.qml</file>
+        <file alias="ProofCardView.qml">ProofCardView.qml</file>
         <file alias="PaneGrid.qml">PaneGrid.qml</file>
         <file alias="Sidebar.qml">Sidebar.qml</file>
         <file alias="ChangesPanel.qml">ChangesPanel.qml</file>

@@ -1,4 +1,5 @@
 #include "daemonserver.h"
+#include "proof.h"
 
 #include "riskalarm.h"
 
@@ -340,6 +341,15 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     if (!s || !s->agent) return;
     const QString pid = s->paneId();
     const QString state = s->agent->stateName();
+    // A new turn: a plain pane's proof was for the one before.
+    if (m_paneProofs.contains(pid) &&
+        proof::startsTurn(m_lastAgentEvent.value(pid).value(QStringLiteral("state")).toString(), state,
+                          s->agent->hookAuthoritative())) {
+        m_paneProofs.remove(pid);
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("proof")},
+                        {QStringLiteral("paneId"), pid},
+                        {QStringLiteral("proof"), QJsonObject()}});
+    }
 
     QJsonObject ev{{QStringLiteral("type"), QStringLiteral("agent_state")},
                    {QStringLiteral("pane_id"), pid},
@@ -650,8 +660,10 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
     }
     client->setWindowClient(true);
     client->setWindowToken(assignedToken);
-    if (WindowAttachment* w = findWindowByToken(assignedToken))
+    if (WindowAttachment* w = findWindowByToken(assignedToken)) {
         w->headlessChecks = obj.value(QStringLiteral("headlessChecks")).toBool(false);
+        w->proofRuns = obj.value(QStringLiteral("proofRuns")).toBool(false);
+    }
 
     // Seed sessionAutoApprove only when no other window was already attached (or
     // on takeover), so a joining window never overwrites daemon state passively.
@@ -941,6 +953,13 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         return;
     }
 
+    // A pane's proof commands it runs for us (proof_run) wait for its checks, or start.
+    if (kind == QLatin1String("proof_waiting")) {
+        proofWaiting(obj.value(QStringLiteral("paneId")).toString(), qint64(obj.value(QStringLiteral("atMs")).toInteger(0)),
+                     obj.value(QStringLiteral("waiting")).toBool());
+        return;
+    }
+
     // A window saved an answer about a fetched verify.toml.
     if (kind == QLatin1String("verify_answered")) {
         if (m_verify) m_verify->recheckAnswers();
@@ -1074,6 +1093,10 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         {QStringLiteral("tasks"), taskSnap.value(QStringLiteral("tasks"))},
         {QStringLiteral("parentOf"), taskSnap.value(QStringLiteral("parentOf"))},
     };
+    // Proof from panes that aren't task workers (a worker's is in `tasks`).
+    QJsonObject proofs;
+    for (auto it = m_paneProofs.cbegin(); it != m_paneProofs.cend(); ++it) proofs[it.key()] = it.value();
+    snap[QStringLiteral("proofs")] = proofs;
     return snap;
 }
 

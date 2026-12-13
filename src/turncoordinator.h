@@ -55,6 +55,8 @@ public:
     // The "N files changed" line of an Agents row for these panes (one
     // tab's): {count, paneId, repositoryRoot}; count 0 for no line.
     Q_INVOKABLE QVariantMap rowFiles(const QStringList& paneIds) const;
+    // The files a pane's last turn changed, repository-relative.
+    QStringList turnFiles(const QString& paneId) const;
     int changedFilesTick() const { return m_changedFilesTick; }
     // Recomputes every ready or done pane's files, so a commit or rewind
     // made since shows (the Agents panel calls this when it appears).

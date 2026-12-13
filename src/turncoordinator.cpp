@@ -164,6 +164,12 @@ QVariantMap TurnCoordinator::rowFiles(const QStringList& paneIds) const {
     return {{"count", files.count}, {"paneId", files.paneId}, {"repositoryRoot", files.repositoryRoot}};
 }
 
+QStringList TurnCoordinator::turnFiles(const QString& paneId) const {
+    QStringList out;
+    for (const turns::ChangedFile& f : m_files.entries().value(paneId).files) out << f.path;
+    return out;
+}
+
 void TurnCoordinator::checkFinishedTurn(const QString& paneId, turns::AgentState previous) {
     const QString cwd = m_directory.value(paneId);
     if (cwd.isEmpty()) return;
