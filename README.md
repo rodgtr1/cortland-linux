@@ -230,6 +230,290 @@ commands = [
 Each command has `timeout_seconds` (600 by default). Panes on a remote host
 don't run checks; workers there with no pane do.
 
+## Proof
+
+When an agent finishes, Cortland shows *that it works* instead of asking you to
+read the diff: the agent sends a short checklist mapping each part of your
+request to its proof. Cortland, not the agent, decides how loudly to show it
+on the agent's row in the Agents panel:
+
+- **Nothing** when no files changed.
+- **One line** by default: `Fixed RSS dates · checks passed`.
+- **Proof ready**, with the summary and each part and how it was judged, when the
+  change touched interface files (`*.html *.css *.scss *.tsx *.jsx *.vue
+  *.svelte *.qml` and templates), the project says so, your request asked
+  ("show me it works", "prove it"), the risky change alarm flagged it, or the agent
+  asked for it. The agent can raise the level, never lower it.
+
+A task's worker that changed files and reports without proof is asked once to
+send it; if it still doesn't, its row gets the line from its report and the
+checks, as a "Proof ready — no proof sent" card when Cortland called for one. Which files call for a card is set per repository in
+`.cortland/verify.toml`; `always` beats `never`, and `never = ["**"]` turns
+cards off for changed files and risky changes alike:
+
+```toml
+[proof]
+always = ["migrations/**"]   # these call for a card too
+never = ["docs/**"]          # these don't, even when they're interface files
+```
+
+Agents send proof with `cortland-ctl proof`, as JSON on stdin:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Fixed RSS dates",
+ "parts": [{"asked": "dates in RFC 822", "kind": "command", "run": "./feed show 1",
+            "expect": {"contains": ["Tue, 01 Dec 2026 10:00:00 +0000"]}},
+           {"asked": "old links keep working", "proof": "", "kind": "note"}]}
+JSON
+```
+
+`kind` is `test`, `command`, `note` or `screenshot`; `"proof": ""` marks a part
+it couldn't prove, and `"want": "card"` asks for the full card.
+
+**Evidence, not claims.** Cortland keeps three things apart for each part:
+where its proof comes from (the agent's words, or something Cortland ran
+itself), what came of running it, and the judgment. Only one judgment counts:
+
+| Judgment | When |
+|---|---|
+| **verified** | Cortland ran it, and an expected result it checked held (`expect` on a command, an `expect` or `gone` step in a browser) |
+| **seen, not checked** | Cortland ran the command or took the screenshots and nothing failed, but there was nothing to check them against |
+| **the agent's word** | a note, a test the agent says passes, a command it didn't give Cortland to run |
+| **not proved** | no proof at all |
+| **failed** | it ran and failed, or what it expected didn't hold |
+| **couldn't run** | no site or browser, over the limit, not allowed, Cortland restarted |
+
+So a note, a command that merely exits 0, screenshots of a success toast, or a
+part left out never earn **Works** on their own. `cortland-ctl proof` says
+which parts can't be verified as sent (and still sends them). It works from a
+task's worker (kept with the worker, in the task file) and from any other pane.
+The queue's workers and reviewers are left out: their briefs don't mention
+proof, they're never asked for it, `cortland-ctl proof` from one is refused,
+and their rows get no proof line or card. The queue panel is where their work
+is checked, reviewed, accepted and sent back. A task counts as the queue's by
+its fields (led by the queue, or carrying a queue item), not its title.
+
+### Command proof
+
+For a command-line tool or an API, the strongest proof is the command and its
+real output. A `command` part can carry `run`, and Cortland runs it itself, in
+the agent's checkout, instead of taking the agent's word for what it printed:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Added --json to feed list",
+ "parts": [{"asked": "feed list prints JSON", "kind": "command", "run": "./feed list --json | head -5"}]}
+JSON
+```
+
+It runs the way the checks run, through the same code: `sh -c` in the agent's
+repository or worktree, with the checks' environment (plus `CORTLAND_PROOF=1`),
+in its own process group. The commands come from the agent, so they get the
+care a fetched `verify.toml` does: for a sandboxed agent they run inside its
+sandbox, with its own mounts, never on your machine outside it (and not at all
+without bubblewrap); for an agent that isn't sandboxed they run as its checks
+would, which is no more than the agent could run itself. A `command` part
+without `run` is the agent's word, like any other part, and a `result` the
+agent sends is ignored.
+
+Exiting 0 only shows that something ran. To verify the part, say what the
+output must show with `expect`:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Added --json to feed list",
+ "parts": [{"asked": "feed list prints JSON", "kind": "command", "run": "./feed list --json",
+            "expect": {"exit": 0, "contains": ["\"title\": \"Hacker News\""], "lacks": ["Traceback"]}},
+           {"asked": "a bad flag says how to use it", "kind": "command", "run": "./feed list --nope",
+            "expect": {"exit": 2, "contains": "usage: feed"}}]}
+JSON
+```
+
+`exit` (default 0) is the exit code it must end with, `contains` text (or a
+list) its output must have, `lacks` text it mustn't. The part is verified
+when all of them hold and at least one `contains` text was found; a timeout,
+another exit code, a missing text or a forbidden one fails it. A `contains`
+text that's in the command itself (`echo Saved`, expecting `Saved`) doesn't
+count, and neither does `exit` alone. The card lists each expected result
+with ✓ or ✗ beside the command.
+
+Limits, in `[proof]` in `.cortland/verify.toml`:
+
+```toml
+[proof]
+command_timeout = 60   # seconds per command (default 60, at most 3600)
+max_commands = 5       # commands run per proof (default 5, at most 20); the rest aren't run, and count as unproven
+```
+
+Each command's output is kept up to 16 KB: past that, its first and last 8 KB,
+with a `[… 93 KB cut …]` line between them. `expect` is checked on what the
+command printed and was kept, the first and last parts each on their own
+(never the `[… cut …]` line, nor across it): a `contains` text that isn't
+there when the middle was cut can't be judged, so that part is only seen, not verified (put what you expect near the
+end, or print less). On the card each command shows under its part in a
+monospace block, with how it ended (`Ran · exit 0`, `Ran · exit 2`, `Ran ·
+timed out after 60 s`) and its output, folded after 20 lines with **Show all**. The task's log gets a line per command once
+they've run.
+
+### Screenshot proof
+
+For an interface change, a picture is the proof people trust. An agent's
+sandbox often can't run a server or a browser, so Cortland takes the
+screenshots itself. A `screenshot` part can carry `steps`:
+
+```sh
+cortland-ctl proof <<'JSON'
+{"summary": "Settings save the display name",
+ "parts": [{"asked": "the new name is kept after saving", "kind": "screenshot",
+            "steps": [{"open": "/settings"}, {"type": "Ada", "into": "#name"},
+                      {"click": "text=Save"}, {"wait": "text=Saved"}, {"gone": ".error"},
+                      {"reload": true}, {"expect": "#name", "value": "Ada"},
+                      {"shot": "After a reload"}]}]}
+JSON
+```
+
+The steps: `open` a path on the site, `click` and `wait` for a selector
+(CSS, or `text=Save` for the smallest visible element with that text; `wait`
+also takes milliseconds), `type` text, into a field or wherever the focus is,
+`reload` the page and wait for it, and `shot` a screenshot with a caption.
+Two steps check the page instead of driving it: `expect` a selector to be
+visible (with `"text": "…"`, that it shows that text; with `"value": "…"`,
+that a field holds exactly that), and `gone`, that nothing visible matches.
+Each is retried until it holds or its time is up, and then the part fails,
+saying what the page had (`expected #name to have the value "Ada"; it has ""`).
+A part with no `shot` gets one after its last step. Each step has 10 seconds.
+
+A part is verified only when every step worked and an `expect` or `gone`
+held. A "Saved" toast proves a toast: steps that type, click Save and wait for
+"Saved" are only seen, not verified, and so is reading a value back where it
+was typed with no `reload` or `open` between (the page still holds it, saved
+or not). To show something was kept, reload and expect it.
+
+Cortland needs to know how to start the site, once per project, in
+`.cortland/verify.toml`:
+
+```toml
+[proof]
+serve = "npm run dev"            # started in the agent's checkout
+url = "http://localhost:5173"    # where it answers
+serve_timeout = 60               # seconds to wait for url to answer (default 60, at most 600)
+```
+
+`serve` is a command from the repository, so it's treated like its checks: in
+a verify.toml that came with a cloned repository it starts nothing until you
+allow that file (it's listed in the same question as the checks' commands,
+and **Always allow** or **Allow once** covers both). Until then a screenshot
+part says "Approve this repository's checks to let Cortland start its site"
+and the card has no Try it.
+
+It starts `serve` in the agent's repository or worktree, the way proof
+commands run (in the agent's sandbox when it has one, and not at all when
+that sandbox has no network), waits until `url` answers, runs each part's
+steps in a headless browser, then stops the browser, the server and
+everything they started. If something already answers at `url` (your own
+dev server, say), it doesn't start a second one there. It's said on the card
+instead, so screenshots never come from another checkout. If Cortland is
+killed while they run, whatever was left is cleaned up the next time.
+
+The browser is an installed **Chrome, Chromium, Brave or Edge**, found on
+your PATH and driven headless over the Chrome DevTools Protocol. Only
+Chromium-family browsers work. With no browser, or no `serve` and `url`, the
+part has no screenshots and the card says why; nothing else changes.
+
+On the card, a part's screenshots sit under it to flip through, each with its
+caption; click one to open it full size. A step that fails (nothing matches,
+an error page, a page that doesn't load, an `expect` that doesn't hold) ends
+that part: the card shows the steps with the failed one marked, the error,
+and a screenshot of the page as it was then, and the part has failed. Errors thrown on the page are
+listed under it. Up to 5 screenshot parts run per proof.
+
+**Try it.** When the project has `serve` and `url`, the card has a **Try it**
+button. It starts the site in the agent's checkout the same way and opens
+`url` in your own browser. The site keeps running until you close the card,
+open another one, or its proof goes out of date (Send it back, or the agent's
+next turn), so the agent's next proof can start the site again.
+
+Pages behind a login need a test account the steps can log in with (`type`
+into the login form, `click` its button). Cortland has no login handling of
+its own.
+
+### The proof card
+
+Click a **Proof ready** row, or a proof line, and the proof card opens over
+the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
+
+- **The summary** the agent sent.
+- **A verdict** from the checks, the risky change alarm and how each part was
+  judged: `Works. All 3 checks passed, no risky changes found, both parts
+  verified.` only when the checks passed, the alarm found nothing, every part
+  is verified and nothing you asked for is left out. `Doesn't work.` when the
+  checks or a part failed; `Not checked yet.` while either runs; `Needs a
+  look.` for anything else: a risky change, a part that's only seen or only the
+  agent's word, one that couldn't run, one you asked for that no part shows.
+  With no checklist in your request it says `Works as far as shown.` at best.
+  Click the ⚠ line to see what the alarm found.
+- **What was asked**: when your request (or the worker's part) has one list of
+  items, `- like this`, each item with ✓ when a verified part shows it, ~ when
+  only weaker proof does, and ✗ **no part shows it**. That list comes from the
+  task, not from what the agent sent, so a part it left out still shows. A
+  request in prose, or with several lists, has no reliable checklist: the card
+  says **Coverage unknown** instead, and compare the parts with your request
+  yourself.
+- **What the agent showed**: each part it listed, with its judgment as a chip
+  (`command · verified`, `screenshot · seen, not checked`, `note · the agent's
+  word`, …), the agent's own words, what Cortland ran (a command's exit status
+  and output, see Command proof; screenshots, see Screenshot proof), and each
+  expected result with ✓ or ✗. A part with no proof says **No proof**, in red.
+- **Merge it**, by the path that already finishes that agent's work: a linked
+  worktree opens the Changes panel's Merge dialog for its branch (and a task's
+  worker is accepted once the merge lands); a task's worker in the main
+  checkout is accepted (`cortland-ctl task accept`). An agent in the main
+  checkout that isn't a worker has nothing to merge.
+- **Try it**, when the project sets `[proof] serve` and `url`: the site,
+  started in the agent's checkout, opens in your browser, and stops when the
+  card closes or its proof goes out of date.
+- **Send it back**, with your note. It's typed into the agent's pane the way
+  review comments and failed checks are, with the parts that aren't verified
+  (and why) and what you asked for that no part shows listed under it.
+
+Once the agent starts its next turn the card says its proof is out of date, and
+both actions are off. For a task's worker, Send it back also tells its task: the
+worker is working again and its proof is set aside, so neither the card nor its
+lead takes the old results for the fixed work.
+
+### Proof for the lead
+
+A lead agent sees what you see. `cortland-ctl task status <task>` gives each
+worker that sent proof a `proof` object with the same judgments as the card:
+an overall `outcome` (`verified`, `needs_a_look`, `failed`, `pending`), each
+requirement from your request and whether a verified part covers it, and each
+part with its source (the agent's word, or what Cortland ran), its outcome,
+errors, expected results and screenshot files. The delegate and
+cortland-panes skills tell leads to read it before `task accept` and to send
+the worker back with what's wrong otherwise. The lead's feedback, like your
+Send it back, sets that proof aside until the worker sends proof for the fixed
+work; a new attempt replaces the old, and the task file keeps them all.
+
+The standalone flow, then: a lead starts workers (`task spawn`, or "delegate
+this"), each sends `cortland-ctl proof` before it reports, Cortland runs and
+judges it, the lead reads `task status` and accepts or sends feedback, and you
+get the card. Queue items don't take part: the queue checks, reviews,
+accepts and sends back its own items in the queue panel (docs/queue.md).
+
+What this can't tell: Cortland checks what the agent's `expect` says to
+check, not whether that is the right thing to check (a toast still proves only
+a toast), and it matches parts to your checklist by their words: a part covers an item
+when it is the item, or has every one of its words, however short, and says
+"not" or "never" alike; "+" and "#" count, so "Support C" isn't "Support C++",
+and a flag keeps its case, so "-v" isn't "-V". A part that is one item never covers another it contains or shares
+words with ("Cancel must not save settings" doesn't cover "Save settings",
+"Export invoices as CSV" doesn't cover "… as PDF"), and one that fits several
+items, or two items that read the same, covers none. So a part worded very differently from your item
+counts as missing, and one that merely repeats its words counts as covering
+it. Text in the middle of a long cut
+output can't be checked, and a page behind a login needs steps that log in.
+
 ## Risky changes
 
 When an agent's turn ends, Cortland scans what it changed and puts a line on

@@ -35,6 +35,9 @@ HEADERS += \
     ../src/streamscanner.h \
     ../src/shellintegration.h \
     ../src/config.h \
+    ../src/proof.h \
+    ../src/proofsite.h \
+    ../src/proofcard.h \
     ../src/verify.h \
     ../src/handoff.h \
     ../src/panelayout.h \
@@ -47,6 +50,7 @@ HEADERS += \
     ../src/queuemodel.h \
     ../src/markdowntext.h \
     ../src/editor/markdownreader.h \
+    ../src/turnsnapshots.h \
     ../src/sessionstore.h \
     ../src/keymap.h \
     ../src/terminalcore.h \
@@ -97,6 +101,9 @@ SOURCES += \
     ../src/streamscanner.cpp \
     ../src/shellintegration.cpp \
     ../src/config.cpp \
+    ../src/proof.cpp \
+    ../src/proofsite.cpp \
+    ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/handoff.cpp \
     ../src/panelayout.cpp \
@@ -109,6 +116,7 @@ SOURCES += \
     ../src/queuemodel.cpp \
     ../src/markdowntext.cpp \
     ../src/editor/markdownreader.cpp \
+    ../src/turnsnapshots.cpp \
     ../src/sessionstore.cpp \
     ../src/keymap.cpp \
     ../src/terminalcore.cpp \

@@ -1966,12 +1966,307 @@ any pane that isn't some task's worker (the person).
 |---|---|---|
 | `task_new` | `text` (the request, verbatim, required), `name` (title) | Makes the calling pane the lead; replies `{task, file}`. |
 | `task_spawn` | `task`, `command` (argv, required), `role`, `text` (its part, ≤ 8000), `done_when` (≤ 4000), `brief` (bool), `name`, `direction`, `cwd`, `worktree`, `headless` (bool) | Splits beside the lead like `pane_split` with `report:true` and `focus:false`, registers the new pane as the next worker, and replies with its PaneInfo. The pane is named after the role when that name is free. With `headless` (default: config `[tasks] headless_workers`), the worker runs in cortlandd with no pane even while a window is attached; PaneInfo gains `headless: true`. It keeps its pane id, so `pane_read`, `pane_send_text`, `wait_*`, `ask`/`report` and approvals work as for a pane. Windows hear a `session_opened` StateEvent with `meta.headless: true`, list it in the Agents inbox rather than reopening it as a tab, and attach it to a pane only when asked; attaching clears `meta.headless`. `pane_split` takes `headless` too. There is no limit on how many workers a task starts. |
-| `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. |
+| `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
-| `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
+| `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
+| `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running, proof?, proof_asked?}]}`. `proof` is the worker's current proof, judged as the proof card judges it (`proof::results`, see "Proof for the lead" below); `proof_asked` is true once Cortland asked it for proof. Neither is ever there for a queue task. |
+| `task_send_back` | `pane_id` (the worker), `text` (the note) | The proof card's Send it back, after it pasted the note to the worker: from the lead or the person (not a queue task's worker, not another task's worker). Logs it as `sent back`, sets a worker that `reported`, was `waiting on lead` or `accepted` back to `working`, and sets its proof aside (below). Replies like `task_status`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). A worker alone in its tab closes with its tab. |
 | `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane (one alone in its tab with its tab). Worktrees stay. |
+
+### Proof
+
+Cortland decides how loudly a worker's finished work is shown, from its own
+signals, once the worker has reported (or, for any other pane, once its turn
+is done and it sent proof):
+
+- **nothing**: no files changed (the agent's proof raises it to a line);
+- **line** (default): the proof's summary, else the report's first line, then
+  the checks;
+- **card**: the changed files include interface files (`*.html *.htm *.css
+  *.scss *.tsx *.jsx *.vue *.svelte *.qml`, `**/templates/**` and template
+  extensions: `src/proof.cpp`, `interfaceGlobs`), the repository's `[proof]`
+  `always` globs match one, the request or the worker's part asks for proof
+  ("show me it works", "prove it", "with proof"; not a bare "show me"), the risky change alarm has a warning on the pane, or
+  the proof has `want: "card"`. Skipping proof never lowers it: a card with
+  none sent stays a card, titled "Proof ready — no proof sent", with the line
+  as its text.
+
+The agent can raise the level, never lower it. Files changed are the worker's
+working tree against its oldest turn snapshot (committed changes count), kept
+on the worker as `changed` once looked at. `[proof]` in `.cortland/verify.toml`
+(beside `[verify]`; read whether or not its commands were allowed) has
+`always = [globs]` and `never = [globs]`: `always` beats `never`; `never` takes
+files off the interface list, and when it covers every changed file the risky
+change signal is off too (`never = ["**"]` turns cards off for changed files).
+Globs: `*` and `?` within a folder, `**` across; one without `/` matches a
+file name anywhere.
+
+When a worker reports with files changed and no proof, Cortland asks it once,
+as mail `<cortland kind="proof">…</cortland>`, and sets `proofAsked` on the
+worker; it never asks again. Inbox rows carry `proofLevel` (`line`/`card`),
+`proofLine`, `proofWhy`, `proof` (the stored proof), `proofAsked` and
+`proofAskedFrom` (below), and for a card `proofTitle` ("Proof ready") and
+`proofText`: the summary, then a line per part, `<mark> asked: <what> —
+<judgment>` (`~ dates: test feed_dates (test) — the agent's word`, `✓ dates:
+$ ./feed show 1 → exit 0 — verified`, `✗ links: not proved`), then `✗ item:
+asked for, no part shows it` for each checklist item no part covers. Marks:
+`✓` verified, `~` seen or the agent's word, `…` still running, `✗` the rest.
+
+**Judging the parts** (`proof::evidence`). Each part's source (the agent's
+`proof` text, or what Cortland ran: `run`, `steps`), its execution (`result`)
+and the judgment are kept apart; the judgment is computed from the other two
+whenever it's shown, never stored, so proofs stored before it (no `expect`, no
+assertion steps) load as they were and are judged the same way:
+
+| judgment | `evidenceName` | when |
+|---|---|---|
+| verified | `verified` | `run` with `expect`: every expected result held and a `contains` text that isn't in the command was found; `steps` that all worked, with an `expect` step that counts |
+| seen, not checked | `observed` | it ran (or the steps worked) but nothing that counts was checked: no `expect`, `exit` only, a `contains` text from the command itself, an `expect` reading back what was typed (the typed-into field's value or text, any part of it, or text that is part of what was typed or holds it, whitespace and case aside) with no fresh document between (a `reload`, or an `open` of another page: an `open` that only changes the `#fragment` of the page that's open keeps the typing), or one that can't be judged because the output's middle was cut |
+| the agent's word | `reported` | no `run` or `steps`, and `proof` isn't empty |
+| not proved | `unverified` | no `run` or `steps`, and `proof` is empty |
+| failed | `failed` | `failed`, `timedOut`, a different exit code, a missing or forbidden text, a step or check that didn't hold |
+| couldn't run | `blocked` | `error` or `skipped` |
+| still running | `pending` | `""`, `running` or `waiting` |
+
+**Negative checks need a positive one.** A `gone` step, or a `lacks` text,
+passes on any wrong page or output (an error page, a login redirect, a blank
+load, the wrong program), so it counts toward verified only beside a positive
+check that held and counts on the same page or output: for `gone`, an
+`expect` (visible, `text` or `value`) between the same `open`/`reload`
+boundaries; for `lacks`, a `contains` of the same command. Otherwise it's
+shown as held but not counted, with why, and a part whose only passing checks
+are negative stays unverified.
+
+`proof::proved` is "verified". `proof::assertions` lists each expected result
+(`{what, state: held|failed|unknown|notRun|pending, counts, why}`) for the card.
+
+**What was asked** (`proof::requirementsIn`). The row's `proofAsked` is the
+person's checklist, from the task, never from the agent: the top-level items
+of the one list (`- `, `* `, `+ `, `1.`, `1)`, `- [ ] `; outside code fences)
+(`proof::askedFor`). A task's sole worker answers for the whole `request`: its
+items, then every item of the worker's `part` the request doesn't already
+have (two of the part's own that read the same are both kept, and ambiguous), so a part
+listing less never drops the rest; another worker gets its `part`'s.
+`proofAskedFrom` is `request`, `part` or `both`. An item keeps its indented
+wrapped lines and nested items (`- Export CSV` over `  and PDF` is `Export CSV
+and PDF`); a line that isn't indented straight after an item may or may not
+be part of it, so that text has no reliable checklist. A sole worker's request
+with lists but no reliable checklist (two lists, such a line, or too many
+items) leaves coverage unknown: the worker's own list, perhaps a piece of it,
+doesn't stand in for it. Text with no list or more than one has
+no reliable checklist: both are empty, and the card says coverage is unknown.
+A plain pane has none. A part covers an item (`proof::covers`) when its
+`asked` is the item (ignoring case and punctuation, except `+` and `#` in a
+word, and a word's leading `-` or `--` with the flag's case: `C`, `C++` and
+`C#` differ, and so do `-v` and `-V`), or has every one of the item's words but
+short common ones (`the`, `a`, `to`, …), however short, and the same
+negations (`not`, `no`, `never`, `don't`, …). `proof::coverage` is conservative: a part that is an
+item covers only that item, never another it contains or shares words with
+("Cancel must not save settings" leaves "Save settings" missing; "Export
+invoices as CSV" leaves "Export invoices as PDF" missing), and a match that
+fits more than one item covers none: a partial match of several, or two items
+that read the same once case and punctuation are gone.
+
+**The verdict** (`proofcard::verdict`): `Doesn't work.` when the checks failed
+or can't run, or a part failed; `Not checked yet.` while the checks or a part
+run; `Needs a look.` for a risky change, no proof, a part that isn't verified,
+or a checklist item no part covers; `Works.` only when the checks passed and
+every part is verified and every item covered; with no checklist, `Works as
+far as shown.`; with no checks, `Looks done.`. The text goes on to say the
+checks, the risky changes, how many parts are verified and what each kind of
+short is (`1 of 3 parts verified, 1 seen but not checked, 1 only the agent's
+word`), and `N of M things asked for have no part` or `coverage unknown: the
+request has no single checklist`. After "Proof saved.", `cortland-ctl proof` lists
+each part that can't be verified as sent (`proof::hints`); it's sent anyway.
+
+The queue's tasks (`taskboard::isQueueTask`: `leadPane` is `queue:<root>`, or
+the task has a `queueItem`; never read from the title) are left out of all of
+this: their workers' and reviewers' briefs have no proof paragraph, they're
+never asked, `task_proof` from one fails ("proof isn't for queue items: …")
+and stores nothing, and their inbox rows carry no proof fields, so no proof
+card opens for them. The queue's own `queue_accept` and `queue_send_back`
+act on its items.
+
+**Proof for the lead.** A worker's current proof is in `task_status`
+(`cortland-ctl task status <task>`, the read a lead already has: a sandboxed
+pane sees only tasks it leads or works on) as `workers[].proof`, judged by the
+same code as the card (`proof::results`), with the person's checklist from the
+task, never the worker's list:
+
+```json
+{"summary": "Saves the name", "at": "2026-12-13T14:02:11.120Z", "atMs": 1797170531120,
+ "outcome": "failed", "coverage": "known", "asked_from": "request",
+ "counts": {"parts": 2, "verified": 1, "observed": 0, "reported": 0, "unverified": 0,
+            "failed": 1, "blocked": 0, "pending": 0, "missing": 0},
+ "asked": [{"requirement": "Save the name", "state": "weak", "parts": [1]}, …],
+ "parts": [{"asked": "Save the name", "kind": "command", "source": "cortland", "claim": "",
+            "run": "./app show", "expect": {"exit": 0, "contains": ["Ada"]},
+            "outcome": "failed", "state": "passed", "status": "exit 0", "exit_code": 0,
+            "duration_ms": 41, "output": "name: \n",
+            "assertions": [{"what": "output contains \"Ada\"", "state": "failed", "counts": true, "why": "…"}],
+            "covers": [0]},
+           {"asked": "Show it on reload", "kind": "screenshot", "steps": ["open /", "…"],
+            "outcome": "verified", "state": "passed", "shots": [{"label": "Saved", "path": "/home/…/proof-shots/….png", "failure": false}], …}]}
+```
+
+`outcome` is `failed` (a part failed), `pending` (one still runs), `verified`
+(every part verified and no checklist item `missing`; with `coverage`
+`unknown`, nothing says the parts are all that was asked), else
+`needs_a_look`. Each part has the requirement it answers (`asked`), its
+source (`agent`: the worker's word; `cortland`: what Cortland ran), its
+outcome (`proof::evidenceName`), and for what Cortland ran its `state`,
+`status`, `exit_code`, `duration_ms`, `error` (why it failed or didn't run),
+`failed_step`, `output` (`cut` when its middle was dropped), `shots` (PNG
+paths) and `assertions`. The checks aren't in it: they're the checkout's
+(`verify --pane <worker> --wait`).
+
+**Rounds.** Proof is for the work as it was when the worker sent it. A newer
+`cortland-ctl proof` from the worker replaces it (results still running for the
+older one are dropped when they land). A message to the worker from its lead
+(`cortland-ctl send`), or from the person (no pane: the proof card's Send it
+back, recorded with `task_send_back`), before it's accepted starts a new
+round: the proof is set aside, the task log says "Set its proof aside…", and
+neither `task_status` nor the card shows it until the worker sends proof
+again; the log keeps every attempt. Cortland still asks for proof only once.
+A worker's own new turns don't set it aside (it sends proof, then reports, often
+in a later turn); a plain pane's proof lasts one turn (below). The proof is
+saved in the task file, so it's the same after cortlandd restarts or a window
+reattaches; runs it was waiting on come back `error`, "Cortland restarted
+before it finished".
+
+**Standalone proof and the queue.** Proof is for a lead's own workers
+(`task spawn`, the delegate skill) and for plain panes: the agent sends it,
+Cortland runs what it can and judges it, the lead reads it in `task_status`,
+and the person sees the card (Merge it, Try it, Send it back). The queue is
+the other way to check work, and the two don't mix: its items are checked by
+the repository's checks when the worker reports, then by its reviewer and the
+person in the queue panel, which has its own Accept and Send back. A queue
+task's worker or reviewer can't send proof, has no card row and no `proof` in
+`task_status`, and `task_send_back` refuses it.
+
+**Command proof.** A part with `kind: "command"` and `run` is run by whoever
+handles `task_proof` (cortlandd, or a window with none), through
+`VerifyModel::runProofCommands`: the checks' runner, in the caller's checkout
+(its repository root, else its directory), with the checks' environment plus
+`CORTLAND_PROOF=1`, in the caller's sandbox when it is sandboxed (or another
+sandboxed pane works in that checkout; never outside it, and not at all
+without bubblewrap). The first `[proof] max_commands` (default 5) run one after
+another, each stopped after `[proof] command_timeout` seconds (default 60); the
+rest are `skipped`. Stored, each such part has `run`, `expect?: {exit, contains?,
+lacks?}` and `result: {state, exitCode?, durationMs?, timeoutSeconds?, output?,
+note?, cut?, kept?}`; `cut` is true when the middle of the output was dropped,
+and `kept` then holds what the command printed that was kept, `[head, tail]`,
+without the `[… cut …]` line `output` shows between them. `expect`
+is `{"exit": 0–255 (default 0), "contains": text or [text…], "lacks": text or
+[text…]}`, at least one key, at most 10 texts each, a `contains` text never
+blank (spaces alone are in almost any output; one stored before this was
+refused doesn't count); it's judged on what the
+command printed: `output` when nothing was cut, else each of `kept` on its own
+(never the mark, nor a text across the two), so a `contains` text missing from
+a `cut` output is `unknown`, not failed, and a cut proof stored with no `kept`
+finds nothing. `state` is `waiting`,
+`running`, `passed`, `failed`, `timedOut`, `skipped` or `error` (couldn't run:
+`note`). A proof run and the checks never run at once in one checkout: a run
+that comes while that checkout's checks run is `waiting` ("Waiting for the
+checks" on the card) until they finish, passed, failed or stopped, and checks
+that start while a run is going wait for it. Other checkouts aren't held up.
+So that both are in one process, cortlandd has a pane a local window shows
+(whose checks that window runs) run its commands in that window: a
+ForwardRequest `{action: "proof_run", pane_id, commands, timeout, atMs}`,
+sent only to a window that attached with `proofRuns: true`. The window says
+`{kind: "proof_waiting", paneId, atMs, waiting}` as a WindowUpdate when they
+start waiting and when they start, and answers with `{results: [result…]}`.
+A window that goes before answering leaves the parts `error`, "the window
+running it closed before it finished". Parts still `running` or `waiting`
+in a task cortlandd loads when it starts again (it restarted mid-run) become
+`error`, "Cortland restarted before it finished".
+`output` is at most 16 KB: its head and tail at line ends, with a
+`[… N KB cut …]` line between. `state` is what came of running it (`passed` is
+exit 0); whether the part is verified is the judgment's (above). Results land
+on the proof they were started for (matched by `atMs`; a newer proof from the
+pane replaces the run), the worker's task log gets "Ran the proof's commands:"
+with a `<mark> $ command → exit N (judgment)` line each, and a plain pane's
+`proof` StateEvent is pushed again. `proofText` shows such a part as
+`✓ asked: $ command → exit 0 — verified`.
+
+**Screenshot proof.** A part with `kind: "screenshot"` and `steps` is run by
+whoever handles `task_proof`, through `VerifyModel::runProofShots` and
+`src/proofsite.h`. `steps` is 1–30 objects, each one of `{"open": "/path"}`
+(a path on the site: no scheme, host or `//`), `{"click": sel}`, `{"type":
+text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
+caption}`, `{"reload": true}` (reloads and waits for the new page to load), or
+one of the checks: `{"expect": sel}` (a visible match), `{"expect": sel,
+"text": t}` (a visible match whose shown text contains `t`: an input's or
+textarea's text, a select's chosen option labels, never their hidden values,
+else the rendered text; whitespace is collapsed, so `t` can't be blank),
+`{"expect": sel, "value": v}` (a visible form field, an input, textarea or
+select (its chosen option's value), whose value is exactly `v`, which may be
+`""`: an empty field; anything else isn't a field), `{"gone": sel}`
+(no visible match); a selector is CSS or `text=…`, never `text=` with nothing
+(or only spaces or quotes) after it, which would match anything. Visible
+means a box of some size, with neither the element nor an ancestor hidden,
+undisplayed or at opacity 0 (`checkVisibility`), and rendered text leaves out
+hidden descendants: a "Saved" toast in a transparent wrapper isn't shown, by
+`#toast` or by `text=Saved`. A select's rendered text is its chosen
+option labels only, so `text=Draft` doesn't find a select (or a label around
+it) where Draft is an option not chosen. A check is retried until it
+holds or the step's time is up, then fails the part with what the page had
+(`expected #name to have the value "Ada"; it has ""`, `#x is still on the
+page`). An `open` or `reload` whose document answers an HTTP error (400 or
+more) fails at that step (`… answered HTTP 500`), before any later check runs. With `[proof] serve` and `url` set,
+the first 5 such parts run (the rest `skipped`), only once that checkout's
+verify.toml may run, as the checks decide (`VerifyModel::siteRefusal`: a
+fetched file not yet allowed, or declined, is refused with "Approve this
+repository's checks to let Cortland start its site" and no `site`; `serve`
+is listed among the file's commands in the question, and a file with only
+`serve` asks too). The file is judged as it is when the part starts, even
+while the checks run on the copy they started with, and the `serve`, `url`
+and `serve_timeout` used are that judged copy's, never what the caller read
+earlier: a verify.toml pulled in meanwhile can't start a `serve` nobody
+allowed. While that file's provenance is still being looked up the part
+waits, up to 30 s, then is refused with "Cortland couldn't check this
+repository's settings in time"; a newer proof from the pane drops the wait,
+and the pane closing or Cortland stopping answers it with an error. `serve` starts in the
+caller's checkout as a proof command would (its sandbox, refused when that
+sandbox has no network; the checks' environment plus `CORTLAND_PROOF=1`, its
+own process group), after checking nothing answers at `url` already;
+`[proof] serve_timeout` (default 60 s, 1–600) bounds the wait for `url` to
+answer any HTTP response. A headless Chrome, Chromium, Brave or Edge (first
+found on PATH; `CORTLAND_PROOF_BROWSER` names one, or `none`) is driven over
+`--remote-debugging-pipe` with a fresh profile (a private temporary folder,
+`cortland-browser-<pid>-<start>-…`) at 1280×800; each step has 10 s and each
+screenshot 15 s. A screenshot that doesn't come in time fails its part with
+"the screenshot timed out", and the browser dying fails the running part with
+its error at once; either way the parts after it are `error` and don't run.
+One pane's parts run at a time. Then the browser, the server and their process
+groups are killed; groups are recorded in `$XDG_RUNTIME_DIR/cortland/proof-procs`
+while they run, and ones whose Cortland died are killed the next time, and
+their profile folders removed. Stored,
+each such part has `steps` and `result: {state, durationMs?, note?, output?,
+shots?: [{label, path, failure?}], failedStep?}`: `state` `passed`, `failed`
+(`failedStep` from 0 and `note` the error; its last shot, `failure: true`, is
+the page then), `error` (no serve/url, no browser, the site didn't start:
+`note`), `skipped` or `running`; `output` lists errors thrown on the page.
+Screenshots are PNGs under `$XDG_CACHE_HOME/cortland/proof-shots/` (removed
+after 14 days). The stored proof gets `site` (the `[proof] url`, when `serve`
+and `url` are set), for Try it. The task log gets "Took the proof's
+screenshots:" with a `<mark> asked → result (judgment)` line each.
+
+`task_proof_try` (`pane_id`, `stop?`; not from a sandboxed pane) is the proof
+card's **Try it**: it starts that pane's site the same way (refused the same way until allowed) and replies `{url}`
+once it answers (or fails with why); with `stop` it stops it and replies
+`{stopped}`. The card stops it when it closes, shows another pane's proof, or
+its proof goes out of date (sent back, or a new turn), so the agent's next
+proof can start the site at the same `url`. A site left running is stopped
+after two hours, or when its pane closes or Cortland quits.
+
+A pane that isn't a task's worker keeps only its latest proof, for the turn it
+was sent in: when its next turn starts (working from done or idle, by hooks)
+cortlandd drops it and pushes `proof` with an empty `proof`; the window drops
+it too when the pane closes. The WindowAttachAck snapshot has `proofs`
+(`{paneId: proof}`) for a window that attaches later.
 
 **The brief.** When the command's program is an agent CLI (`claude`, `codex`,
 `pi`, `agy`, `antigravity`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, `copilot`), or

@@ -3,6 +3,7 @@
 // helper (docs/protocol.md).
 
 #include "../src/pathutil.h"
+#include "../src/proof.h"
 #include "barstatus.h"
 #include "ipcclient.h"
 
@@ -24,6 +25,13 @@ namespace {
 }
 
 void warn(const QString& message) { fprintf(stderr, "%s\n", message.toLocal8Bit().constData()); }
+
+// `proof`: the parts that can't be verified as sent (proof::hints), said
+// after "Proof saved.".
+QStringList& proofHints() {
+    static QStringList hints;
+    return hints;
+}
 
 void printLine(const QString& s) {
     fputs(s.toUtf8().constData(), stdout);
@@ -692,6 +700,24 @@ QJsonObject makeRequest(const QStringList& args) {
         if (args.size() < 2) throw CliError{cmd + " requires the text (or - to read it from stdin)"};
         return {{"action", "task_" + cmd}, {"text", textArg(args.mid(1))}};
     }
+    if (cmd == "proof") {
+        if (args.size() > 2 || (args.size() == 2 && args[1] != "-"))
+            throw CliError{"proof reads its JSON on stdin: cortland-ctl proof < proof.json"};
+        if (isatty(STDIN_FILENO))
+            throw CliError{"proof reads its JSON on stdin, e.g. echo '{\"summary\": \"…\", \"parts\": [ … ]}' | "
+                           "cortland-ctl proof (see cortland-ctl --help)"};
+        QFile in;
+        if (!in.open(stdin, QIODevice::ReadOnly)) throw CliError{"Couldn't read stdin"};
+        const QByteArray json = in.read(1024 * 1024);
+        proof::Proof p;
+        QString error;
+        if (!proof::parse(json, &p, &error)) throw CliError{"proof: " + error};
+        // What can't be verified as sent: said once it's saved (it's still sent).
+        proofHints() = proof::hints(p);
+        QJsonObject body = proof::toJson(p);
+        body.remove("atMs");
+        return {{"action", "task_proof"}, {"proof", body}};
+    }
     if (cmd == "send") {
         if (args.size() < 3) throw CliError{"send requires a pane and a message"};
         return {{"action", "pane_message"}, {"pane_id", args[1]}, {"text", args.mid(2).join(' ')}};
@@ -786,6 +812,34 @@ QJsonObject makeRequest(const QStringList& args) {
   queue … --repo <path>   any queue command, for that repository's queue instead of this folder's
                           (a worktree's is its main checkout's; a sandboxed pane only ever gets its own)
   ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
+  proof < proof.json                               show the work works, as JSON on stdin:
+                      {"summary": "<one sentence: what was done>",
+                       "parts": [{"asked": "<a part of the request, in the person's words>",
+                                  "proof": "<how it is shown to work; "" if not proved>",
+                                  "kind": "test|command|note|screenshot",
+                                  "run": "<shell command>",       (run: only with kind command)
+                                  "expect": {"exit": 0, "contains": ["<text>"], "lacks": ["<text>"]},
+                                                                  (expect: only with run)
+                                  "steps": [{"open": "/settings"}, {"type": "Ada", "into": "#name"},
+                                            {"click": "text=Save"}, {"wait": "text=Saved"},
+                                            {"reload": true}, {"expect": "#name", "value": "Ada"},
+                                            {"expect": "#status", "text": "Saved"}, {"gone": ".error"},
+                                            {"shot": "Settings saved"}]}],  (steps: only with kind screenshot)
+                       "want": "card"}                 (want is optional: ask for a full card)
+                      list every part of the request, including ones you couldn't prove.
+                      Cortland runs each "run" itself in your checkout (as the checks run, and
+                      in your sandbox if you have one), puts its real output on the card and
+                      checks "expect" against it; for "steps", Cortland starts the site
+                      ([proof] serve and url in .cortland/verify.toml), runs them in a headless
+                      Chrome/Chromium/Brave/Edge, checks each expect/gone (a selector is CSS or
+                      text=…; wait also takes milliseconds) and puts the screenshots on the card.
+                      Each part is judged: verified (an expected result Cortland checked held),
+                      seen but not checked (ran, nothing to check it against), the agent's word,
+                      not proved, failed, or couldn't run. Only verified parts count: the card
+                      says Works only when every part is, the checks passed and nothing in the
+                      request's checklist is left out.
+                      kept with the task's worker (or the pane), and Cortland decides how
+                      loudly to show it: nothing, an inbox line, or a card
   pane list | current
   pane split <pane> [--direction right|down] [--name name] [--cwd dir] [--worktree branch] [--no-focus]
              [--sandbox] [--no-network] [--exec command args...]
@@ -946,7 +1000,7 @@ int runWaitEvent(const QStringList& args) {
 int main(int argc, char** argv) {
     QStringList args;
     for (int i = 1; i < argc; ++i) args << QString::fromLocal8Bit(argv[i]);
-    if (args.isEmpty()) usage();
+    if (args.isEmpty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") usage();
     if (args[0] == "events") return runEvents(args.mid(1));
     if (args[0] == "status") return runStatus(args.mid(1));
     if (args.size() >= 2 && args[0] == "wait" && args[1] == "event") return runWaitEvent(args.mid(2));
@@ -1025,6 +1079,25 @@ int main(int argc, char** argv) {
         if (result.contains("errors"))
             for (const QJsonValue& e : result.value("errors").toArray()) warn(e.toString());
         if (result.contains("note")) warn(result.value("note").toString());
+    } else if (a0 == "proof") {
+        printLine(result.contains("task") ? QStringLiteral("Proof saved with task %1.").arg(result.value("task").toString())
+                                          : QStringLiteral("Proof saved."));
+        if (const int n = result.value("commands").toInt(); n > 0)
+            printLine(n == 1 ? QStringLiteral("Cortland is running its command; the output goes on the card.")
+                             : QStringLiteral("Cortland is running its %1 commands; the output goes on the card.").arg(n));
+        if (const int n = result.value("screenshots").toInt(); n > 0)
+            printLine(n == 1 ? QStringLiteral("Cortland is taking its screenshots; they go on the card.")
+                             : QStringLiteral("Cortland is taking the screenshots for its %1 parts; they go on the card.").arg(n));
+        if (const QString why = result.value("screenshotsNote").toString(); !why.isEmpty())
+            warn(QStringLiteral("No screenshots: %1").arg(why));
+        if (const int skipped = result.value("skipped").toInt(); skipped > 0)
+            warn(QStringLiteral("%1 command(s) over the limit of %2 won't run, and their parts count as unproven")
+                     .arg(skipped)
+                     .arg(result.value("maxCommands").toInt()));
+        if (!proofHints().isEmpty()) {
+            printLine(QStringLiteral("Not verifiable as sent (shown on the card, but not counted as verified):"));
+            for (const QString& h : proofHints()) printLine(QStringLiteral("  - ") + h);
+        }
     } else if (a0 == "ask" || a0 == "report") {
         // Say it went, so a worker doesn't send its report again.
         const bool delivered = result.value("delivered").toBool();

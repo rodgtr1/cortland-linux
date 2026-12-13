@@ -23,6 +23,14 @@ struct Worker {
     QString doneWhen;
     QString command; // what it runs, for the record
     QString status;  // working, waiting on lead, reported, accepted, exited N, closed
+    // Proof (proof.h): what `cortland-ctl proof` sent (proof::toJson), empty
+    // for none; whether Cortland asked for it (it asks once, never twice);
+    // and the files it changed, repository-relative, as looked at when it
+    // reported or sent proof (`changedKnown`).
+    QJsonObject proof;
+    bool proofAsked = false;
+    QStringList changed;
+    bool changedKnown = false;
 };
 
 struct Entry {
@@ -85,12 +93,31 @@ QString brief(const Task& task, const Worker& worker);
 // wait meanwhile, as it builds and tests in the same checkout (VerifyModel).
 bool atWork(const Worker& worker);
 
+// A message from the lead, or from the person, to a worker that hasn't been
+// accepted starts a new round: its proof was for the work before, so it's
+// set aside (cleared; the task log keeps it) and the card and `task_status`
+// show none until the worker sends proof again. True when there was proof.
+bool feedbackSetsProofAside(Worker& worker);
+// Send it back (the proof card's, or `task_send_back`): a worker that reported,
+// asked, or was accepted goes back to "working", and its proof is set aside
+// as above, whatever its status. True when there was proof.
+bool sendBack(Worker& worker);
+// The task log's note when proof is set aside.
+QString proofSetAsideText();
+
 // How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
 QString label(const Worker& worker);
 
 // The repository whose queue leads the task (its lead is "queue:<root>"), else
 // empty.
 QString queueRoot(const Task& task);
+
+// A task the queue runs (its worker and reviewer are the queue's): its lead is
+// the queue ("queue:<root>") or it carries its queue item. Read from these
+// fields, never the title, which the person may rename and an ordinary task
+// may happen to share ("Queue q1a2b: …"). Proof (proof.h) leaves these out:
+// the queue has its own checks, review, Accept and Send back.
+bool isQueueTask(const Task& task);
 
 // Serialization for daemon/window sync, task file persistence, and live takeover handoff.
 QJsonObject toJson(const Task& task);
