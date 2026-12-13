@@ -15,6 +15,7 @@ struct Pane {
     QString tabId;
     QString tabTitle;  // the title the tab strip shows
     QString alias;     // a task worker's id ("tk3f9.2"), checked before names
+    bool exited = false;  // its process has ended (the pane may still be on screen)
 };
 
 // The short id people use for a pane, as shown on its tab or header without
@@ -43,8 +44,22 @@ QString normalized(const QString& raw, QString* error);
 // panes so the caller can pick one).
 QString resolve(const QString& target, const QList<Pane>& panes, QString* error);
 
-// The pane, other than `exceptId`, already named `name` (ignoring case), or
-// an empty string.
-QString holderOf(const QString& name, const QList<Pane>& panes, const QString& exceptId = {});
+// The pane, other than `exceptId`, that holds `name` (ignoring case), or an
+// empty string. A pane whose process has exited holds no name, nor does
+// `replaces` (the pane a new one stands in for, such as a queue item's
+// previous worker): a new pane takes the name over from them, and the caller
+// clears it there (staleHolders). The app and cortlandd both ask this, so they
+// agree on what holds a name.
+QString holderOf(const QString& name, const QList<Pane>& panes, const QString& exceptId = {},
+                 const QString& replaces = {});
+
+// The panes, other than `exceptId`, named `name` that don't hold it: exited,
+// or `replaces`. Whoever gives the name to another pane clears it on these.
+QStringList staleHolders(const QString& name, const QList<Pane>& panes, const QString& exceptId = {},
+                         const QString& replaces = {});
+
+// "Another pane is already named "qq67d" (#482)": why `name` can't be given,
+// with the holder's short id so it can be found.
+QString takenMessage(const QString& name, const QString& holderId, const QList<Pane>& panes);
 
 }  // namespace panenames

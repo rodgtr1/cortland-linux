@@ -95,11 +95,26 @@ QString normalized(const QString& raw, QString* error) {
     return name.isEmpty() ? QStringLiteral("") : name;
 }
 
-QString holderOf(const QString& name, const QList<Pane>& panes, const QString& exceptId) {
+QString holderOf(const QString& name, const QList<Pane>& panes, const QString& exceptId, const QString& replaces) {
     if (name.isEmpty()) return {};
     for (const Pane& p : panes)
-        if (p.id != exceptId && same(p.name, name)) return p.id;
+        if (p.id != exceptId && !p.exited && !(!replaces.isEmpty() && same(p.id, replaces)) && same(p.name, name))
+            return p.id;
     return {};
+}
+
+QStringList staleHolders(const QString& name, const QList<Pane>& panes, const QString& exceptId,
+                         const QString& replaces) {
+    QStringList out;
+    if (name.isEmpty()) return out;
+    for (const Pane& p : panes)
+        if (p.id != exceptId && same(p.name, name) && (p.exited || (!replaces.isEmpty() && same(p.id, replaces))))
+            out << p.id;
+    return out;
+}
+
+QString takenMessage(const QString& name, const QString& holderId, const QList<Pane>& panes) {
+    return QStringLiteral("Another pane is already named \"%1\" (#%2)").arg(name, shortId(holderId, idsOf(panes)));
 }
 
 QString resolve(const QString& target, const QList<Pane>& panes, QString* error) {

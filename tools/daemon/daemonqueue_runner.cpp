@@ -938,10 +938,13 @@ void DaemonServer::queueCheckIdle(const QString& root, queue::Item& item, qint64
     queueNeedsYou(root, item, pane);
 }
 
-void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const QString& reason) {
+void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const QString& reason,
+                                   const QString& timedOutAfter) {
     const QString qdir = queue::queueDir(root);
     if (item.state == queue::State::Blocked) queue::apply(item, queue::Event::Answer);
     if (!queue::apply(item, queue::Event::Timeout, nullptr, reason)) return;
+    // A timeout is a pause: its conversation, worktree and sandbox stay for Resume.
+    item.timedOut = timedOutAfter;
     queue::saveItem(qdir, item);
     QString pane;
     if (m_tasks.contains(item.task)) {
@@ -954,8 +957,22 @@ void DaemonServer::queueStopWorker(const QString& root, queue::Item& item, const
         }
     }
     // Its process ends; the pane stays, so you can read what it did.
-    if (DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane); s && !s->exited && s->pty)
+    if (DaemonSession* s = pane.isEmpty() ? nullptr : findSessionByPaneId(pane); s && !s->exited && s->pty) {
         s->pty->terminate();
+        // Reaped by terminate() itself, its pty sends no exit: it's told here,
+        // as its own exit would be, so its worker reads as ended and Resume or
+        // Send back can carry it on. Next turn: that may end the session.
+        if (s->pty->hasExited()) {
+            const QString sid = s->id, task = item.task, workerId = item.workerId;
+            QTimer::singleShot(0, this, [this, sid, task, workerId] {
+                const DaemonSession* x = m_sessions.value(sid, nullptr);
+                if (!x || x->exited) return;
+                onSessionExited(sid, -1);
+                if (taskboard::Worker* w = m_tasks.contains(task) ? m_tasks[task].worker(workerId) : nullptr)
+                    w->status = QStringLiteral("stopped");
+            });
+        }
+    }
     queueNeedsYou(root, item, pane);
     queueTick(root);
 }
@@ -1107,9 +1124,9 @@ void DaemonServer::queueCheckLimits() {
             if (queue::reviewerStarted(it)) anyRunning = true;  // its reviewer may go (queueSweepGoneReviewers)
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
-            if (const QString why = queue::timeoutReason(it, nowUtc, m_config ? m_config->queueTimeout() : QString());
-                !why.isEmpty())
-                queueStopWorker(root, it, why);
+            const QString defaultTimeout = m_config ? m_config->queueTimeout() : QString();
+            if (const QString why = queue::timeoutReason(it, nowUtc, defaultTimeout); !why.isEmpty())
+                queueStopWorker(root, it, why, queue::timeoutLimit(it, defaultTimeout));
             if (it.state == queue::State::Running) queueCheckIdle(root, it, nowUtc.toMSecsSinceEpoch());
             // A question the lead has: past lead_timeout, or its pane gone, it's yours.
             if (it.state != queue::State::Blocked || it.leadAsked.isEmpty()) continue;
@@ -1346,6 +1363,15 @@ void DaemonServer::queueStackReadyCheck(const QString& root, const QString& stac
     });
 }
 
+QString DaemonServer::queueKeepFeedback(const QString& root, const QString& id, const QString& text, const QString& why) {
+    if (text.trimmed().isEmpty()) return why;
+    const QString qdir = queue::queueDir(root);
+    if (!writeText(unsentFeedbackPath(qdir, id), text)) return why;
+    queueChanged(root);
+    return QStringLiteral("%1 Your feedback wasn't delivered: it's kept on %2, and Send back fills it in to try again.")
+        .arg(why, id);
+}
+
 QString DaemonServer::queueSendBackError(const QString& root, const queue::Item& it) const {
     if (it.state != queue::State::Review)
         return queue::next(it.state, queue::Event::SendBack).error;
@@ -1359,12 +1385,21 @@ QString DaemonServer::queueSendBackError(const QString& root, const queue::Item&
 QString DaemonServer::queueSendBackItem(const QString& root, queue::Item& it, const QString& by, const QString& text,
                                         std::function<void(const QString&)> done) {
     const QString qdir = queue::queueDir(root);
-    if (const QString e = queueSendBackError(root, it); !e.isEmpty()) return e;
+    if (const QString e = queueSendBackError(root, it); !e.isEmpty())
+        return it.state == queue::State::Review ? queueKeepFeedback(root, it.id, text, e) : e;
     if (queueWorkerPane(it).isEmpty()) {
-        // Resumed first, then the feedback (queueResumeItem delivers it).
-        queueResumeItem(root, it.id, by, text, done ? std::move(done) : [](const QString&) {});
+        // Resumed first, then the feedback (queueResumeItem delivers it). Not
+        // delivered (no worker could be resumed): kept for Send back to try
+        // again with, and the error says so; never dropped.
+        const QString id = it.id;
+        queueResumeItem(root, id, by, text, [this, root, id, text, done](const QString& e) {
+            const QString why = e.isEmpty() ? QString() : queueKeepFeedback(root, id, text, e);
+            if (e.isEmpty()) QFile::remove(unsentFeedbackPath(queue::queueDir(root), id));
+            if (done) done(why);
+        });
         return {};
     }
+    QFile::remove(unsentFeedbackPath(qdir, it.id));
     taskboard::Task* t = &m_tasks[it.task];
     taskboard::Worker* w = t->worker(it.workerId);
     QString error;
@@ -1490,6 +1525,11 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
         const QString splitFrom = queueTabPane(root, tab);
         const bool opensTab = splitFrom.isEmpty();
         QJsonObject spawn = queueWorkerSpawn(root, *fresh, fresh->task, argv, false, prepared.identity);
+        // Its name (the item's id) taken over from its previous worker's
+        // pane, still on screen after its process ended.
+        if (taskboard::Task* t = m_tasks.contains(fresh->task) ? &m_tasks[fresh->task] : nullptr)
+            if (const taskboard::Worker* old = t->worker(fresh->workerId); old && !old->paneId.isEmpty())
+                spawn[QStringLiteral("replaces")] = old->paneId;
         if (opensTab) {
             spawn[QStringLiteral("new_tab_title")] = queueTabTitle(root, tab);
             spawn[QStringLiteral("cwd")] = root;
@@ -1531,7 +1571,11 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                 }
                 it->workerId = workerId;
                 it->started = now();
-                if (automatic) ++it->autoResumes;
+                // A new run: its time limit starts again (Resume did so already).
+                if (automatic) {
+                    queue::restartRun(*it, QDateTime::currentDateTimeUtc());
+                    ++it->autoResumes;
+                }
                 queue::saveItem(qdir, *it);
                 taskboard::Worker* w = t ? t->worker(workerId) : nullptr;
                 const QString who = w ? taskboard::label(*w) : QStringLiteral("worker");
@@ -1544,7 +1588,7 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                                     .arg(cap)
                                     .arg(it->workerConversation, argv.last())
                               : QStringLiteral("Resumed %1's worker (was %2) in its conversation %3: %4")
-                                    .arg(id, oldWorker, it->workerConversation, queue::resumePrompt(*it));
+                                    .arg(id, oldWorker, it->workerConversation, argv.last());
                 if (t) {
                     if (taskboard::Worker* old = t->worker(oldWorker); old && old->id != workerId)
                         old->status = QStringLiteral("resumed as %1").arg(workerId);
@@ -1562,7 +1606,9 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                     logToTask(*t, QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
                               QStringLiteral("%1's resumed worker is sandboxed in %2, not %3 as before.")
                                   .arg(id, s->sandboxRoot(), oldWorkspace));
-                if (!feedback.isEmpty() && w) {
+                // The feedback goes to the new pane whatever its worker
+                // record says: once resumed, it's never dropped.
+                if (!feedback.isEmpty()) {
                     deliverMail(paneId, agentmail::wrap(by, feedback,
                                                         {{QStringLiteral("task"), taskId}, {QStringLiteral("kind"), QStringLiteral("feedback")}}));
                     if (t) logToTask(*t, by, who, QStringLiteral("feedback"), feedback);

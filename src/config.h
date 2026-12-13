@@ -155,8 +155,9 @@ public:
     // A bare number is seconds (idle_timeout = 0 is off).
     QString queueIdleTimeout() const { return span("queue", "idle_timeout", QStringLiteral("15m")); }
     // [queue] timeout: the timeout of an item whose file sets no `timeout:`
-    // (its own wins): past it since it started, the worker is stopped and the
-    // item goes to review. Blocked items don't time out. "0" or "off": none.
+    // (its own wins): past it in a run's running time (not checks, review or
+    // blocked; each run starts at 0), the worker is stopped and the item goes
+    // to review, paused for Resume. "0" or "off": none.
     QString queueTimeout() const { return span("queue", "timeout", QStringLiteral("3h")); }
     // [queue] retain_days: cortlandd removes a finished run (a stack whose
     // items are all done or dropped, or a loose item done or dropped) once

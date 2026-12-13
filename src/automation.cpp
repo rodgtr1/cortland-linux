@@ -11,6 +11,7 @@
 #include "agentinbox.h"
 #include "multiwindow.h"
 #include "panelayout.h"
+#include "daemonprotocol.h"
 #include "panenames.h"
 #include "sandbox.h"
 #include "sessioncosts.h"
@@ -61,7 +62,8 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "name", "task", "role", "part",
-                                        "done_when", "exec", "log_path", "agent", "remember", "new_tab_title"};
+                                        "done_when", "exec", "log_path", "agent", "remember", "new_tab_title",
+                                        "replaces"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise", "accepted", "wait", "sandbox_trust", "close_tab",
                                       "inherit_sandbox"};
@@ -287,24 +289,38 @@ QList<panenames::Pane> Automation::paneDirectory() const {
         QString alias;
         for (const taskboard::Task& t : m_tasks)
             if (const taskboard::Worker* w = t.workerForPane(v->paneId())) alias = w->id;
-        out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId()), alias};
+        out << panenames::Pane{v->paneId(), v->paneName(), v->tabId(), m_tabTitles.value(v->tabId()), alias,
+                               v->processExited()};
     }
     return out;
 }
 
-QString Automation::renamePane(const QString& paneId, const QString& name) {
+QString Automation::renamePane(const QString& paneId, const QString& name) { return giveName(paneId, name, {}); }
+
+QString Automation::giveName(const QString& paneId, const QString& name, const QString& replaces) {
     TerminalView* v = pane(paneId);
     if (!v) return tr("Pane not found");
     QString error;
     const QString normalized = panenames::normalized(name, &error);
     if (normalized.isNull()) return error;
-    if (!panenames::holderOf(normalized, paneDirectory(), v->paneId()).isEmpty())
-        return tr("Another pane is already named \"%1\"").arg(normalized);
+    const QList<panenames::Pane> dir = paneDirectory();
+    if (const QString holder = panenames::holderOf(normalized, dir, v->paneId(), replaces); !holder.isEmpty())
+        return panenames::takenMessage(normalized, holder, dir);
     for (TerminalView* other : panes())
         if (other != v && shortIdOf(other->paneId()).compare(normalized, Qt::CaseInsensitive) == 0)
             return tr("\"%1\" is pane #%1's short id; pick another name").arg(normalized);
+    // Taken over from an exited pane, or the one this pane replaces: one
+    // pane holds a name.
+    for (const QString& stale : panenames::staleHolders(normalized, dir, v->paneId(), replaces))
+        if (TerminalView* old = pane(stale)) old->setPaneName(QString());
     v->setPaneName(normalized);
     return {};
+}
+
+QString Automation::nameTaken(const QString& name, const QString& replaces) const {
+    const QList<panenames::Pane> dir = paneDirectory();
+    const QString holder = panenames::holderOf(name, dir, {}, replaces);
+    return holder.isEmpty() ? QString() : panenames::takenMessage(name, holder, dir);
 }
 
 int Automation::tabPaneCount(const QString& tabId) const {
@@ -1501,12 +1517,14 @@ void Automation::splitDone(int requestId, const QString& newPaneId, const QStrin
     QPointer<IpcConnection> c = m_pendingSplits.take(requestId);
     if (!c) {
         m_pendingNames.remove(requestId);
+        m_pendingReplaces.remove(requestId);
         m_pendingParents.remove(requestId);
         m_pendingWorkers.remove(requestId);
         return;
     }
     if (!error.isEmpty()) {
         m_pendingNames.remove(requestId);
+        m_pendingReplaces.remove(requestId);
         m_pendingParents.remove(requestId);
         if (const QString key = m_pendingWorkers.take(requestId); !key.isEmpty() && m_tasks.contains(key.section(' ', 0, 0))) {
             taskboard::Task& t = m_tasks[key.section(' ', 0, 0)];
@@ -1521,7 +1539,10 @@ void Automation::splitDone(int requestId, const QString& newPaneId, const QStrin
         if (!c) return;
         TerminalView* v = pane(newPaneId);
         const QString name = m_pendingNames.take(requestId);
-        if (v && !name.isEmpty()) renamePane(v->paneId(), name);  // checked when the split was asked for
+        const QString replaces = m_pendingReplaces.take(requestId);
+        // Checked when the split was asked for; taken over from an exited
+        // pane or the one it replaces now.
+        if (v && !name.isEmpty()) giveName(v->paneId(), name, replaces);
         if (const QString parent = m_pendingParents.take(requestId); v && pane(parent))
             m_parentOf.insert(v->paneId(), parent);
         if (const QString key = m_pendingWorkers.take(requestId); !key.isEmpty()) {
@@ -2050,13 +2071,16 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     if (r.contains("worktree") && !worktree::isValidBranchName(branch)) return c->reply(fail("Invalid arguments for command: pane_split"));
     TerminalView* source = pane(paneId);
     if (!source) return c->reply(fail("Pane not found"));
+    // replaces: the pane the new one stands in for (a queue item's previous
+    // worker, from cortlandd), which gives up its name to it. Never from the
+    // sandbox socket.
+    const QString replaces = c && c->restricted() ? QString() : r.value("replaces").toString();
     QString name;
     if (r.contains("name")) {
         QString error;
         name = panenames::normalized(r.value("name").toString(), &error);
         if (name.isNull()) return c->reply(fail(error));
-        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
-            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+        if (const QString taken = nameTaken(name, replaces); !taken.isEmpty()) return c->reply(fail(taken));
     }
     // `report`: the new pane reports to the pane this request came from
     // (its exit, and its messages, wake that pane's wait_children).
@@ -2135,7 +2159,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                          }
                          return res;
                      },
-                     [this, conn, paneId, direction, argv, focus, options, name, parent, worker, confine](const worktree::Result<QString>& res) {
+                     [this, conn, paneId, direction, argv, focus, options, name, replaces, parent, worker, confine](const worktree::Result<QString>& res) {
                          if (!conn) return;
                          if (!res.value) return conn->reply(fail(res.error));
                          QVariantMap opts = options;
@@ -2144,6 +2168,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
                          const int id = m_nextRequest++;
                          m_pendingSplits.insert(id, conn);
                          if (!name.isEmpty()) m_pendingNames.insert(id, name);
+                         if (!name.isEmpty() && !replaces.isEmpty()) m_pendingReplaces.insert(id, replaces);
                          if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
                          if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
                          emit splitRequested(id, paneId, direction, *res.value, argv, focus, opts);
@@ -2154,6 +2179,7 @@ void Automation::splitRequest(IpcConnection* c, const QJsonObject& r, const QStr
     const int id = m_nextRequest++;
     m_pendingSplits.insert(id, c);
     if (!name.isEmpty()) m_pendingNames.insert(id, name);
+    if (!name.isEmpty() && !replaces.isEmpty()) m_pendingReplaces.insert(id, replaces);
     if (!parent.isEmpty()) m_pendingParents.insert(id, parent);
     if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
     emit splitRequested(id, paneId, direction, cwd, argv, focus, options);
@@ -2172,13 +2198,16 @@ void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const
     const QString branch = r.value("worktree").toString();
     if (r.contains("worktree") && !worktree::isValidBranchName(branch))
         return c->reply(fail("Invalid arguments for command: pane_split"));
+    // replaces: the pane the new one stands in for (a queue item's previous
+    // worker, from cortlandd), which gives up its name to it. Never from the
+    // sandbox socket.
+    const QString replaces = c && c->restricted() ? QString() : r.value("replaces").toString();
     QString name;
     if (r.contains("name")) {
         QString error;
         name = panenames::normalized(r.value("name").toString(), &error);
         if (name.isNull()) return c->reply(fail(error));
-        if (!panenames::holderOf(name, paneDirectory()).isEmpty())
-            return c->reply(fail(QStringLiteral("Another pane is already named \"%1\"").arg(name)));
+        if (const QString taken = nameTaken(name, replaces); !taken.isEmpty()) return c->reply(fail(taken));
     }
     QSet<QString> tabs;
     for (TerminalView* v : panes()) tabs.insert(v->tabId());
@@ -2186,11 +2215,12 @@ void Automation::newTabPaneRequest(IpcConnection* c, const QJsonObject& r, const
     QVariantMap options = sandboxOptions(c, r);
     options["newTabTitle"] = r.value("new_tab_title").toString().left(80);
     QPointer<IpcConnection> conn(c);
-    auto open = [this, conn, argv, options, name, worker](const QString& dir) {
+    auto open = [this, conn, argv, options, name, replaces, worker](const QString& dir) {
         if (!conn) return;
         const int id = m_nextRequest++;
         m_pendingSplits.insert(id, conn);
         if (!name.isEmpty()) m_pendingNames.insert(id, name);
+        if (!name.isEmpty() && !replaces.isEmpty()) m_pendingReplaces.insert(id, replaces);
         if (!worker.isEmpty()) m_pendingWorkers.insert(id, worker);
         emit splitRequested(id, QString(), "row", dir, argv, false, options);
     };
@@ -2279,7 +2309,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return c->reply(fail("Worktrees can't be removed or pruned from a sandboxed pane"));
     }
 
-    if (action == "ping") return c->reply(ok());
+    // Its build id: cortland-ctl tells an older Cortland that needs a restart
+    // from an unknown command by it.
+    if (action == "ping") return c->reply(ok({{"build_id", cortlandd::buildId()}}));
 
     // Linux addition, for the Omarchy bar widget and Waybar: how many agents
     // are working and how many need the person, with each agent's row.

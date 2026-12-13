@@ -615,6 +615,7 @@ void TerminalView::attachBackend(PtyBackend* backend) {
     connect(m_pty, &PtyBackend::output, this, &TerminalView::handleOutput);
     connect(m_pty, &PtyBackend::finished, this, [this](int code) {
         m_running = false;
+        m_exited = true;
         m_agent->processExited(isWorker());
         emit runningChanged();
         emit finished(code);
@@ -708,6 +709,7 @@ void TerminalView::onDaemonAttached(DaemonPty* daemon) {
     m_reattachedExited = daemon->attachedExited();
     m_attachFailed = false;
     m_running = true;
+    m_exited = false;
     const QJsonObject agentObj = daemon->attachedAgentState();
     m_attachedTurn = agentObj.value(QStringLiteral("turn")).toObject();
     restoreAgentState(agentObj);
@@ -756,6 +758,7 @@ void TerminalView::onDaemonStarted(DaemonPty* daemon) {
     const QString dir = m_pendingLaunch ? m_pendingLaunch->dir : m_startDirectory;
     m_pendingLaunch.reset();
     m_running = true;
+    m_exited = false;
     if (m_daemonSessionId != daemon->sessionId()) {
         m_daemonSessionId = daemon->sessionId();
         emit daemonSessionIdChanged();
@@ -805,6 +808,7 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
     local->setScopedToSelf(m_scopedToSelf);
     attachBackend(local);
     m_running = local->start(pending.program, pending.args, pending.dir, pending.env, m_viewCols, m_viewRows, pxW, pxH);
+    m_exited = false;
     if (m_running && !queuedInput.isEmpty()) local->write(queuedInput);
 
     emit runningChanged();

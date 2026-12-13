@@ -264,6 +264,12 @@ private:
     QJsonObject agentListItem(TerminalView* view, const QDateTime& now) const;
     // Every pane with its name and tab title, for finding one by name.
     QList<panenames::Pane> paneDirectory() const;
+    // Names `paneId`, taking the name over from a pane that doesn't hold it
+    // (exited, or `replaces`): renamePane with the pane it stands in for.
+    QString giveName(const QString& paneId, const QString& name, const QString& replaces);
+    // Why a new pane can't be named `name` (a live pane other than
+    // `replaces` holds it), or an empty string.
+    QString nameTaken(const QString& name, const QString& replaces) const;
     // Whether a pane can take a message: it runs a program (a worker, or
     // something in the foreground), not a bare shell prompt that would run
     // the text as a command.
@@ -410,6 +416,7 @@ private:
     QHash<QString, int> m_proofForwards;  // cortlandd's proof_run going, by pane
     quint64 m_proofConnection = 0;         // dropProofForwards' count
     QHash<int, QString> m_pendingNames;  // pane_split's name, by request
+    QHash<int, QString> m_pendingReplaces;  // the pane it takes that name over from
     QHash<int, QString> m_pendingParents;  // pane_split's `report` caller, by request
     QHash<QString, QString> m_parentOf;     // worker pane -> the pane it reports to
     QHash<QString, QStringList> m_outbox;   // pane -> envelopes waiting to be typed in

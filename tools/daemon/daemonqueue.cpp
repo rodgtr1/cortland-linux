@@ -305,6 +305,10 @@ QString answersPath(const QString& qdir, const QString& id) {
     return queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".answers.json");
 }
 
+QString unsentFeedbackPath(const QString& qdir, const QString& id) {
+    return queue::reportPath(qdir, id).chopped(3) + QStringLiteral(".unsent.txt");
+}
+
 QJsonArray readAnswers(const QString& qdir, const QString& id) {
     return QJsonDocument::fromJson(readText(answersPath(qdir, id)).toUtf8()).array();
 }

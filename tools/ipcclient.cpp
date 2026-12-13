@@ -147,4 +147,14 @@ WaitOutcome waitForLine(const QJsonObject& request, int timeoutMs,
     }
 }
 
+QString staleServerError(const QString& error, const QString& runningBuild, const QString& ownBuild) {
+    static const QString prefix = QStringLiteral("Unknown command: ");
+    if (!error.startsWith(prefix) || ownBuild.isEmpty() || runningBuild == ownBuild) return {};
+    const QString action = error.mid(prefix.size()).trimmed();
+    const QString running = runningBuild.isEmpty() ? QStringLiteral("an older build") : QStringLiteral("build ") + runningBuild;
+    return QStringLiteral("The running Cortland (%1) is older than this cortland-ctl (build %2) and doesn't know %3. "
+                          "Restart Cortland (quit it and open it again) to run the version you installed.")
+        .arg(running, ownBuild, action);
+}
+
 } // namespace ipc

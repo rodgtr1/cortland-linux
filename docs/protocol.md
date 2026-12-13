@@ -348,6 +348,11 @@ Pane lookup rules used below:
 ### 3.1 `ping`
 
 Request: `{"action":"ping"}`. Response: `{"ok":true}`. No side effects.
+
+Linux addition: the response carries the running build's id,
+`{"ok":true,"result":{"build_id":"0.1.5-…"}}`. `cortland-ctl` asks for it
+when a request comes back "Unknown command: <action>", and says the running
+Cortland is older and needs a restart when the id isn't its own.
 `cortland-ctl ping` prints `Cortland is running`.
 
 ### 3.2 `new_tab`

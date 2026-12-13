@@ -277,6 +277,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         // The lead's answers to its worker, and what became of them.
                         if (const QJsonArray answers = readAnswers(qdir, it.id); !answers.isEmpty())
                             o[QStringLiteral("answers")] = answers;
+                        // Send back's feedback that didn't reach a worker, for
+                        // the next Send back to fill in.
+                        if (it.state == queue::State::Review)
+                            if (const QString unsent = readText(unsentFeedbackPath(qdir, it.id)); !unsent.isEmpty())
+                                o[QStringLiteral("unsent_feedback")] = unsent;
                         // What the worker saved to show its work.
                         if (const QJsonArray ev = queue::evidence(qdir, it.id); !ev.isEmpty())
                             o[QStringLiteral("evidence")] = ev;
@@ -779,8 +784,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     if (action == QLatin1String("queue_send_back")) {
         const QString text = r.value(QStringLiteral("text")).toString().trimmed();
         if (text.isEmpty()) return fail(QStringLiteral("send-back needs your feedback"));
-        // What send back needs (a worker to send it to, or one to resume), checked first.
-        if (const QString e = queueSendBackError(root, it); !e.isEmpty()) return fail(e);
+        // What send back needs (a worker to send it to, or one to resume),
+        // checked first. In review without either, the feedback is kept.
+        if (const QString e = queueSendBackError(root, it); !e.isEmpty())
+            return fail(it.state == queue::State::Review ? queueKeepFeedback(root, it.id, text, e) : e);
         if (const QString e = underReview(); !e.isEmpty()) return fail(e);
         // Its worker gone: resumed, then the feedback; the reply once it runs.
         const bool resume = queueWorkerPane(it).isEmpty();
@@ -838,6 +845,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         QFile::remove(reviewsPath(qdir, it.id));
         QFile::remove(reviewStatePath(qdir, it.id));
         QFile::remove(answersPath(qdir, it.id));
+        QFile::remove(unsentFeedbackPath(qdir, it.id));
         queueEndRun(root, before, true, false);
         queueMarkStale(root, it.id);
         queueTick(root);
