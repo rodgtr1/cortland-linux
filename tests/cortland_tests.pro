@@ -1,4 +1,4 @@
-QT += core gui qml quick quickcontrols2 testlib dbus concurrent sql network
+QT += core gui qml quick quickcontrols2 testlib qmltest dbus concurrent sql network
 CONFIG += c++20 testcase
 include(../cortland_build_id.pri)
 # Tests build structs from just the fields a case is about.
