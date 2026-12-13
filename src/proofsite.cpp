@@ -29,10 +29,6 @@ namespace proofsite {
 
 namespace {
 
-QString tr(const char* text, const char* disambiguation = nullptr, int n = -1) {
-    return QCoreApplication::translate("ProofSite", text, disambiguation, n);
-}
-
 // The process's start time (field 22 of /proc/<pid>/stat), or empty when
 // it isn't running.
 QByteArray startTime(qint64 pid) {
@@ -853,7 +849,7 @@ void Capture::nextPart() {
         return;
     }
     arm();
-    open(proof::Step{QStringLiteral("open"), QStringLiteral("/"), {}, -1});
+    open(proof::Step{.action = QStringLiteral("open"), .value = QStringLiteral("/")});
 }
 
 void Capture::abort(const QString& why) {

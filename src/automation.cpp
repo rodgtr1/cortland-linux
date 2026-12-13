@@ -731,7 +731,7 @@ QJsonObject Automation::takeProof(const QString& caller, proof::Proof p) {
     const qint64 at = p.at.toMSecsSinceEpoch();
     auto unable = [this](qsizetype n, std::function<void(const QList<proof::Ran>&)> done) {
         QList<proof::Ran> none;
-        for (qsizetype i = 0; i < n; ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+        for (qsizetype i = 0; i < n; ++i) none << proof::Ran{.state = "error", .note = "Cortland can't run them here"};
         QTimer::singleShot(0, this, [done, none] { done(none); });
     };
     if (!commands.isEmpty()) {
@@ -774,7 +774,7 @@ void Automation::runPaneProof(const QString& paneId, const QStringList& commands
     const QString root = !v ? QString() : !v->repoRoot().isEmpty() ? v->repoRoot() : v->workingDirectory();
     if (m_runProof && !commands.isEmpty()) return m_runProof(paneId, root, commands, timeoutSeconds, done, waiting);
     QList<proof::Ran> none;
-    for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{"error", -1, 0, 0, {}, "Cortland can't run them here"};
+    for (qsizetype i = 0; i < commands.size(); ++i) none << proof::Ran{.state = "error", .note = "Cortland can't run them here"};
     QTimer::singleShot(0, this, [done, none] { done(none); });
 }
 

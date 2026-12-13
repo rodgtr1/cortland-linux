@@ -396,7 +396,7 @@ QJsonObject DaemonServer::takeProof(const QString& caller, proof::Proof p) {
                 if (results.size() != n) {
                     results.clear();
                     for (qsizetype i = 0; i < n; ++i)
-                        results << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, proof::windowGoneText()};
+                        results << proof::Ran{.state = QStringLiteral("error"), .note = proof::windowGoneText()};
                 }
                 proofRan(caller, at, results);
             },

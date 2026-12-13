@@ -299,7 +299,7 @@ Config configFrom(const QVariantMap& table) {
             if (x.typeId() == QMetaType::QString && !x.toString().trimmed().isEmpty()) out << x.toString().trimmed();
         return out;
     };
-    Config c{strings(table.value(QStringLiteral("always"))), strings(table.value(QStringLiteral("never")))};
+    Config c{.always = strings(table.value(QStringLiteral("always"))), .never = strings(table.value(QStringLiteral("never")))};
     auto number = [&](const char* key, int lo, int hi, int* out) {
         const QVariant v = table.value(QLatin1String(key));
         bool ok = false;

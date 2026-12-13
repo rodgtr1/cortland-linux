@@ -1287,7 +1287,7 @@ void VerifyModel::runProofCommands(const QString& paneId, const QString& root, c
     if (const std::shared_ptr<ProofRun> old = m_proofRuns.take(paneId)) proofRunEnded(old->root);
     auto unable = [&](const QString& why) {
         QList<proof::Ran> out;
-        for (qsizetype i = 0; i < commands.size(); ++i) out << proof::Ran{QStringLiteral("error"), -1, 0, 0, {}, why};
+        for (qsizetype i = 0; i < commands.size(); ++i) out << proof::Ran{.state = QStringLiteral("error"), .note = why};
         // Never from within the call: the caller stores the proof first.
         if (done) QTimer::singleShot(0, this, [done, out] { done(out); });
     };
@@ -1400,7 +1400,7 @@ void VerifyModel::endProofRun(const QString& paneId, const QString& why) {
     run->job.reset();
     proofRunEnded(run->root);
     while (run->results.size() < run->commands.size())
-        run->results << proof::Ran{QStringLiteral("error"), -1, 0, run->timeoutSeconds, {}, why};
+        run->results << proof::Ran{.state = QStringLiteral("error"), .timeoutSeconds = run->timeoutSeconds, .note = why};
     if (run->done) run->done(run->results);
 }
 
