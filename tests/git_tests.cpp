@@ -7596,6 +7596,7 @@ max_auto_rounds = 3
                 "<label>Name <input id=name></label>\n"
                 "<button onclick=save()>Save</button>\n"
                 "<p id=toast></p>\n"
+                "<p id=status style=\"height: 20px\"></p>\n"
                 "<script>\n"
                 "const key = 'name-NAME';\n"
                 "document.getElementById('name').value = localStorage.getItem(key) || '';\n"
@@ -7643,6 +7644,17 @@ max_auto_rounds = 3
             parsed("[{\"open\": \"/lost.html\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
                    "{\"click\": \"text=Save\"}, {\"expect\": \"#name\", \"value\": \"Ada\"}]"),
         };
+        // Checks parseSteps refuses, made by hand, as a page script must
+        // still never pass them: blank text in an empty #status, and a
+        // "text=" with nothing to find. Then an empty field, expected empty.
+        auto handMade = [&](const proof::Step& check) {
+            proof::Part part{"a", {}, "screenshot", {}, {proof::Step{"open", "/good.html", {}, -1}, check}, {}};
+            return part;
+        };
+        parts << handMade(proof::Step{"expect", "#status", {}, -1, QStringLiteral("   "), std::nullopt})
+              << handMade(proof::Step{"expect", "text=   ", {}, -1, std::nullopt, std::nullopt})
+              << handMade(proof::Step{"gone", "text=\" \"", {}, -1, std::nullopt, std::nullopt})
+              << parsed("[{\"open\": \"/lost.html\"}, {\"expect\": \"#name\", \"value\": \"\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -7652,8 +7664,8 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 4);
-        for (int i = 0; i < 4; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 8);
+        for (int i = 0; i < 8; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
@@ -7691,6 +7703,19 @@ max_auto_rounds = 3
         QVERIFY(!echo[0].counts);
         QVERIFY(echo[0].why.contains("no reload or open between"));
         QCOMPARE(proof::evidence(parts[3]), E::Observed);
+
+        // Blank text and an empty "text=" fail, never verify.
+        QCOMPARE(got[4].state, QStringLiteral("failed"));
+        QVERIFY2(got[4].note.contains("blank text"), qPrintable(got[4].note));
+        QCOMPARE(proof::evidence(parts[4]), E::Failed);
+        for (int i : {5, 6}) {
+            QCOMPARE(got[i].state, QStringLiteral("failed"));
+            QVERIFY2(got[i].note.contains("no text to find"), qPrintable(got[i].note));
+            QCOMPARE(proof::evidence(parts[i]), E::Failed);
+        }
+        // An empty field, expected empty: verified.
+        QVERIFY2(got[7].state == "passed", qPrintable(got[7].note));
+        QCOMPARE(proof::evidence(parts[7]), E::Verified);
 
         // The card's verdict for the three that ran without failing, and with the lost one.
         proof::Proof p;

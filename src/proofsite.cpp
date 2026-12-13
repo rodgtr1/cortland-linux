@@ -661,7 +661,9 @@ QString findScript(const QString& selector, int mode) {
   let el = null;
   if (sel.startsWith('text=')) {
     let t = norm(sel.slice(5));
-    if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = t.slice(1, -1);
+    if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = norm(t.slice(1, -1));
+    // Nothing to find: every element "includes" "" (parseSteps refuses it).
+    if (!t) return {error: 'an empty "text=", with no text to find'};
     const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : e.innerText);
     const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
     let c = all.filter(e => textOf(e) === t);
@@ -702,7 +704,9 @@ QString checkScript(const proof::Step& step) {
   let found = [];
   if (sel.startsWith('text=')) {
     let t = norm(sel.slice(5));
-    if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = t.slice(1, -1);
+    if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = norm(t.slice(1, -1));
+    // Nothing to find: every element "includes" "" (parseSteps refuses it).
+    if (!t) return {error: 'an empty "text=", with no text to find'};
     const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : e.innerText);
     const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
     let c = all.filter(e => textOf(e) === t);
@@ -722,6 +726,8 @@ QString checkScript(const proof::Step& step) {
   }
   if ('text' in w) {
     const t = found.map(e => norm('value' in e && e.tagName !== 'BUTTON' ? e.value : e.innerText));
+    // Blank text would be in anything (parseSteps refuses it).
+    if (!norm(w.text)) return {error: 'expected to show blank text, which anything shows'};
     return {ok: t.some(x => x.includes(norm(w.text))), seen: t[0]};
   }
   return {ok: true};

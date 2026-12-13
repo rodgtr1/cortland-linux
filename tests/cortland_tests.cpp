@@ -1506,6 +1506,22 @@ private slots:
         QVERIFY(bad("[{\"open\": \"javascript:alert(1)\"}]"));
         QVERIFY(!bad("[{\"open\": \"settings?tab=2#top\"}]"));
         QVERIFY(!bad("[{\"open\": \"\"}, {\"shot\": \"\"}]"));
+        // Blank expected text, or a "text=" with nothing to find, would match
+        // anything: refused. An empty field value is a real expectation.
+        QVERIFY(bad("[{\"expect\": \"#status\", \"text\": \"   \"}]"));
+        QVERIFY(error.contains("\"text\" is blank"));
+        QVERIFY(bad("[{\"expect\": \"#status\", \"text\": \"\\n\\t \"}]"));
+        QVERIFY(bad("[{\"expect\": \"#status\", \"text\": \"\"}]"));
+        for (const char* sel : {"text=", "text=   ", "text=\\\"\\\"", "text=' '", "text=\\\" \\\""}) {
+            for (const char* action : {"expect", "gone", "click", "wait"}) {
+                QVERIFY2(bad(QByteArray("[{\"") + action + "\": \"" + sel + "\"}]"), sel);
+                QVERIFY2(error.contains("\"text=\" has no text to find"), qPrintable(error));
+            }
+            QVERIFY2(bad(QByteArray("[{\"type\": \"Ada\", \"into\": \"") + sel + "\"}]"), sel);
+        }
+        QVERIFY(!bad("[{\"expect\": \"#name\", \"value\": \"\"}]"));
+        QVERIFY(!bad("[{\"expect\": \"#name\", \"value\": \"   \"}]"));  // exact, spaces and all
+        QVERIFY(!bad("[{\"click\": \"text=Save\"}, {\"expect\": \"text= Saved \", \"text\": \" Saved\"}]"));
         QByteArray many = "[";
         for (int i = 0; i <= proof::kMaxSteps; ++i) many += QByteArray(i ? "," : "") + "{\"wait\": 1}";
         QVERIFY(bad(many + "]"));
@@ -2708,12 +2724,32 @@ private slots:
         card.refresh();
         QCOMPARE(card.asked().size(), 2);
         QCOMPARE(card.asked()[0].toMap().value("state").toString(), QStringLiteral("missing"));
-        // A worker's part with its own list wins over the request.
+        // A sole worker answers for the whole request: a part listing less
+        // doesn't drop the rest, and its own extra items are added.
         task.workers[0].part = "Your part:\n- old links keep working";
         load();
         r = row();
-        QCOMPARE(r.value("proofAsked").toStringList(), QStringList{"old links keep working"});
-        QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("part"));
+        QCOMPARE(r.value("proofAsked").toStringList(), (QStringList{"dates in RFC 822", "old links keep working"}));
+        QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("request"));
+        task.workers[0].part = "Your part:\n- Old links keep working.\n- a redirect test";
+        load();
+        r = row();
+        QCOMPARE(r.value("proofAsked").toStringList(),
+                 (QStringList{"dates in RFC 822", "old links keep working", "a redirect test"}));
+        QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("both"));
+        // With two workers, each one's part is its checklist.
+        {
+            taskboard::Task two = task;
+            two.workers[0].part = "Your part:\n- old links keep working";
+            taskboard::Worker other = two.workers[0];
+            other.id = "tlist.2";
+            other.paneId = "other-pane";
+            two.workers << other;
+            automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(two)}}, {"parentOf", QJsonObject{}}});
+            r = row();
+            QCOMPARE(r.value("proofAsked").toStringList(), QStringList{"old links keep working"});
+            QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("part"));
+        }
         // Prose only, with two workers: coverage unknown.
         task.workers[0].part = "The dates.";
         taskboard::Worker other = task.workers[0];
@@ -2727,6 +2763,71 @@ private slots:
         card.refresh();
         QVERIFY(card.asked().isEmpty());
         QVERIFY(card.verdict().endsWith("coverage unknown: the request has no checklist."));
+    }
+
+    // From the inbox to the verdict: a sole worker assigned "- Export CSV" of
+    // a request for CSV and PDF is judged on both. A verified CSV part, with
+    // the checks passed and nothing risky, leaves PDF missing: Needs a look,
+    // until a verified PDF part covers it.
+    void proofSoleWorkerIsJudgedOnTheWholeRequest() {
+        Automation automation;
+        QTemporaryDir repo;
+        const QString pane = "9a8b7c6d-0a1b-4c5d-8e9f-0a1b2c3d4e5f";
+        taskboard::Task task;
+        task.id = "texp";
+        task.title = "export";
+        task.leadPane = "lead-pane";
+        task.request = "Add invoice exports, and show me they work:\n- Export CSV\n- Export PDF\n";
+        taskboard::Worker w{"texp.1", pane, "impl", "Start with this:\n- Export CSV\n", {}, "claude", "reported"};
+        w.changed = {"src/export.cpp"};
+        w.changedKnown = true;
+        auto exportPart = [](const QString& asked, const QString& flag, const QString& says) {
+            proof::Part p{asked, {}, "command", "./inv export " + flag, {}, proof::Ran{"passed", 0, 5, 60, says, {}}};
+            p.expect = proof::Expect{true, 0, {"wrote 3 invoices"}, {}};
+            return p;
+        };
+        proof::Proof p;
+        p.summary = "CSV export";
+        p.parts = {exportPart("Export CSV", "--csv", "csv: wrote 3 invoices")};
+        QCOMPARE(proof::evidence(p.parts[0]), proof::Evidence::Verified);
+        task.workers << w;
+        task.workers[0].proof = proof::toJson(p);
+        task.nextWorker = 2;
+        task.log << taskboard::Entry{QDateTime::currentDateTimeUtc(), taskboard::label(w), "lead", "report", "Done."};
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QJsonObject sessions{{"sid1", QJsonObject{{"paneId", pane}, {"state", "done"}, {"changedAtMs", nowMs}, {"headless", true},
+                                                       {"meta", QJsonObject{{"paneId", pane}, {"cwd", repo.path()}, {"repoRoot", repo.path()},
+                                                                            {"argv", QJsonArray{"claude"}}, {"startedAtMs", nowMs - 60000}}}}}};
+        auto load = [&] {
+            automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        };
+        auto row = [&] {
+            for (const QVariant& v : automation.agentInbox())
+                if (v.toMap().value("paneId").toString() == pane) return v.toMap();
+            return QVariantMap();
+        };
+        load();
+        QVariantMap r = row();
+        QCOMPARE(r.value("proofAsked").toStringList(), (QStringList{"Export CSV", "Export PDF"}));
+        QCOMPARE(r.value("proofAskedFrom").toString(), QStringLiteral("request"));
+        QVERIFY2(r.value("proofText").toString().contains("✗ Export PDF: asked for, no part shows it"),
+                 qPrintable(r.value("proofText").toString()));
+        ProofCard card;
+        card.setEnvironment({[&](const QString&) { return row(); },
+                             [](const QString&, const QVariantMap&) { return proofcard::Checks{"passed", 3, 0, 3}; }});
+        card.show(pane);
+        QCOMPARE(card.asked().size(), 2);
+        QCOMPARE(card.asked()[0].toMap().value("state").toString(), QStringLiteral("verified"));
+        QCOMPARE(card.asked()[1].toMap().value("state").toString(), QStringLiteral("missing"));
+        QCOMPARE(card.verdict(), QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part verified, "
+                                                "1 of 2 things asked for has no part."));
+        // PDF shown and verified too: Works.
+        p.parts << exportPart("Export PDF", "--pdf", "pdf: wrote 3 invoices");
+        task.workers[0].proof = proof::toJson(p);
+        load();
+        card.refresh();
+        QCOMPARE(card.asked()[1].toMap().value("state").toString(), QStringLiteral("verified"));
+        QCOMPARE(card.verdict(), QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
     }
 
     // The card as people see it, for each kind of evidence (screenshots in

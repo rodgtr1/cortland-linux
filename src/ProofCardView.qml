@@ -216,7 +216,8 @@ Rectangle {
                 visible: proofCard.asked.length > 0
                 width: page.width
                 text: proofCard.askedFrom === "part" ? qsTr("From the worker's part of the task.")
-                                                     : qsTr("From your request.")
+                      : proofCard.askedFrom === "both" ? qsTr("From your request and the worker's part of the task.")
+                                                       : qsTr("From your request.")
                 color: appTheme.overlay0
                 font.pixelSize: 12
             }

@@ -314,6 +314,12 @@ Decision decide(const Signals& s);
 // Reliable only when there's exactly one such list, of 1 to kMaxParts items;
 // prose, or several lists, give none (coverage unknown).
 QStringList requirementsIn(const QString& text);
+// The person's checklist for a worker's proof. A task's sole worker answers
+// for the whole request: its items, then any of the worker's part that aren't
+// already there, so a part listing less than the request never drops the
+// rest. Another worker: its part's items. `from` gets "request", "part",
+// "both" or "" (none: coverage unknown).
+QStringList askedFor(const QString& request, const QString& part, bool soleWorker, QString* from = nullptr);
 // Whether an agent's `asked` is about `requirement`: it is the requirement
 // (ignoring case and punctuation, but not "+" or "#" in a word: "C" isn't
 // "C++"), or it has every one of the requirement's words but "the", "a", …,

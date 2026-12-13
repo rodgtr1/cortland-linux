@@ -2034,9 +2034,11 @@ assertion steps) load as they were and are judged the same way:
 
 **What was asked** (`proof::requirementsIn`). The row's `proofAsked` is the
 person's checklist, from the task, never from the agent: the top-level items
-of the one list (`- `, `* `, `+ `, `1.`, `1)`, `- [ ] `; outside code fences) in
-the worker's `part`, else, for a task with one worker, in its `request`;
-`proofAskedFrom` is `part` or `request`. Text with no list or more than one has
+of the one list (`- `, `* `, `+ `, `1.`, `1)`, `- [ ] `; outside code fences)
+(`proof::askedFor`). A task's sole worker answers for the whole `request`: its
+items, then any in the worker's `part` that aren't already there, so a part
+listing less never drops the rest; another worker gets its `part`'s.
+`proofAskedFrom` is `request`, `part` or `both`. Text with no list or more than one has
 no reliable checklist: both are empty, and the card says coverage is unknown.
 A plain pane has none. A part covers an item (`proof::covers`) when its
 `asked` is the item (ignoring case and punctuation, except `+` and `#` in a
@@ -2119,9 +2121,11 @@ whoever handles `task_proof`, through `VerifyModel::runProofShots` and
 text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
 caption}`, `{"reload": true}` (reloads and waits for the new page to load), or
 one of the checks: `{"expect": sel}` (a visible match), `{"expect": sel,
-"text": t}` (a visible match whose text contains `t`), `{"expect": sel,
-"value": v}` (a visible form field whose value is exactly `v`), `{"gone": sel}`
-(no visible match); a selector is CSS or `text=…`. A check is retried until it
+"text": t}` (a visible match whose text contains `t`; whitespace is collapsed,
+so `t` can't be blank), `{"expect": sel, "value": v}` (a visible form field
+whose value is exactly `v`, which may be `""`: an empty field), `{"gone": sel}`
+(no visible match); a selector is CSS or `text=…`, never `text=` with nothing
+(or only spaces or quotes) after it, which would match anything. A check is retried until it
 holds or the step's time is up, then fails the part with what the page had
 (`expected #name to have the value "Ada"; it has ""`, `#x is still on the
 page`). With `[proof] serve` and `url` set,

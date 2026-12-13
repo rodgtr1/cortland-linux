@@ -660,6 +660,28 @@ QStringList words(const QString& plainText) {
 }
 }  // namespace
 
+QStringList askedFor(const QString& request, const QString& part, bool soleWorker, QString* from) {
+    QStringList out = soleWorker ? requirementsIn(request) : QStringList();
+    const QStringList own = requirementsIn(part);
+    const bool fromRequest = !out.isEmpty();
+    bool added = false;
+    for (const QString& item : own) {
+        bool same = false;
+        for (const QString& had : out)
+            if (plain(had) == plain(item)) same = true;
+        if (!same) {
+            out << item;
+            added = true;
+        }
+    }
+    if (from)
+        *from = out.isEmpty()   ? QString()
+                : !fromRequest  ? QStringLiteral("part")
+                : added         ? QStringLiteral("both")
+                                : QStringLiteral("request");
+    return out;
+}
+
 QStringList requirementsIn(const QString& text) {
     static const QRegularExpression item(
         QStringLiteral("^ {0,3}(?:[-*+]|\\d{1,3}[.)])\\s+(?:\\[[ xX]\\]\\s+)?(\\S.*)$"));
@@ -1000,6 +1022,18 @@ const QHash<QString, QString> kExtras = {{QStringLiteral("into"), QStringLiteral
                                          {QStringLiteral("value"), QStringLiteral("expect")}};
 }  // namespace
 
+namespace {
+// A "text=…" selector with no text once whitespace and quotes are gone: it
+// would match anything, since every element's text includes "".
+bool blankTextSelector(const QString& selector) {
+    if (!selector.startsWith(QStringLiteral("text="))) return false;
+    QString t = selector.mid(5).simplified();
+    if (t.size() > 1 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith('\'') && t.endsWith('\''))))
+        t = t.mid(1, t.size() - 2).simplified();
+    return t.isEmpty();
+}
+}  // namespace
+
 bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
     if (!value.isArray())
         return fail(error, QStringLiteral("\"steps\" must be a list such as [{\"open\": \"/\"}, {\"shot\": \"Home\"}]"));
@@ -1045,6 +1079,10 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
                                                .arg(step.action).arg(kMaxStepText));
             if (step.value.isEmpty() && step.action != QLatin1String("shot") && step.action != QLatin1String("open"))
                 return fail(error, where + QStringLiteral("\"%1\" is empty").arg(step.action));
+            const bool selects = step.action != QLatin1String("shot") && step.action != QLatin1String("open") &&
+                                 step.action != QLatin1String("type");
+            if (selects && blankTextSelector(step.value))
+                return fail(error, where + QStringLiteral("\"%1\": \"text=\" has no text to find").arg(step.action));
         }
         if (step.action == QLatin1String("open")) {
             // A path on the site: never another site, nor a file.
@@ -1066,8 +1104,10 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
                 if (qstrcmp(key, "text") == 0) step.text = want.toString();
                 else step.field = want.toString();
             }
-            if (step.text && step.text->isEmpty())
-                return fail(error, where + QStringLiteral("\"text\" is empty; leave it out to expect only that it's visible"));
+            // Blank once its spaces are gone, as the page compares it: it
+            // would be in any text. A "value" may be empty: an empty field.
+            if (step.text && step.text->simplified().isEmpty())
+                return fail(error, where + QStringLiteral("\"text\" is blank; leave it out to expect only that it's visible"));
         }
         if (step.action == QLatin1String("type")) {
             const QJsonValue into = o.value(QStringLiteral("into"));
@@ -1076,6 +1116,8 @@ bool parseSteps(const QJsonValue& value, QList<Step>* out, QString* error) {
                 step.into = into.toString().trimmed();
                 if (step.into.size() > kMaxStepText)
                     return fail(error, where + QStringLiteral("\"into\" is too long"));
+                if (blankTextSelector(step.into))
+                    return fail(error, where + QStringLiteral("\"into\": \"text=\" has no text to find"));
             }
         }
         steps << step;

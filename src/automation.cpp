@@ -845,14 +845,9 @@ void Automation::addProof(QVariantMap& row, const taskboard::Task* task, const t
         sig.changed = w->changed;
         sig.requestAsks = proof::asksForProof(task->request) || proof::asksForProof(w->part);
         // What the person asked for, kept apart from what the agent lists:
-        // the worker's part, else (a task with one worker) the request.
-        asked = proof::requirementsIn(w->part);
-        askedFrom = QStringLiteral("part");
-        if (asked.isEmpty() && task->workers.size() == 1) {
-            asked = proof::requirementsIn(task->request);
-            askedFrom = QStringLiteral("request");
-        }
-        if (asked.isEmpty()) askedFrom.clear();
+        // a sole worker's whole request (and its part's own items), another
+        // worker's part.
+        asked = proof::askedFor(task->request, w->part, task->workers.size() == 1, &askedFrom);
         const QString label = taskboard::label(*w);
         for (auto it = task->log.crbegin(); it != task->log.crend(); ++it)
             if (it->from == label && it->kind == "report") {
