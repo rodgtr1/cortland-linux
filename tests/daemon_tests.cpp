@@ -9845,6 +9845,49 @@ private slots:
                                       q.title(QStringLiteral("qtabd"))}));
     }
 
+    // A config change ticks the runner (q6g3c): with two running and one
+    // ready, lowering max_running stops neither and starts nothing; raising
+    // it starts the ready item with no other queue event, and the status's
+    // why follows the new limit each time.
+    void queueConfigChangeTicksTheRunner() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("max_running = 2\n"));
+        q.add(QStringLiteral("qtabb"));
+        q.add(QStringLiteral("qtabc"));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabb")).isEmpty() && !q.taskOf(QStringLiteral("qtabc")).isEmpty(),
+                                 15000);
+        // The third arrives with both slots taken: it waits for one.
+        q.add(QStringLiteral("qtabd"));
+        QTRY_COMPARE_WITH_TIMEOUT(q.status().value(QStringLiteral("why")).toString(),
+                                  QStringLiteral("qtabd no free slot (2 running of 2)"), 15000);
+        auto running = [&](const QString& id) {
+            const auto it = queue::loadItem(q.qdir, id);
+            return it && it->state == queue::State::Running;
+        };
+        auto config = [&](const QByteArray& more) {
+            q.rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"" + q.worker + "\"\n" + more);
+        };
+
+        // Lowered: both go on, nothing new starts, and the why says so.
+        config("max_running = 1\n");
+        QTRY_COMPARE_WITH_TIMEOUT(q.status().value(QStringLiteral("why")).toString(),
+                                  QStringLiteral("qtabd no free slot (2 running of 1)"), 15000);
+        QCOMPARE(q.status().value(QStringLiteral("max_running")).toInt(), 1);
+        QTest::qWait(500);
+        QVERIFY(running(QStringLiteral("qtabb")) && running(QStringLiteral("qtabc")));
+        QVERIFY(q.taskOf(QStringLiteral("qtabd")).isEmpty());
+        QCOMPARE(q.splits().size(), 2);
+
+        // Raised: the ready item starts with no other queue event.
+        config("max_running = 3\n");
+        QTRY_VERIFY_WITH_TIMEOUT(!q.taskOf(QStringLiteral("qtabd")).isEmpty(), 15000);
+        QCOMPARE(q.splits().size(), 3);
+        QVERIFY(running(QStringLiteral("qtabb")) && running(QStringLiteral("qtabc")));
+        QTRY_VERIFY_WITH_TIMEOUT(!q.status().value(QStringLiteral("why")).toString().contains(QStringLiteral("of 2")), 5000);
+    }
+
     // (c) You close the queue's tab: the next worker opens a fresh one, and
     // queue_status names no closed pane.
     void queueClosedTabIsReopened() {

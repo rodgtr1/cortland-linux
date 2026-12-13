@@ -277,6 +277,7 @@ bool DaemonServer::startControlSockets() {
         m_config = new Config(m_configPath, this, /*createIfMissing=*/!m_remoteManaged);
         connect(m_config, &Config::changed, this, &DaemonServer::applyConfig);
         connect(m_config, &Config::changed, m_verify, &VerifyModel::reloadAll);
+        connect(m_config, &Config::changed, this, &DaemonServer::queueConfigChanged);
         if (m_remoteManaged) {
             if (m_remoteApprovalMode.isEmpty()) {
                 m_remoteApprovalMode = readManagedApprovalModeFile(QStringLiteral("approval-mode"));

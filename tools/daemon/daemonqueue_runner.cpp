@@ -350,6 +350,18 @@ void DaemonServer::queueTick(const QString& root) {
         });
 }
 
+// config.toml changed: tick every queue that runs, as the pick reads
+// [queue] max_running fresh. A raised limit starts the next ready item now;
+// a lowered one stops nothing, it only holds new starts. The tick also
+// recomputes the status's why, so it never shows the old limit.
+void DaemonServer::queueConfigChanged() {
+    if (!m_config || !m_config->queueEnabled()) return;
+    QStringList on;
+    for (auto it = m_queues.cbegin(); it != m_queues.cend(); ++it)
+        if (it->on) on << it.key();
+    for (const QString& root : std::as_const(on)) queueTick(root);
+}
+
 void DaemonServer::queueTabOpened(const QString& root, const QString& tab, const QString& opened) {
     auto release = [this, root, tab] {
         QueueRunner& r = m_queues[root];
