@@ -160,6 +160,12 @@ struct Item {
     QString workerWorkspace;       // worker_workspace
     QString reviewerConversation;  // reviewer_conversation
     QString reviewerWorkspace;     // reviewer_workspace
+    // Added by Cortland (docs/queue.md, "Resume"): times this run's gone
+    // worker was resumed automatically ([queue] auto_resume caps it; Retry
+    // clears it), and whether this review's gone reviewer was replaced
+    // already (once a review; cleared when another review starts).
+    int autoResumes = 0;           // auto_resumes
+    bool reviewRestarted = false;  // review_restarted
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -726,6 +732,12 @@ QString launchConversation(const QStringList& argv);
 QStringList resumeArgv(const QStringList& workerArgv, const QString& conversation, const QString& prompt);
 // What's typed to a resumed worker first.
 QString resumePrompt(const Item& item);
+// What's typed to a worker Cortland resumed by itself, its session having
+// ended for `why` ("the worker's pane closed before it reported").
+QString autoResumePrompt(const Item& item, const QString& why);
+// A gone worker's reason for review: `why`, plus "; resumed N times already"
+// when it was resumed automatically this run.
+QString goneReason(const QString& why, int autoResumes);
 // Why `item`'s gone worker can't be resumed, as far as the item says
 // (`worktreeExists`: its worktree folder is there); empty when it can.
 // Whether its session is gone, and its task, are cortlandd's to check.

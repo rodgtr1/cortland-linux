@@ -525,6 +525,9 @@ void DaemonServer::queueReviewNotStarting(const QString& root, queue::Item& item
 
 void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, taskboard::Worker& w,
                                       const QJsonObject& event) {
+    // A reviewer found gone and replaced already (queueReviewerGone): its
+    // late exit isn't its replacement's.
+    if (w.status == QLatin1String("gone")) return;
     const QString qdir = queue::queueDir(root);
     auto item = queue::loadItem(qdir, t.queueItem);
     // Only the current review's reviewer counts; an earlier one's exit
@@ -566,10 +569,10 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
     }
     if (type == QLatin1String("exit")) {
         const int code = event.value(QStringLiteral("exit_code")).toInt();
-        queueApplyVerdict(root, *item, queue::Verdict::NeedsYou,
+        queueReviewerGone(root, *item,
                           code < 0 ? QStringLiteral("The reviewer ended without a verdict.")
                                    : QStringLiteral("The reviewer exited (code %1) without a verdict.").arg(code),
-                          QStringLiteral("Cortland"));
+                          QString());
         return;
     }
     if (type == QLatin1String("agent_state")) {
@@ -593,6 +596,79 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
                               .arg(shortIdOf(w.paneId)));
         }
     }
+}
+
+void DaemonServer::queueSweepGoneReviewers(const QString& root) {
+    QueueRunner& run = m_queues[root];
+    for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
+        if (!queue::reviewerStarted(it)) continue;
+        // Its verdict's being checked, or its review's starting: not gone.
+        if (run.verdicts.contains(it.id) || run.reviewStarting.contains(it.id)) continue;
+        const QDateTime started = QDateTime::fromString(it.reviewStarted, Qt::ISODateWithMs);
+        const bool before = !started.isValid() || started.toMSecsSinceEpoch() < m_queueSinceMs;
+        // Spawned by this cortlandd and its pane not open yet: the spawn's
+        // reply records it, or says why it couldn't start.
+        if (!before && it.reviewer.isEmpty()) continue;
+        const taskboard::Worker* rw = nullptr;
+        if (m_tasks.contains(it.task))
+            rw = it.reviewer.isEmpty() ? latestReviewer(m_tasks[it.task]) : m_tasks[it.task].worker(it.reviewer);
+        // Started by this cortlandd, its reviewer unknown here: nothing to tell it by.
+        if (!before && !rw) continue;
+        const DaemonSession* s = rw ? findSessionByPaneId(rw->paneId) : nullptr;
+        if (s && !s->exited) continue;
+        if (before)
+            queueReviewerGone(root, it,
+                              QStringLiteral("The reviewer stopped: Cortland restarted before its verdict. Review it "
+                                             "yourself, or send it back for a fresh review."),
+                              QStringLiteral("the reviewer stopped: Cortland restarted"));
+        else
+            queueReviewerGone(root, it, QStringLiteral("The reviewer's pane closed before its verdict."),
+                              QStringLiteral("the reviewer's pane closed"));
+    }
+}
+
+void DaemonServer::queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText,
+                                     const QString& forYou) {
+    taskboard::Task* t = m_tasks.contains(item.task) ? &m_tasks[item.task] : nullptr;
+    // Review starts from the diff, so a fresh reviewer needs no resume: once a
+    // review, and only one that can start (its task here, review not off,
+    // what you approved).
+    const bool replace = !item.reviewRestarted && t && queueCanReview(item) &&
+                         queue::privilegedTrusted(queue::TrustStore(), root, item, nullptr);
+    if (!replace) {
+        const QString text = item.reviewRestarted
+                                 ? verdictText + QStringLiteral(" It was the fresh reviewer, started once already "
+                                                                "after the first one was gone.")
+                                 : verdictText;
+        queueApplyVerdict(root, item, queue::Verdict::NeedsYou, text, QStringLiteral("Cortland"), forYou);
+        return;
+    }
+    // Nothing can show its pane: it waits for a window (the sweep, queueWindowAttached).
+    if (!queueHasWindow()) return;
+    if (taskboard::Worker* rw = item.reviewer.isEmpty() ? latestReviewer(*t) : t->worker(item.reviewer)) {
+        m_queues[root].reviewNudged.remove(rw->id);
+        rw->status = QStringLiteral("gone");
+        logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*rw), QStringLiteral("review"),
+                  QStringLiteral("%1 A fresh reviewer starts on review %2 of %3.")
+                      .arg(verdictText)
+                      .arg(qMax(1, item.reviewRound))
+                      .arg(item.id));
+    }
+    item.reviewRestarted = true;
+    item.reviewStarted.clear();
+    item.reviewer.clear();
+    item.reviewModel.clear();
+    item.reviewerConversation.clear();
+    item.reviewerWorkspace.clear();
+    // The same review, not another round: queueSpawnReviewer counts it again.
+    item.reviewRound = qMax(0, item.reviewRound - 1);
+    item.reviewPending = now(true);
+    queue::saveItem(queue::queueDir(root), item);
+    saveTask(*t);
+    queueChanged(root);
+    // From the snapshot its review started with: the fresh reviewer must
+    // leave the branch and worktree as they were then, too.
+    queueSpawnReviewer(root, item.id, item.reviewHead, item.reviewTree);
 }
 
 // --- The lead (docs/queue.md, "The lead") -------------------------------------------

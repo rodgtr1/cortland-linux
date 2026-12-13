@@ -722,11 +722,21 @@ reviewer can't start, the item is yours as soon as its checks pass.
   on.", followed by what it said, and the task file says "For you: the
   reviewer changed the worktree (…)". Files git ignores (build output) don't
   count; anything else it leaves does.
-- **After a restart:** the first queue action for a repository after
+- **A reviewer gone before its verdict** (it exited, its pane closed, or
+  Cortland restarted: the first queue action for a repository after
   `cortlandd` starts finds reviews started before it whose reviewer's pane
-  is gone and makes them yours: "The reviewer stopped: Cortland restarted
-  before its verdict." Send it back for a fresh review, or review it
-  yourself.
+  is gone) gets a fresh reviewer on the same review: the same round, from
+  the diff and the snapshot the review started with, so nothing is resumed.
+  It's logged in the task file ("The reviewer exited (code 3) without a
+  verdict. A fresh reviewer starts on review 1 of <id>.") and recorded as
+  `review_restarted: true`. Once a review: if that one goes too, or no
+  reviewer can start (its task isn't loaded, review is off, its reviewer
+  isn't approved), it's yours as before ("The reviewer stopped: Cortland
+  restarted before its verdict.", "The reviewer's pane closed before its
+  verdict.", "The reviewer exited (code N) without a verdict."; the
+  replacement's adds "It was the fresh reviewer, …"). A reviewer you stop
+  with Decide without the reviewer is never replaced. With no window open
+  it waits for one, as a worker's resume does.
 - **After the verdict** the reviewer's pane closes. A send back (yours or
   its) starts the worker's next round, and its next report gets checks and
   a fresh review (`review_round` counts on). Accepting or sending back
@@ -879,9 +889,28 @@ Send answer as usual. Nothing reaches the worker until you do.
 ## Resume
 
 A worker's session can end before it reports: Cortland restarted, its pane
-closed. Its item goes to review ("the worker's session is gone: …"), and Retry
-starts over on a fresh branch. When Cortland knows the worker's conversation,
-**Resume** brings the same worker back where it left off instead.
+closed. When Cortland knows the worker's conversation it resumes it by itself
+(below); otherwise, or past `auto_resume`, its item goes to review ("the
+worker's session is gone: …"), and Retry starts over on a fresh branch, or
+**Resume** brings the same worker back where it left off.
+
+- **By itself** (`[queue] auto_resume`, default `2`; `0` turns it off): a
+  running item whose worker is gone (its pane or tab closed, `task close`,
+  a restart: every way the runner notices one) is resumed as Resume does
+  below, without going to review, up to `auto_resume` times a run
+  (`auto_resumes` on the item; a retry starts it over, a send back doesn't).
+  The resumed worker first reads "Your session ended before you reported
+  (<why>), and Cortland resumed it. Carry on where you left off: queue item
+  <id>, "<title>". Report with cortland-ctl report when done." The task file
+  says "Resumed <id>'s worker (was <worker>) automatically, 1 of 2 this run,
+  …" and the answers have it (`kind: resume`, `by: Cortland`, `automatic:
+  true`). Past the cap, with no conversation (or none Cortland can resume),
+  with its worktree gone, or if the resume fails, it goes to review as
+  before with the reason, plus "; resumed N times already" when it was (or
+  "; resuming it failed: …"). With no Cortland window open nothing could
+  show its pane, so it waits, still running, and resumes once a window
+  attaches (the task file says "it resumes once a Cortland window is
+  open"), as the runner's starts wait for one.
 
 - **Recorded:** each run's worker conversation, `worker_conversation:
   claude:<id>` (`codex:<id>`, `agy:<id>`), as the lead's is: from what Cortland

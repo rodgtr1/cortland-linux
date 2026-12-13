@@ -144,21 +144,9 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
                 queueStartReview(root, it.id);
             continue;
         }
-        // Started by this cortlandd: its reviewer is starting or at work.
-        const QDateTime started = QDateTime::fromString(it.reviewStarted, Qt::ISODateWithMs);
-        if (started.isValid() && started.toMSecsSinceEpoch() >= m_queueSinceMs) continue;
-        if (m_tasks.contains(it.task)) {
-            const taskboard::Worker* rw = it.reviewer.isEmpty() ? latestReviewer(m_tasks[it.task])
-                                                                : m_tasks[it.task].worker(it.reviewer);
-            const DaemonSession* s = rw ? findSessionByPaneId(rw->paneId) : nullptr;
-            if (s && !s->exited) continue;
-        }
-        const QString why = QStringLiteral("the reviewer stopped: Cortland restarted");
-        queueApplyVerdict(root, it, queue::Verdict::NeedsYou,
-                          QStringLiteral("The reviewer stopped: Cortland restarted before its verdict. Review it "
-                                         "yourself, or send it back for a fresh review."),
-                          QStringLiteral("Cortland"), why);
     }
+    // Reviewers from before this cortlandd that aren't live: replaced, or yours.
+    queueSweepGoneReviewers(root);
     // A question asked of a lead before this cortlandd, whose pane is gone:
     // yours. (One whose lead is still open waits on lead_timeout.)
     for (queue::Item& it : queue::loadItems(qdir)) {
@@ -987,9 +975,15 @@ void DaemonServer::queueSweepGoneWorkers(const QString& root) {
         // Only running: a blocked item waits on you, and Retry and Drop already work there.
         if (it.state != queue::State::Running) {
             run.workerSeen.remove(it.id);
+            run.resumeWaiting.remove(it.id);
             continue;
         }
-        if (run.starting.contains(it.id) || run.workerGoing.contains(it.id)) continue;
+        if (run.starting.contains(it.id) || run.workerGoing.contains(it.id) || run.resuming.contains(it.id)) continue;
+        // Gone already, its resume waiting on a window: once one's open.
+        if (const auto w = run.resumeWaiting.constFind(it.id); w != run.resumeWaiting.cend()) {
+            if (queueHasWindow()) queueWorkerGone(root, it.id, *w);
+            continue;
+        }
         if (!queueWorkerPane(it).isEmpty()) {
             run.workerSeen.insert(it.id);
             continue;
@@ -1008,7 +1002,7 @@ void DaemonServer::queueSweepGoneWorkers(const QString& root) {
 
 void DaemonServer::queueWorkerGone(const QString& root, const QString& id, const QString& why) {
     QueueRunner& run = m_queues[root];
-    if (run.workerGoing.contains(id)) return;
+    if (run.workerGoing.contains(id) || run.resuming.contains(id)) return;
     const QString qdir = queue::queueDir(root);
     const auto item = queue::loadItem(qdir, id);
     if (!item || item->state != queue::State::Running) return;
@@ -1025,22 +1019,69 @@ void DaemonServer::queueWorkerGone(const QString& root, const QString& id, const
             auto it = queue::loadItem(qdir, id);
             if (!it || it->state != queue::State::Running) return;
             if (!queueWorkerPane(*it).isEmpty()) return;  // back meanwhile (a takeover's session)
-            const QString reason =
-                dirty ? why + QStringLiteral("; its uncommitted changes are left in the worktree") : why;
-            if (!queue::apply(*it, queue::Event::Exit, nullptr, reason)) return;
-            queue::saveItem(qdir, *it);
-            if (m_tasks.contains(it->task)) {
-                taskboard::Task& t = m_tasks[it->task];
-                if (taskboard::Worker* w = t.worker(it->workerId)) {
-                    if (!w->status.startsWith(QLatin1String("accepted")) && !w->status.startsWith(QLatin1String("exited")) &&
-                        w->status != QLatin1String("ended"))
-                        w->status = QStringLiteral("closed");
-                    logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("exit"),
-                              QStringLiteral("Gone: %1. %2 is in review.").arg(reason, id));
+            // Resumed by itself in its conversation, as Resume does, up to
+            // [queue] auto_resume times a run.
+            const int cap = m_config ? m_config->queueAutoResume() : 0;
+            if (cap > 0 && it->autoResumes < cap && queueResumeError(root, *it, true).isEmpty()) {
+                if (!queueHasWindow()) {
+                    // Nothing can show its pane: it waits, running, for a
+                    // window (queueWindowAttached, the sweep).
+                    if (!q.resumeWaiting.contains(id) && m_tasks.contains(it->task))
+                        logToTask(m_tasks[it->task], QStringLiteral("Cortland"), QString(), QStringLiteral("note"),
+                                  QStringLiteral("%1's worker is gone (%2): it resumes once a Cortland window is open.")
+                                      .arg(id, why));
+                    q.resumeWaiting.insert(id, why);
+                    queueChanged(root);
+                    return;
                 }
+                q.resumeWaiting.remove(id);
+                queueResumeItem(
+                    root, id, QStringLiteral("Cortland"), {},
+                    [this, root, id, why](const QString& e) {
+                        if (e.isEmpty()) return;
+                        // It couldn't: to review, as without a resume.
+                        const auto x = queue::loadItem(queue::queueDir(root), id);
+                        if (!x) return;
+                        queueWorkerToReview(root, id,
+                                            QStringLiteral("%1; resuming it failed: %2")
+                                                .arg(queue::goneReason(why, x->autoResumes), e));
+                    },
+                    why);
+                return;
             }
-            queueTick(root);
+            q.resumeWaiting.remove(id);
+            const QString reason = queue::goneReason(
+                dirty ? why + QStringLiteral("; its uncommitted changes are left in the worktree") : why, it->autoResumes);
+            queueWorkerToReview(root, id, reason);
         });
+}
+
+void DaemonServer::queueWorkerToReview(const QString& root, const QString& id, const QString& reason) {
+    const QString qdir = queue::queueDir(root);
+    auto it = queue::loadItem(qdir, id);
+    if (!it || it->state != queue::State::Running || !queueWorkerPane(*it).isEmpty()) return;
+    if (!queue::apply(*it, queue::Event::Exit, nullptr, reason)) return;
+    queue::saveItem(qdir, *it);
+    if (m_tasks.contains(it->task)) {
+        taskboard::Task& t = m_tasks[it->task];
+        if (taskboard::Worker* w = t.worker(it->workerId)) {
+            if (!w->status.startsWith(QLatin1String("accepted")) && !w->status.startsWith(QLatin1String("exited")) &&
+                w->status != QLatin1String("ended"))
+                w->status = QStringLiteral("closed");
+            logToTask(t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("exit"),
+                      QStringLiteral("Gone: %1. %2 is in review.").arg(reason, id));
+        }
+    }
+    queueChanged(root);
+    queueTick(root);
+}
+
+bool DaemonServer::queueHasWindow() const { return localWindowClient() || activeWindowClient(true); }
+
+void DaemonServer::queueWindowAttached() {
+    if (!m_config || !m_config->queueEnabled() || m_queues.isEmpty()) return;
+    if (m_queueClock && !m_queueClock->isActive()) m_queueClock->start();
+    queueCheckLimits();
 }
 
 void DaemonServer::queueCheckLimits() {
@@ -1049,7 +1090,9 @@ void DaemonServer::queueCheckLimits() {
     for (auto r = m_queues.begin(); r != m_queues.end(); ++r) {
         const QString root = r.key();
         queueSweepGoneWorkers(root);
+        queueSweepGoneReviewers(root);
         for (queue::Item& it : queue::loadItems(queue::queueDir(root))) {
+            if (queue::reviewerStarted(it)) anyRunning = true;  // its reviewer may go (queueSweepGoneReviewers)
             if (it.state != queue::State::Running && it.state != queue::State::Blocked) continue;
             anyRunning = true;
             if (const QString why = queue::timeoutReason(it, nowUtc, m_config ? m_config->queueTimeout() : QString());
@@ -1355,12 +1398,19 @@ void DaemonServer::queueRecordConversation(const QString& paneId) {
     queueChanged(root);
 }
 
-QString DaemonServer::queueResumeError(const QString& root, const queue::Item& it) const {
-    if ((it.state == queue::State::Review || it.state == queue::State::Blocked) && !queueWorkerPane(it).isEmpty())
+QString DaemonServer::queueResumeError(const QString& root, const queue::Item& it, bool automatic) const {
+    if (automatic && it.state != queue::State::Running)
+        return QStringLiteral("%1 is %2, not running").arg(it.id, queue::stateName(it.state));
+    if ((automatic || it.state == queue::State::Review || it.state == queue::State::Blocked) &&
+        !queueWorkerPane(it).isEmpty())
         return QStringLiteral("%1's worker is still running: go to its pane").arg(it.id);
     if (const auto q = m_queues.constFind(root); q != m_queues.cend() && q->resuming.contains(it.id))
         return QStringLiteral("%1's worker is being resumed already").arg(it.id);
-    if (const QString why = queue::resumeBlocker(it, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
+    // Automatic: the item never leaves running, so it's judged as one in
+    // review would be.
+    queue::Item judged = it;
+    if (automatic) judged.state = queue::State::Review;
+    if (const QString why = queue::resumeBlocker(judged, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
         !why.isEmpty())
         return why;
     if (m_tasks.contains(it.task)) {
@@ -1372,11 +1422,12 @@ QString DaemonServer::queueResumeError(const QString& root, const queue::Item& i
 }
 
 void DaemonServer::queueResumeItem(const QString& root, const QString& id, const QString& by, const QString& feedback,
-                                   std::function<void(const QString&)> done) {
+                                   std::function<void(const QString&)> done, const QString& gone) {
+    const bool automatic = !gone.isEmpty();
     const QString qdir = queue::queueDir(root);
     const auto item = queue::loadItem(qdir, id);
     if (!item) return done(QStringLiteral("No queue item %1").arg(id));
-    if (const QString why = queueResumeError(root, *item); !why.isEmpty()) return done(why);
+    if (const QString why = queueResumeError(root, *item, automatic); !why.isEmpty()) return done(why);
     // Its task, as the queue left it: from the task file when this cortlandd
     // doesn't have it (it started before a restart).
     if (!m_tasks.contains(item->task)) {
@@ -1390,7 +1441,8 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
         pushTaskChange(&m_tasks[t->id]);
     }
     const QStringList argv = queue::resumeArgv(queue::workerArgv(*item, m_config ? m_config->queueWorker() : QString()),
-                                               item->workerConversation, queue::resumePrompt(*item));
+                                               item->workerConversation,
+                                               automatic ? queue::autoResumePrompt(*item, gone) : queue::resumePrompt(*item));
     if (argv.isEmpty()) return done(QStringLiteral("No resume command for %1's worker").arg(id));
     m_queues[root].resuming.insert(id);
     m_queues[root].root = root;
@@ -1402,7 +1454,7 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
     auto launch = std::make_shared<std::function<void(const Prepared&)>>();
     std::weak_ptr<std::function<void(const Prepared&)>> self = launch;
     const QString tab = queueTabKey(root, *item);
-    *launch = [this, root, id, by, feedback, argv, tab, self, done](const Prepared& prepared) {
+    *launch = [this, root, id, by, feedback, argv, tab, self, done, automatic](const Prepared& prepared) {
         QueueRunner& run = m_queues[root];
         // Beside the queue's tab being opened, as a start waits (queueStart).
         if (run.openingTabs.contains(tab)) {
@@ -1414,7 +1466,7 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
         auto fresh = queue::loadItem(qdir, id);
         // Changed meanwhile (dropped, retried, or its worker back).
         run.resuming.remove(id);
-        QString why = fresh ? queueResumeError(root, *fresh) : QStringLiteral("No queue item %1").arg(id);
+        QString why = fresh ? queueResumeError(root, *fresh, automatic) : QStringLiteral("No queue item %1").arg(id);
         if (!why.isEmpty()) return done(why);
         run.resuming.insert(id);
         const QString splitFrom = queueTabPane(root, tab);
@@ -1429,7 +1481,8 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
         }
         const QString taskId = fresh->task, oldWorker = fresh->workerId, oldWorkspace = fresh->workerWorkspace;
         auto* conn = new IpcConnection(
-            [this, root, id, by, feedback, argv, taskId, oldWorker, oldWorkspace, opensTab, tab, done](const QJsonObject& resp) {
+            [this, root, id, by, feedback, argv, taskId, oldWorker, oldWorkspace, opensTab, tab, done,
+             automatic](const QJsonObject& resp) {
                 QueueRunner& q = m_queues[root];
                 if (opensTab) {
                     const QString opened = resp.value(QStringLiteral("result")).toObject()
@@ -1451,18 +1504,29 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                 const QString paneId = pane.value(QStringLiteral("pane_id")).toString();
                 const QString workerId = pane.value(QStringLiteral("worker")).toString();
                 auto it = queue::loadItem(qdir, id);
-                if (!it || it->task != taskId || it->workerId != oldWorker || !queue::apply(*it, queue::Event::Resume)) {
+                // Automatic: it never left running (queueWorkerGone), so no Resume event.
+                if (!it || it->task != taskId || it->workerId != oldWorker ||
+                    !(automatic ? it->state == queue::State::Running : queue::apply(*it, queue::Event::Resume))) {
                     // Dropped or retried while it was starting: it isn't wanted.
                     queueClosePane(paneId);
                     return done(QStringLiteral("%1 changed while its worker was resuming").arg(id));
                 }
                 it->workerId = workerId;
                 it->started = now();
+                if (automatic) ++it->autoResumes;
                 queue::saveItem(qdir, *it);
                 taskboard::Worker* w = t ? t->worker(workerId) : nullptr;
                 const QString who = w ? taskboard::label(*w) : QStringLiteral("worker");
-                const QString text = QStringLiteral("Resumed %1's worker (was %2) in its conversation %3: %4")
-                                         .arg(id, oldWorker, it->workerConversation, queue::resumePrompt(*it));
+                const int cap = m_config ? m_config->queueAutoResume() : 0;
+                const QString text =
+                    automatic ? QStringLiteral("Resumed %1's worker (was %2) automatically, %3 of %4 this run, in its "
+                                               "conversation %5: %6")
+                                    .arg(id, oldWorker)
+                                    .arg(it->autoResumes)
+                                    .arg(cap)
+                                    .arg(it->workerConversation, argv.last())
+                              : QStringLiteral("Resumed %1's worker (was %2) in its conversation %3: %4")
+                                    .arg(id, oldWorker, it->workerConversation, queue::resumePrompt(*it));
                 if (t) {
                     if (taskboard::Worker* old = t->worker(oldWorker); old && old->id != workerId)
                         old->status = QStringLiteral("resumed as %1").arg(workerId);
@@ -1471,7 +1535,8 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
                 appendAnswer(qdir, id,
                              {{QStringLiteral("by"), by}, {QStringLiteral("kind"), QStringLiteral("resume")},
                               {QStringLiteral("text"), text}, {QStringLiteral("worker"), workerId},
-                              {QStringLiteral("conversation"), it->workerConversation}});
+                              {QStringLiteral("conversation"), it->workerConversation},
+                              {QStringLiteral("automatic"), automatic}});
                 // A sandboxed worker's workspace: the same as before, or you hear of it.
                 if (const DaemonSession* s = findSessionByPaneId(paneId);
                     s && it->sandbox && !oldWorkspace.isEmpty() && s->isSandboxed() &&

@@ -2852,6 +2852,63 @@ private slots:
                 again.reviewerConversation.isEmpty() && again.reviewerWorkspace.isEmpty());
     }
 
+    // Phase 2 (docs/queue.md, "Resume"): the automatic resumes of a run and
+    // whether its review's reviewer was replaced, kept on the item; what a
+    // resumed worker is told and the reason once it goes to review.
+    void resume_automaticCountsAndReasons() {
+        Item it = make(QStringLiteral("qrs02"), State::Running, {}, QStringLiteral("queue/qrs02-x"));
+        it.title = QStringLiteral("Sort results");
+        it.task = QStringLiteral("t1234");
+        it.autoResumes = 2;
+        it.reviewRestarted = true;
+        const auto back = parseItem(renderItem(it), it.id);
+        QVERIFY(back);
+        QCOMPARE(back->autoResumes, 2);
+        QVERIFY(back->reviewRestarted);
+        QVERIFY(renderItem(it).contains(QStringLiteral("auto_resumes: 2")));
+        QVERIFY(renderItem(it).contains(QStringLiteral("review_restarted: true")));
+        const QJsonObject j = toJson(it);
+        QCOMPARE(j["auto_resumes"].toInt(), 2);
+        QVERIFY(j["review_restarted"].toBool());
+        // Absent when unset.
+        Item fresh = make(QStringLiteral("qrs03"), State::Running);
+        QVERIFY(!renderItem(fresh).contains(QStringLiteral("auto_resumes")));
+        QVERIFY(!toJson(fresh).contains(QStringLiteral("review_restarted")));
+        // An agent's own file can't set them.
+        Item agent = make(QStringLiteral("qrs04"), State::Draft);
+        agent.autoResumes = 1;
+        QVERIFY(limitAgentItem(agent).contains(QStringLiteral("Cortland's run fields")));
+        QCOMPARE(agent.autoResumes, 0);
+
+        // The count is the run's: a send back keeps it, a retry clears it.
+        Item review = it;
+        review.state = State::Review;
+        QVERIFY(apply(review, Event::SendBack));
+        QCOMPARE(review.autoResumes, 2);
+        QVERIFY(!review.reviewRestarted);  // that review is over
+        Item retried = it;
+        retried.state = State::Review;
+        QVERIFY(apply(retried, Event::Retry));
+        QCOMPARE(retried.autoResumes, 0);
+        QVERIFY(!retried.reviewRestarted);
+        // A new review may replace its reviewer once again.
+        Item checked = it;
+        checked.state = State::Checking;
+        QVERIFY(apply(checked, Event::ChecksPass));
+        QVERIFY(!checked.reviewRestarted);
+
+        // Its reason for review, with the resumes it had.
+        const QString why = QStringLiteral("the worker's pane closed before it reported");
+        QCOMPARE(goneReason(why, 0), why);
+        QCOMPARE(goneReason(why, 1), why + QStringLiteral("; resumed 1 time already"));
+        QCOMPARE(goneReason(why, 2), why + QStringLiteral("; resumed 2 times already"));
+        // What the resumed worker is told first.
+        QCOMPARE(autoResumePrompt(it, why),
+                 QStringLiteral("Your session ended before you reported (the worker's pane closed before it reported), "
+                                "and Cortland resumed it. Carry on where you left off: queue item qrs02, \"Sort results\". "
+                                "Report with cortland-ctl report when done."));
+    }
+
     void lead_timeoutAndBrief() {
         Item it = make(QStringLiteral("qto01"), State::Blocked);
         it.reason = QStringLiteral("Which?");

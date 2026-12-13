@@ -688,6 +688,9 @@ void DaemonServer::handleWindowAttach(DaemonClient* client, const QByteArray& pa
         applyHandoffState(initState, true);
     }
     reloadOpenTasksFromSessions();
+    // Queue work that waits on a window (a gone worker's resume, a gone
+    // reviewer's replacement) goes on once this one's settled in.
+    QTimer::singleShot(1000, this, [this] { queueWindowAttached(); });
 
     QJsonObject ack{
         {QStringLiteral("ok"), true},

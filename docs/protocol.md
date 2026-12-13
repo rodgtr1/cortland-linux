@@ -2307,7 +2307,9 @@ lead's: "The lead escalated: …", "Not asked the lead: its pane is closed",
 reviewer_conversation?, reviewer_workspace? (the run's worker's and reviewer's
 agent conversations, `claude:<id>` | `codex:<id>` | `agy:<id>`, and their sandbox
 workspaces: from the pane's launch argv, else its transcript telemetry; cleared
-by retry), resumable? (`queue_list` only: in review or blocked, its worker's
+by retry), auto_resumes? (times this run's gone worker was resumed by itself,
+`[queue] auto_resume`; cleared by retry), review_restarted? (true once this
+review's gone reviewer was replaced by a fresh one), resumable? (`queue_list` only: in review or blocked, its worker's
 session gone, and `queue_resume` would go), resume_note? (`queue_list` only: its
 worker's session gone, and why it can't be resumed)}`. A stack file has `lead` and `lead_conversation` too. States: `draft`, `ready`, `running`, `checking`, `review`,
 `blocked`, `stale`, `done`, `dropped`.

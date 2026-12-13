@@ -49,7 +49,7 @@ const QStringList kItemKeys = {
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
     QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
-    QStringLiteral("reviewer_workspace"),
+    QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
@@ -295,6 +295,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("worker_workspace")) it.workerWorkspace = v;
     else if (key == QLatin1String("reviewer_conversation")) it.reviewerConversation = v;
     else if (key == QLatin1String("reviewer_workspace")) it.reviewerWorkspace = v;
+    else if (key == QLatin1String("auto_resumes")) it.autoResumes = qMax(0, v.toInt());
+    else if (key == QLatin1String("review_restarted")) it.reviewRestarted = v == QLatin1String("true");
     return true;
 }
 
@@ -357,6 +359,8 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("worker_workspace")) return formatString(it.workerWorkspace);
     if (key == QLatin1String("reviewer_conversation")) return formatString(it.reviewerConversation);
     if (key == QLatin1String("reviewer_workspace")) return formatString(it.reviewerWorkspace);
+    if (key == QLatin1String("auto_resumes")) return it.autoResumes ? QString::number(it.autoResumes) : QString();
+    if (key == QLatin1String("review_restarted")) return it.reviewRestarted ? QStringLiteral("true") : QString();
     return {};
 }
 
@@ -505,7 +509,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.acceptedBy.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
                          !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
-                         !it.reviewerWorkspace.isEmpty();
+                         !it.reviewerWorkspace.isEmpty() || it.autoResumes != 0 || it.reviewRestarted;
     if (runtime) dropped << QStringLiteral("Cortland's run fields");
     const State state = it.state;
     it.state = State::Review;  // any state Retry leaves from
@@ -615,6 +619,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
     case Event::ChecksPass:
         it.checks = QStringLiteral("pass");
         it.reason.clear();
+        it.reviewRestarted = false;  // a new review: its reviewer may be replaced once
         break;
     case Event::ChecksFail:
         it.checks = QStringLiteral("fail");
@@ -643,6 +648,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.reviewTree.clear();
         it.reviewerConversation.clear();
         it.reviewerWorkspace.clear();
+        it.reviewRestarted = false;
         break;
     case Event::Retry:
         it.task.clear();
@@ -679,6 +685,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.workerWorkspace.clear();
         it.reviewerConversation.clear();
         it.reviewerWorkspace.clear();
+        it.autoResumes = 0;
+        it.reviewRestarted = false;
         break;
     case Event::Ask:
         it.reason = reason;
@@ -1416,6 +1424,8 @@ QJsonObject toJson(const Item& it, bool body) {
     put("worker_workspace", it.workerWorkspace);
     put("reviewer_conversation", it.reviewerConversation);
     put("reviewer_workspace", it.reviewerWorkspace);
+    if (it.autoResumes) o[QStringLiteral("auto_resumes")] = it.autoResumes;
+    if (it.reviewRestarted) o[QStringLiteral("review_restarted")] = true;
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
     return o;
@@ -2743,6 +2753,20 @@ QString resumePrompt(const Item& it) {
     return QStringLiteral("Cortland restarted and your session ended. Carry on where you left off: queue item %1, "
                           "\"%2\". Report with cortland-ctl report when done.")
         .arg(it.id, it.title);
+}
+
+QString autoResumePrompt(const Item& it, const QString& why) {
+    return QStringLiteral("Your session ended before you reported (%1), and Cortland resumed it. Carry on where you "
+                          "left off: queue item %2, \"%3\". Report with cortland-ctl report when done.")
+        .arg(why, it.id, it.title);
+}
+
+QString goneReason(const QString& why, int autoResumes) {
+    if (autoResumes <= 0) return why;
+    return QStringLiteral("%1; resumed %2 %3 already")
+        .arg(why)
+        .arg(autoResumes)
+        .arg(autoResumes == 1 ? QStringLiteral("time") : QStringLiteral("times"));
 }
 
 QString resumeBlocker(const Item& it, bool worktreeExists) {
