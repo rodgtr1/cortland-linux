@@ -306,12 +306,15 @@ Decision decide(const Signals& s);
 // Reliable only when there's exactly one such list, of 1 to kMaxParts items;
 // prose, or several lists, give none (coverage unknown).
 QStringList requirementsIn(const QString& text);
-// Whether an agent's `asked` is about `requirement`: it contains the
-// requirement, or a phrase of it of two words or more (ignoring case,
-// punctuation and spacing), or most of the requirement's words (3 letters
-// or more, not "the", "and", …) are in it.
+// Whether an agent's `asked` is about `requirement`: it holds the whole
+// requirement, or a phrase of it of two words or more (on word boundaries,
+// ignoring case and punctuation), or every one of the requirement's words of
+// 3 letters or more (not "the", "and", …). Never "most" of its words.
 bool covers(const QString& asked, const QString& requirement);
-// For each item of `asked`, the parts that cover it.
+// For each item of `asked`, the parts that cover it. Conservative: a part
+// that holds one item whole covers only the items it holds whole, not
+// another through shared words; a partial match that fits more than one
+// item ("export invoices" against "… as CSV" and "… as PDF") covers none.
 QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts);
 
 // The inbox line: the proof's summary, else the report's first line, then the

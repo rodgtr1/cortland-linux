@@ -480,9 +480,13 @@ both actions are off.
 
 What this can't tell: Cortland checks what the agent's `expect` says to
 check, not whether that is the right thing to check (a toast still proves only
-a toast), and it matches parts to your checklist by their words, so a part
-worded very differently from your item counts as missing, and one that merely
-repeats its words counts as covering it. Text in the middle of a long cut
+a toast), and it matches parts to your checklist by their words: a part covers an item
+when it holds the item whole, a phrase of it, or every one of its words, and
+a part that is one item never covers another through shared words ("Export
+invoices as CSV" doesn't cover "Export invoices as PDF"), while one that fits
+several items covers none. So a part worded very differently from your item
+counts as missing, and one that merely repeats its words counts as covering
+it. Text in the middle of a long cut
 output can't be checked, and a page behind a login needs steps that log in.
 
 ## Risky changes

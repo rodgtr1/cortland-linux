@@ -667,28 +667,44 @@ QStringList requirementsIn(const QString& text) {
     return lists.first();
 }
 
-bool covers(const QString& asked, const QString& requirement) {
+namespace {
+// How well an agent's `asked` matches a requirement: 2 when it holds the
+// whole requirement (on word boundaries, ignoring case and punctuation), 1
+// for a partial match (a phrase of the requirement of two words or more, or
+// every one of the requirement's words of 3 letters or more), 0 for none.
+// Partial matches never rest on "most" words: "Export invoices as CSV" shares
+// two of three with "Export invoices as PDF", and isn't it.
+int matchStrength(const QString& asked, const QString& requirement) {
     const QString a = plain(asked), r = plain(requirement);
-    if (a.isEmpty() || r.isEmpty()) return false;
+    if (a.isEmpty() || r.isEmpty()) return 0;
+    const QString pa = QLatin1Char(' ') + a + QLatin1Char(' '), pr = QLatin1Char(' ') + r + QLatin1Char(' ');
+    if (pa.contains(pr)) return 2;
     const QStringList need = words(r);
-    // The whole requirement, or a phrase of it that isn't a lone word.
-    if (a.contains(r) || (r.contains(a) && words(a).size() >= std::min<qsizetype>(2, need.size()))) return true;
-    if (need.isEmpty()) return false;
     const QStringList have = words(a);
-    int shared = 0;
+    if (pr.contains(pa) && have.size() >= std::min<qsizetype>(2, need.size())) return 1;
+    if (need.isEmpty()) return 0;
     for (const QString& w : need)
-        if (have.contains(w)) ++shared;
-    // Most of the requirement's words, and at least two when it has two.
-    return shared * 10 >= need.size() * 6 && shared >= std::min<qsizetype>(2, need.size());
+        if (!have.contains(w)) return 0;
+    return 1;
 }
+}  // namespace
+
+bool covers(const QString& asked, const QString& requirement) { return matchStrength(asked, requirement) > 0; }
 
 QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts) {
-    QList<QList<int>> out;
-    for (const QString& r : asked) {
-        QList<int> by;
-        for (int i = 0; i < parts.size(); ++i)
-            if (covers(parts[i].asked, r)) by << i;
-        out << by;
+    QList<QList<int>> out(asked.size());
+    for (int i = 0; i < parts.size(); ++i) {
+        QList<int> exact, partial;
+        for (int r = 0; r < asked.size(); ++r) {
+            const int m = matchStrength(parts[i].asked, asked[r]);
+            if (m == 2) exact << r;
+            else if (m == 1) partial << r;
+        }
+        // A part that is one item exactly covers only the items it holds
+        // whole, never another one through shared words; a partial match
+        // that fits more than one item is ambiguous and covers none.
+        const QList<int>& by = !exact.isEmpty() ? exact : partial.size() == 1 ? partial : QList<int>();
+        for (int r : by) out[r] << i;
     }
     return out;
 }

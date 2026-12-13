@@ -2039,8 +2039,12 @@ the worker's `part`, else, for a task with one worker, in its `request`;
 `proofAskedFrom` is `part` or `request`. Text with no list or more than one has
 no reliable checklist: both are empty, and the card says coverage is unknown.
 A plain pane has none. A part covers an item (`proof::covers`) when its
-`asked` contains the item, or a phrase of it of two or more words (ignoring
-case and punctuation), or most of the item's words of 3 letters or more.
+`asked` holds the item whole, or a phrase of it of two or more words (on word
+boundaries, ignoring case and punctuation), or every one of the item's words
+of 3 letters or more. `proof::coverage` is conservative: a part that holds an
+item whole covers only the items it holds whole, never another through shared
+words ("Export invoices as CSV" leaves "Export invoices as PDF" missing), and a
+partial match that fits more than one item covers none.
 
 **The verdict** (`proofcard::verdict`): `Doesn't work.` when the checks failed
 or can't run, or a part failed; `Not checked yet.` while the checks or a part

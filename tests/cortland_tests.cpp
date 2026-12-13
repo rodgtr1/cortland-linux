@@ -2418,6 +2418,39 @@ private slots:
         QVERIFY(proof::covers("keep the old feed links working", "old links keep working"));
         QVERIFY(!proof::covers("a --json flag", "old links keep working"));
         QVERIFY(!proof::covers("links", "old links keep working"));
+        QVERIFY(!proof::covers("dates in RFC 8222", "dates in RFC 822"));  // whole words only
+
+        // Two items that share most of their words: an exact match for one
+        // never covers the other, and Works waits until both are shown.
+        {
+            proof::Proof inv;
+            inv.summary = "Invoices export";
+            inv.asked = {"Export invoices as CSV", "Export invoices as PDF"};
+            inv.askedFrom = "request";
+            proof::Part csv{"Export invoices as CSV", {}, "command", "./inv export --csv", {},
+                            proof::Ran{"passed", 0, 5, 60, "id,total\n1,10.00", {}}};
+            csv.expect = proof::Expect{true, 0, {"id,total"}, {}};
+            inv.parts = {csv};
+            QVERIFY(!proof::covers("Export invoices as CSV", "Export invoices as PDF"));
+            QCOMPARE(proof::coverage(inv.asked, inv.parts), (QList<QList<int>>{{0}, {}}));
+            QCOMPARE(proofcard::coverage(inv).missing, 1);
+            QCOMPARE(proofcard::askedList(inv)[1].toMap().value("state").toString(), QStringLiteral("missing"));
+            const proofcard::Verdict withheld =
+                proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(inv), proofcard::coverage(inv), true);
+            QCOMPARE(withheld.text, QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part "
+                                                   "verified, 1 of 2 things asked for has no part."));
+            // A vaguer part that fits both items is ambiguous: it covers neither.
+            inv.parts = {proof::Part{"export invoices", "done", "note"}};
+            QCOMPARE(proof::coverage(inv.asked, inv.parts), (QList<QList<int>>{{}, {}}));
+            // Both shown and verified: Works.
+            proof::Part pdf{"Export invoices as PDF", {}, "command", "./inv export --pdf | file -", {},
+                            proof::Ran{"passed", 0, 5, 60, "/dev/stdin: PDF document, version 1.7", {}}};
+            pdf.expect = proof::Expect{true, 0, {"PDF document"}, {}};
+            inv.parts = {csv, pdf};
+            QCOMPARE(proof::coverage(inv.asked, inv.parts), (QList<QList<int>>{{0}, {1}}));
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(inv), proofcard::coverage(inv), true).text,
+                     QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+        }
 
         // Missing parts: one asked for, no part shows it.
         QVERIFY(proof::parse(R"({"summary": "Fixed the feed", "parts": [
