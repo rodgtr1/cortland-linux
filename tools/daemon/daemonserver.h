@@ -581,6 +581,7 @@ private:
     // A message reached a worker pane: a blocked item's answer.
     void queueMessaged(const QString& paneId);
     void queueTick(const QString& root);
+    void queueConfigChanged();
     void queueStart(const QString& root, const queue::Item& item, const queue::Base& base, const QString& branch,
                     const QStringList& handoffReports);
     void queueRunChecks(const QString& root, const QString& id);
