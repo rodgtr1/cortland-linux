@@ -95,6 +95,11 @@ struct Ran {
     QList<Shot> shots;    // screenshot parts: what was taken, in order
     int failedStep = -1;  // screenshot parts: the step that failed, from 0
     bool cut = false;     // command parts: `output` lost some of the middle (capOutput)
+    // Command parts whose output was cut: what the process printed that was
+    // kept, its head and its tail apart, without the "[… cut …]" mark that
+    // `output` shows between them. Expected texts are looked for in each
+    // (never across the two, nor in the mark); none kept means none found.
+    QStringList kept;
     bool operator==(const Ran&) const = default;
 };
 
@@ -226,6 +231,9 @@ QJsonObject expectToJson(const Expect& e);
 // head and tail (cut at line ends) and a line saying how much was cut.
 // `dropped` is what was discarded before (the runner keeps only so much).
 QString capOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap = kMaxCommandOutput);
+// The process's own output that capOutput keeps: the head and the tail apart
+// (one of them may be empty), or the whole output when nothing is cut.
+QList<QByteArray> keptOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap = kMaxCommandOutput);
 
 // A Ran as toJson keeps it (a part's "result"), and back.
 QJsonObject ranToJson(const Ran& r);
@@ -307,14 +315,16 @@ Decision decide(const Signals& s);
 // prose, or several lists, give none (coverage unknown).
 QStringList requirementsIn(const QString& text);
 // Whether an agent's `asked` is about `requirement`: it is the requirement
-// (ignoring case and punctuation), or it has every one of the requirement's
-// words of 3 letters or more (not "the", "and", …) and says "not", "never",
-// … alike. Never "most" of its words, and never a phrase of it.
+// (ignoring case and punctuation, but not "+" or "#" in a word: "C" isn't
+// "C++"), or it has every one of the requirement's words but "the", "a", …,
+// however short, and says "not", "never", … alike. Never "most" of its
+// words, and never a phrase of it.
 bool covers(const QString& asked, const QString& requirement);
 // For each item of `asked`, the parts that cover it. Conservative: a part
 // that is an item covers only that item, not another it contains or shares
 // words with ("Cancel must not save settings" leaves "Save settings"
-// missing); a partial match that fits more than one item covers none.
+// missing), and a match that fits more than one item (two items that read
+// the same, or a partial match of several) covers none.
 QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts);
 
 // The inbox line: the proof's summary, else the report's first line, then the

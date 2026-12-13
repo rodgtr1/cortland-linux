@@ -2338,6 +2338,7 @@ private slots:
         // Output cut in the middle: a text not in what's kept can't be judged.
         proof::Ran cut = ok;
         cut.cut = true;
+        cut.kept = {ok.output, {}};  // all of it in the head; the tail was lost
         const proof::Part unknown = command("./feed list", cut, proof::Expect{true, 0, {"Reddit"}, {}});
         QCOMPARE(proof::evidence(unknown), E::Observed);
         QCOMPARE(proof::assertions(unknown)[1].state, QStringLiteral("unknown"));
@@ -2494,6 +2495,90 @@ private slots:
             QCOMPARE(proof::coverage(st.asked, st.parts), (QList<QList<int>>{{0}, {1}}));
             QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(st), proofcard::coverage(st), true).text,
                      QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+        }
+
+        // "C" isn't "C++": a verified "Support C" leaves "Support C++"
+        // missing, and Works waits until C++ has evidence of its own.
+        {
+            proof::Proof lang;
+            lang.summary = "Languages";
+            lang.asked = {"Support C", "Support C++"};
+            lang.askedFrom = "request";
+            auto compiled = [](const QString& asked, const QString& run, const QString& says) {
+                proof::Part p{asked, {}, "command", run, {}, proof::Ran{"passed", 0, 5, 60, says, {}}};
+                p.expect = proof::Expect{true, 0, {"compiled 3 files"}, {}};
+                return p;
+            };
+            const proof::Part c = compiled("Support C", "./build --lang c test/c", "c: compiled 3 files");
+            QCOMPARE(proof::evidence(c), proof::Evidence::Verified);
+            lang.parts = {c};
+            QVERIFY(!proof::covers("Support C", "Support C++"));
+            QVERIFY(!proof::covers("Support C++", "Support C"));
+            QVERIFY(!proof::covers("Support C#", "Support C"));
+            QVERIFY(proof::covers("Support for C, and its headers", "Support C"));  // every word, "C" too
+            QVERIFY(!proof::covers("Support headers", "Support C"));                // not without "C"
+            QCOMPARE(proof::coverage(lang.asked, lang.parts), (QList<QList<int>>{{0}, {}}));
+            QCOMPARE(proofcard::askedList(lang)[1].toMap().value("state").toString(), QStringLiteral("missing"));
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(lang), proofcard::coverage(lang), true).text,
+                     QStringLiteral("Needs a look. All 3 checks passed, no risky changes found, the part verified, "
+                                    "1 of 2 things asked for has no part."));
+            lang.parts = {c, compiled("Support C++", "./build --lang c++ test/cpp", "c++: compiled 3 files")};
+            QCOMPARE(proof::coverage(lang.asked, lang.parts), (QList<QList<int>>{{0}, {1}}));
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(lang), proofcard::coverage(lang), true).text,
+                     QStringLiteral("Works. All 3 checks passed, no risky changes found, both parts verified."));
+            // Two items that read the same once case and punctuation are
+            // gone: a part that is both is ambiguous and covers neither.
+            QCOMPARE(proof::coverage({"Support C", "support C."}, {c}), (QList<QList<int>>{{}, {}}));
+        }
+
+        // A cut output is judged on what the process printed, never on
+        // Cortland's "[… cut …]" mark: `yes x | head -c 1000000` printed only
+        // x's, so expecting "cut" can't be judged, and doesn't earn Works.
+        {
+            const QByteArray xs = QByteArray("x\n").repeated(500000);
+            proof::Ran ran{"passed", 0, 40, 60, proof::capOutput(xs.left(8000), xs.right(8000), xs.size() - 16000), {}};
+            ran.cut = true;
+            for (const QByteArray& piece : proof::keptOutput(xs.left(8000), xs.right(8000), xs.size() - 16000))
+                ran.kept << QString::fromUtf8(piece);
+            QVERIFY(ran.output.contains(" KB cut …]"));
+            QCOMPARE(ran.kept.size(), 2);
+            for (const QString& piece : ran.kept) QVERIFY(!piece.contains("cut") && !piece.contains("…"));
+            proof::Part xsPart{"the stream is cut", {}, "command", "yes x | head -c 1000000", {}, ran};
+            xsPart.expect = proof::Expect{true, 0, {"cut"}, {}};
+            QCOMPARE(proof::assertions(xsPart).value(1).state, QStringLiteral("unknown"));
+            QCOMPARE(proof::evidence(xsPart), proof::Evidence::Observed);
+            // Nor does a mark count for "lacks": no "KB" was printed.
+            xsPart.expect = proof::Expect{true, 0, {}, {"KB"}};
+            QCOMPARE(proof::assertions(xsPart).value(1).state, QStringLiteral("unknown"));
+            xsPart.expect = proof::Expect{true, 0, {"cut"}, {}};
+            proof::Proof xp;
+            xp.summary = "Stream";
+            xp.asked = {"the stream is cut"};
+            xp.askedFrom = "request";
+            xp.parts = {xsPart};
+            QVERIFY(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(xp), proofcard::coverage(xp), true)
+                        .text.startsWith("Needs a look."));
+            // Nor across the two pieces: the head ends "x\n", the tail starts "x".
+            proof::Part across = xsPart;
+            across.run = "./stream";
+            across.expect = proof::Expect{true, 0, {"x\n[…"}, {}};
+            QCOMPARE(proof::evidence(across), proof::Evidence::Observed);
+            // A text the process printed, kept in the tail, still counts.
+            const QByteArray tail = xs.right(7990) + "stream done\n";
+            proof::Ran done{"passed", 0, 40, 60, proof::capOutput(xs.left(8000), tail, xs.size() - 16000), {}};
+            done.cut = true;
+            for (const QByteArray& piece : proof::keptOutput(xs.left(8000), tail, xs.size() - 16000))
+                done.kept << QString::fromUtf8(piece);
+            proof::Part real{"the stream is cut", {}, "command", "./stream", {}, done};
+            real.expect = proof::Expect{true, 0, {"stream done"}, {}};
+            QCOMPARE(proof::evidence(real), proof::Evidence::Verified);
+            xp.parts = {real};
+            QCOMPARE(proofcard::verdict({"passed", 3, 0, 3}, {}, proofcard::tally(xp), proofcard::coverage(xp), true).text,
+                     QStringLiteral("Works. All 3 checks passed, no risky changes found, the part verified."));
+            // Kept through storage; a cut proof stored before `kept` finds nothing.
+            QCOMPARE(proof::stored(proof::toJson(xp)).parts[0].ran.kept, done.kept);
+            real.ran.kept.clear();
+            QCOMPARE(proof::evidence(real), proof::Evidence::Observed);
         }
 
         // Missing parts: one asked for, no part shows it.

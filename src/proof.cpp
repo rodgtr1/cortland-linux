@@ -132,6 +132,7 @@ QJsonObject ranToJson(const Ran& r) {
     }
     if (r.failedStep >= 0) ran[QStringLiteral("failedStep")] = r.failedStep;
     if (r.cut) ran[QStringLiteral("cut")] = true;
+    if (r.cut && !r.kept.isEmpty()) ran[QStringLiteral("kept")] = QJsonArray::fromStringList(r.kept);
     return ran;
 }
 
@@ -150,6 +151,9 @@ Ran ranFromJson(const QJsonObject& ran) {
     }
     r.failedStep = ran.value(QStringLiteral("failedStep")).toInt(-1);
     r.cut = ran.value(QStringLiteral("cut")).toBool();
+    if (r.cut)
+        for (const QJsonValue& v : ran.value(QStringLiteral("kept")).toArray())
+            if (v.isString()) r.kept << v.toString();
     return r;
 }
 
@@ -487,9 +491,17 @@ QList<Assertion> assertions(const Part& part) {
     if (exit.state == QLatin1String("failed"))
         exit.why = exited ? tr("it exited %1").arg(r.exitCode) : ranText(part);
     out << exit;
+    // Only what the process printed: with nothing cut that's `output`; cut,
+    // it's the head and tail kept, each on its own, never the mark between.
+    auto printed = [&r](const QString& text) {
+        if (!r.cut) return r.output.contains(text);
+        for (const QString& piece : r.kept)
+            if (piece.contains(text)) return true;
+        return false;
+    };
     for (const QString& text : e.contains) {
         Assertion a{tr("output has %1").arg(quoted(text)), {}, true, {}};
-        const bool found = r.output.contains(text);
+        const bool found = printed(text);
         if (!exited) a.state = state(false) == QLatin1String("pending") ? QStringLiteral("pending") : QStringLiteral("notRun");
         else if (found) a.state = QStringLiteral("held");
         else if (r.cut) {
@@ -507,7 +519,7 @@ QList<Assertion> assertions(const Part& part) {
     }
     for (const QString& text : e.lacks) {
         Assertion a{tr("output lacks %1").arg(quoted(text)), {}, true, {}};
-        const bool found = r.output.contains(text);
+        const bool found = printed(text);
         if (!exited) a.state = state(false) == QLatin1String("pending") ? QStringLiteral("pending") : QStringLiteral("notRun");
         else if (found) {
             a.state = QStringLiteral("failed");
@@ -602,7 +614,9 @@ QJsonObject expectToJson(const Expect& e) {
 }
 
 namespace {
-// Lower case, letters and digits, single spaces.
+// Lower case, letters and digits, single spaces. "+" and "#" right after a
+// letter, digit or another of them stay in the word, so "C", "C++" and "C#"
+// are three different words.
 QString plain(const QString& s) {
     QString out;
     out.reserve(s.size());
@@ -614,6 +628,8 @@ QString plain(const QString& s) {
             if (space && !out.isEmpty()) out += QLatin1Char(' ');
             space = false;
             out += c.toLower();
+        } else if ((c == QLatin1Char('+') || c == QLatin1Char('#')) && !space && !out.isEmpty()) {
+            out += c;
         } else {
             space = true;
         }
@@ -628,13 +644,18 @@ const QSet<QString>& stopWords() {
         QStringLiteral("but"),  QStringLiteral("all"),  QStringLiteral("any"),  QStringLiteral("can"),
         QStringLiteral("when"), QStringLiteral("then"), QStringLiteral("make"), QStringLiteral("should"),
         QStringLiteral("have"), QStringLiteral("has"),  QStringLiteral("they"), QStringLiteral("them"),
-        QStringLiteral("you"),  QStringLiteral("your"), QStringLiteral("our"),  QStringLiteral("each")};
+        QStringLiteral("you"),  QStringLiteral("your"), QStringLiteral("our"),  QStringLiteral("each"),
+        // Short ones: every other word counts, however short ("C", "Go").
+        QStringLiteral("a"),    QStringLiteral("an"),   QStringLiteral("to"),   QStringLiteral("of"),
+        QStringLiteral("in"),   QStringLiteral("on"),   QStringLiteral("is"),   QStringLiteral("be"),
+        QStringLiteral("it"),   QStringLiteral("as"),   QStringLiteral("or"),   QStringLiteral("at"),
+        QStringLiteral("by"),   QStringLiteral("if"),   QStringLiteral("so"),   QStringLiteral("we")};
     return words;
 }
 QStringList words(const QString& plainText) {
     QStringList out;
     for (const QString& w : plainText.split(QLatin1Char(' '), Qt::SkipEmptyParts))
-        if (w.size() >= 3 && !stopWords().contains(w) && !out.contains(w)) out << w;
+        if (!stopWords().contains(w) && !out.contains(w)) out << w;
     return out;
 }
 }  // namespace
@@ -690,7 +711,7 @@ QStringList negations(const QString& plainText) {
 
 // How well an agent's `asked` matches a requirement: 2 when it is the
 // requirement (equal, ignoring case and punctuation), 1 for a partial match
-// (every one of the requirement's words of 3 letters or more is in it, and
+// (every one of the requirement's words but "the", "a", … is in it, and
 // both say "not", "never", … alike), 0 for none. A part that only contains
 // an item ("Cancel must not save settings" holds "save settings") or shares
 // most of its words ("Export invoices as CSV" and "… as PDF") is no more
@@ -721,9 +742,12 @@ QList<QList<int>> coverage(const QStringList& asked, const QList<Part>& parts) {
             else if (m == 1) partial << r;
         }
         // A part that is an item covers only that item, never another
-        // through shared words; a partial match that fits more than one item
-        // is ambiguous and covers none.
-        const QList<int>& by = !exact.isEmpty() ? exact : partial.size() == 1 ? partial : QList<int>();
+        // through shared words. A match that fits more than one item is
+        // ambiguous and covers none: two items that read the same once case
+        // and punctuation are gone, or a partial match of several.
+        const QList<int> by = exact.size() == 1                         ? exact
+                              : exact.isEmpty() && partial.size() == 1 ? partial
+                                                                       : QList<int>();
         for (int r : by) out[r] << i;
     }
     return out;
@@ -747,29 +771,54 @@ QString humanBytes(qint64 n) {
 }
 }  // namespace
 
-QString capOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap) {
+namespace {
+// What capOutput keeps: the head and tail at line ends, and the bytes cut.
+struct Capped {
+    bool whole = true;
+    QByteArray head, tail;
+    qint64 cut = 0;
+};
+Capped capped(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap) {
     const int half = cap / 2;
+    Capped c;
     QByteArray h = head;
     QByteArray t = tail;
-    qint64 cut = dropped;
-    if (cut == 0 && h.size() + t.size() <= cap) return QString::fromUtf8(h + t);
+    c.cut = dropped;
+    if (c.cut == 0 && h.size() + t.size() <= cap) {
+        c.head = h + t;
+        return c;
+    }
+    c.whole = false;
     // Too much: the first and last half of the cap, at line ends.
     if (h.size() > half) {
-        cut += h.size() - half;
+        c.cut += h.size() - half;
         h.truncate(half);
     }
     if (t.size() > half) {
-        cut += t.size() - half;
+        c.cut += t.size() - half;
         t = t.right(half);
     }
-    const QByteArray hl = wholeLines(h, true);
-    const QByteArray tl = wholeLines(t, false);
-    cut += (h.size() - hl.size()) + (t.size() - tl.size());
-    QString out = QString::fromUtf8(hl);
+    c.head = wholeLines(h, true);
+    c.tail = wholeLines(t, false);
+    c.cut += (h.size() - c.head.size()) + (t.size() - c.tail.size());
+    return c;
+}
+}  // namespace
+
+QString capOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap) {
+    const Capped c = capped(head, tail, dropped, cap);
+    if (c.whole) return QString::fromUtf8(c.head);
+    QString out = QString::fromUtf8(c.head);
     if (!out.isEmpty() && !out.endsWith('\n')) out += '\n';
-    out += tr("[… %1 cut …]").arg(humanBytes(cut));
-    if (!tl.isEmpty()) out += '\n' + QString::fromUtf8(tl);
+    out += tr("[… %1 cut …]").arg(humanBytes(c.cut));
+    if (!c.tail.isEmpty()) out += '\n' + QString::fromUtf8(c.tail);
     return out;
+}
+
+QList<QByteArray> keptOutput(const QByteArray& head, const QByteArray& tail, qint64 dropped, int cap) {
+    const Capped c = capped(head, tail, dropped, cap);
+    if (c.whole) return {c.head};
+    return {c.head, c.tail};
 }
 
 QString ranText(const Part& part) {

@@ -6474,10 +6474,11 @@ max_auto_rounds = 3
         QVERIFY(run({"pwd; echo \"verify=$CORTLAND_VERIFY proof=$CORTLAND_PROOF\"",
                      "echo boom >&2; exit 3",
                      "echo started; sleep 30",
-                     "seq 1 20000"},
+                     "seq 1 20000",
+                     "yes x | head -c 1000000"},
                     1));
         QVERIFY(clock.elapsed() < 10000);  // the sleep was cut short
-        QCOMPARE(got.size(), 4);
+        QCOMPARE(got.size(), 5);
         QCOMPARE(got[0].state, QStringLiteral("passed"));
         QCOMPARE(got[0].exitCode, 0);
         QCOMPARE(got[0].output, QFileInfo(rig.repo.path).canonicalFilePath() + "\nverify=1 proof=1");
@@ -6495,6 +6496,12 @@ max_auto_rounds = 3
         QVERIFY(got[3].output.toUtf8().size() <= proof::kMaxCommandOutput + 100);
         QVERIFY(!got[0].cut);
         QVERIFY(got[3].cut);
+        // What the process printed is kept apart from the mark: head and tail.
+        QCOMPARE(got[3].kept.size(), 2);
+        QVERIFY(got[3].kept[0].startsWith("1\n2\n3\n") && !got[3].kept[0].contains("cut"));
+        QVERIFY(got[3].kept[1].endsWith("19999\n20000") && !got[3].kept[1].contains("cut"));
+        QVERIFY(got[0].kept.isEmpty());
+        QVERIFY(got[4].cut && got[4].output.contains(" KB cut …]"));
         QVERIFY(!rig.model->runningProof("p1"));
 
         // What the agent expected, judged on what came out (proof::assertions).
@@ -6516,6 +6523,9 @@ max_auto_rounds = 3
         // from there can't be judged either way.
         QCOMPARE(judged("seq 1 20000", got[3], proof::Expect{true, 0, {"19999"}, {}}), E::Verified);
         QCOMPARE(judged("seq 1 20000", got[3], proof::Expect{true, 0, {"\n10000\n"}, {}}), E::Observed);
+        // It printed only x's: Cortland's "[… cut …]" mark isn't its output.
+        QCOMPARE(judged("yes x | head -c 1000000", got[4], proof::Expect{true, 0, {"cut"}, {}}), E::Observed);
+        QCOMPARE(judged("yes x | head -c 1000000", got[4], proof::Expect{true, 0, {"KB"}, {}}), E::Observed);
 
         // A newer proof replaces the run in progress; the old one says nothing.
         int oldCalls = 0;

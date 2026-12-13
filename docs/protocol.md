@@ -2039,13 +2039,15 @@ the worker's `part`, else, for a task with one worker, in its `request`;
 `proofAskedFrom` is `part` or `request`. Text with no list or more than one has
 no reliable checklist: both are empty, and the card says coverage is unknown.
 A plain pane has none. A part covers an item (`proof::covers`) when its
-`asked` is the item (ignoring case and punctuation), or has every one of the
-item's words of 3 letters or more and the same negations (`not`, `no`,
-`never`, `don't`, …). `proof::coverage` is conservative: a part that is an
+`asked` is the item (ignoring case and punctuation, except `+` and `#` in a
+word: `C`, `C++` and `C#` differ), or has every one of the item's words but
+short common ones (`the`, `a`, `to`, …), however short, and the same
+negations (`not`, `no`, `never`, `don't`, …). `proof::coverage` is conservative: a part that is an
 item covers only that item, never another it contains or shares words with
 ("Cancel must not save settings" leaves "Save settings" missing; "Export
-invoices as CSV" leaves "Export invoices as PDF" missing), and a partial match
-that fits more than one item covers none.
+invoices as CSV" leaves "Export invoices as PDF" missing), and a match that
+fits more than one item covers none: a partial match of several, or two items
+that read the same once case and punctuation are gone.
 
 **The verdict** (`proofcard::verdict`): `Doesn't work.` when the checks failed
 or can't run, or a part failed; `Not checked yet.` while the checks or a part
@@ -2077,11 +2079,15 @@ without bubblewrap). The first `[proof] max_commands` (default 5) run one after
 another, each stopped after `[proof] command_timeout` seconds (default 60); the
 rest are `skipped`. Stored, each such part has `run`, `expect?: {exit, contains?,
 lacks?}` and `result: {state, exitCode?, durationMs?, timeoutSeconds?, output?,
-note?, cut?}`; `cut` is true when the middle of the output was dropped. `expect`
+note?, cut?, kept?}`; `cut` is true when the middle of the output was dropped,
+and `kept` then holds what the command printed that was kept, `[head, tail]`,
+without the `[… cut …]` line `output` shows between them. `expect`
 is `{"exit": 0–255 (default 0), "contains": text or [text…], "lacks": text or
-[text…]}`, at least one key, at most 10 texts each; it's judged on the output
-kept, so a `contains` text missing from a `cut` output is `unknown`, not
-failed. `state` is `waiting`,
+[text…]}`, at least one key, at most 10 texts each; it's judged on what the
+command printed: `output` when nothing was cut, else each of `kept` on its own
+(never the mark, nor a text across the two), so a `contains` text missing from
+a `cut` output is `unknown`, not failed, and a cut proof stored with no `kept`
+finds nothing. `state` is `waiting`,
 `running`, `passed`, `failed`, `timedOut`, `skipped` or `error` (couldn't run:
 `note`). A proof run and the checks never run at once in one checkout: a run
 that comes while that checkout's checks run is `waiting` ("Waiting for the

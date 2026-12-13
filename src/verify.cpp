@@ -1380,6 +1380,11 @@ void VerifyModel::startProofCommand(const QString& paneId) {
         // Some of the middle is gone: an expected text missing from what's
         // kept may have been there (proof::assertions says "unknown").
         ran.cut = job->dropped > 0 || job->head.size() + job->tail.size() > proof::kMaxCommandOutput;
+        // What the process printed, without the mark: expectations are
+        // judged on it, never on Cortland's "[… cut …]".
+        if (ran.cut)
+            for (const QByteArray& piece : proof::keptOutput(job->head, job->tail, job->dropped))
+                ran.kept << tidyOutput(piece, 0);
         job->deleteLater();
         run->results << ran;
         QTimer::singleShot(0, this, [this, paneId] { startProofCommand(paneId); });
