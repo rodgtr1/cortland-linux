@@ -560,7 +560,9 @@ private:
     // review, once a review and once a window is open; else (its replacement
     // gone too, or no reviewer can start) it's yours, with `verdictText`
     // and `forYou` as queueApplyVerdict takes them.
-    void queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText, const QString& forYou);
+    // `yours` (what you can do about it) ends the text only when it's yours.
+    void queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText, const QString& forYou,
+                           const QString& yours = {});
     // The sweep for reviewers: reviewing items whose reviewer's session is
     // gone (or from before this cortlandd and not live).
     void queueSweepGoneReviewers(const QString& root);
@@ -624,6 +626,11 @@ private:
     // `automatic` (queueWorkerGone's): a running item whose worker is gone,
     // resumed without leaving running; `gone` says why, for its prompt.
     QString queueResumeError(const QString& root, const queue::Item& item, bool automatic = false) const;
+    // An item's task, as the queue left it: this cortlandd's, else read back
+    // from its task file in `root`'s tasks folder (it started before a
+    // restart) and taken in. Null when the file's missing, not that task's,
+    // done, or not the queue's; `file` says where it looked.
+    taskboard::Task* queueTaskOf(const QString& root, const QString& taskId, QString* file = nullptr);
     void queueResumeItem(const QString& root, const QString& id, const QString& by, const QString& feedback,
                          std::function<void(const QString&)> done, const QString& gone = {});
     // A queue worker's or reviewer's pane: its agent conversation (as the

@@ -1421,6 +1421,20 @@ QString DaemonServer::queueResumeError(const QString& root, const queue::Item& i
     return {};
 }
 
+taskboard::Task* DaemonServer::queueTaskOf(const QString& root, const QString& taskId, QString* file) {
+    const QString path = QDir(taskboard::tasksDir(root, root)).filePath(taskId + QStringLiteral(".md"));
+    if (file) *file = path;
+    if (taskId.isEmpty()) return nullptr;
+    if (m_tasks.contains(taskId)) return &m_tasks[taskId];
+    QFile f(path);
+    auto t = f.open(QIODevice::ReadOnly) ? taskboard::parse(QString::fromUtf8(f.readAll())) : std::nullopt;
+    if (!t || t->id != taskId || t->done || !isQueueLead(t->leadPane)) return nullptr;
+    t->file = path;
+    m_tasks.insert(t->id, *t);
+    pushTaskChange(&m_tasks[t->id]);
+    return &m_tasks[t->id];
+}
+
 void DaemonServer::queueResumeItem(const QString& root, const QString& id, const QString& by, const QString& feedback,
                                    std::function<void(const QString&)> done, const QString& gone) {
     const bool automatic = !gone.isEmpty();
@@ -1430,16 +1444,8 @@ void DaemonServer::queueResumeItem(const QString& root, const QString& id, const
     if (const QString why = queueResumeError(root, *item, automatic); !why.isEmpty()) return done(why);
     // Its task, as the queue left it: from the task file when this cortlandd
     // doesn't have it (it started before a restart).
-    if (!m_tasks.contains(item->task)) {
-        const QString file = QDir(taskboard::tasksDir(root, root)).filePath(item->task + QStringLiteral(".md"));
-        QFile f(file);
-        auto t = f.open(QIODevice::ReadOnly) ? taskboard::parse(QString::fromUtf8(f.readAll())) : std::nullopt;
-        if (!t || t->id != item->task || t->done || !isQueueLead(t->leadPane))
-            return done(QStringLiteral("%1's task %2 couldn't be read back from %3: retry it instead").arg(id, item->task, file));
-        t->file = file;
-        m_tasks.insert(t->id, *t);
-        pushTaskChange(&m_tasks[t->id]);
-    }
+    if (QString file; !queueTaskOf(root, item->task, &file))
+        return done(QStringLiteral("%1's task %2 couldn't be read back from %3: retry it instead").arg(id, item->task, file));
     const QStringList argv = queue::resumeArgv(queue::workerArgv(*item, m_config ? m_config->queueWorker() : QString()),
                                                item->workerConversation,
                                                automatic ? queue::autoResumePrompt(*item, gone) : queue::resumePrompt(*item));

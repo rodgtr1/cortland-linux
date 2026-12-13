@@ -8883,6 +8883,86 @@ private slots:
         QCOMPARE(r.show(QStringLiteral("qrgoa")).value(QStringLiteral("reviews")).toArray().size(), 1);
     }
 
+    // After a restart (a fresh cortlandd, the item and its task file on
+    // disk, no live session of its task): a reviewing item whose reviewer
+    // didn't survive gets a fresh reviewer once, its task read back from its
+    // task file; that one gone too, it's yours.
+    void queueReviewerGoneAtARestartReplacedFromItsTaskFile() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("reviewer.sh"), "sleep 60\n");
+        const QString id = QStringLiteral("qrrst");
+        r.add(id);
+        queue::Item it = *r.item(id);
+        // As the queue left it before the restart: its task file on disk
+        // (worker and reviewer, their panes gone), the item in review.
+        taskboard::Task t;
+        t.id = QStringLiteral("trrst");
+        t.title = QStringLiteral("Queue ") + id;
+        t.request = QStringLiteral("Queue item ") + id;
+        t.leadPane = QStringLiteral("queue:") + r.q.root;
+        t.queueItem = id;
+        t.file = QDir(taskboard::tasksDir(r.q.root, r.q.root)).filePath(t.id + QStringLiteral(".md"));
+        t.created = QDateTime::currentDateTimeUtc().addSecs(-600);
+        t.workers << taskboard::Worker{QStringLiteral("trrst.1"), QStringLiteral("77777777-7777-4777-8777-77777777a001"),
+                                       id, QStringLiteral("do it"), QStringLiteral("checks pass"),
+                                       QStringLiteral("bash worker.sh"), QStringLiteral("done")};
+        t.workers << taskboard::Worker{QStringLiteral("trrst.2"), QStringLiteral("77777777-7777-4777-8777-77777777a002"),
+                                       QStringLiteral("reviewer"), QStringLiteral("review it"),
+                                       QStringLiteral("a verdict"), QStringLiteral("bash reviewer.sh"),
+                                       QStringLiteral("working")};
+        t.nextWorker = 3;
+        QVERIFY(QDir().mkpath(QFileInfo(t.file).absolutePath()));
+        QString err;
+        QVERIFY2(taskboard::createNew(t.file, taskboard::render(t), &err), qPrintable(err));
+        it.state = queue::State::Review;
+        it.task = t.id;
+        it.workerId = QStringLiteral("trrst.1");
+        it.branch = QStringLiteral("queue/qrrst-item");
+        it.checks = QStringLiteral("pass");
+        it.reviewRound = 1;
+        it.reviewStarted = QStringLiteral("2026-01-02T03:04:05.000Z");
+        it.reviewer = QStringLiteral("trrst.2");
+        queue::saveItem(r.q.qdir, it);
+        r.q.rig.git({QStringLiteral("branch"), it.branch, QStringLiteral("main")});
+
+        QVERIFY(r.q.status().contains(QStringLiteral("running")));  // the first queue action
+        // A fresh reviewer on the same review, not yours.
+        QTRY_VERIFY_WITH_TIMEOUT(r.reviewerSplits().size() == 1, 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->reviewer.isEmpty(), 10000);
+        it = *r.item(id);
+        QVERIFY2(it.verdict.isEmpty(), qPrintable(it.verdictText));
+        QVERIFY(queue::reviewing(it));
+        QVERIFY(it.reviewRestarted);
+        QCOMPARE(it.reviewRound, 1);
+        QCOMPARE(it.task, t.id);
+        QVERIFY(it.reviewer != QStringLiteral("trrst.2"));
+        QVERIFY2(r.taskFile(id).contains(QStringLiteral("The reviewer stopped: Cortland restarted before its verdict. "
+                                                        "A fresh reviewer starts on review 1 of qrrst.")),
+                 qPrintable(r.taskFile(id)));
+        QVERIFY(!r.needsYou(id, QStringLiteral("review")));
+        // The fresh one's pane closes before its verdict: yours now, no third.
+        QString pane;
+        for (const QJsonValue& w : r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                                {QStringLiteral("task"), it.task}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("workers")).toArray())
+            if (w.toObject().value(QStringLiteral("id")).toString() == it.reviewer)
+                pane = w.toObject().value(QStringLiteral("pane_id")).toString();
+        QVERIFY(r.q.window->byPane.contains(pane));
+        r.q.window->byPane.value(pane)->closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->verdict.isEmpty(), 15000);
+        it = *r.item(id);
+        QCOMPARE(it.verdict, QStringLiteral("needs_you"));
+        QVERIFY2(it.verdictText.startsWith(QStringLiteral("The reviewer's pane closed before its verdict. It was the fresh "
+                                                          "reviewer")),
+                 qPrintable(it.verdictText));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("review")), 5000);
+        QTest::qWait(5500);  // a sweep of the queue clock
+        QCOMPARE(r.reviewerSplits().size(), 1);
+    }
+
     // A reviewer you stop with "Decide without the reviewer" is never
     // replaced: its pane closing is yours, not a reviewer gone.
     void queueDecidedReviewerIsNotReplaced() {

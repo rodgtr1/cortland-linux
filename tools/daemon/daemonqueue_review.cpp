@@ -617,10 +617,9 @@ void DaemonServer::queueSweepGoneReviewers(const QString& root) {
         const DaemonSession* s = rw ? findSessionByPaneId(rw->paneId) : nullptr;
         if (s && !s->exited) continue;
         if (before)
-            queueReviewerGone(root, it,
-                              QStringLiteral("The reviewer stopped: Cortland restarted before its verdict. Review it "
-                                             "yourself, or send it back for a fresh review."),
-                              QStringLiteral("the reviewer stopped: Cortland restarted"));
+            queueReviewerGone(root, it, QStringLiteral("The reviewer stopped: Cortland restarted before its verdict."),
+                              QStringLiteral("the reviewer stopped: Cortland restarted"),
+                              QStringLiteral(" Review it yourself, or send it back for a fresh review."));
         else
             queueReviewerGone(root, it, QStringLiteral("The reviewer's pane closed before its verdict."),
                               QStringLiteral("the reviewer's pane closed"));
@@ -628,19 +627,20 @@ void DaemonServer::queueSweepGoneReviewers(const QString& root) {
 }
 
 void DaemonServer::queueReviewerGone(const QString& root, queue::Item& item, const QString& verdictText,
-                                     const QString& forYou) {
-    taskboard::Task* t = m_tasks.contains(item.task) ? &m_tasks[item.task] : nullptr;
+                                     const QString& forYou, const QString& yours) {
     // Review starts from the diff, so a fresh reviewer needs no resume: once a
-    // review, and only one that can start (its task here, review not off,
-    // what you approved).
-    const bool replace = !item.reviewRestarted && t && queueCanReview(item) &&
-                         queue::privilegedTrusted(queue::TrustStore(), root, item, nullptr);
+    // review, and only one that can start (what you approved, its task here,
+    // review not off). Its task is read back from its task file after a
+    // restart: this cortlandd loads only tasks with a live session.
+    taskboard::Task* t = nullptr;
+    const bool replace = !item.reviewRestarted && queue::privilegedTrusted(queue::TrustStore(), root, item, nullptr) &&
+                         (t = queueTaskOf(root, item.task)) && queueCanReview(item);
     if (!replace) {
         const QString text = item.reviewRestarted
                                  ? verdictText + QStringLiteral(" It was the fresh reviewer, started once already "
                                                                 "after the first one was gone.")
                                  : verdictText;
-        queueApplyVerdict(root, item, queue::Verdict::NeedsYou, text, QStringLiteral("Cortland"), forYou);
+        queueApplyVerdict(root, item, queue::Verdict::NeedsYou, text + yours, QStringLiteral("Cortland"), forYou);
         return;
     }
     // Nothing can show its pane: it waits for a window (the sweep, queueWindowAttached).
