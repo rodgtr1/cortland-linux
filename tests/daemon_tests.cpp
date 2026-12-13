@@ -586,9 +586,13 @@ struct ReviewRig {
     void approve(const queue::Item& it) { QVERIFY(queue::TrustStore().trust(q.root, it)); }
     std::optional<queue::Item> item(const QString& id) { return queue::loadItem(q.qdir, id); }
     // A fake worker's first lines: into its item's worktree (the only item),
-    // which it makes, as a window does when it opens the worker's pane.
+    // which it makes, as a window does when it opens the worker's pane. It
+    // waits for the item to be running first: its worktree is written then,
+    // and a report from before that is dropped (a slow machine can start the
+    // worker first).
     static QByteArray inWorktree() {
-        return "d=$(dirname \"$0\")\nf=$(ls \"$d\"/repo/.cortland/queue/q*.md | head -1)\nwt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\ngit -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\ncd \"$wt\" || exit 1\n";
+        return "d=$(dirname \"$0\")\nf=$(ls \"$d\"/repo/.cortland/queue/q*.md | head -1)\n"
+               "for i in $(seq 300); do grep -q '^state: *running' \"$f\" && break; sleep 0.1; done\nwt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\ngit -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\ncd \"$wt\" || exit 1\n";
     }
     // The checks the queue ran (verify_run, which the window answers: pass).
     int checksRun() const { return int(q.window->requests(QStringLiteral("verify_run")).size()); }
