@@ -650,21 +650,39 @@ namespace {
 QString findScript(const QString& selector, int mode) {
     const QByteArray quoted = QJsonDocument(QJsonArray{selector}).toJson(QJsonDocument::Compact);
     return QStringLiteral(R"JS((function(sel, mode) {
+  // Shown: a box, and neither it nor an ancestor hidden, undisplayed or
+  // fully transparent (a toast inside an opacity:0 wrapper isn't shown).
+  const shown = e => !!e.checkVisibility &&
+    e.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true});
   function visible(e) {
     if (!e.getBoundingClientRect) return false;
     const r = e.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
-    const s = getComputedStyle(e);
-    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+    return shown(e);
   }
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  // An element's text without its hidden parts: innerText keeps a
+  // transparent child's text, so a shown parent would "show" it.
+  function shownText(e) {
+    let out = '';
+    for (const n of e.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) out += n.data;
+      else if (n.nodeType === Node.ELEMENT_NODE) {
+        if (!shown(n)) continue;
+        if (n.tagName === 'BR') { out += ' '; continue; }
+        const inline = getComputedStyle(n).display.startsWith('inline');
+        out += inline ? shownText(n) : ' ' + shownText(n) + ' ';
+      }
+    }
+    return out;
+  }
   let el = null;
   if (sel.startsWith('text=')) {
     let t = norm(sel.slice(5));
     if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = norm(t.slice(1, -1));
     // Nothing to find: every element "includes" "" (parseSteps refuses it).
     if (!t) return {error: 'an empty "text=", with no text to find'};
-    const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : e.innerText);
+    const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : shownText(e));
     const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
     let c = all.filter(e => textOf(e) === t);
     if (!c.length) c = all.filter(e => textOf(e).includes(t));
@@ -692,14 +710,32 @@ QString checkScript(const proof::Step& step) {
     if (step.field) want[QStringLiteral("value")] = *step.field;
     const QByteArray arg = QJsonDocument(QJsonArray{want}).toJson(QJsonDocument::Compact);
     return QStringLiteral(R"JS((function(w) {
+  // Shown: a box, and neither it nor an ancestor hidden, undisplayed or
+  // fully transparent (a toast inside an opacity:0 wrapper isn't shown).
+  const shown = e => !!e.checkVisibility &&
+    e.checkVisibility({opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true});
   function visible(e) {
     if (!e.getBoundingClientRect) return false;
     const r = e.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
-    const s = getComputedStyle(e);
-    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+    return shown(e);
   }
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  // An element's text without its hidden parts: innerText keeps a
+  // transparent child's text, so a shown parent would "show" it.
+  function shownText(e) {
+    let out = '';
+    for (const n of e.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE) out += n.data;
+      else if (n.nodeType === Node.ELEMENT_NODE) {
+        if (!shown(n)) continue;
+        if (n.tagName === 'BR') { out += ' '; continue; }
+        const inline = getComputedStyle(n).display.startsWith('inline');
+        out += inline ? shownText(n) : ' ' + shownText(n) + ' ';
+      }
+    }
+    return out;
+  }
   const sel = w.sel;
   let found = [];
   if (sel.startsWith('text=')) {
@@ -707,7 +743,7 @@ QString checkScript(const proof::Step& step) {
     if (t.length > 1 && /^(".*"|'.*')$/.test(t)) t = norm(t.slice(1, -1));
     // Nothing to find: every element "includes" "" (parseSteps refuses it).
     if (!t) return {error: 'an empty "text=", with no text to find'};
-    const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : e.innerText);
+    const textOf = e => norm(e.tagName === 'INPUT' && /^(button|submit|reset)$/i.test(e.type) ? e.value : shownText(e));
     const all = Array.from(document.querySelectorAll('body, body *')).filter(visible);
     let c = all.filter(e => textOf(e) === t);
     if (!c.length) c = all.filter(e => textOf(e).includes(t));
@@ -737,7 +773,7 @@ QString checkScript(const proof::Step& step) {
       if (/^(checkbox|radio|hidden|file|color|range)$/i.test(e.type || '')) return e.innerText || '';
       return String(e.value);
     }
-    return e.innerText;
+    return shownText(e);
   };
   if ('value' in w) {
     const v = found.map(valueOf);

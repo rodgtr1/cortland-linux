@@ -2147,7 +2147,11 @@ else the rendered text; whitespace is collapsed, so `t` can't be blank),
 select (its chosen option's value), whose value is exactly `v`, which may be
 `""`: an empty field; anything else isn't a field), `{"gone": sel}`
 (no visible match); a selector is CSS or `text=…`, never `text=` with nothing
-(or only spaces or quotes) after it, which would match anything. A check is retried until it
+(or only spaces or quotes) after it, which would match anything. Visible
+means a box of some size, with neither the element nor an ancestor hidden,
+undisplayed or at opacity 0 (`checkVisibility`), and rendered text leaves out
+hidden descendants: a "Saved" toast in a transparent wrapper isn't shown, by
+`#toast` or by `text=Saved`. A check is retried until it
 holds or the step's time is up, then fails the part with what the page had
 (`expected #name to have the value "Ada"; it has ""`, `#x is still on the
 page`). An `open` or `reload` whose document answers an HTTP error (400 or

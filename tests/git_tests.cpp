@@ -7627,6 +7627,15 @@ max_auto_rounds = 3
             QVERIFY(items.open(QIODevice::WriteOnly));
             items.write("<!doctype html><title>Items</title><h1>Items</h1><ul><li id=row>First</li></ul>\n");
         }
+        {
+            // A toast already saying "Saved", inside a transparent wrapper
+            // until "Reveal" is clicked.
+            QFile toast(rig.repo.file("toast.html"));
+            QVERIFY(toast.open(QIODevice::WriteOnly));
+            toast.write("<!doctype html><title>Toast</title><h1>Toast</h1>\n"
+                        "<div id=wrap style=\"opacity:0\"><span id=\"toast\">Saved</span></div>\n"
+                        "<button onclick=\"document.getElementById('wrap').style.opacity = 1\">Reveal</button>\n");
+        }
         QTemporaryDir cache;
         qputenv("XDG_CACHE_HOME", cache.path().toLocal8Bit());
         auto unset = qScopeGuard([] { qunsetenv("XDG_CACHE_HOME"); });
@@ -7691,7 +7700,14 @@ max_auto_rounds = 3
               << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#state\", \"value\": \"Saved\"}]")
               // A list item shows its text, and has no value to check.
               << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#first\", \"text\": \"Write the report\"}]")
-              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#first\", \"value\": \"1\"}]");
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#first\", \"value\": \"1\"}]")
+              // A toast under an opacity:0 wrapper isn't shown, by its id or its text.
+              << parsed("[{\"open\": \"/toast.html\"}, {\"expect\": \"#toast\", \"text\": \"Saved\"}]")
+              << parsed("[{\"open\": \"/toast.html\"}, {\"expect\": \"text=Saved\"}]")
+              // Revealed, it is.
+              << parsed("[{\"open\": \"/toast.html\"}, {\"click\": \"text=Reveal\"}, "
+                        "{\"expect\": \"#toast\", \"text\": \"Saved\"}]")
+              << parsed("[{\"open\": \"/toast.html\"}, {\"click\": \"text=Reveal\"}, {\"expect\": \"text=Saved\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -7701,8 +7717,8 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 18);
-        for (int i = 0; i < 18; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 22);
+        for (int i = 0; i < 22; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
@@ -7823,6 +7839,20 @@ max_auto_rounds = 3
         QVERIFY2(got[16].state == "passed", qPrintable(got[16].note));
         QCOMPARE(got[17].state, QStringLiteral("failed"));
         QVERIFY2(got[17].note.contains("isn't a form field"), qPrintable(got[17].note));
+        // The hidden toast: neither check finds it shown, so no Works.
+        for (int i : {18, 19}) {
+            QCOMPARE(got[i].state, QStringLiteral("failed"));
+            QCOMPARE(proof::evidence(parts[i]), E::Failed);
+            p.parts = {parts[i]};
+            QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
+        }
+        QVERIFY2(got[18].note.contains("#toast"), qPrintable(got[18].note));
+        QVERIFY2(got[19].note.contains("text=Saved"), qPrintable(got[19].note));
+        // Revealed: both pass and verify.
+        for (int i : {20, 21}) {
+            QVERIFY2(got[i].state == "passed", qPrintable(got[i].note));
+            QCOMPARE(proof::evidence(parts[i]), E::Verified);
+        }
         // Typing read back, as text or across a #fragment: never Works.
         for (int i : {8, 9}) {
             p.parts = {parts[i]};
