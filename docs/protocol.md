@@ -1969,7 +1969,8 @@ any pane that isn't some task's worker (the person).
 | `task_ask` / `task_report` | `text` | From a worker: types it into the lead as `<cortland from="tk3f9.2 reviewer" task="tk3f9" kind="question|report">`, logs it, sets the worker's status to `waiting on lead` / `reported`, and wakes `wait_children` (event `question` / `report`). Replies `{task, delivered}`. A report also looks at the files the worker changed (see "Proof"). |
 | `task_note` | `task` (a worker's own task when omitted), `text` | Adds to "Plan and decisions". |
 | `task_proof` | `proof`: `{summary, parts:[{asked, proof, kind, run?, expect?, steps?}], want?}` | `cortland-ctl proof` (JSON on stdin). `summary` is one sentence; `parts` lists every part of the request in the person's words (1–50), `proof` `""` for one not proved; `kind` is `test`, `command`, `note` (default) or `screenshot`; `run` (only with `command`) is a shell command Cortland runs itself, and `expect` (only with `run`) what its exit code and output must show (see "Command proof" below); `steps` (only with `screenshot`) are what Cortland does and checks in a browser (see "Screenshot proof" below); `want` may only be `"card"`. Other keys, a part's `result`, and `asked`/`askedFrom` at the top (Cortland sets those) are ignored. Bad input fails with what's wrong. From a queue task's worker or reviewer it fails (see "Proof" below). From any other task's worker it's kept on the worker (`workers[].proof` in the task JSON, and logged as kind `proof`), and replies `{task, stored}`; from any other pane it's kept for that pane and windows hear a `proof` StateEvent `{paneId, proof}`; replies `{stored}`. Either reply adds `commands` (how many it started) and `skipped`/`maxCommands` when some were over the limit, `screenshots` (how many screenshot parts it started) and `screenshotsNote` (why none can be taken, when they can't). See "Proof" below. |
-| `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running}]}`. |
+| `task_status` | `task` (the caller's task when omitted) | `{task, title, file, done, lead, workers:[{id, role, part, done_when, status, pane_id, agent_status, running, proof?, proof_asked?}]}`. `proof` is the worker's current proof, judged as the proof card judges it (`proof::results`, see "Proof for the lead" below); `proof_asked` is true once Cortland asked it for proof. Neither is ever there for a queue task. |
+| `task_send_back` | `pane_id` (the worker), `text` (the note) | The proof card's Send it back, after it pasted the note to the worker: from the lead or the person (not a queue task's worker, not another task's worker). Logs it as `sent back`, sets a worker that `reported`, was `waiting on lead` or `accepted` back to `working`, and sets its proof aside (below). Replies like `task_status`. |
 | `task_accept` | `pane_id` (the worker), `text` | Status `accepted`; logged. |
 | `task_close` | `pane_id` (the worker), `force` | Closes its pane, unless it's working or waiting on an answer (without `force`). A worker alone in its tab closes with its tab. |
 | `task_done` | `task`, `text` (summary), `force` | Refuses, listing why, while a worker is working or waiting on an answer; otherwise records the outcome, marks the task done, and closes every worker's pane (one alone in its tab with its tab). Worktrees stay. |
@@ -2087,6 +2088,63 @@ never asked, `task_proof` from one fails ("proof isn't for queue items: …")
 and stores nothing, and their inbox rows carry no proof fields, so no proof
 card opens for them. The queue's own `queue_accept` and `queue_send_back`
 act on its items.
+
+**Proof for the lead.** A worker's current proof is in `task_status`
+(`cortland-ctl task status <task>`, the read a lead already has: a sandboxed
+pane sees only tasks it leads or works on) as `workers[].proof`, judged by the
+same code as the card (`proof::results`), with the person's checklist from the
+task, never the worker's list:
+
+```json
+{"summary": "Saves the name", "at": "2026-12-13T14:02:11.120Z", "atMs": 1797170531120,
+ "outcome": "failed", "coverage": "known", "asked_from": "request",
+ "counts": {"parts": 2, "verified": 1, "observed": 0, "reported": 0, "unverified": 0,
+            "failed": 1, "blocked": 0, "pending": 0, "missing": 0},
+ "asked": [{"requirement": "Save the name", "state": "weak", "parts": [1]}, …],
+ "parts": [{"asked": "Save the name", "kind": "command", "source": "cortland", "claim": "",
+            "run": "./app show", "expect": {"exit": 0, "contains": ["Ada"]},
+            "outcome": "failed", "state": "passed", "status": "exit 0", "exit_code": 0,
+            "duration_ms": 41, "output": "name: \n",
+            "assertions": [{"what": "output contains \"Ada\"", "state": "failed", "counts": true, "why": "…"}],
+            "covers": [0]},
+           {"asked": "Show it on reload", "kind": "screenshot", "steps": ["open /", "…"],
+            "outcome": "verified", "state": "passed", "shots": [{"label": "Saved", "path": "/home/…/proof-shots/….png", "failure": false}], …}]}
+```
+
+`outcome` is `failed` (a part failed), `pending` (one still runs), `verified`
+(every part verified and no checklist item `missing`; with `coverage`
+`unknown`, nothing says the parts are all that was asked), else
+`needs_a_look`. Each part has the requirement it answers (`asked`), its
+source (`agent`: the worker's word; `cortland`: what Cortland ran), its
+outcome (`proof::evidenceName`), and for what Cortland ran its `state`,
+`status`, `exit_code`, `duration_ms`, `error` (why it failed or didn't run),
+`failed_step`, `output` (`cut` when its middle was dropped), `shots` (PNG
+paths) and `assertions`. The checks aren't in it: they're the checkout's
+(`verify --pane <worker> --wait`).
+
+**Rounds.** Proof is for the work as it was when the worker sent it. A newer
+`cortland-ctl proof` from the worker replaces it (results still running for the
+older one are dropped when they land). A message to the worker from its lead
+(`cortland-ctl send`), or from the person (no pane: the proof card's Send it
+back, recorded with `task_send_back`), before it's accepted starts a new
+round: the proof is set aside, the task log says "Set its proof aside…", and
+neither `task_status` nor the card shows it until the worker sends proof
+again; the log keeps every attempt. Cortland still asks for proof only once.
+A worker's own new turns don't set it aside (it sends proof, then reports, often
+in a later turn); a plain pane's proof lasts one turn (below). The proof is
+saved in the task file, so it's the same after cortlandd restarts or a window
+reattaches; runs it was waiting on come back `error`, "Cortland restarted
+before it finished".
+
+**Standalone proof and the queue.** Proof is for a lead's own workers
+(`task spawn`, the delegate skill) and for plain panes: the agent sends it,
+Cortland runs what it can and judges it, the lead reads it in `task_status`,
+and the person sees the card (Merge it, Try it, Send it back). The queue is
+the other way to check work, and the two don't mix: its items are checked by
+the repository's checks when the worker reports, then by its reviewer and the
+person in the queue panel, which has its own Accept and Send back. A queue
+task's worker or reviewer can't send proof, has no card row and no `proof` in
+`task_status`, and `task_send_back` refuses it.
 
 **Command proof.** A part with `kind: "command"` and `run` is run by whoever
 handles `task_proof` (cortlandd, or a window with none), through

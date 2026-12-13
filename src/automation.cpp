@@ -1649,6 +1649,13 @@ QJsonObject Automation::taskJson(const taskboard::Task& t) const {
     for (const taskboard::Worker& w : t.workers) {
         QJsonObject o{{"id", w.id}, {"role", w.role}, {"part", w.part}, {"status", w.status}, {"pane_id", w.paneId}};
         if (!w.doneWhen.isEmpty()) o["done_when"] = w.doneWhen;
+        // Its proof, judged as the card judges it, for the lead to read
+        // before it accepts (never for the queue's workers and reviewers).
+        if (!taskboard::isQueueTask(t)) {
+            if (!w.proof.isEmpty())
+                o["proof"] = proof::workerResults(w.proof, t.request, w.part, t.workers.size() == 1);
+            if (w.proofAsked) o["proof_asked"] = true;
+        }
         if (TerminalView* v = pane(w.paneId)) {
             o["agent_status"] = v->agentState();
             o["running"] = v->running();
@@ -1835,6 +1842,23 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
             conn->reply(ok(stop ? QJsonObject{{"stopped", true}} : QJsonObject{{"url", url}}));
         });
         return;
+    }
+
+    // Send it back, from the proof card: the card has given the worker the
+    // note (pasted, as review comments are); this records it as feedback.
+    if (action == "task_send_back") {
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = isUuid(paneId) ? taskOfWorker(paneId, &w) : nullptr;
+        if (!t) return c->reply(fail("That pane isn't a task's worker"));
+        if (taskboard::isQueueTask(*t)) return c->reply(fail("The queue sends back its own items, from the queue panel"));
+        if (!mayManage(*t)) return c->reply(fail("Only the task's lead, or you, can do that"));
+        if (text.trimmed().isEmpty()) return invalid();
+        const bool setAside = taskboard::sendBack(*w);
+        logToTask(*t, caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), taskboard::label(*w),
+                  "sent back", text);
+        if (setAside)
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), "note", taskboard::proofSetAsideText());
+        return c->reply(ok(taskJson(*t)));
     }
 
     if (action == "task_accept" || action == "task_close") {
@@ -2201,7 +2225,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                          "pane_send_text", "pane_run",  "pane_send_key",     "pane_read",
                                          "pane_rename",  "events",      "wait_agent_status", "wait_output",
                                          "pane_message", "wait_children", "task_accept", "task_close",
-                                         "pane_sandbox_info", "approval_list", "agent_summary", "verify_run"};
+                                         "task_send_back", "pane_sandbox_info", "approval_list", "agent_summary", "verify_run"};
     if (targeted.contains(action) && !(c->restricted() && action == "approval_list") && r.value("pane_id").isString()) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
@@ -2231,7 +2255,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         static const QStringList driving = {"pane_focus",     "pane_close",       "pane_send_text",  "pane_run",
                                             "pane_send_key",  "pane_read",        "pane_rename",     "wait_output",
                                             "agent_status",   "report_telemetry", "reset_telemetry", "task_accept",
-                                            "task_close"};
+                                            "task_close",     "task_send_back"};
         static const QStringList seeing = {"pane_message", "wait_agent_status", "pane_sandbox_info"};
         if (driving.contains(action) && isUuid(paneId) && !mayDrive(c, pane(paneId))) return refuse();
         if (seeing.contains(action) && isUuid(paneId) && !maySee(c, pane(paneId))) return refuse();
@@ -2517,11 +2541,18 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                                                           : senderLabel(paneId);
             const QString who = fromWorker ? taskboard::label(*fromWorker) : sender == task->leadPane ? QStringLiteral("lead") : label;
             // The lead's answer to a question, or feedback on a report, sets
-            // the worker going again.
-            if (toWorker && toTask == task && sender == task->leadPane &&
-                (toWorker->status == "waiting on lead" || toWorker->status == "reported"))
-                toWorker->status = "working";
+            // the worker going again. So does the person's (Send it back on
+            // the proof card: no pane of theirs).
+            const bool fromLeadOrYou = sender == task->leadPane || (sender.isEmpty() && !c->restricted());
+            bool setAside = false;
+            if (toWorker && toTask == task && fromLeadOrYou) {
+                if (toWorker->status == "waiting on lead" || toWorker->status == "reported") toWorker->status = "working";
+                setAside = taskboard::feedbackSetsProofAside(*toWorker);
+            }
             logToTask(*task, who, to, "message", text);
+            if (setAside)
+                logToTask(*task, QStringLiteral("Cortland"), taskboard::label(*toWorker), "note",
+                          taskboard::proofSetAsideText());
         }
         // A worker writing to its lead wakes the lead's wait.
         if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) workerEvent(sender, {{"type", "message"}});

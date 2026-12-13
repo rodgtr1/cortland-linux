@@ -492,6 +492,14 @@ QJsonObject DaemonServer::taskJson(const taskboard::Task& t) const {
             {QStringLiteral("pane_id"), w.paneId},
         };
         if (!w.doneWhen.isEmpty()) o[QStringLiteral("done_when")] = w.doneWhen;
+        // Its proof, judged as the card judges it, for the lead to read
+        // before it accepts (never for the queue's workers and reviewers).
+        if (!taskboard::isQueueTask(t)) {
+            if (!w.proof.isEmpty())
+                o[QStringLiteral("proof")] =
+                    proof::workerResults(w.proof, t.request, w.part, t.workers.size() == 1);
+            if (w.proofAsked) o[QStringLiteral("proof_asked")] = true;
+        }
         if (const DaemonSession* s = findSessionByPaneId(w.paneId)) {
             o[QStringLiteral("agent_status")] = s->agent ? s->agent->stateName() : QStringLiteral("idle");
             o[QStringLiteral("running")] = !s->exited && s->pty != nullptr;
@@ -940,6 +948,34 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         return;
     }
 
+    // Send it back, from the proof card: the card has given the worker the
+    // note (pasted, as review comments are); this records it as feedback.
+    if (action == QLatin1String("task_send_back")) {
+        taskboard::Worker* w = nullptr;
+        taskboard::Task* t = isUuid(paneId) ? taskOfWorker(paneId, &w) : nullptr;
+        if (!t) {
+            conn->reply(ipcFail(QStringLiteral("That pane isn't a task's worker")));
+            return;
+        }
+        if (taskboard::isQueueTask(*t)) {
+            conn->reply(ipcFail(QStringLiteral("The queue sends back its own items, from the queue panel")));
+            return;
+        }
+        if (!mayManage(*t)) {
+            conn->reply(ipcFail(QStringLiteral("Only the task's lead, or you, can do that")));
+            return;
+        }
+        if (text.trimmed().isEmpty()) return invalid();
+        const bool setAside = taskboard::sendBack(*w);
+        logToTask(*t, caller == t->leadPane ? QStringLiteral("lead") : QStringLiteral("you"), taskboard::label(*w),
+                  QStringLiteral("sent back"), text);
+        if (setAside)
+            logToTask(*t, QStringLiteral("Cortland"), taskboard::label(*w), QStringLiteral("note"),
+                      taskboard::proofSetAsideText());
+        conn->reply(ipcOk(taskJson(*t)));
+        return;
+    }
+
     if (action == QLatin1String("task_accept") || action == QLatin1String("task_close")) {
         taskboard::Worker* w = nullptr;
         taskboard::Task* t = isUuid(paneId) ? taskOfWorker(paneId, &w) : nullptr;
@@ -1098,11 +1134,19 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
                                                         : senderLabel(paneId);
         const QString who =
             fromWorker ? taskboard::label(*fromWorker) : (sender == task->leadPane ? QStringLiteral("lead") : label);
-        if (toWorker && toTask == task && sender == task->leadPane &&
-            (toWorker->status == QLatin1String("waiting on lead") || toWorker->status == QLatin1String("reported"))) {
-            toWorker->status = QStringLiteral("working");
+        // The lead's answer or feedback sets the worker going again. So does
+        // the person's (Send it back on the proof card: no pane of theirs).
+        const bool fromLeadOrYou = sender == task->leadPane || (sender.isEmpty() && !conn->restricted());
+        bool setAside = false;
+        if (toWorker && toTask == task && fromLeadOrYou) {
+            if (toWorker->status == QLatin1String("waiting on lead") || toWorker->status == QLatin1String("reported"))
+                toWorker->status = QStringLiteral("working");
+            setAside = taskboard::feedbackSetsProofAside(*toWorker);
         }
         logToTask(*task, who, to, QStringLiteral("message"), text);
+        if (setAside)
+            logToTask(*task, QStringLiteral("Cortland"), taskboard::label(*toWorker), QStringLiteral("note"),
+                      taskboard::proofSetAsideText());
     }
     if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
         workerEvent(sender, {{QStringLiteral("type"), QStringLiteral("message")}});

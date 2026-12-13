@@ -407,6 +407,28 @@ QString shotsDirectory();
 // that has proof could be.
 QStringList hints(const Proof& p);
 
+// What a supervising agent reads of a worker's proof (`workers[].proof` in
+// `task_status`): the same judgments the card shows, as data. With `asked`
+// and `askedFrom` set (as the card's row sets them):
+//   {summary, at (ISO 8601), atMs, site?, outcome, counts: {parts, verified,
+//    observed, reported, unverified, failed, blocked, pending, missing},
+//    coverage ("known"/"unknown"), asked_from, asked: [{requirement, state
+//    (verified|weak|missing), parts: [i]}], parts: [{asked, kind, source
+//    ("agent"/"cortland"), claim, run?, steps?, expect?, outcome
+//    (evidenceName), state? (Ran::state), status? (ranText), exit_code?,
+//    duration_ms?, error?, failed_step?, assertions: [{what, state, counts,
+//    why}], output?, cut?, shots?: [{label, path, failure}], covers: [i]}]}
+// `outcome` is "failed" (a part failed), "pending" (one still runs),
+// "verified" (every part verified and no checklist item left out; check
+// `coverage` too: "unknown" means nothing says it's everything asked), else
+// "needs_a_look". The checks aren't in it: they're the checkout's.
+QJsonObject results(const Proof& p);
+
+// A task worker's stored proof (proof::toJson) as results(), with the
+// person's checklist from the task (askedFor: its request, the worker's part,
+// and whether it is the task's sole worker), as the card has it.
+QJsonObject workerResults(const QJsonObject& stored, const QString& request, const QString& part, bool soleWorker);
+
 // The mail that asks a worker once for proof.
 QString askText();
 // Why `cortland-ctl proof` is refused from a queue item's worker or reviewer

@@ -162,6 +162,25 @@ bool atWork(const Worker& w) {
            w.status == QLatin1String("waiting on lead");
 }
 
+bool feedbackSetsProofAside(Worker& w) {
+    if (w.proof.isEmpty() || !(atWork(w) || w.status == QLatin1String("reported"))) return false;
+    w.proof = QJsonObject();
+    return true;
+}
+
+bool sendBack(Worker& w) {
+    if (w.status == QLatin1String("reported") || w.status == QLatin1String("waiting on lead") ||
+        w.status == QLatin1String("accepted"))
+        w.status = QStringLiteral("working");
+    if (w.proof.isEmpty()) return false;
+    w.proof = QJsonObject();
+    return true;
+}
+
+QString proofSetAsideText() {
+    return QStringLiteral("Set its proof aside: it was for the work before this message. It needs to send proof again.");
+}
+
 QString brief(const Task& t, const Worker& w) {
     QString out;
     out += QStringLiteral("You are worker %1%2 on task %3, started by its lead agent in Cortland.\n\n")

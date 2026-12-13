@@ -3237,12 +3237,28 @@ private slots:
         QCOMPARE(status.value("workers").toArray().first().toObject().value("status").toString(), QStringLiteral("accepted"));
 
         // Send it back: pasted to the agent, as review comments are, with the
-        // parts that have no proof.
+        // parts that have no proof; its task records it (task_send_back), so
+        // the worker is working again and the proof shown is set aside.
         QVERIFY(!card.sendBack("  "));
         QVERIFY(card.sendBack("Make it the same colour"));
         QCOMPARE(pasted.size(), 1);
         QVERIFY(pasted[0].contains("Make it the same colour"));
         QVERIFY(pasted[0].contains("- same colour"));
+        QCOMPARE(requests.last().value("action").toString(), QStringLiteral("task_send_back"));
+        QCOMPARE(requests.last().value("text").toString(), QStringLiteral("Make it the same colour"));
+        QTRY_VERIFY(card.stale());
+        QVERIFY(!card.canSendBack());
+        status = {};
+        controlRequest(server.path(), {{"action", "task_status"}, {"task", "tcard"}}, &card,
+                       [&](bool, const QJsonObject& result, const QString&) { status = result; });
+        QTRY_VERIFY(!status.isEmpty());
+        QCOMPARE(status.value("workers").toArray().first().toObject().value("status").toString(), QStringLiteral("working"));
+        QVERIFY(!status.value("workers").toArray().first().toObject().contains("proof"));
+        // The window reattaches (cortlandd's snapshot again): the worker reported
+        // with this proof there, so the card is live again.
+        automation.applyDaemonSnapshot({{"sessions", sessions}, {"tasks", QJsonArray{taskboard::toJson(task)}}, {"parentOf", QJsonObject{}}});
+        card.refresh();
+        QVERIFY(!card.stale());
 
         // In a linked worktree: Merge it opens the Changes panel's Merge dialog,
         // then accepts the worker once the merge lands.
@@ -3301,6 +3317,174 @@ private slots:
         QVERIFY(!card.sendBack("again"));
         card.close();
         QVERIFY(!card.shown());
+    }
+
+    // task_status gives a lead each worker's current proof as the card judges
+    // it (proof::results): its own task's only, never a queue task's, and the
+    // same after the window reattaches. A message from the lead, or from the
+    // person, sets it aside; another worker's, or an accepted worker's, doesn't.
+    void taskStatusCarriesEachWorkersProof() {
+        QTemporaryDir dir;
+        IpcServer server(dir.path() + "/cortland.sock");
+        QVERIFY(server.listen());
+        Automation automation;
+        connect(&server, &IpcServer::request, &automation, &Automation::handle);
+        QTemporaryDir repo;
+
+        proof::Proof failed;
+        QVERIFY(proof::parse(R"({"summary": "Exports CSV", "parts": [
+                                   {"asked": "Export CSV", "kind": "command", "run": "./export", "expect": {"contains": ["a,b"]}},
+                                   {"asked": "Keep the header", "proof": "looked at it", "kind": "note"},
+                                   {"asked": "Show a preview", "kind": "screenshot", "steps": [{"open": "/"}, {"expect": "#preview"}, {"shot": "Preview"}]}]})",
+                             &failed, nullptr));
+        failed.at = QDateTime::fromMSecsSinceEpoch(1797170531120).toUTC();
+        failed.parts[0].ran.state = "passed";
+        failed.parts[0].ran.exitCode = 0;
+        failed.parts[0].ran.output = "x,y";
+        failed.parts[2].ran.state = "failed";
+        failed.parts[2].ran.failedStep = 1;
+        failed.parts[2].ran.note = "nothing visible matches #preview";
+        failed.parts[2].ran.shots = {proof::Shot{"Preview", "/tmp/proof-shots/p.png", true}};
+
+        const QString a1 = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e01", a2 = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e02";
+        const QString b1 = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e03", q1 = "6f1d2c3b-0a1b-4c5d-8e9f-0a1b2c3d4e04";
+        auto makeTask = [&](const QString& id, const QString& request, QList<taskboard::Worker> workers) {
+            taskboard::Task t;
+            t.id = id;
+            t.title = id;
+            t.leadPane = "lead-" + id;
+            t.request = request;
+            t.file = repo.filePath(id + ".md");
+            t.workers = workers;
+            t.nextWorker = int(workers.size()) + 1;
+            return t;
+        };
+        taskboard::Worker wa1{"tstat.1", a1, "impl", "- Export CSV\n- Keep the header\n- Show a preview", {}, "claude", "reported"};
+        wa1.proof = proof::toJson(failed);
+        taskboard::Worker wa2{"tstat.2", a2, "docs", "write docs", {}, "claude", "working"};
+        taskboard::Worker wb1{"tothr.1", b1, "impl", "other", {}, "claude", "reported"};
+        proof::Proof other;
+        QVERIFY(proof::parse(R"({"summary": "Other work", "parts": [{"asked": "other", "proof": "ok"}]})", &other, nullptr));
+        wb1.proof = proof::toJson(other);
+        wb1.proofAsked = true;
+        taskboard::Worker wq1{"tqueu.1", q1, "q1a2b", "queue part", {}, "claude", "reported"};
+        wq1.proof = proof::toJson(other);  // a stray one stored before the queue refused it
+        taskboard::Task ta = makeTask("tstat", "Export the report", {wa1, wa2});
+        taskboard::Task tb = makeTask("tothr", "Other", {wb1});
+        taskboard::Task tq = makeTask("tqueu", "Queue item q1a2b", {wq1});
+        tq.leadPane = "queue:" + repo.path();
+        tq.queueItem = "q1a2b";
+        const QJsonObject snapshot{{"sessions", QJsonObject{}},
+                                   {"tasks", QJsonArray{taskboard::toJson(ta), taskboard::toJson(tb), taskboard::toJson(tq)}},
+                                   {"parentOf", QJsonObject{}}};
+        automation.applyDaemonSnapshot(snapshot);
+
+        QObject ctx;
+        auto request = [&](const QJsonObject& r) {
+            QJsonObject out;
+            bool done = false;
+            controlRequest(server.path(), r, &ctx, [&](bool ok, const QJsonObject& result, const QString& error) {
+                out = ok ? result : QJsonObject{{"error", error}};
+                done = true;
+            });
+            if (!QTest::qWaitFor([&] { return done; }, 5000)) return QJsonObject{{"error", "timed out"}};
+            return out;
+        };
+        auto workersOf = [&](const QString& task) {
+            return request({{"action", "task_status"}, {"task", task}}).value("workers").toArray();
+        };
+
+        auto check = [&] {
+            const QJsonArray ws = workersOf("tstat");
+            QCOMPARE(ws.size(), 2);
+            const QJsonObject p = ws[0].toObject().value("proof").toObject();
+            QCOMPARE(p.value("summary").toString(), QStringLiteral("Exports CSV"));
+            QCOMPARE(p.value("outcome").toString(), QStringLiteral("failed"));
+            QCOMPARE(p.value("at").toString(), QStringLiteral("2026-12-13T14:02:11.120Z"));
+            // Not the sole worker: the checklist is its part's.
+            QCOMPARE(p.value("asked_from").toString(), QStringLiteral("part"));
+            QCOMPARE(p.value("coverage").toString(), QStringLiteral("known"));
+            const QJsonObject counts = p.value("counts").toObject();
+            QCOMPARE(counts.value("parts").toInt(), 3);
+            QCOMPARE(counts.value("failed").toInt(), 2);
+            QCOMPARE(counts.value("reported").toInt(), 1);
+            QCOMPARE(counts.value("verified").toInt(), 0);
+            QCOMPARE(counts.value("missing").toInt(), 0);
+            const QJsonArray parts = p.value("parts").toArray();
+            const QJsonObject cmd = parts[0].toObject();
+            QCOMPARE(cmd.value("source").toString(), QStringLiteral("cortland"));
+            QCOMPARE(cmd.value("outcome").toString(), QStringLiteral("failed"));
+            QCOMPARE(cmd.value("run").toString(), QStringLiteral("./export"));
+            QCOMPARE(cmd.value("expect").toObject().value("contains").toArray().at(0).toString(), QStringLiteral("a,b"));
+            QCOMPARE(cmd.value("output").toString(), QStringLiteral("x,y"));
+            // Its exit code held; the text it had to contain didn't.
+            const QJsonArray checks = cmd.value("assertions").toArray();
+            QCOMPARE(checks.size(), 2);
+            QCOMPARE(checks[0].toObject().value("state").toString(), QStringLiteral("held"));
+            QCOMPARE(checks[1].toObject().value("state").toString(), QStringLiteral("failed"));
+            QVERIFY(checks[1].toObject().value("what").toString().contains("a,b"));
+            QCOMPARE(cmd.value("covers").toArray(), QJsonArray{0});
+            const QJsonObject note = parts[1].toObject();
+            QCOMPARE(note.value("source").toString(), QStringLiteral("agent"));
+            QCOMPARE(note.value("outcome").toString(), QStringLiteral("reported"));
+            QCOMPARE(note.value("claim").toString(), QStringLiteral("looked at it"));
+            QVERIFY(!note.contains("state"));
+            const QJsonObject shot = parts[2].toObject();
+            QCOMPARE(shot.value("outcome").toString(), QStringLiteral("failed"));
+            QCOMPARE(shot.value("error").toString(), QStringLiteral("nothing visible matches #preview"));
+            QCOMPARE(shot.value("failed_step").toInt(), 1);
+            QCOMPARE(shot.value("steps").toArray().at(1).toString(), QStringLiteral("expect #preview"));
+            QCOMPARE(shot.value("shots").toArray().at(0).toObject().value("path").toString(),
+                     QStringLiteral("/tmp/proof-shots/p.png"));
+            QVERIFY(shot.value("shots").toArray().at(0).toObject().value("failure").toBool());
+            const QJsonArray asked = p.value("asked").toArray();
+            QCOMPARE(asked.size(), 3);
+            QCOMPARE(asked[1].toObject().value("requirement").toString(), QStringLiteral("Keep the header"));
+            QCOMPARE(asked[1].toObject().value("state").toString(), QStringLiteral("weak"));
+            // The other worker sent none.
+            QVERIFY(!ws[1].toObject().contains("proof"));
+            QVERIFY(!ws[1].toObject().contains("proof_asked"));
+        };
+        check();
+        // Each task carries its own workers' proof only.
+        const QJsonArray others = workersOf("tothr");
+        QCOMPARE(others.size(), 1);
+        QCOMPARE(others[0].toObject().value("proof").toObject().value("summary").toString(), QStringLiteral("Other work"));
+        QVERIFY(others[0].toObject().value("proof_asked").toBool());
+        // A queue task: none, whatever is stored.
+        const QJsonArray queued = workersOf("tqueu");
+        QCOMPARE(queued.size(), 1);
+        QVERIFY(!queued[0].toObject().contains("proof"));
+        QVERIFY(!queued[0].toObject().contains("proof_asked"));
+        QVERIFY(request({{"action", "task_send_back"}, {"pane_id", q1}, {"text", "no"}})
+                    .value("error").toString().contains("queue"));
+        // The window reattaches: the same snapshot, the same answer.
+        automation.applyDaemonSnapshot(snapshot);
+        check();
+
+        // The person sends the worker back (no pane of theirs): set aside.
+        const QJsonObject sent = request({{"action", "task_send_back"}, {"pane_id", a1}, {"text", "The CSV is wrong"}});
+        QVERIFY2(!sent.contains("error"), qPrintable(sent.value("error").toString()));
+        QJsonArray ws = workersOf("tstat");
+        QCOMPARE(ws[0].toObject().value("status").toString(), QStringLiteral("working"));
+        QVERIFY(!ws[0].toObject().contains("proof"));
+        // Other tasks are untouched.
+        QVERIFY(workersOf("tothr")[0].toObject().contains("proof"));
+
+        // An accepted worker keeps its proof when its lead says thanks, but a
+        // reported one doesn't when the lead sends feedback (taskboard rules).
+        taskboard::Worker accepted = wb1;
+        accepted.status = "accepted";
+        QVERIFY(!taskboard::feedbackSetsProofAside(accepted));
+        QVERIFY(!accepted.proof.isEmpty());
+        taskboard::Worker reported = wb1;
+        QVERIFY(taskboard::feedbackSetsProofAside(reported));
+        QVERIFY(reported.proof.isEmpty());
+        QVERIFY(!taskboard::feedbackSetsProofAside(reported));  // nothing left to set aside
+        // Send it back reopens even an accepted worker.
+        QVERIFY(taskboard::sendBack(accepted));
+        QCOMPARE(accepted.status, QStringLiteral("working"));
+        QVERIFY(accepted.proof.isEmpty());
     }
 
     void taskFileAndBriefKeepTheRequest() {

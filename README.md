@@ -477,7 +477,28 @@ the tabs in Cortland's own theme (Esc or ✕ closes it). Top to bottom:
   (and why) and what you asked for that no part shows listed under it.
 
 Once the agent starts its next turn the card says its proof is out of date, and
-both actions are off.
+both actions are off. For a task's worker, Send it back also tells its task: the
+worker is working again and its proof is set aside, so neither the card nor its
+lead takes the old results for the fixed work.
+
+### Proof for the lead
+
+A lead agent sees what you see. `cortland-ctl task status <task>` gives each
+worker that sent proof a `proof` object with the same judgments as the card:
+an overall `outcome` (`verified`, `needs_a_look`, `failed`, `pending`), each
+requirement from your request and whether a verified part covers it, and each
+part with its source (the agent's word, or what Cortland ran), its outcome,
+errors, expected results and screenshot files. The delegate and
+cortland-panes skills tell leads to read it before `task accept` and to send
+the worker back with what's wrong otherwise. The lead's feedback, like your
+Send it back, sets that proof aside until the worker sends proof for the fixed
+work; a new attempt replaces the old, and the task file keeps them all.
+
+The standalone flow, then: a lead starts workers (`task spawn`, or "delegate
+this"), each sends `cortland-ctl proof` before it reports, Cortland runs and
+judges it, the lead reads `task status` and accepts or sends feedback, and you
+get the card. Queue items don't take part: the queue checks, reviews,
+accepts and sends back its own items in the queue panel (docs/queue.md).
 
 What this can't tell: Cortland checks what the agent's `expect` says to
 check, not whether that is the right thing to check (a toast still proves only

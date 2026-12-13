@@ -93,6 +93,18 @@ QString brief(const Task& task, const Worker& worker);
 // wait meanwhile, as it builds and tests in the same checkout (VerifyModel).
 bool atWork(const Worker& worker);
 
+// A message from the lead, or from the person, to a worker that hasn't been
+// accepted starts a new round: its proof was for the work before, so it's
+// set aside (cleared; the task log keeps it) and the card and `task_status`
+// show none until the worker sends proof again. True when there was proof.
+bool feedbackSetsProofAside(Worker& worker);
+// Send it back (the proof card's, or `task_send_back`): a worker that reported,
+// asked, or was accepted goes back to "working", and its proof is set aside
+// as above, whatever its status. True when there was proof.
+bool sendBack(Worker& worker);
+// The task log's note when proof is set aside.
+QString proofSetAsideText();
+
 // How a worker or lead is shown in envelopes and the log: "tk3f9.2 reviewer".
 QString label(const Worker& worker);
 

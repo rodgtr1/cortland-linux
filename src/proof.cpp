@@ -1379,6 +1379,109 @@ QStringList hints(const Proof& p) {
     return out;
 }
 
+QJsonObject results(const Proof& p) {
+    QJsonObject counts{{QStringLiteral("parts"), int(p.parts.size())}};
+    for (const char* k : {"verified", "observed", "reported", "unverified", "failed", "blocked", "pending"})
+        counts[QLatin1String(k)] = 0;
+    const QList<QList<int>> cover = coverage(p.asked, p.parts);
+    QList<QJsonArray> coversOf(p.parts.size());
+    QJsonArray asked;
+    int missing = 0;
+    for (qsizetype r = 0; r < p.asked.size(); ++r) {
+        QString state = QStringLiteral("missing");
+        QJsonArray by;
+        for (int i : cover.value(r)) {
+            by << i;
+            coversOf[i] << int(r);
+            if (proved(p.parts[i])) state = QStringLiteral("verified");
+            else if (state == QLatin1String("missing")) state = QStringLiteral("weak");
+        }
+        if (by.isEmpty()) ++missing;
+        asked << QJsonObject{{QStringLiteral("requirement"), p.asked[r]},
+                             {QStringLiteral("state"), state},
+                             {QStringLiteral("parts"), by}};
+    }
+    counts[QStringLiteral("missing")] = missing;
+
+    QJsonArray parts;
+    bool anyFailed = false, anyPending = false, allVerified = !p.parts.isEmpty();
+    for (qsizetype i = 0; i < p.parts.size(); ++i) {
+        const Part& part = p.parts[i];
+        const Evidence e = evidence(part);
+        const QString name = evidenceName(e);
+        counts[name] = counts.value(name).toInt() + 1;
+        anyFailed = anyFailed || e == Evidence::Failed;
+        anyPending = anyPending || e == Evidence::Pending;
+        allVerified = allVerified && e == Evidence::Verified;
+        const bool cortland = runs(part) || shoots(part);
+        QJsonObject o{{QStringLiteral("asked"), part.asked.trimmed()},
+                      {QStringLiteral("kind"), part.kind.isEmpty() ? QStringLiteral("note") : part.kind},
+                      {QStringLiteral("source"), cortland ? QStringLiteral("cortland") : QStringLiteral("agent")},
+                      {QStringLiteral("claim"), part.proof.trimmed()},
+                      {QStringLiteral("outcome"), name},
+                      {QStringLiteral("covers"), coversOf[i]}};
+        if (runs(part)) {
+            o[QStringLiteral("run")] = part.run;
+            if (part.expect.set) o[QStringLiteral("expect")] = expectToJson(part.expect);
+        }
+        if (shoots(part)) {
+            QJsonArray steps;
+            for (const Step& s : part.steps) steps << stepText(s);
+            o[QStringLiteral("steps")] = steps;
+        }
+        if (cortland) {
+            const Ran& ran = part.ran;
+            o[QStringLiteral("state")] = ran.state;
+            o[QStringLiteral("status")] = ranText(part);
+            if (runs(part) && ran.exitCode >= 0) o[QStringLiteral("exit_code")] = ran.exitCode;
+            if (ran.durationMs > 0) o[QStringLiteral("duration_ms")] = ran.durationMs;
+            if (!ran.note.isEmpty()) o[QStringLiteral("error")] = ran.note;
+            if (ran.failedStep >= 0) o[QStringLiteral("failed_step")] = ran.failedStep;
+            if (!ran.output.isEmpty()) o[QStringLiteral("output")] = ran.output;
+            if (ran.cut) o[QStringLiteral("cut")] = true;
+            if (!ran.shots.isEmpty()) {
+                QJsonArray shots;
+                for (const Shot& s : ran.shots)
+                    shots << QJsonObject{{QStringLiteral("label"), s.label},
+                                         {QStringLiteral("path"), s.path},
+                                         {QStringLiteral("failure"), s.failure}};
+                o[QStringLiteral("shots")] = shots;
+            }
+        }
+        QJsonArray checks;
+        for (const Assertion& a : assertions(part))
+            checks << QJsonObject{{QStringLiteral("what"), a.what},
+                                  {QStringLiteral("state"), a.state},
+                                  {QStringLiteral("counts"), a.counts},
+                                  {QStringLiteral("why"), a.why}};
+        o[QStringLiteral("assertions")] = checks;
+        parts << o;
+    }
+    const QString outcome = anyFailed                    ? QStringLiteral("failed")
+                            : anyPending                 ? QStringLiteral("pending")
+                            : allVerified && missing == 0 ? QStringLiteral("verified")
+                                                         : QStringLiteral("needs_a_look");
+    QJsonObject out{{QStringLiteral("summary"), p.summary},
+                    {QStringLiteral("outcome"), outcome},
+                    {QStringLiteral("counts"), counts},
+                    {QStringLiteral("coverage"), p.asked.isEmpty() ? QStringLiteral("unknown") : QStringLiteral("known")},
+                    {QStringLiteral("asked_from"), p.askedFrom},
+                    {QStringLiteral("asked"), asked},
+                    {QStringLiteral("parts"), parts}};
+    if (p.at.isValid()) {
+        out[QStringLiteral("at")] = p.at.toUTC().toString(Qt::ISODateWithMs);
+        out[QStringLiteral("atMs")] = p.at.toMSecsSinceEpoch();
+    }
+    if (!p.site.isEmpty()) out[QStringLiteral("site")] = p.site;
+    return out;
+}
+
+QJsonObject workerResults(const QJsonObject& o, const QString& request, const QString& part, bool soleWorker) {
+    Proof p = stored(o);
+    p.asked = askedFor(request, part, soleWorker, &p.askedFrom);
+    return results(p);
+}
+
 QString askText() {
     return QStringLiteral(
         "You changed files and sent no proof. Run cortland-ctl proof once, with JSON on stdin: "

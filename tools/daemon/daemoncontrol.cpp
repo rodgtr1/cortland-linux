@@ -1340,7 +1340,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("approval_list"),    QStringLiteral("agent_summary"),    QStringLiteral("pane_split"),
         QStringLiteral("pane_focus"),       QStringLiteral("pane_read"),        QStringLiteral("wait_output"),
         QStringLiteral("pane_message"),     QStringLiteral("wait_children"),    QStringLiteral("task_accept"),
-        QStringLiteral("task_close"),       QStringLiteral("verify_run"),
+        QStringLiteral("task_close"),       QStringLiteral("verify_run"),       QStringLiteral("task_send_back"),
     };
     if (kNamedTargetActions.contains(action) && req.value(QStringLiteral("pane_id")).isString() && !paneId.isEmpty()) {
         if (isUuid(paneId)) {

@@ -177,12 +177,26 @@ review against what the user asked, then:
   any done-when commands the checks don't cover, or all of them if there are
   no checks.
 - Check for scope creep: files or behavior the part didn't call for.
+- Read its proof: `cortland-ctl task status tk3f9` (JSON). The worker's
+  `proof` is judged as the person's proof card judges it: `outcome` is
+  `verified` only when Cortland itself checked every part and no requirement
+  of the request is `missing`; `failed`, `pending` or `needs_a_look`
+  otherwise. Look at each `parts[]` entry's `outcome`, `source` (`agent` is
+  its word only), `error`, `assertions` and `shots` (screenshot files you can
+  open), and at `asked[]` for requirements no part covers. No `proof` means it
+  sent none (or none since your last feedback). Don't accept a `failed` part,
+  a `missing` requirement or results you can't check: put them in your
+  feedback and ask for proof again.
 
 **If it fails**, send one consolidated round of feedback, not a drip:
 
 ```sh
 cortland-ctl send tk3f9.1 "Review feedback: <specific defects, file:line>. Fix these, rerun <checks>, and report again."
 ```
+
+Your message sets its proof aside (so does the person's Send it back on the
+proof card): `task status` shows none until it sends proof for the fixed
+work, so a stale pass can't be mistaken for the new one.
 
 Then wait again (step 4). **Two feedback rounds at most.** If it still fails,
 stop and tell the user honestly what's wrong rather than looping.

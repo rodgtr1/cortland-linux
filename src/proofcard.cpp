@@ -470,6 +470,20 @@ bool ProofCard::sendBack(const QString& note) {
     // As review comments and check failures go: pasted to the agent's pane.
     if (m_env.sendToAgent && m_env.sendToAgent(m_paneId, text)) {
         say(tr("Sent back to %1.").arg(m_agent.isEmpty() ? tr("the agent") : m_agent), QStringLiteral("ok"));
+        // A task's worker: its task records it as feedback (task_send_back),
+        // so it's working again and the proof shown here, now out of date,
+        // is set aside for the lead and this card alike.
+        if (!m_worker.isEmpty() && m_env.request) {
+            QPointer<ProofCard> self(this);
+            const QString pane = m_paneId;
+            m_env.request({{"action", "task_send_back"}, {"pane_id", m_paneId}, {"text", note.trimmed()}},
+                          [self, pane](bool ok, const QJsonObject&, const QString& error) {
+                              if (!self || self->m_paneId != pane) return;
+                              if (!ok) self->say(tr("Sent back, but its task didn't record it: %1").arg(error),
+                                                 QStringLiteral("error"));
+                              self->refresh();
+                          });
+        }
         return true;
     }
     // No pane here (a headless worker): cortlandd delivers it.
@@ -488,6 +502,7 @@ bool ProofCard::sendBack(const QString& note) {
                       if (ok) self->say(tr("Sent back to %1.").arg(agent.isEmpty() ? tr("the agent") : agent),
                                         QStringLiteral("ok"));
                       else self->say(tr("Couldn't send it back: %1").arg(error), QStringLiteral("error"));
+                      self->refresh();
                   });
     return true;
 }

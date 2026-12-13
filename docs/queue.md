@@ -514,6 +514,13 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   evidence folder (itself not a link), whose content (not its name) is a
   video. Anything else opens in the editor. The review box links to them ("3
   screenshots", which opens the drawer at Evidence).
+- **Not proof:** the standalone proof flow (`cortland-ctl proof`, the proof
+  card, a lead reading `workers[].proof` in `task status`; README, "Proof")
+  is for a lead's own workers and plain panes. A queue run's task leaves it
+  out entirely: no proof in briefs, `cortland-ctl proof` refused, no card
+  row, no `proof` in `task status`, and the card's `task_send_back` refused.
+  Evidence goes in the folder above; Accept and Send back are the queue
+  panel's.
 - **Cortland as lead:** the task's `leadPane` is the sentinel
   `queue:<repo root>` instead of a pane id. Mail "to the lead" goes to the
   runner instead of into a pane:
