@@ -500,7 +500,7 @@ Rectangle {
                         primary: true
                         fill: drawer.v.cBlocked
                         onClicked: {
-                            if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                            if (!drawer.it.pane) { drawer.v.say(drawer.it.resumable ? qsTr("The worker's pane is gone: resume or retry it instead.") : qsTr("The worker's pane is gone: retry instead."), true); return }
                             drawer.v.goToPane(drawer.it.pane)
                         }
                     }
@@ -626,7 +626,7 @@ Rectangle {
                                              || (drawer.blockedKind === "limit" || drawer.blockedKind === "idle"
                                                  ? answer.placeholderText : "")
                                 if (!text) { answer.forceActiveFocus(); return }
-                                if (!drawer.it.pane) { drawer.v.say(qsTr("The worker's pane is gone: retry instead."), true); return }
+                                if (!drawer.it.pane) { drawer.v.say(drawer.it.resumable ? qsTr("The worker's pane is gone: resume or retry it instead.") : qsTr("The worker's pane is gone: retry instead."), true); return }
                                 const id = drawer.it.id
                                 // With the draft in the box: logged as drafted by its agent.
                                 const drafted = drawer.draftInBox ? id : ""
@@ -1008,6 +1008,19 @@ Rectangle {
                     QueueButton { qv: drawer.v; text: qsTr("Go to pane")
                         shown: !!drawer.it.pane
                         onClicked: drawer.v.goToPane(drawer.it.pane) }
+                    // Its worker's session is gone, but its conversation is
+                    // known: the same worker again, where it left off.
+                    QueueButton { objectName: "queueDrawerResume"; qv: drawer.v; text: qsTr("Resume")
+                        shown: !drawer.readOnly && !!drawer.it.resumable && !drawer.it.pane
+                               && (drawer.state_ === "review" || drawer.state_ === "blocked")
+                        onClicked: {
+                            const id = drawer.it.id
+                            drawer.v.say(qsTr("Resuming %1's worker\u2026").arg(id), false)
+                            drawer.v.act("queue_resume", id, {}, () => drawer.v.say(qsTr("Resumed %1's worker in its conversation.").arg(id), false))
+                        }
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Its worker's session ended: start it again in its own conversation, worktree and sandbox") }
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
                         shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }

@@ -251,6 +251,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 // paused runner holds back.
                 const QHash<QString, QString> held = queue::readyButWaiting(items, isMerged, def);
                 auto annotate = [&](QJsonObject& o, const queue::Item& it) {
+                    // Whether its worker could be resumed, as far as the item
+                    // and its worktree say; whether it's gone, cortlandd adds.
+                    if (it.state == queue::State::Review || it.state == queue::State::Blocked)
+                        o[QStringLiteral("resume_blocker")] =
+                            queue::resumeBlocker(it, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
                     const QString why = pick.waiting.value(it.id, held.value(it.id));
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
@@ -376,9 +381,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (const int n = q->shells.value(o.value(QStringLiteral("id")).toString()); n > 0)
                             o[QStringLiteral("shells")] = n;
                     const QString task = o.value(QStringLiteral("task")).toString();
-                    if (task.isEmpty() || !m_tasks.contains(task)) return o;
-                    const taskboard::Worker* w = m_tasks[task].worker(o.value(QStringLiteral("worker_id")).toString());
+                    const taskboard::Worker* w =
+                        m_tasks.contains(task) ? m_tasks[task].worker(o.value(QStringLiteral("worker_id")).toString()) : nullptr;
                     if (w && !w->paneId.isEmpty() && findSessionByPaneId(w->paneId)) o[QStringLiteral("pane")] = w->paneId;
+                    // Resume (docs/queue.md, "Resume"): its worker's session
+                    // gone, and nothing stands in the way; else why not.
+                    if (o.contains(QStringLiteral("resume_blocker"))) {
+                        QString why = o.take(QStringLiteral("resume_blocker")).toString();
+                        if (why.isEmpty())
+                            if (const auto it = queue::loadItem(queue::queueDir(root), o.value(QStringLiteral("id")).toString()))
+                                why = queueResumeError(root, *it);
+                        if (why.isEmpty()) o[QStringLiteral("resumable")] = true;
+                        else if (!o.contains(QStringLiteral("pane"))) o[QStringLiteral("resume_note")] = why;
+                    }
                     return o;
                 };
                 // The task's latest question, when the item's reason is cut from it
@@ -754,11 +769,38 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     if (action == QLatin1String("queue_send_back")) {
         const QString text = r.value(QStringLiteral("text")).toString().trimmed();
         if (text.isEmpty()) return fail(QStringLiteral("send-back needs your feedback"));
-        // What send back needs (a worker to send it to), checked first.
-        if (const QString e = queueSendBackError(it); !e.isEmpty()) return fail(e);
+        // What send back needs (a worker to send it to, or one to resume), checked first.
+        if (const QString e = queueSendBackError(root, it); !e.isEmpty()) return fail(e);
         if (const QString e = underReview(); !e.isEmpty()) return fail(e);
-        if (const QString e = queueSendBackItem(root, it, QStringLiteral("you"), text); !e.isEmpty()) return fail(e);
+        // Its worker gone: resumed, then the feedback; the reply once it runs.
+        const bool resume = queueWorkerPane(it).isEmpty();
+        const QString iid = it.id;
+        if (const QString e = queueSendBackItem(root, it, QStringLiteral("you"), text,
+                                                [c, iid, resume](const QString& e) {
+                                                    if (!resume || !c || c->closed()) return;
+                                                    if (!e.isEmpty()) return c->reply(qFail(e));
+                                                    c->reply(qOk({{QStringLiteral("id"), iid},
+                                                                  {QStringLiteral("state"), QStringLiteral("running")},
+                                                                  {QStringLiteral("resumed"), true}}));
+                                                });
+            !e.isEmpty())
+            return fail(e);
+        if (resume) return;
         return reply(qOk({{QStringLiteral("id"), it.id}, {QStringLiteral("state"), queue::stateName(it.state)}}));
+    }
+
+    if (action == QLatin1String("queue_resume")) {
+        // Its gone worker, in its own conversation, worktree and sandbox
+        // (docs/queue.md, "Resume"); the reply once its pane is open.
+        if (const QString e = underReview(); !e.isEmpty()) return fail(e);
+        const QString iid = it.id;
+        queueResumeItem(root, iid, QStringLiteral("you"), {}, [c, iid](const QString& e) {
+            if (!c || c->closed()) return;
+            if (!e.isEmpty()) return c->reply(qFail(e));
+            c->reply(qOk({{QStringLiteral("id"), iid}, {QStringLiteral("state"), QStringLiteral("running")},
+                          {QStringLiteral("resumed"), true}}));
+        });
+        return;
     }
 
     if (action == QLatin1String("queue_retry") || action == QLatin1String("queue_allow")) {

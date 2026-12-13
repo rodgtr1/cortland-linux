@@ -7268,6 +7268,56 @@ private slots:
         QVERIFY2(!FakeQueueModel::s_actions.contains("queue_template"), qPrintable(FakeQueueModel::s_actions.join(",")));
     }
 
+    // Resume (docs/queue.md, "Resume"): in review or blocked, its worker's
+    // pane gone and queue_list saying it's resumable, the drawer offers
+    // Resume beside Retry and Drop, which sends queue_resume; not resumable
+    // (unknown conversation, worktree gone) or with its pane open, it's
+    // hidden, and Retry and Drop are there as before.
+    void queueDrawerResumeWhenTheWorkerIsGone() {
+        struct Case { const char* state; bool resumable; bool pane; bool shown; };
+        for (const Case& c : {Case{"review", true, false, true}, Case{"blocked", true, false, true},
+                              Case{"review", false, false, false}, Case{"review", true, true, false},
+                              Case{"running", true, false, false}}) {
+            const QString what = QStringLiteral("%1 resumable=%2 pane=%3").arg(c.state).arg(c.resumable).arg(c.pane);
+            QueueHarness h(560);
+            QVERIFY(h.view);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            FakeQueueModel::s_requestOk = true;
+            QVariantMap v = FakeQueueModel::s_view;
+            QVariantList tracks = v["tracks"].toList();
+            QVariantMap track = tracks[0].toMap();
+            QVariantList stations = track["stations"].toList();
+            QVariantMap q3 = stations[2].toMap();
+            q3["state"] = c.state;
+            q3["worktree"] = "/tmp/fake-queue-repo.worktrees/q3";
+            q3["reason"] = "the worker's session is gone: Cortland restarted before it reported";
+            q3["worker_conversation"] = "claude:0f6c1a52-1b5e-4f0e-9d1c-2b6f5c7e8a90";
+            if (c.resumable) q3["resumable"] = true;
+            else q3["resume_note"] = "Cortland doesn't know q3's worker's conversation, so it can't resume it: retry it instead";
+            if (c.pane) q3["pane"] = "p3";
+            stations[2] = q3;
+            track["stations"] = stations;
+            tracks[0] = track;
+            v["tracks"] = tracks;
+            h.setView(v);
+            QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+            QTRY_VERIFY2(h.view->property("drawerOpen").toBool(), qPrintable(what));
+            QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            QQuickItem* resume = h.find("queueDrawerResume");
+            QVERIFY2(resume, qPrintable(what));
+            QCOMPARE(resume->isVisible(), c.shown);
+            if (QString(c.state) != "running") QVERIFY2(h.find("queueDrawerDrop")->isVisible(), qPrintable(what));
+            if (!c.shown) continue;
+            if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty()) {
+                QTest::qWait(300);
+                h.window.grabWindow().save(QString(shot).replace(".png", QStringLiteral("-resume-%1.png").arg(c.state)));
+            }
+            FakeQueueModel::s_actions.clear();
+            h.tap(resume);
+            QTRY_VERIFY2(FakeQueueModel::s_actions.contains("queue_resume"), qPrintable(FakeQueueModel::s_actions.join(",")));
+        }
+    }
+
     // The drawer's Drop takes two taps on the same spot: the first asks
     // "Drop it", the second sends queue_drop and closes the drawer; left
     // alone, "Drop it" turns back into Drop after 3 seconds and nothing is

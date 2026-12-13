@@ -227,6 +227,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 fresh->reviewer = workerId;
                 queue::saveItem(qdir, *fresh);
             }
+            queueRecordConversation(pane.value(QStringLiteral("pane_id")).toString());
             queueChanged(root);
         },
         this);
@@ -413,7 +414,19 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
                                                : queue::ReviewDecision{queue::ReviewAction::ForYou, forYou};
     QString acted = QStringLiteral("for_you");
     if (d.action == queue::ReviewAction::SendBack) {
-        if (const QString e = queueSendBackItem(root, item, by, text); e.isEmpty()) acted = QStringLiteral("sent_back");
+        // A gone worker is resumed for it; if that fails later, it's yours.
+        const QString iid = item.id;
+        auto resumed = [this, root, iid](const QString& e) {
+            if (e.isEmpty()) return;
+            const auto x = queue::loadItem(queue::queueDir(root), iid);
+            if (!x || x->state != queue::State::Review) return;
+            if (m_tasks.contains(x->task))
+                logToTask(m_tasks[x->task], QStringLiteral("Cortland"), QStringLiteral("you"), QStringLiteral("note"),
+                          QStringLiteral("The reviewer sent it back, but its worker couldn't be resumed: %1").arg(e));
+            queueNeedsYou(root, *x, {}, QStringLiteral("review"),
+                          QStringLiteral("Sent back by the reviewer, but its worker couldn't be resumed: %1").arg(e));
+        };
+        if (const QString e = queueSendBackItem(root, item, by, text, resumed); e.isEmpty()) acted = QStringLiteral("sent_back");
         else d = {queue::ReviewAction::ForYou, e};
     } else if (d.action == queue::ReviewAction::Accept) {
         if (const QString e = queueAcceptItem(root, item, by, text); e.isEmpty()) acted = QStringLiteral("accepted");

@@ -433,7 +433,7 @@ QJsonObject queueRequest(QStringList args) {
         r["path"] = QFileInfo(args[2]).absoluteFilePath();
         return r;
     }
-    if (sub == "ready" || sub == "accept" || sub == "decide") {
+    if (sub == "ready" || sub == "accept" || sub == "decide" || sub == "resume") {
         r["action"] = "queue_" + sub;
         needId(sub == "ready" ? "an item or stack id" : "an item id");
         if (args.size() > 2) throw CliError{"queue " + sub + " takes one id"};
@@ -527,7 +527,7 @@ QJsonObject queueRequest(QStringList args) {
         return r;
     }
     throw CliError{"queue requires a subcommand: add | propose | proposal | list | show | ready | accept | send-back | decide | retry | "
-                   "drop | order | new | start | stop | status | verdict | answer | escalate | overrule | draft"};
+                   "resume | drop | order | new | start | stop | status | verdict | answer | escalate | overrule | draft"};
 }
 
 QJsonObject waitRequest(const QStringList& args) {
@@ -754,6 +754,8 @@ QJsonObject makeRequest(const QStringList& args) {
   queue list [--state S] [--stack s…] [--json] | queue show <id>     items as JSON
   queue ready <id|stack> | accept <id> | send-back <id> <feedback> | retry <id> [--unsandboxed]
   queue decide <id>       while the agent reviews it: stop the reviewer, and the item is yours
+  queue resume <id>       yours: an item in review or blocked whose worker's session is gone: its
+                          worker again, in its own conversation, worktree and sandbox; it runs again
   queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
   queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
                           from the item's reviewer only: its one verdict, with a sign-off or feedback

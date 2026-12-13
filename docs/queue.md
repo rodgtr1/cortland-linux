@@ -876,6 +876,37 @@ Send answer as usual. Nothing reaches the worker until you do.
   overruled. Once the item runs again (answered, or the worker reports), the
   request ends and a pane Cortland opened for it closes.
 
+## Resume
+
+A worker's session can end before it reports: Cortland restarted, its pane
+closed. Its item goes to review ("the worker's session is gone: …"), and Retry
+starts over on a fresh branch. When Cortland knows the worker's conversation,
+**Resume** brings the same worker back where it left off instead.
+
+- **Recorded:** each run's worker conversation, `worker_conversation:
+  claude:<id>` (`codex:<id>`, `agy:<id>`), as the lead's is: from what Cortland
+  launched its pane with, else from the transcript its own telemetry reports
+  (so a bare `claude` worker has one once it has run a turn; a bare `agy`
+  hasn't). Sandboxed, its workspace too (`worker_workspace`). The reviewer's
+  likewise (`reviewer_conversation`, `reviewer_workspace`). `queue show` shows
+  them; a retry clears them.
+- **Resume** (the drawer's button beside Retry and Drop, or `cortland-ctl queue
+  resume <id>`, never from an agent's pane): for an item in review or blocked
+  whose worker's session is gone. A new worker of the same task and role, in
+  the queue's tab, launched with its worker command's resume (`claude … --resume
+  <id>`, `codex … resume <id>`, `agy … --conversation <id>`) in the item's
+  worktree and branch, sandboxed as before. The first thing it reads:
+  "Cortland restarted and your session ended. Carry on where you left off:
+  queue item <id>, "<title>". Report with cortland-ctl report when done." The
+  item runs again (its timeout clock starts over), and the resume goes in the
+  task file and the answers (`kind: resume`).
+- **Send back** to an item whose worker is gone resumes it as above, then types
+  your feedback into it, rather than refusing; a reviewer's send back too.
+- **Not offered** when its conversation is unknown, its worktree or task is
+  gone, or a sandboxed worker's recorded workspace isn't its worktree: the
+  drawer hides Resume, `queue resume` and Send back say why, and Retry and Drop
+  work as before.
+
 ## cortland-ctl
 
 ```
@@ -891,6 +922,7 @@ cortland-ctl queue ready <id|stack>        # draft → ready      (not from agen
 cortland-ctl queue accept <id>             # review → done      (not from agent panes)
 cortland-ctl queue send-back <id> "<feedback>"                  (not from agent panes)
 cortland-ctl queue decide <id>             # stop the agent reviewing it: it's yours (not from agent panes)
+cortland-ctl queue resume <id>             # review|blocked → running: its gone worker, in its conversation (not from agent panes)
 cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
 cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again
 cortland-ctl queue drop <id|stack> [--remove-worktree]

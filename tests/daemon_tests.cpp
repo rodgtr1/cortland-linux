@@ -8366,6 +8366,301 @@ private slots:
         DaemonPty::killAllSessions(q.rig.sock);
     }
 
+    // Resume (docs/queue.md, "Resume"): a fake agent CLI named `name` in the
+    // rig's bin/, which the window runs as a command pane: each launch's argv
+    // goes to <name>-args-<n> (n from 1), it's an agent by OSC 666, and what's
+    // typed to it goes to <name>-got. It never reports, so its item runs on.
+    static QString fakeAgentCli(QueueTabRig& q, const QString& name) {
+        const QString d = q.rig.dir.path();
+        q.rig.write(QStringLiteral("bin/") + name,
+                    QStringLiteral("#!/bin/bash\nd=%1\nn=1; while [ -e \"$d/%2-args-$n\" ]; do n=$((n+1)); done\n"
+                                   "printf '%s\\n' \"$@\" >\"$d/%2-args-$n\"\n"
+                                   "printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'\n"
+                                   "while IFS= read -r line; do printf '%s\\n' \"$line\" >>\"$d/%2-got\"; done\n")
+                        .arg(d, name)
+                        .toUtf8());
+        const QString path = q.rig.dir.filePath(QStringLiteral("bin/") + name);
+        QFile::setPermissions(path, QFile::permissions(path) | QFileDevice::ExeOwner | QFileDevice::ExeUser);
+        q.window->runCommands = true;
+        q.window->commandPanes = true;
+        q.window->env = {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("PATH=/usr/bin:/bin")};
+        return path;
+    }
+    // An item whose worker is `worker`, approved as your Mark ready does, started.
+    static bool startResumable(QueueTabRig& q, const QString& id, const QString& worker) {
+        q.add(id);
+        auto it = queue::loadItem(q.qdir, id);
+        if (!it) return false;
+        it->worker = worker;
+        queue::saveItem(q.qdir, *it);
+        if (!queue::TrustStore().trust(q.root, *it)) return false;
+        const QJsonObject started = q.start();
+        if (!started.value(QStringLiteral("ok")).toBool()) {
+            qWarning("queue_start: %s", QJsonDocument(started).toJson().constData());
+            return false;
+        }
+        return QTest::qWaitFor([&] {
+            const auto x = queue::loadItem(q.qdir, id);
+            return x && x->state == queue::State::Running && !q.window->byPane.isEmpty();
+        }, 15000);
+    }
+    // Its worktree, as the window makes it when it opens the worker's pane.
+    static QString makeWorktree(QueueTabRig& q, const QString& id) {
+        const queue::Item it = *queue::loadItem(q.qdir, id);
+        if (!QFileInfo(it.worktree).isDir())
+            q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), it.worktree, it.branch});
+        return it.worktree;
+    }
+    static void reportTranscript(QueueTabRig& q, const QString& pane, const QString& logPath) {
+        telemetry::TranscriptUsage u;
+        u.model = QStringLiteral("claude-opus-4-1");
+        u.inputTokens = 10;
+        u.outputTokens = 5;
+        u.assistantResponses = 1;
+        u.userPrompts = 1;
+        const QJsonObject r = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("report_telemetry")},
+                                         {QStringLiteral("pane_id"), pane},
+                                         {QStringLiteral("log_path"), logPath},
+                                         {QStringLiteral("telemetry"),
+                                          QString::fromUtf8(QJsonDocument(u.toJson()).toJson(QJsonDocument::Compact))}});
+        QVERIFY2(r.value(QStringLiteral("ok")).toBool(), qPrintable(r.value(QStringLiteral("error")).toString()));
+    }
+    // A request whose reply waits on the window (a pane it opens): sent off
+    // this thread, whose events the window needs meanwhile.
+    static QJsonObject ipcWhileWindowWorks(QueueTabRig& q, const QJsonObject& req) {
+        const QString sock = q.rig.ctrl;
+        QFuture<QJsonObject> f = QtConcurrent::run([sock, req] { return sendIpcSync(sock, req, 15000); });
+        QTest::qWaitFor([&] { return f.isFinished(); }, 20000);
+        return f.isFinished() ? f.result() : QJsonObject{};
+    }
+    static QJsonObject listed(QueueTabRig& q, const QString& id) {
+        const QJsonArray items = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), q.root}})
+                                     .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+        for (const QJsonValue& v : items)
+            if (v.toObject().value(QStringLiteral("id")).toString() == id) return v.toObject();
+        return {};
+    }
+    static QJsonObject shown(QueueTabRig& q, const QString& id) {
+        return q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_show")}, {QStringLiteral("id"), id},
+                          {QStringLiteral("cwd"), q.root}})
+            .value(QStringLiteral("result")).toObject().value(QStringLiteral("item")).toObject();
+    }
+    // Closes the item's worker's pane, as you'd close it (or a restart ends
+    // its session): it goes to review.
+    static bool workerGone(QueueTabRig& q, const QString& id, const QString& pane) {
+        if (DaemonPty* p = q.window->byPane.value(pane)) p->closeSession();
+        return QTest::qWaitFor([&] { return queue::loadItem(q.qdir, id)->state == queue::State::Review; }, 10000);
+    }
+
+    // A worker's conversation is recorded once known (claude's and codex's
+    // from the transcript its telemetry names, agy's from its launch argv),
+    // and shown by queue show. Once its session is gone, Resume (refused from
+    // an agent's pane) launches its agent's resume command in the same
+    // worktree, branch and sandbox, as the same task and role, in the queue's
+    // tab; the item runs again, and it's logged. Then Send back on it, gone
+    // again, resumes it once more and delivers the feedback.
+    void queueResumeRelaunchesInItsConversation_data() {
+        QTest::addColumn<QString>("agent");
+        QTest::newRow("claude") << QStringLiteral("claude");
+        QTest::newRow("codex") << QStringLiteral("codex");
+        QTest::newRow("agy") << QStringLiteral("agy");
+    }
+    void queueResumeRelaunchesInItsConversation() {
+        QFETCH(QString, agent);
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QString bin = fakeAgentCli(q, agent);
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString id = QStringLiteral("qresa");
+        const QString worker = agent == QLatin1String("agy") ? bin + QStringLiteral(" --conversation ") + conv
+                                                             : bin + QStringLiteral(" --model m1");
+        QVERIFY(startResumable(q, id, worker));
+        const QString pane = q.window->byPane.keys().first();
+        if (agent == QLatin1String("claude"))
+            reportTranscript(q, pane, QStringLiteral("/home/me/.claude/projects/-r/") + conv + QStringLiteral(".jsonl"));
+        else if (agent == QLatin1String("codex"))
+            reportTranscript(q, pane, QStringLiteral("/home/me/.codex/sessions/2026/12/12/rollout-2026-12-12T10-00-00-") +
+                                          conv + QStringLiteral(".jsonl"));
+        const QString want = agent + QLatin1Char(':') + conv;
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->workerConversation, want, 10000);
+        QCOMPARE(shown(q, id).value(QStringLiteral("worker_conversation")).toString(), want);
+        const queue::Item before = *queue::loadItem(q.qdir, id);
+        const QString worktree = makeWorktree(q, id);
+        QVERIFY(QFileInfo(worktree).isDir());
+        // Running: nothing to resume.
+        QVERIFY(!listed(q, id).value(QStringLiteral("resumable")).toBool());
+
+        QVERIFY(workerGone(q, id, pane));
+        QVERIFY(listed(q, id).value(QStringLiteral("resumable")).toBool());
+        // Not from an agent's pane (a sandboxed one here).
+        const QJsonObject refused = sendIpcSync(cortlandd::sandboxControlSocketPath(q.rig.ctrl),
+                                                {{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                                 {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}},
+                                                15000);
+        QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(QStringLiteral("Not from an agent's pane")),
+                 qPrintable(refused.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
+
+        const int splitsBefore = q.splits().size();
+        const QJsonObject resumed = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                                            {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(resumed.value(QStringLiteral("ok")).toBool(), qPrintable(resumed.value(QStringLiteral("error")).toString()));
+        QCOMPARE(resumed.value(QStringLiteral("result")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("running"));
+        QCOMPARE(q.splits().size(), splitsBefore + 1);
+        const QJsonObject split = q.splits().last();
+        QStringList argv;
+        for (const QJsonValue& v : split.value(QStringLiteral("command")).toArray()) argv << v.toString();
+        const QString prompt = queue::resumePrompt(before);
+        QVERIFY(prompt.contains(id) && prompt.contains(before.title));
+        QStringList expected;
+        if (agent == QLatin1String("claude"))
+            expected = {bin, QStringLiteral("--model"), QStringLiteral("m1"), QStringLiteral("--resume"), conv, prompt};
+        else if (agent == QLatin1String("codex"))
+            expected = {bin, QStringLiteral("--model"), QStringLiteral("m1"), QStringLiteral("resume"), conv, prompt};
+        else
+            expected = {bin, QStringLiteral("--conversation"), conv, prompt};
+        QCOMPARE(argv, expected);
+        // In the item's worktree and branch, sandboxed as before, in the queue's tab.
+        QCOMPARE(split.value(QStringLiteral("worktree")).toString(), before.branch);
+        QCOMPARE(split.value(QStringLiteral("worktree_repo")).toString(), q.root);
+        QCOMPARE(split.value(QStringLiteral("sandbox")).toBool(), true);
+        QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), QueueTabRig::title(id));
+        const queue::Item after = *queue::loadItem(q.qdir, id);
+        QCOMPARE(after.state, queue::State::Running);
+        QCOMPARE(after.task, before.task);
+        QCOMPARE(after.branch, before.branch);
+        QCOMPARE(after.worktree, before.worktree);
+        QVERIFY(after.workerId != before.workerId);
+        QVERIFY(after.reason.isEmpty());
+        const QJsonObject task = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("task_status")},
+                                            {QStringLiteral("task"), after.task}})
+                                     .value(QStringLiteral("result")).toObject();
+        bool sameRole = false;
+        for (const QJsonValue& w : task.value(QStringLiteral("workers")).toArray())
+            if (w.toObject().value(QStringLiteral("id")).toString() == after.workerId)
+                sameRole = w.toObject().value(QStringLiteral("role")).toString() == id;
+        QVERIFY(sameRole);
+        // The resumed agent got the prompt first; logged in the task file and the answers.
+        QTRY_VERIFY_WITH_TIMEOUT(q.rig.read(agent + QStringLiteral("-args-2")).contains(prompt.toUtf8()), 10000);
+        auto taskText = [&] {
+            QFile f(QDir(taskboard::tasksDir(q.root, q.root)).filePath(after.task + QStringLiteral(".md")));
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(taskText().contains(QStringLiteral("Resumed %1's worker (was %2)").arg(id, before.workerId)),
+                                 5000);
+        const QJsonArray answers = shown(q, id).value(QStringLiteral("answers")).toArray();
+        QVERIFY(!answers.isEmpty());
+        QCOMPARE(answers.last().toObject().value(QStringLiteral("kind")).toString(), QStringLiteral("resume"));
+        QCOMPARE(answers.last().toObject().value(QStringLiteral("by")).toString(), QStringLiteral("you"));
+        QCOMPARE(queue::loadItem(q.qdir, id)->workerConversation, want);
+
+        // Gone again, then Send back: resumed, and the feedback delivered.
+        QString pane2;
+        QTRY_VERIFY_WITH_TIMEOUT(q.window->byPane.size() == 2, 5000);
+        for (const QString& p : q.window->byPane.keys())
+            if (p != pane) pane2 = p;
+        QTRY_VERIFY_WITH_TIMEOUT(listed(q, id).contains(QStringLiteral("pane")), 5000);
+        QVERIFY(workerGone(q, id, pane2));
+        const QJsonObject sent = ipcWhileWindowWorks(q, {{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                                         {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root},
+                                                         {QStringLiteral("text"), QStringLiteral("Add the empty case.")}});
+        QVERIFY2(sent.value(QStringLiteral("ok")).toBool(), qPrintable(sent.value(QStringLiteral("error")).toString()));
+        QVERIFY(sent.value(QStringLiteral("result")).toObject().value(QStringLiteral("resumed")).toBool());
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Running);
+        QTRY_VERIFY_WITH_TIMEOUT(q.rig.read(agent + QStringLiteral("-args-3")).contains(prompt.toUtf8()), 10000);
+        QTRY_VERIFY2_WITH_TIMEOUT(q.rig.read(agent + QStringLiteral("-got")).contains("Add the empty case."),
+                                  q.rig.read(agent + QStringLiteral("-got")).constData(), 10000);
+        QVERIFY(q.rig.read(agent + QStringLiteral("-got")).contains("kind=\"feedback\""));
+    }
+
+    // Resume needs the worker's conversation and its worktree: without
+    // either it's refused with the reason (and not offered), Send back
+    // refuses as before, and Retry and Drop work as before.
+    void queueResumeRefusedWithoutConversationOrWorktree() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QString bin = fakeAgentCli(q, QStringLiteral("claude"));
+        const QString id = QStringLiteral("qres2");
+        QVERIFY(startResumable(q, id, bin));  // a bare claude, no telemetry: its conversation is unknown
+        const QString pane = q.window->byPane.keys().first();
+        makeWorktree(q, id);
+        QVERIFY(workerGone(q, id, pane));
+        QVERIFY(queue::loadItem(q.qdir, id)->workerConversation.isEmpty());
+        const QJsonObject row = listed(q, id);
+        QVERIFY(!row.value(QStringLiteral("resumable")).toBool());
+        QVERIFY2(row.value(QStringLiteral("resume_note")).toString().contains(QStringLiteral("doesn't know")),
+                 qPrintable(row.value(QStringLiteral("resume_note")).toString()));
+        const int splitsBefore = q.splits().size();
+        const QJsonObject r = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                         {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(r.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Cortland doesn't know qres2's worker's conversation, so it can't resume it: retry it instead"));
+        const QJsonObject sb = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_send_back")},
+                                          {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root},
+                                          {QStringLiteral("text"), QStringLiteral("More.")}});
+        QVERIFY(!sb.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(sb.value(QStringLiteral("error")).toString().contains(QStringLiteral("worker has ended")),
+                 qPrintable(sb.value(QStringLiteral("error")).toString()));
+        QCOMPARE(q.splits().size(), splitsBefore);
+
+        // Known, but its worktree gone: refused with that reason.
+        auto it = *queue::loadItem(q.qdir, id);
+        it.workerConversation = QStringLiteral("claude:") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        queue::saveItem(q.qdir, it);
+        QVERIFY(listed(q, id).value(QStringLiteral("resumable")).toBool());
+        q.rig.git({QStringLiteral("worktree"), QStringLiteral("remove"), QStringLiteral("--force"), it.worktree});
+        QVERIFY(!QFileInfo(it.worktree).exists());
+        QVERIFY(listed(q, id).value(QStringLiteral("resume_note")).toString().contains(QStringLiteral("worktree is gone")));
+        const QJsonObject r2 = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                          {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY(!r2.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(r2.value(QStringLiteral("error")).toString().contains(QStringLiteral("worktree is gone")),
+                 qPrintable(r2.value(QStringLiteral("error")).toString()));
+        QCOMPARE(q.splits().size(), splitsBefore);
+        // Retry works as before.
+        const QJsonObject retried = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_retry")},
+                                               {QStringLiteral("id"), id}, {QStringLiteral("cwd"), q.root}});
+        QVERIFY2(retried.value(QStringLiteral("ok")).toBool(), qPrintable(retried.value(QStringLiteral("error")).toString()));
+        QVERIFY(queue::loadItem(q.qdir, id)->workerConversation.isEmpty());
+    }
+
+    // Resume from an agent's own pane (not sandboxed): refused, as the
+    // queue's other actions are; the item stays as it was.
+    void queueResumeRefusedFromAnAgentPane() {
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready(""));
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        q.add(QStringLiteral("qres3"));
+        auto it = *queue::loadItem(q.qdir, QStringLiteral("qres3"));
+        it.state = queue::State::Review;
+        it.workerConversation = QStringLiteral("claude:") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        queue::saveItem(q.qdir, it);
+        const QString paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString out = q.rig.dir.filePath(QStringLiteral("agent-resume.out"));
+        DaemonPty agentPane;
+        agentPane.setWindowToken(q.win.windowToken());
+        agentPane.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), q.root},
+                                              {QStringLiteral("argv"), QJsonArray{QStringLiteral("claude")}}});
+        const QString script = QStringLiteral("printf '\\033]666;vte.ext.cortland.agent=busy\\033\\\\'; sleep 1; "
+                                              "\"%1\" queue resume qres3 >\"%2\" 2>&1; sleep 60")
+                                   .arg(ctl, out);
+        QVERIFY(agentPane.start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, q.root,
+                                {QStringLiteral("CORTLAND_SOCKET_PATH=") + q.rig.ctrl, QStringLiteral("PATH=/usr/bin:/bin"),
+                                 QStringLiteral("CORTLAND_PANE_ID=") + paneId},
+                                80, 24, 0, 0));
+        QTRY_VERIFY_WITH_TIMEOUT(!q.rig.read(QStringLiteral("agent-resume.out")).isEmpty(), 15000);
+        QVERIFY2(q.rig.read(QStringLiteral("agent-resume.out")).contains("Not from an agent's pane"),
+                 q.rig.read(QStringLiteral("agent-resume.out")).constData());
+        QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qres3"))->state, queue::State::Review);
+    }
+
     // agy's folder trust (agytrust.h): the pure edit on the parsed settings.
     void agyTrustAddsOnlyBesideATrustedMainCheckout() {
         const QJsonObject base{{QStringLiteral("model"), QStringLiteral("Neon")},

@@ -40,6 +40,7 @@ enum class Event {
     Timeout,            // running → review (times out)
     DependencyChanged,  // started → stale (a dependency was retried or dropped)
     Drop,               // any → dropped
+    Resume,             // review | blocked → running (its gone worker resumed in its conversation)
 };
 
 QString eventName(Event e);
@@ -151,6 +152,14 @@ struct Item {
     // lead wasn't asked or didn't answer).
     QString leadAsked;  // lead_asked
     QString leadNote;   // lead_note
+    // Added by Cortland once it knows them (docs/queue.md, "Resume"): the
+    // worker's agent conversation ("claude:<session id>", "codex:<id>",
+    // "agy:<id>", as lead_conversation) and, sandboxed, its workspace; the
+    // same for this run's reviewer.
+    QString workerConversation;    // worker_conversation
+    QString workerWorkspace;       // worker_workspace
+    QString reviewerConversation;  // reviewer_conversation
+    QString reviewerWorkspace;     // reviewer_workspace
 
     QString body;          // the spec, verbatim
     QList<Field> fields;   // front matter as parsed, in file order
@@ -708,6 +717,19 @@ LeadRoute routeQuestion(const Item& item, const LeadPane& lead);
 // "agy:<id>" for `agy --conversation <id>`. Empty for anything else (a bare
 // `claude` starts a conversation whose id Cortland doesn't choose).
 QString launchConversation(const QStringList& argv);
+// The argv that resumes a gone worker in `conversation` (as launchConversation
+// gives it), typing `prompt` to it first: the worker's own command
+// (`workerArgv`, its brief not included) when it runs that agent, without a
+// conversation it named, else the bare agent; then `--resume <id>` (claude),
+// `resume <id>` (codex) or `--conversation <id>` (agy), then the prompt.
+// Empty for a conversation that isn't one of those.
+QStringList resumeArgv(const QStringList& workerArgv, const QString& conversation, const QString& prompt);
+// What's typed to a resumed worker first.
+QString resumePrompt(const Item& item);
+// Why `item`'s gone worker can't be resumed, as far as the item says
+// (`worktreeExists`: its worktree folder is there); empty when it can.
+// Whether its session is gone, and its task, are cortlandd's to check.
+QString resumeBlocker(const Item& item, bool worktreeExists);
 // The conversation an agent's transcript file belongs to: "claude:<uuid>"
 // for ~/.claude/projects/<dir>/<uuid>.jsonl, "codex:<uuid>" for a Codex
 // rollout-…-<uuid>.jsonl; empty otherwise. The pane's own telemetry reports

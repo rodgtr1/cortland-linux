@@ -48,6 +48,8 @@ const QStringList kItemKeys = {
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
     QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
+    QStringLiteral("reviewer_workspace"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
@@ -289,6 +291,10 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
     else if (key == QLatin1String("lead_asked")) it.leadAsked = v;
     else if (key == QLatin1String("lead_note")) it.leadNote = v;
+    else if (key == QLatin1String("worker_conversation")) it.workerConversation = v;
+    else if (key == QLatin1String("worker_workspace")) it.workerWorkspace = v;
+    else if (key == QLatin1String("reviewer_conversation")) it.reviewerConversation = v;
+    else if (key == QLatin1String("reviewer_workspace")) it.reviewerWorkspace = v;
     return true;
 }
 
@@ -347,6 +353,10 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
     if (key == QLatin1String("lead_asked")) return formatString(it.leadAsked);
     if (key == QLatin1String("lead_note")) return formatString(it.leadNote);
+    if (key == QLatin1String("worker_conversation")) return formatString(it.workerConversation);
+    if (key == QLatin1String("worker_workspace")) return formatString(it.workerWorkspace);
+    if (key == QLatin1String("reviewer_conversation")) return formatString(it.reviewerConversation);
+    if (key == QLatin1String("reviewer_workspace")) return formatString(it.reviewerWorkspace);
     return {};
 }
 
@@ -403,6 +413,7 @@ QString eventName(Event e) {
     case Event::Timeout: return QStringLiteral("time out");
     case Event::DependencyChanged: return QStringLiteral("go stale");
     case Event::Drop: return QStringLiteral("drop");
+    case Event::Resume: return QStringLiteral("resume");
     }
     return {};
 }
@@ -456,6 +467,9 @@ Transition next(State s, Event e, int autoRoundsUsed) {
     case Event::Drop:
         if (s != State::Dropped) return to(State::Dropped);
         return {std::nullopt, QStringLiteral("already dropped")};
+    case Event::Resume:
+        if (s == State::Review || s == State::Blocked) return to(State::Running);
+        break;
     }
     return {std::nullopt, QStringLiteral("can't %1 an item that's %2").arg(eventName(e), stateName(s))};
 }
@@ -489,7 +503,9 @@ QStringList limitAgentItem(Item& it) {
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
-                         !it.fixes.isEmpty() || !it.fixOf.isEmpty();
+                         !it.fixes.isEmpty() || !it.fixOf.isEmpty() || !it.workerConversation.isEmpty() ||
+                         !it.workerWorkspace.isEmpty() || !it.reviewerConversation.isEmpty() ||
+                         !it.reviewerWorkspace.isEmpty();
     if (runtime) dropped << QStringLiteral("Cortland's run fields");
     const State state = it.state;
     it.state = State::Review;  // any state Retry leaves from
@@ -606,6 +622,11 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         else it.reason = reason.isEmpty() ? QStringLiteral("checks failed") : reason;
         break;
     case Event::SendBack:
+    case Event::Resume:
+        if (e == Event::Resume) {
+            it.leadAsked.clear();
+            it.leadNote.clear();
+        }
         it.checks.clear();
         it.reason.clear();
         it.autoRounds = 0;
@@ -620,6 +641,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
+        it.reviewerConversation.clear();
+        it.reviewerWorkspace.clear();
         break;
     case Event::Retry:
         it.task.clear();
@@ -652,6 +675,10 @@ bool apply(Item& it, Event e, QString* error, const QString& reason) {
         it.acceptedBy.clear();
         it.leadAsked.clear();
         it.leadNote.clear();
+        it.workerConversation.clear();
+        it.workerWorkspace.clear();
+        it.reviewerConversation.clear();
+        it.reviewerWorkspace.clear();
         break;
     case Event::Ask:
         it.reason = reason;
@@ -1385,6 +1412,10 @@ QJsonObject toJson(const Item& it, bool body) {
         put("lead_asked", it.leadAsked);
         put("lead_note", it.leadNote);
     }
+    put("worker_conversation", it.workerConversation);
+    put("worker_workspace", it.workerWorkspace);
+    put("reviewer_conversation", it.reviewerConversation);
+    put("reviewer_workspace", it.reviewerWorkspace);
     if (reviewing(it)) o[QStringLiteral("agent_review")] = QStringLiteral("reviewing");
     if (body) o[QStringLiteral("spec")] = it.body;
     return o;
@@ -2662,6 +2693,82 @@ QString launchConversation(const QStringList& argv) {
             return {};
         }
     }
+    return {};
+}
+
+QStringList resumeArgv(const QStringList& workerArgv, const QString& conversation, const QString& prompt) {
+    const qsizetype colon = conversation.indexOf(QLatin1Char(':'));
+    if (colon <= 0) return {};
+    const QString agent = conversation.left(colon), id = conversation.mid(colon + 1);
+    static const QRegularExpression okId(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"));
+    if (!okId.match(id).hasMatch()) return {};
+    if (agent != QLatin1String("claude") && agent != QLatin1String("codex") && agent != QLatin1String("agy")) return {};
+    // Its own command (its model, its flags) when it runs that agent; never
+    // a conversation that command itself named.
+    QStringList argv;
+    if (!workerArgv.isEmpty() && QFileInfo(workerArgv.first()).fileName() == agent) {
+        argv << workerArgv.first();
+        for (int i = 1; i < workerArgv.size(); ++i) {
+            const QString& a = workerArgv[i];
+            if (agent == QLatin1String("claude")) {
+                if (a == QLatin1String("--resume") || a == QLatin1String("-r") || a == QLatin1String("--session-id")) {
+                    ++i;
+                    continue;
+                }
+                if (a.startsWith(QLatin1String("--resume=")) || a.startsWith(QLatin1String("--session-id=")) ||
+                    a == QLatin1String("--fork-session") || a == QLatin1String("--continue") || a == QLatin1String("-c"))
+                    continue;
+            } else if (agent == QLatin1String("agy")) {
+                if (a == QLatin1String("--conversation")) {
+                    ++i;
+                    continue;
+                }
+                if (a.startsWith(QLatin1String("--conversation="))) continue;
+            } else if (a == QLatin1String("resume")) {
+                break;  // codex: its own `resume …` and what follows
+            }
+            argv << a;
+        }
+    } else {
+        argv << agent;
+    }
+    if (agent == QLatin1String("claude")) argv << QStringLiteral("--resume") << id;
+    else if (agent == QLatin1String("codex")) argv << QStringLiteral("resume") << id;
+    else argv << QStringLiteral("--conversation") << id;
+    if (!prompt.isEmpty()) argv << prompt;
+    return argv;
+}
+
+QString resumePrompt(const Item& it) {
+    return QStringLiteral("Cortland restarted and your session ended. Carry on where you left off: queue item %1, "
+                          "\"%2\". Report with cortland-ctl report when done.")
+        .arg(it.id, it.title);
+}
+
+QString resumeBlocker(const Item& it, bool worktreeExists) {
+    if (it.state != State::Review && it.state != State::Blocked)
+        return QStringLiteral("%1 is %2: resume is for an item in review or blocked").arg(it.id, stateName(it.state));
+    if (reviewing(it))
+        return QStringLiteral("The agent is still reviewing %1: wait for its verdict, or stop the reviewer first").arg(it.id);
+    if (it.task.isEmpty() || it.workerId.isEmpty() || it.branch.isEmpty())
+        return QStringLiteral("%1 has no run to resume: retry it instead").arg(it.id);
+    if (it.workerConversation.isEmpty())
+        return QStringLiteral("Cortland doesn't know %1's worker's conversation, so it can't resume it: retry it instead")
+            .arg(it.id);
+    if (resumeArgv({}, it.workerConversation, {}).isEmpty())
+        return QStringLiteral("%1's worker's conversation (%2) isn't one Cortland can resume: retry it instead")
+            .arg(it.id, it.workerConversation);
+    if (it.worktree.isEmpty() || !worktreeExists)
+        return QStringLiteral("%1's worktree is gone, so its worker can't carry on there: retry it instead").arg(it.id);
+    // A sandboxed worker resumes sandboxed in its worktree, its workspace before.
+    auto same = [](const QString& a, const QString& b) {
+        const QString ca = QFileInfo(a).canonicalFilePath(), cb = QFileInfo(b).canonicalFilePath();
+        return QDir::cleanPath(a) == QDir::cleanPath(b) || (!ca.isEmpty() && ca == cb);
+    };
+    if (it.sandbox && !it.workerWorkspace.isEmpty() && !same(it.workerWorkspace, it.worktree))
+        return QStringLiteral("%1's worker was sandboxed in %2, not its worktree %3, and can't be given that workspace "
+                              "again: retry it instead")
+            .arg(it.id, it.workerWorkspace, it.worktree);
     return {};
 }
 

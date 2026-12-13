@@ -456,6 +456,7 @@ private:
         qint64 prunedMs = 0;  // when [queue] retain_days last pruned its finished runs (queuePrune)
         QSet<QString> workerSeen;  // running items whose worker's session this cortlandd has seen live
         QSet<QString> workerGoing;  // items whose gone worker is being sent to review (queueWorkerGone)
+        QSet<QString> resuming;     // items whose gone worker is being resumed (queueResumeItem)
         // Workers whose turn ended without a report, by worker id: their idle
         // clock and whether they've been nudged ([queue] idle_timeout). In
         // memory only: a restart starts each clock over at the next turn.
@@ -587,8 +588,28 @@ private:
     // when done, else why not (the item is left as it was).
     QString queueAcceptItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
     // Why send back can't go now (not in review, or its worker has ended), if it can't.
-    QString queueSendBackError(const queue::Item& item) const;
-    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text);
+    QString queueSendBackError(const QString& root, const queue::Item& item) const;
+    // `done`, when given, hears how it went once it has: at once, or once a
+    // gone worker is resumed to take the feedback (empty: sent).
+    QString queueSendBackItem(const QString& root, queue::Item& item, const QString& by, const QString& text,
+                              std::function<void(const QString&)> done = {});
+    // Resume (docs/queue.md, "Resume"): why `item`'s worker can't be resumed
+    // now (it's live, its conversation is unknown, its worktree or task is
+    // gone), else empty; and the resume itself: a new worker of its task, in
+    // its role, launched with its agent's resume command in its worktree and
+    // branch with the same sandbox, in the queue's tab. The item runs again
+    // once its pane is open; then `feedback` (a send back's), if any, is
+    // delivered from `by`. `done` hears the error, or empty once it runs.
+    QString queueResumeError(const QString& root, const queue::Item& item) const;
+    void queueResumeItem(const QString& root, const QString& id, const QString& by, const QString& feedback,
+                         std::function<void(const QString&)> done);
+    // A queue worker's or reviewer's pane: its agent conversation (as the
+    // lead's, from its launch argv, else its transcript) and, sandboxed, its
+    // workspace, recorded on its item once known.
+    void queueRecordConversation(const QString& paneId);
+    // The spawn request for an item's worker in its task (queueStart, resume).
+    QJsonObject queueWorkerSpawn(const QString& root, const queue::Item& item, const QString& taskId,
+                                 const QStringList& argv, bool brief, const QStringList& identity) const;
     // Closes a queue pane (a worker's or reviewer's) in its window, its tab
     // too when it's the last there.
     void queueClosePane(const QString& paneId);
