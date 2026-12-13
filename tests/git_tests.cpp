@@ -7604,6 +7604,9 @@ max_auto_rounds = 3
                 "<button onclick=save()>Save</button>\n"
                 "<p id=toast></p>\n"
                 "<p id=status style=\"height: 20px\"></p>\n"
+                "<select id=state><option value=draft>Draft</option>"
+                "<option value=Saved selected>Unsaved changes</option></select>\n"
+                "<ol><li id=first>Write the report</li></ol>\n"
                 "<script>\n"
                 "const key = 'name-NAME';\n"
                 "document.getElementById('name').value = localStorage.getItem(key) || '';\n"
@@ -7681,7 +7684,14 @@ max_auto_rounds = 3
               << parsed("[{\"open\": \"/good.html\"}, {\"gone\": \"#nothing\"}]")
               // With something seen on the same page: verified.
               << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"h1\", \"text\": \"Settings\"}, "
-                        "{\"gone\": \"#nothing\"}]");
+                        "{\"gone\": \"#nothing\"}]")
+              // A select shows its option's label; its value is hidden.
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#state\", \"text\": \"Unsaved changes\"}]")
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#state\", \"text\": \"Saved\"}]")
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#state\", \"value\": \"Saved\"}]")
+              // A list item shows its text, and has no value to check.
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#first\", \"text\": \"Write the report\"}]")
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"#first\", \"value\": \"1\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -7691,8 +7701,8 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 13);
-        for (int i = 0; i < 13; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 18);
+        for (int i = 0; i < 18; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
@@ -7798,6 +7808,21 @@ max_auto_rounds = 3
         }
         p.parts = {parts[12]};
         QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Works."));
+        // The select: its label passes "text", its hidden value fails "text"
+        // and passes "value". The false text check can't earn Works.
+        QVERIFY2(got[13].state == "passed", qPrintable(got[13].note));
+        QCOMPARE(proof::evidence(parts[13]), E::Verified);
+        QCOMPARE(got[14].state, QStringLiteral("failed"));
+        QVERIFY2(got[14].note.contains("expected #state to show \"Saved\"; it shows \"Unsaved changes\""), qPrintable(got[14].note));
+        QCOMPARE(proof::evidence(parts[14]), E::Failed);
+        QVERIFY2(got[15].state == "passed", qPrintable(got[15].note));
+        QCOMPARE(proof::evidence(parts[15]), E::Verified);
+        p.parts = {parts[14]};
+        QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
+        // The list item: its text, and no value.
+        QVERIFY2(got[16].state == "passed", qPrintable(got[16].note));
+        QCOMPARE(got[17].state, QStringLiteral("failed"));
+        QVERIFY2(got[17].note.contains("isn't a form field"), qPrintable(got[17].note));
         // Typing read back, as text or across a #fragment: never Works.
         for (int i : {8, 9}) {
             p.parts = {parts[i]};

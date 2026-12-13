@@ -719,13 +719,33 @@ QString checkScript(const proof::Step& step) {
   }
   if (w.gone) return {ok: found.length === 0, seen: String(found.length)};
   if (!found.length) return {ok: false, none: true};
+  // A form field's value: what an input or textarea holds, a select's
+  // chosen option's value. Nothing else has one ("value" on an li, a meter
+  // or a button isn't something typed or chosen).
+  const valueOf = e => {
+    if (e.tagName === 'TEXTAREA' || e.tagName === 'SELECT') return String(e.value);
+    if (e.tagName === 'INPUT' && !/^(button|submit|reset|image)$/i.test(e.type)) return String(e.value);
+    return null;
+  };
+  // What the person sees: an input's or textarea's text, the labels of a
+  // select's chosen options (never their hidden values), a button's label,
+  // otherwise the element's rendered text.
+  const shownOf = e => {
+    if (e.tagName === 'SELECT')
+      return Array.from(e.selectedOptions || []).map(o => o.label || o.text).join(', ');
+    if (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT') {
+      if (/^(checkbox|radio|hidden|file|color|range)$/i.test(e.type || '')) return e.innerText || '';
+      return String(e.value);
+    }
+    return e.innerText;
+  };
   if ('value' in w) {
-    const v = found.map(e => 'value' in e ? String(e.value) : null);
+    const v = found.map(valueOf);
     if (v.every(x => x === null)) return {ok: false, seen: '', notField: true};
     return {ok: v.some(x => x === w.value), seen: v.find(x => x !== null)};
   }
   if ('text' in w) {
-    const t = found.map(e => norm('value' in e && e.tagName !== 'BUTTON' ? e.value : e.innerText));
+    const t = found.map(e => norm(shownOf(e)));
     // Blank text would be in anything (parseSteps refuses it).
     if (!norm(w.text)) return {error: 'expected to show blank text, which anything shows'};
     return {ok: t.some(x => x.includes(norm(w.text))), seen: t[0]};

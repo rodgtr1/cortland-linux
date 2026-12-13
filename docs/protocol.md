@@ -2140,9 +2140,12 @@ whoever handles `task_proof`, through `VerifyModel::runProofShots` and
 text, "into"?: sel}`, `{"wait": sel}` or `{"wait": ms}` (0–10000), `{"shot":
 caption}`, `{"reload": true}` (reloads and waits for the new page to load), or
 one of the checks: `{"expect": sel}` (a visible match), `{"expect": sel,
-"text": t}` (a visible match whose text contains `t`; whitespace is collapsed,
-so `t` can't be blank), `{"expect": sel, "value": v}` (a visible form field
-whose value is exactly `v`, which may be `""`: an empty field), `{"gone": sel}`
+"text": t}` (a visible match whose shown text contains `t`: an input's or
+textarea's text, a select's chosen option labels, never their hidden values,
+else the rendered text; whitespace is collapsed, so `t` can't be blank),
+`{"expect": sel, "value": v}` (a visible form field, an input, textarea or
+select (its chosen option's value), whose value is exactly `v`, which may be
+`""`: an empty field; anything else isn't a field), `{"gone": sel}`
 (no visible match); a selector is CSS or `text=…`, never `text=` with nothing
 (or only spaces or quotes) after it, which would match anything. A check is retried until it
 holds or the step's time is up, then fails the part with what the page had
