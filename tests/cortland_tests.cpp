@@ -2325,7 +2325,8 @@ private slots:
         refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"expect": "#list > LI.done", "value": "1"}]})", "a <li>");
         refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"expect": "p, div", "value": "x"}]})", "a <p>");
         refused(R"({"asked": "a", "kind": "screenshot", "steps": [{"expect": "form button", "value": "x"}]})", "a <button>");
-        refused(R"x({"asked": "a", "kind": "screenshot", "steps": [{"expect": "li:has(input)", "value": "x"}]})x", "a <li>");
+        refused("{\"asked\": \"a\", \"kind\": \"screenshot\", \"steps\": [{\"expect\": \"li:has(input)\", \"value\": \"x\"}]}",
+                "a <li>");
         // A field, or what only the page can tell, is kept.
         for (const char* sel : {"#name", "input[name='a b']", "form select", "textarea.notes", "div input, select",
                                 ".x", "*", "text=Name", "div [data-x='p, li']", "ul :is(input)"}) {
