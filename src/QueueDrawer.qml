@@ -135,10 +135,17 @@ Rectangle {
             allowPath.text = ""
             drawer.showOutput = false
             drawer.confirmDrop = false
+            drawer.dropLapsed = false
+            dropTimer.stop()
             flick.contentY = 0
         }
     }
-    Timer { id: dropTimer; interval: 3000; onTriggered: drawer.confirmDrop = false }
+    // Drop's first tap arms it for 5 s; left alone, it says "Not dropped"
+    // for a moment before it reads Drop again, so the reset is seen.
+    Timer { id: dropTimer; objectName: "queueDrawerDropTimer"; interval: 5000
+        onTriggered: { drawer.confirmDrop = false; drawer.dropLapsed = true; dropLapsedTimer.restart() } }
+    property bool dropLapsed: false
+    Timer { id: dropLapsedTimer; interval: 1500; onTriggered: drawer.dropLapsed = false }
     // As the review box: the reviewer's feedback fills Send back, once per review.
     property string prefilledFor: ""
     function prefill() {
@@ -1086,16 +1093,26 @@ Rectangle {
                     QueueButton { qv: drawer.v; text: qsTr("Retry")
                         shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "blocked")
                         onClicked: drawer.v.act("queue_retry", drawer.it.id) }
-                    // Two taps: Drop, then Drop it (within 3 s). As wide as
-                    // Drop it from the start, so it stays under the second tap.
-                    QueueButton { objectName: "queueDrawerDrop"; qv: drawer.v; text: drawer.confirmDrop ? qsTr("Drop it") : qsTr("Drop"); danger: true
-                        reserveText: qsTr("Drop it")
+                    // Two taps: Drop, then "Click again to drop" (filled red,
+                    // for 5 s). As wide as the armed label from the start, so it
+                    // stays under the second tap. Moving off it doesn't disarm it.
+                    QueueButton { objectName: "queueDrawerDrop"; qv: drawer.v; danger: true
+                        text: drawer.confirmDrop ? qsTr("Click again to drop") : drawer.dropLapsed ? qsTr("Not dropped") : qsTr("Drop")
+                        primary: drawer.confirmDrop; fill: drawer.v.cDanger
+                        reserveText: qsTr("Click again to drop")
                         shown: !drawer.readOnly && drawer.state_ !== "done" && drawer.state_ !== "dropped" && drawer.state_ !== ""
+                        Behavior on color { ColorAnimation { duration: 150 } }
                         onClicked: {
-                            if (!drawer.confirmDrop) { drawer.confirmDrop = true; dropTimer.restart(); return }
+                            if (!drawer.confirmDrop) {
+                                drawer.confirmDrop = true; drawer.dropLapsed = false
+                                dropLapsedTimer.stop(); dropTimer.restart(); return
+                            }
                             drawer.confirmDrop = false
+                            dropTimer.stop()
                             const id = drawer.it.id
-                            drawer.v.act("queue_drop", id, {}, () => { if (drawer.v.selected === id) drawer.v.closeDrawer() })
+                            drawer.v.act("queue_drop", id, {}, () => { if (drawer.v.selected === id) drawer.v.closeDrawer() },
+                                         (err) => drawer.v.say(err ? qsTr("Couldn't drop %1: %2").arg(id).arg(err)
+                                                                   : qsTr("Couldn't drop %1.").arg(id), true))
                         } }
                 }
                 // While the agent reviews: Decide without the reviewer, and Change lead….
@@ -1214,6 +1231,7 @@ Rectangle {
                     }
                 }
                 Text {
+                    objectName: "queueDrawerNotice"
                     visible: drawer.v.notice.length > 0
                     width: parent.width
                     wrapMode: Text.WordWrap

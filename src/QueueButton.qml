@@ -16,7 +16,7 @@ Rectangle {
     property string glyph: ""
     // The mock's 36 px; 32 on the Needs you cards; 28 in the sidebar.
     property int size: qv.narrow ? 28 : 36
-    // Another label it switches to (Drop's "Drop it"): wide enough for either
+    // Another label it switches to (Drop's "Click again to drop"): wide enough for either
     // from the start, so the switch doesn't wrap it onto the next line of its
     // Flow, away from where the second tap lands.
     property string reserveText: ""
