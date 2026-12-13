@@ -134,6 +134,34 @@ own, it spawns its own `cortlandd --socket <path> --takeover`:
    daemon exits), so `waitpid`/`waitid` returns `ECHILD`. Exit detection uses
    the transferred `pidfd` (`poll`/`QSocketNotifier`), and the exit code is
    reported as `-1`.
+8. **Sandboxed sessions survive a takeover.** `bwrap` runs with
+   `--die-with-parent`, so it must never be the daemon's own child: the old
+   daemon exits after the handoff, and bwrap would kill the whole sandbox.
+   `cortlandd` therefore never execs `bwrap` directly. A session whose program
+   is `bwrap` runs as `/proc/self/exe --sandbox-parent <bwrap> <args…>` (see
+   `Pty::setSandboxParent`): a small process that runs no Qt and keeps no
+   daemon state (`comm` is `sandbox-parent`). It forks bwrap, stays its parent,
+   and exits with bwrap's status. This sandbox parent is the session's root
+   process, the one whose master fd and `pidfd` are handed over. It survives
+   the old daemon's exit like any unsandboxed shell, and bwrap's parent never
+   changes.
+
+   **When the daemon dies without a handoff** (crash, `SIGKILL`, OOM), the last
+   copy of the pty master closes and the kernel hangs up the terminal. The
+   sandbox parent is the session leader, so it gets `SIGHUP`. It gives the
+   sandbox one second to exit on the hangup its foreground also got, then exits
+   on `SIGALRM`. `--die-with-parent` then kills outer `bwrap` with `SIGKILL`,
+   which kills bwrap's init (pid 1 of the sandbox's pid namespace) and every
+   process in the namespace with it, including ones that ignore `SIGHUP` or
+   left the session with `setsid`. Nothing in the sandbox outlives it by more
+   than a second or so. `SIGTERM` is handled the same way, and `SIGKILL` of the
+   sandbox parent takes the sandbox down at once. A takeover sends no hangup:
+   the master fd is open in one daemon or the other at every moment.
+   (Relying on the hangup alone, without `--die-with-parent`, would not work:
+   bwrap's init ignores `SIGHUP`, and so can anything inside, so the sandbox
+   would stay up with nothing attached.) Sandboxed panes that the window runs
+   itself, without a daemon, still exec bwrap directly: their parent never
+   changes.
 
 ## Replay Buffer
 

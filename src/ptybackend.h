@@ -58,9 +58,13 @@ pid_t foregroundPgrpForPid(pid_t pid);
 QString workingDirectoryForPgrp(pid_t pgid, pid_t fallbackPid);
 QString processNameForPgrp(pid_t pgid, pid_t fallbackPid);
 
-// Walks past bwrap wrappers (up to 4 levels) to find the shell/root process
-// inside a sandboxed pane, or returns `rootPid` directly for unsandboxed panes.
-// Returns 0 if the process is gone or bwrap has not yet spawned its child.
+// True for cortlandd's sandbox parent (Pty::setSandboxParent), the process
+// that runs a sandboxed pane's bwrap, from its command line.
+bool isSandboxParent(pid_t pid);
+
+// Walks past bwrap wrappers and the sandbox parent (up to 5 levels) to find
+// the shell/root process inside a sandboxed pane, or returns `rootPid`
+// directly for unsandboxed panes. Returns 0 if the process is gone or bwrap has not yet spawned its child.
 pid_t shellPidForRoot(pid_t rootPid);
 
 // True when `pid` is an interactive/bare shell process (known shell comm and

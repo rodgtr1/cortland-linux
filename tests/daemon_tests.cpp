@@ -20,6 +20,7 @@
 #include <ghostty/vt.h>
 
 #include <cerrno>
+#include <cstring>
 #include <poll.h>
 #include <csignal>
 #include <sys/socket.h>
@@ -78,6 +79,77 @@ bool processEnded(pid_t pid) {
     // The state follows the command name, which is in parentheses.
     const QByteArray state = stat.mid(stat.lastIndexOf(')') + 2, 1);
     return state == "Z" || state == "X";
+}
+
+// Every process below `root`, root included, from /proc (all threads' children).
+QList<pid_t> processTree(pid_t root) {
+    QList<pid_t> out;
+    QList<pid_t> queue{root};
+    while (!queue.isEmpty() && out.size() < 256) {
+        const pid_t pid = queue.takeFirst();
+        if (pid <= 0 || out.contains(pid)) continue;
+        out << pid;
+        const QDir tasks(QStringLiteral("/proc/%1/task").arg(pid));
+        for (const QString& tid : tasks.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+            QFile children(tasks.filePath(tid + QStringLiteral("/children")));
+            if (!children.open(QIODevice::ReadOnly)) continue;
+            for (const QByteArray& c : children.readAll().split(' '))
+                if (const pid_t child = pid_t(c.trimmed().toLongLong()); child > 0) queue << child;
+        }
+    }
+    return out;
+}
+
+QByteArray procText(pid_t pid, const char* name) {
+    QFile f(QStringLiteral("/proc/%1/%2").arg(pid).arg(QLatin1String(name)));
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
+
+QByteArray pidNamespace(pid_t pid) {
+    char buf[64] = {};
+    const ssize_t n = ::readlink(QStringLiteral("/proc/%1/ns/pid").arg(pid).toLocal8Bit().constData(), buf, sizeof buf - 1);
+    return n > 0 ? QByteArray(buf, int(n)) : QByteArray();
+}
+
+// Live (not zombie) processes in the pid namespace `ns`, from all of /proc.
+QList<pid_t> livePidsInNamespace(const QByteArray& ns) {
+    QList<pid_t> out;
+    for (const QString& name : QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        bool ok = false;
+        const pid_t pid = pid_t(name.toInt(&ok));
+        if (ok && pidNamespace(pid) == ns && !processEnded(pid)) out << pid;
+    }
+    return out;
+}
+
+// The pid of the daemon listening at `sock`, from the socket's peer credentials.
+pid_t daemonPidAt(const QString& sock) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const QByteArray path = QFile::encodeName(sock);
+    std::memcpy(addr.sun_path, path.constData(), std::min<size_t>(path.size(), sizeof addr.sun_path - 1));
+    pid_t pid = 0;
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0) {
+        ucred cred{};
+        socklen_t len = sizeof cred;
+        if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) pid = cred.pid;
+    }
+    ::close(fd);
+    return pid;
+}
+
+// bwrap that can make the namespaces a sandboxed pane needs, or why not.
+QString bwrapUnusable() {
+    if (!Sandbox::available()) return QStringLiteral("bwrap not installed");
+    QProcess probe;
+    probe.start(Sandbox::bwrapPath(), {QStringLiteral("--ro-bind"), QStringLiteral("/"), QStringLiteral("/"),
+                                       QStringLiteral("--unshare-pid"), QStringLiteral("--die-with-parent"),
+                                       QStringLiteral("--"), QStringLiteral("/bin/true")});
+    if (!probe.waitForFinished(3000) || probe.exitCode() != 0)
+        return QStringLiteral("bwrap can't create namespaces here (user namespaces blocked)");
+    return {};
 }
 
 // Runs DaemonServer on its own QThread so synchronous client handshakes on the
@@ -1977,6 +2049,210 @@ private slots:
         QVERIFY(doneSpy.wait(3000));
         QCOMPARE(doneSpy.first().first().toInt(), 7);
         QVERIFY2(exitReplay.contains("HANDOFF_EXIT_OK"), exitReplay.constData());
+    }
+
+    // A sandboxed session (real bwrap, --die-with-parent) handed over in a
+    // live-upgrade takeover keeps running: bwrap's parent is the session's
+    // sandbox parent, not the old daemon, so the old daemon's exit kills
+    // nothing, and output written after the takeover reaches the new daemon.
+    void sandboxedSessionSurvivesTakeover() {
+        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-sbho-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString ws = dir.filePath(QStringLiteral("ws"));
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(ws));
+        QVERIFY(QDir().mkpath(home));
+        qputenv("CORTLAND_DAEMON_BIN", bin.toUtf8());
+        QList<pid_t> sandbox;
+        QProcess oldDaemon;
+        pid_t newDaemon = 0;
+        const auto cleanup = qScopeGuard([&] {
+            DaemonPty::killAllSessions(sock);
+            for (const pid_t pid : sandbox) ::kill(pid, SIGKILL);
+            if (oldDaemon.state() != QProcess::NotRunning) {
+                oldDaemon.kill();
+                oldDaemon.waitForFinished(3000);
+            }
+            // The takeover's daemon runs detached, with no idle timeout.
+            if (newDaemon > 0 && newDaemon != pid_t(oldDaemon.processId())) ::kill(newDaemon, SIGTERM);
+            qunsetenv("CORTLAND_DAEMON_BUILD_ID");
+            qunsetenv("CORTLAND_DAEMON_BIN");
+        });
+
+        QProcessEnvironment oldEnv = QProcessEnvironment::systemEnvironment();
+        oldEnv.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("sb-old"));
+        oldDaemon.setProcessEnvironment(oldEnv);
+        oldDaemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("10000"),
+                              QStringLiteral("--no-control-socket")});
+        QVERIFY(oldDaemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+
+        Sandbox::Options opts;
+        opts.homeDir = home;
+        opts.workspaceRoot = ws;
+        opts.workingDirectory = ws;
+        opts.allowNetwork = false;
+        opts.daemonSocketPath = sock;
+        const QStringList bwrapArgs = Sandbox::buildArgs(
+            QStringLiteral("/bin/sh"),
+            {QStringLiteral("-c"), QStringLiteral("echo SB_READY; while read l; do echo \"SB_GOT:$l\"; done")}, opts);
+        QVERIFY(bwrapArgs.contains(QStringLiteral("--die-with-parent")));
+
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "sb-old");
+        DaemonPty::setSocketPathOverride(sock);
+        QString sid;
+        pid_t root = 0;
+        pid_t shell = 0;
+        {
+            DaemonPty live;
+            QByteArray out;
+            connect(&live, &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+            live.setSpawnMetadata(QJsonObject{
+                {QStringLiteral("paneId"), QStringLiteral("pane-sb-ho")},
+                {QStringLiteral("cwd"), ws},
+                {QStringLiteral("sandbox"), true},
+                {QStringLiteral("sandboxRoot"), ws},
+            });
+            QVERIFY2(live.start(Sandbox::bwrapPath(), bwrapArgs, ws, {}, 80, 24, 0, 0), qPrintable(live.lastError()));
+            sid = live.sessionId();
+            root = live.pid();
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("SB_READY"), 5000);
+        }
+
+        // The session's root is the sandbox parent, with bwrap its child; the
+        // shell runs inside, in its own pid namespace.
+        QVERIFY(ptyutil::isSandboxParent(root));
+        QCOMPARE(procText(root, "comm").trimmed(), QByteArray("sandbox-parent"));
+        shell = ptyutil::shellPidForRoot(root);
+        QVERIFY(shell > 0);
+        QCOMPARE(procText(shell, "comm").trimmed(), QByteArray("sh"));
+        sandbox = processTree(root);
+        QVERIFY2(sandbox.size() >= 4, qPrintable(QString::number(sandbox.size())));  // parent, bwrap, its init, sh
+        const pid_t bwrap = sandbox.at(1);
+        QCOMPARE(procText(bwrap, "comm").trimmed(), QByteArray("bwrap"));
+        const QByteArray ns = pidNamespace(shell);
+        QVERIFY(!ns.isEmpty());
+        QVERIFY(ns != pidNamespace(::getpid()));
+
+        // Take over to a new build: the old daemon hands the session over and exits.
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "sb-new");
+        DaemonPty::setAutoStartEnabled(true);
+        SessionStore store(dir.filePath(QStringLiteral("session.json")));
+        QCOMPARE(store.checkDaemonOnStartup(sock).value(QStringLiteral("upgraded")).toBool(), true);
+        QVERIFY2(oldDaemon.waitForFinished(5000), "old cortlandd did not exit after handoff");
+        QCOMPARE(oldDaemon.exitCode(), 0);
+        QCOMPARE(DaemonPty::probeDaemon(sock).buildId, QStringLiteral("sb-new"));
+        newDaemon = daemonPidAt(sock);
+        QVERIFY(newDaemon > 0);
+
+        // --die-with-parent would act right away; give it time to, then check
+        // that every process in the sandbox still runs.
+        QTest::qWait(500);
+        for (const pid_t pid : sandbox) QVERIFY2(!processEnded(pid), qPrintable(QString::number(pid)));
+        QCOMPARE(livePidsInNamespace(ns).size(), sandbox.size() - 2);  // all but the parent and outer bwrap
+        QCOMPARE(QByteArray(procText(bwrap, "stat")).split(' ').value(3).toInt(), int(root));  // same parent
+
+        // The new daemon hosts it, and what it prints now reaches the new daemon.
+        DaemonPty again;
+        QByteArray after;
+        connect(&again, &PtyBackend::output, this, [&](const QByteArray& d) { after += d; });
+        QVERIFY2(again.attach(sid, 80, 24, 0, 0), qPrintable(again.lastError()));
+        QCOMPARE(again.pid(), root);
+        again.write(QByteArray("after-takeover\n"));
+        QTRY_VERIFY_WITH_TIMEOUT(after.contains("SB_GOT:after-takeover"), 5000);
+        for (const pid_t pid : sandbox) QVERIFY(!processEnded(pid));
+
+        again.closeSession();
+        QTRY_VERIFY_WITH_TIMEOUT(livePidsInNamespace(ns).isEmpty(), 5000);
+    }
+
+    // cortlandd killed outright (no handoff): the pty hangs up, the sandbox
+    // parent exits, and --die-with-parent takes the whole sandbox down, even
+    // processes that ignore SIGHUP or left the session with setsid. Nothing
+    // in its pid namespace is left running.
+    void sandboxedSessionDiesWithKilledDaemon() {
+        if (const QString why = bwrapUnusable(); !why.isEmpty()) QSKIP(qPrintable(why));
+        const QString bin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortlandd"));
+        if (!QFileInfo(bin).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
+
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-sbkill-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("d.sock"));
+        const QString ws = dir.filePath(QStringLiteral("ws"));
+        const QString home = dir.filePath(QStringLiteral("home"));
+        QVERIFY(QDir().mkpath(ws));
+        QVERIFY(QDir().mkpath(home));
+        QList<pid_t> sandbox;
+        QProcess daemon;
+        const auto cleanup = qScopeGuard([&] {
+            for (const pid_t pid : sandbox) ::kill(pid, SIGKILL);
+            if (daemon.state() != QProcess::NotRunning) {
+                daemon.kill();
+                daemon.waitForFinished(3000);
+            }
+            qunsetenv("CORTLAND_DAEMON_BUILD_ID");
+        });
+
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("CORTLAND_DAEMON_BUILD_ID"), QStringLiteral("sb-kill"));
+        daemon.setProcessEnvironment(env);
+        daemon.start(bin, {QStringLiteral("--socket"), sock, QStringLiteral("--idle-timeout"), QStringLiteral("30000"),
+                           QStringLiteral("--no-control-socket")});
+        QVERIFY(daemon.waitForStarted(3000));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock), 3000);
+
+        Sandbox::Options opts;
+        opts.homeDir = home;
+        opts.workspaceRoot = ws;
+        opts.workingDirectory = ws;
+        opts.allowNetwork = false;
+        opts.daemonSocketPath = sock;
+        // Deaf to the hangup, inside and out of the terminal's session.
+        const QString script = QStringLiteral(
+            "trap '' HUP; setsid sh -c 'exec sleep 301' & sleep 302 & echo SB_READY; while :; do sleep 1; done");
+        const QStringList bwrapArgs =
+            Sandbox::buildArgs(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script}, opts);
+
+        qputenv("CORTLAND_DAEMON_BUILD_ID", "sb-kill");
+        DaemonPty::setSocketPathOverride(sock);
+        pid_t root = 0;
+        {
+            DaemonPty live;
+            QByteArray out;
+            connect(&live, &PtyBackend::output, this, [&](const QByteArray& d) { out += d; });
+            live.setSpawnMetadata(QJsonObject{{QStringLiteral("paneId"), QStringLiteral("pane-sb-kill")},
+                                              {QStringLiteral("cwd"), ws}});
+            QVERIFY2(live.start(Sandbox::bwrapPath(), bwrapArgs, ws, {}, 80, 24, 0, 0), qPrintable(live.lastError()));
+            root = live.pid();
+            QTRY_VERIFY_WITH_TIMEOUT(out.contains("SB_READY"), 5000);
+        }
+        QVERIFY(ptyutil::isSandboxParent(root));
+        const auto hasSleeps = [&] {
+            int n = 0;
+            for (const pid_t pid : processTree(root)) {
+                const QByteArray cmd = procText(pid, "cmdline");
+                if (cmd == QByteArray("sleep\0" "301\0", 10) || cmd == QByteArray("sleep\0" "302\0", 10)) ++n;
+            }
+            return n;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(hasSleeps(), 2, 5000);
+        sandbox = processTree(root);
+        const QByteArray ns = pidNamespace(ptyutil::shellPidForRoot(root));
+        QVERIFY(!ns.isEmpty());
+        QVERIFY(ns != pidNamespace(::getpid()));
+        QVERIFY(livePidsInNamespace(ns).size() >= 4);  // bwrap's init, sh, both sleeps
+
+        daemon.kill();  // SIGKILL: no handoff, no cleanup
+        QVERIFY(daemon.waitForFinished(3000));
+
+        QTRY_VERIFY_WITH_TIMEOUT(std::all_of(sandbox.cbegin(), sandbox.cend(), processEnded), 5000);
+        QVERIFY(livePidsInNamespace(ns).isEmpty());
     }
 
     void failedHandoffLeavesOldDaemonServing() {

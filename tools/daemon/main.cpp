@@ -2,6 +2,7 @@
 
 #include "daemonbridge.h"
 #include "daemonserver.h"
+#include "ptyprocess.h"
 #include "shellintegration.h"
 
 #include <QCommandLineParser>
@@ -12,6 +13,7 @@
 
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -27,6 +29,12 @@ void handleSignal(int) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    // A sandboxed pane's bwrap parent (Pty::setSandboxParent): nothing else
+    // of the daemon, not even Qt, runs in it.
+    if (argc > 2 && std::strcmp(argv[1], Pty::kSandboxParentFlag) == 0) Pty::runSandboxParent(argv + 2);
+    // This very binary, even once an update has replaced its file.
+    Pty::setSandboxParent(QStringLiteral("/proc/self/exe"));
+
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGHUP, SIG_IGN);
 
