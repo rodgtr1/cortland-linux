@@ -3,6 +3,7 @@
 #include <QFile>
 #include <QQuickWindow>
 #include <QQuickItem>
+#include <QtQuickTest/quicktest.h>
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
@@ -290,7 +291,11 @@ struct QueueHarness {
         for (QQuickItem* c : in->childItems()) out << findAll(name, c);
         return out;
     }
+    // Aims at where the item is laid out: a positioner (Column, Row) places
+    // new rows in the window's next polish, and until then they all sit at
+    // y 0, where the last row would take the tap.
     void tap(QQuickItem* item) {
+        if (!QQuickTest::qWaitForPolish(&window)) QFAIL("the window wasn't laid out before the tap");
         const QPointF c = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
         QTest::mouseClick(&window, Qt::LeftButton, {}, c.toPoint());
     }
