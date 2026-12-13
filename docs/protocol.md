@@ -2021,13 +2021,22 @@ assertion steps) load as they were and are judged the same way:
 
 | judgment | `evidenceName` | when |
 |---|---|---|
-| verified | `verified` | `run` with `expect`: every expected result held and a `contains` text that isn't in the command was found; `steps` that all worked, with an `expect` or `gone` step that counts |
+| verified | `verified` | `run` with `expect`: every expected result held and a `contains` text that isn't in the command was found; `steps` that all worked, with an `expect` step that counts |
 | seen, not checked | `observed` | it ran (or the steps worked) but nothing that counts was checked: no `expect`, `exit` only, a `contains` text from the command itself, an `expect` reading back what was typed (the typed-into field's value or text, any part of it, or text that is part of what was typed or holds it, whitespace and case aside) with no fresh document between (a `reload`, or an `open` of another page: an `open` that only changes the `#fragment` of the page that's open keeps the typing), or one that can't be judged because the output's middle was cut |
 | the agent's word | `reported` | no `run` or `steps`, and `proof` isn't empty |
 | not proved | `unverified` | no `run` or `steps`, and `proof` is empty |
 | failed | `failed` | `failed`, `timedOut`, a different exit code, a missing or forbidden text, a step or check that didn't hold |
 | couldn't run | `blocked` | `error` or `skipped` |
 | still running | `pending` | `""`, `running` or `waiting` |
+
+**Negative checks need a positive one.** A `gone` step, or a `lacks` text,
+passes on any wrong page or output (an error page, a login redirect, a blank
+load, the wrong program), so it counts toward verified only beside a positive
+check that held and counts on the same page or output: for `gone`, an
+`expect` (visible, `text` or `value`) between the same `open`/`reload`
+boundaries; for `lacks`, a `contains` of the same command. Otherwise it's
+shown as held but not counted, with why, and a part whose only passing checks
+are negative stays unverified.
 
 `proof::proved` is "verified". `proof::assertions` lists each expected result
 (`{what, state: held|failed|unknown|notRun|pending, counts, why}`) for the card.
@@ -2138,7 +2147,8 @@ whose value is exactly `v`, which may be `""`: an empty field), `{"gone": sel}`
 (or only spaces or quotes) after it, which would match anything. A check is retried until it
 holds or the step's time is up, then fails the part with what the page had
 (`expected #name to have the value "Ada"; it has ""`, `#x is still on the
-page`). With `[proof] serve` and `url` set,
+page`). An `open` or `reload` whose document answers an HTTP error (400 or
+more) fails at that step (`… answered HTTP 500`), before any later check runs. With `[proof] serve` and `url` set,
 the first 5 such parts run (the rest `skipped`), only once that checkout's
 verify.toml may run, as the checks decide (`VerifyModel::siteRefusal`: a
 fetched file not yet allowed, or declined, is refused with "Approve this

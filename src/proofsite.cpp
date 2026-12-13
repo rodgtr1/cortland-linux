@@ -906,23 +906,31 @@ void Capture::open(const proof::Step& step) {
                         settle([this, gen, url](const QString& error) {
                             if (gen != m_generation) return;
                             if (!error.isEmpty()) return stepDone(error);
-                            // An error page is a page error.
-                            m_browser->evaluate(
-                                QStringLiteral("(() => { const n = performance.getEntriesByType('navigation')[0]; "
-                                               "return n && n.responseStatus || 0; })()"),
-                                [this, gen, url](const QJsonValue& v, const QString& error) {
-                                    if (gen != m_generation) return;
-                                    // The browser gone is a failure; the page's own
-                                    // trouble reading it (a script that navigated
-                                    // away) isn't: its status is unknown.
-                                    if (!error.isEmpty() && browserGone()) return stepDone(error);
-                                    const int status = v.toInt();
-                                    if (status >= 400)
-                                        return stepDone(tr("%1 answered HTTP %2").arg(url.toString()).arg(status));
-                                    stepDone({});
-                                });
+                            checkStatus([this, gen](const QString& error) {
+                                if (gen == m_generation) stepDone(error);
+                            });
                         });
                     });
+}
+
+void Capture::checkStatus(std::function<void(const QString& error)> done) {
+    const quint64 gen = m_generation;
+    if (!m_browser) return done(tr("the browser has stopped"));
+    // An error page is a page error.
+    m_browser->evaluate(
+        QStringLiteral("(() => { const n = performance.getEntriesByType('navigation')[0]; "
+                       "return {status: n && n.responseStatus || 0, url: location.href}; })()"),
+        [this, gen, done](const QJsonValue& v, const QString& error) {
+            if (gen != m_generation) return;
+            // The browser gone is a failure; the page's own trouble reading
+            // it (a script that navigated away) isn't: its status is unknown.
+            if (!error.isEmpty() && browserGone()) return done(error);
+            const QJsonObject o = v.toObject();
+            const int status = o.value(QStringLiteral("status")).toInt();
+            if (status >= 400)
+                return done(tr("%1 answered HTTP %2").arg(o.value(QStringLiteral("url")).toString()).arg(status));
+            done({});
+        });
 }
 
 void Capture::settle(std::function<void(const QString& error)> done) {
@@ -1056,9 +1064,13 @@ void Capture::reload() {
                         if (gen != m_generation) return;
                         if (!error.isEmpty() && browserGone()) return stepDone(error);
                         if (error.isEmpty() && v.toBool()) {
-                            // A moment for scripts to draw what they draw on load.
+                            // A moment for scripts to draw what they draw on load,
+                            // and the reloaded page mustn't be an error page.
                             QTimer::singleShot(200, this, [this, gen] {
-                                if (gen == m_generation) stepDone({});
+                                if (gen != m_generation) return;
+                                checkStatus([this, gen](const QString& error) {
+                                    if (gen == m_generation) stepDone(error);
+                                });
                             });
                             return;
                         }

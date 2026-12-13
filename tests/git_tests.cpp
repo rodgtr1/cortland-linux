@@ -324,10 +324,17 @@ void serve(QTcpServer* server, const QString& dir) {
                 const QList<QByteArray> first = buffer->left(buffer->indexOf("\r\n")).split(' ');
                 QString path = first.size() > 1 ? QString::fromUtf8(first[1]).section('?', 0, 0) : QStringLiteral("/");
                 if (path.endsWith('/')) path += "index.html";
-                QFile f(dir + path);
+                // "<path>.once": served the first time, HTTP 500 after.
+                const bool once = !path.contains("..") && !QFileInfo::exists(dir + path) && QFileInfo::exists(dir + path + ".once");
+                const bool spent = once && QFileInfo::exists(dir + path + ".spent");
+                if (once && !spent) QFile(dir + path + ".spent").open(QIODevice::WriteOnly);
+                QFile f(dir + path + (once ? ".once" : ""));
                 QByteArray status = "200 OK", body;
                 const QByteArray type = path.endsWith(".html") ? "text/html; charset=utf-8" : "application/octet-stream";
-                if (path.contains("..") || !f.open(QIODevice::ReadOnly)) {
+                if (spent) {
+                    status = "500 Internal Server Error";
+                    body = "<h1>Something went wrong</h1>";
+                } else if (path.contains("..") || !f.open(QIODevice::ReadOnly)) {
                     status = "404 Not Found";
                     body = "<h1>Not found</h1>";
                 } else {
@@ -7611,6 +7618,12 @@ max_auto_rounds = 3
         };
         page("good.html", true);
         page("lost.html", false);
+        {
+            // A list that answers once, then HTTP 500.
+            QFile items(rig.repo.file("items.html.once"));
+            QVERIFY(items.open(QIODevice::WriteOnly));
+            items.write("<!doctype html><title>Items</title><h1>Items</h1><ul><li id=row>First</li></ul>\n");
+        }
         QTemporaryDir cache;
         qputenv("XDG_CACHE_HOME", cache.path().toLocal8Bit());
         auto unset = qScopeGuard([] { qunsetenv("XDG_CACHE_HOME"); });
@@ -7661,7 +7674,14 @@ max_auto_rounds = 3
               // An open of the same page's #fragment: the typing is still there.
               << parsed("[{\"open\": \"/lost.html\"}, {\"type\": \"Ada\", \"into\": \"#name\"}, "
                         "{\"click\": \"text=Save\"}, {\"open\": \"/lost.html#details\"}, "
-                        "{\"expect\": \"#name\", \"value\": \"Ada\"}]");
+                        "{\"expect\": \"#name\", \"value\": \"Ada\"}]")
+              // The reload answers HTTP 500: the reload fails, "gone" never runs.
+              << parsed("[{\"open\": \"/items.html\"}, {\"reload\": true}, {\"gone\": \"#row\"}]")
+              // "gone" alone, on a real page: passes, but proves nothing.
+              << parsed("[{\"open\": \"/good.html\"}, {\"gone\": \"#nothing\"}]")
+              // With something seen on the same page: verified.
+              << parsed("[{\"open\": \"/good.html\"}, {\"expect\": \"h1\", \"text\": \"Settings\"}, "
+                        "{\"gone\": \"#nothing\"}]");
         QList<QList<proof::Step>> steps;
         for (const proof::Part& part : parts) steps << part.steps;
         QList<proof::Ran> got;
@@ -7671,16 +7691,18 @@ max_auto_rounds = 3
             done = true;
         });
         QVERIFY(QTest::qWaitFor([&] { return done; }, 120000));
-        QCOMPARE(got.size(), 10);
-        for (int i = 0; i < 10; ++i) parts[i].ran = got[i];
+        QCOMPARE(got.size(), 13);
+        for (int i = 0; i < 13; ++i) parts[i].ran = got[i];
         using E = proof::Evidence;
 
         // Kept across the reload: every expect held.
         QVERIFY2(got[0].state == "passed", qPrintable(got[0].note));
         QCOMPARE(proof::evidence(parts[0]), E::Verified);
+        // The expects after the reload count; the "gone"s before it, on a
+        // page where nothing positive was checked, don't.
         for (const proof::Assertion& a : proof::assertions(parts[0])) {
             QCOMPARE(a.state, QStringLiteral("held"));
-            QVERIFY(a.counts);
+            QCOMPARE(a.counts, !a.what.endsWith(" is gone"));
         }
         QCOMPARE(got[0].shots.last().label, QStringLiteral("After the reload"));
 
@@ -7756,6 +7778,26 @@ max_auto_rounds = 3
         QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Doesn't work."));
         p.parts = {parts[2]};
         QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Needs a look."));
+        // The reload's HTTP 500 fails it, and "gone" doesn't run: Doesn't work.
+        QCOMPARE(got[10].state, QStringLiteral("failed"));
+        QCOMPARE(got[10].failedStep, 1);
+        QVERIFY2(got[10].note.contains("answered HTTP 500"), qPrintable(got[10].note));
+        QCOMPARE(proof::assertions(parts[10]).value(0).state, QStringLiteral("notRun"));
+        QCOMPARE(proof::evidence(parts[10]), E::Failed);
+        // "gone" alone isn't verified; beside a positive check on that page it is.
+        QVERIFY2(got[11].state == "passed", qPrintable(got[11].note));
+        QCOMPARE(proof::evidence(parts[11]), E::Observed);
+        QVERIFY(!proof::assertions(parts[11])[0].counts);
+        QVERIFY(proof::assertions(parts[11])[0].why.contains("add an expect"));
+        QVERIFY2(got[12].state == "passed", qPrintable(got[12].note));
+        QCOMPARE(proof::evidence(parts[12]), E::Verified);
+        for (int i : {10, 11}) {
+            p.parts = {parts[i]};
+            const QString v = proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text;
+            QVERIFY2(!v.startsWith("Works"), qPrintable(v));
+        }
+        p.parts = {parts[12]};
+        QVERIFY(proofcard::verdict({"passed"}, {}, proofcard::tally(p), proofcard::coverage(p), true).text.startsWith("Works."));
         // Typing read back, as text or across a #fragment: never Works.
         for (int i : {8, 9}) {
             p.parts = {parts[i]};

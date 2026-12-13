@@ -2644,6 +2644,31 @@ private slots:
                      E::Verified);
         }
 
+        // A negative check needs a positive one beside it: "lacks" alone,
+        // or "gone" alone on a page, passes on any wrong output or page.
+        {
+            proof::Part lacks{"no warnings", {}, "command", "./build", {}, proof::Ran{"passed", 0, 5, 60, "built 3 targets", {}}};
+            lacks.expect = proof::Expect{true, 0, {}, {"warning"}};
+            QCOMPARE(proof::evidence(lacks), proof::Evidence::Observed);
+            QVERIFY(!proof::assertions(lacks)[1].counts);
+            QVERIFY(proof::assertions(lacks)[1].why.contains("add a \"contains\""));
+            lacks.expect = proof::Expect{true, 0, {"built 3 targets"}, {"warning"}};
+            QCOMPARE(proof::evidence(lacks), proof::Evidence::Verified);
+            QVERIFY(proof::assertions(lacks)[2].counts);
+            using S = proof::Step;
+            proof::Part gone{"the row is deleted", {}, "screenshot", {},
+                             {S{"open", "/items", {}, -1}, S{"click", "text=Delete", {}, -1}, S{"gone", "#row", {}, -1}}, {}};
+            gone.ran.state = "passed";
+            QCOMPARE(proof::evidence(gone), proof::Evidence::Observed);
+            // A positive check on another page doesn't anchor it.
+            gone.steps = {S{"open", "/items", {}, -1}, S{"expect", "h1", {}, -1, QStringLiteral("Items"), std::nullopt},
+                          S{"click", "text=Delete", {}, -1}, S{"reload", {}, {}, -1}, S{"gone", "#row", {}, -1}};
+            QVERIFY(!proof::assertions(gone)[1].counts);
+            QCOMPARE(proof::evidence(gone), proof::Evidence::Verified);  // the h1 alone verifies it
+            gone.steps.insert(4, S{"expect", "h1", {}, -1, QStringLiteral("Items"), std::nullopt});
+            QVERIFY(proof::assertions(gone)[2].counts);
+        }
+
         // Blank "contains" text is in nearly any output: refused when sent,
         // and never counted from a stored proof. `date` prints spaces, and
         // its name has none, yet that proves nothing.

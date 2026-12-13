@@ -483,6 +483,7 @@ QList<Assertion> assertions(const Part& part) {
     QList<Assertion> out;
     const Ran& r = part.ran;
     if (shoots(part)) {
+        QList<int> at;  // each assertion's step
         for (int i = 0; i < part.steps.size(); ++i) {
             const Step& step = part.steps[i];
             if (!checks(step)) continue;
@@ -500,6 +501,30 @@ QList<Assertion> assertions(const Part& part) {
                 if (a.why.isEmpty()) a.why = echo;
             }
             out << a;
+            at << i;
+        }
+        // A "gone" passes on any wrong page (an error page, a login, a blank
+        // load): it counts only beside a positive check that held and counts
+        // on the same page, with no open or reload between.
+        QList<int> pageOf(part.steps.size());
+        for (int i = 0, page = 0; i < part.steps.size(); ++i) {
+            const QString& act = part.steps[i].action;
+            if (act == QLatin1String("open") || act == QLatin1String("reload")) ++page;
+            pageOf[i] = page;
+        }
+        for (int k = 0; k < out.size(); ++k) {
+            if (part.steps[at[k]].action != QLatin1String("gone") || !out[k].counts) continue;
+            bool anchored = false;
+            for (int j = 0; j < out.size(); ++j)
+                if (part.steps[at[j]].action == QLatin1String("expect") && pageOf[at[j]] == pageOf[at[k]] &&
+                    out[j].counts && out[j].state == QLatin1String("held"))
+                    anchored = true;
+            if (!anchored) {
+                out[k].counts = false;
+                if (out[k].why.isEmpty())
+                    out[k].why = tr("nothing seen on that page proves it's the right one (an error page has no such "
+                                    "thing either): add an expect for something that should be there");
+            }
         }
         return out;
     }
@@ -559,6 +584,17 @@ QList<Assertion> assertions(const Part& part) {
             a.state = QStringLiteral("unknown");
             a.why = tr("the middle of the output was cut, so it may be there");
         } else a.state = QStringLiteral("held");
+        // Missing text proves little alone: a failing command, the wrong
+        // program, an empty run all lack it. It counts only beside a
+        // "contains" that held and counts.
+        bool anchored = false;
+        for (int j = 1; j <= e.contains.size() && j < out.size(); ++j)
+            if (out[j].counts && out[j].state == QLatin1String("held")) anchored = true;
+        if (!anchored) {
+            a.counts = false;
+            if (a.why.isEmpty())
+                a.why = tr("any output without it passes, the wrong one too: add a \"contains\" for what it should print");
+        }
         out << a;
     }
     return out;

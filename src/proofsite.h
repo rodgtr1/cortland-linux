@@ -279,6 +279,9 @@ private:
     // its centre, or an error.
     void locate(const QString& selector, bool focus, std::function<void(double x, double y, const QString& error)> done);
     void settle(std::function<void(const QString& error)> done);
+    // After "open" or "reload": the step fails when the document that loaded
+    // answered with an HTTP error (an error page is no page to check).
+    void checkStatus(std::function<void(const QString& error)> done);
     bool browserGone() const { return !m_browser || m_browser->stopped(); }
 
     QPointer<Browser> m_browser;
