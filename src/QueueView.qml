@@ -317,8 +317,11 @@ Rectangle {
             openingPr = ""
             if (!ok) { say(String(res), true); return }
             Qt.openUrlExternally(res.url)
-            say(res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
-                             : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
+            // Push to PR: the fix's commit went onto the PR's own branch.
+            const onto = res.pr_branch && res.pr_branch !== res.branch
+            say(onto ? qsTr("Pushed %1 to %2 and opened its pull request.").arg(res.branch).arg(res.pr_branch)
+                : res.existing ? qsTr("Pushed %1 and opened its pull request.").arg(res.branch)
+                : qsTr("Created the pull request for %1 onto %2.").arg(res.branch).arg(res.base), false)
         })
     }
     function dismissStack(stack) { act("queue_stack_dismiss", stack) }

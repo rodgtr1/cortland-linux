@@ -3261,6 +3261,11 @@ private slots:
         r = looseReady(a, {a}, "main");
         QVERIFY(!r.prCurrent);
         QCOMPARE(r.prUrl, a.prUrl);
+        // Push to PR moved the PR's own branch (queue/older) to this one.
+        a.prPushed = QStringLiteral("queue/qaaaa");
+        QCOMPARE(parseItem(renderItem(a), a.id)->prPushed, a.prPushed);
+        QVERIFY(looseReady(a, {a}, "main").prCurrent);
+        a.prPushed.clear();
 
         Stack st;
         st.id = QStringLiteral("sabcd");
@@ -3271,6 +3276,8 @@ private slots:
         QVERIFY(ps);
         QCOMPARE(ps->prUrl, st.prUrl);
         QCOMPARE(ps->prBranch, st.prBranch);
+        st.prPushed = QStringLiteral("queue/y");
+        QCOMPARE(parseStackFile(renderStack(st), st.id)->prPushed, st.prPushed);
         QCOMPARE(prNumber(QStringLiteral("https://github.com/o/r/pull/41")), 41);
         QCOMPARE(prNumber(QStringLiteral("https://example.com/x")), 0);
         QVERIFY(!stackReadyJson(StackReady{}, {}).contains("pr_url"));

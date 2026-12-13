@@ -50,6 +50,98 @@ namespace cortlandd {
 
 using namespace daemonqueue;
 
+namespace {
+
+// git's (or gh's) last line, else `fallback`.
+QString lastLine(const QString& err, const QString& fallback) {
+    const QString why = err.trimmed().split(QLatin1Char('\n')).last().trimmed();
+    return why.isEmpty() ? fallback : why;
+}
+
+// Push to PR (docs/queue.md, "Push to PR"): the PR Open PR opened before
+// (`url`, on its head branch `head`) gets the card's branch as it is now,
+// off the event loop. The PR is looked up by its head branch in origin's
+// repository and must be the same PR, open, from that branch there (not a
+// fork's), onto `onto`; origin's head branch must be an ancestor of the
+// card's branch. Then origin's head branch alone is fast-forwarded to the
+// card's commit: no force, no other branch pushed, no PR created or
+// retargeted. Anything else answers why and leaves origin as it was.
+QJsonObject updatePr(const QString& root, const QString& branch, const QString& onto, const QString& url,
+                     const QString& head, QJsonObject out) {
+    auto fail = [](const QString& e) { return QJsonObject{{QStringLiteral("error"), e}}; };
+    const int number = queue::prNumber(url);
+    if (head.isEmpty() || number <= 0)
+        return fail(QStringLiteral("Can't update the PR: its record (%1) doesn't say which PR and branch it is")
+                        .arg(url));
+    // The PR, as origin's repository has it for that head branch.
+    const Git view = gh(root, {QStringLiteral("pr"), QStringLiteral("view"), head, QStringLiteral("--json"),
+                               QStringLiteral("url,number,state,headRefName,baseRefName,isCrossRepository")});
+    if (!view.ok)
+        return fail(QStringLiteral("Can't update PR #%1: gh couldn't look it up: %2")
+                        .arg(number)
+                        .arg(queue::ghFailure(view.err.trimmed().isEmpty() ? view.out : view.err)));
+    QJsonParseError perr;
+    const QJsonObject pr = QJsonDocument::fromJson(view.out.toUtf8(), &perr).object();
+    if (perr.error != QJsonParseError::NoError || pr.isEmpty())
+        return fail(QStringLiteral("Can't update PR #%1: gh's answer wasn't a pull request").arg(number));
+    auto norm = [](QString u) {
+        u = u.trimmed();
+        while (u.endsWith(QLatin1Char('/'))) u.chop(1);
+        return u;
+    };
+    if (norm(pr.value(QStringLiteral("url")).toString()) != norm(url) || pr.value(QStringLiteral("number")).toInt() != number)
+        return fail(QStringLiteral("Can't update PR #%1: %2 on origin belongs to %3, not to it")
+                        .arg(number)
+                        .arg(head, pr.value(QStringLiteral("url")).toString().isEmpty()
+                                       ? QStringLiteral("another pull request")
+                                       : pr.value(QStringLiteral("url")).toString()));
+    if (pr.value(QStringLiteral("state")).toString() != QLatin1String("OPEN"))
+        return fail(QStringLiteral("Can't update PR #%1: it's %2, not open")
+                        .arg(number)
+                        .arg(pr.value(QStringLiteral("state")).toString().toLower()));
+    if (pr.value(QStringLiteral("headRefName")).toString() != head || pr.value(QStringLiteral("isCrossRepository")).toBool())
+        return fail(QStringLiteral("Can't update PR #%1: its head is no longer %2 on origin").arg(number).arg(head));
+    if (const QString b = pr.value(QStringLiteral("baseRefName")).toString(); b != onto)
+        return fail(QStringLiteral("Can't update PR #%1: it goes onto %2 now, not %3").arg(number).arg(b, onto));
+    // The card's commit, and origin's head branch as origin has it now.
+    const Git rev = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
+                               QStringLiteral("refs/heads/%1^{commit}").arg(branch)});
+    const QString sha = rev.out.trimmed();
+    if (!rev.ok || sha.isEmpty()) return fail(QStringLiteral("The branch %1 is gone").arg(branch));
+    const Git ls = git(root, {QStringLiteral("ls-remote"), QStringLiteral("--heads"), QStringLiteral("origin"),
+                              QStringLiteral("refs/heads/") + head});
+    if (!ls.ok)
+        return fail(QStringLiteral("Couldn't ask origin for %1: %2").arg(head, lastLine(ls.err, QStringLiteral("git ls-remote failed"))));
+    const QStringList lines = ls.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    if (lines.size() != 1)
+        return fail(lines.isEmpty() ? QStringLiteral("Can't update PR #%1: origin has no %2").arg(number).arg(head)
+                                    : QStringLiteral("Can't update PR #%1: origin has more than one %2").arg(number).arg(head));
+    const QString remote = lines.first().section(QLatin1Char('\t'), 0, 0).trimmed();
+    out[QStringLiteral("url")] = url;
+    out[QStringLiteral("existing")] = true;
+    out[QStringLiteral("pr_branch")] = head;
+    out[QStringLiteral("head")] = sha;
+    if (remote == sha) {
+        out[QStringLiteral("pushed")] = false;  // it has it already
+        return out;
+    }
+    // Only forward: what origin has must be in the card's branch.
+    if (!git(root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), remote, sha}).ok)
+        return fail(QStringLiteral("Can't update PR #%1: %2 on origin has commits %3 doesn't (it was pushed to since)")
+                        .arg(number)
+                        .arg(head, branch));
+    // No force: should origin move meanwhile, git refuses a push that isn't
+    // a fast-forward.
+    const Git push = git(root, {QStringLiteral("push"), QStringLiteral("origin"),
+                                QStringLiteral("%1:refs/heads/%2").arg(sha, head)});
+    if (!push.ok)
+        return fail(QStringLiteral("Couldn't push %1 to %2: %3").arg(branch, head, lastLine(push.err, QStringLiteral("git push failed"))));
+    out[QStringLiteral("pushed")] = true;
+    return out;
+}
+
+}  // namespace
+
 // --- Requests -----------------------------------------------------------------
 
 void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const QJsonObject& r,
@@ -571,9 +663,13 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             const QString title = queue::stackPrTitle(*st), body = queue::stackPrBody(*st, rd, all);
             const queue::BaseOwner owner =
                 queue::baseOwner(base, all, [&qdir](const QString& s) { return queue::loadStack(qdir, s); });
+            // The PR Open PR opened before, if it did: Push to PR updates
+            // that one, on its own head branch, and never makes another.
+            const QString recUrl = loose ? loose->prUrl : st->prUrl;
+            const QString recBranch = loose ? loose->prBranch : st->prBranch;
             inBackground(
                 this,
-                [root, branch, base, def, owner, pr, title, body]() -> QJsonObject {
+                [root, branch, base, def, owner, pr, title, body, recUrl, recBranch]() -> QJsonObject {
                     if (!branchExists(root, branch)) return {{QStringLiteral("error"), QStringLiteral("The branch %1 is gone").arg(branch)}};
                     if (!pr) {
                         // Its worktree if it's still there, else one made for it.
@@ -594,6 +690,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         return {{QStringLiteral("error"), asked.isEmpty() ? onto.waits : asked}};
                     QJsonObject out{{QStringLiteral("branch"), branch}, {QStringLiteral("base"), onto.onto}};
                     if (!onto.note.isEmpty()) out[QStringLiteral("note")] = onto.note;
+                    if (!recUrl.isEmpty()) return updatePr(root, branch, onto.onto, recUrl, recBranch, out);
+                    out[QStringLiteral("pr_branch")] = branch;
                     // Pushed first, every time: the PR shows what the branch
                     // holds now (a fix accepted since the last push included).
                     // Both ends named, so push.default can't send it elsewhere.
@@ -632,20 +730,26 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 },
                 [this, c, root, qdir, sid, isLoose = loose.has_value(), branch](const QJsonObject& res) {
                     // The PR it opened is kept on the stack (or loose item), with
-                    // the branch it pushed: the card says "PR opened" from then
-                    // on, until a fix accepted later moves the branch.
+                    // its head branch on origin and the branch whose commit that
+                    // head has: the card says "PR opened" from then on, until a
+                    // fix accepted later moves the branch. Push to PR keeps the
+                    // PR and its head branch, and records the fix's branch.
                     const QString url = res.value(QStringLiteral("url")).toString();
-                    if (!res.contains(QStringLiteral("error")) && !url.isEmpty()) {
+                    const QString head = res.value(QStringLiteral("pr_branch")).toString();
+                    if (!res.contains(QStringLiteral("error")) && !url.isEmpty() && !head.isEmpty()) {
+                        const QString pushed = head == branch ? QString() : branch;
                         QString error;
                         if (isLoose) {
                             if (auto it = queue::loadItem(qdir, sid)) {
                                 it->prUrl = url;
-                                it->prBranch = branch;
+                                it->prBranch = head;
+                                it->prPushed = pushed;
                                 queue::saveItem(qdir, *it, &error);
                             }
                         } else if (auto st = queue::loadStack(qdir, sid)) {
                             st->prUrl = url;
-                            st->prBranch = branch;
+                            st->prBranch = head;
+                            st->prPushed = pushed;
                             queue::saveStack(qdir, *st, &error);
                         }
                         queueChanged(root);

@@ -47,15 +47,15 @@ const QStringList kItemKeys = {
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_url"),
-    QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
+    QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("worker_conversation"), QStringLiteral("worker_workspace"), QStringLiteral("reviewer_conversation"),
     QStringLiteral("reviewer_workspace"), QStringLiteral("auto_resumes"), QStringLiteral("review_restarted"),
     QStringLiteral("commit_rounds"), QStringLiteral("uncommitted"), QStringLiteral("commit_note"),
     QStringLiteral("running_since"), QStringLiteral("ran_secs"), QStringLiteral("timed_out"),
 };
 const QStringList kStackKeys = {QStringLiteral("title"), QStringLiteral("items"), QStringLiteral("dismissed"),
-                                QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("lead"), QStringLiteral("lead_conversation"),
-                                QStringLiteral("lead_workspace")};
+                                QStringLiteral("pr_url"), QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"), QStringLiteral("lead"),
+                                QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace")};
 // What a phase of a stack plan may set under its heading.
 const QStringList kPhaseKeys = {QStringLiteral("worker"),  QStringLiteral("done_when"),  QStringLiteral("after_mode"),
                                 QStringLiteral("timeout"), QStringLiteral("budget_usd"), QStringLiteral("sandbox"),
@@ -287,6 +287,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("pr_dismissed")) it.prDismissed = v;
     else if (key == QLatin1String("pr_url")) it.prUrl = v;
     else if (key == QLatin1String("pr_branch")) it.prBranch = v;
+    else if (key == QLatin1String("pr_pushed")) it.prPushed = v;
     else if (key == QLatin1String("lead")) it.lead = v;
     else if (key == QLatin1String("lead_conversation")) it.leadConversation = v;
     else if (key == QLatin1String("lead_workspace")) it.leadWorkspace = v;
@@ -354,6 +355,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("pr_dismissed")) return formatString(it.prDismissed);
     if (key == QLatin1String("pr_url")) return formatString(it.prUrl);
     if (key == QLatin1String("pr_branch")) return formatString(it.prBranch);
+    if (key == QLatin1String("pr_pushed")) return formatString(it.prPushed);
     if (key == QLatin1String("lead")) return formatString(it.lead);
     if (key == QLatin1String("lead_conversation")) return formatString(it.leadConversation);
     if (key == QLatin1String("lead_workspace")) return formatString(it.leadWorkspace);
@@ -530,6 +532,8 @@ QStringList limitAgentItem(Item& it) {
     it.prUrl.clear();
     drop("pr_branch", !it.prBranch.isEmpty());
     it.prBranch.clear();
+    drop("pr_pushed", !it.prPushed.isEmpty());
+    it.prPushed.clear();
     return dropped;
 }
 
@@ -813,6 +817,7 @@ std::optional<Stack> parseStackFile(const QString& text, const QString& id, QStr
         else if (f.key == QLatin1String("dismissed")) st.dismissed = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("pr_url")) st.prUrl = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("pr_branch")) st.prBranch = unquote(valueOf(f.raw));
+        else if (f.key == QLatin1String("pr_pushed")) st.prPushed = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead")) st.lead = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_conversation")) st.leadConversation = unquote(valueOf(f.raw));
         else if (f.key == QLatin1String("lead_workspace")) st.leadWorkspace = unquote(valueOf(f.raw));
@@ -827,6 +832,7 @@ QString renderStack(const Stack& st) {
         if (k == QLatin1String("dismissed")) return formatString(s.dismissed);
         if (k == QLatin1String("pr_url")) return formatString(s.prUrl);
         if (k == QLatin1String("pr_branch")) return formatString(s.prBranch);
+        if (k == QLatin1String("pr_pushed")) return formatString(s.prPushed);
         if (k == QLatin1String("lead")) return formatString(s.lead);
         if (k == QLatin1String("lead_conversation")) return formatString(s.leadConversation);
         if (k == QLatin1String("lead_workspace")) return formatString(s.leadWorkspace);
@@ -838,6 +844,7 @@ QString renderStack(const Stack& st) {
         else if (k == QLatin1String("dismissed")) tmp.dismissed = unquote(valueOf(raw));
         else if (k == QLatin1String("pr_url")) tmp.prUrl = unquote(valueOf(raw));
         else if (k == QLatin1String("pr_branch")) tmp.prBranch = unquote(valueOf(raw));
+        else if (k == QLatin1String("pr_pushed")) tmp.prPushed = unquote(valueOf(raw));
         else if (k == QLatin1String("lead")) tmp.lead = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_conversation")) tmp.leadConversation = unquote(valueOf(raw));
         else if (k == QLatin1String("lead_workspace")) tmp.leadWorkspace = unquote(valueOf(raw));
@@ -1840,7 +1847,7 @@ StackReady stackReady(const Stack& stack, const QList<Item>& items, const QStrin
     r.base = first->base.isEmpty() ? defaultBranch : first->base;
     r.dismissed = !stack.dismissed.isEmpty() && stack.dismissed == r.branch;
     r.prUrl = stack.prUrl;
-    r.prCurrent = !stack.prUrl.isEmpty() && stack.prBranch == r.branch;
+    r.prCurrent = !stack.prUrl.isEmpty() && (stack.prPushed.isEmpty() ? stack.prBranch : stack.prPushed) == r.branch;
     return r;
 }
 
@@ -1863,7 +1870,7 @@ StackReady looseReady(const Item& item, const QList<Item>& items, const QString&
     r.base = item.base.isEmpty() ? defaultBranch : item.base;
     r.dismissed = !item.prDismissed.isEmpty() && item.prDismissed == r.branch;
     r.prUrl = item.prUrl;
-    r.prCurrent = !item.prUrl.isEmpty() && item.prBranch == r.branch;
+    r.prCurrent = !item.prUrl.isEmpty() && (item.prPushed.isEmpty() ? item.prBranch : item.prPushed) == r.branch;
     return r;
 }
 

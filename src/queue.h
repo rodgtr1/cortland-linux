@@ -132,9 +132,13 @@ struct Item {
     QString acceptedBy;  // accepted_by
     QString prDismissed; // pr_dismissed: the branch whose Ready for PR card (a loose item) you dismissed
     // pr_url, pr_branch: the PR its Ready for PR card's Open PR opened, and
-    // the branch it pushed then (the card says "PR opened" while that's still it).
+    // the branch it pushed then: the PR's head on origin, which it keeps.
+    // pr_pushed: the local branch whose commit that head last got, when Push
+    // to PR fast-forwarded it to a fix accepted later (empty: pr_branch's).
+    // The card says "PR opened" while that's still the card's branch.
     QString prUrl;
     QString prBranch;
+    QString prPushed;
     // The lead (docs/queue.md, "The lead"): the planning agent's pane that
     // answers the worker's questions first. Set by queue add from an agent's
     // pane, or by front matter (a pane id or name; "none": no lead).
@@ -188,10 +192,12 @@ struct Stack {
     // The branch whose Stack ready card you dismissed: the card stays away
     // until the stack's branch for a PR changes (a fix accepted later).
     QString dismissed;
-    // pr_url, pr_branch: the PR its Stack ready card's Open PR opened, and
-    // the branch it pushed then (the card says "PR opened" while that's still it).
+    // pr_url, pr_branch, pr_pushed: the PR its Stack ready card's Open PR
+    // opened, its head branch on origin, and the local branch whose commit
+    // that head last got (as on a loose item).
     QString prUrl;
     QString prBranch;
+    QString prPushed;
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString leadConversation;  // lead_conversation: its agent conversation, as on each item
     QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
